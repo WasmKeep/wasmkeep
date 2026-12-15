@@ -294,7 +294,7 @@ func (c *MapClient) list(keyPrefix string, after *string, limit uint32) ([]strin
 		return nil, convert(err)
 	}
 	io := c.liveIo()
-	deadline := io.NowMs() + c.retryMs
+	deadline := shard.SatAdd(io.NowMs(), c.retryMs)
 	path := shard.Prefix + "kv/list?prefix=" + wire.Hex([]byte(keyPrefix)) + "&limit=" + strconv.FormatUint(uint64(limit), 10)
 	if after != nil {
 		path += "&after=" + wire.Hex([]byte(*after))

@@ -430,7 +430,10 @@ func EncodeStep(s Step) ([]byte, bool) {
 	case Move:
 		putHi(w.U64(3).U64(s.Span.Lo), s.Span.Hi, s.Span.Unbounded)
 	case Adopt:
-		how := map[string]uint64{"cancel": 0, "commit": 1, "forget": 2, "forget-aside": 3}[s.How]
+		how, ok := map[string]uint64{"cancel": 0, "commit": 1, "forget": 2, "forget-aside": 3}[s.How]
+		if !ok {
+			return nil, false
+		}
 		w.U64(4).U64(s.Op).U64(how).U64(s.Version)
 	default:
 		return nil, false
@@ -517,7 +520,10 @@ func (a *Admin) applyStep(s Step) error {
 	case Abandon:
 		_, err = a.do(a.names.Keeper(), "abandon", new(wire.Writer).U64(s.Op).Finish())
 	default:
-		body, _ := EncodeStep(s)
+		body, ok := EncodeStep(s)
+		if !ok {
+			return invalid()
+		}
 		_, err = a.do(a.names.Shard(s.Shard), "repair", body)
 	}
 	return err

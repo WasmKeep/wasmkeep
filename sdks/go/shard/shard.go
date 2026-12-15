@@ -423,7 +423,7 @@ func Routed(names Names, route *Route, p uint64, retryForMs uint64, io Io, attem
 	if err := names.Validate(); err != nil {
 		return err
 	}
-	deadline := io.NowMs() + retryForMs
+	deadline := SatAdd(io.NowMs(), retryForMs)
 	read := func() (string, *uint64, error) {
 		if route.kind == routeSnapshot {
 			m, err := io.Entries()
@@ -506,4 +506,13 @@ func Routed(names Names, route *Route, p uint64, retryForMs uint64, io Io, attem
 		}
 		justRead = false
 	}
+}
+
+// SatAdd is a + b, or the largest uint64 when it would wrap (a deadline
+// from a very long retry time).
+func SatAdd(a, b uint64) uint64 {
+	if a+b < a {
+		return ^uint64(0)
+	}
+	return a + b
 }
