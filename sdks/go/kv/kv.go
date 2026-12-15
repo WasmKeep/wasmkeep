@@ -50,6 +50,9 @@ const (
 	Call
 	// Refused: the shard answered with an unexpected status.
 	Refused
+	// Closed: a mapped key's range stayed closed (moving) for the whole
+	// retry time ([MapClient] only). The request was never served.
+	Closed
 )
 
 // Error is a failed KV operation. Match a kind with errors.Is and the
@@ -71,6 +74,7 @@ var (
 	ErrStorage    = &Error{Kind: Storage}
 	ErrCall       = &Error{Kind: Call}
 	ErrRefused    = &Error{Kind: Refused}
+	ErrClosed     = &Error{Kind: Closed}
 )
 
 // Error is the Rust SDK's message for the same error.
@@ -84,6 +88,8 @@ func (e *Error) Error() string {
 		return "storage: " + e.Detail
 	case Call:
 		return e.Detail
+	case Closed:
+		return "closed: the key's range is moving; try again"
 	}
 	return "shard answered " + strconv.FormatUint(uint64(e.Status), 10) + ": " + e.Detail
 }

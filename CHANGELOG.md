@@ -64,6 +64,18 @@ The text under a version's heading is its GitHub release text
   raised past what the shards know. What no rule can choose stays in the
   report for the operator. A source whose target was put back behind its
   copy empties it and copies again. The example has `POST admin/repair`.
+- **Go calls aggregation trees and sharded maps** (ADR 0047, ADR 0049).
+  The Go SDK (TinyGo and standard Go) gains the callers of both patterns:
+  `directory` (a map's lookup), `aggregate` (adds with the next-leaf
+  retry, reads, lists, setup, the three routes), the mapped `kv` client
+  (`kv.NewMapped`, which follows a shard's refusals and the moved hint)
+  and `shard.Admin` (setup, split, merge, `MoveBoundary`, status, cancel,
+  `Check`, `Repair`). The node classes stay Rust or TypeScript. The aggregation
+  client sends through the new `wasmkeep.HeaderCaller`, which keeps the
+  answer's headers. Their tests read the shared vectors; a Go front
+  writes to a map split under its writes, and adds to a growing tree,
+  against the Rust classes in CI. Example:
+  [`examples/go-page-views`](examples/go-page-views).
 - **`Admin::move_boundary(lo, at)`** moves the boundary after an entry, a
   split and a merge one after the other; run again, it goes on from the
   keeper's last change. **`Admin::status`** gives each shard's rows and
