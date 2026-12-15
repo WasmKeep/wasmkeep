@@ -81,7 +81,11 @@ status`, `cluster verify`, draining, moving and deleting) and
   ([edges return home](adr/0040-directory-broadcast-groups-and-the-reconnecting-room.md#amendment-2026-11-26-edges-return-home)). Turn
   it off per process with `--no-placement` or `[process] placement =
   false` ([node file](reference/node-file.md)); `--no-rebalance` turns
-  off only the moves home.
+  off only the moves home. A WebSocket upgrade for an edge nobody holds asks the
+  edge's home to take it first, and its client waits for that take: up
+  to 10 s, whatever `--failover-wait-secs` says. A client or front whose
+  connect timeout is shorter reconnects, and its next socket waits for
+  the same take.
 - A node that stops cleanly (`SIGTERM` or Ctrl-C) finishes its in-flight
   events, then releases its actors: the next request for one of them
   starts it on another node at once. Last, it writes its heartbeat

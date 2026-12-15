@@ -7286,6 +7286,60 @@ async fn only_the_replaced_writers_past_is_not_a_twin() {
     }
 }
 
+/// Issue #642: a runtime stopped cleanly (its lease task ended with the
+/// `released` write) whose cluster still lives, as one of its tasks
+/// outliving the server keeps it, reads its successor's first `live`
+/// write under its id. The successor runs in another process (no shared
+/// transport knows its instance), so before the fix the stopped runtime
+/// judged it a twin and logged "another process runs with this node id".
+/// It writes and holds nothing any more: it judges no heartbeat of its id,
+/// and the successor stays unique.
+#[tokio::test]
+async fn a_stopped_runtime_does_not_judge_its_successor_a_twin() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let runtime = || {
+        let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+        config.heartbeat = Duration::from_millis(100);
+        config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+        Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap()
+    };
+    let old = runtime();
+    tokio::time::timeout(Duration::from_secs(10), old.identity())
+        .await
+        .expect("the first runtime's start check")
+        .unwrap();
+    // A clean stop: the lease task writes `released` and ends.
+    assert!(old.stop_node_lease(old.node_lease_stop_limit()).await);
+    let new = runtime();
+    tokio::time::timeout(Duration::from_secs(10), new.identity())
+        .await
+        .expect("the successor's start check")
+        .unwrap();
+    // The successor's own heartbeat has landed: the old runtime reads it.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while new
+            .heartbeat_ok_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the successor's heartbeat never landed");
+    assert!(old.read_heartbeats(&["a".to_owned()]).await);
+    assert!(old.list_heartbeats(Duration::from_secs(5)).await);
+    assert!(
+        !old.identity_taken(),
+        "the stopped runtime judged its successor: {:?}",
+        *old.identity.borrow()
+    );
+    // A few periods of the old runtime's own tasks, and the successor's.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!old.identity_taken(), "{:?}", *old.identity.borrow());
+    assert!(!new.identity_taken(), "{:?}", *new.identity.borrow());
+}
+
 /// A node `a` on `store` whose start check outlasts the test (a 3 h ttl,
 /// no object): it writes and reads nothing in the background.
 fn quiet_node(store: &Arc<SlowNodeReads>) -> Arc<Cluster> {

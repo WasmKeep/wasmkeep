@@ -176,6 +176,22 @@ The text under a version's heading is its GitHub release text
   no longer trusted, a `403`, `404` or `409`) are unchanged; after a
   refused handshake, as after a `503`, a try that fails another way
   ends the take `unavailable`.
+- **A stopped node no longer takes its successor for a twin** (#642,
+  ADR 0020, amendment of 2026-12-15). A node stopped cleanly and started
+  again on its data directory could log "another process runs with this
+  node id" about 100 ms later: the stopped runtime's heartbeat reads, still
+  running for a moment after its server ended, found the new process's
+  first write under its id and judged it. The new process was never
+  affected. A runtime whose node lease task has ended (released or lost)
+  now runs no twin check; until then the check is unchanged, during a
+  clean stop's release included.
+- **Tests: the rebalance simulation stops a node for good during the
+  faults** (#348), at a moment of their second half, while the other
+  nodes go on draining, dying and restarting; it was stopped only when the
+  faults ended. ADR 0040 now also says that a socket waiting for its
+  home's take waits up to the take's 10 s whatever `--failover-wait-secs`
+  says, and that nodes started under new ids at least every ten minutes
+  keep the rebalance paused.
 - **NATS: a responder's own `503` is no longer `no-responders`** (#619).
   Only the server's own status (`NATS/1.0 503`, no description, no body,
   no header but `Nats-Subject`) reads as nobody listening, which both

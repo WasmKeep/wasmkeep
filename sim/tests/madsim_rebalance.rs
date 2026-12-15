@@ -26,9 +26,10 @@
 //!    (its drain request gone with it), or two minor versions are live.
 //!    Mutations: the pass shown only the serving peers of its own version;
 //!    the pass blind to stopped nodes (amendment of 2026-11-28). Now and
-//!    then a node stops for good when the faults end: convergence over the
-//!    nodes left, in a bound that includes the away bound, shows that the
-//!    pause ends.
+//!    then a node stops for good at a moment during the faults (the others
+//!    go on draining, dying and restarting around it): convergence over
+//!    the nodes left, in a bound that includes the away bound, shows that
+//!    the pause ends.
 //! 5. Spread classes only: no actor of another class is moved. Mutation:
 //!    the pass fed every held actor.
 //! 7. A cold socket goes home: an actor nobody holds that a socket wakes is
@@ -140,8 +141,9 @@ struct World {
     flights: Vec<Flight>,
     mutation: Mutation,
     violations: Vec<(u8, String)>,
-    /// A node stopped at the end of the faults that never comes back.
+    /// A node that stops for good during the faults, and when.
     gone: Option<usize>,
+    gone_at: u64,
     /// Up to two seconds of lag, per observer and node.
     lag: Vec<Vec<usize>>,
 }
@@ -436,7 +438,24 @@ impl World {
     fn faults(&mut self, rng: &mut Rng) {
         let now = self.now;
         let count = self.nodes.len();
+        // The node that stops for good: a clean stop (its held actors
+        // released) if it serves or drains, or left dead if it died; it
+        // never starts again.
+        if let Some(g) = self.gone
+            && now == self.gone_at
+            && self.nodes[g].seen.state != State::Down
+        {
+            self.nodes[g].seen.state = State::Down;
+            self.nodes[g].seen.since = now;
+            for a in &mut self.actors {
+                if a.holder == Some(g) && !a.dead {
+                    a.holder = None;
+                }
+            }
+        }
+        let gone_now = |n: usize| self.gone == Some(n) && now >= self.gone_at;
         for n in 0..count {
+            let stays_down = gone_now(n);
             let node = &mut self.nodes[n];
             match node.seen.state {
                 State::Draining if now >= node.next_at => {
@@ -444,7 +463,7 @@ impl World {
                     node.seen.since = now;
                     node.next_at = now + 5 + rng.below(15);
                 }
-                State::Down if now >= node.next_at => {
+                State::Down if now >= node.next_at && !stays_down => {
                     // A new process; now and then of the next minor
                     // version, and back to the base one after.
                     node.seen.state = State::Serving;
@@ -597,6 +616,9 @@ fn schedule(seed: u64, mutation: Mutation) -> Vec<(u8, String)> {
             taken_at: None,
         })
         .collect();
+    // Stops for good somewhere in the faults' second half.
+    let gone = rng.chance(30).then_some(count - 1);
+    let gone_at = STABLE_AT / 2 + rng.below(STABLE_AT / 2 - 1);
     let mut w = World {
         now: 0,
         nodes,
@@ -605,7 +627,8 @@ fn schedule(seed: u64, mutation: Mutation) -> Vec<(u8, String)> {
         flights: Vec::new(),
         mutation,
         violations: Vec::new(),
-        gone: rng.chance(30).then_some(count - 1),
+        gone,
+        gone_at,
         lag: vec![vec![0; count]; count],
     };
     w.snapshot();
