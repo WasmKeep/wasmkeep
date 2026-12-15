@@ -524,11 +524,13 @@ one language. The other SDKs keep no pattern tables of their own.
 ([ADR 0047](adr/0047-aggregation-trees-on-the-directory.md)) and the
 sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) keep their
 node classes (leaf, sum, shard, keeper, directory) in Rust or TypeScript.
-From 0.16 the Go SDK also has their callers: `directory` (a map's lookup),
-`aggregate` (adds, reads, setup), the mapped `kv` client and `shard.Admin`
-([Go](kv-and-queues.md#go)). An app in Go deploys the Rust or TypeScript
-classes as internal classes and calls them; their `v1` wire is the same
-from every SDK, and the Go tests read the shared vectors
+From 0.16 the Go and Python SDKs also have their callers: `directory` (a
+map's lookup), `aggregate` (adds, reads, setup), the mapped `kv` client
+(`kv.NewMapped` in Go, `kv.MapClient` in Python) and `shard.Admin`
+([Go](kv-and-queues.md#go), [Python](kv-and-queues.md#python)). An app in
+Go or Python deploys the Rust or TypeScript classes as internal classes and
+calls them; their `v1` wire is the same from every SDK, and both SDKs'
+tests read the shared vectors
 ([`conformance/patterns`](../conformance/patterns/README.md)).
 
 ## What the tiers require

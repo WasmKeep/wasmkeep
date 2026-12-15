@@ -76,6 +76,16 @@ The text under a version's heading is its GitHub release text
   writes to a map split under its writes, and adds to a growing tree,
   against the Rust classes in CI. Example:
   [`examples/go-page-views`](examples/go-page-views).
+- **Python calls aggregation trees and sharded maps** (ADR 0047,
+  ADR 0049). The Python SDK gains the callers of both patterns:
+  `directory` (a map's lookup), `aggregate` (adds with the next-leaf
+  retry, reads, lists, setup, the three routes), the mapped
+  `kv.MapClient` (which follows a shard's refusals and the moved hint) and
+  `shard.Admin` (setup, split, merge, `move_boundary`, status, cancel,
+  `check`, `repair`). The node classes stay Rust or TypeScript. Their
+  tests read the shared vectors; a Python front writes to a map split
+  under its writes, against the Rust classes in CI. Example:
+  [`examples/py-sharded-kv`](examples/py-sharded-kv).
 - **`Admin::move_boundary(lo, at)`** moves the boundary after an entry, a
   split and a merge one after the other; run again, it goes on from the
   keeper's last change. **`Admin::status`** gives each shard's rows and
