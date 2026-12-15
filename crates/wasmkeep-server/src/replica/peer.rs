@@ -912,6 +912,13 @@ impl Peer {
 /// the same bounds as a strict upload; on its landing the backlog drops it
 /// (acknowledging it if nothing did yet) and the witness is told. The
 /// first failure stops it for good.
+///
+/// So a tenure's segments land in order, which the witness store's sweep
+/// rests on (ADR 0046, amendment of 2026-12-12; #621): it drops what a
+/// tenure holds up to its last segment held once the bucket returns that
+/// one. An uploader that could land segment k before an earlier held
+/// segment j (in parallel, or skipping a failure) would let the sweep drop
+/// j's only copy.
 async fn upload(
     shared: Arc<Shared>,
     target: UploadTarget,

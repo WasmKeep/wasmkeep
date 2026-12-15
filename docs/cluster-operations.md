@@ -923,6 +923,10 @@ upload), an actor the store names by a digest, or a bucket that does not
 answer keeps the bytes, judged again a day later
 (`wasmkeep_witness_sweeps_total`). The drain stops listing a tenure the
 sweep emptied. Bytes of apps the node no longer serves are not swept.
+After a sweep the store is no longer a second copy of those segments: a
+restore of the bucket that removes them (an operator's, from an older
+backup) leaves a takeover of that tenure told "behind" until its loss is
+accepted.
 
 **`drained` does not mean the node can be removed.** A drained node
 holds no actor, but tenures held on other nodes may still name it as

@@ -255,7 +255,10 @@ pub trait TailCalls {
     ) -> impl Future<Output = Result<Sealed, Silence>> + Send;
     /// Uploads one segment of the tail to the bucket, under the key its
     /// owner would have used, create-only (an object already there with
-    /// the same bytes is this upload's).
+    /// the same bytes is this upload's). [`resolve`] calls it one segment
+    /// at a time, in order, and stops at the first failure: a tenure's
+    /// segments land in order, which the witness store's sweep rests on
+    /// (#621).
     fn upload(&mut self, append: &Append) -> impl Future<Output = Result<(), String>> + Send;
     /// Tells `tail`'s store the bucket holds its generation up to `at`.
     fn landed(

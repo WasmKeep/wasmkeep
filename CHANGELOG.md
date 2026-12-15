@@ -54,6 +54,11 @@ The text under a version's heading is its GitHub release text
   Each `peer-held` tenure costs one more record write, and acknowledges
   at the bucket until it lands (`wasmkeep_witness_rewrites_total{why="unnamed"}`
   counts one per tenure).
+- **The witness store's sweep no longer drops a tenure on an async
+  worker** (#620, ADR 0046). Dropping a large tenure (a remove and a
+  directory fsync per segment) ran under the store's lock on the async
+  runtime; it now runs on a blocking thread, as every other call of the
+  store does.
 
 ## 0.15.1 (2026-12-15)
 
