@@ -526,6 +526,18 @@ async fn a_sentinel_outside_the_bindings_allow_connection_is_never_asked() {
     let ok = post(&node, "x", "command?b=two", "GET\nk").await;
     assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
     assert_eq!(s1.accepted(), 0, "a sentinel outside the binding was asked");
+
+    // The sentinel inside the list stops answering: that is no answer,
+    // not a refusal, and the primary it named stands through the
+    // background questions.
+    s2.set(|_| "-ERR busy\r\n".into());
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    let ok = post(&node, "x", "command?b=two", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ok = post(&node, "x", "command?b=two", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    assert_eq!(s1.accepted(), 0, "a sentinel outside the binding was asked");
 }
 
 /// A server that is not the primary is not kept: `ROLE` at the handshake,

@@ -1412,7 +1412,11 @@ the check is on the address before the socket opens, a server outside
 the list never receives a byte: no TLS handshake, no `AUTH`, no
 `CONNECT`, no startup message. A deploy that changes the list builds a
 new pool, so no connection, known primary or checked cluster node of the
-old list is reused.
+old list is reused. The list applies to whichever URL the binding has
+(the sealed secret, a node's own `--connection` value, a `[dev]
+connections` file), and is distinct from the node file's per-app
+`allow-connection`, which widens a node's policy for an app; the
+binding's key can only narrow it.
 
 **What a refused call answers.** `not-allowed`, naming the binding and
 the key, never the address: `connection cache: a sentinel named a
@@ -1424,7 +1428,14 @@ the network, and it happens before any socket opens, so it tells the
 guest nothing about which addresses answer. The operator's log and
 `wasmkeep_connect_connects_total` count it as `refused`, with the hint
 that the binding's `allow-connection` refused it. It is not a server's
-failure: the binding's breaker does not count it.
+failure: the binding's breaker does not count it, and a call inside the
+connect backoff that follows answers the same `not-allowed`. A URL host
+outside the list beside one inside it that is down is an outage
+(`unavailable`), not a refusal: the refusal is answered only when every
+host tried was outside the list. A Sentinel outside the list is skipped;
+the call is refused for it only when every Sentinel of the URL is
+outside, so a known primary stands while an in-list Sentinel is briefly
+silent.
 
 **The manifest line.** `allow-connection=<a>,<b>` after the mode (and
 `master`) and before `pool-total`, only when set, so a line without it

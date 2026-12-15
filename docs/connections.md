@@ -109,6 +109,14 @@ allow-connection = ["10.0.1.0/24", "10.0.2.7:26379"]
   `allow-connection`, never the address; the node logs the refusal as
   `refused` (`wasmkeep_connect_connects_total`).
 
+- It applies to whatever URL the binding has: the app's secret, a node's
+  own `--connection` value, and the `[dev] connections` file of
+  `wasmkeep dev`. A list written for production refuses a development
+  database outside it, such as one on `127.0.0.1`.
+- It is not the node file's per-app `allow-connection`, which opens
+  ranges to every binding of an app on that node. The project file's key
+  can only narrow what the node opens.
+
 Use it when the node's ranges are wider than one binding needs: a
 Sentinel that is compromised or misconfigured can then name only a
 server of the binding's own list. A deploy with `allow-connection` needs

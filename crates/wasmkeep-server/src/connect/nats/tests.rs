@@ -1076,21 +1076,24 @@ async fn a_server_outside_the_bindings_allow_connection_never_gets_its_credentia
     ]));
     run(&c, publish("orders", false)).await.unwrap();
     assert!(!inside.seen.lock().unwrap().is_empty());
-    let far = tokio::time::Instant::now() + Duration::from_secs(10);
-    let e = c
-        .call(
-            "c",
-            far,
-            "far",
-            Work::Nats(publish("orders", false)),
-            Some(2_000),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&e, Failure::NotAllowed(t) if t.contains("connection far") && t.contains("allow-connection")),
-        "{e:?}"
-    );
+    // Twice: the second inside the connect backoff answers the same.
+    for _ in 0..2 {
+        let far = tokio::time::Instant::now() + Duration::from_secs(10);
+        let e = c
+            .call(
+                "c",
+                far,
+                "far",
+                Work::Nats(publish("orders", false)),
+                Some(2_000),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, Failure::NotAllowed(t) if t.contains("connection far") && t.contains("allow-connection")),
+            "{e:?}"
+        );
+    }
     assert!(
         outside.seen.lock().unwrap().is_empty(),
         "a server outside the binding was sent something"

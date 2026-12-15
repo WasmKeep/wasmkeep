@@ -2338,8 +2338,41 @@ async fn a_host_outside_the_bindings_allow_connection_never_gets_its_password() 
         "{text}"
     );
     assert!(!text.contains(&outside.addr.port().to_string()), "{text}");
+    // The next call, inside the connect backoff, answers the same.
+    let again = c.call("c", far(), "far", select(), None).await.unwrap_err();
+    assert_eq!(again, e);
     assert_eq!(outside.seen.accepted.load(Ordering::SeqCst), 0);
     assert_eq!(outside.seen.passwords.load(Ordering::SeqCst), 0);
+}
+
+/// #627: a host outside the binding's `allow-connection` beside one inside
+/// it that is down is an outage, not a refusal: the call answers
+/// `unavailable` as any failed connect does.
+#[tokio::test]
+async fn a_host_outside_the_list_beside_one_that_is_down_is_an_outage() {
+    let outside = server(Mode::Answer).await;
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let down = closed.local_addr().unwrap();
+    drop(closed);
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opening(&[outside.addr, down]),
+        BTreeMap::from([("main".to_owned(), url_of(&[outside.addr, down]))]),
+    );
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        Connection {
+            allow_connection: vec![only(down)],
+            ..binding(2, &["c"])
+        },
+    )]));
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+    assert_eq!(outside.seen.accepted.load(Ordering::SeqCst), 0);
 }
 
 /// #627: a deploy that narrows a binding builds a new pool under the new

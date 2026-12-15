@@ -269,7 +269,7 @@ impl Primary {
             return Asked::Busy;
         };
         let mut outside: Option<Outside> = None;
-        let mut sentinels_outside = false;
+        let mut sentinels_outside = 0usize;
         for (i, sentinel) in self.sentinels.iter().enumerate() {
             let now = Instant::now();
             if now >= end {
@@ -285,7 +285,7 @@ impl Primary {
             {
                 Ok((tcp, _)) => tcp,
                 Err(ConnectFailure::OutsideBinding) => {
-                    sentinels_outside = true;
+                    sentinels_outside += 1;
                     continue;
                 }
                 Err(_) => continue,
@@ -305,7 +305,9 @@ impl Primary {
         }
         match outside {
             Some(why) => Asked::Outside(why),
-            None if sentinels_outside => Asked::Outside(Outside::Sentinels),
+            None if sentinels_outside > 0 && sentinels_outside == self.sentinels.len() => {
+                Asked::Outside(Outside::Sentinels)
+            }
             None => Asked::Nothing,
         }
     }

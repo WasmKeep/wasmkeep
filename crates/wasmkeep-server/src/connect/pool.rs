@@ -1457,8 +1457,12 @@ async fn open(policy: &ConnectPolicy, pool: &Pool, to_try: &[Endpoint]) -> Resul
         .map_or(CONNECT_TIMEOUT, |s| Duration::from_secs(s.min(60)));
     let deadline = Instant::now() + own;
     // The cause logged and counted: the first that says more than
-    // `failed` (a refusal by the policy, TLS, authentication).
+    // `failed` (a refusal by the policy, TLS, authentication). A host the
+    // binding's own `allow-connection` refused is the cause only when
+    // every host tried was (#627): one outside the list beside one that is
+    // down is an outage, not a refusal.
     let mut cause: Option<ConnectFailure> = None;
+    let mut outside = 0usize;
     for (i, at) in to_try.iter().enumerate() {
         let now = Instant::now();
         if now >= deadline {
@@ -1476,9 +1480,16 @@ async fn open(policy: &ConnectPolicy, pool: &Pool, to_try: &[Endpoint]) -> Resul
             Ok(_) => ConnectFailure::Failed,
             Err(why) => why,
         };
+        if why == ConnectFailure::OutsideBinding {
+            outside += 1;
+            continue;
+        }
         if cause.is_none_or(|c| c == ConnectFailure::Failed) {
             cause = Some(why);
         }
+    }
+    if outside > 0 && outside == to_try.len() {
+        return Err(OpenError::Failed(ConnectFailure::OutsideBinding));
     }
     Err(OpenError::Failed(cause.unwrap_or(ConnectFailure::Failed)))
 }
@@ -2396,6 +2407,15 @@ impl Pool {
                     if blocked && (slots.open < cap || !state.idle.is_empty()) {
                         drop(slots);
                         queue.leave(&mut state);
+                        // During the backoff after a refusal by the
+                        // binding's own `allow-connection`, the same
+                        // answer as the refusal (#627).
+                        if state.logged == Some(ConnectFailure::OutsideBinding) {
+                            return Err(Failure::NotAllowed(outside_binding(
+                                &self.binding,
+                                "its URL names a server",
+                            )));
+                        }
                         return Err(Failure::Unavailable(CONNECT_FAILED.into()));
                     }
                     if slots.open >= cap && !state.idle.is_empty() {
