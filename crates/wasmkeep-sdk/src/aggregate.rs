@@ -376,8 +376,9 @@ fn outcome(
                     "aggregate answered {status}: {}",
                     String::from_utf8_lossy(&body)
                 ))),
-                // 429: the queue of a leaf on another node was full.
-                status == 429,
+                // 429: the queue of a leaf on another node was full; never
+                // when the host says the outcome is unknown.
+                status == 429 && !unknown,
             ),
         },
     }

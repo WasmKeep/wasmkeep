@@ -24,6 +24,7 @@ error|status:409|conflict|-
 error|status:503|full|next
 error|status:503+unknown|call|-
 error|status:429|call|next
+error|status:429+unknown|call|-
 error|status:500|call|-
 error|status:404|call|-
 error|call:failed:callee overloaded|call|next

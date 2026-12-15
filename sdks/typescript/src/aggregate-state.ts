@@ -332,8 +332,9 @@ export function outcome(address: string, result: { reply: { status: number; body
         case 400: return { error: new AggregateError("invalid", "invalid aggregation request or reply"), next: false };
         case 403: return { error: new AggregateError("forbidden"), next: false };
         case 409: return { error: new AggregateError("conflict"), next: false };
-        // 429: the queue of a leaf on another node was full.
-        default: return { error: new AggregateError("call", `aggregate answered ${status}: ${new TextDecoder().decode(body)}`), next: status === 429 };
+        // 429: the queue of a leaf on another node was full; never when the
+        // host says the outcome is unknown.
+        default: return { error: new AggregateError("call", `aggregate answered ${status}: ${new TextDecoder().decode(body)}`), next: status === 429 && !unknown };
     }
 }
 export function decodeAck(body: Uint8Array): Ack {
