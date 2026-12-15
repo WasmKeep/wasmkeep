@@ -145,8 +145,11 @@ The text under a version's heading is its GitHub release text
   continuously (about 70 a second per node in a test cluster, with
   nothing moving). Such a call now waits for its primary's connection,
   and closes another primary's idle one only when its primary has none,
-  when that connection has been idle 250 ms, or after waiting 500 ms
-  itself. The bound per node is unchanged.
+  when that connection has been idle 250 ms, or, after waiting 500 ms
+  itself, when that primary keeps another connection. In a test of 360
+  calls over three primaries on `pool = 4`, 214 to 247 connections were
+  opened before, at most 4 beyond the first three now (8 to 10 with the
+  pool saturated by slow calls). The bound per node is unchanged.
 - **Closing an app's connectors ends the transactions they lent** (#631).
   When an app is deleted, or the node stops, a PostgreSQL transaction
   across calls still open is rolled back at once (a statement running in

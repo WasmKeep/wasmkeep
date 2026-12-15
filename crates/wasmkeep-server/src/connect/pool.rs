@@ -50,8 +50,8 @@
 //! connection policy. With the pool full, a call whose endpoint has no idle
 //! connection waits for one of its own in use ([`Busy`]) rather than close
 //! another endpoint's idle one, unless that one sat idle [`EVICT_IDLE`] or
-//! the call waited [`PATIENCE`] (#662); an endpoint with no connection at
-//! all gets one at once.
+//! the call waited [`PATIENCE`] and its endpoint keeps another (#662); an
+//! endpoint with no connection at all gets one at once.
 //!
 //! When the app's connectors close ([`AppConnectors::close_all`]: its
 //! tombstone, the service stopping), the transactions across calls the
@@ -96,9 +96,10 @@ pub(super) const IDLE_CLOSE: Duration = Duration::from_secs(60);
 /// closes it to open one for this call (#662).
 const EVICT_IDLE: Duration = Duration::from_millis(250);
 /// How long a call waits for its own endpoint's connection in use, the
-/// pool full, while another endpoint's connection sits idle: past it, it
-/// closes that one for its own, so no call waits out [`MAX_WAIT`] beside
-/// an idle connection (#662).
+/// pool full, while another endpoint's connection sits idle (half its wait,
+/// if shorter): past it, it closes that one for its own if its endpoint
+/// keeps another, so no call waits out its wait beside a spare idle
+/// connection (#662).
 const PATIENCE: Duration = Duration::from_millis(500);
 /// The request cap: SQL and parameters (ADR 0032, section 8).
 pub(super) const MAX_REQUEST: usize = 4 * 1024 * 1024;
@@ -2269,8 +2270,10 @@ impl Pool {
             queued: false,
         };
         // Past this, the call no longer waits for its own endpoint's
-        // connection while another's sits idle (#662).
-        let patient_until = Instant::now() + PATIENCE;
+        // connection while another's sits idle (#662): [`PATIENCE`], or
+        // half its wait if shorter, so a short one is not spent waiting.
+        let now = Instant::now();
+        let patient_until = now + PATIENCE.min(until.saturating_duration_since(now) / 2);
         loop {
             let notified = self.slots.changed.notified();
             tokio::pin!(notified);
@@ -2396,12 +2399,14 @@ impl Pool {
     }
 
     /// Which idle connection a call for `to` closes to make room, the pool
-    /// full and none of them serving it: while `to` has a connection in use
-    /// or being opened and the call is not past `patient_until` ([`PATIENCE`]), only one
-    /// idle for at least [`EVICT_IDLE`] (else `Err` with when the call
-    /// looks again: the first one past it, or `patient_until`); of those,
-    /// the oldest whose endpoint keeps another connection, else the oldest.
-    /// Run under the pool's lock.
+    /// full and none of them serving it. Any, when `to` has no connection
+    /// in use or being opened (it must get one). Else one idle for at
+    /// least [`EVICT_IDLE`], or, once the call is past `patient_until`
+    /// ([`PATIENCE`]), one whose endpoint keeps another connection: an
+    /// endpoint's last connection still in demand is never taken for
+    /// another's. Of those, the oldest whose endpoint keeps another, else
+    /// the oldest; none: `Err` with when the call looks again. Run under
+    /// the pool's lock.
     fn victim(
         &self,
         idle: &[Conn],
@@ -2409,12 +2414,17 @@ impl Pool {
         patient_until: Instant,
     ) -> Result<usize, Instant> {
         let busy = lock(&self.busy_at);
-        let waits = Instant::now() < patient_until && to.is_some_and(|at| busy.contains_key(at));
+        let waits = to.is_some_and(|at| busy.contains_key(at));
+        let impatient = Instant::now() >= patient_until;
         let held = |at: &Endpoint| {
             busy.get(at).copied().unwrap_or(0) + idle.iter().filter(|c| &c.at == at).count()
         };
         let candidates: Vec<usize> = (0..idle.len())
-            .filter(|&i| !waits || idle[i].idle_since().elapsed() >= EVICT_IDLE)
+            .filter(|&i| {
+                !waits
+                    || idle[i].idle_since().elapsed() >= EVICT_IDLE
+                    || (impatient && held(&idle[i].at) > 1)
+            })
             .collect();
         let oldest =
             |among: &mut dyn Iterator<Item = usize>| among.min_by_key(|&i| idle[i].idle_since());
@@ -2426,11 +2436,15 @@ impl Pool {
         );
         match spare.or_else(|| oldest(&mut candidates.iter().copied())) {
             Some(i) => Ok(i),
-            None => Err(idle
-                .iter()
-                .map(|c| c.idle_since() + EVICT_IDLE)
-                .min()
-                .map_or(patient_until, |at| at.min(patient_until))),
+            None => {
+                let aged = idle.iter().map(|c| c.idle_since() + EVICT_IDLE).min();
+                let next = if impatient {
+                    aged
+                } else {
+                    Some(aged.map_or(patient_until, |at| at.min(patient_until)))
+                };
+                Err(next.unwrap_or_else(Instant::now))
+            }
         }
     }
 

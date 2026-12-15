@@ -249,13 +249,16 @@ another is refused at the call. Then:
   reaches, it waits for a connection of its own primary that is in use,
   rather than close another primary's idle one. Another primary's idle
   connection is closed to open one for it only when its primary has
-  none, when that idle connection has served nothing for 250 ms, or when
-  the call has waited 500 ms: so steady calls over every primary keep
-  their connections, and a shift of the calls from one primary to
-  another moves connections over in a fraction of a second. Size `pool`
-  no lower than the number of primaries (each needs one), and at least
-  to the calls a node runs at once on the binding for those calls not to
-  wait.
+  none, when that idle connection has served nothing for 250 ms, or,
+  once the call has waited 500 ms (half its wait if shorter), when that
+  primary keeps another connection. So steady calls over every primary
+  keep their connections, and a shift of the calls from one primary to
+  another moves connections over in a fraction of a second. A pool
+  smaller than the calls in flight still moves a spare connection
+  between primaries now and then (a few a second at most, where it
+  reopened one per call before). Size `pool` no lower than the number of
+  primaries (each needs one), and at least to the calls a node runs at
+  once on the binding for those calls not to wait.
 
 Every node the cluster names (in its shards' answer or in a redirect) is
 checked against the [connection policy](#where-a-connection-may-go)

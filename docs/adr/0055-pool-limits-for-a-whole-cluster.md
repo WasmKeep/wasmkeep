@@ -636,9 +636,9 @@ its build questions and what the build found.
   or without a total (ADR 0032, amendment of 2026-12-15). Section 9's
   sentence "Without a total a rotation still overlaps" no longer holds:
   since `0.16` a rotation never overlaps past `pool`.
-- The node's per-binding limit is the built-in 32. ADR 0032 names a flag,
-  `--max-connections-per-binding`, that does not exist (#674), so where
-  this record names that flag, read "the node's per-binding limit".
+- The node's per-binding limit is the built-in 32, not a flag: no
+  `--max-connections-per-binding` exists (#674), and this record names
+  none.
 - **A lapsed lease** sets every binding with a total to a bound of 0 and
   closes its idle connections at once. The actors' events are stopped with
   the lease, which ends their calls. A front call in flight is not

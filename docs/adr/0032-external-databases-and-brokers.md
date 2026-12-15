@@ -1334,9 +1334,11 @@ Built in `0.16`.
   endpoint (a cluster's primary) has no idle connection waits for one of
   its own in use instead of closing another endpoint's idle connection
   for a new one. It closes one only when its endpoint has none (in use or
-  opening), when that idle connection has served nothing for 250 ms, or
-  once the call has waited 500 ms. Steady calls over every primary no
-  longer reopen connections; the bound is unchanged.
+  opening), when that idle connection has served nothing for 250 ms, or,
+  once the call has waited 500 ms (half its wait if shorter), when that
+  connection's endpoint keeps another. Steady calls over every primary
+  keep their connections; a pool smaller than the calls in flight still
+  moves a spare connection now and then. The bound is unchanged.
 - **The breaker's probe (#637)** is not held back by the connect backoff
   of section 7: the breaker lets one call through at a time already, and
   its pause is the wait. The two schedules stay separate; the backoff

@@ -3938,3 +3938,40 @@ async fn an_idle_connection_left_unused_gives_way_to_a_busy_endpoint() {
     .await;
     assert_eq!(busy.await.unwrap().unwrap_err(), Failure::Timeout);
 }
+
+/// #662: a call with a short wait waits for its own endpoint's
+/// connection at most half of it, then takes a spare idle connection of
+/// another endpoint (one whose endpoint keeps another), however fresh.
+#[tokio::test]
+async fn a_short_call_waits_half_its_time_then_takes_a_spare_connection() {
+    let (a, b) = (server(Mode::Stall).await, server(Mode::Answer).await);
+    let loopback = || ConnectPolicy::allowing(vec!["127.0.0.1/32".parse().unwrap()]);
+    let c = Arc::new(connectors_for(loopback(), &plain_url(a.addr), 3).steering(by_port));
+    let (pa, pb) = (a.addr.port(), b.addr.port());
+    let busy = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.call("c", far(), "main", to(pa), Some(3_000)).await })
+    };
+    eventually("a's first connection in use", || {
+        a.seen.accepted.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // Two connections to `b`, idle just now.
+    let (one, two) = tokio::join!(
+        c.call("c", far(), "main", to(pb), None),
+        c.call("c", far(), "main", to(pb), None)
+    );
+    one.unwrap();
+    two.unwrap();
+    assert_eq!(b.seen.accepted.load(Ordering::SeqCst), 2);
+    // 200 ms: `b`'s spare goes after 100 ms, and the call is sent (and
+    // times out on the stalled server) rather than answering `pool busy`.
+    assert_eq!(
+        c.call("c", far(), "main", to(pa), Some(200))
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+    assert_eq!(a.seen.accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(busy.await.unwrap().unwrap_err(), Failure::Timeout);
+}
