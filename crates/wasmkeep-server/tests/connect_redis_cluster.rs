@@ -909,6 +909,87 @@ fn shards(of: &[(u16, u16, SocketAddr)]) -> String {
     out
 }
 
+/// A scripted node whose binding user may (`open`) or may not run
+/// `MIGRATE` and `CLUSTER MEET`, in a cluster of `map`: every command it
+/// reads goes to `seen`.
+async fn acl_node(
+    open: bool,
+    map: Arc<OnceLock<[SocketAddr; 2]>>,
+    seen: Arc<Mutex<Vec<String>>>,
+) -> SocketAddr {
+    scripted(move |cmd| {
+        let [a, b] = *map.get().unwrap();
+        let upper: Vec<String> = cmd.iter().map(|w| w.to_ascii_uppercase()).collect();
+        seen.lock().unwrap().push(upper.join(" "));
+        match upper.first().map(String::as_str) {
+            Some("PING") => "+PONG\r\n".into(),
+            Some("CLUSTER") if upper.get(1).map(String::as_str) == Some("SHARDS") => {
+                shards(&[(0, 8191, a), (8192, 16383, b)])
+            }
+            Some("MIGRATE") if open => "-NOKEY\r\n".into(),
+            Some("MIGRATE") => {
+                "-NOPERM User u has no permissions to run the 'migrate' command\r\n".into()
+            }
+            Some("CLUSTER") if open => "-ERR Port number is out of range\r\n".into(),
+            Some("CLUSTER") => {
+                "-NOPERM User u has no permissions to run the 'cluster|meet' command\r\n".into()
+            }
+            Some("EVAL") => ":1\r\n".into(),
+            _ => "+OK\r\n".into(),
+        }
+    })
+    .await
+    .0
+}
+
+/// #604: a pipeline over two primaries whose script goes to a node where
+/// the binding user may run `MIGRATE` or `CLUSTER MEET` is refused whole,
+/// `not-allowed`, before any part is sent: the `SET` for the other node
+/// never reaches it. With both nodes closed, it runs. `bar` hashes to slot
+/// 5061 (`a`'s), `foo` to 12182 (`b`'s).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_pipeline_with_a_script_for_an_open_node_sends_nothing() {
+    for b_open in [true, false] {
+        let map = Arc::new(OnceLock::<[SocketAddr; 2]>::new());
+        let (seen_a, seen_b) = (Arc::default(), Arc::default());
+        let a = acl_node(false, Arc::clone(&map), Arc::clone(&seen_a)).await;
+        let b = acl_node(b_open, Arc::clone(&map), Arc::clone(&seen_b)).await;
+        map.set([a, b]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let node = start(
+            dir.path(),
+            &[("cache", format!("redis://{a}"), Some(RedisMode::Cluster))],
+            &["127.0.0.0/8"],
+        )
+        .await;
+        // The map loads with the first connection: a call before it.
+        post(&node, "x", "command", "GET\nbar").await;
+        let body = lines(&[
+            words(&["SET", "bar", "v"]),
+            words(&["EVAL", "return 1", "1", "foo"]),
+        ]);
+        let answer = post(&node, "x", "pipeline", &body).await;
+        let sets = |seen: &Mutex<Vec<String>>| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.starts_with("SET ") || c.starts_with("EVAL "))
+                .count()
+        };
+        if b_open {
+            assert!(
+                answer.contains("NotAllowed") && answer.contains("-migrate"),
+                "{answer}"
+            );
+            assert_eq!(sets(&seen_a), 0, "the SET for a was sent");
+            assert_eq!(sets(&seen_b), 0, "the script was sent");
+        } else {
+            assert!(!answer.contains("NotAllowed"), "{answer}");
+            assert_eq!((sets(&seen_a), sets(&seen_b)), (1, 1), "{answer}");
+        }
+    }
+}
+
 /// Every node a server names is checked before it is dialled: a cluster
 /// whose node `a` (allowed) lists node `b` (not allowed). `bar` hashes to
 /// slot 5061 (`a`'s), `foo` to 12182 (`b`'s), `{bar}2` to `bar`'s.

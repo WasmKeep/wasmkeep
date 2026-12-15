@@ -938,6 +938,7 @@ impl AppConnectors {
                 url: &pool.url,
                 caps: (connection.max_rows, connection.max_bytes),
                 end,
+                binding,
             };
             let answer = redis::cluster::run(call, work, |w, caps| {
                 self.piece(
