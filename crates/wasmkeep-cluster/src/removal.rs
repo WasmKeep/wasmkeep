@@ -7,8 +7,10 @@
 //!   wrote. It ends the hold: no node writes over a mark except to finish
 //!   it ([`finish`]), so it keeps every acquirer off while history goes.
 //! - The **ended index** (`ended/<class>/<record>/<generation>`, an empty
-//!   object, [`ended_key`]): a hint written after the release of an
-//!   ended-shaped hold landed. Nothing is removed because it exists.
+//!   object, [`ended_key`]; for a record segment shortened with a hash,
+//!   the name in its body, [`entry_body`]): a hint written after the
+//!   release of an ended-shaped hold landed. Nothing is removed because
+//!   it exists.
 //! - [`remove`]: steps 3 to 7 of a removal, run by a holder at generation
 //!   *G* that judged the actor ended: the app's generation floor raised to
 //!   *G* ([`raise_floor`]), the mark, the history's deletes (only keys at
@@ -20,7 +22,8 @@
 //! Every request of [`remove`] and [`finish`] is fenced: `may_send` is
 //! asked before each one (the caller's node lease valid, the app neither
 //! deleted nor restoring, before a deadline taken before the lease's end),
-//! and the mark's delete is never sent once `give_up` ended (a timer of
+//! each is bounded by the caller's `attempt` (#612), and the mark's
+//! delete is never sent once `give_up` ended (a timer of
 //! [`forget_delete_bound_ms`] made before the mark's write, or before the
 //! claim). A store's DELETE takes no condition (`object_store` 0.14.2):
 //! what is left is a delete already sent that the network holds past that
@@ -177,6 +180,29 @@ pub fn ended_key(root: &StateRoot, class: &str, record: &str, generation: u64) -
     format!("{}{generation:020}", ended_actor(root, class, record))
 }
 
+/// The first line of an entry's body, when it has one (#610).
+pub const ENTRY_HEADER: &str = "wasmkeep-ended 1";
+
+/// The body of an entry whose record's key segment cannot be told back
+/// into the actor's name (a long name shortened with a hash): the header
+/// line, then the name, to the end of the body. Every other entry is
+/// empty, as 0.15 writes them. A reader of 0.15 lists entries by key and
+/// never reads a body.
+pub fn entry_body(name: &str) -> Vec<u8> {
+    format!("{ENTRY_HEADER}\n{name}").into_bytes()
+}
+
+/// The actor's name an entry's body carries ([`entry_body`]), if it is
+/// one: `None` for an empty body or anything else. A hint: the reader
+/// checks that the name gives the entry's record segment before using it.
+pub fn entry_name(body: &[u8]) -> Option<&str> {
+    let name = std::str::from_utf8(body)
+        .ok()?
+        .strip_prefix(ENTRY_HEADER)?
+        .strip_prefix('\n')?;
+    (!name.is_empty()).then_some(name)
+}
+
 /// An entry's record segment and generation, from its key relative to
 /// its class folder (`<record>/<generation>`); `None` for anything else.
 pub fn parse_entry(rest: &str) -> Option<(&str, u64)> {
@@ -298,15 +324,20 @@ pub struct Keys {
 ///
 /// # Errors
 /// [`RemovalError::Floor`], or [`RemovalError::Fenced`].
-pub async fn raise_floor<S: Store>(
+pub async fn raise_floor<S: Store, F: std::future::Future<Output = ()>>(
     store: &S,
     key: &str,
     g: u64,
     may_send: &impl Fn() -> bool,
+    attempt: &impl Fn() -> F,
 ) -> Result<(), RemovalError> {
     let floor = |e: FloorError| RemovalError::Floor(e.to_string());
+    let no_answer = || RemovalError::Floor("no answer from the bucket in time".to_owned());
     for _ in 0..8 {
-        let (found, version) = generation_floor::read(store, key).await.map_err(floor)?;
+        let (found, version) = bounded(generation_floor::read(store, key), attempt())
+            .await
+            .ok_or_else(no_answer)?
+            .map_err(floor)?;
         let Some(version) = version else {
             return Err(RemovalError::Floor(format!(
                 "the app's generation floor `{key}` is absent"
@@ -322,10 +353,11 @@ pub async fn raise_floor<S: Store>(
             generation: g,
             markers: found.markers,
         };
-        match store.replace(key, to.encode(), &version).await {
-            Ok(_) => return Ok(()),
-            Err(BucketError::Conflict) => {}
-            Err(e) => return Err(RemovalError::Floor(e.to_string())),
+        match bounded(store.replace(key, to.encode(), &version), attempt()).await {
+            Some(Ok(_)) => return Ok(()),
+            Some(Err(BucketError::Conflict)) => {}
+            Some(Err(e)) => return Err(RemovalError::Floor(e.to_string())),
+            None => return Err(no_answer()),
         }
     }
     Err(RemovalError::Floor(
@@ -351,6 +383,16 @@ async fn before<T>(
     .await
 }
 
+/// `work`'s output, or `None` once `timer` (one request's bound, made for
+/// it: the caller's lease attempt, #612) ended first.
+async fn bounded<T>(
+    work: impl std::future::Future<Output = T>,
+    timer: impl std::future::Future<Output = ()>,
+) -> Option<T> {
+    let timer = std::pin::pin!(timer);
+    before(work, timer).await
+}
+
 /// One removal, steps 3 to 7 (ADR 0054, section 4), by the holder at
 /// generation `g` of the record at `keys.record`, written at `held`
 /// (the version its acquisition wrote), whose restore judged the actor
@@ -371,7 +413,7 @@ async fn before<T>(
 /// Fenced before the mark, the floor, or the bucket: nothing of the
 /// history deleted. After the mark, a stop is [`Removed::Unfinished`].
 #[allow(clippy::too_many_arguments)]
-pub async fn remove<S: Store, C: Clock>(
+pub async fn remove<S: Store, C: Clock, F: std::future::Future<Output = ()>>(
     store: &S,
     clock: &C,
     keys: &Keys,
@@ -380,6 +422,7 @@ pub async fn remove<S: Store, C: Clock>(
     history: &[String],
     may_send: impl Fn() -> bool,
     give_up: impl std::future::Future<Output = ()>,
+    attempt: impl Fn() -> F,
     #[cfg(madsim)] fault: Fault,
 ) -> Result<Removed, RemovalError> {
     #[cfg(madsim)]
@@ -401,7 +444,7 @@ pub async fn remove<S: Store, C: Clock>(
         if !may_send() {
             return Err(RemovalError::Fenced);
         }
-        raise_floor(store, &keys.floor, g, &may_send).await?;
+        raise_floor(store, &keys.floor, g, &may_send, &attempt).await?;
     }
     if !may_send() {
         return Err(RemovalError::Fenced);
@@ -410,28 +453,47 @@ pub async fn remove<S: Store, C: Clock>(
         generation: g,
         at_ms: clock.now_ms(),
     };
-    match store.replace(&keys.record, mark.encode(), held).await {
-        Ok(_) => {}
-        Err(BucketError::Conflict) => return Ok(Removed::Changed),
-        Err(e) => return Err(e.into()),
+    // No answer in time: a write without an answer, which the caller's
+    // release then finds (a mark that landed is finished once stale).
+    match bounded(store.replace(&keys.record, mark.encode(), held), attempt()).await {
+        Some(Ok(_)) => {}
+        Some(Err(BucketError::Conflict)) => return Ok(Removed::Changed),
+        Some(Err(e)) => return Err(e.into()),
+        None => {
+            return Err(RemovalError::Bucket(
+                "no answer to the mark's write in time".to_owned(),
+            ));
+        }
     }
-    let done = finish_after_mark(store, keys, g, history, &may_send, give_up.as_mut()).await;
+    let done = finish_after_mark(
+        store,
+        keys,
+        g,
+        history,
+        &may_send,
+        give_up.as_mut(),
+        &attempt,
+    )
+    .await;
     // A broken variant raises the floor only once its mark is gone.
     if !floor_first && done == Removed::Done {
-        let _ = raise_floor(store, &keys.floor, g, &may_send).await;
+        let _ = raise_floor(store, &keys.floor, g, &may_send, &attempt).await;
     }
     Ok(done)
 }
 
 /// Steps 5 to 7, after the mark (or its claim): the history's deletes,
-/// the mark's delete before `give_up`, the entries.
-async fn finish_after_mark<S: Store>(
+/// the mark's delete before `give_up`, the entries, each request also
+/// within `attempt`. A request with no answer leaves the mark for a
+/// finisher; the mark's delete is never sent twice.
+async fn finish_after_mark<S: Store, F: std::future::Future<Output = ()>>(
     store: &S,
     keys: &Keys,
     g: u64,
     history: &[String],
     may_send: &impl Fn() -> bool,
     mut give_up: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
+    attempt: &impl Fn() -> F,
 ) -> Removed {
     for key in removable(history, g).0 {
         if !may_send() {
@@ -439,8 +501,8 @@ async fn finish_after_mark<S: Store>(
         }
         let key = format!("{}{key}", keys.history);
         if !matches!(
-            before(store.delete(&key), give_up.as_mut()).await,
-            Some(Ok(()))
+            before(bounded(store.delete(&key), attempt()), give_up.as_mut()).await,
+            Some(Some(Ok(())))
         ) {
             return Removed::Unfinished;
         }
@@ -449,23 +511,33 @@ async fn finish_after_mark<S: Store>(
         return Removed::Unfinished;
     }
     if !matches!(
-        before(store.delete(&keys.record), give_up.as_mut()).await,
-        Some(Ok(()))
+        before(
+            bounded(store.delete(&keys.record), attempt()),
+            give_up.as_mut()
+        )
+        .await,
+        Some(Some(Ok(())))
     ) {
         return Removed::Unfinished;
     }
     // The entries: a hint, past the mark's own life. One left is cleared
     // by the next pass that finds the record absent or changed.
     if may_send() {
-        delete_entries(store, &keys.ended, g).await;
+        delete_entries(store, &keys.ended, g, attempt).await;
     }
     Removed::Done
 }
 
 /// Deletes the entries under `folder` (an actor's ended folder) of a
-/// generation at or below `g`; a failure leaves them for the pass.
-pub async fn delete_entries<S: Store>(store: &S, folder: &str, g: u64) {
-    let Ok(listed) = store.list(folder).await else {
+/// generation at or below `g`, each request within `attempt`; a failure
+/// leaves them for the pass.
+pub async fn delete_entries<S: Store, F: std::future::Future<Output = ()>>(
+    store: &S,
+    folder: &str,
+    g: u64,
+    attempt: &impl Fn() -> F,
+) {
+    let Some(Ok(listed)) = bounded(store.list(folder), attempt()).await else {
         return;
     };
     for meta in listed {
@@ -479,7 +551,12 @@ pub async fn delete_entries<S: Store>(store: &S, folder: &str, g: u64) {
         else {
             continue;
         };
-        if generation <= g && store.delete(&meta.key).await.is_err() {
+        if generation <= g
+            && !matches!(
+                bounded(store.delete(&meta.key), attempt()).await,
+                Some(Ok(()))
+            )
+        {
             return;
         }
     }
@@ -496,7 +573,7 @@ pub async fn delete_entries<S: Store>(store: &S, folder: &str, g: u64) {
 /// # Errors
 /// Fenced before the claim, or the bucket did not answer the claim.
 #[allow(clippy::too_many_arguments)]
-pub async fn finish<S: Store, C: Clock>(
+pub async fn finish<S: Store, C: Clock, F: std::future::Future<Output = ()>>(
     store: &S,
     clock: &C,
     config: &LeaseConfig,
@@ -505,6 +582,7 @@ pub async fn finish<S: Store, C: Clock>(
     version: &Version,
     may_send: impl Fn() -> bool,
     give_up: impl std::future::Future<Output = ()>,
+    attempt: impl Fn() -> F,
     #[cfg(madsim)] fault: Fault,
 ) -> Result<Removed, RemovalError> {
     let mut give_up = std::pin::pin!(give_up);
@@ -524,35 +602,50 @@ pub async fn finish<S: Store, C: Clock>(
             at_ms: clock.now_ms(),
         };
         match before(
-            store.replace(&keys.record, claimed.encode(), version),
+            bounded(
+                store.replace(&keys.record, claimed.encode(), version),
+                attempt(),
+            ),
             give_up.as_mut(),
         )
         .await
         {
-            Some(Ok(_)) => {}
-            Some(Err(BucketError::Conflict)) => return Ok(Removed::Changed),
-            Some(Err(e)) => return Err(e.into()),
-            None => return Ok(Removed::Unfinished),
+            Some(Some(Ok(_))) => {}
+            Some(Some(Err(BucketError::Conflict))) => return Ok(Removed::Changed),
+            Some(Some(Err(e))) => return Err(e.into()),
+            None | Some(None) => return Ok(Removed::Unfinished),
         }
     }
     let g = read.generation;
     if !may_send() {
         return Ok(Removed::Unfinished);
     }
-    if raise_floor(store, &keys.floor, g, &may_send).await.is_err() {
+    if raise_floor(store, &keys.floor, g, &may_send, &attempt)
+        .await
+        .is_err()
+    {
         return Ok(Removed::Unfinished);
     }
     if !may_send() {
         return Ok(Removed::Unfinished);
     }
-    let Ok(listed) = store.list(&keys.history).await else {
+    let Some(Ok(listed)) = bounded(store.list(&keys.history), attempt()).await else {
         return Ok(Removed::Unfinished);
     };
     let history: Vec<String> = listed
         .into_iter()
         .filter_map(|m| m.key.strip_prefix(&keys.history).map(str::to_owned))
         .collect();
-    Ok(finish_after_mark(store, keys, g, &history, &may_send, give_up.as_mut()).await)
+    Ok(finish_after_mark(
+        store,
+        keys,
+        g,
+        &history,
+        &may_send,
+        give_up.as_mut(),
+        &attempt,
+    )
+    .await)
 }
 
 /// The deadline of a mark's delete (ms from the moment the timer is
@@ -674,6 +767,239 @@ mod tests {
             parse_entry(&format!("x/{:020}", u64::MAX)),
             Some(("x", u64::MAX))
         );
+    }
+
+    /// A bucket that never answers a request whose key contains `stall`
+    /// (`what`: `get`, `replace`, `list` or `delete`), and passes every
+    /// other one to memory.
+    struct Stalled {
+        inner: crate::object_store::ObjectStoreBucket,
+        what: &'static str,
+        stall: &'static str,
+    }
+
+    impl Stalled {
+        async fn gate(&self, what: &str, key: &str) {
+            if what == self.what && key.contains(self.stall) {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    impl crate::lease::Bucket for Stalled {
+        async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, Version)>, BucketError> {
+            self.gate("get", key).await;
+            self.inner.get(key).await
+        }
+        async fn create(&self, key: &str, body: Vec<u8>) -> Result<Version, BucketError> {
+            self.inner.create(key, body).await
+        }
+        async fn replace(
+            &self,
+            key: &str,
+            body: Vec<u8>,
+            expected: &Version,
+        ) -> Result<Version, BucketError> {
+            self.gate("replace", key).await;
+            self.inner.replace(key, body, expected).await
+        }
+    }
+
+    impl Store for Stalled {
+        async fn list(&self, prefix: &str) -> Result<Vec<crate::store::ObjectMeta>, BucketError> {
+            self.gate("list", prefix).await;
+            Store::list(&self.inner, prefix).await
+        }
+        async fn list_page(
+            &self,
+            prefix: &str,
+            after: Option<&str>,
+            max: usize,
+        ) -> Result<crate::store::Page, BucketError> {
+            self.gate("list", prefix).await;
+            self.inner.list_page(prefix, after, max).await
+        }
+        async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, BucketError> {
+            self.inner.list_dirs(prefix).await
+        }
+        async fn copy(&self, from: &str, to: &str) -> Result<(), BucketError> {
+            self.inner.copy(from, to).await
+        }
+        async fn put(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError> {
+            Store::put(&self.inner, key, body).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), BucketError> {
+            self.gate("delete", key).await;
+            Store::delete(&self.inner, key).await
+        }
+    }
+
+    struct Clocked(u64);
+    impl Clock for Clocked {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    /// An actor's record at generation 5 naming nobody, its delete's two
+    /// objects at 5, an entry, and the app's floor at 0; the record's
+    /// version.
+    async fn ended(b: &Stalled) -> (Keys, Version) {
+        use crate::lease::Bucket as _;
+        let root = StateRoot::new("", "acme", "shop");
+        let keys = Keys {
+            record: root.key(Family::Owners, "c/x"),
+            floor: generation_floor::key(&root),
+            history: format!("{}/", root.key(Family::History, "c/x")),
+            ended: ended_actor(&root, "c", "x"),
+        };
+        let floor = GenerationFloor {
+            generation: 0,
+            markers: crate::generation_floor::Markers::None,
+        };
+        Store::put(&b.inner, &keys.floor, floor.encode())
+            .await
+            .unwrap();
+        let record = crate::node_lease::OwnerRecord {
+            holder: None,
+            generation: 5,
+            recorded: None,
+        };
+        let version = b.inner.create(&keys.record, record.encode()).await.unwrap();
+        let at = SegmentId {
+            generation: 5,
+            txid: 3,
+        };
+        for key in [seg(3, 5, 4), snapshot_key(at)] {
+            Store::put(&b.inner, &format!("{}{key}", keys.history), Vec::new())
+                .await
+                .unwrap();
+        }
+        Store::put(&b.inner, &ended_key(&root, "c", "x", 5), Vec::new())
+            .await
+            .unwrap();
+        (keys, version)
+    }
+
+    fn stalled(what: &'static str, stall: &'static str) -> Stalled {
+        Stalled {
+            inner: crate::object_store::ObjectStoreBucket::new(
+                std::sync::Arc::new(object_store::memory::InMemory::new()),
+                "",
+            ),
+            what,
+            stall,
+        }
+    }
+
+    /// The bound of one request, and a deadline far after it: what ends a
+    /// stalled request is the bound, never the mark's deadline.
+    const ATTEMPT: std::time::Duration = std::time::Duration::from_millis(50);
+    const FAR: std::time::Duration = std::time::Duration::from_secs(600);
+
+    /// #612: a removal whose bucket stops answering one request ends within
+    /// the bound of that request, whichever it is: the floor's read or
+    /// write, the mark's write, a delete of the history, the mark's delete
+    /// or the entries' listing.
+    #[tokio::test]
+    async fn a_removal_never_waits_on_the_bucket_past_a_request_bound() {
+        for (what, stall, want) in [
+            ("get", "generation-floor", Err(())),
+            ("replace", "generation-floor", Err(())),
+            ("replace", "/owners/", Err(())),
+            ("delete", "/actors/", Ok(Removed::Unfinished)),
+            ("delete", "/owners/", Ok(Removed::Unfinished)),
+            ("list", "/ended/", Ok(Removed::Done)),
+        ] {
+            let b = stalled(what, stall);
+            let (keys, version) = ended(&b).await;
+            let history = vec![
+                seg(3, 5, 4),
+                snapshot_key(SegmentId {
+                    generation: 5,
+                    txid: 3,
+                }),
+            ];
+            let done = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                remove(
+                    &b,
+                    &Clocked(1_000),
+                    &keys,
+                    5,
+                    &version,
+                    &history,
+                    || true,
+                    tokio::time::sleep(FAR),
+                    || tokio::time::sleep(ATTEMPT),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{what} of {stall}: still waiting"));
+            assert_eq!(done.map_err(|_| ()), want, "{what} of {stall}");
+        }
+    }
+
+    /// #612: the finish of a stale mark, which an acquisition runs under
+    /// the actor's lock, ends within the bound of a request the bucket does
+    /// not answer: the claim, the floor, the history's listing.
+    #[tokio::test]
+    async fn a_finish_never_waits_on_the_bucket_past_a_request_bound() {
+        use crate::lease::Bucket as _;
+        let config = LeaseConfig::default_safe();
+        for (what, stall) in [
+            ("replace", "/owners/"),
+            ("get", "generation-floor"),
+            ("list", "/actors/"),
+        ] {
+            let b = stalled(what, stall);
+            let (keys, _) = ended(&b).await;
+            let mark = Mark {
+                generation: 5,
+                at_ms: 1_000,
+            };
+            let (_, version) = b.inner.get(&keys.record).await.unwrap().unwrap();
+            let version = b
+                .inner
+                .replace(&keys.record, mark.encode(), &version)
+                .await
+                .unwrap();
+            let now = 1_001 + stale_mark_ms(&config);
+            let done = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                finish(
+                    &b,
+                    &Clocked(now),
+                    &config,
+                    &keys,
+                    mark,
+                    &version,
+                    || true,
+                    tokio::time::sleep(FAR),
+                    || tokio::time::sleep(ATTEMPT),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{what} of {stall}: still waiting"));
+            assert_eq!(done, Ok(Removed::Unfinished), "{what} of {stall}");
+        }
+    }
+
+    #[test]
+    fn an_entry_body_names_the_actor_and_nothing_else_does() {
+        let long = format!("long {}", "x".repeat(250));
+        assert_eq!(entry_name(&entry_body(&long)), Some(long.as_str()));
+        assert_eq!(entry_name(&entry_body("a\nb")), Some("a\nb"));
+        for junk in [
+            &b""[..],
+            b"wasmkeep-ended 1",
+            b"wasmkeep-ended 1\n",
+            b"wasmkeep-ended 2\nx",
+            b"x",
+            b"wasmkeep-ended 1\n\xff",
+        ] {
+            assert_eq!(entry_name(junk), None, "{junk:?}");
+        }
     }
 
     #[test]

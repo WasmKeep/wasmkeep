@@ -123,7 +123,8 @@ line at the release's version; it fails while the line still names
 | `QueryInt(sql, params...)` | First column of the first row |
 | `SetAlarm(ms)`, `GetAlarm()`, `ClearAlarm()` | The actor's single alarm, ms since the Unix epoch |
 | `Call(address, CallRequest{...})` | Calls another actor (`class/name`); a `Response`, or a `*call.Error` when there was no answer |
-| `Caller` | The `call.Caller` the `kv`, `queue` and `workflow` clients take |
+| `Caller` | The `call.Caller` the `kv`, `queue`, `workflow`, `directory` and `shard` clients take |
+| `HeaderCaller` | The `call.HeaderCaller` the `aggregate` client takes: `Caller` with the answer's headers |
 | `Send`, `SendBinary`, `Broadcast`, `BroadcastBinary`, `Close`, `Connections` | WebSockets; `Send` returns a `*SendError` (`unknown-connection`, `backpressure`) |
 | `Request` | `Method`, `Path` (with the query), `Headers`; `Header(name)`, `LookupHeader`, `Body()`, `Text()`, `ReadBody()` |
 | `Text(status, body)`, `Bytes(status, type, body)`, `JSON(status, json)`, `Response{...}` | Responses; `.WithHeader(name, value)` adds one |
@@ -195,12 +196,30 @@ var orders = workflow.New("orders", wasmkeep.Caller)
 They import no bindings themselves: any `call.Caller` works, which is how
 their tests run on the host against a fake one.
 
+## Aggregation trees and sharded maps
+
+The callers of the scaling patterns (ADR 0047, ADR 0049), from 0.16. The
+node classes stay Rust or TypeScript; these speak their frozen `v1` wire,
+and their tests read the shared vectors in
+[`conformance/patterns`](../../conformance/patterns/README.md).
+
+| Package | |
+| --- | --- |
+| `directory` | `directory.Point(key)`; `directory.New(address, caller)`: `Lookup`, `Entries`; `Map.Lookup` |
+| `aggregate` | `aggregate.New(tree, headerCaller)`: `Add`, `AddDurable`, `Read`, `List`, `Setup`, `Stats`; routes `Leaves(n)`, `Snapshot(map)`, `Directory()`. An add the leaf never ran (its queue full, `429`, or `503` without `x-wasmkeep-outcome: unknown`) goes to the next leaf once; nothing else is resent |
+| `kv` | `kv.NewMapped(class, map, caller)`: `Get`, `Put`, `PutWith`, `CompareAndSet`, `Delete`, `DeleteIf`, `List`, `ListAfter`; `Route`, `RetryFor`. A shard's refusal is followed (the hint once, then the map) for `RetryFor`, then `kv.ErrClosed`; a failed call is never resent |
+| `shard` | `shard.NewAdmin(class, map, caller)`: `Setup`, `Split`, `Merge`, `MoveBoundary`, `Status`, `Cancel`, `Check`, `Repair`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
+
+See [examples/go-page-views](../../examples/go-page-views).
+
 ## Examples and tests
 
 - [`examples/go-counter`](../../examples/go-counter): the counter.
 - [`examples/go-chat-room`](../../examples/go-chat-room): the chat room.
 - [`examples/go-jobs`](../../examples/go-jobs): the jobs app, over the
   key-value, queue and workflow clients.
+- [`examples/go-page-views`](../../examples/go-page-views): a hit counter
+  over an aggregation tree.
 - [`examples/go-std-counter`](../../examples/go-std-counter),
   [`go-std-chat-room`](../../examples/go-std-chat-room) and
   [`go-std-jobs`](../../examples/go-std-jobs): the same three sources,

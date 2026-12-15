@@ -138,8 +138,10 @@ pub(super) struct ServeArgs {
     pub(super) ended_record_age_secs: u64,
 
     /// Tests only (the mixed-version check): `--ended-record-age-secs` in
-    /// milliseconds, below its two-hour least.
-    #[arg(long, value_name = "MS", hide = true)]
+    /// milliseconds, below its two-hour least but never below the bound on
+    /// a late request (40 s): a first record's create sent before a
+    /// removal must not land after it (ADR 0054, amendments 5 and 19).
+    #[arg(long, value_name = "MS", hide = true, value_parser = clap::value_parser!(u64).range(wasmkeep_cluster::removal::LATE_REQUEST_MS..))]
     pub(super) ended_record_age_ms_for_tests: Option<u64>,
 
     /// Seconds a request for an actor whose node died or is stopping is

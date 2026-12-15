@@ -2,8 +2,11 @@
 # every SDK's aggregation client.
 #
 # error|outcome|error kind|then
-# outcome: status:<the answer's status> (+unknown: with the host's header
-# `x-wasmkeep-outcome: unknown`), or call:<the host's call error>:
+# outcome: status:<the answer's status>, then +<value> for each header
+# `x-wasmkeep-outcome: <value>` the answer carries, in order, the name in
+# lower case, then in mixed case (`X-WasmKeep-Outcome`), alternately
+# (+unknown: the host's mark of an unknown outcome). Every such header is
+# read: one of them `unknown` makes the outcome unknown. Or call:<the host's call error>:
 # call:failed:<message>, call:timeout, call:invalid-address, call:reentrant,
 # call:too-large. The kinds are the errors of every call (add, add-durable,
 # setup, read, list, stats): ok, invalid, forbidden, conflict, full, call.
@@ -25,6 +28,10 @@ error|status:503|full|next
 error|status:503+unknown|call|-
 error|status:429|call|next
 error|status:429+unknown|call|-
+error|status:503+known|full|next
+error|status:503+known+unknown|call|-
+error|status:429+known+unknown|call|-
+error|status:503+unknown+known|call|-
 error|status:500|call|-
 error|status:404|call|-
 error|call:failed:callee overloaded|call|next

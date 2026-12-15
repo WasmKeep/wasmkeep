@@ -54,3 +54,23 @@ hint|kv/users.1|kv/users.x|-
 hint|kv/users.1|kv/users.03|-
 hint|kv/users.1|kv/users|-
 hint|kv/users.1||-
+#
+# budget|retry for ms|replies|attempts|outcome
+# The retry time of a key request (`retry_for`), from its first attempt: a
+# request is never sent again once it is spent, whatever the refusal (a
+# moved hint, a moved past the map, a closed range), and then it is
+# `closed`. The client routes by Shape(2) in the map `kv/users` (its
+# directory: kv/users.0 below 2^63, kv/users.1 above, version 2; reads take
+# no time). The clock moves only when the client sleeps, and by +<ms> when
+# an attempt takes that long; the jitter is 0. replies: each attempt's
+# answer in order, ";" separated: closed:<delay ms>, moved:<version>, or
+# moved:<version>:<hint>, each with an optional +<ms>; an attempt past the
+# list is served. attempts: how many were sent. outcome: served or closed.
+budget|100|closed:100|1|closed
+budget|100|closed:50+60|1|closed
+budget|100|moved:7:kv/users.3+100|1|closed
+budget|100|moved:7+100|1|closed
+budget|100|closed:50|2|served
+budget|100|moved:7:kv/users.3+99|2|served
+budget|0|closed:50|1|closed
+budget|0|moved:7:kv/users.3|1|closed

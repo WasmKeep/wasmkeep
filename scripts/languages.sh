@@ -124,6 +124,8 @@ for ex in examples/c-*/ examples/py-*/ examples/go-*/ examples/d-*/; do
 done
 echo '-- crates/wasmkeep-server/tests/guests/go-fetch'
 crates/wasmkeep-server/tests/guests/go-fetch/build.sh
+echo '-- crates/wasmkeep-server/tests/guests/go-patterns'
+crates/wasmkeep-server/tests/guests/go-patterns/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/ts-fetch'
 (cd crates/wasmkeep-server/tests/guests/ts-fetch && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build && npm run --silent build:starlingmonkey)
 echo '-- bench/channels-room'
@@ -137,6 +139,8 @@ if command -v "${COMPONENTIZE_GO:-componentize-go}" >/dev/null 2>&1; then
   done
   echo '-- crates/wasmkeep-server/tests/guests/go-fetch (standard Go)'
   crates/wasmkeep-server/tests/guests/go-fetch/build-std.sh
+  echo '-- crates/wasmkeep-server/tests/guests/go-patterns (standard Go)'
+  crates/wasmkeep-server/tests/guests/go-patterns/build-std.sh
 else
   skip_lang 'standard Go (componentize-go on PATH, Go 1.27.1+)' 'test(go_standard)'
 fi
@@ -172,6 +176,6 @@ done
 
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \
-  --test languages --test chat --test sharded_kv --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test big_room "${threads[@]}"
+  --test languages --test chat --test sharded_kv --test patterns_langs --test jobs_langs --test workflows_ts --test workflows_langs --test fetch_langs --test db_langs --test big_room "${threads[@]}"
 echo '-- the todo front, in Rust and in TypeScript, and the projects wasmkeep new writes'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-cli --locked --test todo_front --test new_project "${threads[@]}"

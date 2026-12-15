@@ -183,3 +183,164 @@ async fn example_http_api_splits_and_merges() {
         .unwrap()
         .unwrap();
 }
+
+/// The Python SDK's mapped client and admin (`examples/py-sharded-kv`, a
+/// front in Python, prebuilt by its `build.sh`) against the same Rust
+/// classes: four fronts write while the map is split and merged under their
+/// writes; every acknowledged write reads back, the listing is whole, and
+/// `check` is clean. Skipped when not built, or fails with
+/// `WASMKEEP_REQUIRE_LANGS=1` (CI).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn python_front_writes_under_a_split() {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/py-sharded-kv/sharded-kv.wasm");
+    let app = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
+            eprintln!("{} not built; skipping", path.display());
+            return;
+        }
+        Err(e) => panic!("{}: {e}", path.display()),
+    };
+    let runtime = Runtime::new(&RuntimeConfig {
+        max_instances: 64,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut config = ActorConfig::new(data.path());
+    for class in ["kv", "directory"] {
+        config.access.set(class, wasmkeep_server::Access::Internal);
+    }
+    let mut classes: Vec<_> = ["kv", "directory"]
+        .into_iter()
+        .map(|class| {
+            let wasm = guests::build_guest(
+                &format!("../../examples/sharded-kv/{class}"),
+                &format!("sharded_kv_{class}"),
+            );
+            (class.into(), guests::compile(&runtime, &wasm), wasm)
+        })
+        .collect();
+    classes.push(("app".into(), guests::compile(&runtime, &app), app));
+    let service = ActorService::new(runtime, config, classes).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(wasmkeep_server::serve(listener, service, async {
+        let _ = stopped.await;
+    }));
+    let c = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let api = format!("http://{addr}/actor/app");
+    let send = async |method: &str, url: String, body: String| {
+        let r = c
+            .request(method.parse().unwrap(), url)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    let idle = async |what: &str| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let (status, body) =
+                send("GET", format!("{api}/main/admin/status"), String::new()).await;
+            assert_eq!(status, 200, "{body}");
+            if body.starts_with("idle ") {
+                return body;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{what}: {body}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    assert_eq!(
+        send("POST", format!("{api}/main/admin/setup?n=2"), String::new()).await,
+        (200, "2\n".into())
+    );
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut writers = Vec::new();
+    for w in 0..4 {
+        let (c, api, done) = (c.clone(), api.clone(), done.clone());
+        writers.push(tokio::spawn(async move {
+            let mut written = std::collections::BTreeMap::new();
+            let mut i = 0;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) || i < 10 {
+                let key = format!("w{w}-{i:04}");
+                let r = c
+                    .put(format!("{api}/w{w}/kv/{key}"))
+                    .body(format!("v{i}"))
+                    .send()
+                    .await
+                    .unwrap();
+                let status = r.status();
+                let body = r.text().await.unwrap();
+                assert_eq!(status, 200, "PUT {key}: {body}");
+                written.insert(key, format!("v{i}"));
+                i += 1;
+            }
+            written
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (status, body) = send(
+        "POST",
+        format!("{api}/main/admin/split?lo=0&at=4611686018427387904"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, 200, "split: {body}");
+    assert!(idle("the split").await.starts_with("idle 3\n"));
+    let (status, body) = send(
+        "POST",
+        format!("{api}/main/admin/merge?lo=4611686018427387904&keep=left"),
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, 200, "merge: {body}");
+    idle("the merge").await;
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut all = std::collections::BTreeMap::new();
+    for w in writers {
+        all.extend(w.await.unwrap());
+    }
+    for (key, value) in &all {
+        assert_eq!(
+            send("GET", format!("{api}/main/kv/{key}"), String::new()).await,
+            (200, value.clone()),
+            "{key}"
+        );
+    }
+    let (status, listed) = send("GET", format!("{api}/main/kv?prefix=w"), String::new()).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        listed.lines().map(str::to_owned).collect::<Vec<_>>(),
+        all.keys().cloned().collect::<Vec<_>>()
+    );
+    let (_, status_text) = send("GET", format!("{api}/main/admin/status"), String::new()).await;
+    let rows: u64 = status_text
+        .lines()
+        .skip(1)
+        .map(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+        .sum();
+    assert_eq!(rows, all.len() as u64, "{status_text}");
+    assert_eq!(
+        send(
+            "POST",
+            format!("{api}/main/admin/check?highest=2"),
+            String::new()
+        )
+        .await,
+        (200, "not-held 0\nnot-held 1\nnot-held 2\nclean\n".into())
+    );
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .expect("the server did not stop")
+        .unwrap()
+        .unwrap();
+}

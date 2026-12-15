@@ -18,8 +18,10 @@ store.compare_and_set("user:42", version, "Ada L.")  # KvError kind "conflict" i
 """
 
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
+from . import shard
+from .directory import point
 from ._call import CallFailed, call
 from .wire import (
     MAX_KEY_LEN,
@@ -53,6 +55,7 @@ __all__ = [
     "Entry",
     "Expect",
     "KvError",
+    "MapClient",
     "allows",
     "shard_for",
     "shard_name",
@@ -74,7 +77,9 @@ class KvError(Exception):
     - "call": the call to the shard failed. The outcome of a write is then
       not known (it may have applied): re-read before retrying a conditional
       write;
-    - "refused": the shard answered with an unexpected `status`.
+    - "refused": the shard answered with an unexpected `status`;
+    - "closed": a mapped key's range stayed closed (moving) for the whole
+      retry time (`MapClient` only). The request was never served.
     """
 
     def __init__(self, kind: str, detail: str = "", status: Optional[int] = None):
@@ -86,6 +91,8 @@ class KvError(Exception):
             message = f"storage: {detail}"
         elif kind == "call":
             message = detail
+        elif kind == "closed":
+            message = "closed: the key's range is moving; try again"
         else:
             message = f"shard answered {status}: {detail}"
         super().__init__(message)
@@ -284,3 +291,234 @@ class Client:
                 raise _bad_reply()
             pages.append(keys)
         return merge_pages(pages, limit)
+
+
+# ------------------------------------------------------------------ mapped
+
+
+def decode_mapped_entry(body: bytes) -> Optional[Entry]:
+    """A mapped shard's entry: its version, its expiry (0: none) and the
+    value. Bytes after them are ignored (the `v1` rule)."""
+    r = Reader(body)
+    version, expiry, value = r.u64(), r.u64(), r.bytes()
+    if version is None or expiry is None or value is None:
+        return None
+    return Entry(value, version, None if expiry == 0 else expiry)
+
+
+def decode_listing(body: bytes) -> Optional[Tuple[List[Tuple[int, Optional[int]]], List[bytes]]]:
+    """A mapped shard's listing: the ranges it serves, then its keys as a
+    nested body. Bytes after the fields, in either, are ignored."""
+    r = Reader(body)
+    n = r.u64()
+    if n is None or n > 4096:
+        return None
+    ranges: List[Tuple[int, Optional[int]]] = []
+    for _ in range(n):
+        lo, has, hi = r.u64(), r.u64(), r.u64()
+        if lo is None or has is None or hi is None:
+            return None
+        if has == 0 and hi == 0:
+            ranges.append((lo, None))
+        elif has == 1 and hi > lo:
+            ranges.append((lo, hi))
+        else:
+            return None
+    nested = r.bytes()
+    if nested is None:
+        return None
+    k = Reader(nested)
+    count = k.u64()
+    if count is None:
+        return None
+    keys = []
+    for _ in range(count):
+        key = k.bytes()
+        if key is None:
+            return None
+        keys.append(key)
+    return ranges, keys
+
+
+def _covers_once(ranges: List[Tuple[int, Optional[int]]]) -> bool:
+    nxt: Optional[int] = 0
+    for lo, hi in sorted(ranges, key=lambda r: r[0]):
+        if nxt is None or lo != nxt:
+            return False
+        nxt = hi
+    return nxt is None
+
+
+def _convert(e: shard.ShardError) -> KvError:
+    if e.kind == "closed":
+        return KvError("closed")
+    if e.kind == "storage":
+        return KvError("storage", str(e))
+    return KvError("call", str(e))
+
+
+class MapClient:
+    """The key-value API on a sharded map (ADR 0049): keys spread over the
+    shards of a map that `shard.Admin` splits and merges while the app
+    writes. The shard and directory classes are Rust or TypeScript; this
+    client speaks their `wasmkeep-shard/v1/` wire.
+
+    ```python
+    users = kv.MapClient("kv", "users", route=shard.Shape(4))
+    version = users.put("user:42", "Ada")
+    ```
+
+    A shard checks every key against its own ranges. When the key is not its
+    (a `moved` refusal) or its range is moving (a `closed` refusal), the
+    request was not run: the client reads the map and sends it again, for at
+    most `retry_for_ms` (10 s by default), then raises `KvError` "closed".
+    Only those refusals are retried: a failed call or any other answer is
+    the request's, and a write that may have run is never sent again. No
+    read cache."""
+
+    def __init__(
+        self,
+        class_name: str,
+        map_name: str,
+        route: Optional["shard.Route"] = None,
+        directory_class: str = "directory",
+        retry_for_ms: int = shard.RETRY_FOR_MS,
+        io: Optional["shard.Io"] = None,
+    ):
+        self.names = shard.Names(class_name, map_name, directory_class)
+        self.route = route if route is not None else shard.Directory()
+        self.retry_for_ms = check_u64(retry_for_ms, "retry_for_ms")
+        self._io = io
+
+    def _io_now(self) -> "shard.Io":
+        return self._io or shard.live_io(self.names)
+
+    def _send(self, key: Data, method: str, headers: Dict[str, str], body: bytes, served):
+        k = to_bytes(key)
+        _check_key(k)
+        # This client reads the hint of a `409 moved` (ADR 0049).
+        headers = dict(headers, **{shard.HINT_HEADER: "1"})
+        path = f"{shard.PREFIX}kv/k/{hex(k)}"
+
+        def attempt(target: str):
+            try:
+                status, reply = call(target, method, path, headers, body)
+            except CallFailed as e:
+                # The request may have run: never sent again.
+                raise KvError("call", str(e)) from None
+            refusal = shard.parse_refusal(status, reply)
+            if refusal is not None:
+                return refusal
+            return shard.Served(served(status, reply))
+
+        try:
+            return shard.routed(self.names, self.route, point(k), self.retry_for_ms, self._io_now(), attempt)
+        except shard.ShardError as e:
+            raise _convert(e) from None
+
+    def get(self, key: Data) -> Optional[Entry]:
+        """The entry at `key` (None if absent or expired)."""
+
+        def served(status: int, body: bytes) -> Optional[Entry]:
+            if status == 200:
+                entry = decode_mapped_entry(body)
+                if entry is None:
+                    raise _bad_reply()
+                return entry
+            if status == 404:
+                return None
+            raise _refused(status, body)
+
+        return self._send(key, "GET", {}, b"", served)
+
+    def put(self, key: Data, value: Data) -> int:
+        """Stores `value` at `key` (durably); returns the new version."""
+        return self.put_with(key, value)
+
+    def compare_and_set(self, key: Data, expected: Optional[int], value: Data) -> int:
+        """Stores `value` only if `key` is at version `expected` (None:
+        absent); `KvError` "conflict" otherwise."""
+        return self.put_with(key, value, expect="absent" if expected is None else expected)
+
+    def put_with(self, key: Data, value: Data, expect: Expect = "any", ttl_ms: Optional[int] = None, durable: bool = True) -> int:
+        """Stores `value` at `key`, with the options of `Client.put_with`;
+        returns the new version."""
+        headers = {_EXPECT: encode_expect(expect), _DURABLE: "1" if durable else "0"}
+        if ttl_ms is not None:
+            headers[_TTL] = str(check_u64(ttl_ms, "ttl_ms"))
+        return self._send(key, "PUT", headers, to_bytes(value), _written)
+
+    def delete(self, key: Data) -> bool:
+        """Removes `key`; True if it was there."""
+        return self._send(key, "DELETE", {_EXPECT: encode_expect("any")}, b"", lambda s, b: _written(s, b) == 1)
+
+    def delete_if(self, key: Data, version: int) -> bool:
+        """Removes `key` only if it holds `version`; `KvError` "conflict"
+        otherwise."""
+        expect = encode_expect(check_u64(version, "version"))
+        return self._send(key, "DELETE", {_EXPECT: expect}, b"", lambda s, b: _written(s, b) == 1)
+
+    def list(self, prefix: Data = b"", after: Optional[Data] = None, limit: int = 100) -> List[bytes]:
+        """Up to `limit` keys starting with `prefix`, in byte order, after
+        `after`. Asks every shard the map names, and is accepted only when
+        their served ranges cover the whole map exactly once: while a range
+        moves it waits and asks again, up to `retry_for_ms`, then "closed".
+        Not a snapshot across shards."""
+        check_u32(limit, "limit")
+        try:
+            self.names.validate()
+        except shard.ShardError as e:
+            raise _convert(e) from None
+        io = self._io_now()
+        deadline = io.now_ms() + self.retry_for_ms
+        path = f"{shard.PREFIX}kv/list?prefix={hex(to_bytes(prefix))}&limit={limit}"
+        if after is not None:
+            path += f"&after={hex(to_bytes(after))}"
+        wait = 50
+        try:
+            while True:
+                targets: List[str] = []
+                for e in io.entries().entries:
+                    t = shard.target_of(self.names, e.target)
+                    if t not in targets:
+                        targets.append(t)
+                ranges: List[Tuple[int, Optional[int]]] = []
+                pages = []
+                complete = True
+                for t in targets:
+                    try:
+                        status, body = call(t, "GET", path, {}, b"")
+                    except CallFailed as e:
+                        raise KvError("call", f"listing a shard: {e}") from None
+                    if shard.parse_refusal(status, body) is not None:
+                        complete = False
+                        continue
+                    if status != 200:
+                        raise _refused(status, body)
+                    listing = decode_listing(body)
+                    if listing is None:
+                        raise _bad_reply()
+                    ranges += listing[0]
+                    pages.append(listing[1])
+                if complete and _covers_once(ranges):
+                    return merge_pages(pages, limit)
+                now = io.now_ms()
+                if now >= deadline:
+                    raise KvError("closed")
+                io.sleep_ms(min(wait, deadline - now))
+                wait = min(wait * 2, 800)
+        except shard.ShardError as e:
+            raise _convert(e) from None
+
+
+def _written(status: int, body: bytes) -> int:
+    """A mapped shard's answer to a write that is not a refusal: the new
+    version (a put) or whether the key was there (a delete)."""
+    if status == 409:
+        raise KvError("conflict")
+    if status != 200:
+        raise _refused(status, body)
+    v = Reader(body).u64()
+    if v is None:
+        raise _bad_reply()
+    return v

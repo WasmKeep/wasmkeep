@@ -788,6 +788,16 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[crate::removal::WORD]),
         "an_ended_entry_is_a_hint_and_junk_is_skipped",
     ),
+    // The name in an ended entry's body, for a record segment shortened
+    // with a hash (#610, ADR 0054, amendment 18): written only beside an
+    // entry, so under its gate; a 0.15 node lists entries by key and never
+    // reads a body.
+    row(
+        crate::removal::ENTRY_HEADER,
+        m(0, 16),
+        Rule::Extend,
+        "an_entry_body_names_the_actor_and_nothing_else_does",
+    ),
     row(
         "wasmkeep-recorded-head 1",
         m(0, 5),

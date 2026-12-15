@@ -46,6 +46,19 @@ func Caller(address, method, path string, headers [][2]string, body []byte) (uin
 
 var _ call.Caller = Caller
 
+// HeaderCaller is the [call.HeaderCaller] the aggregation client sends
+// through: aggregate.New("views", wasmkeep.HeaderCaller). It is [Caller]
+// with the answer's headers.
+func HeaderCaller(address, method, path string, headers [][2]string, body []byte) (call.Answer, error) {
+	resp, err := Call(address, CallRequest{Method: method, Path: path, Headers: headers, Body: body})
+	if err != nil {
+		return call.Answer{}, err
+	}
+	return call.Answer{Status: resp.Status, Headers: resp.Headers, Body: resp.Body}, nil
+}
+
+var _ call.HeaderCaller = HeaderCaller
+
 // ------------------------------------------------------------- websockets
 
 // SendError is why a message was not queued: "unknown-connection" (closed,

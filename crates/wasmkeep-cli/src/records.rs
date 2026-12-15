@@ -11,7 +11,10 @@
 //! a compacted live actor costs one acquisition and one restore, once,
 //! before its entry is cleared. Resumable from the key it prints,
 //! idempotent, and refused below the floor 0.15 or beside a live node
-//! without `records-removed`.
+//! without `records-removed`. A record whose key segment is shortened
+//! with a hash (a long name) is left and counted: an entry needs the name
+//! in its body for the pass to address the actor (ADR 0054, amendment
+//! 18), and the key does not give it.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -98,6 +101,7 @@ fn now_ms() -> u64 {
 struct Counts {
     records: u64,
     young: u64,
+    hashed: u64,
     held: u64,
     shaped: u64,
     written: u64,
@@ -175,6 +179,13 @@ pub async fn backfill(
                 counts.young += 1;
                 continue;
             }
+            // A long name shortened with a hash: an entry here would have
+            // no body to name the actor by (#610), and would replace, at the
+            // same key, one its release wrote with the name. Left.
+            if wasmkeep_storage::decode_segment(record).is_none() {
+                counts.hashed += 1;
+                continue;
+            }
             let entry = judge(&bucket, &root, class, record, &meta.key)
                 .await
                 .map_err(|e| {
@@ -229,6 +240,14 @@ pub async fn backfill(
             String::new()
         }
     );
+    if counts.hashed > 0 {
+        let _ = writeln!(
+            out,
+            "{name}: {} named by a hash, left: a long name's record key does not give the \
+             name back, so its entry is written by the node that releases it.",
+            counts.hashed
+        );
+    }
     if !yes {
         let _ = writeln!(
             out,
@@ -495,6 +514,17 @@ mod tests {
             b"wasmkeep-owner 1\nn1 beef\n7\n",
         )
         .await;
+        // A long name shortened with a hash, no history (#610): an entry
+        // would have no body to name it by, and one written by its
+        // release, at the same key, would lose its body. Left.
+        let hashed = wasmkeep_storage::encode_segment(&"h".repeat(240));
+        assert!(wasmkeep_storage::decode_segment(&hashed).is_none());
+        put(
+            &store,
+            &format!("state/acme/shop/owners/c/{hashed}"),
+            b"wasmkeep-owner 1\n- -\n3\n",
+        )
+        .await;
         let run = async |yes, after: Option<&str>, age_ms, writer| {
             backfill(
                 Arc::clone(&store),
@@ -521,7 +551,7 @@ mod tests {
         // Young records are left.
         let young = run(true, None, 3_600_000, removal::SINCE).await.unwrap();
         assert!(
-            young.out.contains("4 written within the age"),
+            young.out.contains("5 written within the age"),
             "{}",
             young.out
         );
@@ -535,6 +565,7 @@ mod tests {
         let done = run(true, None, 0, removal::SINCE).await.unwrap();
         assert_eq!(done.code, 0, "{}", done.out);
         assert!(done.out.contains("1 held"), "{}", done.out);
+        assert!(done.out.contains("1 named by a hash, left"), "{}", done.out);
         assert_eq!(
             keys(&store, "state/acme/shop/ended").await,
             vec![
@@ -547,7 +578,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            resumed.out.contains("3 ownership records"),
+            resumed.out.contains("4 ownership records"),
             "{}",
             resumed.out
         );

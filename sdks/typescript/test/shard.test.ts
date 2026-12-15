@@ -250,6 +250,37 @@ test('shared shard client vectors: admin errors, refusals against answers, the h
                 }
             assert.equal(got, p[4], line);
         }
+        else if (p[0] === 'budget') {
+            // The retry time is never overrun, whatever the refusal: Shape(2)
+            // over a map of two shards; the clock moves by sleeps and by
+            // what an attempt takes.
+            let now = 0, attempts = 0;
+            const entry = (lo: bigint, hi: bigint | undefined, n: number) => ({ lo, hi, target: names.shard(n), version: 2n, meta: new Uint8Array() });
+            const map = { version: 2n, entries: [entry(0n, 1n << 63n, 0), entry(1n << 63n, undefined, 1)] };
+            const io: Io = { nowMs: () => now, sleepMs: ms => { now += ms; }, random: () => 0n, lookup: q => ({ entry: lookup(map, q), version: 2n }), entries: () => map };
+            const replies = p[2].split(';').filter(r => r);
+            let got: string;
+            try {
+                routed(names, { kind: 'shape', count: 2 }, {}, 0n, Number(p[1]), io, () => {
+                    attempts++;
+                    const reply = replies.shift();
+                    if (reply === undefined)
+                        return { served: 1 };
+                    const [answer, took] = reply.split('+');
+                    now += Number(took ?? 0);
+                    const f = answer.split(':');
+                    return f[0] === 'closed'
+                        ? { refused: { kind: 'closed', delayMs: BigInt(f[1]) } }
+                        : { refused: f[2] === undefined ? { kind: 'moved', version: BigInt(f[1]) } : { kind: 'moved', version: BigInt(f[1]), hint: f[2] } };
+                });
+                got = 'served';
+            }
+            catch (e) {
+                assert(e instanceof s.ShardError && e.kind === 'closed', `${line}: ${e}`);
+                got = 'closed';
+            }
+            assert.deepEqual([String(attempts), got], [p[3], p[4]], line);
+        }
         else {
             assert.equal(p[0], 'hint');
             assert.equal(s.followsHint(names, p[1], p[2]), p[3] === 'follow', line);

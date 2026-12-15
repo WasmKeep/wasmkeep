@@ -64,6 +64,28 @@ The text under a version's heading is its GitHub release text
   raised past what the shards know. What no rule can choose stays in the
   report for the operator. A source whose target was put back behind its
   copy empties it and copies again. The example has `POST admin/repair`.
+- **Go calls aggregation trees and sharded maps** (ADR 0047, ADR 0049).
+  The Go SDK (TinyGo and standard Go) gains the callers of both patterns:
+  `directory` (a map's lookup), `aggregate` (adds with the next-leaf
+  retry, reads, lists, setup, the three routes), the mapped `kv` client
+  (`kv.NewMapped`, which follows a shard's refusals and the moved hint)
+  and `shard.Admin` (setup, split, merge, `MoveBoundary`, status, cancel,
+  `Check`, `Repair`). The node classes stay Rust or TypeScript. The aggregation
+  client sends through the new `wasmkeep.HeaderCaller`, which keeps the
+  answer's headers. Their tests read the shared vectors; a Go front
+  writes to a map split under its writes, and adds to a growing tree,
+  against the Rust classes in CI. Example:
+  [`examples/go-page-views`](examples/go-page-views).
+- **Python calls aggregation trees and sharded maps** (ADR 0047,
+  ADR 0049). The Python SDK gains the callers of both patterns:
+  `directory` (a map's lookup), `aggregate` (adds with the next-leaf
+  retry, reads, lists, setup, the three routes), the mapped
+  `kv.MapClient` (which follows a shard's refusals and the moved hint) and
+  `shard.Admin` (setup, split, merge, `move_boundary`, status, cancel,
+  `check`, `repair`). The node classes stay Rust or TypeScript. Their
+  tests read the shared vectors; a Python front writes to a map split
+  under its writes, against the Rust classes in CI. Example:
+  [`examples/py-sharded-kv`](examples/py-sharded-kv).
 - **`Admin::move_boundary(lo, at)`** moves the boundary after an entry, a
   split and a merge one after the other; run again, it goes on from the
   keeper's last change. **`Admin::status`** gives each shard's rows and
@@ -173,6 +195,17 @@ The text under a version's heading is its GitHub release text
   policy again; they now go through it like every other connector
   socket. No behaviour changes while a pool's policy is the one it was
   opened under.
+- **A mapped key request ends as `closed` once its retry time is spent**
+  (ADR 0049). The client checked the time only before a wait, so a hint,
+  a read of the map, or a wait cut at the deadline could still send the
+  request once more past it. No attempt after the first is now sent past
+  `retry_for` (Rust and TypeScript; `shard/client-vectors.txt` gains the
+  `budget` lines).
+- **An aggregation add reads every `x-wasmkeep-outcome` header** (ADR 0047).
+  The Rust client read only the first, so an answer that carried another
+  value before `unknown` could have its add sent to the next leaf, and
+  counted twice. `aggregate/client-vectors.txt` gains answers with two such
+  headers.
 - **A `peer-held` owner lost during its restore no longer leaves its actor
   waiting for `accept-loss`** (#579, #581, ADR 0046, amendment of
   2026-12-14). An acquisition named the tenure's witness in the ownership
@@ -189,6 +222,31 @@ The text under a version's heading is its GitHub release text
   "no witness" once when that node drains or stays away with no other to
   name (#681): the record it acquired with does not count as its "no
   witness", since no rewrite can repeat its bytes.
+- **An ended actor with a long name now gets removed** (#610, ADR 0054,
+  amendment 18). A name whose escaped form is over 200 bytes is shortened
+  with a hash in the bucket's keys, so the removal pass could not tell
+  the actor back from its `ended/` entry and kept its record, its last
+  two objects and its entry, as before 0.15. The entry written when such
+  an actor ends now carries its name in its body (`wasmkeep-ended 1`),
+  and the pass uses it, checked against the key. Every other entry stays
+  empty, as 0.15 writes it, and a 0.15 node never reads an entry's body,
+  so nothing is gated. An entry written without the name (by 0.15, or by
+  `cluster records backfill`, which now leaves such records and counts
+  them) is left until the actor is woken and ended again on 0.16. Idle
+  expiry still does not visit such an actor.
+- **A removal no longer waits on a slow bucket** (#612, ADR 0054,
+  amendment 20). Each request of a removal, and of the finish of a stale
+  mark that an acquisition runs under the actor's lock, is now bounded by
+  the node's lease attempt, as its other bucket calls are; a slow bucket
+  could hold that acquisition for the client's own timeout.
+- **The hidden `--ended-record-age-ms-for-tests` refuses a value below
+  40 s** (#611, ADR 0054, amendment 19), the bound on a late request:
+  below it, a first ownership record sent before a removal could land
+  after it.
+- **A restore in place that meets an old per-actor lease says how to go
+  on** (#641): after `wasmkeep cluster markers clean` with a 0.14
+  `wasmkeep`, resume the restore with `--resume <id>`, or cancel it with
+  `--abort`. It stops in its first phase, with nothing cleared.
 - **The witness store's sweep no longer drops a tenure on an async
   worker** (#620, ADR 0046). Dropping a large tenure (a remove and a
   directory fsync per segment) ran under the store's lock on the async

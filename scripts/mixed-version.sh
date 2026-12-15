@@ -66,7 +66,7 @@
 #   old release reads; after it, `cluster records backfill` finds that
 #   actor, the nodes remove its record and last history, and a request
 #   creates it again above the generation it had (the nodes run with a
-#   test age of 3 s);
+#   test age of 45 s, the least the option takes);
 # - released node leases removed (ADR 0020, amendment of 2026-11-27,
 #   from a new side of 0.10): beside a node of the old release, the
 #   lowest-id new node removes a lease released two days before, and
@@ -514,9 +514,10 @@ declare -A extra_new=(
   [c]="")
 # Between two patches of one minor version the tracing phase is not run.
 [ $gated = 1 ] || extra_new=([a]="" [b]="" [c]="")
-# Ended records old after 3 s, not a day, so a removal is seen here.
+# Ended records old after 45 s, not a day, so a removal is seen here: the
+# least the hidden option takes is the late-request bound, 40 s (#611).
 if [ $gate_removed = 1 ]; then
-  for n in a b c; do extra_new[$n]="${extra_new[$n]} --ended-record-age-ms-for-tests 3000"; done
+  for n in a b c; do extra_new[$n]="${extra_new[$n]} --ended-record-age-ms-for-tests 45000"; done
 fi
 start_node() { # start_node ID BINARY
   local n=$1 b=$2 more=""
@@ -2513,7 +2514,8 @@ if [ $gated = 1 ]; then
   fi
   if [ $gate_removed = 1 ] && [ $finalized = 1 ]; then
     run_cli removed-backfill new cluster records backfill --app "$APP" --bucket "$BUCKET" --age-ms-for-tests 1000 --yes
-    removed_by=$((SECONDS + 120))
+    # The record unwritten for the age (45 s), then a pass (every 45 s here).
+    removed_by=$((SECONDS + 180))
     while [ -n "$(bucket_keys state/mv/test/owners/t/rm1)" ] && [ $SECONDS -lt $removed_by ]; do sleep 2; done
     if [ "$RC" = 0 ] && [ -z "$(bucket_keys state/mv/test/owners/t/rm1)" ] \
         && [ -z "$(bucket_keys state/mv/test/actors/t/rm1/)" ]; then

@@ -481,7 +481,8 @@ fn closed_is_waited_out_with_a_growing_wait_then_reported() {
     assert_eq!(io.slept[..4], [50, 50, 100, 200]);
     assert!(io.slept.iter().all(|s| *s <= 800));
     assert_eq!(io.slept.iter().sum::<u64>(), 1000);
-    assert_eq!(called.len(), io.slept.len() + 1);
+    // No attempt after the last wait, which reached the deadline.
+    assert_eq!(called.len(), io.slept.len());
     assert_eq!(io.lookups, io.slept.len() as u64, "one read per wait");
 }
 
@@ -1093,9 +1094,83 @@ fn client_vectors() {
                 assert_eq!(got, p[4], "{line}");
             }
             "hint" => assert_eq!(follows_hint(&names, p[1], p[2]), p[3] == "follow", "{line}"),
+            "budget" => budget_vector(&names, &p, line),
             _ => panic!("bad vector {line}"),
         }
     }
+}
+
+/// A [`Io`] whose clock the attempts move too (an attempt that takes time).
+struct Clock(std::rc::Rc<std::cell::Cell<u64>>, Map);
+impl Io for Clock {
+    fn now_ms(&mut self) -> u64 {
+        self.0.get()
+    }
+    fn sleep_ms(&mut self, ms: u64) {
+        self.0.set(self.0.get() + ms);
+    }
+    fn random(&mut self) -> u64 {
+        0
+    }
+    fn lookup(&mut self, point: u64) -> Result<(Entry, u64), directory::Error> {
+        Ok((self.1.lookup(point).unwrap().clone(), self.1.version))
+    }
+    fn entries(&mut self) -> Result<Map, directory::Error> {
+        Ok(self.1.clone())
+    }
+}
+/// A `budget` line of client-vectors.txt: the retry time is never
+/// overrun, whatever the refusal.
+fn budget_vector(names: &Names, p: &[&str], line: &str) {
+    let entry = |lo: u64, hi: Option<u64>, n: u64| Entry {
+        lo,
+        hi,
+        target: names.shard(n),
+        version: 2,
+        meta: vec![],
+    };
+    let map = Map {
+        version: 2,
+        entries: vec![entry(0, Some(1 << 63), 0), entry(1 << 63, None, 1)],
+    };
+    let clock = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut io = Clock(clock.clone(), map);
+    let mut replies: VecDeque<&str> = p[2].split(';').filter(|s| !s.is_empty()).collect();
+    let mut attempts = 0;
+    let r: Result<u32, Failure<()>> = routed(
+        names,
+        &Route::Shape(2),
+        &mut None,
+        0,
+        p[1].parse().unwrap(),
+        &mut io,
+        |_| {
+            attempts += 1;
+            let Some(reply) = replies.pop_front() else {
+                return Ok(Reply::Served(1));
+            };
+            let (reply, took) = reply.split_once('+').unwrap_or((reply, "0"));
+            clock.set(clock.get() + took.parse::<u64>().unwrap());
+            let f: Vec<_> = reply.split(':').collect();
+            Ok(match f[0] {
+                "closed" => Reply::Refused(Answer::Closed(f[1].parse().unwrap()), None),
+                _ => Reply::Refused(
+                    Answer::Moved(f[1].parse().unwrap()),
+                    f.get(2).map(|h| h.to_string()),
+                ),
+            })
+        },
+    );
+    let outcome = match r {
+        Ok(_) => "served",
+        Err(Failure::Shard(Error::Closed)) => "closed",
+        Err(_) => panic!("{line}"),
+    };
+    assert_eq!(
+        (attempts.to_string().as_str(), outcome),
+        (p[3], p[4]),
+        "{line}"
+    );
 }
 
 #[test]
