@@ -48,9 +48,10 @@ pub(crate) struct Removals {
     /// with a hash, #610).
     queued: Mutex<Vec<(String, Vec<u8>)>>,
     /// The names of the actors this node acquired whose record segment is
-    /// shortened with a hash, by record key: a listing cannot tell them
-    /// back, so their entries carry them (#610). Forgotten at the release.
-    names: Mutex<HashMap<String, String>>,
+    /// shortened with a hash: a listing cannot tell them back, so their
+    /// entries carry them (#610). Taken by the release of the hold that
+    /// noted it ([`LongNames`]).
+    names: Mutex<LongNames>,
     /// Holds that restored a deleted actor (a delete's own database at its
     /// head), or replaced its database (an operator restore): by record
     /// key, their generation. Their release, if they wrote, clears the
@@ -462,22 +463,30 @@ impl Cluster {
     /// `address` was acquired under the record `key`: if its record
     /// segment is shortened with a hash, its name is kept until the
     /// release, whose entry carries it (#610).
-    pub(crate) fn note_acquired_name(&self, key: &str, address: &ActorAddress) {
+    pub(crate) fn note_acquired_name(&self, key: &str, generation: u64, address: &ActorAddress) {
         let Some((_, record)) = self.class_and_record(key) else {
             return;
         };
         if wasmkeep_storage::decode_segment(record).is_some() {
             return;
         }
-        let mut names = self
+        self.removals
+            .names
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .note(key, generation, address.name());
+    }
+
+    /// The hold of `key` at `generation` ended without a release that
+    /// landed (superseded, or ended by a removal): its name, if kept, is
+    /// forgotten (#702).
+    pub(crate) fn forget_acquired_name(&self, key: &str, generation: u64) {
+        let _ = self
             .removals
             .names
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if names.len() >= ENTRIES_MAX && !names.contains_key(key) {
-            names.clear();
-        }
-        names.insert(key.to_owned(), address.name().to_owned());
+            .unwrap_or_else(|p| p.into_inner())
+            .take(key, generation);
     }
 
     /// The actor's name for the pass, from one of its entries' bodies, if
@@ -529,7 +538,7 @@ impl Cluster {
             .names
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&hold.key);
+            .take(&hold.key, hold.generation);
         let noted = self
             .removals
             .shaped
@@ -714,5 +723,121 @@ pub(super) async fn entries_loop(cluster: std::sync::Weak<Cluster>) {
             return;
         };
         c.write_entries().await;
+    }
+}
+
+/// The names of the actors this node holds whose record segment is
+/// shortened with a hash (#610), by record key and the generation of the
+/// hold that acquired it (#702). A name is taken by the landed release of
+/// that very hold, so a release of an earlier hold, retried in the
+/// background and landing after a later acquisition, leaves the later
+/// one's name. It is forgotten when its hold ends otherwise (superseded,
+/// ended by a removal); one left behind (a hold lost some other way) is
+/// evicted, oldest first, one at a time once `cap` is reached, never
+/// with the names of the holds still live.
+#[derive(Debug)]
+pub(crate) struct LongNames {
+    cap: usize,
+    by_key: HashMap<String, (u64, String)>,
+    /// Keys in the order they were noted, with their generation; an entry
+    /// whose key now holds another generation, or none, is stale.
+    order: std::collections::VecDeque<(String, u64)>,
+}
+
+impl Default for LongNames {
+    fn default() -> Self {
+        Self::with_cap(ENTRIES_MAX)
+    }
+}
+
+impl LongNames {
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            by_key: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// The hold of `key` at `generation` acquired the actor `name`.
+    pub(crate) fn note(&mut self, key: &str, generation: u64, name: &str) {
+        if !self.by_key.contains_key(key) {
+            while self.by_key.len() >= self.cap {
+                let Some((old, g)) = self.order.pop_front() else {
+                    break;
+                };
+                if self.by_key.get(&old).is_some_and(|(at, _)| *at == g) {
+                    self.by_key.remove(&old);
+                }
+            }
+        }
+        self.by_key
+            .insert(key.to_owned(), (generation, name.to_owned()));
+        self.order.push_back((key.to_owned(), generation));
+        // Stale order entries are dropped once they outnumber the names.
+        if self.order.len() > self.cap.saturating_mul(2) {
+            let by_key = &self.by_key;
+            self.order
+                .retain(|(k, g)| by_key.get(k).is_some_and(|(at, _)| at == g));
+        }
+    }
+
+    /// The name of the hold of `key` at `generation`, taken out; `None`
+    /// if none, or if the name kept is another hold's.
+    pub(crate) fn take(&mut self, key: &str, generation: u64) -> Option<String> {
+        match self.by_key.get(key) {
+            Some((at, _)) if *at == generation => self.by_key.remove(key).map(|(_, n)| n),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LongNames;
+
+    /// #702, item 1: a release of hold 5 landing after the actor was
+    /// acquired again at 6 (a release retried in the background) leaves
+    /// hold 6's name, which its own release then takes.
+    #[test]
+    fn a_late_release_of_an_earlier_hold_leaves_the_later_name() {
+        let mut names = LongNames::default();
+        names.note("k", 5, "long");
+        names.note("k", 6, "long");
+        assert_eq!(names.take("k", 5), None);
+        assert_eq!(names.take("k", 6), Some("long".to_owned()));
+        assert_eq!(names.take("k", 6), None);
+    }
+
+    /// #702, item 2: at the cap, the oldest name goes, one at a time,
+    /// never every name of the holds still live; a name forgotten (its
+    /// hold superseded, or ended by a removal) frees its place.
+    #[test]
+    fn at_the_cap_one_name_is_evicted_not_all() {
+        let mut names = LongNames::with_cap(3);
+        names.note("a", 1, "na");
+        names.note("b", 1, "nb");
+        names.note("c", 1, "nc");
+        names.note("d", 1, "nd");
+        assert_eq!(names.len(), 3);
+        assert_eq!(names.take("a", 1), None);
+        assert_eq!(names.take("b", 1), Some("nb".to_owned()));
+        names.note("e", 1, "ne");
+        names.note("f", 1, "nf");
+        assert_eq!(names.len(), 3);
+        assert_eq!(names.take("c", 1), None);
+        for (k, n) in [("d", "nd"), ("e", "ne"), ("f", "nf")] {
+            assert_eq!(names.take(k, 1), Some(n.to_owned()), "{k}");
+        }
+        // Re-noted keys do not grow the order without bound.
+        for g in 0..100 {
+            names.note("x", g, "nx");
+        }
+        assert!(names.order.len() <= 6, "{}", names.order.len());
     }
 }

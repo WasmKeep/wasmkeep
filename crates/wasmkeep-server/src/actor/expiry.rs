@@ -439,10 +439,18 @@ async fn pass(
         }
         // A class this collector has not listed yet starts at a point
         // drawn among its records, not at its first (#599): restarts and
-        // changes of collector spread over the class.
-        let from = match cursors.get(class) {
-            Some(cursor) => cursor.clone(),
-            None => fresh_cursor(cluster, class).await,
+        // changes of collector spread over the class. A walk that failed
+        // lists from the first record this time and leaves the class
+        // fresh, so the next pass draws again (#702).
+        let (from, drawn) = match cursors.get(class) {
+            Some(cursor) => (cursor.clone(), true),
+            None => match fresh_cursor(cluster, class).await {
+                Ok(start) => (start, true),
+                Err(e) => {
+                    tracing::debug!(%class, error = %e, "idle expiry: drawing where the class starts failed; drawn again next pass");
+                    (None, false)
+                }
+            },
         };
         // Before the listing: a listing slow to come back never makes a
         // record look idler than it was when it was taken.
@@ -535,7 +543,9 @@ async fn pass(
             budget.spend(found_deleted, visits - found_deleted);
         }
         let cut = due.peek().is_some();
-        cursors.insert(class.clone(), next_cursor(from, listed_to, visited, cut));
+        if drawn {
+            cursors.insert(class.clone(), next_cursor(from, listed_to, visited, cut));
+        }
     }
     crate::metrics::METRICS
         .expiry_due
@@ -546,8 +556,8 @@ async fn pass(
 /// drawn among the class's records
 /// ([`fresh_start`](wasmkeep_cluster::expiry::fresh_start), at most 48
 /// listings of one key), or `None` (its first record) if the class is
-/// empty or a listing fails.
-async fn fresh_cursor(cluster: &Cluster, class: &str) -> Option<String> {
+/// empty; `Err` if a listing failed.
+async fn fresh_cursor(cluster: &Cluster, class: &str) -> Result<Option<String>, String> {
     use std::hash::{BuildHasher as _, Hasher as _};
     let mut state = {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();

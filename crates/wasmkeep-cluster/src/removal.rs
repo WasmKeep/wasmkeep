@@ -601,19 +601,20 @@ pub async fn finish<S: Store, C: Clock, F: std::future::Future<Output = ()>>(
             generation: read.generation,
             at_ms: clock.now_ms(),
         };
+        // Bounded by the mark's deadline alone, not by one request's
+        // `attempt` (#702): a claim cut short may still land and date the
+        // mark again, so on a slow bucket each meeting would put the
+        // finish off again. Past the deadline nothing more is sent anyway.
         match before(
-            bounded(
-                store.replace(&keys.record, claimed.encode(), version),
-                attempt(),
-            ),
+            store.replace(&keys.record, claimed.encode(), version),
             give_up.as_mut(),
         )
         .await
         {
-            Some(Some(Ok(_))) => {}
-            Some(Some(Err(BucketError::Conflict))) => return Ok(Removed::Changed),
-            Some(Some(Err(e))) => return Err(e.into()),
-            None | Some(None) => return Ok(Removed::Unfinished),
+            Some(Ok(_)) => {}
+            Some(Err(BucketError::Conflict)) => return Ok(Removed::Changed),
+            Some(Err(e)) => return Err(e.into()),
+            None => return Ok(Removed::Unfinished),
         }
     }
     let g = read.generation;
@@ -776,12 +777,17 @@ mod tests {
         inner: crate::object_store::ObjectStoreBucket,
         what: &'static str,
         stall: &'static str,
+        /// Answered this late instead of never.
+        slow: Option<std::time::Duration>,
     }
 
     impl Stalled {
         async fn gate(&self, what: &str, key: &str) {
             if what == self.what && key.contains(self.stall) {
-                std::future::pending::<()>().await;
+                match self.slow {
+                    Some(late) => tokio::time::sleep(late).await,
+                    None => std::future::pending::<()>().await,
+                }
             }
         }
     }
@@ -889,7 +895,25 @@ mod tests {
             ),
             what,
             stall,
+            slow: None,
         }
+    }
+
+    /// A stale mark at generation 5 over [`ended`]'s actor, and its version.
+    async fn stale_mark(b: &Stalled) -> (Keys, Mark, Version) {
+        use crate::lease::Bucket as _;
+        let (keys, _) = ended(b).await;
+        let mark = Mark {
+            generation: 5,
+            at_ms: 1_000,
+        };
+        let (_, version) = b.inner.get(&keys.record).await.unwrap().unwrap();
+        let version = b
+            .inner
+            .replace(&keys.record, mark.encode(), &version)
+            .await
+            .unwrap();
+        (keys, mark, version)
     }
 
     /// The bound of one request, and a deadline far after it: what ends a
@@ -942,10 +966,10 @@ mod tests {
 
     /// #612: the finish of a stale mark, which an acquisition runs under
     /// the actor's lock, ends within the bound of a request the bucket does
-    /// not answer: the claim, the floor, the history's listing.
+    /// not answer: the floor, the history's listing (each request's
+    /// bound), and the claim (the mark's deadline, #702).
     #[tokio::test]
     async fn a_finish_never_waits_on_the_bucket_past_a_request_bound() {
-        use crate::lease::Bucket as _;
         let config = LeaseConfig::default_safe();
         for (what, stall) in [
             ("replace", "/owners/"),
@@ -953,17 +977,7 @@ mod tests {
             ("list", "/actors/"),
         ] {
             let b = stalled(what, stall);
-            let (keys, _) = ended(&b).await;
-            let mark = Mark {
-                generation: 5,
-                at_ms: 1_000,
-            };
-            let (_, version) = b.inner.get(&keys.record).await.unwrap().unwrap();
-            let version = b
-                .inner
-                .replace(&keys.record, mark.encode(), &version)
-                .await
-                .unwrap();
+            let (keys, mark, version) = stale_mark(&b).await;
             let now = 1_001 + stale_mark_ms(&config);
             let done = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -975,7 +989,7 @@ mod tests {
                     mark,
                     &version,
                     || true,
-                    tokio::time::sleep(FAR),
+                    tokio::time::sleep(std::time::Duration::from_secs(1)),
                     || tokio::time::sleep(ATTEMPT),
                 ),
             )
@@ -983,6 +997,34 @@ mod tests {
             .unwrap_or_else(|_| panic!("{what} of {stall}: still waiting"));
             assert_eq!(done, Ok(Removed::Unfinished), "{what} of {stall}");
         }
+    }
+
+    /// #702, item 5: a claim the bucket answers later than one request's
+    /// bound, but before the mark's deadline, is waited for. Cut at the
+    /// request's bound it could still land and date the mark again, so a
+    /// slow bucket would keep the actor unacquirable meeting after meeting.
+    #[tokio::test]
+    async fn a_slow_claim_is_waited_for_until_the_marks_deadline() {
+        use crate::lease::Bucket as _;
+        let config = LeaseConfig::default_safe();
+        let mut b = stalled("replace", "/owners/");
+        b.slow = Some(ATTEMPT * 6);
+        let (keys, mark, version) = stale_mark(&b).await;
+        let now = 1_001 + stale_mark_ms(&config);
+        let done = finish(
+            &b,
+            &Clocked(now),
+            &config,
+            &keys,
+            mark,
+            &version,
+            || true,
+            tokio::time::sleep(std::time::Duration::from_secs(5)),
+            || tokio::time::sleep(ATTEMPT),
+        )
+        .await;
+        assert_eq!(done, Ok(Removed::Done));
+        assert_eq!(b.inner.get(&keys.record).await.unwrap(), None);
     }
 
     #[test]
