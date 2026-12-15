@@ -244,7 +244,15 @@ another is refused at the call. Then:
   ([what a kill inside a block leaves](#what-a-kill-inside-a-block-leaves)).
 - **The pool** is one per binding, as for one server: its `pool` bound
   counts the connections to every primary together. An idle connection
-  to a node that is no longer a primary of the map is closed.
+  to a node that is no longer a primary of the map is closed. When the
+  pool is full and a call needs a primary none of its idle connections
+  reaches, the oldest idle connection (another primary's) is closed to
+  open one: a pool smaller than the calls in flight across the primaries
+  reopens connections continuously, even with nothing moving in the
+  cluster. Until the pool bounds each primary on its own, size `pool` at
+  least to the calls a node runs at once on the binding, and no lower
+  than the number of primaries; a shift of the calls from one primary to
+  another still reopens up to `pool` connections each time.
 
 Every node the cluster names (in its shards' answer or in a redirect) is
 checked against the [connection policy](#where-a-connection-may-go)

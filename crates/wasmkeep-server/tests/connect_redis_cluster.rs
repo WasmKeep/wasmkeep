@@ -1122,3 +1122,87 @@ async fn a_redirect_to_a_node_not_allowed_is_refused_and_never_dialled() {
         "a node's port was logged"
     );
 }
+
+/// #662: a cluster binding over three primaries, with a static map and
+/// steady calls spread over every primary, keeps its connections. Seen in
+/// a test cluster: a binding of `pool = 5` reopened about 70 connections
+/// a second with nothing moving. `hello` hashes to slot 866, `bar` to
+/// 5061, `foo` to 12182: one key per primary.
+///
+/// Ignored until the pool's rule changes: the binding's one bound is
+/// shared by every primary, and a call to a primary with no idle
+/// connection of its own, the pool full, closes the oldest idle
+/// connection (another primary's) to open one (`connect/pool.rs`,
+/// `checkout`). Run it with `--run-ignored only`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "#662: the pool's eviction across primaries reopens connections"]
+async fn a_static_cluster_under_steady_calls_keeps_its_connections() {
+    let all = Arc::new(OnceLock::<[SocketAddr; 3]>::new());
+    let mut nodes = Vec::new();
+    for _ in 0..3 {
+        let map = Arc::clone(&all);
+        nodes.push(
+            scripted(move |cmd| {
+                let [a, b, c] = *map.get().unwrap();
+                let upper: Vec<String> = cmd.iter().map(|w| w.to_ascii_uppercase()).collect();
+                match upper
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+                {
+                    ["PING"] => "+PONG\r\n".into(),
+                    ["CLUSTER", "SHARDS"] => {
+                        shards(&[(0, 5000, a), (5001, 10000, b), (10001, 16383, c)])
+                    }
+                    ["GET", _] => "$1\r\nx\r\n".into(),
+                    _ => "+OK\r\n".into(),
+                }
+            })
+            .await,
+        );
+    }
+    all.set([nodes[0].0, nodes[1].0, nodes[2].0]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Arc::new(
+        start(
+            dir.path(),
+            &[(
+                "cache",
+                format!("redis://{}", nodes[0].0),
+                Some(RedisMode::Cluster),
+            )],
+            &["127.0.0.0/8"],
+        )
+        .await,
+    );
+    // Warm: each primary has been reached once.
+    for key in ["hello", "bar", "foo"] {
+        let r = post(&node, "warm", "command", &format!("GET\n{key}")).await;
+        assert_eq!(r, "Bulk([120])");
+    }
+    let warm: usize = nodes.iter().map(|(_, n)| n.load(Ordering::SeqCst)).sum();
+    // Twelve actors at once, each 30 calls over the three primaries.
+    let mut calls = Vec::new();
+    for i in 0..12 {
+        let node = Arc::clone(&node);
+        calls.push(tokio::spawn(async move {
+            for j in 0..30 {
+                let key = ["hello", "bar", "foo"][(i + j) % 3];
+                let r = post(&node, &format!("x{i}"), "command", &format!("GET\n{key}")).await;
+                assert_eq!(r, "Bulk([120])");
+            }
+        }));
+    }
+    for c in calls {
+        c.await.unwrap();
+    }
+    let total: usize = nodes.iter().map(|(_, n)| n.load(Ordering::SeqCst)).sum();
+    // At most a pool's worth of connections beyond the warm ones: 360
+    // calls with nothing moving must not reopen connections call by call.
+    assert!(
+        total - warm <= 4,
+        "{} connections opened for 360 calls ({warm} to warm up)",
+        total - warm
+    );
+}

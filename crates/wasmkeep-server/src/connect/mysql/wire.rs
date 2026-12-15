@@ -611,8 +611,8 @@ fn value(r: &mut Reader<'_>, column: &Column, charset: u16) -> Result<Value, Rea
                 Value::Text(text(b)?)
             }
         }
-        // BIT, GEOMETRY
-        16 | 255 => Value::Bytes(r.lenenc_bytes()?.to_vec()),
+        // BIT, GEOMETRY, and MySQL 9's VECTOR (packed 32-bit floats)
+        16 | 242 | 255 => Value::Bytes(r.lenenc_bytes()?.to_vec()),
         _ => return Err(ReadError::Protocol),
     })
 }
@@ -1864,6 +1864,27 @@ mod tests {
         assert_eq!(
             format!("{:?}", row(&[0, 0b100], &[column]).unwrap()),
             format!("{:?}", vec![Value::Null])
+        );
+    }
+
+    #[test]
+    fn a_vector_column_reads_as_bytes() {
+        // #608: MySQL 9's `VECTOR` (type 242), length-encoded like a blob:
+        // its bytes, not a protocol error that ends the session.
+        let column = (
+            Column {
+                name: "v".into(),
+                type_code: 242,
+                flags: 0,
+            },
+            BINARY,
+        );
+        let one = 1.0f32.to_le_bytes();
+        let mut packet = vec![0, 0, 4];
+        packet.extend(one);
+        assert_eq!(
+            format!("{:?}", row(&packet, &[column]).unwrap()),
+            format!("{:?}", vec![Value::Bytes(one.to_vec())])
         );
     }
 

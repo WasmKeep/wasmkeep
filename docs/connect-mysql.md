@@ -117,7 +117,7 @@ const { changed, lastInsertId } = mysql.exec("main",
   | `FLOAT`, `DOUBLE` | `float32`, `float64` | `f32`, `f64` | `number` |
   | `DECIMAL` | `decimal`, exact text | `String` | `string` |
   | `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, `SET` | `text` | `String` | `string` |
-  | `BINARY`, `VARBINARY`, `BLOB`, `BIT`, spatial | `bytes` | `Vec<u8>` | `Uint8Array` |
+  | `BINARY`, `VARBINARY`, `BLOB`, `BIT`, spatial, `VECTOR` (MySQL 9: packed 32-bit floats) | `bytes` | `Vec<u8>` | `Uint8Array` |
   | `JSON` (MySQL; MariaDB's is `LONGTEXT`) | `json` | `String` | `string` |
   | `DATE` | `date`, `2026-11-14` | `String` | `string` |
   | `TIME` (a duration) | `time`, `-838:59:59` | `String` | `string` |
