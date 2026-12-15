@@ -1421,13 +1421,21 @@ ends:
   and is sent again, newly signed, under the `503` rule above; refused
   throughout, the take is `unavailable` (counted `busy`, the target
   backed off for a heartbeat horizon, not suspected). The cold take of a
-  socket follows the same rule. Nothing else changes: a connection that
-  cannot be opened, no answer in time, a target no longer trusted, and
-  a `403`, `404` or `409` are answered as before. No check is weakened:
-  the target verifies the certificate, the heartbeat and the signature
-  on every try, and a take is sent again only when the target never
-  read it (a take is idempotent: a node that holds the actor answers
-  `held`).
+  socket follows the same rule. Nothing else changes on a first try: a
+  connection that cannot be opened, no answer in time, a target no
+  longer trusted, and a `403`, `404` or `409` are answered as before.
+  Unless it follows a refused handshake (or a `503`): a later try that
+  fails another way ends `unavailable`, as under the `503` rule. No
+  check is weakened: the target verifies the certificate, the heartbeat
+  and the signature on every try, and a take is sent again only when
+  the target never read it (a take is idempotent: a node that holds the
+  actor answers `held`). A take handed back unsent proves only that the
+  target did not read it, not that it is alive: a target that dies
+  between the handshake and the write ends `unavailable`, backed off but
+  not suspected, and its heartbeat's expiry takes it out of the view as
+  for any dead node. A target that refuses the mover's certificate for
+  good is never suspected by takes: each pass costs the mover 2 s, then
+  the target's backoff, doubling.
 
 What a move closed is charged to the period's budget, not what it was
 expected to close.
@@ -1609,7 +1617,10 @@ bound:
 
 **2. Edges raced once the node served.** Two causes, both fixed:
 
-- *A take answered `503` blamed the home.* A node answers a take `503`
+- *A take answered `503` blamed the home.* (A take refused at the TLS
+  handshake, which the home never read, is retried and judged the same
+  way since the amendment of 2026-12-15 to the move's ends.) A node
+  answers a take `503`
   when it cannot take the actor at that moment and asks for a retry: it
   is draining, it cannot open the secrets, the acquisition or the
   restore cannot finish now, or the call was signed before it started.
@@ -1673,7 +1684,14 @@ nodes left, within a bound that includes this one, shows the pause ends;
 `cluster/wire_tests.rs`: a take answered `503` twice is signed and sent
 again until it is held, one answered `503` throughout is `unavailable`
 within its retries, one answered `503` then `500` is `unavailable`, and a
-`500` alone is `failed` and not sent again; an operator's move of an edge
+`500` alone is `failed` and not sent again; `tests/revocation.rs`
+(amendment of 2026-12-15): `a_take_refused_at_the_handshake_is_sent_again_once_the_mover_is_live`
+(a take the home refused at the handshake is sent again and held once
+the mover's heartbeat is live there, the home neither suspected nor
+backed off) and
+`a_take_refused_at_every_handshake_leaves_its_target_backed_off_not_suspected`
+(refused throughout, it is `unavailable` after its 2 s of retries, the
+home backed off, not suspected); an operator's move of an edge
 to a node that is not its home, with clients through the moving node,
 ends on its target (a guard: it passes without the move check too, as
 the gap is short on an in-memory bucket); `tests/cluster/spread.rs`:

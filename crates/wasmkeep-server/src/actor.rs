@@ -992,19 +992,26 @@ impl ActorService {
     }
 
     /// Tests: sends `peer` a take call for actor `class/name` of the
-    /// default tenant as a parked room's move does, with the take's own
-    /// retries, and judges `peer` as the rebalance pass would by how that
+    /// default tenant as a parked room's move does, retried for
+    /// `retry_for` (a move's: two seconds) while answered `503` or refused
+    /// at the handshake, and judges `peer` as the rebalance pass would by how that
     /// move ended (backed off, suspected, or its failures forgotten): the
     /// take's answer, as `Debug` prints it. Counts no move in the metrics.
     #[cfg(feature = "test-hooks")]
-    pub async fn move_take_for_tests(&self, peer: &str, class: &str, name: &str) -> String {
+    pub async fn move_take_for_tests(
+        &self,
+        peer: &str,
+        class: &str,
+        name: &str,
+        retry_for: Duration,
+    ) -> String {
         let (Some(cluster), Ok(address)) = (
             self.inner.cluster.as_ref(),
             ActorAddress::new("default", class, name),
         ) else {
             return "no cluster".to_owned();
         };
-        let answer = cluster.take(peer, &address).await;
+        let answer = cluster.take_within(peer, &address, retry_for).await;
         let said = format!("{answer:?}");
         let end = moving::parked_end(cluster, peer, &address, answer);
         rebalancing::judge_target(&self.inner, cluster, peer, end);

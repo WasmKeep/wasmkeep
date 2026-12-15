@@ -1608,6 +1608,14 @@ async fn refused_takes(store: &Arc<dyn ObjectStore>, da: &Path, db: &Path) -> (N
 /// sent again (`TAKE_RETRY_PAUSE`).
 const TAKE_RETRY_PAUSE: Duration = Duration::from_millis(250);
 
+/// How long a move's take is sent again after a `503` or a refused
+/// handshake (`TAKE_RETRY_FOR`).
+const TAKE_RETRY_FOR: Duration = Duration::from_secs(2);
+
+/// The longest a take may be sent again: its 10 s (`TAKE_TIMEOUT`), of
+/// which the last second sends no try.
+const TAKE_RETRY_MOST: Duration = Duration::from_secs(9);
+
 /// Issue #655: as for the call above, `a` refuses `b`'s handshake for a
 /// moment while `b` is fine (`a` restarted, or `b`'s heartbeat aged out
 /// in `a`'s view under load), and `b` asks `a` to take an actor, as a
@@ -1630,7 +1638,15 @@ async fn a_take_refused_at_the_handshake_is_sent_again_once_the_mover_is_live() 
     // after.
     let asked = Instant::now();
     let mover = b.service.clone();
-    let take = tokio::spawn(async move { mover.move_take_for_tests("a", "t", "on-a").await });
+    // Retried for as long as a take may be, not a move's 2 s: b's
+    // heartbeat must land and a must read it within the retries, which
+    // takes a few periods here and can take more than a second on a slow
+    // runner. What a move does once its 2 s are out is the next test's.
+    let take = tokio::spawn(async move {
+        mover
+            .move_take_for_tests("a", "t", "on-a", TAKE_RETRY_MOST)
+            .await
+    });
     tokio::time::sleep(Duration::from_millis(30)).await;
     b.gate.beats.store(true, Ordering::SeqCst);
     let answer = take.await.unwrap();
@@ -1671,7 +1687,10 @@ async fn a_take_refused_at_every_handshake_leaves_its_target_backed_off_not_susp
     let (a, b, visits) = refused_takes(&store, da.path(), db.path()).await;
 
     let asked = Instant::now();
-    let answer = b.service.move_take_for_tests("a", "t", "on-a").await;
+    let answer = b
+        .service
+        .move_take_for_tests("a", "t", "on-a", TAKE_RETRY_FOR)
+        .await;
     let took = asked.elapsed();
     let doubts = b.service.doubts_for_tests("a");
     b.gate.beats.store(true, Ordering::SeqCst);

@@ -2273,7 +2273,7 @@ const CROWDED_DRAIN_WRITES: usize = 300;
 /// Once a serves, its edges go home with no take refused or failed (no
 /// target backed off or suspected), none woken on a third node in a
 /// move's gap (no move ends `taken_elsewhere`), no move ended `busy` and
-/// no take answered `503` (a take sent again after a handshake a refused
+/// no take answered `503` (a take sent again after a handshake that a refused
 /// is counted in neither, unless refused throughout), every client connected
 /// again and closed with 1012 at most twice (the drain, the move home).
 #[tokio::test(flavor = "multi_thread")]

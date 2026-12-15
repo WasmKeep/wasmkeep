@@ -172,8 +172,10 @@ The text under a version's heading is its GitHub release text
   take answered `503` is, every 250 ms for 2 s; refused throughout, the
   move ends `busy` and the target is backed off without being
   suspected. A socket's cold take is retried the same way. Other
-  failures (no connection, no answer in time, a target no longer
-  trusted, a `403`, `404` or `409`) are unchanged.
+  failures on a first try (no connection, no answer in time, a target
+  no longer trusted, a `403`, `404` or `409`) are unchanged; after a
+  refused handshake, as after a `503`, a try that fails another way
+  ends the take `unavailable`.
 - **NATS: a responder's own `503` is no longer `no-responders`** (#619).
   Only the server's own status (`NATS/1.0 503`, no description, no body,
   no header but `Nats-Subject`) reads as nobody listening, which both
