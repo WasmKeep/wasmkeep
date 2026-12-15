@@ -3179,11 +3179,14 @@ enum RwCase {
     /// record names a store, or after naming one and acknowledging on it.
     NamedAfterRestore,
     /// A tenure acquired with no witness (#581) names one after its
-    /// restore; that store then leaves with no other to name. "No
-    /// witness" was written at acquisition, so the tenure is spent and
-    /// keeps naming the store (#681); its owner then stops, and the
-    /// takeover seals that store, still there.
-    SpentAfterNaming,
+    /// restore, the first try of that write still in flight; that store
+    /// leaves with no other to name, and the tenure writes "no witness"
+    /// (#681). Another store is named, the first try again in flight, and
+    /// leaves too with nothing acknowledged since: a second "no witness"
+    /// would have the bytes of the first, so the tenure is spent. The late
+    /// copies land, or not, on whatever the record is; the owner stops and
+    /// the takeover seals the store the record names, still there.
+    NoneOnceAfterNaming,
 }
 /// The cases [`rewrite_simulate`] picks from by seed. The case of #579
 /// runs on its own seeds ([`rewrite_simulate_in`]), so that adding it left
@@ -3227,6 +3230,8 @@ enum RwMutant {
     StaleRelease,
     /// A release sent while its hold's rewrite is still being sent.
     ReleaseDoesNotWait,
+    /// A tenure writes "no witness" a second time.
+    NoneAgain,
     /// A `peer-held` acquisition names its witness in the record it
     /// writes, before its restore.
     NamedAtAcquisition,
@@ -3236,6 +3241,7 @@ impl RwMutant {
         match self {
             Self::BacklogLeft => OwnersFault::RewriteWithBacklog,
             Self::NamedAgain => OwnersFault::NamesAgain,
+            Self::NoneAgain => OwnersFault::NoneAgain,
             Self::KeepsHead => OwnersFault::RewriteKeepsHead,
             Self::StaleRelease => OwnersFault::ReleaseIgnoresAttempt,
             _ => OwnersFault::None,
@@ -3453,6 +3459,20 @@ impl Rw {
             o.late_dead += flying - landed;
         });
         landed
+    }
+    /// The record is still the one the holder wrote last: no late copy of
+    /// an earlier write of its tenure landed on it.
+    async fn record_is_the_holders(&self, h: &Holder) {
+        let version = h
+            .cell
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|hold| hold.version.clone());
+        let found = self.mem.get(KEY).await.unwrap().map(|(_, v)| v);
+        if version.is_some() && found != version {
+            self.violation(STALE_LANDED);
+        }
     }
     /// A taker's acquisition: a conditional write that met a record
     /// written since its read is unresolved, its resolver finds the record
@@ -4410,32 +4430,52 @@ fn rewrite_simulate_in(seed: u64, mutant: RwMutant, case: RwCase) -> RwOut {
                 }
                 x.taken_over("b", "j1").await;
             }
-            RwCase::SpentAfterNaming => {
+            RwCase::NoneOnceAfterNaming => {
                 let named = takeover::named_at_acquisition(true, || Some(a_ref));
                 assert_eq!(named, None);
                 let mut h = Holder::first(&x, named).await;
                 assert!(
-                    h.peers().named.has(None),
-                    "\"no witness\" written at acquisition"
+                    !h.peers().named.has(None),
+                    "the acquired record is not the tenure's \"no witness\""
                 );
+                // Named after the restore; the first try of that write is
+                // still in flight, conditioned on the acquired record.
                 assert_eq!(
-                    h.rewrite(&x, Some(b_ref), Delivery::Prompt).await,
+                    h.rewrite(&x, Some(b_ref), Delivery::Twin).await,
                     Some(Rewritten::Written)
                 );
-                h.writes(&x, 1 + rng.below(3), 0);
-                // Its store leaves, and no other can be named: the only
-                // value left would be "no witness".
-                h.level_ends(&x);
+                h.writes(&x, rng.below(3), 0);
+                // Its only peer leaves: "no witness", once.
+                h.queue.end_level();
                 h.drain(&x);
-                assert_eq!(h.begin(&x, None), Err(NoRewrite::Spent));
+                assert_eq!(
+                    h.rewrite(&x, None, Delivery::Prompt).await,
+                    Some(Rewritten::Written)
+                );
+                // The late copy of the first rewrite never lands on it.
+                if rng.chance(50) {
+                    x.land_late();
+                    x.record_is_the_holders(&h).await;
+                }
+                // Another store is named, its first try in flight on the
+                // "no witness" record, and leaves too, with nothing
+                // acknowledged since.
+                assert_eq!(
+                    h.rewrite(&x, Some(a_ref), Delivery::Twin).await,
+                    Some(Rewritten::Written)
+                );
+                h.queue.end_level();
+                if h.rewrite(&x, None, Delivery::Prompt).await.is_none() {
+                    assert_eq!(h.peers().witness, Some(a_ref));
+                }
+                x.land_late();
+                x.record_is_the_holders(&h).await;
                 // Strict from here: writes wait for the bucket.
                 let kept = rng.below(2);
                 h.writes(&x, kept + rng.below(2), kept);
-                let record = x.mem.record().unwrap();
-                assert_eq!(record.witness().map(|w| w.store.0), Some(ID_B.0));
                 h.stop(&x);
-                // The store is still there: the takeover seals it and
-                // serves every acknowledged write.
+                // The store the record names is still there: the takeover
+                // seals it and serves every acknowledged write.
                 x.taken_over("b", "j1").await;
             }
             RwCase::NamedAfterRestore => {
@@ -4734,23 +4774,46 @@ fn a_tenure_lost_around_its_naming_is_taken_over() {
     println!("{total:?}");
 }
 
-/// #681 (known cost of #581): a tenure that acquired with no witness has
-/// written "no witness" once already, so once the store it named leaves
-/// with no other to name it is spent and keeps naming that store. No
-/// acknowledged write is at risk: the takeover seals that store, still
-/// there, and serves them all.
+/// #681: a tenure acquired with no witness names one after its restore,
+/// and may write "no witness" once when that store leaves with no other to
+/// name; a second time it is spent and keeps naming its store, which the
+/// takeover then seals. No late copy of the tenure's earlier writes lands
+/// on its record.
 #[test]
-fn a_tenure_named_after_its_restore_is_spent_when_its_store_leaves() {
+fn a_tenure_named_after_its_restore_writes_no_witness_once() {
     let mut total = RwOut::default();
     for seed in 0..seeds() {
-        let out = rewrite_simulate_in(seed, RwMutant::None, RwCase::SpentAfterNaming);
+        let out = rewrite_simulate_in(seed, RwMutant::None, RwCase::NoneOnceAfterNaming);
         assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        total.written_none += out.written_none;
         total.spent += out.spent;
         total.served += out.served;
-        total.acknowledged += out.acknowledged;
+        total.late_dead += out.late_dead;
     }
     assert!(
-        total.spent as u64 == seeds() && total.served as u64 >= seeds() && total.acknowledged > 0,
+        total.written_none as u64 == seeds()
+            && total.spent as u64 == seeds()
+            && total.served as u64 >= seeds()
+            && total.late_dead > 0,
         "{total:?}"
+    );
+    println!("{total:?}");
+}
+
+/// Two rewritten "no witness" records of one tenure, with nothing
+/// acknowledged between them, carry the same bytes: the late copy of the
+/// write conditioned on the first lands on the second.
+#[test]
+fn a_second_no_witness_is_caught() {
+    let caught = (0..seeds())
+        .filter(|&seed| {
+            rewrite_simulate_in(seed, RwMutant::NoneAgain, RwCase::NoneOnceAfterNaming).violation
+                == Some(STALE_LANDED)
+        })
+        .count();
+    println!("NoneAgain: caught on {caught} seeds");
+    assert!(
+        caught * 2 >= seeds() as usize,
+        "a second \"no witness\" was caught on {caught} seeds only"
     );
 }

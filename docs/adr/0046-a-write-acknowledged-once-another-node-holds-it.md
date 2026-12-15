@@ -1518,29 +1518,45 @@ A tenure lost after it is the case W1 to W8 already cover.
   are acknowledged at the bucket until that write landed (about a
   second after the restore on a quiet bucket; longer if a write keeps the
   backlog from emptying, W1).
-- **"No witness" is spent at acquisition, for every tended tenure** (W4
-  counts the record a tenure acquired with: `Named::acquired(None, None)`
-  marks "no witness" written). With **one eligible peer** (two nodes, or
-  three with one away), the first drain of that peer, or its absence for
-  2 minutes, leaves the tenure with nothing to write: it stays naming the
-  leaving store, strict (`spent`), where before it wrote "no witness". On
-  three nodes it takes the second store this tenure would name. Writes
-  are not at risk: W1 put everything acknowledged in the bucket before the
-  level ended. Availability and operations are: `cluster forget` keeps
-  the lease of a node a record names, so it refuses to forget that node,
-  and if the owner then stops uncleanly, the takeover seals that store
-  at the tail's generation. A store still there answers. One that is gone
-  answers 503 until `wasmkeep actor accept-loss`. Relaxing W4 for this
-  case (showing that a later "no witness" can never repeat the bytes of
-  the record acquired with) is #681, required before `0.16` is
-  released; it is not part of this change.
+- **"No witness" once more, after the naming** (#681, W4 as amended). W4
+  counted the record a tenure acquired with as its one "no witness", so
+  a tenure that acquired naming none could never drop the store it named
+  later: with one eligible peer (two nodes, or three with one away), the
+  first drain of that peer, or its absence for 2 minutes, left it
+  `spent`, naming the leaving store. `cluster forget` then refused that
+  node, and after an unclean stop of the owner calls answered 503 until
+  the store answered or the loss was accepted. W4 now reads: a tenure
+  writes each store at most once and "no witness" at most once **in its
+  rewrites**. The record it acquired with counts only if it could have
+  the bytes of a rewrite. It cannot when its recorded head is set below
+  its generation: an acquisition writes an inherited requirement's
+  `set-at`, or 0, and every rewrite writes the generation (W7). So one
+  rewritten "no witness" never has the acquired record's bytes, and a
+  late copy of the first rewrite, conditioned on the acquired record,
+  never lands on it. Two rewritten ones would have the same bytes
+  whenever nothing was acknowledged between them, so the second is still
+  refused (`spent`). `Named::acquired` takes the acquisition record's
+  `set-at` into account (an acquisition record that is not set below its
+  generation still counts, and debug builds assert it never happens).
 - Mixed versions: a node of `0.15` beside one of `0.16` names at
   acquisition; both records are ones every release since `0.13` reads and
   writes. Nothing on the wire or in a format changes.
 
 ### Tested
 
-`sim/tests/madsim_witness.rs`, the rewrite part, gains the case of the
+`sim/tests/madsim_witness.rs`, the rewrite part, gains two cases. The
+first (#681): a tenure acquired with no witness names one after its
+restore, with the first try of that write still in flight; the store
+leaves and the tenure writes "no witness"; another store is named, its
+first try in flight too, and leaves with nothing acknowledged since:
+the tenure is spent, no late copy lands on its record, and the takeover
+seals the store the record names. Its mutant writes "no witness" a
+second time, and the late copy of the write conditioned on the first
+lands on it (caught on every seed). On three nodes
+(`tests/cluster/witness_rewrite.rs`, over TLS), with one node stopped,
+the only peer is asked to drain and the holder's record then names no
+witness, in the same tenure; with the acquired record counted, it keeps
+naming the draining node. The second simulation case is the case of the
 issue: a node stops, the owner acquires while its view still lists it
 (the real choice gives that node's store), that store is replaced, and
 the owner stops before its restore is verified, after it and before its

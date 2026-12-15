@@ -46,6 +46,13 @@ pub const NAMINGS: usize = 8;
 /// pointer never written twice is bytes never written twice: a write
 /// conditioned on a record's bytes, however late it lands, never lands on
 /// a later record of the tenure.
+///
+/// An acquired record that names nothing does not count as the tenure's
+/// "no witness" when its recorded head is set below its generation (#681):
+/// every rewrite sets it at the generation, so a rewritten "no witness"
+/// never has the acquired record's bytes. One rewritten "no witness" is
+/// allowed then, not two: two would carry the same bytes whenever nothing
+/// was acknowledged between them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Named {
     stores: [Option<StoreId>; NAMINGS],
@@ -54,13 +61,15 @@ pub struct Named {
 
 impl Named {
     /// What a tenure acquired naming `witness` beside `tail` starts with:
-    /// its witness, or "no witness" if it carries neither. A record with a
-    /// tail is neither: no rewrite writes a tail.
-    pub fn acquired(witness: Option<Witness>, tail: Option<Tail>) -> Self {
+    /// its witness, or "no witness" if it carries neither, unless
+    /// `set_below` (its recorded head is set below its generation, so no
+    /// rewrite can repeat its bytes). A record with a tail is neither: no
+    /// rewrite writes a tail.
+    pub fn acquired(witness: Option<Witness>, tail: Option<Tail>, set_below: bool) -> Self {
         let mut named = Self::default();
         match (witness, tail) {
             (Some(w), _) => named.stores[0] = Some(w.store),
-            (None, None) => named.nothing = true,
+            (None, None) => named.nothing = !set_below,
             (None, Some(_)) => {}
         }
         named
@@ -352,6 +361,8 @@ pub struct RewriteFault {
     pub keeps_head: bool,
     /// A witness with a backlog is dropped.
     pub with_backlog: bool,
+    /// "No witness" is written again in one tenure.
+    pub none_again: bool,
 }
 
 /// The first step of a hold's second write of its record (ADR 0046):
@@ -370,7 +381,7 @@ pub fn rewriting(
     valid: impl FnOnce() -> bool,
     witness: Option<Witness>,
 ) -> Result<Attempt, NoRewrite> {
-    rewriting_inner(cell, valid, witness, (false, false, false))
+    rewriting_inner(cell, valid, witness, (false, false, false, false))
 }
 
 /// [`rewriting`], broken as `fault` says (simulation builds).
@@ -385,7 +396,12 @@ pub fn rewriting_with(
         cell,
         valid,
         witness,
-        (fault.names_again, fault.keeps_head, fault.with_backlog),
+        (
+            fault.names_again,
+            fault.keeps_head,
+            fault.with_backlog,
+            fault.none_again,
+        ),
     )
 }
 
@@ -393,7 +409,7 @@ fn rewriting_inner(
     cell: &Mutex<Option<Hold>>,
     valid: impl FnOnce() -> bool,
     witness: Option<Witness>,
-    (names_again, keeps_head, with_backlog): (bool, bool, bool),
+    (names_again, keeps_head, with_backlog, none_again): (bool, bool, bool, bool),
 ) -> Result<Attempt, NoRewrite> {
     let mut guard = cell
         .lock()
@@ -420,7 +436,7 @@ fn rewriting_inner(
     if peers.tail.is_none() && peers.witness == witness {
         return Err(NoRewrite::Same);
     }
-    if peers.named.has(witness) && !names_again {
+    if peers.named.has(witness) && !names_again && !(none_again && witness.is_none()) {
         return Err(NoRewrite::Spent);
     }
     if !peers.named.has(witness) && !peers.named.add(witness) {
@@ -526,6 +542,19 @@ pub fn end(cell: &Mutex<Option<Hold>>) -> Option<Hold> {
 mod tests {
     use super::*;
     use crate::lease::Version;
+
+    /// #681: an acquired record that names nothing is the tenure's "no
+    /// witness" only if a rewrite could repeat its bytes (its recorded
+    /// head not set below its generation). One rewritten "no witness" is
+    /// allowed, never two.
+    #[test]
+    fn an_acquired_record_set_below_its_generation_leaves_no_witness_free() {
+        let mut free = Named::acquired(None, None, true);
+        assert!(!free.has(None));
+        assert!(free.add(None));
+        assert!(free.has(None), "one rewritten \"no witness\", not two");
+        assert!(Named::acquired(None, None, false).has(None));
+    }
 
     fn cell() -> Mutex<Option<Hold>> {
         Mutex::new(Some(Hold {

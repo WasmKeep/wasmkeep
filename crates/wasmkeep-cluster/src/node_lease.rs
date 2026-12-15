@@ -2522,6 +2522,8 @@ pub enum OwnersFault {
     AcquireUnconditional,
     /// A tenure writes a pointer it wrote before.
     NamesAgain,
+    /// A tenure writes "no witness" a second time.
+    NoneAgain,
     /// A rewritten record keeps the head its hold inherited.
     RewriteKeepsHead,
     /// A record is written again while acknowledged writes may be on its
@@ -2928,11 +2930,29 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                     named: crate::hold_cell::Named::acquired(
                         attempted.witness().copied(),
                         attempted.tail().copied(),
+                        Self::set_below(attempted),
                     ),
                     ..Default::default()
                 },
             },
         }
+    }
+
+    /// Whether the recorded head `attempted` (an acquisition's record)
+    /// carries is set below its generation (#681): an acquisition writes
+    /// an inherited requirement's `set-at`, or 0, while a rewrite sets it
+    /// at the generation. Then a rewritten "no witness" never has the
+    /// acquired record's bytes, and the tenure may write one.
+    fn set_below(attempted: &OwnerRecord) -> bool {
+        let below = attempted
+            .recorded
+            .as_ref()
+            .is_some_and(|r| r.set_at < attempted.generation);
+        debug_assert!(
+            attempted.recorded.is_none() || below,
+            "an acquisition's recorded head is set below its generation: {attempted:?}"
+        );
+        below
     }
 
     /// Whether a hold acquired naming a witness starts drained (the real
@@ -3420,6 +3440,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 witness,
                 crate::hold_cell::RewriteFault {
                     names_again: self.fault == OwnersFault::NamesAgain,
+                    none_again: self.fault == OwnersFault::NoneAgain,
                     keeps_head: self.fault == OwnersFault::RewriteKeepsHead,
                     with_backlog: self.fault == OwnersFault::RewriteWithBacklog,
                 },
@@ -7620,7 +7641,7 @@ mod tests {
                 assert_eq!(
                     hold.head.peers,
                     Peers {
-                        named: hold_cell::Named::acquired(None, None),
+                        named: hold_cell::Named::acquired(None, None, head),
                         ..Peers::default()
                     }
                 );
