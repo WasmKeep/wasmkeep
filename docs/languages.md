@@ -520,6 +520,17 @@ stored as the code encodes them (a `Stored` value in Rust, JSON in
 TypeScript), which no column type tells apart: keep a workflow class in
 one language. The other SDKs keep no pattern tables of their own.
 
+**The scaling patterns' callers.** The aggregation tree
+([ADR 0047](adr/0047-aggregation-trees-on-the-directory.md)) and the
+sharded map ([ADR 0049](adr/0049-sharding-on-the-directory.md)) keep their
+node classes (leaf, sum, shard, keeper, directory) in Rust or TypeScript.
+From 0.16 the Go SDK also has their callers: `directory` (a map's lookup),
+`aggregate` (adds, reads, setup), the mapped `kv` client and `shard.Admin`
+([Go](kv-and-queues.md#go)). An app in Go deploys the Rust or TypeScript
+classes as internal classes and calls them; their `v1` wire is the same
+from every SDK, and the Go tests read the shared vectors
+([`conformance/patterns`](../conformance/patterns/README.md)).
+
 ## What the tiers require
 
 The [language support policy](language-support.md) has the criteria, what
