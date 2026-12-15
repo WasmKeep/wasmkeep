@@ -52,16 +52,18 @@ After `0.16.0`, in this order. The first names a direction: it needs its
 design record accepted first, and it changes place if a user's need or a
 measurement says so.
 
-1. `0.17.0`: **faster, and compared, on dedicated hardware.**
-   Performance targets on dedicated hardware with a stated scale
-   envelope; the comparison with celld on a cloud bucket with a node per
-   machine ([one machine is measured](docs/compared-with-celld.md)); a
-   run against AWS S3; the first slice of the
-   [comparison suite](#stretch-goal-the-benchmark-showdown) anyone can
-   run; and the speed fixes those numbers call for, fewer bucket writes
-   per event among them. Until then, numbers come from three small
-   nodes and one bucket, and say so. Also the design record of what
-   `1.0` promises.
+1. `0.17.0`: **scaling that runs itself.** The removal of ended actors
+   keeps up with fast churn (more work per pass when a backlog exists,
+   and fair across classes); resharding and moves started automatically,
+   slowly and within limits, on top of `0.16`'s on-request tools; a
+   single large room past 10,000 clients, by moving the room's own
+   housekeeping out of its mailbox; NATS subscriptions that wake actors.
+
+Performance targets on dedicated hardware, the comparison with celld on
+a cloud bucket and a run against AWS S3 come last, right before `1.0`,
+on the finished feature set, followed by one optimization pass. Until
+then, every release is checked for regressions on three small nodes and
+one bucket, and its numbers say so.
 
 Required before a stable `1.0`: within `1.x`, every upgrade is rolling,
 one node at a time. Each release above proves it once more.
