@@ -225,12 +225,21 @@ const SCRIPTS: &[&str] = &[
 ];
 
 /// Whether `args` runs a script or a function.
-fn is_script(args: &[Vec<u8>]) -> bool {
+pub(super) fn is_script(args: &[Vec<u8>]) -> bool {
     args.first().is_some_and(|name| {
         SCRIPTS
             .iter()
             .any(|s| s.as_bytes().eq_ignore_ascii_case(name))
     })
+}
+
+/// What a script refused on `binding` answers (`not-allowed`).
+pub(super) fn scripts_refused(binding: &str) -> String {
+    format!(
+        "connection {binding}: scripts and functions are refused while the binding's Redis \
+         user may run MIGRATE or CLUSTER MEET, which a script could use to reach addresses the \
+         node does not allow; run `ACL SETUSER <user> -migrate -cluster|meet` on the server"
+    )
 }
 
 /// Which probe an answer is for.
@@ -252,18 +261,25 @@ pub(super) enum Probe {
 /// `CLUSTERDOWN`, a redirect, a success.
 pub(super) fn probe_closed(probe: Probe, answer: &Result<Vec<Node>, String>) -> bool {
     let Err(e) = answer else { return false };
-    let e = e.to_ascii_lowercase();
-    if e.starts_with("err unknown command") {
+    // The error's code, matched exactly, and the rest of its message in
+    // the forms Redis and Valkey write.
+    let (code, rest) = e.split_once(' ').unwrap_or((e.as_str(), ""));
+    if code == "ERR" && rest.starts_with("unknown command '") {
         return true;
     }
-    let refused =
-        |cmd: &str| e.starts_with("noperm") && e.contains(&format!("to run the '{cmd}' command"));
+    // `NOPERM User <name> has no permissions to run the '<cmd>' command`:
+    // the ACL refusing the command itself, not a key or a channel.
+    let refused = |cmd: &str| {
+        code == "NOPERM"
+            && rest.starts_with("User ")
+            && rest.ends_with(&format!(" has no permissions to run the '{cmd}' command"))
+    };
     match probe {
         Probe::Migrate => refused("migrate"),
         Probe::Meet => {
             refused("cluster|meet")
                 || refused("cluster")
-                || (e.starts_with("err") && e.contains("cluster support disabled"))
+                || (code == "ERR" && rest == "This instance has cluster support disabled")
         }
     }
 }
@@ -526,6 +542,11 @@ impl Conn {
             if !conn.buf.is_empty() {
                 return Err(ConnectFailure::Failed);
             }
+            // Cluster mode: what a pipeline over several nodes checks
+            // before it sends any part.
+            if let (Some(map), Some(at)) = (&conn.cluster, &conn.at) {
+                map.set_scripts(at, conn.scripts_open);
+            }
         }
         Ok(conn)
     }
@@ -587,14 +608,8 @@ impl Conn {
         binding: &str,
         commands: &[Vec<Vec<u8>>],
     ) -> Option<String> {
-        (self.scripts_open && commands.iter().any(|c| is_script(c))).then(|| {
-            format!(
-                "connection {binding}: scripts and functions are refused while the binding's \
-                 Redis user may run MIGRATE or CLUSTER MEET, which a script could use to reach \
-                 addresses the node does not allow; run `ACL SETUSER <user> -migrate \
-                 -cluster|meet` on the server"
-            )
-        })
+        (self.scripts_open && commands.iter().any(|c| is_script(c)))
+            .then(|| scripts_refused(binding))
     }
 
     /// Asks the node for the cluster's shards (`CLUSTER SHARDS`, else
@@ -1200,6 +1215,43 @@ mod tests {
                 "NOPERM User u has no permissions to run the 'migrate' command",
             ),
             (Probe::Meet, "CLUSTERDOWN The cluster is down"),
+            // Lookalikes: the code is matched exactly, and the message's
+            // whole form.
+            (
+                Probe::Migrate,
+                "ERR NOPERM User u has no permissions to run the 'migrate' command",
+            ),
+            (
+                Probe::Migrate,
+                "NOPERMX User u has no permissions to run the 'migrate' command",
+            ),
+            (
+                Probe::Migrate,
+                "noperm User u has no permissions to run the 'migrate' command",
+            ),
+            (
+                Probe::Migrate,
+                "NOPERM User u has no permissions to run the 'migrate' command, but ran it",
+            ),
+            (
+                Probe::Migrate,
+                "NOPERM this user has no permissions to access one of the keys used as \
+                 arguments, so to run the 'migrate' command",
+            ),
+            (
+                Probe::Migrate,
+                "ERR something -ERR unknown command 'MIGRATE'",
+            ),
+            (Probe::Migrate, "ERRX unknown command 'MIGRATE'"),
+            (Probe::Migrate, "LOADING ERR unknown command 'MIGRATE'"),
+            (
+                Probe::Meet,
+                "ERR not: This instance has cluster support disabled",
+            ),
+            (
+                Probe::Meet,
+                "NOERR This instance has cluster support disabled",
+            ),
         ] {
             assert!(!probe_closed(probe, &err(open)), "{probe:?} {open}");
         }

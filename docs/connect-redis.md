@@ -157,7 +157,12 @@ counts as open. While either is open, every script and function answers
 `not-allowed`, naming the binding and the fix, and nothing of the call
 is sent; every other command is served. `SCRIPT LOAD` and `FUNCTION LOAD`
 are not refused. In cluster mode each primary's connections are probed;
-in sentinel mode the primary's.
+in sentinel mode the primary's. A cluster pipeline that spans several
+primaries and holds a script is checked whole before any part is sent:
+each primary a script goes to must be known closed (one with no
+connection yet gets one first, with an `EXISTS` of the script's first
+key), and a script without a key needs every primary closed; otherwise
+the whole pipeline answers `not-allowed` and nothing of it is sent.
 
 To run scripts, give the binding a user without the two commands:
 
