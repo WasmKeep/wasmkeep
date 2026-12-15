@@ -126,8 +126,16 @@ The text under a version's heading is its GitHub release text
   policy never checked; outside cluster mode it was allowed. It is now
   `not-allowed` in any mode, as is `SENTINEL` (`SENTINEL MONITOR` on a
   binding that points at a sentinel). `REPLICAOF`, `SLAVEOF`, `FAILOVER`
-  and `CLUSTER` were already refused. A script can still call `MIGRATE`:
-  give the binding's Redis user `-migrate`.
+  and `CLUSTER` were already refused.
+- **Redis: scripts and functions are refused with `not-allowed` unless
+  the binding's Redis user cannot run `MIGRATE` and `CLUSTER MEET`**
+  (#604). A script can call either, and the node cannot see inside it.
+  Each connection now probes the user's ACL when it opens, and while
+  either command is open to the user, `EVAL`, `EVAL_RO`, `EVALSHA`,
+  `EVALSHA_RO`, `FCALL` and `FCALL_RO` answer `not-allowed` without being
+  sent; everything else is served. An app that uses scripts needs
+  `ACL SETUSER <user> -migrate -cluster|meet` on the server before
+  upgrading; on the `default` user, scripts stop at the call.
 - **NATS: no server text reaches the guest in an error** (#618). A
   permissions refusal is now `server` with the text `publishing to
   "SUBJECT" is refused by the server's permissions`, the subject the guest sent,

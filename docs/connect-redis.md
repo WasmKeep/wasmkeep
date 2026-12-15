@@ -131,14 +131,47 @@ case, alone or in a pipeline or a block (which then sends nothing):
   names, which the node's `--allow-connection` policy never checked:
   `MIGRATE` (it sends a key's value to any host and port), `SENTINEL`
   (`SENTINEL MONITOR` on a sentinel), and `REPLICAOF`, `SLAVEOF`,
-  `FAILOVER` and `CLUSTER` above, on every binding whatever its mode;
+  `FAILOVER` and `CLUSTER` above, on every binding whatever its mode
+  (inside a script, the user's ACL decides: see
+  [scripts need a narrowed Redis user](#scripts-need-a-narrowed-redis-user));
 - an empty command.
 
-Scripts (`EVAL`, `EVALSHA`, `FCALL`) are allowed: they are how Redis does
-a conditional write in one step. A script can call `MIGRATE` itself
-(Redis allows it from a script), which the node cannot see: give the
-binding a Redis user without it (`ACL SETUSER app ... -migrate`, or
-`-@dangerous`). A script runs to its end or to the
+The refusal list matches command names the node sees. It does not apply
+inside a script, to module commands, or to commands the server renamed;
+the Redis user's ACL is the control for those.
+
+### Scripts need a narrowed Redis user
+
+Scripts and functions (`EVAL`, `EVAL_RO`, `EVALSHA`, `EVALSHA_RO`,
+`FCALL`, `FCALL_RO`) are how Redis does a conditional write in one step,
+but a script can call `MIGRATE` or `CLUSTER MEET` itself, which make the
+server connect to an address the script names, beyond the node's
+connection policy. So when the node opens a connection, after `AUTH`, it
+asks the server whether the binding's user may run them: it sends
+`MIGRATE 192.0.2.1 1 "" 0 1 KEYS <random key>` (with no such key the
+server answers `NOKEY` and dials nothing) and `CLUSTER MEET not-an-ip 0`
+(refused before any change). Only the user's ACL refusing the command, a
+command the server does not know (renamed away), or, for `CLUSTER MEET`,
+a server without cluster support, count as closed; any other answer
+counts as open. While either is open, every script and function answers
+`not-allowed`, naming the binding and the fix, and nothing of the call
+is sent; every other command is served. `SCRIPT LOAD` and `FUNCTION LOAD`
+are not refused. In cluster mode each primary's connections are probed;
+in sentinel mode the primary's.
+
+To run scripts, give the binding a user without the two commands:
+
+```text
+ACL SETUSER app on >PASSWORD ~* &* +@all -migrate -cluster|meet
+```
+
+or, on an existing user, `ACL SETUSER app -migrate -cluster|meet`. Do not
+use `-@dangerous` for this: it also takes `ROLE`, which a sentinel
+binding asks the primary at each open, and other commands an app may use.
+On the `default` user (a URL without a user name), scripts answer
+`not-allowed` until that user is narrowed the same way.
+
+A script runs to its end or to the
 call's timeout, after which the node closes the connection; Redis keeps
 running the script anyway, and other clients wait for it. Since nothing
 a caller may send changes the session, a connection goes back to the

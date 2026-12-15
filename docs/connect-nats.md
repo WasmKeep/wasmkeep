@@ -194,7 +194,9 @@ guest in an error: a permissions refusal is a fixed text with the
 subject the guest sent, and a stream's refusal carries its two codes and
 the node's text for its `err_code`. A reply is the server's, though: a
 server that has the binding's credentials could send them back in one,
-so a binding's URL is only as secret as its server is trusted.
+so a binding's URL is only as secret as its server is trusted. The same
+holds for a stream's acknowledgement: its `stream` name (with the
+sequence and `duplicate`) is the server's, passed to the guest as sent.
 
 ## Pools
 

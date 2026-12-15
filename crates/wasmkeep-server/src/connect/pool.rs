@@ -1790,6 +1790,16 @@ impl InFlight {
                         false,
                     ));
                 }
+                // A script on a server whose user may run `MIGRATE` or
+                // `CLUSTER MEET`: refused, nothing sent (#604).
+                let commands = match work {
+                    Work::Command(args) => std::slice::from_ref(args),
+                    Work::Pipeline(commands) | Work::Atomic(commands) => commands.as_slice(),
+                    _ => &[],
+                };
+                if let Some(why) = conn.refuses_scripts(&self.pool.binding, commands) {
+                    return Ok((Err(Failure::NotAllowed(why)), conn.is_clean()));
+                }
                 let mut budget = redis::Budget::new(caps.0, caps.1);
                 return Ok(match work {
                     Work::Command(args) => {

@@ -516,7 +516,9 @@ the ones that make the server connect to an address the caller names
 (`MIGRATE`, `SENTINEL`, beside `REPLICAOF`, `SLAVEOF`, `FAILOVER` and
 `CLUSTER`), on every binding: section 9 holds for the server's own
 connections too, as far as the node can see them (a script calling
-`MIGRATE` is the Redis user's ACL to refuse). Scripts
+`MIGRATE` is the Redis user's ACL to refuse: each connection probes
+whether its user may run `MIGRATE` or `CLUSTER MEET`, and while either
+is open, scripts and functions answer `not-allowed`). Scripts
 (`EVAL`, `FCALL`) are allowed: they are how Redis does a conditional
 write atomically, and they are bounded by the call's timeout like any
 command, after which the connection is closed. Cluster mode (`MOVED`,
