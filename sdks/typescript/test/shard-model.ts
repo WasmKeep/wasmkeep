@@ -20,7 +20,7 @@ interface Table {
     sql: string;
     rows: Value[][];
 }
-type Snapshot = Table[];
+export type Snapshot = Table[];
 const ident = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 // node:sqlite in Node 22 hands back an empty BLOB as a Uint8Array with no
 // backing data, and binding that array again stores NULL. The host (rusqlite)
@@ -116,6 +116,25 @@ export class World {
     /** A killed actor comes back from its bucket (a takeover) and runs its
      * init, without faults, as the Rust model's does: one killed in its
      * first init has no tables in its bucket yet. */
+    /** An actor's bucket: what a restore can put back. */
+    bucketOf(name: string): Snapshot { return this.actors.get(name)!.bucket; }
+    /** Puts an actor back at an earlier copy of its bucket, as a restore
+     * does: its database and its bucket become that copy, then its init. */
+    putBack(name: string, copy: Snapshot): void {
+        const a = this.ensure(name);
+        a.db.close();
+        a.db = restore(copy);
+        a.bucket = copy;
+        a.dead = false;
+        a.transaction = false;
+        a.alarm = this.now;
+        initWith(this.env(name));
+    }
+    /** Fires one actor's alarm, due or not. */
+    fire(name: string): void {
+        this.actors.get(name)!.alarm = undefined;
+        onAlarmWith(this.env(name), this.config);
+    }
     restart(name: string): void {
         const a = this.actors.get(name)!;
         a.db.close();

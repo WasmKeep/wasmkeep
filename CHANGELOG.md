@@ -32,8 +32,20 @@ The text under a version's heading is its GitHub release text
   and the directory, and reports each range served by two shards, by none,
   held `incoming`, or served by a shard the map does not name; it is never
   clean without the number or with a shard silent. Restoring an app with a
-  sharded map is no longer refused by the docs: hold, check, then lift the
-  hold ([back up and restore](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+  sharded map is no longer refused by the docs: hold, check, repair, then
+  lift the hold ([back up and restore](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+- **`Admin::repair` after a restore** (ADR 0049, section 9). With the map
+  held and after `check`, it applies the record's one rule: the directory
+  decides who serves, rows travel only by the protocol, and nothing is
+  deleted outside it. A range a shard serves and the map gives to another
+  shard moves there by a change without the directory's step; of two
+  shards serving one range, the one the map does not name sets it aside
+  (refused, kept, listed by `check`); an `incoming` range no change brings
+  is opened when sealed and named by the map, and set aside otherwise; a
+  grant whose source has none is ended, and the keeper's counters are
+  raised past what the shards know. What no rule can choose stays in the
+  report for the operator. A source whose target was put back behind its
+  copy empties it and copies again. The example has `POST admin/repair`.
 - **`Admin::move_boundary(lo, at)`** moves the boundary after an entry, a
   split and a merge one after the other; run again, it goes on from the
   keeper's last change. **`Admin::status`** gives each shard's rows and

@@ -99,6 +99,21 @@ but puts every request through one directory actor. PUT is durable by default;
 this example does not use local-only writes. Lists cover serving ranges once,
 but are not a snapshot across shards.
 
+## After a restore
+
+Before the restored app takes requests, hold the map: deploy the `kv` class
+with `WASMKEEP_SHARD_HOLD=users` in its configuration. Then, with the
+highest shard number `wasmkeep actor list TENANT/APP kv --map users` prints:
+
+```bash
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/check?highest=7"
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/repair?highest=7"
+```
+
+Each prints the report's lines and `clean` (`200`) or `not clean` (`409`).
+Deploy without the hold once it is clean
+([back up and restore](../../docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+
 ## Run on three nodes
 
 Build as above. Use a fresh bucket/prefix for this demo and the same

@@ -39,11 +39,15 @@ pub enum Side {
 }
 /// A split moves `[at, hi)` of an entry to a new shard; a merge moves a
 /// whole entry to its neighbour (`keep` names which entry's shard stays, as
-/// the directory's merge does).
+/// the directory's merge does). A move, which only a repair starts or takes
+/// over (ADR 0049, section 9), gives `[lo, hi)` to the shard the map
+/// already names for it: the steps of a change without the directory's,
+/// taken while the map is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Split { at: u64 },
     Merge { keep: directory::Keep },
+    Move,
 }
 /// The steps of a change. The source's: `asked` (P1), `copying` (P2, P3),
 /// `closed` (P4, P5), `sealed` (P6), `committed` (P7), `cleaning` and
@@ -132,7 +136,7 @@ pub struct ChangeRow {
     pub closed_ms: u64,
 }
 impl ChangeRow {
-    fn new(side: Side, step: Step, lo: u64, hi: Option<u64>, now: u64) -> Self {
+    pub(crate) fn new(side: Side, step: Step, lo: u64, hi: Option<u64>, now: u64) -> Self {
         Self {
             side,
             op: None,
@@ -228,15 +232,22 @@ pub fn next_action(
             }
         }
         Step::Closed => {
-            if row.cancel {
+            // A seal of this round already seen (a target put back behind
+            // it, section 9's guard): the copy is sent again, never
+            // reopened, since the map may name the target.
+            let sealed_before = row.sealed == row.round;
+            if row.cancel && !sealed_before {
                 Action::Cancel
-            } else if row
-                .closed_at
-                .is_some_and(|c| now >= c.saturating_add(config.close_budget_ms))
+            } else if !sealed_before
+                && row
+                    .closed_at
+                    .is_some_and(|c| now >= c.saturating_add(config.close_budget_ms))
             {
                 Action::Reopen
             } else if row.have.is_none() {
                 Action::Progress
+            } else if row.cursor != WALKED {
+                Action::Walk
             } else {
                 Action::Last
             }
@@ -301,6 +312,7 @@ fn kind_text(k: Option<Kind>) -> (Value, Value, Value) {
                 .into(),
             ),
         ),
+        Some(Kind::Move) => (Value::Text("move".into()), Value::Null, Value::Null),
     }
 }
 pub(crate) fn load(db: &mut dyn Db) -> Result<Option<ChangeRow>, Error> {
@@ -331,6 +343,7 @@ pub(crate) fn load(db: &mut dyn Db) -> Result<Option<ChangeRow>, Error> {
                 _ => return Err(corrupt()),
             },
         }),
+        Some("move") => Some(Kind::Move),
         _ => return Err(corrupt()),
     };
     Ok(Some(ChangeRow {
@@ -365,7 +378,7 @@ pub(crate) fn load(db: &mut dyn Db) -> Result<Option<ChangeRow>, Error> {
         closed_ms: n(27).ok_or_else(corrupt)?,
     }))
 }
-fn save(db: &mut dyn Db, r: &ChangeRow) -> Result<(), Error> {
+pub(crate) fn save(db: &mut dyn Db, r: &ChangeRow) -> Result<(), Error> {
     let (kind, at, keep) = kind_text(r.kind);
     let opt = |v: Option<u64>| v.map_or(Value::Null, i);
     db.exec(
@@ -404,7 +417,7 @@ fn save(db: &mut dyn Db, r: &ChangeRow) -> Result<(), Error> {
     .map_err(sql)?;
     Ok(())
 }
-fn delete_row(db: &mut dyn Db) -> Result<(), Error> {
+pub(crate) fn delete_row(db: &mut dyn Db) -> Result<(), Error> {
     db.exec("DELETE FROM wasmkeep_shard_change WHERE id = 1", &[])
         .map_err(sql)?;
     Ok(())
@@ -423,7 +436,7 @@ fn meta(db: &mut dyn Db) -> Result<(u64, u64), Error> {
         int(r.get(1)).ok_or_else(corrupt)?,
     ))
 }
-fn set_ended(db: &mut dyn Db, op: u64) -> Result<(), Error> {
+pub(crate) fn set_ended(db: &mut dyn Db, op: u64) -> Result<(), Error> {
     db.exec(
         "UPDATE wasmkeep_shard_meta SET ended = max(ended, ?1), seen = max(seen, ?1) WHERE id = 1",
         &[i(op)],
@@ -431,7 +444,7 @@ fn set_ended(db: &mut dyn Db, op: u64) -> Result<(), Error> {
     .map_err(sql)?;
     Ok(())
 }
-fn outcome(
+pub(crate) fn outcome(
     db: &mut dyn Db,
     request: &[u8],
     op: Option<u64>,
@@ -505,6 +518,7 @@ impl Ask {
         match self.kind {
             Kind::Split { at } => w.u64(0).u64(at),
             Kind::Merge { keep } => w.u64(1).u64(u64::from(keep == directory::Keep::Right)),
+            Kind::Move => w.u64(2).u64(0),
         };
     }
     pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self, Error> {
@@ -518,6 +532,7 @@ impl Ask {
             (1, 1) => Kind::Merge {
                 keep: directory::Keep::Right,
             },
+            (2, 0) => Kind::Move,
             _ => return Err(invalid()),
         };
         Ok(Self { lo, hi, kind })
@@ -526,7 +541,7 @@ impl Ask {
     pub fn moving(&self) -> (u64, Option<u64>) {
         match self.kind {
             Kind::Split { at } => (at, self.hi),
-            Kind::Merge { .. } => (self.lo, self.hi),
+            Kind::Merge { .. } | Kind::Move => (self.lo, self.hi),
         }
     }
 }
@@ -706,7 +721,8 @@ pub(crate) fn drive<E: Env, S: Store>(
 ) -> Result<Option<u64>, Error> {
     let now = env.now_ms();
     // The hold (section 9): no step of a change, nothing released.
-    if super::node::held_in(env) {
+    // A move (a repair's) goes on: it is the repair.
+    if super::node::held_in(env) && load(env)?.is_none_or(|r| r.kind != Some(Kind::Move)) {
         return Ok(load(env)?.map(|_| now.saturating_add(super::node::HOLD_RECHECK_MS)));
     }
     if !release_held(env)? {
@@ -795,10 +811,7 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
         return uploading(now);
     }
     let kind = row.kind.ok_or_else(corrupt)?;
-    let entry_hi = match kind {
-        Kind::Split { .. } => row.hi,
-        Kind::Merge { .. } => row.hi,
-    };
+    let entry_hi = row.hi;
     let ask = Ask {
         lo: row.entry,
         hi: entry_hi,
@@ -813,10 +826,15 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
             let mut r = Reader::new(&body);
             let op = num(&mut r)?;
             let target = String::from_utf8(bytes(&mut r)?).map_err(|_| invalid())?;
-            let _expect = num(&mut r)?;
+            let expect = num(&mut r)?;
             end(&r);
             row.op = Some(op);
             row.peer = Some(target);
+            if kind == Kind::Move {
+                // The map already names the target: its version is the
+                // activation's.
+                row.version = Some(expect);
+            }
             row.started = now;
             succeeded(row);
             transaction(env, false, |db| {
@@ -841,6 +859,9 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
                         )
                         .map_err(sql)?;
                     }
+                    if kind == Kind::Move {
+                        cut_out(db, row.lo, row.hi)?;
+                    }
                     row.step = Step::Copying;
                     row.have = None;
                 }
@@ -859,6 +880,79 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
         }
         _ => failed(env, row, now),
     }
+}
+/// Section 9's guard: the source removed `delta` keys for `pages` pages the
+/// target answered, so a target that answers a lower `have` was put back
+/// behind the copy (a restore), and the copy starts again from an empty
+/// target.
+pub(crate) fn behind(row: &ChangeRow, p: &Progress) -> bool {
+    p.have < row.pages
+}
+/// Empties the target's range (`reset`, a page of rows per call), then
+/// starts the copy again from the start. A source past the seal stays
+/// closed and sends the copy and the seal again, never reopening.
+fn reset_target<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    let target = peer(row)?;
+    match env.call(&target, "reset", u64s(&[op_of(row)?])) {
+        Ok((200, body)) if body == u64s(&[1]) => {}
+        Ok((200, _)) => return Ok(Next::Yield),
+        _ => return failed(env, row, now),
+    }
+    row.have = Some(0);
+    row.cursor = Vec::new();
+    row.last_id = Vec::new();
+    row.pages = 0;
+    row.walked = None;
+    row.started = now;
+    if matches!(row.step, Step::Sealed | Step::Committed) {
+        row.step = Step::Closed;
+    }
+    succeeded(row);
+    save(env, row)?;
+    Ok(Next::Continue)
+}
+/// A move's cut: `[lo, hi)` becomes a serving row of its own, out of the
+/// serving row that holds it.
+fn cut_out(db: &mut dyn Db, lo: u64, hi: Option<u64>) -> Result<(), Error> {
+    let (ranges, _) = ranges_in(db)?;
+    let r = ranges
+        .into_iter()
+        .find(|r| {
+            r.state == State::Serving
+                && !r.held
+                && r.lo <= lo
+                && match (hi, r.hi) {
+                    (_, None) => true,
+                    (None, Some(_)) => false,
+                    (Some(a), Some(b)) => a <= b,
+                }
+        })
+        .ok_or_else(corrupt)?;
+    if r.lo == lo && r.hi == hi {
+        return Ok(());
+    }
+    db.exec(
+        "DELETE FROM wasmkeep_shard_ranges WHERE lo = ?1",
+        &[pt(r.lo)],
+    )
+    .map_err(sql)?;
+    let mut pieces = vec![(lo, hi)];
+    if r.lo < lo {
+        pieces.push((r.lo, Some(lo)));
+    }
+    if let Some(h) = hi
+        && r.hi.is_none_or(|rh| h < rh)
+    {
+        pieces.push((h, r.hi));
+    }
+    for (a, b) in pieces {
+        db.exec(
+            "INSERT INTO wasmkeep_shard_ranges (lo, hi, state, version) VALUES (?1, ?2, 'serving', ?3)",
+            &[pt(a), opt_pt(b), i(r.version)],
+        )
+        .map_err(sql)?;
+    }
+    Ok(())
 }
 /// Takes the target's progress as the source's; the walk's end is noted
 /// whichever answer brings it (a page's, or `progress` after a lost one).
@@ -887,6 +981,9 @@ fn progress<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, 
     match env.call(&target, "progress", u64s(&[op_of(row)?])) {
         Ok((200, body)) => {
             let p = Progress::decode(&body)?;
+            if behind(row, &p) {
+                return reset_target(env, row, now);
+            }
             adopt(row, &p, now);
             if row.step == Step::Closed && p.sealed == row.round {
                 return sealed(env, row, now);
@@ -950,6 +1047,9 @@ fn walk<E: Env, S: Store>(
     let Some(p) = send(env, row, &page) else {
         return failed(env, row, now);
     };
+    if behind(row, &p) {
+        return reset_target(env, row, now);
+    }
     adopt(row, &p, now);
     if p.last_id == page.id {
         row.pages += 1;
@@ -1012,6 +1112,9 @@ fn send_delta<E: Env>(
     let Some(p) = send(env, row, &page) else {
         return failed(env, row, now);
     };
+    if behind(row, &p) {
+        return reset_target(env, row, now);
+    }
     adopt(row, &p, now);
     if p.last_id == page.id {
         // A key leaves `delta` only on an answer naming the page that
@@ -1127,6 +1230,14 @@ fn commit<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Er
     if !flush(env)? {
         return uploading(now);
     }
+    if row.kind == Some(Kind::Move) {
+        // No directory step: the map names the target already.
+        row.version.ok_or_else(corrupt)?;
+        row.step = Step::Committed;
+        succeeded(row);
+        save(env, row)?;
+        return Ok(Next::Continue);
+    }
     let keeper = keeper_of(env)?;
     match env.call(&keeper, "commit", u64s(&[op_of(row)?])) {
         Ok((200, body)) => {
@@ -1152,6 +1263,25 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
     let target = peer(row)?;
     let body = u64s(&[op_of(row)?, row.round, row.version.ok_or_else(corrupt)?]);
     match env.call(&target, "open", body) {
+        // The target was put back before its seal, or before its first
+        // page: section 9's guard.
+        Ok((409, body))
+            if body.starts_with(b"not sealed") || body.starts_with(b"stale: no such change") =>
+        {
+            reset_target(env, row, now)
+        }
+        // Ended at the target: it opened and its `done` came (a source put
+        // back before its `open`'s answer, section 9). A target ends a
+        // committed change no other way: it drops only a change cancelled
+        // before its commit.
+        Ok((409, body)) if body.starts_with(b"stale: that change has ended here") => {
+            row.step = Step::Cleaning;
+            row.closed_ms += now.saturating_sub(row.closed_at.unwrap_or(now));
+            row.closed_at = None;
+            succeeded(row);
+            save(env, row)?;
+            Ok(Next::Continue)
+        }
         Ok((200, _)) => {
             row.step = Step::Cleaning;
             row.closed_ms += now.saturating_sub(row.closed_at.unwrap_or(now));
@@ -1367,6 +1497,8 @@ pub(crate) fn serve<E: Env, S: Store>(
         "cancel" => cancel(env, body),
         "status" => status(env, config),
         "inspect" => super::restore::inspect(env, store),
+        "repair" => super::repair::serve(env, body),
+        "reset" => target_reset(env, store, config, caller, body),
         "page" => page(env, store, caller, body),
         "progress" => target_progress(env, caller, body),
         "open" => target_open(env, caller, body),
@@ -1416,10 +1548,12 @@ fn start<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     let (lo, hi) = ask.moving();
     let mut row = ChangeRow::new(Side::Source, Step::Asked, lo, hi, now);
     // The request is this shard's own counter, never reused: the keeper
-    // refuses a request at or below the last it saw from this shard.
+    // refuses a request at or below the last it saw from this shard. It
+    // starts again past the clock, so that a shard put back by a restore
+    // (its counter with it) asks past what the keeper saw.
     env.exec(
-        "UPDATE wasmkeep_shard_meta SET asks = asks + 1 WHERE id = 1",
-        &[],
+        "UPDATE wasmkeep_shard_meta SET asks = max(asks + 1, ?1) WHERE id = 1",
+        &[i(now)],
     )
     .map_err(sql)?;
     let asks = env
@@ -1466,7 +1600,8 @@ fn cancel<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
             save(env, &row)?;
             let _ = flush(env)?;
         }
-        Step::Copying | Step::Closed => cancel_now(env, &mut row, now, "cancelled")?,
+        Step::Copying => cancel_now(env, &mut row, now, "cancelled")?,
+        Step::Closed if row.sealed != row.round => cancel_now(env, &mut row, now, "cancelled")?,
         Step::Cancelling => {}
         _ => return text_answer(409, "sealed: the change can no longer be cancelled"),
     }
@@ -1764,6 +1899,43 @@ fn target_drop<E: Env, S: Store>(
         }
         set_ended(db, op)
     })?;
+    if !flush(env)? {
+        return text_answer(503, "not durable: still uploading");
+    }
+    Ok((200, u64s(&[1])))
+}
+/// Section 9's guard at the target: empties the range of an `incoming`
+/// change (a page of rows per call) and its progress, so that the copy
+/// starts again; answers 1 once done. A target with no row for the change
+/// has nothing to empty. Never an opened range.
+fn target_reset<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    config: &Config,
+    caller: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Error> {
+    let batch = config.clean_rows.max(1);
+    let op = one(body, 1)?[0];
+    let row = match target_row(env, caller, op)? {
+        Ok(Some(row)) => Some(row),
+        Ok(None) => return text_answer(409, "stale: that change has ended here"),
+        Err((404, _)) => None,
+        Err(e) => return Ok(e),
+    };
+    if let Some(mut row) = row {
+        if row.step == Step::Open {
+            return text_answer(409, "open: an opened range is never reset");
+        }
+        if store.delete_range(env, row.lo, row.hi, batch)? == batch {
+            return Ok((200, u64s(&[0])));
+        }
+        row.have = Some(0);
+        row.cursor = Vec::new();
+        row.last_id = Vec::new();
+        row.sealed = 0;
+        save(env, &row)?;
+    }
     if !flush(env)? {
         return text_answer(503, "not durable: still uploading");
     }

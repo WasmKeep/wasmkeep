@@ -34,3 +34,13 @@ committed,1,1,9,walked,0,90,1000,0,0|99999|0,0|open
 cleaning,1,1,9,walked,0,90,-,0,0|99999|0,0|clean
 finishing,1,1,9,walked,0,90,-,0,0|99999|0,0|finish
 cancelling,2,0,9,walked,0,90,-,0,0|99999|0,0|drop
+# section 9, the guard: a target put back behind the copy is emptied and the
+# copy starts again. Closed, the source walks again (cursor start); past a
+# seal of this round (sealed = round) it never reopens, whatever the clock,
+# and a cancel asked then is not taken
+closed,1,0,0,start,0,-,1000,0,0|1100|0,0|walk
+closed,1,0,0,start,0,-,1000,0,0|6000|0,0|reopen
+closed,1,1,0,start,0,-,1000,0,0|6000|0,0|walk
+closed,1,1,9,walked,0,90,1000,0,0|6000|0,0|last
+closed,1,1,9,walked,1,90,1000,0,0|1100|0,0|last
+closed,1,1,-,walked,0,90,1000,0,0|99999|0,0|progress

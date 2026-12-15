@@ -4,8 +4,9 @@
   and TypeScript SDKs and `examples/sharded-kv`, without the restore-time
   `check` and `repair` of section 9); its `v1` wire settled in 0.16
   ([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled));
-  the hold and `check` of section 9 built in 0.16
-  ([amendment of 2026-12-15](#amendment-of-2026-12-15-the-hold-and-check-are-built)). Statements marked
+  the hold, `check` and `repair` of section 9 built in 0.16
+  ([amendments of 2026-12-15](#amendment-of-2026-12-15-the-hold-and-check-are-built)
+  and [2026-12-16](#amendment-of-2026-12-16-repair-is-built)). Statements marked
   *(inferred)* were not read in the code; figures marked *(derived)*
   are computed from measured ones, not measured.
 - Milestone: `0.12.0`, "Sharding with controlled resharding on the
@@ -651,9 +652,10 @@ The alarm's returned time must be combined with the application's own
 alarm uses. The supplied KV class already combines copying and expiry.
 
 The implemented Rust and TypeScript APIs include setup, split, merge,
-status, cancel, `move_boundary` and, from 0.16, the hold and `check`
-([amendment of 2026-12-15](#amendment-of-2026-12-15-the-hold-and-check-are-built));
-`repair` is not implemented yet, and a report `check` gives is acted on
+status, cancel, `move_boundary` and, from 0.16, the hold, `check` and
+`repair` ([amendments of 2026-12-15](#amendment-of-2026-12-15-the-hold-and-check-are-built)
+and [2026-12-16](#amendment-of-2026-12-16-repair-is-built)); what `repair`
+leaves in a report is acted on
 [by hand](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 
 Requests use the path prefix `wasmkeep-shard/v1/`, framed with the
@@ -672,6 +674,7 @@ SDK and release reaches a `v1` shard of any other
 | `wire-vectors.txt` | a message a caller reads or writes, its body in hex, then what a `v1` decoder reads from it, or `invalid` | refusals and the hint, the mapped store's answers, the admin calls; trailing bytes ignored, short bodies refused (from 0.16) |
 | `client-vectors.txt` | an admin answer, a key request's answer, or a hint, then the client's error or what it does | the clients' errors, refusals against answers, the hint (from 0.16) |
 | `report-vectors.txt` | what `check` read of the shards, the keeper and the directory, then its report | section 9's analysis (from 0.16) |
+| `repair-vectors.txt` | the same, then `repair`'s plan | section 9's rule (from 0.16) |
 
 ### 11. The workload and its cells
 
@@ -963,3 +966,75 @@ format row or gate; the tables stay at version 1.
   range) and a right neighbour of the entry at `at`. A plain split by
   that shard at that point, followed by `move_boundary`, therefore reads
   as its first half.
+
+## Amendment of 2026-12-16: `repair` is built
+
+Section 9's fourth step, as built in 0.16. No WIT change, host call,
+format row or gate; the tables stay at version 1. A shard's `change` row
+can hold a new `kind`, `move`, which the SDKs before 0.16 read as a
+corrupt row: a shard class that a repair has touched runs the 0.16 SDK.
+
+- **The plan is a pure function** of `check`'s report
+  (`repair-vectors.txt`). It is refused when the report is incomplete (no
+  number, an actor silent, the map naming a shard past the number) or a
+  shard is not held. Its steps, in order: the keeper's counters raised past
+  every `op` a shard has seen or ended and the keeper lists, and past the
+  highest shard number (`raise`); a grant with no source ended
+  (`abandon`); a target's `open` change no source names ended; a source's
+  change the keeper does not hold taken over (below); each `incoming`
+  range no change brings opened if sealed by its last page and named by
+  the map for all of it (every other shard serving some of it set aside
+  first), set aside otherwise, its orphan change ended with it; of a range
+  served by two, the part each shard the map does not name serves set
+  aside; a range one shard serves and the map gives to another moved
+  there if that shard holds nothing of it and is in no change, set aside
+  if it holds some.
+- **A move** (`kind` `move`) is a change without P6: the keeper grants it
+  only while the map is held, for a range lying in one entry that names
+  another shard, with no directory change; the source records the map's
+  version from the grant as the activation's. It is the one change a held
+  shard's alarm steps. One runs at a time; the repair waits for it, then
+  checks again.
+- **A source's change put back against the others** is taken over so that
+  it ends under the hold (it becomes a `move`):
+  - fenced (`closed`, `sealed`), its target having opened that op (an
+    open change of it, or the op ended there while it serves the range:
+    a target's ended `op` is a watermark that a drop raises too), or
+    named by the map, not past that op, and knowing it or holding nothing
+    of the range:
+    on from its commit, never reopened; a target serving the range under
+    another history (it would refuse the copy) has the change forgotten
+    instead (`check` reports a source put
+    back into its closed window behind an activated target as `behind`,
+    which blocks, since a reopening would make two servers); a map put back
+    before the commit then has the target's range moved back by the
+    protocol;
+  - past its commit, the keeper or the map put back: it finishes;
+  - before its fence, its target activated: the change row is forgotten,
+    and its range set aside in the same step when the map does not name
+    the source;
+  - otherwise, when the keeper does not hold it or it is `behind`,
+    cancelled by the protocol;
+    one still asking for a grant the keeper does not hold (or whose target
+    is activated) is forgotten.
+
+  The keeper's `end` answers for an `op` below its raised counter, and
+  a request counter starts past the clock (`max(asks + 1, now)`), so a
+  shard put back asks past what the keeper saw.
+- **The keeper checks the directory's answer** at P6: the map it returns
+  must hold the change (a split's new entry, a merge's entry gone).
+  Otherwise the change is recorded failed, as a refusal. A directory put
+  back by a restore can remember, as its last, an `op` a keeper put back
+  issues again; it would answer that change's map without applying this
+  one.
+- **The guard** of the last paragraph of section 9: the source counts the
+  pages whose answers named them (and removed `delta` keys for); a target
+  that answers a lower `have`, an `open` refused as not sealed, or no
+  change at all, was put back behind the copy. The source empties it
+  (`reset`, a page of rows per call, never an opened range) and copies
+  again from the start; a source past its seal stays closed and seals
+  again, and never reopens, since the map may name the target.
+- **What no rule can choose stays the operator's**: two ranges set aside
+  where the map names neither, and a range whose only copies were set
+  aside, which `check` then reports served by none. The module never
+  deletes an aside range; removing one is not in this version.

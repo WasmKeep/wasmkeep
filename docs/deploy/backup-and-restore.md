@@ -524,8 +524,9 @@ before the app takes requests again:
    the map answers `503` with a body starting `held` to requests for keys
    and listings (a client reports it as refused, and does not wait it
    out), refuses `start` and `cancel`, and its alarm takes no step of a
-   change and deletes nothing. `status`, `check` and the calls of a change
-   between shards are still served.
+   change and deletes nothing, but for a move `repair` started. `status`,
+   `check`, `repair` and the calls of a change between shards are still
+   served.
 2. **Count the shards in the bucket.** The restored directory and keeper
    can omit a shard that still serves, the bucket cannot:
 
@@ -552,12 +553,36 @@ before the app takes requests again:
    does not make the report unclean; nor does a range set `aside`. A shard
    number above the real highest is created as an empty actor by the
    visit.
-4. **Deploy without the hold** once `check` is clean.
+4. **Run `Admin::repair(highest)`** (the example's
+   `POST admin/repair?highest=7`) if the report is not clean. It applies
+   one rule: the directory decides who serves, rows travel only by the
+   protocol, and nothing is deleted outside it.
+   - A shard serving a range the directory gives to another shard, which
+     holds nothing of it, becomes the source of a move of that range
+     there: a change without the directory's step, the only one that runs
+     while the map is held.
+   - Of two shards serving one range, the one the directory does not name
+     sets the range `aside`: refused, kept, never deleted by the module,
+     and listed by `check` for you to export (`wasmkeep actor export`).
+     No rule can choose between two copies that both took writes.
+   - An `incoming` range no change brings is never dropped: it can be the
+     only copy left. Sealed by its last page and named by the directory,
+     it is opened; otherwise it is set aside.
+   - The keeper's grant whose source has no change is ended; a change the
+     keeper does not hold is cancelled, or, past its commit, finished; the
+     keeper's counters are raised past every operation and shard number
+     the shards and the bucket know.
 
-While a report is not clean, do this by hand, then run `check` again:
+   It runs `check` again after its steps and returns the last report;
+   run it again if it says a move is still running.
+5. **Deploy without the hold** once `check` is clean.
+
+What `repair` leaves in the report is yours. Do this by hand, then run
+`check` again:
 
 | Line | What to do |
 | --- | --- |
+| `none` after an `aside` | The range was set aside where no complete copy serves it. Export the aside rows, then put back the shard the directory names to a point where it served the range, or restore the map to a point with no change in progress. |
 | `two`, `unnamed` | Put back the shard the directory does not name (`wasmkeep actor restore`) to a point after its change ended, or restore the whole map to a point with no change in progress. Export its rows first (`wasmkeep actor export`) if both shards may have taken writes since: no rule can choose between them. |
 | `none`, `incoming` | Put back the shard the directory names to a point after the change that brought it the range ended. Never delete an `incoming` range: it can be the only copy left. |
 | `grant`, `ungranted`, `orphan` | Put back the keeper, or the shard named, to a point where it agrees with the other side (the keeper's `status` and the shards' `status` name the change). |
