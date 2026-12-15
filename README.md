@@ -266,6 +266,7 @@ deploy, and Prometheus and Grafana on the same cluster;
 - [What is WasmKeep?](docs/overview.md): the model, use cases, and when *not* to use it
 - [Your first actor in 10 minutes](docs/tutorials/first-actor.md) (Rust)
 - [Languages](docs/languages.md): which languages work today and how
+- [Language support policy](docs/language-support.md): the tiers, what each promises, and how a language moves
 - [Concepts](docs/concepts.md): addresses, events, life cycle, storage, alarms, calls, WebSockets
 - [API reference](docs/reference/api.md): every host function and hook, with its name in the Rust, TypeScript, Python, C and Zig SDKs
 - [CLI reference](docs/reference/cli.md) and [metrics reference](docs/reference/metrics.md): every command, flag and metric
