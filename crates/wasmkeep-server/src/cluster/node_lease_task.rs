@@ -93,6 +93,8 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
         return;
     }
     let renewals = c.renewals;
+    // A raised pool claim asks for a write now (ADR 0055, section 4).
+    let claims_write = Arc::clone(&c.claims_write);
     drop(c);
     // When (this node's clock, ms) the next renewal is due, made an
     // instant of the runtime's: one already due goes at once.
@@ -160,6 +162,7 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
         }
         let asked = tokio::select! {
             () = tokio::time::sleep_until(next) => false,
+            () = claims_write.notified() => false,
             _ = stop.wait_for(|s| *s) => true,
         };
         let Some(c) = cluster.upgrade() else {
@@ -174,7 +177,8 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
             c.invalidate_node_lease(false);
             return;
         }
-        lease.set_payload(c.membership.lease_payload());
+        let (payload, claims) = c.membership.lease_payload_numbered();
+        lease.set_payload(payload);
         let sent_ms = now_ms();
         // A clean stop asked while the write is in flight makes the lease
         // locally invalid at once, lets the write finish (it is not
@@ -216,7 +220,17 @@ pub(super) async fn node_lease_loop(cluster: std::sync::Weak<Cluster>) {
             !matches!(attempt, Ok(Ok(()))),
         ));
         match attempt {
-            Ok(Ok(())) => c.node_lease_written(&lease),
+            Ok(Ok(())) => {
+                c.node_lease_written(&lease);
+                // The claims this write carried are on the lease.
+                c.claims_acked.send_if_modified(|n| {
+                    let later = claims > *n;
+                    if later {
+                        *n = claims;
+                    }
+                    later
+                });
+            }
             Ok(Err(NodeLeaseError::Lost(cause))) => {
                 c.node_lease_lost(cause);
                 return;

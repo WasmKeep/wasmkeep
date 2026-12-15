@@ -583,7 +583,11 @@ GRANT SELECT, INSERT, UPDATE ON orders, customers TO shop_orders;
   up on can run on after its connection closed, and a partitioned node
   may still hold its connections. **The ceiling is the database's**: set
   the role's `CONNECTION LIMIT` (or a pooler's limit) above
-  nodes x `pool`, plus what your own tools need.
+  nodes x `pool`, plus what your own tools need. With
+  [`pool-total`](connections.md#a-limit-for-the-whole-cluster-pool-total)
+  the nodes hold at most the total together, and every rule above sized
+  by `pool` uses the node's claim: set the limit at the total plus one
+  node's ceiling, and adding a node changes nothing at the database.
 - **How big:** one actor runs one event at a time, so a node needs about
   as many connections as calls it runs at once: calls per second times
   the mean call duration, with headroom for bursts. `wasmkeep_connect_pool_wait_seconds`

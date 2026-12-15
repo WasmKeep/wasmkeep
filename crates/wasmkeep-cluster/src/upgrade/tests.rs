@@ -2381,6 +2381,50 @@ fn connection_keys_need_the_floor_at_0_15() {
     );
 }
 
+/// ADR 0055, section 10: a binding with `pool-total` needs the floor at
+/// 0.16 and every live node at 0.16 announcing `pool-total`; a node of
+/// 0.15 is named before the floor; a version without one is never asked.
+#[test]
+fn a_pool_total_needs_the_floor_at_0_16_and_every_node_keeping_claims() {
+    let words = "take front ends flush rate_limits assets apart connect pool-total";
+    let new = node("new", "0.16.0", "live", words);
+    let old = node(
+        "old",
+        "0.15.1",
+        "live",
+        "take front ends flush rate_limits assets apart connect",
+    );
+    let quiet = node(
+        "quiet",
+        "0.16.0",
+        "live",
+        "take front ends flush rate_limits assets apart connect",
+    );
+    assert_eq!(connection_total(true, Ok(Some(v(0, 16))), [&new]), Ok(()));
+    let e = connection_total(true, Ok(Some(v(0, 15))), [&new]).unwrap_err();
+    assert!(matches!(e, Blocked::Floor { .. }), "{e}");
+    assert!(e.to_string().contains("connection total"), "{e}");
+    for floor in [v(0, 15), v(0, 16)] {
+        let e = connection_total(true, Ok(Some(floor)), [&new, &old]).unwrap_err();
+        assert!(matches!(e, Blocked::OlderNodes { .. }), "{e}");
+        assert!(e.to_string().contains("old (0.15.1)"), "{e}");
+    }
+    assert!(matches!(
+        connection_total(true, Ok(Some(v(0, 16))), [&new, &quiet]),
+        Err(Blocked::Nodes {
+            word: "pool-total",
+            ..
+        })
+    ));
+    for floor in [Ok(Some(v(0, 15))), Err(Unknown { len: 3 })] {
+        assert_eq!(connection_total(false, floor, [&old]), Ok(()));
+    }
+    assert_eq!(
+        format("connection total").map(|r| r.since),
+        Some(CONNECTION_TOTAL_SINCE)
+    );
+}
+
 /// ADR 0032, section 4: a MySQL connection, or a component importing
 /// `wasmkeep:connect/mysql`, needs the floor at 0.15 and every live node
 /// at 0.15 announcing `connect-mysql`; a node of 0.14 (which refuses the

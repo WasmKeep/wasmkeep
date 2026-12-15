@@ -471,7 +471,16 @@ pub struct Connection {
     /// [`DEFAULT_TRANSACTION_TIMEOUT_MS`]. Written as a trailing
     /// `transaction-timeout-ms=<ms>` token only when set.
     pub transaction_timeout_ms: Option<u32>,
+    /// `pool-total` (from 0.16, ADR 0055): the most connections the nodes
+    /// of the app hold for the binding, all together, 1 to
+    /// [`MAX_POOL_TOTAL`]; `pool` is then each node's ceiling. Written as
+    /// the line's last token, `pool-total=<n>`, only when set
+    /// (`upgrade::CONNECTION_TOTAL`).
+    pub pool_total: Option<u32>,
 }
+
+/// The largest `pool-total` a binding may state (ADR 0055, section 1).
+pub const MAX_POOL_TOTAL: u32 = wasmkeep_cluster::pool_total::MAX_TOTAL;
 
 /// How a Redis binding reaches its servers (`mode` on a binding; ADR
 /// 0032, section 4).
@@ -650,6 +659,28 @@ impl Connection {
                  `.`, `_` or `-`"
             ));
         }
+        if let Some(total) = self.pool_total {
+            if !(1..=MAX_POOL_TOTAL).contains(&total) {
+                return Err(format!(
+                    "connection {binding}: pool-total must be 1 to {MAX_POOL_TOTAL}"
+                ));
+            }
+            // A part is never below what a node needs (ADR 0055, section
+            // 3): 2 for a binding several classes share.
+            if total < 2 && self.classes.len() > 1 {
+                return Err(format!(
+                    "connection {binding}: pool-total must be at least 2 when several classes \
+                     share it (each holds at most its bound - 1)"
+                ));
+            }
+            if self.pool > total {
+                return Err(format!(
+                    "connection {binding}: pool ({}) is the most one node holds and cannot be \
+                     above pool-total ({total})",
+                    self.pool
+                ));
+            }
+        }
         // Each class of a shared binding holds at most `pool - 1`
         // connections (ADR 0032, section 7): a pool of 1 would leave none.
         if self.pool < 2 && self.classes.len() > 1 {
@@ -684,6 +715,10 @@ impl Connection {
                 keys.push_str(master);
             }
         }
+        if let Some(total) = self.pool_total {
+            keys.push_str(" pool-total=");
+            keys.push_str(&total.to_string());
+        }
         format!(
             "connection {binding} {} {} {} {} {}{keys}\n",
             self.kind,
@@ -692,6 +727,14 @@ impl Connection {
             self.max_bytes,
             classes.join(",")
         )
+    }
+
+    /// Whether the line carries `pool-total` (0.16): a node before 0.16
+    /// refuses such a line, and with it the whole manifest
+    /// (`upgrade::CONNECTION_TOTAL`).
+    #[must_use]
+    pub fn has_total(&self) -> bool {
+        self.pool_total.is_some()
     }
 
     /// Whether the line carries a key of 0.15 (`read-only`, `pooler`,
@@ -786,6 +829,13 @@ impl Connection {
             }
             None => None,
         };
+        let pool_total = match next.and_then(|t| t.strip_prefix("pool-total=")) {
+            Some(total) => {
+                next = parts.next();
+                Some(u32::try_from(number(total)?).ok()?)
+            }
+            None => None,
+        };
         if next.is_some() {
             return None;
         }
@@ -809,6 +859,7 @@ impl Connection {
             pooler,
             mode,
             transaction_timeout_ms,
+            pool_total,
         };
         connection.check(binding).ok()?;
         Some((binding.to_owned(), connection))

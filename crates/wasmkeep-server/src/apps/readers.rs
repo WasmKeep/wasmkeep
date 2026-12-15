@@ -448,6 +448,31 @@ impl AppRef {
                     |e| DeployError::Refused(format!("{app}: connection {binding}: {e}")),
                 )?;
             }
+            // A connection line with `pool-total` (0.16, ADR 0055): a node
+            // of 0.15 reads it as no connection line and refuses the
+            // manifest whole, and keeps no claim.
+            if let Some((binding, _)) = manifest.connections.iter().find(|(_, c)| c.has_total()) {
+                upgrade::connection_total(true, readers.floor().clone(), readers.live()).map_err(
+                    |e| DeployError::Refused(format!("{app}: connection {binding}: {e}")),
+                )?;
+            }
+            // ADR 0055, section 8: a total below what the live nodes need
+            // leaves the last of them with no share. Refused on the day of
+            // the deploy; a node added later gets no share, and the status
+            // says so.
+            let nodes = u32::try_from(readers.live().count()).unwrap_or(u32::MAX);
+            for (binding, c) in &manifest.connections {
+                let Some(total) = c.pool_total else { continue };
+                let least = wasmkeep_cluster::pool_total::least(c.classes.len() > 1);
+                if total < least.saturating_mul(nodes) {
+                    return Err(DeployError::Refused(format!(
+                        "{app}: connection {binding}: pool-total {total} is below {least} x the \
+                         {nodes} live nodes of the app: the last nodes by id would have no pool \
+                         share; raise it to {} or more",
+                        least.saturating_mul(nodes)
+                    )));
+                }
+            }
         }
         // A `peer-held` class (manifest format 9, ADR 0046): the live
         // nodes without `witness` named first (beside a node of the

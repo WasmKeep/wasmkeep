@@ -387,7 +387,11 @@ cap) keeps its slot `closing` for 2 s, so a node does not open a
 connection for every command it gives up on. One the server closed, or
 whose single command's answer passed a cap, frees its slot at once. The
 server's own `maxclients` is the hard ceiling; size it above nodes ×
-`pool` per binding.
+`pool` per binding, or, with
+[`pool-total`](connections.md#a-limit-for-the-whole-cluster-pool-total),
+above the total plus one node's ceiling. In cluster mode a total covers
+the connections to every primary together, so one primary sees at most
+the total.
 
 ## When the server is down
 

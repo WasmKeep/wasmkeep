@@ -408,6 +408,11 @@ impl ActorService {
                         config.connection_urls.clone(),
                     );
                     connectors.set_sealed(config.secrets.connections());
+                    // In a cluster, the claims task sets the bounds of the
+                    // bindings with a total (ADR 0055): none before it.
+                    if config.cluster.is_some() {
+                        connectors.claims_managed();
+                    }
                     connectors.set_bindings(config.connections.clone());
                     Arc::new(connectors)
                 },
@@ -507,10 +512,25 @@ impl ActorService {
                 Arc::downgrade(&sockets),
                 cluster.validity.subscribe(),
             ));
+            // The bindings with a pool total (ADR 0055): this node's
+            // claims, kept by the cluster; a lapsed lease holds none, and a
+            // checkout verifies the lease first.
+            let lease = Arc::downgrade(&cluster);
+            service.inner.connectors.set_lease_check(Arc::new(move || {
+                lease.upgrade().is_some_and(|c| c.node_lease_valid())
+            }));
+            tokio::spawn(crate::cluster::pool_claims::claims_loop(
+                Arc::downgrade(&cluster),
+                Arc::downgrade(&service.inner.connectors),
+            ));
             let lapsed = Arc::downgrade(&sockets);
+            let connectors = Arc::downgrade(&service.inner.connectors);
             cluster.on_lease_lapse(Box::new(move || {
                 if let Some(sockets) = lapsed.upgrade() {
                     socket_owners::close_for_lapse(&sockets);
+                }
+                if let Some(connectors) = connectors.upgrade() {
+                    connectors.lease_lapsed();
                 }
             }));
             if let Some(vacated) = sockets.on_vacated() {
