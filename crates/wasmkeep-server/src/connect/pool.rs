@@ -5,8 +5,11 @@
 //! its front share it, and nothing else does. Two apps never share a pool,
 //! a connection or a URL, even with the same binding name and URL.
 //!
-//! A pool holds at most `pool` connections (idle, in use or closing), the
-//! version's `pool` within the node's per-binding limit. A connection goes
+//! A binding holds at most `pool` connections (idle, in use or closing),
+//! the version's `pool` within the node's per-binding limit, counted
+//! across its pool generations ([`Slots`]): a pool retired by a new URL or
+//! a changed `pool` keeps its calls' slots counted until they end, and a
+//! connection is uncounted only once closed. A connection goes
 //! back to the pool only after its call ended with every answer read (for
 //! PostgreSQL, the server ready and `DISCARD ALL` done); any other end (a
 //! timeout, a cap passed, a broken or cut call) closes it. A PostgreSQL
@@ -250,6 +253,8 @@ struct State {
     /// The app's sealed URLs (`_connection` secrets).
     sealed: BTreeMap<String, String>,
     pools: HashMap<String, Arc<Pool>>,
+    /// Each binding's count across its pool generations ([`Slots`]).
+    slots: HashMap<String, Arc<Slots>>,
     /// Bindings already reported without a URL.
     warned: BTreeSet<String>,
 }
@@ -426,6 +431,7 @@ impl AppConnectors {
         {
             return Ok((Arc::clone(pool), connection));
         }
+        let slots = Arc::clone(state.slots.entry(binding.to_owned()).or_default());
         let pool = Pool::new(
             Arc::clone(&self.app),
             binding,
@@ -434,6 +440,7 @@ impl AppConnectors {
             size,
             self.policy.max_call + Duration::from_secs(1),
             Arc::clone(&self.policy.sockets),
+            slots,
         );
         if let Some(old) = state.pools.insert(binding.to_owned(), Arc::clone(&pool)) {
             old.retire();
@@ -1476,7 +1483,11 @@ impl Drop for Lent {
         crate::metrics::connect_lent(&self.pool.app, &self.pool.binding, -1);
         match self.conn.take().map(|c| c.link) {
             Some(Link::Pg(conn)) if self.busy => self.pool.close_cancelling(&self.class, conn),
-            Some(_) => self.pool.release(&self.class, None),
+            // Closed before its slot is freed.
+            Some(link) => {
+                drop(link);
+                self.pool.release(&self.class, None);
+            }
             None => {}
         }
     }
@@ -1641,7 +1652,11 @@ impl InFlight {
             Some(Link::Redis(conn)) if self.sent && !self.settled => {
                 self.pool.close_holding(&self.class, conn, REDIS_CLOSING);
             }
-            _ => self.pool.release(&self.class, None),
+            // Closed before its slot is freed.
+            link => {
+                drop(link);
+                self.pool.release(&self.class, None);
+            }
         }
     }
 }
@@ -1676,7 +1691,8 @@ pub(super) struct Pool {
     /// it cancels stays open.
     sockets: Arc<tokio::sync::Semaphore>,
     state: Mutex<PoolState>,
-    changed: tokio::sync::Notify,
+    /// The binding's count, shared with its other generations.
+    slots: Arc<Slots>,
     retired: AtomicBool,
     /// Connections that may be lent to transactions at once: `size - 1`,
     /// or 1 for a pool of 1 ([`Lent`]).
@@ -1687,12 +1703,52 @@ pub(super) struct Pool {
     breaker: Breaker,
 }
 
+/// One binding's connections on this node across its pool generations
+/// (#595): a new URL, a changed `pool` or changed keys build a new pool,
+/// and the one before is retired while its calls and `closing` slots end.
+/// The bound counts them all, so a binding never holds more than `pool`
+/// while generations overlap. Kept for as long as the app's connectors,
+/// a binding that leaves the version and comes back included.
+#[derive(Default)]
+pub(super) struct Slots {
+    state: Mutex<SlotsState>,
+    /// A slot of any generation was freed, or an idle connection put back.
+    changed: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct SlotsState {
+    /// Connections every generation holds: idle, in use (a connect in
+    /// progress included) and `closing`. A connection leaves it only once
+    /// it is dropped (its socket closed).
+    open: usize,
+    /// Slots in use or `closing`, by class, every generation together.
+    by_class: HashMap<String, usize>,
+}
+
+impl SlotsState {
+    /// One connection dropped, or a connect that gave none.
+    fn gone(&mut self) {
+        self.open -= 1;
+    }
+
+    /// A slot of `class` freed.
+    fn unheld(&mut self, class: &str) {
+        if let Some(n) = self.by_class.get_mut(class) {
+            *n -= 1;
+        }
+    }
+
+    fn held(&mut self, class: &str) {
+        *self.by_class.entry(class.to_owned()).or_default() += 1;
+    }
+}
+
 #[derive(Default)]
 struct PoolState {
     idle: Vec<Conn>,
     in_use: usize,
     closing: usize,
-    by_class: HashMap<String, usize>,
     waiting: usize,
     /// After a failed connect: no attempt before this.
     backoff_until: Option<Instant>,
@@ -1709,13 +1765,8 @@ struct PoolState {
     topology_seen: (u64, u64),
 }
 
-impl PoolState {
-    fn open(&self) -> usize {
-        self.idle.len() + self.in_use + self.closing
-    }
-}
-
 impl Pool {
+    #[expect(clippy::too_many_arguments, reason = "a pool's own state, given once")]
     fn new(
         app: Arc<str>,
         binding: &str,
@@ -1724,6 +1775,7 @@ impl Pool {
         size: usize,
         server_timeout: Duration,
         sockets: Arc<tokio::sync::Semaphore>,
+        slots: Arc<Slots>,
     ) -> Arc<Self> {
         let (shown_app, shown_binding) = (Arc::clone(&app), binding.to_owned());
         let breaker = Breaker::new(Box::new(move |phase: Phase| {
@@ -1739,7 +1791,7 @@ impl Pool {
             server_timeout,
             sockets,
             state: Mutex::default(),
-            changed: tokio::sync::Notify::new(),
+            slots,
             retired: AtomicBool::new(false),
             lendable: Arc::new(tokio::sync::Semaphore::new(size.saturating_sub(1).max(1))),
             lend_waiting: std::sync::atomic::AtomicUsize::new(0),
@@ -1782,7 +1834,7 @@ impl Pool {
             queued: false,
         };
         loop {
-            let notified = self.changed.notified();
+            let notified = self.slots.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
@@ -1791,7 +1843,10 @@ impl Pool {
                     queue.leave(&mut state);
                     return Err(Failure::Unavailable("pool busy".into()));
                 }
-                let held = state.by_class.get(class).copied().unwrap_or(0);
+                // The binding's count, every generation's: taken after the
+                // pool's own lock, always in that order.
+                let mut slots = lock(&self.slots.state);
+                let held = slots.by_class.get(class).copied().unwrap_or(0);
                 if held < class_cap {
                     // The newest first. A stale, broken or no longer right
                     // connection is closed; one that serves other calls
@@ -1809,13 +1864,15 @@ impl Pool {
                             Fit::Skip => {}
                             Fit::Close => {
                                 drop(state.idle.remove(i));
+                                slots.gone();
                                 self.gauge("idle", -1);
                             }
                             Fit::Use => {
                                 let conn = state.idle.remove(i);
                                 self.gauge("idle", -1);
                                 state.in_use += 1;
-                                *state.by_class.entry(class.to_owned()).or_default() += 1;
+                                slots.held(class);
+                                drop(slots);
                                 queue.leave(&mut state);
                                 self.gauge("in_use", 1);
                                 return Ok(Lease::Idle(Box::new(conn)));
@@ -1825,19 +1882,22 @@ impl Pool {
                     // Nowhere to open one: nothing is closed for room, and
                     // nothing is waited for.
                     if !can_open {
+                        drop(slots);
                         queue.leave(&mut state);
                         return Err(Failure::Unavailable(CONNECT_FAILED.into()));
                     }
                     // Full, and what is idle serves other calls: the oldest
                     // goes, so one bound holds every endpoint and none
                     // starves another.
-                    if state.open() >= self.size && !state.idle.is_empty() {
+                    if slots.open >= self.size && !state.idle.is_empty() {
                         drop(state.idle.remove(0));
+                        slots.gone();
                         self.gauge("idle", -1);
                     }
-                    if state.open() < self.size {
+                    if slots.open < self.size {
                         let now = Instant::now();
                         if state.backoff_until.is_some_and(|t| t > now) || state.attempting {
+                            drop(slots);
                             queue.leave(&mut state);
                             return Err(Failure::Unavailable(CONNECT_FAILED.into()));
                         }
@@ -1845,12 +1905,15 @@ impl Pool {
                             state.attempting = true;
                         }
                         state.in_use += 1;
-                        *state.by_class.entry(class.to_owned()).or_default() += 1;
+                        slots.open += 1;
+                        slots.held(class);
+                        drop(slots);
                         queue.leave(&mut state);
                         self.gauge("in_use", 1);
                         return Ok(Lease::New);
                     }
                 }
+                drop(slots);
                 if !queue.queued {
                     if state.waiting >= 4 * self.size {
                         return Err(Failure::Unavailable("pool busy".into()));
@@ -1870,18 +1933,23 @@ impl Pool {
         let mut state = lock(&self.state);
         state.in_use -= 1;
         self.gauge("in_use", -1);
-        if let Some(n) = state.by_class.get_mut(class) {
-            *n -= 1;
+        let mut slots = lock(&self.slots.state);
+        slots.unheld(class);
+        match conn {
+            Some(mut conn) if !self.retired.load(Ordering::SeqCst) => {
+                conn.set_idle_since(Instant::now());
+                state.idle.push(conn);
+                self.gauge("idle", 1);
+            }
+            // Closed, and only then uncounted.
+            conn => {
+                drop(conn);
+                slots.gone();
+            }
         }
-        if let Some(mut conn) = conn
-            && !self.retired.load(Ordering::SeqCst)
-        {
-            conn.set_idle_since(Instant::now());
-            state.idle.push(conn);
-            self.gauge("idle", 1);
-        }
+        drop(slots);
         drop(state);
-        self.changed.notify_waiters();
+        self.slots.changed.notify_waiters();
     }
 
     /// A call's connection in an unknown state: closed at once, never
@@ -2038,12 +2106,12 @@ impl Pool {
         {
             let mut state = lock(&self.state);
             state.closing -= 1;
-            if let Some(n) = state.by_class.get_mut(class) {
-                *n -= 1;
-            }
+            let mut slots = lock(&self.slots.state);
+            slots.unheld(class);
+            slots.gone();
         }
         self.gauge("closing", -1);
-        self.changed.notify_waiters();
+        self.slots.changed.notify_waiters();
     }
 
     /// A connection opened to `at`.
@@ -2158,10 +2226,17 @@ impl Pool {
     fn retire(&self) {
         self.retired.store(true, Ordering::SeqCst);
         self.breaker.retire();
-        let idle = std::mem::take(&mut lock(&self.state).idle);
-        self.gauge("idle", -i64::try_from(idle.len()).unwrap_or(0));
-        drop(idle);
-        self.changed.notify_waiters();
+        let closed = {
+            let mut state = lock(&self.state);
+            let idle = std::mem::take(&mut state.idle);
+            let closed = idle.len();
+            // Closed before they are uncounted.
+            drop(idle);
+            lock(&self.slots.state).open -= closed;
+            closed
+        };
+        self.gauge("idle", -i64::try_from(closed).unwrap_or(0));
+        self.slots.changed.notify_waiters();
     }
 }
 
@@ -2194,16 +2269,23 @@ async fn reap(pool: Weak<Pool>) {
         let Some(pool) = pool.upgrade() else {
             return;
         };
-        let stale: Vec<Conn> = {
+        let reaped = {
             let mut state = lock(&pool.state);
             let (stale, kept): (Vec<Conn>, Vec<Conn>) = std::mem::take(&mut state.idle)
                 .into_iter()
                 .partition(|c| c.idle_since().elapsed() >= IDLE_CLOSE);
             state.idle = kept;
-            stale
+            let reaped = stale.len();
+            // Counted until closed (#595): a checkout cannot take the slot
+            // of a connection whose socket is still open.
+            drop(stale);
+            lock(&pool.slots.state).open -= reaped;
+            reaped
         };
-        pool.gauge("idle", -i64::try_from(stale.len()).unwrap_or(0));
-        drop(stale);
+        pool.gauge("idle", -i64::try_from(reaped).unwrap_or(0));
+        if reaped > 0 {
+            pool.slots.changed.notify_waiters();
+        }
         if pool.retired.load(Ordering::SeqCst) {
             return;
         }

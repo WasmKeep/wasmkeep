@@ -86,17 +86,22 @@ host.
   class, each class holds at most `pool - 1` of the connections, so one
   class cannot take them all.
 
+- **One bound across a rotation.** A new URL, or a deploy that changes
+  `pool`, builds a new pool while the old one finishes its calls; the two
+  share the binding's one count, so the new pool opens a connection only
+  as the old one closes one. Calls may wait, or answer `pool busy`, for as
+  long as the calls on the old URL run.
+
 What the database sees, per binding:
 
-- at most **nodes x `pool`** connections held for calls;
-- up to **2 x nodes x `pool`** while a URL or its credentials are being
-  rotated, since the old and the new pool overlap;
+- at most **nodes x `pool`** connections held for calls, a rotation
+  included;
 - more than that, briefly, in the cases ADR 0032 (section 7) lists: a
   statement the node gave up on can keep running after its connection
   closed, and a node the cluster no longer counts (partitioned, frozen)
   may still hold its connections.
 
-So set the server's own limit above 2 x nodes x `pool`, plus what your own
+So set the server's own limit above nodes x `pool`, plus what your own
 tools need. The pool bounds what a node opens; it is not admission
 control at the server.
 
@@ -169,14 +174,14 @@ need none.
   give it an [ingress rate limit](adr/0036-per-node-ingress-rate-limits.md).
 - **The hard ceiling belongs at the database, or in front of it.** Set the
   role's `CONNECTION LIMIT` (or the server's own limit) above
-  2 x nodes x `pool`. For PostgreSQL, a pooler such as PgBouncer in
+  nodes x `pool`. For PostgreSQL, a pooler such as PgBouncer in
   transaction mode lets many node connections share fewer server
   sessions: put `pooler = "transaction"` on the binding
   ([Through PgBouncer](connect-postgres.md#through-pgbouncer)).
 - **A limit for the whole cluster is planned for 0.16.** A binding would
   state `pool-total`, the most connections all the nodes hold for it
   together, and the nodes would divide it between them, so the bound would
-  no longer be nodes x `pool` and a rotation would no longer double it. It
+  no longer be nodes x `pool`. It
   is proposed in [ADR 0055](adr/0055-pool-limits-for-a-whole-cluster.md)
   and is not built: today only `pool` per node applies.
 

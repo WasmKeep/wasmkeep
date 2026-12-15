@@ -1415,15 +1415,16 @@ async fn a_connect_cut_by_the_callers_deadline_is_not_a_failed_connect() {
 }
 
 #[tokio::test]
-async fn rotation_under_load_stays_within_the_nodes_connector_sockets() {
-    // Four connector sockets for the process, a pool of 2. Two calls stall
-    // on the first URL, the URL changes, two stall on the second: four
-    // sockets. A third URL gets none until the first generation's calls
-    // end and their slots leave `closing`.
+async fn rotation_under_load_stays_within_the_bindings_pool() {
+    // A pool of 2, sockets to spare. Two calls stall on the first URL and
+    // the URL changes: the binding's two slots are still the first
+    // generation's, so a call on the second URL waits, and is refused, with
+    // nothing opened (#595). Once the first generation's calls end and
+    // their slots leave `closing`, the newest URL gets them.
     let s = server(Mode::Stall).await;
     let c = Arc::new(AppConnectors::new(
         crate::metrics::app_labels("t", "a"),
-        opened(s.addr).with_sockets(4),
+        opened(s.addr).with_sockets(8),
         BTreeMap::new(),
     ));
     c.set_bindings(BTreeMap::from([("main".to_owned(), binding(2, &["c"]))]));
@@ -1436,18 +1437,30 @@ async fn rotation_under_load_stays_within_the_nodes_connector_sockets() {
     let first = [stall(&c), stall(&c)];
     eventually("two open", || s.seen.open.load(Ordering::SeqCst) == 2).await;
     c.set_sealed(BTreeMap::from([("main".to_owned(), url("two"))]));
-    let second = [stall(&c), stall(&c)];
-    eventually("four open", || s.seen.open.load(Ordering::SeqCst) == 4).await;
-    c.set_sealed(BTreeMap::from([("main".to_owned(), url("three"))]));
     assert_eq!(
-        c.call("c", far(), "main", select(), Some(500))
+        c.call("c", far(), "main", select(), Some(3_000))
             .await
             .unwrap_err(),
-        Failure::Unavailable("node busy".into())
+        Failure::Unavailable("pool busy".into()),
+        "the old generation's slots count"
     );
-    assert!(s.seen.most_open.load(Ordering::SeqCst) <= 4);
-    // The first generation's calls end: closed, cancelled, and their
-    // sockets free once the cancels were answered.
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 2, "nothing opened");
+    // A second rotation, and a deploy that changes the pool's size, each
+    // a new generation: still the binding's one count.
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url("three"))]));
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(3, &["c"]))]));
+    let third = stall(&c);
+    eventually("one more open", || s.seen.open.load(Ordering::SeqCst) == 3).await;
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(3_000))
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("pool busy".into()),
+        "three in use across the generations"
+    );
+    // The first generation's calls end: closed, cancelled, and their slots
+    // free once the cancels were answered. A call of the newest generation
+    // then gets one.
     for call in first {
         call.abort();
         let _ = call.await;
@@ -1456,23 +1469,72 @@ async fn rotation_under_load_stays_within_the_nodes_connector_sockets() {
         s.seen.cancels.load(Ordering::SeqCst) == 2
     })
     .await;
-    eventually("a socket free for the third URL", || {
-        s.seen.open.load(Ordering::SeqCst) <= 2
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        c.call("c", far(), "main", select(), Some(300))
+        c.call("c", far(), "main", select(), Some(1_500))
             .await
             .unwrap_err(),
         Failure::Timeout,
         "sent on a new connection"
     );
     assert!(
-        s.seen.most_open.load(Ordering::SeqCst) <= 5,
-        "four, and one cancel at a time"
+        s.seen.most_open.load(Ordering::SeqCst) <= 4,
+        "three, and one cancel at a time: {}",
+        s.seen.most_open.load(Ordering::SeqCst)
     );
-    for call in second {
+    third.abort();
+}
+
+#[tokio::test]
+async fn a_waiter_of_the_new_generation_is_woken_by_the_old_ones_slot() {
+    // A pool of 1, its connection stalled on the first URL; the URL
+    // changes and a call waits on the new pool. The old call ends within
+    // the wait: the waiter takes the freed slot, not `pool busy`.
+    let s = server(Mode::Answer).await;
+    let c = Arc::new(AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opened(s.addr),
+        BTreeMap::new(),
+    ));
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(1, &["c"]))]));
+    let url = |name: &str| format!("{}&application_name={name}", plain_url(s.addr));
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url("one"))]));
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    // The idle one is closed at the rotation; take the slot with a lend
+    // instead, which stays in use until given back.
+    let (lent, ..) = c.lend("c", far(), "main", None).await.unwrap();
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url("two"))]));
+    let waiter = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lent.give_back(true);
+    assert!(waiter.await.unwrap().is_ok(), "woken by the old slot");
+    assert!(s.seen.most_open.load(Ordering::SeqCst) <= 1);
+}
+
+#[tokio::test]
+async fn a_binding_removed_while_its_calls_run_keeps_their_slots_counted() {
+    // The binding leaves the deployed version and comes back while two
+    // calls still run on its retired pool: they still count.
+    let s = server(Mode::Stall).await;
+    let c = Arc::new(connectors_for(opened(s.addr), &plain_url(s.addr), 2));
+    let stall = |c: &Arc<AppConnectors>| {
+        let c = Arc::clone(c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), Some(10_000)).await })
+    };
+    let first = [stall(&c), stall(&c)];
+    eventually("two open", || s.seen.open.load(Ordering::SeqCst) == 2).await;
+    c.set_bindings(BTreeMap::new());
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(2, &["c"]))]));
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(3_000))
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("pool busy".into()),
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 2);
+    for call in first {
         call.abort();
     }
 }

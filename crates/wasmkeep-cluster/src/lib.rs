@@ -55,6 +55,7 @@ pub mod node_lease;
 #[cfg(feature = "object-store")]
 pub mod object_store;
 pub mod placement;
+pub mod pool_total;
 pub mod rebalance;
 pub mod recorded_head;
 pub mod removal;

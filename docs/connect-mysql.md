@@ -238,7 +238,7 @@ binding's user `mysql_native_password` where the server allows it.
 ## The database user
 
 Give each binding a user of its own, with only the rights its classes
-need, and a connection limit from the pool (above 2 x nodes x `pool`):
+need, and a connection limit from the pool (above nodes x `pool`):
 
 ```sql
 CREATE USER 'shop_orders'@'10.0.%' IDENTIFIED BY '...' WITH MAX_USER_CONNECTIONS 40;

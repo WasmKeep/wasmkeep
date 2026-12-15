@@ -541,7 +541,7 @@ GRANT SELECT, INSERT, UPDATE ON orders, customers TO shop_orders;
 - **Rights, and its connection limit.** Grant only the tables and
   operations its classes use, no `CREATE` on schemas it does not need, and
   no role membership that carries more. Set `CONNECTION LIMIT` from the
-  pool: above 2 x nodes x `pool` (see [Pool sizing](#pool-sizing)), and
+  pool: above nodes x `pool` (see [Pool sizing](#pool-sizing)), and
   below what the server can take beside its other users.
 - A statement can change `statement_timeout` for the rest of its own call
   with `set_config`; the reset undoes it for the next caller.
@@ -579,11 +579,11 @@ GRANT SELECT, INSERT, UPDATE ON orders, customers TO shop_orders;
   (`unavailable("node busy")` past it), divided equally between the apps
   of a process that serves several.
 - **What the database sees:** up to nodes x `pool` connections per
-  binding, and twice that during a URL rotation; a statement the node gave
+  binding, a URL rotation included; a statement the node gave
   up on can run on after its connection closed, and a partitioned node
   may still hold its connections. **The ceiling is the database's**: set
   the role's `CONNECTION LIMIT` (or a pooler's limit) above
-  2 x nodes x `pool`, plus what your own tools need.
+  nodes x `pool`, plus what your own tools need.
 - **How big:** one actor runs one event at a time, so a node needs about
   as many connections as calls it runs at once: calls per second times
   the mean call duration, with headroom for bursts. `wasmkeep_connect_pool_wait_seconds`
