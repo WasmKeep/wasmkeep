@@ -1650,7 +1650,8 @@ the lock was still held across it.
 
 Now a call of `Store::sweep` drops at most 64 segments: up to an
 intermediate one, with a landing mark there, then the next call. The
-node lets the store's lock go between two calls, and stops if a call
+node lets the store's lock go between two calls, pausing 2 ms so a
+waiting call gets it, and stops if a call
 came about the tenure in between (an owner or a takeover at work on it);
 the next pass judges it an age after that call. Between two steps the
 tenure is exactly what a landing told at that segment leaves, which
@@ -1658,7 +1659,8 @@ every call and the store's opening already handle:
 
 - an owner that came back appends above the head, as after a landing;
 - a takeover's seal at a head behind the mark is told "behind" (its
-  listing is behind the bucket, which shows the segment at the mark), at
+  listing is behind the bucket, which shows the segment at the mark or a
+  snapshot of the same generation above it), at
   or above the mark it gets everything above its head;
 - a stop between two steps opens with the mark where the last step left
   it, and the files at or below it removed.
@@ -1685,9 +1687,10 @@ steps dropped.
   same generation with its own segment are dropped, under a later
   generation's snapshot or without the snapshot's segment kept; a sweep
   in steps cut at every disk step leaves a suffix on one chain. Each of
-  these failed with the rule of 2026-12-12. The node's
+  these but the mutant's failed with the rule of 2026-12-12. The node's
   (`cluster::witness`): a tenure of 129 segments is dropped in three
-  steps, another tenure's append answered between them; an owner's call
+  steps, another tenure's append answered between them (both failed with
+  the tenure dropped under one turn of the lock); an owner's call
   between two steps stops the sweep; the listing and the read under the
   prefixes `""`, `p` and `p/`, from the first held key, not past the last
   held, and never a sibling actor's history.

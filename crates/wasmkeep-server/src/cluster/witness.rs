@@ -941,6 +941,10 @@ impl Witness {
                         dropped += bytes;
                         #[cfg(test)]
                         self.between_steps();
+                        // The store's lock is not fair: a pause with it
+                        // free lets a waiting call in before the next step,
+                        // as retirement does.
+                        tokio::time::sleep(RETIRE_PAUSE).await;
                     }
                     Ok(Swept::Dropped(bytes)) => {
                         dropped += bytes;
