@@ -58,11 +58,16 @@ func answerOf(t *testing.T, address, o string) (call.Answer, error) {
 	t.Helper()
 	if s, ok := strings.CutPrefix(o, "status:"); ok {
 		a := call.Answer{Body: []byte("x")}
-		if s2, ok := strings.CutSuffix(s, "+unknown"); ok {
-			s = s2
-			a.Headers = [][2]string{{"X-WasmKeep-Outcome", "unknown"}}
-		} else {
-			a.Headers = [][2]string{{"x-wasmkeep-outcome", "known"}}
+		// `+<value>`: an `x-wasmkeep-outcome` header, its name in lower then
+		// mixed case, alternately.
+		values := strings.Split(s, "+")
+		s = values[0]
+		for i, v := range values[1:] {
+			name := "x-wasmkeep-outcome"
+			if i%2 == 1 {
+				name = "X-WasmKeep-Outcome"
+			}
+			a.Headers = append(a.Headers, [2]string{name, v})
 		}
 		n, err := strconv.Atoi(s)
 		if err != nil {

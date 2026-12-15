@@ -471,8 +471,14 @@ func Routed(names Names, route *Route, p uint64, retryForMs uint64, io Io, attem
 			return err
 		}
 	}
-	wait, justRead, hinted := uint64(50), false, false
+	wait, justRead, hinted, first := uint64(50), false, false, true
 	for {
+		// The retry time bounds every attempt after the first, whatever led
+		// to it (a hint, a read of the map, a wait).
+		if !first && io.NowMs() >= deadline {
+			return errorOf(Closed, "closed")
+		}
+		first = false
 		served, a, err := attempt(target)
 		if err != nil || served {
 			return err

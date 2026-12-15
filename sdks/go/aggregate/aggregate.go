@@ -21,6 +21,7 @@ package aggregate
 import (
 	"math/bits"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/wasmkeep/wasmkeep/sdks/go/call"
@@ -310,8 +311,13 @@ func outcome(address string, a call.Answer, err error) ([]byte, error, bool) {
 		msg := err.Error()
 		return nil, &Error{Kind: Call, Detail: msg}, msg == "call to "+address+" failed: callee overloaded"
 	}
-	v, has := a.Header(outcomeHeader)
-	unknown := has && v == "unknown"
+	// Every such header is read: one of them `unknown` is enough.
+	unknown := false
+	for _, h := range a.Headers {
+		if strings.EqualFold(h[0], outcomeHeader) && h[1] == "unknown" {
+			unknown = true
+		}
+	}
 	switch a.Status {
 	case 200, 204:
 		return a.Body, nil, false
