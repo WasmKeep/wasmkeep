@@ -41,6 +41,11 @@ const (
 	Ungranted
 	// Orphan: shard Shard has a target's change Op that no source names.
 	Orphan
+	// Behind: shard Shard is a source put back into its closed window
+	// behind its change Op: its target was activated, or the map names it,
+	// so a reopening would make two servers. Blocks until a repair takes it
+	// on from its commit.
+	Behind
 	// Aside: shard Shard set Span aside in a repair: kept, never served.
 	// Does not make the report unclean.
 	Aside
@@ -109,6 +114,8 @@ func (l Line) String() string {
 		return "ungranted " + u(l.Shard) + " " + u(l.Op)
 	case Orphan:
 		return "orphan " + u(l.Shard) + " " + u(l.Op)
+	case Behind:
+		return "behind " + u(l.Shard) + " " + u(l.Op)
 	case Aside:
 		return "aside " + u(l.Shard) + " " + l.Span.String()
 	case Change:
@@ -211,6 +218,19 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 		cuts = append(cuts, p)
 	}
 	slices.Sort(cuts)
+	// The keeper's grant of op to me, whose source asks again (put back
+	// before it learnt the op): its change goes on.
+	askedAgain := func(op *uint64, me string) bool {
+		if keeper == nil || keeper.Current == nil || op == nil || keeper.Current.Op != *op || keeper.Current.Target != me {
+			return false
+		}
+		sn, ok := names.ShardNumber(keeper.Current.Source)
+		if !ok {
+			return false
+		}
+		v := seen(sn)
+		return v != nil && v.Change != nil && v.Change.Source && v.Change.Step == "asked" && v.Change.Op == nil
+	}
 	rangeAt := func(n, p uint64) *RangeView {
 		if v := seen(n); v != nil {
 			for i := range v.Ranges {
@@ -276,7 +296,10 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 				if c != nil && !c.Source && c.Span == r.Span {
 					targetOp = c.Op
 				}
-				if !brings(targetOp, names.Shard(n)) {
+				// Brought by a source's change of that op, or by the
+				// keeper's grant of it to this shard while its source asks
+				// again.
+				if !brings(targetOp, names.Shard(n)) && !askedAgain(targetOp, names.Shard(n)) {
 					sealed := uint64(0)
 					if targetOp != nil {
 						sealed = c.Sealed
@@ -301,13 +324,37 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 				found = true
 			}
 		}
-		if !found {
-			op := uint64(0)
-			if c.Op != nil {
-				op = *c.Op
-			}
+		op := uint64(0)
+		if c.Op != nil {
+			op = *c.Op
+		}
+		if !found && !askedAgain(&op, me) {
 			lines = append(lines, Line{Kind: Orphan, Shard: n, Op: op})
 		}
+	}
+	// A change's target activated (an open change of that op, or the range
+	// served there), or named by the map for all of the range.
+	activatedOrNamed := func(c *ChangeView, op uint64) bool {
+		activated := false
+		if t, ok := names.ShardNumber(c.Peer); ok {
+			if tv := seen(t); tv != nil {
+				activated = tv.Change != nil && !tv.Change.Source && tv.Change.Op != nil && *tv.Change.Op == op && tv.Change.Step == "open"
+				for _, r := range tv.Ranges {
+					if r.State == "serving" && overlaps(r.Span, c.Span) {
+						activated = true
+					}
+				}
+			}
+		}
+		named := m != nil
+		if m != nil {
+			for _, e := range m.Entries {
+				if overlaps(entrySpan(e), c.Span) && e.Target != c.Peer {
+					named = false
+				}
+			}
+		}
+		return activated || named
 	}
 	var grant *Granted
 	lastEnded := uint64(0)
@@ -322,7 +369,9 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 		// Ending: the keeper has released the grant, the source finishes.
 		ending := (mv.c.Step == "finishing" || mv.c.Step == "cancelling") && op <= lastEnded
 		granted := grant != nil && grant.Op == op && grant.Source == names.Shard(mv.shard)
-		if keeper != nil && !granted && !ending {
+		if mv.c.Step == "closed" && mv.c.Sealed != mv.c.Round && activatedOrNamed(mv.c, op) {
+			lines = append(lines, Line{Kind: Behind, Shard: mv.shard, Op: op})
+		} else if keeper != nil && !granted && !ending {
 			lines = append(lines, Line{Kind: Ungranted, Shard: mv.shard, Op: op})
 		} else {
 			lines = append(lines, Line{Kind: Change, Shard: mv.shard, Op: op, Step: mv.c.Step})
@@ -371,3 +420,10 @@ func extend(lines []Line, l Line) []Line {
 	}
 	return append(lines, l)
 }
+
+// overlaps reports whether two spans share a point.
+func overlaps(a, b Span) bool {
+	return (a.Unbounded || b.Lo < a.Hi) && (b.Unbounded || a.Lo < b.Hi)
+}
+
+func entrySpan(e directory.Entry) Span { return Span{Lo: e.Lo, Hi: e.Hi, Unbounded: e.Unbounded} }

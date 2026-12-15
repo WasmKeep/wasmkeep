@@ -204,6 +204,12 @@ async fn map_under_split(engine: &str, addr: SocketAddr) {
         (200, "not-held 0\nnot-held 1\nnot-held 2\nclean\n".into()),
         "{engine}"
     );
+    // Repair checks first: a clean map is left as it is.
+    assert_eq!(
+        send(&c, "POST", format!("{api}/main/admin/repair?highest=2"), "").await,
+        (200, "not-held 0\nnot-held 1\nnot-held 2\nclean\n".into()),
+        "{engine}"
+    );
     let (status, body) = send(&c, "POST", format!("{api}/main/admin/check"), "").await;
     assert_eq!(status, 409, "{engine}: {body}");
     assert!(body.starts_with("no-number\n"), "{engine}: {body}");

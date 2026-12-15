@@ -329,6 +329,12 @@ func shardViews(t *testing.T, s string) []*ShardView {
 			continue
 		}
 		v := &ShardView{Held: true}
+		// "@N ": the highest op the shard ended.
+		if rest, ok := strings.CutPrefix(sh, "@"); ok {
+			n, after, _ := strings.Cut(rest, " ")
+			v.Ended, _ = strconv.ParseUint(n, 10, 64)
+			sh = after
+		}
 		if rest, ok := strings.CutPrefix(sh, "~"); ok {
 			v.Held, sh = false, rest
 		}
@@ -345,7 +351,7 @@ func shardViews(t *testing.T, s string) []*ShardView {
 		}
 		if hasChange {
 			f := strings.Split(change, ":")
-			c := &ChangeView{Source: f[0] == "src", Step: f[2], Span: span(t, f[3])}
+			c := &ChangeView{Source: f[0] == "src", Step: f[2], Span: span(t, f[3]), Round: 1}
 			if f[1] != "-" {
 				n, _ := strconv.ParseUint(f[1], 10, 64)
 				c.Op = &n
@@ -364,41 +370,49 @@ func shardViews(t *testing.T, s string) []*ShardView {
 	return out
 }
 
+// reportOf is what check read, as report-vectors.txt and
+// repair-vectors.txt write it (highest|shards|map|keeper), analyzed.
+func reportOf(t *testing.T, f []string) Report {
+	var highest *uint64
+	if f[0] != "-" {
+		n, _ := strconv.ParseUint(f[0], 10, 64)
+		highest = &n
+	}
+	var mp *directory.Map
+	if f[2] != "!" {
+		mp = &directory.Map{Version: 1}
+		for _, e := range strings.Split(f[2], ",") {
+			sp, s, _ := strings.Cut(e, ":")
+			n, _ := strconv.ParseUint(s, 10, 64)
+			x := span(t, sp)
+			mp.Entries = append(mp.Entries, directory.Entry{Lo: x.Lo, Hi: x.Hi, Unbounded: x.Unbounded, Target: m.Shard(n), Version: 1})
+		}
+	}
+	var keeper *KeeperStatus
+	if f[3] != "!" {
+		grant, last, _ := strings.Cut(f[3], "/")
+		keeper = &KeeperStatus{}
+		keeper.LastEnded, _ = strconv.ParseUint(last, 10, 64)
+		if grant != "-" {
+			op, s, _ := strings.Cut(grant, ":")
+			g := Granted{}
+			g.Op, _ = strconv.ParseUint(op, 10, 64)
+			n, _ := strconv.ParseUint(s, 10, 64)
+			g.Source = m.Shard(n)
+			keeper.Current = &g
+		}
+	}
+	shards := shardViews(t, f[1])
+	return Report{Highest: highest, Lines: Analyze(m, highest, shards, keeper, mp), Shards: shards, Keeper: keeper, Map: mp}
+}
+
 func TestReportVectors(t *testing.T) {
 	seen := 0
 	for _, line := range vectors(t, "report") {
 		f := strings.Split(line, "|")
 		seen++
-		var highest *uint64
-		if f[0] != "-" {
-			n, _ := strconv.ParseUint(f[0], 10, 64)
-			highest = &n
-		}
-		var mp *directory.Map
-		if f[2] != "!" {
-			mp = &directory.Map{Version: 1}
-			for _, e := range strings.Split(f[2], ",") {
-				sp, s, _ := strings.Cut(e, ":")
-				n, _ := strconv.ParseUint(s, 10, 64)
-				x := span(t, sp)
-				mp.Entries = append(mp.Entries, directory.Entry{Lo: x.Lo, Hi: x.Hi, Unbounded: x.Unbounded, Target: m.Shard(n), Version: 1})
-			}
-		}
-		var keeper *KeeperStatus
-		if f[3] != "!" {
-			grant, last, _ := strings.Cut(f[3], "/")
-			keeper = &KeeperStatus{}
-			keeper.LastEnded, _ = strconv.ParseUint(last, 10, 64)
-			if grant != "-" {
-				op, s, _ := strings.Cut(grant, ":")
-				g := Granted{}
-				g.Op, _ = strconv.ParseUint(op, 10, 64)
-				n, _ := strconv.ParseUint(s, 10, 64)
-				g.Source = m.Shard(n)
-				keeper.Current = &g
-			}
-		}
-		lines := Analyze(m, highest, shardViews(t, f[1]), keeper, mp)
+		r := reportOf(t, f)
+		highest, lines := r.Highest, r.Lines
 		var got []string
 		for _, l := range lines {
 			got = append(got, l.String())
@@ -480,5 +494,33 @@ func TestNamesAndWidestCut(t *testing.T) {
 	}
 	if _, _, ok := WidestCut(entries(t, "0-1:0,1-max:1")); !ok {
 		t.Fatal("the last entry is wide")
+	}
+}
+
+func TestRepairVectors(t *testing.T) {
+	seen := 0
+	for _, line := range vectors(t, "repair") {
+		f := strings.Split(line, "|")
+		seen++
+		steps, err := RepairPlan(m, reportOf(t, f))
+		got := "refused"
+		if err == nil {
+			var out []string
+			for _, s := range steps {
+				out = append(out, s.String())
+				if body, ok := EncodeStep(s); ok != (s.Kind != Raise && s.Kind != Abandon) || (ok && len(body) < 16) {
+					t.Errorf("%s: %s encodes %x", line, s, body)
+				}
+			}
+			got = strings.Join(out, ";")
+		} else if !errors.Is(err, ErrRefused) {
+			t.Errorf("%s: %v", line, err)
+		}
+		if got != f[4] {
+			t.Errorf("%s:\n got %s", line, got)
+		}
+	}
+	if seen < 20 {
+		t.Fatal("too few repair vectors")
 	}
 }

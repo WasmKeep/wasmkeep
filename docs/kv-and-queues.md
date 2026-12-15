@@ -464,6 +464,7 @@ v1, err := users.Put("user:42", []byte("Ada"))
 _, err = users.CompareAndSet("user:42", kv.Version(v1), []byte("Ada L."))
 op, err := admin.Split(0, 1<<59)                    // behind the app's own check
 report, err := admin.Check(&highest)                // after a restore; report.Clean()
+report, err = admin.Repair(highest)                 // with the map held, after Check
 
 views := aggregate.New("views", wasmkeep.HeaderCaller).Route(aggregate.Leaves(8))
 err = views.Add(clientIP, []aggregate.Amount{{Series: "total", Amount: 1}})
@@ -472,7 +473,7 @@ totals, err := views.Read([]string{"total"})        // []*aggregate.Total, nil i
 
 The calls, routes and errors are Rust's (`kv.ErrClosed` after `RetryFor`,
 10 s by default; `shard.Shape`, `Snapshot` and `Directory`;
-`MoveBoundary`, `Status`, `Cancel`), and only a shard's refusal is
+`MoveBoundary`, `Status`, `Cancel`, `Repair`), and only a shard's refusal is
 retried: a failed call is never sent again. The aggregation client takes a
 `call.HeaderCaller` (`wasmkeep.HeaderCaller`): it reads the host's
 `x-wasmkeep-outcome` header to tell an add that never ran, which it sends

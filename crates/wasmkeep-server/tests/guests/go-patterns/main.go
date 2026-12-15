@@ -16,7 +16,8 @@
 //     `POST /admin/move?lo=L&at=A`, `POST /admin/cancel`.
 //   - `GET /admin/status`: `idle <entries>` or `busy <op>`, then a line per
 //     shard: `<shard> <rows>`.
-//   - `POST /admin/check?highest=H`: the report's lines, then `clean` or
+//   - `POST /admin/check?highest=H`, `POST /admin/repair?highest=H`: the
+//     report's lines (after the repair), then `clean` or
 //     `not clean`.
 //
 // The aggregation tree `views` (route Directory):
@@ -196,13 +197,18 @@ func adminRoute(op, query string) wasmkeep.Response {
 			}
 			return text(200, b.String())
 		}
-	case "check":
+	case "check", "repair":
 		var highest *uint64
 		if h, ok := param(query, "highest"); ok {
 			highest = &h
 		}
 		var r shard.Report
-		if r, err = admin.Check(highest); err == nil {
+		if op == "repair" && highest != nil {
+			r, err = admin.Repair(*highest)
+		} else {
+			r, err = admin.Check(highest)
+		}
+		if err == nil {
 			var b strings.Builder
 			for _, l := range r.Lines {
 				b.WriteString(l.String() + "\n")
