@@ -84,6 +84,7 @@ fn connection(pool: u32, max_rows: u64, max_bytes: u64) -> Connection {
         pooler: None,
         mode: None,
         transaction_timeout_ms: None,
+        pool_total: None,
         max_bytes,
         classes: BTreeSet::from(["my".to_owned()]),
     }

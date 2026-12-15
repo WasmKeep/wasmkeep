@@ -1192,6 +1192,16 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
             "Transactions across calls rolled back, by tenant, app, binding and reason.",
             &m.connect_rollbacks,
         ),
+        (
+            "wasmkeep_connect_pool_raises_total",
+            "Raises of this node's claim for a binding with a total, by tenant, app, binding and outcome.",
+            &m.connect_pool_raises,
+        ),
+        (
+            "wasmkeep_connect_no_share_total",
+            "Calls answered unavailable (no pool share) on a node with no part of a binding's total, by tenant, app and binding.",
+            &m.connect_no_share,
+        ),
     ] {
         head(&mut out, name, "counter", help);
         family.each(|labels, value| {
@@ -1221,6 +1231,21 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
             "wasmkeep_connect_lent_connections",
             "PostgreSQL connections lent to open transactions, by tenant, app and binding.",
             &m.connect_lent_connections,
+        ),
+        (
+            "wasmkeep_connect_pool_total",
+            "A binding's pool-total in the version this node runs, by tenant, app and binding.",
+            &m.connect_pool_total,
+        ),
+        (
+            "wasmkeep_connect_pool_claim",
+            "This node's claim for a binding with a total, by tenant, app, binding and state (confirmed, asked, part).",
+            &m.connect_pool_claim,
+        ),
+        (
+            "wasmkeep_connect_pool_claims_sum",
+            "The sum of the claims that count for a binding with a total, as of this node's last listing, by tenant, app and binding.",
+            &m.connect_pool_claims_sum,
         ),
     ] {
         head(&mut out, name, "gauge", help);

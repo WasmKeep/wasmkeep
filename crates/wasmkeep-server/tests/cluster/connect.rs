@@ -62,6 +62,7 @@ fn connections(config: &mut ActorConfig, url: &str, db: SocketAddr) {
         pooler: None,
         mode: None,
         transaction_timeout_ms: None,
+        pool_total: None,
         max_bytes: 65_536,
         classes: BTreeSet::from(["pg".to_owned()]),
     };

@@ -133,6 +133,8 @@ mod listings;
 mod node_leases;
 #[path = "placement.rs"]
 mod placement;
+#[path = "pool_total.rs"]
+mod pool_total;
 #[path = "project_file.rs"]
 mod project_file;
 #[path = "readiness.rs"]

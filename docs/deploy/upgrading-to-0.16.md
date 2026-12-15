@@ -41,13 +41,40 @@ that a shard put back by a restore asks the keeper past what it saw.
 
 ## Pool limits for a whole cluster: `pool-total`
 
+A binding may now state `pool-total`, the most connections all the nodes
+of the app hold for it together, so adding a node no longer adds
+connections at the database
+([connections](../connections.md#a-limit-for-the-whole-cluster-pool-total),
+ADR 0055). It is a new connection key: a node of 0.15 refuses a manifest
+with it. So a deploy with `pool-total` is refused until every node runs
+0.16 and `wasmkeep cluster upgrade finalize` has raised the app's floor to
+0.16. The refusal names the 0.15 node, or the floor. Before the finalize
+no node writes a claim, and every pool is sized per node as in 0.15.
+
+Once it is deployed, each node's calls on the binding answer
+`unavailable("no pool share")` for the few seconds after it starts, until
+its claim is confirmed. Size the database's limit at the total plus one
+node's ceiling, and keep the total at or above the nodes the cluster may
+grow to. Removing `pool-total` in a later deploy goes back to `pool` per
+node from the first node that loads it.
+
+Without `pool-total` nothing changes, except one thing that applies to
+every binding: a URL rotation no longer doubles a binding's connections.
+The old and the new pool share the one `pool` (#595).
+
 ## Connector refusals
 
 - A Redis binding now answers `not-allowed` to `MIGRATE` and `SENTINEL`
   in every mode (before, outside cluster mode, `MIGRATE` was sent). An
   app that moved keys between servers with `MIGRATE` must do it outside
-  the binding. To refuse it from scripts as well, remove it from the
-  binding's Redis user (`-migrate`).
+  the binding.
+- Redis: scripts and functions are refused with `not-allowed` unless the
+  binding's Redis user cannot run `MIGRATE` and `CLUSTER MEET`. An app
+  that uses scripts needs `ACL SETUSER <user> -migrate -cluster|meet` on
+  the server before upgrading; on the `default` user, scripts stop at
+  the call. Narrow the user with these two rules rather than
+  `-@dangerous`, which also takes `ROLE` from a sentinel binding
+  ([scripts need a narrowed Redis user](../connect-redis.md#scripts-need-a-narrowed-redis-user)).
 - A NATS binding's `server` and `jetstream` errors carry the node's text,
   not the server's: match on the error's kind and on `err_code`, never on
   the description.

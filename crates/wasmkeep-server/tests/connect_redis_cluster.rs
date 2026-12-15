@@ -76,6 +76,7 @@ fn connection(mode: Option<RedisMode>) -> Connection {
         pooler: None,
         mode,
         transaction_timeout_ms: None,
+        pool_total: None,
     }
 }
 
@@ -89,6 +90,16 @@ async fn start(
     data: &Path,
     bindings: &[(&str, String, Option<RedisMode>)],
     allow: &[&str],
+) -> Node {
+    start_with(data, bindings, allow, None).await
+}
+
+/// [`start`], each binding with `pool_total` (ADR 0055).
+async fn start_with(
+    data: &Path,
+    bindings: &[(&str, String, Option<RedisMode>)],
+    allow: &[&str],
+    pool_total: Option<u32>,
 ) -> Node {
     capture_logs();
     let wasm = guests::build_guest("tests/guests/redis-actor", "redis_actor");
@@ -113,7 +124,15 @@ async fn start(
         .collect();
     config.connections = bindings
         .iter()
-        .map(|(n, _, m)| ((*n).to_owned(), connection(m.clone())))
+        .map(|(n, _, m)| {
+            (
+                (*n).to_owned(),
+                Connection {
+                    pool_total,
+                    ..connection(m.clone())
+                },
+            )
+        })
         .collect();
     let service = ActorService::new(runtime, config, vec![("rd".into(), component, wasm)]).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -758,6 +777,111 @@ async fn scripted(
         }
     });
     (addr, accepted)
+}
+
+/// A scripted cluster node that answers `GET` after `delay`, counting in
+/// `open` the connections open to it (and to the others sharing the
+/// counter), and in `most` the most at once.
+async fn counting(
+    answer: impl Fn(&[String]) -> String + Send + Sync + 'static,
+    delay: Duration,
+    open: Arc<AtomicUsize>,
+    most: Arc<AtomicUsize>,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let answer = Arc::new(answer);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let now = open.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            let (answer, open) = (Arc::clone(&answer), Arc::clone(&open));
+            tokio::spawn(async move {
+                let mut r = BufReader::new(stream);
+                while let Some(cmd) = command(&mut r).await {
+                    if cmd.first().is_some_and(|c| c.eq_ignore_ascii_case("GET")) {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let out = answer(&cmd);
+                    if r.get_mut().write_all(out.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    addr
+}
+
+/// ADR 0055, section 9: a cluster binding's connections to all its
+/// primaries together stay within the node's bound, here the whole total
+/// of a node alone (2, under a `pool` of 4), however the calls spread over
+/// the primaries; the calls past it wait or answer `pool busy`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_bindings_primaries_together_stay_inside_the_nodes_claim() {
+    let (open, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let both = Arc::new(OnceLock::<(SocketAddr, SocketAddr)>::new());
+    let answer = |both: Arc<OnceLock<(SocketAddr, SocketAddr)>>| {
+        move |cmd: &[String]| -> String {
+            let (a, b) = *both.get().unwrap();
+            let upper: Vec<String> = cmd.iter().map(|w| w.to_ascii_uppercase()).collect();
+            match upper.first().map(String::as_str) {
+                Some("PING") => "+PONG\r\n".into(),
+                Some("CLUSTER") => shards(&[(0, 8191, a), (8192, 16383, b)]),
+                Some("GET") => bulk("v"),
+                _ => "+OK\r\n".into(),
+            }
+        }
+    };
+    let delay = Duration::from_millis(300);
+    let a = counting(
+        answer(Arc::clone(&both)),
+        delay,
+        Arc::clone(&open),
+        Arc::clone(&most),
+    )
+    .await;
+    let b = counting(
+        answer(Arc::clone(&both)),
+        delay,
+        Arc::clone(&open),
+        Arc::clone(&most),
+    )
+    .await;
+    both.set((a, b)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Arc::new(
+        start_with(
+            dir.path(),
+            &[("cache", format!("redis://{a}"), Some(RedisMode::Cluster))],
+            &[
+                &format!("127.0.0.1:{}", a.port()),
+                &format!("127.0.0.1:{}", b.port()),
+            ],
+            Some(2),
+        )
+        .await,
+    );
+    // `bar` is `a`'s slot (5061), `foo` is `b`'s (12182).
+    let calls: Vec<_> = (0..8)
+        .map(|i| {
+            let node = Arc::clone(&node);
+            tokio::spawn(async move {
+                let key = if i % 2 == 0 { "bar" } else { "foo" };
+                post(&node, &format!("x{i}"), "command", &format!("GET\n{key}")).await
+            })
+        })
+        .collect();
+    for call in calls {
+        call.await.unwrap();
+    }
+    assert!(most.load(Ordering::SeqCst) > 0, "no call reached a primary");
+    assert!(
+        most.load(Ordering::SeqCst) <= 2,
+        "{} connections at once to the primaries, above the node's bound of 2",
+        most.load(Ordering::SeqCst)
+    );
 }
 
 fn bulk(s: &str) -> String {

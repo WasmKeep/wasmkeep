@@ -11,6 +11,24 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
+- **A pool limit for the whole cluster: `pool-total`** (ADR 0055). A
+  binding may state the most connections all the nodes of the app hold
+  for it together. Each node publishes a claim on its lease and asks for
+  an equal part. It lowers the claim at once, and raises it only after
+  writing it and reading every node's lease to check that the claims fit.
+  So the nodes with a valid lease never hold more than the total, not
+  while a node joins, leaves or goes silent, and not during a rotation.
+  Adding a node no longer adds connections at the database. `pool` becomes
+  each node's ceiling. A node with no share, one that just started or one
+  the total is too small for, answers `unavailable("no pool share")` at
+  once. `cluster status` shows each node's claim, with new metrics
+  `wasmkeep_connect_pool_total`, `wasmkeep_connect_pool_claim`,
+  `wasmkeep_connect_pool_claims_sum`,
+  `wasmkeep_connect_pool_raises_total` and
+  `wasmkeep_connect_no_share_total`. A deploy with `pool-total` needs
+  every node of the app on 0.16 and the upgrade finalized
+  ([upgrading to 0.16](docs/deploy/upgrading-to-0.16.md#pool-limits-for-a-whole-cluster-pool-total)).
+
 - **The scaling patterns' wire is specified by its vectors** (ADR 0047,
   ADR 0049). `conformance/patterns/README.md` lists the vector files that
   any SDK's aggregation or sharding client reads in its tests, among them
@@ -113,6 +131,16 @@ The text under a version's heading is its GitHub release text
   protocol error.
 - **MySQL: a `VECTOR` column (MySQL 9) reads as `bytes`** (#608), instead
   of ending the call as a protocol error that closed the session.
+- **A URL rotation no longer doubles a binding's connections** (#595,
+  ADR 0032, amendment of 2026-12-15). A new URL, or a deploy that changes
+  `pool`, built a new pool that counted from zero while the old one
+  finished its calls, so a node could hold twice `pool` for that time.
+  Every pool generation of a binding now shares one count, and the new
+  pool opens a connection only as the old one closes one: calls may wait,
+  or answer `pool busy`, while the old URL's calls end. An idle
+  connection reaped after 60 s is also counted until its socket is
+  closed. Size the database's limit above nodes x `pool`, no longer twice
+  that.
 - **Redis: `MIGRATE` and `SENTINEL` are refused on every binding**
   (#604, ADR 0032, section 9). `MIGRATE` makes the Redis server connect
   to a host and port the guest names and send it a key's value, from the
@@ -120,8 +148,16 @@ The text under a version's heading is its GitHub release text
   policy never checked; outside cluster mode it was allowed. It is now
   `not-allowed` in any mode, as is `SENTINEL` (`SENTINEL MONITOR` on a
   binding that points at a sentinel). `REPLICAOF`, `SLAVEOF`, `FAILOVER`
-  and `CLUSTER` were already refused. A script can still call `MIGRATE`:
-  give the binding's Redis user `-migrate`.
+  and `CLUSTER` were already refused.
+- **Redis: scripts and functions are refused with `not-allowed` unless
+  the binding's Redis user cannot run `MIGRATE` and `CLUSTER MEET`**
+  (#604). A script can call either, and the node cannot see inside it.
+  Each connection now probes the user's ACL when it opens, and while
+  either command is open to the user, `EVAL`, `EVAL_RO`, `EVALSHA`,
+  `EVALSHA_RO`, `FCALL` and `FCALL_RO` answer `not-allowed` without being
+  sent; everything else is served. An app that uses scripts needs
+  `ACL SETUSER <user> -migrate -cluster|meet` on the server before
+  upgrading; on the `default` user, scripts stop at the call.
 - **NATS: no server text reaches the guest in an error** (#618). A
   permissions refusal is now `server` with the text `publishing to
   "SUBJECT" is refused by the server's permissions`, the subject the guest sent,

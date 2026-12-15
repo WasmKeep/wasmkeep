@@ -57,6 +57,7 @@ fn connection(mode: Option<RedisMode>) -> Connection {
         pooler: None,
         mode,
         transaction_timeout_ms: None,
+        pool_total: None,
     }
 }
 

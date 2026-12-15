@@ -207,6 +207,65 @@ pub(super) struct Conn {
     /// Sentinel mode: the server was found not to be the primary
     /// (`READONLY`, or `ROLE`): closed, never reused.
     on_replica: bool,
+    /// The binding's Redis user may run `MIGRATE` or `CLUSTER MEET` on
+    /// this server, as far as the probes at the open showed (true until
+    /// they showed otherwise): a script could make the server connect to
+    /// an address the node never allowed, so scripts are refused.
+    scripts_open: bool,
+}
+
+/// The commands that run a script or a function on the server.
+const SCRIPTS: &[&str] = &[
+    "EVAL",
+    "EVAL_RO",
+    "EVALSHA",
+    "EVALSHA_RO",
+    "FCALL",
+    "FCALL_RO",
+];
+
+/// Whether `args` runs a script or a function.
+fn is_script(args: &[Vec<u8>]) -> bool {
+    args.first().is_some_and(|name| {
+        SCRIPTS
+            .iter()
+            .any(|s| s.as_bytes().eq_ignore_ascii_case(name))
+    })
+}
+
+/// Which probe an answer is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Probe {
+    /// `MIGRATE 192.0.2.1 1 "" 0 1 KEYS <random key>`: with no such key
+    /// the server answers `NOKEY` and dials nothing.
+    Migrate,
+    /// `CLUSTER MEET not-an-ip 0`: refused before any change (the port is
+    /// out of range, the address not one).
+    Meet,
+}
+
+/// Whether a probe's answer shows the command closed to the binding's
+/// user. Fails closed: only the user's ACL refusing the command itself,
+/// a command the server does not know (renamed, or not built), or for
+/// `CLUSTER MEET` a server without cluster support, count as closed.
+/// Anything else is open: `NOKEY`, a key permission's `NOPERM`,
+/// `CLUSTERDOWN`, a redirect, a success.
+pub(super) fn probe_closed(probe: Probe, answer: &Result<Vec<Node>, String>) -> bool {
+    let Err(e) = answer else { return false };
+    let e = e.to_ascii_lowercase();
+    if e.starts_with("err unknown command") {
+        return true;
+    }
+    let refused =
+        |cmd: &str| e.starts_with("noperm") && e.contains(&format!("to run the '{cmd}' command"));
+    match probe {
+        Probe::Migrate => refused("migrate"),
+        Probe::Meet => {
+            refused("cluster|meet")
+                || refused("cluster")
+                || (e.starts_with("err") && e.contains("cluster support disabled"))
+        }
+    }
 }
 
 /// Wraps `tcp` in TLS unless the connection is plain (`rediss://`: a
@@ -386,6 +445,7 @@ impl Conn {
             sentinel: s.sentinel.clone(),
             role_checked: tokio::time::Instant::now(),
             on_replica: false,
+            scripts_open: true,
         };
         // A startup answer is small: anything bigger is not Redis.
         let budget = || Budget::control(16, 4096);
@@ -455,7 +515,86 @@ impl Conn {
                 _ => return Err(ConnectFailure::Failed),
             }
         }
+        // Whether a script could make this server connect out (#604): a
+        // server a call may run on (never a sentinel, which is sent no
+        // script) is probed once, after the checks above.
+        if !s.sentinel_auth {
+            conn.scripts_open = conn
+                .probe_scripts()
+                .await
+                .map_err(|_| ConnectFailure::Failed)?;
+            if !conn.buf.is_empty() {
+                return Err(ConnectFailure::Failed);
+            }
+        }
         Ok(conn)
+    }
+
+    /// Sends the two probes in one write and reads their answers: whether
+    /// either command is open to the binding's user (scripts are then
+    /// refused on this connection). Read as plain errors: a redirect or
+    /// `READONLY` in them teaches the map or the primary nothing.
+    async fn probe_scripts(&mut self) -> Result<bool, ReadError> {
+        use std::fmt::Write as _;
+        let mut bytes = [0u8; 16];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+            .map_err(|_| ReadError::Protocol)?;
+        let mut key = String::from("wasmkeep:probe:");
+        for b in bytes {
+            let _ = write!(key, "{b:02x}");
+        }
+        let mut out = Vec::new();
+        encode(
+            &mut out,
+            &[
+                b"MIGRATE".to_vec(),
+                b"192.0.2.1".to_vec(),
+                b"1".to_vec(),
+                Vec::new(),
+                b"0".to_vec(),
+                b"1".to_vec(),
+                b"KEYS".to_vec(),
+                key.into_bytes(),
+            ],
+        );
+        encode(
+            &mut out,
+            &[
+                b"CLUSTER".to_vec(),
+                b"MEET".to_vec(),
+                b"not-an-ip".to_vec(),
+                b"0".to_vec(),
+            ],
+        );
+        self.send(&out).await?;
+        let (cluster, sentinel) = (self.cluster.take(), self.sentinel.take());
+        let migrate = self.read_reply(&mut Budget::control(16, 4096)).await;
+        let meet = match &migrate {
+            Ok(_) => Some(self.read_reply(&mut Budget::control(16, 4096)).await),
+            Err(_) => None,
+        };
+        (self.cluster, self.sentinel) = (cluster, sentinel);
+        let migrate = migrate?;
+        let meet = meet.unwrap_or(Err(ReadError::Protocol))?;
+        Ok(!(probe_closed(Probe::Migrate, &migrate) && probe_closed(Probe::Meet, &meet)))
+    }
+
+    /// Why `commands` are refused on this connection, if they are: a
+    /// script or a function while the probes found `MIGRATE` or `CLUSTER
+    /// MEET` open to the binding's user. Nothing is sent.
+    pub(super) fn refuses_scripts(
+        &self,
+        binding: &str,
+        commands: &[Vec<Vec<u8>>],
+    ) -> Option<String> {
+        (self.scripts_open && commands.iter().any(|c| is_script(c))).then(|| {
+            format!(
+                "connection {binding}: scripts and functions are refused while the binding's \
+                 Redis user may run MIGRATE or CLUSTER MEET, which a script could use to reach \
+                 addresses the node does not allow; run `ACL SETUSER <user> -migrate \
+                 -cluster|meet` on the server"
+            )
+        })
     }
 
     /// Asks the node for the cluster's shards (`CLUSTER SHARDS`, else
@@ -1003,6 +1142,125 @@ mod tests {
         words.iter().map(|w| w.as_bytes().to_vec()).collect()
     }
 
+    /// #604: the probes fail closed. Only the user's ACL refusing the
+    /// command, an unknown command, or a server without cluster support
+    /// (for `CLUSTER MEET`) count as closed; every other answer (Valkey
+    /// 8.1's, as read off a server) is open.
+    #[test]
+    fn a_probe_is_closed_only_by_the_acl_or_an_unknown_command() {
+        let err = |e: &str| Err::<Vec<Node>, String>(e.into());
+        for (probe, closed) in [
+            (
+                Probe::Migrate,
+                "NOPERM User narrow has no permissions to run the 'migrate' command",
+            ),
+            (
+                Probe::Migrate,
+                "ERR unknown command 'MIGRATE', with args beginning with: ",
+            ),
+            (
+                Probe::Meet,
+                "NOPERM User narrow has no permissions to run the 'cluster|meet' command",
+            ),
+            (
+                Probe::Meet,
+                "NOPERM User u has no permissions to run the 'cluster' command",
+            ),
+            (
+                Probe::Meet,
+                "ERR This instance has cluster support disabled",
+            ),
+            (
+                Probe::Meet,
+                "ERR unknown command 'CLUSTER', with args beginning with: ",
+            ),
+        ] {
+            assert!(probe_closed(probe, &err(closed)), "{probe:?} {closed}");
+        }
+        for (probe, open) in [
+            (Probe::Migrate, "NOKEY"),
+            (Probe::Migrate, "NOPERM No permissions to access a key"),
+            (Probe::Migrate, "CLUSTERDOWN Hash slot not served"),
+            (Probe::Migrate, "MOVED 3999 10.0.0.9:6379"),
+            (
+                Probe::Migrate,
+                "IOERR error or timeout connecting to the client",
+            ),
+            (
+                Probe::Migrate,
+                "NOPERM User u has no permissions to run the 'cluster|meet' command",
+            ),
+            (Probe::Meet, "ERR Port number is out of range"),
+            (
+                Probe::Meet,
+                "ERR Invalid node address specified: not-an-ip:0",
+            ),
+            (
+                Probe::Meet,
+                "NOPERM User u has no permissions to run the 'migrate' command",
+            ),
+            (Probe::Meet, "CLUSTERDOWN The cluster is down"),
+        ] {
+            assert!(!probe_closed(probe, &err(open)), "{probe:?} {open}");
+        }
+        assert!(!probe_closed(
+            Probe::Migrate,
+            &Ok(vec![Node::Status("OK".into())])
+        ));
+    }
+
+    /// #604: while either probe is open, a script or a function is
+    /// refused, in any case and inside a pipeline or a block; every other
+    /// command is served. Closed, scripts are served.
+    #[test]
+    fn scripts_are_refused_while_a_probe_is_open() {
+        let (client, _server) = tokio::io::duplex(64);
+        let mut conn = Conn {
+            io: Box::new(client),
+            buf: BytesMut::new(),
+            idle_since: tokio::time::Instant::now(),
+            socket: None,
+            at: None,
+            cluster: None,
+            unknown: Vec::new(),
+            spoiled: false,
+            sentinel: None,
+            role_checked: tokio::time::Instant::now(),
+            on_replica: false,
+            scripts_open: true,
+        };
+        for script in [
+            "EVAL",
+            "eval_ro",
+            "EvalSha",
+            "EVALSHA_RO",
+            "fcall",
+            "FCALL_RO",
+        ] {
+            let why = conn
+                .refuses_scripts("cache", &[args(&[script, "x", "0"])])
+                .unwrap();
+            assert!(why.contains("cache") && why.contains("-migrate -cluster|meet"));
+            assert!(
+                conn.refuses_scripts("cache", &[args(&["GET", "k"]), args(&[script, "x", "0"])])
+                    .is_some()
+            );
+        }
+        for served in [
+            &["GET", "k"][..],
+            &["SCRIPT", "LOAD", "return 1"],
+            &["FUNCTION", "LOAD", "#!lua name=x"],
+            &["SET", "EVAL", "v"],
+        ] {
+            assert_eq!(conn.refuses_scripts("cache", &[args(served)]), None);
+        }
+        conn.scripts_open = false;
+        assert_eq!(
+            conn.refuses_scripts("cache", &[args(&["EVAL", "return 1", "0"])]),
+            None
+        );
+    }
+
     #[test]
     fn the_refused_commands_are_refused_in_any_case() {
         for refused_one in [
@@ -1100,6 +1358,7 @@ mod tests {
             sentinel: None,
             role_checked: tokio::time::Instant::now(),
             on_replica: false,
+            scripts_open: false,
         };
         conn.read_reply(&mut Budget::new(budget.0, budget.1)).await
     }
@@ -1123,6 +1382,7 @@ mod tests {
             sentinel: None,
             role_checked: tokio::time::Instant::now(),
             on_replica: false,
+            scripts_open: false,
         }
     }
 
@@ -1221,6 +1481,7 @@ mod tests {
             sentinel: None,
             role_checked: tokio::time::Instant::now(),
             on_replica: false,
+            scripts_open: false,
         };
         let moved = conn
             .read_reply(&mut Budget::new(10, 100))

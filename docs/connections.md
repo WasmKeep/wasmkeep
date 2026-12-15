@@ -41,7 +41,8 @@ classes = ["orders"]
 - `kind` is `postgres`, `mysql`, `redis` or `nats`. `classes` lists the
   classes that may call the binding (`_front` is the front); a class not
   listed gets `not-allowed`. `pool` is the most connections a node holds
-  for it (see [Pools](#pools)).
+  for it (see [Pools](#pools)), and `pool-total` the most all the nodes
+  hold together (see [A limit for the whole cluster](#a-limit-for-the-whole-cluster-pool-total)).
 - One class may use any number of bindings, of any kinds. Here the
   `orders` actor class uses two MySQL databases, one PostgreSQL database,
   Redis and NATS. Its code names the binding on each call (`orders_db`,
@@ -86,17 +87,31 @@ host.
   class, each class holds at most `pool - 1` of the connections, so one
   class cannot take them all.
 
+- **One bound across a rotation.** A new URL, or a deploy that changes
+  `pool`, builds a new pool while the old one finishes its calls; the two
+  share the binding's one count, so the new pool opens a connection only
+  as the old one closes one. Calls may wait, or answer `pool busy`, for as
+  long as the calls on the old URL run.
+
 What the database sees, per binding:
 
-- at most **nodes x `pool`** connections held for calls;
-- up to **2 x nodes x `pool`** while a URL or its credentials are being
-  rotated, since the old and the new pool overlap;
+- at most **nodes x `pool`** connections held for calls, a rotation
+  included;
 - more than that, briefly, in the cases ADR 0032 (section 7) lists: a
   statement the node gave up on can keep running after its connection
   closed, and a node the cluster no longer counts (partitioned, frozen)
-  may still hold its connections.
+  may still hold its connections;
+- for a moment, one more per call the node gives up on, for MySQL and
+  MariaDB, and for PostgreSQL through PgBouncer: the slot of the
+  connection it closes stays `closing` while a second connection ends the
+  statement (`KILL QUERY` on a session of its own, logged in as the
+  binding's user; PgBouncer's cancel, sent while the first connection is
+  kept open), so the server can see both until the kill or the cancel is
+  answered. Each counts once against `pool`, but twice at the server.
 
-So set the server's own limit above 2 x nodes x `pool`, plus what your own
+So set the server's own limit above nodes x `pool` with a margin: a few
+connections per node for those kills and cancels (one per call that can
+time out at once), plus what your own
 tools need. The pool bounds what a node opens; it is not admission
 control at the server.
 
@@ -169,16 +184,91 @@ need none.
   give it an [ingress rate limit](adr/0036-per-node-ingress-rate-limits.md).
 - **The hard ceiling belongs at the database, or in front of it.** Set the
   role's `CONNECTION LIMIT` (or the server's own limit) above
-  2 x nodes x `pool`. For PostgreSQL, a pooler such as PgBouncer in
+  nodes x `pool`. For PostgreSQL, a pooler such as PgBouncer in
   transaction mode lets many node connections share fewer server
   sessions: put `pooler = "transaction"` on the binding
   ([Through PgBouncer](connect-postgres.md#through-pgbouncer)).
-- **A limit for the whole cluster is planned for 0.16.** A binding would
-  state `pool-total`, the most connections all the nodes hold for it
-  together, and the nodes would divide it between them, so the bound would
-  no longer be nodes x `pool` and a rotation would no longer double it. It
-  is proposed in [ADR 0055](adr/0055-pool-limits-for-a-whole-cluster.md)
-  and is not built: today only `pool` per node applies.
+- **With a total, size the limit at the total plus one node's ceiling**
+  (below): adding a node then changes nothing at the database.
+
+## A limit for the whole cluster: `pool-total`
+
+A database's limit is one number for the whole cluster, but `pool` is a
+bound per node: adding a node adds `pool` connections at the database. A
+binding may instead state a **total**, the most connections all the nodes
+of the app hold for it together:
+
+```toml
+[connections.main]
+kind = "postgres"
+classes = ["orders", "_front"]
+pool-total = 40   # connections for the whole cluster
+# pool = 16       # optional with a total: the most one node holds
+```
+
+- `pool-total` is 1 to 4096, at least 2 when several classes share the
+  binding. With it, `pool` is a **ceiling per node** (the total itself
+  when unset, and never above the node's limit of 32); `pool` above the
+  total is refused.
+- **Each node publishes a claim** on its lease: the most it may hold. It
+  asks for an equal part: by node id, the total divided by the nodes of
+  the app that run actors (a `drained` node counts only for a binding that
+  lists `_front`, since its front still runs). A node **lowers** its claim
+  at once, closing idle connections now and the others as their calls end;
+  it **raises** it only after writing the higher claim and reading every
+  node's lease to check that the claims fit in the total. So the nodes
+  that hold a valid lease never hold more than the total together, not
+  while a node joins, leaves, is drained or goes silent, and not during a
+  URL rotation.
+- **Every rule sized by `pool` uses the node's claim instead**: a class
+  holds at most the claim less one, a binding lends at most the claim less
+  one to transactions, and at most 4 x the claim calls wait. A node with
+  more load than the average sees `pool busy` sooner.
+- **A node with no share** (it just started and its claim is not
+  confirmed yet, or the total is too small for every node to have one)
+  opens nothing: every call on the binding answers
+  `unavailable("no pool share")` at once, nothing sent, safe to retry. A
+  node that joins answers so for a few seconds (up to about 30 s when the
+  other nodes find it only at their next listing). It is ready for
+  everything else meanwhile.
+- **Keep the total at or above the nodes the cluster may grow to** (x 2
+  for a binding several classes share). A total below that leaves the
+  last nodes by id with no share for good: `wasmkeep deploy` refuses it
+  on the day of the deploy, and `cluster status` warns about it after.
+- **Capacity returns slowly on purpose.** A node keeps its part through a
+  restart within 30 s. A part freed by a node that stopped is taken about
+  half a minute later, and one freed by a node that died about a minute
+  later, once it is fenced.
+- **What the database sees:** at most the total, plus the connections of
+  a process that stopped without closing them (frozen, or its machine
+  lost), at most its last claim each, until the server drops them. So set
+  the limit at the **total plus one node's ceiling** (more if several may
+  stop at once), plus the margin for kills and cancels above, and give
+  PostgreSQL a keepalive (`tcp_keepalives_idle`, `tcp_user_timeout`) so a
+  dead peer's connections go.
+- **A node whose lease lapsed while its process runs** (cut off from the
+  bucket, not frozen) holds a bound of 0 at once, and the actors' calls
+  end with their events. A call of the front already in flight is not
+  cut: it ends within its own timeout (the node's largest call timeout,
+  30 s by default), and its connection closes then. Peers may take the
+  node's part once they have fenced it, about 15 s after its last lease
+  write, so for the rest of that call the database can see one more
+  connection per such front call. The limit's margin of one node's
+  ceiling covers it.
+- **Through PgBouncer** in transaction mode the total counts the node's
+  connections to the pooler, to compare with its `max_client_conn`. For a
+  **Redis cluster** the total covers the connections to every primary
+  together; a single primary sees at most the total.
+- `cluster status` shows, per binding with a total, each node's claim and
+  their sum. The metrics are `wasmkeep_connect_pool_total`,
+  `wasmkeep_connect_pool_claim{state="confirmed|asked|part"}`,
+  `wasmkeep_connect_pool_claims_sum`,
+  `wasmkeep_connect_pool_raises_total{outcome}` and
+  `wasmkeep_connect_no_share_total`. The design is
+  [ADR 0055](adr/0055-pool-limits-for-a-whole-cluster.md).
+- A binding with a total needs every node of the app on `0.16` and the
+  upgrade finalized (`wasmkeep cluster upgrade finalize`); a deploy with
+  one is refused before that, naming what blocks.
 
 ## Compared with edge connection poolers
 

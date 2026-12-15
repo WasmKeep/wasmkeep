@@ -194,7 +194,9 @@ guest in an error: a permissions refusal is a fixed text with the
 subject the guest sent, and a stream's refusal carries its two codes and
 the node's text for its `err_code`. A reply is the server's, though: a
 server that has the binding's credentials could send them back in one,
-so a binding's URL is only as secret as its server is trusted.
+so a binding's URL is only as secret as its server is trusted. The same
+holds for a stream's acknowledgement: its `stream` name (with the
+sequence and `duplicate`) is the server's, passed to the guest as sent.
 
 ## Pools
 
@@ -205,7 +207,9 @@ one call at a time. A call leaves nothing running on the server, so a
 connection closed after a timeout frees its slot at once. A connection
 whose server announced lame duck mode is not handed out again. The
 server's `max_connections` (or the account's) is the hard ceiling; size
-it above 2 × nodes × `pool` per binding.
+it above nodes × `pool` per binding, or, with
+[`pool-total`](connections.md#a-limit-for-the-whole-cluster-pool-total),
+above the total plus one node's ceiling.
 
 ## When the server is down
 

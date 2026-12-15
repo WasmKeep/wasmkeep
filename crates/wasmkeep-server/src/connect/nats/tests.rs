@@ -668,6 +668,7 @@ fn binding() -> Connection {
         pooler: None,
         mode: None,
         transaction_timeout_ms: None,
+        pool_total: None,
         max_bytes: 4096,
         classes: ["c".to_owned()].into(),
     }
