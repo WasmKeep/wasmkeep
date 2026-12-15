@@ -666,6 +666,12 @@ async fn a_connection_lost_inside_an_atomic_block_leaves_it_whole_or_absent() {
     // the server runs it whole.
     let dir = tempfile::tempdir().unwrap();
     let node = Setup::new(&url(addr, 5), addr).start(dir.path()).await;
+    // A connection opened first (its handshake and probes): the block's
+    // 200 ms are for the block, not for an open on a loaded machine.
+    assert_eq!(
+        post(&node, "y", "command", "PING").await,
+        "Status(\"PONG\")"
+    );
     let (a, b) = (key("slow-a"), key("slow-b"));
     let slow = post(
         &node,
