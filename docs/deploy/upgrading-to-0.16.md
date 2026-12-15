@@ -9,6 +9,14 @@ scaling patterns, `check` after a restore, `pool-total` and a binding's
 
 ## What 0.16.0 changes for an operator
 
+- **Wasmtime 51.0.1** (from 50.0.4). Each node compiles its components
+  again on its first start of 0.16 (the component cache is keyed by the
+  engine), so the first event of each class on that node takes the
+  compile; the old artifacts stay in `--cache-dir` until its usual
+  pruning (oldest first, past 1 GiB or 1,024 entries) removes them.
+  Nothing else changes for an operator, with or without
+  `--experimental-wasi-0-3`.
+
 ## Rebuild order for the scaling patterns
 
 From 0.16 the wires of aggregation trees (`wasmkeep-aggregate/v1/`) and

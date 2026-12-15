@@ -151,6 +151,14 @@ The text under a version's heading is its GitHub release text
   clients when it hibernated since they opened (it read their points,
   kept in memory only, as unknown). Both SDKs (Rust and TypeScript); an
   app takes it once rebuilt.
+- **Wasmtime 51.0.1** (from 50.0.4), the milestone's engine (#614). It
+  fixes no advisory open on 50.0.4: the ones published on 2026-12-04 are
+  fixed in both, and those that touch only 51.0.0 are fixed in 51.0.1
+  ([WASI 0.3](docs/wasi-0-3.md#known-wasmtime-advisories-on-these-paths)).
+  Each node compiles its components again on its first start of 0.16,
+  since the cache is keyed by the engine
+  ([upgrading](docs/deploy/upgrading-to-0.16.md)). No change to what a
+  guest sees, with or without `--experimental-wasi-0-3`.
 
 ### Fixed
 

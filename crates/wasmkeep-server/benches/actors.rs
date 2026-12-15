@@ -70,6 +70,7 @@ fn benches(c: &mut Criterion) {
     let wasm = guests::build_guest("../../examples/counter", "counter");
     let runtime = Runtime::new(&RuntimeConfig {
         measure_fuel: std::env::var_os("WASMKEEP_BENCH_FUEL").is_some(),
+        experimental_wasi_0_3: std::env::var_os("WASMKEEP_BENCH_WASI_0_3").is_some(),
         ..RuntimeConfig::default()
     })
     .unwrap();

@@ -10,10 +10,11 @@
 //! [`crate::egress::EgressHooks`], as the 0.2 one does).
 //!
 //! Work a guest leaves pending when its event ends never runs (ADR 0048,
-//! section 4). Wasmtime 50 offers no supported way to ask a store whether
-//! guest work is pending, so the instance of a 0.3 class is discarded after
-//! every event, whatever it left: the next event starts on a fresh
-//! instance, with the actor's database as the event left it.
+//! section 4). Wasmtime 51 offers no supported way to ask a store whether
+//! guest work is pending (its accessors for that are hidden and meant for
+//! its own tests), so the instance of a 0.3 class is discarded after every
+//! event, whatever it left: the next event starts on a fresh instance,
+//! with the actor's database as the event left it.
 
 use super::*;
 

@@ -145,14 +145,23 @@ uses the generated bindings directly, as the example does.
 
 ## Known Wasmtime advisories on these paths
 
-WasmKeep pins Wasmtime 50.0.4. Two advisories that Wasmtime 51's release
-notes list touch paths of the asynchronous support:
+WasmKeep pins Wasmtime 51.0.1. Its December 2026 advisories include
+three on paths of the asynchronous support:
+[GHSA-hp5q-cm98-8mcj](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-hp5q-cm98-8mcj)
+(a 0.3 response body shorter than its `content-length` can end without
+an error),
+[GHSA-jhrw-5vg6-wjrr](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-jhrw-5vg6-wjrr)
+(a guest can overflow the host's stack through nested 0.3 bodies; 51.0.0
+only) and
+[GHSA-52vg-7v39-w5jm](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-52vg-7v39-w5jm)
+(a dangling pointer when an unknown asynchronous import's stub drops a
+resource; 51.0.0 only). 51.0.1 fixes all three, and every other advisory
+published against Wasmtime so far. The two that Wasmtime 51.0.0's notes
+listed,
 [GHSA-xrvr-8678-5wp8](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-xrvr-8678-5wp8)
-(a panic when a component cancels a stream or future copy on the wrong
-end) and
-[GHSA-5m8g-xhq4-4h93](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-5m8g-xhq4-4h93)
-(unbounded host memory from empty writes to `AsyncWriteStream`, a WASI 0.2
-path). Both are fixed in 50.0.2, so the pinned version carries both fixes.
+and
+[GHSA-5m8g-xhq4-4h93](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-5m8g-xhq4-4h93),
+were fixed in 50.0.2.
 
 ## If an advisory lands that the pinned Wasmtime does not fix
 
