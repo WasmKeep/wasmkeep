@@ -11,6 +11,15 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **A witness whose process stops is no longer taken for one that left**
+  (#654, ADR 0046). While a node's process stops it says `draining` in
+  its heartbeats until its ports close; a holder whose standing look fell
+  in that window read the witness as leaving, ended the level and wrote
+  its ownership record again with another witness, spending a store. A
+  node that says `draining` without being asked to drain is now away: the
+  holder waits for it, resumes when it is back, and leaves its store
+  after two minutes. A node asked to drain, drained or stuck is still
+  left at once.
 - **A deleted actor taken by a second node is removed again** (ADR 0054,
   amendment 17). Every node acts on its copy of the delete requests, so
   a node whose copy predated a request's end took the deleted actor,
