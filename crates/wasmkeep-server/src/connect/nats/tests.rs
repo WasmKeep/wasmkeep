@@ -365,8 +365,12 @@ enum Mode {
     PingFirst,
     /// Answers a publish with a permissions error, then its `PONG`.
     Refuse,
-    /// Answers a request with the no-responders status.
+    /// Answers a request with the no-responders status, as `nats-server`
+    /// writes it (`NATS/1.0 503`, the request's subject in `Nats-Subject`).
     NoResponders,
+    /// A responder answers a request with a `503` status of its own,
+    /// after acting on it: a description and a header of its own.
+    ResponderStatus,
     /// Closes the connection on the first bytes of a call.
     Cut,
     /// Refuses `CONNECT` as unauthorized.
@@ -599,7 +603,15 @@ async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     .unwrap();
                 let out = match mode {
                     Mode::NoResponders => {
-                        let block = "NATS/1.0 503\r\n\r\n";
+                        let block = format!("NATS/1.0 503\r\nNats-Subject: {}\r\n\r\n", words[1]);
+                        format!(
+                            "HMSG {reply} {sid} {} {}\r\n{block}\r\n",
+                            block.len(),
+                            block.len()
+                        )
+                    }
+                    Mode::ResponderStatus => {
+                        let block = "NATS/1.0 503 Busy\r\nX-Done: 1\r\n\r\n";
                         format!(
                             "HMSG {reply} {sid} {} {}\r\n{block}\r\n",
                             block.len(),
@@ -795,6 +807,42 @@ async fn nobody_listening_is_no_responders() {
         run(&c, publish("orders", true)).await.unwrap_err(),
         Failure::NoResponders
     );
+}
+
+/// #619: a responder's own `503` (it acted on the request, then answered
+/// that status) is not the server's "no responders": the request may have
+/// run, so it is `unknown-outcome`, never safe to retry.
+#[tokio::test]
+async fn a_responders_own_503_is_not_no_responders() {
+    let s = server(Mode::ResponderStatus).await;
+    let c = connectors(s.addr, &plain(s.addr));
+    let e = run(&c, Call::Request(message("svc"))).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::Unknown(m) if m.contains("503")),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn only_the_servers_own_503_reads_as_no_responders() {
+    let reads = |block: &str, payload: &[u8]| {
+        let (status, headers) = parse_headers(block.as_bytes(), 16).unwrap();
+        servers_no_responders(status, block.as_bytes(), &headers, "svc.a", payload)
+    };
+    // As `nats-server` writes it, and as servers before `Nats-Subject`.
+    assert!(reads("NATS/1.0 503\r\nNats-Subject: svc.a\r\n\r\n", b""));
+    assert!(reads("NATS/1.0 503\r\n\r\n", b""));
+    // A description, another header, another subject, a body: a
+    // responder's.
+    assert!(!reads("NATS/1.0 503 Busy\r\n\r\n", b""));
+    assert!(!reads("NATS/1.0 503\r\nX-Done: 1\r\n\r\n", b""));
+    assert!(!reads(
+        "NATS/1.0 503\r\nNats-Subject: svc.a\r\nX-Done: 1\r\n\r\n",
+        b""
+    ));
+    assert!(!reads("NATS/1.0 503\r\nNats-Subject: svc.b\r\n\r\n", b""));
+    assert!(!reads("NATS/1.0 408\r\n\r\n", b""));
+    assert!(!reads("NATS/1.0 503\r\n\r\n", b"x"));
 }
 
 /// The server's no-responders status does not count against the

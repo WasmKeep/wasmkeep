@@ -91,6 +91,26 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **NATS: a responder's own `503` is no longer `no-responders`** (#619).
+  Only the server's own status (`NATS/1.0 503`, no description, no body,
+  no header but `Nats-Subject`) reads as nobody listening, which both
+  SDKs mark safe to retry. A responder that answers a `503` itself, with
+  a description or a header of its own, may have acted on the request:
+  it is now `unknown-outcome`.
+- **`wasmkeep_connect_rollbacks_total` counts every rollback** (#638):
+  `commit_refused` for a `COMMIT` the server refused (and rolled back),
+  `broken` for a transaction ended by a call that broke, timed out or
+  passed a cap. A later call on a transaction whose `COMMIT` was refused
+  says so.
+- **Redis: a control reply is charged its framing** (#626). A reply the
+  node reads for itself (a sentinel's answer, `ROLE`, a cluster's
+  topology, a handshake's, a block's `MULTI` and `QUEUED`) could make it
+  buffer a line of up to 1 MiB whatever its budget; such a line is now
+  read no further than the reply's budget, every byte on the wire is
+  charged against it, and a length header longer than any number is a
+  protocol error.
+- **MySQL: a `VECTOR` column (MySQL 9) reads as `bytes`** (#608), instead
+  of ending the call as a protocol error that closed the session.
 - **Redis: `MIGRATE` and `SENTINEL` are refused on every binding**
   (#604, ADR 0032, section 9). `MIGRATE` makes the Redis server connect
   to a host and port the guest names and send it a key's value, from the

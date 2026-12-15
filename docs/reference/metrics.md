@@ -214,7 +214,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_connect_breaker_trips_total` | counter | app, `binding` | Times the binding's breaker opened. |
 | `wasmkeep_connect_lent_connections` | gauge | app, `binding` | PostgreSQL connections lent to open transactions. |
 | `wasmkeep_connect_begin_wait_seconds` | histogram | app, `binding` | How long a transaction's `begin` waited for its connection. |
-| `wasmkeep_connect_rollbacks_total` | counter | app, `binding`, `reason` (`rollback`, `timeout`, `event_end`, `dropped`) | Transactions across calls rolled back. |
+| `wasmkeep_connect_rollbacks_total` | counter | app, `binding`, `reason` (`rollback`, `timeout`, `event_end`, `dropped`, `commit_refused`, `broken`) | Transactions across calls rolled back. |
 | `wasmkeep_asset_requests_total` | counter | app, `outcome` | Static asset requests. |
 | `wasmkeep_asset_fetches_total` | counter | app, `outcome` | Asset fetches from the bucket. |
 | `wasmkeep_asset_bytes_total` | counter | app, `encoding` | Asset bytes served. |

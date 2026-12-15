@@ -807,9 +807,12 @@ impl Conn {
         let Some((headers, payload)) = got else {
             return Ok((Ok(Answer::Published(None)), reusable));
         };
-        let (status, headers) = match headers {
-            Some(block) => parse_headers(&block, caps.0)?,
-            None => (None, Vec::new()),
+        let (status, headers, block) = match headers {
+            Some(block) => {
+                let (status, headers) = parse_headers(&block, caps.0)?;
+                (status, headers, block)
+            }
+            None => (None, Vec::new(), Default::default()),
         };
         // A status ends the call, and the subscription may outlive it: the
         // server writes its own "no responders" straight to the client,
@@ -833,7 +836,7 @@ impl Conn {
         if kept > caps.1 {
             return Err(ReadError::TooLarge);
         }
-        if status == Some(NO_RESPONDERS) && payload.is_empty() {
+        if servers_no_responders(status, &block, &headers, subject, &payload) {
             return Ok((Err(Failure::NoResponders), reusable));
         }
         if jetstream {
@@ -859,6 +862,33 @@ impl Conn {
         }
         Ok((Ok(Answer::Reply(Reply { headers, payload })), reusable))
     }
+}
+
+/// Whether a reply is the server's own "no responders", as `nats-server`
+/// writes it: `NATS/1.0 503` with no description, no body, and no header
+/// but `Nats-Subject` naming the request's subject (older servers send
+/// none). A responder that answers a `503` itself, after acting on the
+/// request, sends a description or a header of its own: its request may
+/// have run, and is not safe to retry.
+pub(super) fn servers_no_responders(
+    status: Option<u16>,
+    block: &[u8],
+    headers: &[Header],
+    subject: &str,
+    payload: &[u8],
+) -> bool {
+    let first = block
+        .split(|b| *b == b'\n')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii();
+    status == Some(NO_RESPONDERS)
+        && payload.is_empty()
+        && first == b"NATS/1.0 503"
+        && headers.len() <= 1
+        && headers
+            .iter()
+            .all(|h| h.name.eq_ignore_ascii_case("Nats-Subject") && h.value == subject)
 }
 
 /// The text a stream's refusal of a publish carries to the guest, by its

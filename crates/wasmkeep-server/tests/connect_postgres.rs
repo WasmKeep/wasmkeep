@@ -1596,7 +1596,10 @@ async fn commit_cutter(to: SocketAddr) -> SocketAddr {
                 let down = async move {
                     let mut buf = vec![0u8; 65_536];
                     loop {
+                        // The cut first: once COMMIT has gone, no byte of
+                        // its answer is passed on, however it races.
                         tokio::select! {
+                            biased;
                             _ = cutting.changed() => return,
                             r = sr.read(&mut buf) => {
                                 let Ok(n) = r else { return };
@@ -1662,8 +1665,18 @@ async fn a_commit_whose_answer_is_lost_is_an_unknown_outcome() {
 async fn transactions_stay_within_the_pool_and_leave_it_a_connection() {
     let (url, db) = database_or_skip!();
     let dir = tempfile::tempdir().unwrap();
+    // A name of this run's own: a pooler's idle server sessions keep the
+    // name of an earlier run, which would count here (whatever the order
+    // the suites run in).
+    let pool_name = format!(
+        "k2txpool{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
     let node = Setup::new(&url, db)
-        .binding("busy", named(&url, "k2txpool"), connection(3, 100, 65_536))
+        .binding("busy", named(&url, &pool_name), connection(3, 100, 65_536))
         .binding(
             "admin",
             named(&url, "k2txadmin2"),
@@ -1682,7 +1695,7 @@ async fn transactions_stay_within_the_pool_and_leave_it_a_connection() {
                     &node,
                     "sampler",
                     "query?b=admin",
-                    "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'k2txpool'",
+                    &format!("SELECT count(*) FROM pg_stat_activity WHERE application_name = '{pool_name}'"),
                 )
                 .await;
                 if let Some(n) = n

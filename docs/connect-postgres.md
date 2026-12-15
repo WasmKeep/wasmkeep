@@ -301,7 +301,10 @@ What the node holds to, whatever the code does:
   the server: its later statements are refused there, and `commit` keeps
   nothing. One whose connection breaks, or whose answer passes a cap,
   closes the connection: the transaction is rolled back, and said so
-  (`unknown-outcome` or `too-large`; nothing was kept).
+  (`unknown-outcome` or `too-large`; nothing was kept). A request that
+  passes a limit itself (its size, its parameters) is refused before it
+  is sent: that statement is `too-large`, and the transaction stays open,
+  with everything it did so far.
 - **Refused on a `read-only` binding**, before a connection is opened.
 - **The statements a call refuses are refused here too** (`BEGIN`,
   `COMMIT`, `SAVEPOINT`, `SET`, ...), but `SET LOCAL`, which ends with the
@@ -661,7 +664,9 @@ after a [failover](#failover)), the [breaker](#when-the-server-is-down)'s
 state and trips, and for [transactions](#transactions-across-calls)
 `wasmkeep_connect_lent_connections`, `wasmkeep_connect_begin_wait_seconds`
 and `wasmkeep_connect_rollbacks_total{reason}` (`rollback`, `timeout`,
-`event_end`, `dropped`). An authentication failure is logged
+`event_end`, `dropped`, `commit_refused` for a `COMMIT` the server
+refused, `broken` for a call on it that broke, timed out or passed a
+cap). An authentication failure is logged
 once per change of cause, naming the binding and the cause, not the host.
 A trace's `connect` span carries the binding, the kind and the outcome,
 never SQL or a parameter.

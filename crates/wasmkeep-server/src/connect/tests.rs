@@ -61,6 +61,9 @@ enum Mode {
     /// Answers as `Answer`, but never answers a statement's sync inside a
     /// transaction.
     StallInTransaction,
+    /// Answers as `Answer`, but refuses a `COMMIT` (a deferred constraint,
+    /// a serialization failure): the server rolled the transaction back.
+    RefuseCommit,
 }
 
 #[derive(Default)]
@@ -386,6 +389,12 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     in_tx = false;
                     if mode == Mode::CutAtCommit {
                         return Ok(());
+                    }
+                    if mode == Mode::RefuseCommit {
+                        let mut out = sql_error("40001");
+                        out.extend(ready(b'I'));
+                        socket.write_all(&out).await?;
+                        continue;
                     }
                     if mode == Mode::HugeCommit {
                         let mut head = vec![b'E'];
@@ -2775,6 +2784,52 @@ async fn a_lost_commit_answer_is_an_unknown_outcome() {
         "{e:?}"
     );
     assert!(tx.commit(far()).await.is_err());
+}
+
+/// #638: a `COMMIT` the server refused, and a transaction ended by a
+/// broken call, are rollbacks too: counted by their own reasons.
+#[tokio::test]
+async fn a_refused_commit_and_a_broken_call_count_as_rollbacks() {
+    let count = |app: &str, reason: &str| {
+        series(
+            "wasmkeep_connect_rollbacks_total",
+            app,
+            &format!("reason=\"{reason}\""),
+        )
+    };
+    let s = server(Mode::RefuseCommit).await;
+    let c = Arc::new(sealed_connectors(
+        "tx-refused",
+        "postgres",
+        opened(s.addr),
+        &plain_url(s.addr),
+    ));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    let e = tx.commit(far()).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::Sql(sql) if sql.sqlstate == "40001"),
+        "{e:?}"
+    );
+    assert_eq!(count("tx-refused", "commit_refused").as_deref(), Some("1"));
+    // A later call says why it ended.
+    let e = tx.commit(far()).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::NotAllowed(m) if m.contains("COMMIT was refused")),
+        "{e:?}"
+    );
+    let s = server(Mode::CutAfterComplete).await;
+    let c = Arc::new(sealed_connectors(
+        "tx-broken",
+        "postgres",
+        opened(s.addr),
+        &plain_url(s.addr),
+    ));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap_err();
+    assert_eq!(count("tx-broken", "broken").as_deref(), Some("1"));
 }
 
 #[tokio::test]

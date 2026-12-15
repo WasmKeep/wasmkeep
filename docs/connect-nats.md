@@ -150,7 +150,7 @@ holds: **a message the app must not send twice needs a key.**
 | Error | What it means | Send it again? |
 | --- | --- | --- |
 | `server` | The server refused the message (permissions); nothing was published | After fixing the cause |
-| `no-responders` | Nobody listens: no subscriber for a request, no stream for a publish to a stream; nothing was kept. Read from the server's `503` status: a responder that answers that status itself is read the same | Yes |
+| `no-responders` | Nobody listens: no subscriber for a request, no stream for a publish to a stream; nothing was kept. Read from the server's own `503` status (no description, no body, no header but `Nats-Subject`); a responder that answers a `503` itself, with a description or a header of its own, is `unknown-outcome` | Yes |
 | `jetstream` | The stream refused the message and did not keep it | After fixing the cause |
 | `not-allowed` | No such binding, another kind, the class is not listed, no URL, or a refused subject or header; nothing sent | No |
 | `unavailable` | Nothing was sent: `pool busy`, `node busy`, `not held`, the connect failed | Yes |

@@ -75,14 +75,50 @@ fn code(e: &str) -> Option<&str> {
 pub(super) struct Budget {
     nodes_left: u64,
     bytes_left: u64,
+    /// A control reply's (one the node reads for itself): every byte on
+    /// the wire is charged, framing included, and no line is buffered
+    /// past what is left.
+    framed: bool,
 }
 
+/// The longest a length or integer header may be: an `i64` with its sign.
+const MAX_NUMBER: usize = 20;
+
 impl Budget {
+    /// A guest's answer: what is kept is charged.
     pub(super) fn new(nodes: u64, bytes: u64) -> Self {
         Self {
             nodes_left: nodes,
             bytes_left: bytes,
+            framed: false,
         }
+    }
+
+    /// A control reply the node reads for itself (a handshake's, a
+    /// sentinel's, `ROLE`, a topology, a block's `MULTI` and `QUEUED`):
+    /// its bytes on the wire are charged, framing included, and a line is
+    /// read no further than the bytes left.
+    pub(super) fn control(nodes: u64, bytes: u64) -> Self {
+        Self {
+            framed: true,
+            ..Self::new(nodes, bytes)
+        }
+    }
+
+    /// The longest line this budget lets the reader buffer.
+    fn line_limit(&self) -> usize {
+        if self.framed {
+            usize::try_from(self.bytes_left)
+                .unwrap_or(usize::MAX)
+                .min(MAX_LINE)
+        } else {
+            MAX_LINE
+        }
+    }
+
+    /// Charges `n` bytes of framing: only a control reply's.
+    fn framing(&mut self, n: usize) -> Result<(), ReadError> {
+        if self.framed { self.bytes(n) } else { Ok(()) }
     }
 
     fn node(&mut self) -> Result<(), ReadError> {
@@ -352,7 +388,7 @@ impl Conn {
             on_replica: false,
         };
         // A startup answer is small: anything bigger is not Redis.
-        let budget = || Budget::new(16, 4096);
+        let budget = || Budget::control(16, 4096);
         if !s.password.is_empty() {
             let mut out = Vec::new();
             let mut args = vec![b"AUTH".to_vec()];
@@ -433,7 +469,7 @@ impl Conn {
         let Some(here) = self.at.clone() else {
             return Ok(false);
         };
-        let budget = || Budget::new(cluster::TOPOLOGY_BUDGET.0, cluster::TOPOLOGY_BUDGET.1);
+        let budget = || Budget::control(cluster::TOPOLOGY_BUDGET.0, cluster::TOPOLOGY_BUDGET.1);
         let mut out = Vec::new();
         encode(&mut out, &[b"CLUSTER".to_vec(), b"SHARDS".to_vec()]);
         self.send(&out).await?;
@@ -479,7 +515,7 @@ impl Conn {
         let mut out = Vec::new();
         encode(&mut out, &[b"ROLE".to_vec()]);
         self.send(&out).await?;
-        let mut budget = Budget::new(sentinel::ROLE_BUDGET.0, sentinel::ROLE_BUDGET.1);
+        let mut budget = Budget::control(sentinel::ROLE_BUDGET.0, sentinel::ROLE_BUDGET.1);
         let primary = match self.read_reply(&mut budget).await? {
             Ok(nodes) => sentinel::is_primary_role(&nodes),
             Err(_) => false,
@@ -520,7 +556,7 @@ impl Conn {
             ],
         );
         self.send(&out).await?;
-        let mut budget = Budget::new(sentinel::ANSWER_BUDGET.0, sentinel::ANSWER_BUDGET.1);
+        let mut budget = Budget::control(sentinel::ANSWER_BUDGET.0, sentinel::ANSWER_BUDGET.1);
         self.read_reply(&mut budget).await
     }
 
@@ -616,10 +652,11 @@ impl Conn {
         Ok(())
     }
 
-    /// One line, without its `\r\n`: at most [`MAX_LINE`] bytes, read a
-    /// few kilobytes at a time, so at most that much past it is buffered
-    /// before its own checks.
-    async fn line(&mut self) -> Result<Vec<u8>, ReadError> {
+    /// One line, without its `\r\n`: at most `limit` bytes (never more
+    /// than [`MAX_LINE`]: a control reply's budget sets a smaller one),
+    /// read a few kilobytes at a time and never past `limit` and its line
+    /// end, so no more is buffered before its own checks.
+    async fn line(&mut self, limit: usize) -> Result<Vec<u8>, ReadError> {
         let mut scanned = 0;
         loop {
             if let Some(i) = self.buf[scanned..].windows(2).position(|w| w == b"\r\n") {
@@ -629,10 +666,12 @@ impl Conn {
                 return Ok(line);
             }
             scanned = self.buf.len().saturating_sub(1);
-            if self.buf.len() > MAX_LINE {
+            // No line end within `limit + 1` bytes: the line is longer
+            // than `limit` (its last byte may be the `\r`).
+            if self.buf.len() > limit.saturating_add(1) {
                 return Err(ReadError::TooLarge);
             }
-            let want = self.buf.len() + 4096;
+            let want = (self.buf.len() + 4096).min(limit.saturating_add(2));
             let before = self.buf.len();
             self.buf.reserve(4096);
             let read = (&mut self.io)
@@ -655,10 +694,20 @@ impl Conn {
         let mut nodes = Vec::new();
         let mut open: Vec<u64> = Vec::new();
         loop {
-            let line = self.line().await?;
+            let line = self.line(budget.line_limit()).await?;
             let Some((&tag, rest)) = line.split_first() else {
                 return Err(ReadError::Protocol);
             };
+            // A control reply's framing: the tag and the line's end.
+            budget.framing(3)?;
+            if matches!(tag, b':' | b'$' | b'*') {
+                // No number is longer: a header of a thousand digits is
+                // not Redis.
+                if rest.len() > MAX_NUMBER {
+                    return Err(ReadError::Protocol);
+                }
+                budget.framing(rest.len())?;
+            }
             // Charged as kept: a byte that is not UTF-8 becomes three.
             let text = |budget: &mut Budget| -> Result<String, ReadError> {
                 let t = String::from_utf8_lossy(rest).into_owned();
@@ -700,6 +749,7 @@ impl Conn {
                         let len = usize::try_from(n).map_err(|_| ReadError::TooLarge)?;
                         // Checked before a byte of the body is read.
                         budget.bytes(len)?;
+                        budget.framing(2)?;
                         self.fill(len + 2).await?;
                         if &self.buf[len..len + 2] != b"\r\n" {
                             return Err(ReadError::Protocol);
@@ -826,7 +876,7 @@ impl Conn {
     ) -> Result<Result<Vec<Answer>, Refusal>, ReadError> {
         // The answers before `EXEC`'s are the node's, not the guest's:
         // each a budget of its own, small and fixed.
-        let control = || Budget::new(4, 64 << 10);
+        let control = || Budget::control(4, 64 << 10);
         let asking = commands
             .first()
             .is_some_and(|c| c.len() == 1 && c[0].eq_ignore_ascii_case(b"ASKING"));
@@ -1052,6 +1102,68 @@ mod tests {
             on_replica: false,
         };
         conn.read_reply(&mut Budget::new(budget.0, budget.1)).await
+    }
+
+    /// A conn over a duplex whose other end writes `bytes` and holds on.
+    fn control_conn(bytes: Vec<u8>) -> Conn {
+        let (client, mut server) = tokio::io::duplex(256 << 10);
+        tokio::spawn(async move {
+            let _ = server.write_all(&bytes).await;
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        Conn {
+            io: Box::new(client),
+            buf: BytesMut::new(),
+            idle_since: tokio::time::Instant::now(),
+            socket: None,
+            at: None,
+            cluster: None,
+            unknown: Vec::new(),
+            spoiled: false,
+            sentinel: None,
+            role_checked: tokio::time::Instant::now(),
+            on_replica: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_control_reply_is_charged_its_framing_and_buffers_within_its_budget() {
+        // #626: a control reply (a sentinel's answer, 1 KiB) whose line
+        // never ends is refused once past its budget, not after 1 MiB.
+        let mut long = vec![b'+'];
+        long.extend(vec![b'a'; 200 << 10]);
+        let mut conn = control_conn(long);
+        let e = conn
+            .read_reply(&mut Budget::control(8, 1024))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, ReadError::TooLarge), "{e:?}");
+        assert!(conn.buf.len() <= 1024 + 8, "{} buffered", conn.buf.len());
+        // Its framing counts: seven empty strings are 46 bytes on the wire
+        // and none kept.
+        let mut empties = b"*7\r\n".to_vec();
+        for _ in 0..7 {
+            empties.extend(b"$0\r\n\r\n");
+        }
+        assert!(matches!(
+            control_conn(empties.clone())
+                .read_reply(&mut Budget::control(100, 30))
+                .await,
+            Err(ReadError::TooLarge)
+        ));
+        assert!(matches!(
+            control_conn(empties)
+                .read_reply(&mut Budget::control(100, 46))
+                .await,
+            Ok(Ok(_))
+        ));
+        // A length header longer than any number is refused, whatever the
+        // budget.
+        let digits = format!("*{}1\r\n", "0".repeat(40)).into_bytes();
+        assert!(matches!(
+            reply_of(&digits, (10, 1 << 20)).await,
+            Err(ReadError::Protocol)
+        ));
     }
 
     /// #596: a redirect names another node of a cluster. Outside cluster

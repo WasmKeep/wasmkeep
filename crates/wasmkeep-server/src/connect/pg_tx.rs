@@ -51,6 +51,9 @@ const ROLLBACK_WAIT: Duration = Duration::from_secs(1);
 pub(crate) enum Ended {
     Committed,
     RolledBack,
+    /// The server refused its `COMMIT` (a deferred constraint, a
+    /// serialization failure) and rolled it back.
+    CommitRefused,
     /// Its timeout passed: later calls answer `timeout`.
     TimedOut,
     /// Its event ended (or trapped) with it open.
@@ -74,7 +77,9 @@ impl Ended {
             Self::TimedOut => Some("timeout"),
             Self::WithItsEvent => Some("event_end"),
             Self::Dropped => Some("dropped"),
-            Self::Committed | Self::Broken | Self::Unknown => None,
+            Self::CommitRefused => Some("commit_refused"),
+            Self::Broken => Some("broken"),
+            Self::Committed | Self::Unknown => None,
         }
     }
 
@@ -83,6 +88,7 @@ impl Ended {
             Self::TimedOut => return Failure::Timeout,
             Self::Committed => "it was committed",
             Self::RolledBack => "it was rolled back",
+            Self::CommitRefused => "its COMMIT was refused, and it was rolled back",
             Self::WithItsEvent => "it was rolled back when its event ended",
             Self::Dropped => "it was dropped",
             Self::Broken => "a call on it failed, and it was rolled back",
@@ -340,6 +346,7 @@ impl TxHandle {
             Ok(Err(e)) => {
                 lent.abandon();
                 shared.ended(&mut state, Ended::Broken);
+                shared.count_rollback(Ended::Broken);
                 shared.stop_timer();
                 Err(match e {
                     // Nothing of the transaction is kept: its connection
@@ -410,14 +417,13 @@ impl TxHandle {
         match ended {
             Ok(Ok((answer, status))) => {
                 let kept = answer.is_ok();
-                shared.ended(
-                    &mut state,
-                    if kept {
-                        Ended::Committed
-                    } else {
-                        Ended::RolledBack
-                    },
-                );
+                let why = if kept {
+                    Ended::Committed
+                } else {
+                    Ended::CommitRefused
+                };
+                shared.ended(&mut state, why);
+                shared.count_rollback(why);
                 // The outcome is known: the reset after it only decides
                 // whether the connection is reused. Through a pooler a
                 // COMMIT that kept nothing leaves no reset to trust.
@@ -447,6 +453,7 @@ impl TxHandle {
             Ok(Err(_)) => {
                 lent.abandon();
                 shared.ended(&mut state, Ended::Broken);
+                shared.count_rollback(Ended::Broken);
                 Err(Failure::Unknown(
                     "the connection broke before COMMIT was sent: the transaction was rolled back"
                         .into(),
@@ -454,14 +461,13 @@ impl TxHandle {
             }
             Err(_) => {
                 lent.abandon();
-                shared.ended(
-                    &mut state,
-                    if committing {
-                        Ended::Unknown
-                    } else {
-                        Ended::Broken
-                    },
-                );
+                let why = if committing {
+                    Ended::Unknown
+                } else {
+                    Ended::Broken
+                };
+                shared.ended(&mut state, why);
+                shared.count_rollback(why);
                 Err(if committing {
                     Failure::Unknown(
                         "COMMIT got no answer in time: the transaction may have been kept".into(),
