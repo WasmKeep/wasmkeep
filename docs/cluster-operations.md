@@ -924,13 +924,16 @@ that is not told again) keeps the bytes. Since 0.15 each node sweeps
 them: a tenure of an app it serves that holds bytes and that no owner or
 takeover has called about for a day (counted on the node's own clock,
 from its last call or from the process's start) has its last segment
-read back from the actor's history in the bucket, one GET, at most 16
-tenures every ten minutes. Only if the bucket returns that segment with
-the same bytes does the store drop what the tenure holds up to it; a
-segment that is not there (a history removed with its actor, a segment
-a later generation's compaction collected, an owner cut off before its
-upload), an actor the store names by a digest, or a bucket that does not
-answer keeps the bytes, judged again a day later
+read back from the actor's history in the bucket, one GET, and the
+history listed from the tenure's first held segment (usually one page),
+at most 16 tenures every ten minutes. Only if the bucket shows every
+segment the tenure holds (the last one with the same bytes, each earlier
+one listed) does the store drop what the tenure holds up to the last
+one, 64 segments at a time with the store free between
+them. A segment that is not there (a history removed with its actor, a
+segment a later generation's compaction collected, an owner cut off
+before its upload), an actor the store names by a digest, or a bucket
+that does not answer keeps the bytes, judged again a day later
 (`wasmkeep_witness_sweeps_total`). The drain stops listing a tenure the
 sweep emptied. Bytes of apps the node no longer serves are not swept.
 After a sweep the store is no longer a second copy of those segments: a

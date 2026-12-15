@@ -10,14 +10,27 @@
 //! forgetting what it held of the earlier app.
 //!
 //! Also: sweeps (the amendment of 2026-12-12) between any two steps, with
-//! no age at all, a judgment and its drop apart: a tenure's last segment
-//! held is read from the bucket, at the judgment or at the drop, and the
-//! owner may append, land, be taken over or followed by a later tenure (or
-//! the app created again) in between. The store's safety must not rest on
-//! the node's age.
+//! no age at all, a judgment and its drop apart: a tenure's history is read
+//! from the bucket (its last segment held, and a listing), at the judgment
+//! or at the drop, and the owner may append, land, be taken over or
+//! followed by a later tenure (or the app created again) in between. A
+//! drop may go in steps of a segment or two (#620), each step judged again,
+//! with anything else between two steps. The store's safety must not rest
+//! on the node's age.
+//!
+//! Also, in some runs (the amendment of 2026-12-15):
+//! - a writer that lands a later segment before an earlier one (#621): the
+//!   bucket's chain then ends below the gap until the earlier one lands;
+//! - snapshots at the owner's landed head, and their collection at once
+//!   (no retention window): every segment and snapshot below one, or of an
+//!   earlier generation, goes, but the segment at it (#622: what a
+//!   collection took, the store keeps);
+//! - a loss accepted: a tail given up, its writes held only on the store
+//!   with it, and the next tenure starting from the bucket's chain.
 //!
 //! - Every restore covers every acknowledged write, whatever was retired
 //!   or swept.
+//! - A sweep drops no segment the bucket never held.
 //! - Once every landing is told, the store keeps one tenure of the actor at
 //!   most, and no byte.
 //! - An actor's newest tenure is never refused an append.
@@ -49,6 +62,9 @@ fn seeds() -> u64 {
         .unwrap_or(200)
 }
 
+const NEVER_HELD: &str = "a sweep dropped a segment the bucket never held";
+const NO_SEAL: &str = "a takeover could not seal its tail";
+
 #[derive(Debug, Default)]
 struct Outcome {
     violation: Option<&'static str>,
@@ -60,17 +76,33 @@ struct Outcome {
     recreated: usize,
     unwritten: usize,
     swept: usize,
+    stepped: usize,
     kept: usize,
     overtaken: usize,
+    unordered: usize,
+    collected: usize,
+    losses: usize,
 }
+
+/// What a sweep read of the bucket: the bytes under the last segment's
+/// key, and the keys listed.
+type Read = (Option<Vec<u8>>, BTreeSet<String>);
 
 struct World {
     store: Store<MemoryDisk>,
     disk: MemoryDisk,
     mutation: Mutation,
     rng: Rng,
-    /// The bucket's chain: each segment by its transaction.
-    bucket: BTreeMap<u64, Append>,
+    /// What the amendment of 2026-12-15 added draws from its own stream,
+    /// so the runs the steps above make keep theirs.
+    extra: Rng,
+    /// The bucket's segments, by transaction and generation.
+    bucket: BTreeMap<(u64, u64), Append>,
+    /// The bucket's snapshots.
+    snapshots: BTreeSet<Position>,
+    /// Every segment the bucket held at some point, by generation and
+    /// transaction: a collection removes none of them from here.
+    ever: BTreeSet<(u64, u64)>,
     acknowledged: BTreeSet<u64>,
     /// The last segment each tenure that named the store asked it to hold.
     last: BTreeMap<u64, Position>,
@@ -78,17 +110,67 @@ struct World {
     sealed: BTreeSet<u64>,
     /// The newest transaction any tenure wrote.
     txid: u64,
-    /// Sweeps judged and not dropped yet: the tenure as judged, and what
-    /// the bucket returned if it was read then.
-    pending: Vec<(Held, Option<Option<Vec<u8>>>)>,
+    /// Sweeps judged and not dropped yet (or dropped in part): the tenure
+    /// as judged, and what the bucket showed if it was read then.
+    pending: Vec<(Held, Option<Read>)>,
+    /// What this run does besides: lands out of order, collects, accepts
+    /// losses.
+    unordered: bool,
+    collecting: bool,
+    losing: bool,
     out: Outcome,
 }
 
+fn key(a: &Append) -> String {
+    format!(
+        "wal/{:016x}-{:016x}-{:016x}.ltx",
+        a.segment.txid, a.generation, a.parent.generation
+    )
+}
+
+fn snapshot_key(p: Position) -> String {
+    format!("snapshot/{:016x}-{:016x}.ltx", p.txid, p.generation)
+}
+
 impl World {
+    /// Where a restore or a takeover's listing ends: from the newest
+    /// snapshot (or the empty database), the segments that follow one
+    /// another, up to the first gap.
     fn head(&self) -> Position {
-        self.bucket
-            .last_key_value()
-            .map_or(Position::default(), |(_, a)| a.segment)
+        let mut chain = self
+            .snapshots
+            .iter()
+            .max_by_key(|p| (p.txid, p.generation))
+            .copied()
+            .unwrap_or_default();
+        for a in self.bucket.range((chain.txid + 1, 0)..).map(|(_, a)| a) {
+            if a.parent == chain {
+                chain = a.segment;
+            }
+        }
+        chain
+    }
+
+    fn land(&mut self, a: Append) {
+        self.ever.insert((a.generation, a.segment.txid));
+        self.bucket.insert((a.segment.txid, a.generation), a);
+    }
+
+    /// The owner of `generation` snapshots its landed head, and collects
+    /// at once what is below it.
+    fn collect(&mut self, generation: u64) {
+        if !self.collecting || !self.extra.chance(30) {
+            return;
+        }
+        let at = self.head();
+        if at.generation != generation {
+            return;
+        }
+        self.snapshots.insert(at);
+        let below = |p: Position| (p.txid < at.txid || p.generation < at.generation) && p != at;
+        self.bucket.retain(|_, a| !below(a.segment));
+        self.snapshots.retain(|p| !below(*p));
+        self.out.collected += 1;
     }
 
     fn segment(&mut self, generation: u64, parent: Position) -> Append {
@@ -167,16 +249,34 @@ impl World {
         }
     }
 
-    /// What the bucket returns under the key of `held`'s last segment.
-    fn read(&self, held: &Held) -> Option<Vec<u8>> {
-        self.bucket
-            .get(&held.segment.txid)
+    /// What the bucket shows of `held`'s history: the bytes under its last
+    /// segment's key, and every key listed.
+    fn read(&self, held: &Held) -> Read {
+        let last = self
+            .bucket
+            .get(&(held.segment.txid, held.generation))
             .filter(|a| a.segment == held.segment && a.parent == held.parent)
-            .map(|a| a.bytes.clone())
+            .map(|a| a.bytes.clone());
+        let keys = self
+            .bucket
+            .values()
+            .map(key)
+            .chain(self.snapshots.iter().map(|p| snapshot_key(*p)))
+            .collect();
+        (last, keys)
+    }
+
+    /// The segments the store holds of tenure `generation`.
+    fn holds(&self, generation: u64) -> BTreeSet<(u64, u64)> {
+        self.store
+            .entries()
+            .filter(|a| a.generation == generation)
+            .map(|a| (a.generation, a.segment.txid))
+            .collect()
     }
 
     /// A sweep: a tenure judged, its bucket read now or at the drop; or
-    /// a judgment of before dropped now.
+    /// a judgment of before dropped now, in one call or in steps.
     fn sweep(&mut self) {
         if self.rng.chance(30) {
             let held: Vec<Held> = self.store.held().collect();
@@ -189,8 +289,28 @@ impl World {
             let i = self.rng.below(self.pending.len() as u64) as usize;
             let (h, read) = self.pending.swap_remove(i);
             let read = read.unwrap_or_else(|| self.read(&h));
-            match self.store.sweep(&h, read.as_deref()) {
+            let most = if self.extra.chance(50) {
+                1 + self.extra.below(2) as usize
+            } else {
+                usize::MAX
+            };
+            let before = self.holds(h.generation);
+            let shown = Shown {
+                last: read.0.as_deref(),
+                keys: &read.1,
+            };
+            let swept = self.store.sweep(&h, shown, most);
+            let after = self.holds(h.generation);
+            if before.difference(&after).any(|p| !self.ever.contains(p)) {
+                self.violate(NEVER_HELD);
+            }
+            match swept {
                 Ok(Swept::Dropped(_)) => self.out.swept += 1,
+                // The next step, with anything between.
+                Ok(Swept::More(_)) => {
+                    self.out.stepped += 1;
+                    self.pending.push((h, Some(read)));
+                }
                 Ok(Swept::NotCovered) => self.out.kept += 1,
                 Ok(Swept::Gone) => self.out.overtaken += 1,
                 Err(e) => panic!("a sweep failed: {e:?}"),
@@ -219,17 +339,25 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
     let disk = MemoryDisk::default();
     let mut store = Store::open(disk.clone(), ID, STORE_BYTES).unwrap();
     store.mutate(mutation);
+    let mut extra = Rng::new(seed ^ 0x0046_1215);
+    let (unordered, collecting, losing) = (extra.chance(50), extra.chance(50), extra.chance(50));
     let mut w = World {
         store,
         disk,
         mutation,
         rng: Rng::new(seed ^ 0x0046_0008),
+        extra,
         bucket: BTreeMap::new(),
+        snapshots: BTreeSet::new(),
+        ever: BTreeSet::new(),
         acknowledged: BTreeSet::new(),
         last: BTreeMap::new(),
         sealed: BTreeSet::new(),
         txid: 0,
         pending: Vec::new(),
+        unordered,
+        collecting,
+        losing,
         out: Outcome::default(),
     };
     // The record's pointer to an earlier tenure.
@@ -246,8 +374,19 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
             // The app deleted and created again: an empty bucket, and
             // generations that start over. Its nodes forget what their
             // stores held of the earlier app before they serve the new one.
+            // A sweep may have judged and read a tenure of the earlier app
+            // just before: its steps come after, on the new one's store.
+            let held: Vec<Held> = w.store.held().collect();
+            if let Some(h) = held.last()
+                && w.extra.chance(50)
+            {
+                let read = w.read(h);
+                w.pending.push((h.clone(), Some(read)));
+            }
             while w.store.forget("tenant/app/").unwrap().is_some() {}
             w.bucket.clear();
+            w.snapshots.clear();
+            w.ever.clear();
             w.acknowledged.clear();
             w.last.clear();
             w.sealed.clear();
@@ -255,6 +394,19 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
             w.txid = 0;
             generation = 1;
             w.out.recreated += 1;
+        }
+        if tail.is_some() && w.losing && w.extra.chance(35) {
+            // `accept-loss`: the record's pointer given up, one generation
+            // up. What the tail's tenure held only on the store is lost;
+            // the next tenure starts from the bucket's chain, and writes
+            // on from there (its transactions after that head).
+            let head = w.head();
+            w.acknowledged.retain(|txid| *txid <= head.txid);
+            w.txid = head.txid;
+            stale = None;
+            tail = None;
+            generation += 1;
+            w.out.losses += 1;
         }
         if let Some(of) = tail {
             // Rule 2: resolve the tail before the restore. Rule 4: this
@@ -272,7 +424,7 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
                 answer => answer,
             };
             let Ok(held) = sealed else {
-                w.violate("a takeover could not seal its tail");
+                w.violate(NO_SEAL);
                 break;
             };
             w.sealed.insert(of);
@@ -297,7 +449,7 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
             }
             for a in held {
                 head = a.segment;
-                w.bucket.insert(a.segment.txid, a);
+                w.land(a);
             }
             if w.rng.chance(70) {
                 let at = Position {
@@ -321,8 +473,9 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
             for _ in 0..w.rng.below(3) {
                 let a = w.segment(generation, w.head());
                 w.acknowledged.insert(a.segment.txid);
-                w.bucket.insert(a.segment.txid, a);
+                w.land(a);
             }
+            w.collect(generation);
             continue;
         }
         w.restore(w.head());
@@ -346,15 +499,24 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
             w.last.insert(generation, head);
             w.acknowledged.insert(a.segment.txid);
             backlog.push(a);
-            // The uploader, in order; a landing told, or lost.
+            // The uploader, in order; a landing told, or lost. Or a writer
+            // that lands the next segment before the first (#621), telling
+            // nothing.
             while w.rng.chance(50) && !backlog.is_empty() {
+                if w.unordered && backlog.len() > 1 && w.extra.chance(50) {
+                    let early = backlog.remove(1);
+                    w.land(early);
+                    w.out.unordered += 1;
+                    continue;
+                }
                 let landed = backlog.remove(0);
                 let at = landed.segment;
-                w.bucket.insert(at.txid, landed);
+                w.land(landed);
                 if w.rng.chance(60) {
                     w.told(generation, at);
                 }
             }
+            w.collect(generation);
             w.between();
         }
         if !w.last.contains_key(&generation) {
@@ -371,11 +533,12 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
             // A clean end: the backlog lands first, and the release names
             // neither field (rule 5).
             for a in backlog.drain(..) {
-                w.bucket.insert(a.segment.txid, a);
+                w.land(a);
             }
             if w.rng.chance(60) {
                 w.told(generation, head);
             }
+            w.collect(generation);
         } else {
             // An unclean end: the next acquisition carries it as its tail
             // (rule 1).
@@ -383,7 +546,9 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
         }
     }
     // Every landing is told at last; a tail still carried is resolved.
-    if let Some(of) = tail {
+    if w.out.violation.is_none()
+        && let Some(of) = tail
+    {
         let listed = w.head();
         match w.store.seal(ID, ACTOR, of, listed) {
             Ok(held) => {
@@ -392,12 +557,12 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
                 for a in held {
                     if a.segment.txid > head.txid {
                         head = a.segment;
-                        w.bucket.insert(a.segment.txid, a);
+                        w.land(a);
                     }
                 }
                 w.restore(head);
             }
-            Err(_) => w.violate("a takeover could not seal its tail"),
+            Err(_) => w.violate(NO_SEAL),
         }
     }
     let told: Vec<(u64, Position)> = w.last.iter().map(|(g, at)| (*g, *at)).collect();
@@ -415,56 +580,80 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
 
 #[test]
 fn a_store_forgets_only_tenures_that_are_over() {
-    let (mut retired, mut behind, mut late, mut interrupted, mut restarts) = (0, 0, 0, 0, 0);
-    let (mut recreated, mut unwritten) = (0, 0);
-    let (mut swept, mut kept, mut overtaken) = (0, 0, 0);
+    let mut total = Outcome::default();
     for seed in 0..seeds() {
         let out = simulate(seed, Mutation::None);
         assert!(out.violation.is_none(), "seed {seed}: {out:?}");
-        swept += out.swept;
-        kept += out.kept;
-        overtaken += out.overtaken;
-        retired += out.retired;
-        behind += out.behind;
-        late += out.late_refused;
-        interrupted += out.interrupted;
-        restarts += out.restarts;
-        recreated += out.recreated;
-        unwritten += out.unwritten;
+        total.swept += out.swept;
+        total.stepped += out.stepped;
+        total.kept += out.kept;
+        total.overtaken += out.overtaken;
+        total.retired += out.retired;
+        total.behind += out.behind;
+        total.late_refused += out.late_refused;
+        total.interrupted += out.interrupted;
+        total.restarts += out.restarts;
+        total.recreated += out.recreated;
+        total.unwritten += out.unwritten;
+        total.unordered += out.unordered;
+        total.collected += out.collected;
+        total.losses += out.losses;
     }
+    let t = &total;
     assert!(
-        retired > 0
-            && behind > 0
-            && late > 0
-            && interrupted > 0
-            && restarts > 0
-            && recreated > 0
-            && unwritten > 0
-            && swept > 0
-            && kept > 0
-            && overtaken > 0,
-        "retired {retired}, behind {behind}, late {late}, interrupted {interrupted}, restarts {restarts}, recreated {recreated}, unwritten {unwritten}, swept {swept}, kept {kept}, overtaken {overtaken}"
+        t.retired > 0
+            && t.behind > 0
+            && t.late_refused > 0
+            && t.interrupted > 0
+            && t.restarts > 0
+            && t.recreated > 0
+            && t.unwritten > 0
+            && t.swept > 0
+            && t.stepped > 0
+            && t.kept > 0
+            && t.overtaken > 0
+            && t.unordered > 0
+            && t.collected > 0
+            && t.losses > 0,
+        "{t:?}"
     );
     eprintln!(
-        "safe: {} seeds; {retired} tenures retired, {behind} seals behind, {late} late appends refused, {interrupted} takeovers interrupted, {restarts} restarts, {recreated} apps created again, {unwritten} unclean tenures that wrote nothing, {swept} sweeps dropped bytes, {kept} kept them, {overtaken} were overtaken",
-        seeds()
+        "safe: {} seeds; {} tenures retired, {} seals behind, {} late appends refused, {} takeovers interrupted, {} restarts, {} apps created again, {} unclean tenures that wrote nothing, {} sweeps dropped bytes ({} steps left more), {} kept them, {} were overtaken; {} segments landed early, {} collections, {} losses accepted",
+        seeds(),
+        t.retired,
+        t.behind,
+        t.late_refused,
+        t.interrupted,
+        t.restarts,
+        t.recreated,
+        t.unwritten,
+        t.swept,
+        t.stepped,
+        t.kept,
+        t.overtaken,
+        t.unordered,
+        t.collected,
+        t.losses
     );
 }
 
-fn caught(mutation: Mutation, expected: &'static str) {
+/// `expected`: the violations that count as the mutant caught.
+fn caught(mutation: Mutation, expected: &[&'static str]) {
     let mut first = None;
     let mut count = 0;
     for seed in 0..seeds() {
-        if simulate(seed, mutation).violation == Some(expected) {
-            first.get_or_insert(seed);
+        if let Some(found) = simulate(seed, mutation).violation
+            && expected.contains(&found)
+        {
+            first.get_or_insert((seed, found));
             count += 1;
         }
     }
     assert!(count > 0, "{mutation:?} was never caught");
+    let (seed, found) = first.unwrap();
     eprintln!(
-        "{mutation:?}: {count}/{} seeds caught, first seed {}: {expected}",
-        seeds(),
-        first.unwrap()
+        "{mutation:?}: {count}/{} seeds caught, first seed {seed}: {found}",
+        seeds()
     );
 }
 
@@ -475,7 +664,7 @@ fn caught(mutation: Mutation, expected: &'static str) {
 fn retiring_an_actors_newest_tenure_is_caught() {
     caught(
         Mutation::RetireNewest,
-        "a restore behind acknowledged writes",
+        &["a restore behind acknowledged writes"],
     );
 }
 
@@ -485,7 +674,7 @@ fn retiring_an_actors_newest_tenure_is_caught() {
 fn an_append_to_a_tenure_that_is_over_is_caught() {
     caught(
         Mutation::AppendToPassed,
-        "a tenure that is over stays on the store",
+        &["a tenure that is over stays on the store"],
     );
 }
 
@@ -495,7 +684,7 @@ fn an_append_to_a_tenure_that_is_over_is_caught() {
 fn keeping_the_tenures_of_an_app_created_again_is_caught() {
     caught(
         Mutation::ForgetKeeps,
-        "an actor's newest tenure was refused an append",
+        &["an actor's newest tenure was refused an append"],
     );
 }
 
@@ -506,10 +695,7 @@ fn keeping_the_tenures_of_an_app_created_again_is_caught() {
 /// that were acknowledged).
 #[test]
 fn a_sweep_without_the_bucket_is_caught() {
-    caught(
-        Mutation::SweepWithoutBucket,
-        "a takeover could not seal its tail",
-    );
+    caught(Mutation::SweepWithoutBucket, &[NEVER_HELD, NO_SEAL]);
 }
 
 /// A sweep that drops everything held at the drop, not only up to the
@@ -517,5 +703,83 @@ fn a_sweep_without_the_bucket_is_caught() {
 /// takeover can never seal the tail.
 #[test]
 fn a_sweep_past_the_segment_judged_is_caught() {
-    caught(Mutation::SweepAll, "a takeover could not seal its tail");
+    caught(Mutation::SweepAll, &[NEVER_HELD, NO_SEAL]);
+}
+
+/// #621: a sweep that judges on the last segment alone, with a writer that
+/// landed it before an earlier one: the earlier one goes, and a takeover
+/// whose listing ends at the gap is told "behind" for good.
+#[test]
+fn a_sweep_on_the_last_segment_alone_is_caught() {
+    caught(Mutation::SweepUnlisted, &[NEVER_HELD, NO_SEAL]);
+}
+
+/// #622: a later generation's head taken as coverage (rule 6). It also
+/// follows an accepted loss, where the bucket never held what the store
+/// holds.
+#[test]
+fn a_later_generation_taken_as_coverage_is_caught() {
+    caught(Mutation::SweepLaterGeneration, &[NEVER_HELD]);
+}
+
+/// #620, one schedule: a sweep judged and read, one step dropped; then the
+/// app deleted and created again (the store forgets the tenure, and the new
+/// app's tenure of the same name holds the same transactions, none of them
+/// landed in its empty bucket); then the next step on the old judgment.
+/// What it drops the bucket never held, unless the step judges again.
+fn created_again_between_two_steps(mutation: Mutation) -> Option<&'static str> {
+    let mut store = Store::open(MemoryDisk::default(), ID, STORE_BYTES).unwrap();
+    store.mutate(mutation);
+    let segment = |txid: u64| Append {
+        actor: ACTOR.into(),
+        generation: 1,
+        segment: Position {
+            generation: 1,
+            txid,
+        },
+        parent: Position {
+            generation: u64::from(txid > 1),
+            txid: txid - 1,
+        },
+        bytes: txid.to_be_bytes().to_vec(),
+    };
+    let held_txids = |store: &Store<MemoryDisk>| -> BTreeSet<u64> {
+        store.entries().map(|a| a.segment.txid).collect()
+    };
+    // The earlier app: three segments, landed, the landings lost.
+    for txid in 1..=3 {
+        store.append(ID, segment(txid)).unwrap();
+    }
+    let judged = store.held().next().unwrap();
+    let keys: BTreeSet<String> = (1..=3).map(|txid| key(&segment(txid))).collect();
+    let last = segment(3).bytes;
+    let shown = Shown {
+        last: Some(&last),
+        keys: &keys,
+    };
+    assert_eq!(store.sweep(&judged, shown, 1), Ok(Swept::More(8)));
+    // The app created again: nothing of the new one in the bucket.
+    while store.forget("tenant/app/").unwrap().is_some() {}
+    for txid in 1..=3 {
+        store.append(ID, segment(txid)).unwrap();
+    }
+    let before = held_txids(&store);
+    let _ = store.sweep(&judged, shown, 1);
+    (held_txids(&store) != before).then_some(NEVER_HELD)
+}
+
+#[test]
+fn a_step_after_the_app_was_created_again_drops_nothing() {
+    assert_eq!(created_again_between_two_steps(Mutation::None), None);
+}
+
+/// A step that does not judge again whether the tenure is still the one
+/// judged ([`Mutation::SweepUnchecked`]).
+#[test]
+fn a_step_that_does_not_judge_again_is_caught() {
+    assert_eq!(
+        created_again_between_two_steps(Mutation::SweepUnchecked),
+        Some(NEVER_HELD)
+    );
+    eprintln!("SweepUnchecked: caught by its schedule: {NEVER_HELD}");
 }
