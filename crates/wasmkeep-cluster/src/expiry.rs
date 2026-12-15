@@ -214,6 +214,73 @@ pub fn candidates(
     out
 }
 
+/// Listings a fresh start makes, at most ([`fresh_start`]): one key each.
+pub const FRESH_START_LISTINGS: usize = 48;
+
+/// Sorts after the record segments that start with what precedes it, in
+/// the store's order: a segment is spelled with `%`, `-`, `.`, digits,
+/// `_`, lowercase letters and `~`, and the store escapes `%` and `~`
+/// (as `%25`, `%7E`), so `z` is the highest byte a stored segment has.
+/// A segment with this many `z`s in a row there would be listed again,
+/// at the cost of one listing of the walk's budget.
+const PAST: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
+
+/// Where a class's passes begin on a fresh collector (#599): a point
+/// drawn among the records of the class instead of its first key, so that
+/// collectors that restart (or change) more often than a full cycle of the
+/// class still spread their passes over all of it, and do not list its
+/// first windows again and again. The cursor between passes stays in
+/// memory, as before; this only chooses where a fresh one starts.
+///
+/// A random walk down the keys present: at each level the bytes that
+/// records have there are listed (`first_after(after)`: the first record
+/// segment after `after`, `""` for the class's first, or `None`; one
+/// listing per byte, and one to find the last), and one of them is drawn
+/// (`draw`), so names that share a prefix (`user-`) are walked through it
+/// instead of landing before or after all of them. The listings spent
+/// ([`FRESH_START_LISTINGS`]) end the walk. The point is a cursor: the
+/// first pass lists after it, and a pass that reaches the class's end
+/// wraps to its start, as before. `None` (the first record, as before)
+/// for an empty class or a listing that fails.
+pub async fn fresh_start<E, Fut>(
+    first_after: impl Fn(String) -> Fut,
+    mut draw: impl FnMut() -> u64,
+) -> Option<String>
+where
+    Fut: std::future::Future<Output = Result<Option<String>, E>>,
+{
+    let mut walk = String::new();
+    let mut listings = 0;
+    while listings < FRESH_START_LISTINGS {
+        // The bytes records have right after `walk`.
+        let mut bytes: Vec<char> = Vec::new();
+        let mut after = walk.clone();
+        while listings < FRESH_START_LISTINGS {
+            listings += 1;
+            let found = first_after(after).await.ok()?;
+            // Past the subtree: every byte is listed. (A key after `walk`
+            // that starts with it is longer than it.)
+            let Some(next) = found
+                .filter(|k| k.starts_with(&walk))
+                .and_then(|k| k[walk.len()..].chars().next())
+            else {
+                break;
+            };
+            bytes.push(next);
+            after = format!("{walk}{next}{PAST}");
+        }
+        let n = u64::try_from(bytes.len()).ok()?;
+        let Some(&next) = n
+            .checked_sub(1)
+            .and_then(|_| bytes.get(usize::try_from(draw() % n).ok()?))
+        else {
+            break;
+        };
+        walk.push(next);
+    }
+    (!walk.is_empty()).then_some(walk)
+}
+
 /// Where a class's next pass starts listing, after a pass over a window
 /// of its records (ADR 0054, section 6; #479). The pass lists at most
 /// [`PAGES_PER_PASS`] pages from the class's cursor and visits the due
@@ -275,6 +342,104 @@ pub fn deleted_at_head(replaced: Option<&str>, head: crate::replication::Segment
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lease::BucketError;
+
+    /// #599: a fresh collector's first pass of a class starts at a point
+    /// drawn among its records, not at its first key, even when every name
+    /// shares a prefix, and in the store's own order (it escapes `%` and
+    /// `~`): over many restarts the starts cover the class.
+    #[tokio::test]
+    async fn a_fresh_cursor_starts_anywhere_in_the_class() {
+        use crate::store::Store as _;
+        let bucket = crate::object_store::ObjectStoreBucket::new(
+            std::sync::Arc::new(object_store::memory::InMemory::new()),
+            "",
+        );
+        let folder = "state/acme/shop/owners/c/";
+        // Names that share a prefix, then a hex id; a few escaped ones and
+        // a few shortened with a hash (`~`) besides.
+        let names: Vec<String> = (0..8_000_u64)
+            .map(|i| format!("user-{:016x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15)))
+            .chain((0..50).map(|i| format!("%52oom{i}")))
+            .chain((0..50).map(|i| format!("{}~{i:032x}", "l".repeat(167))))
+            .collect();
+        for name in &names {
+            bucket
+                .put(&format!("{folder}{name}"), Vec::new())
+                .await
+                .unwrap();
+        }
+        // The class as the store lists it.
+        let mut listed = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = bucket
+                .list_page(folder, after.as_deref(), crate::store::PAGE)
+                .await
+                .unwrap();
+            listed.extend(
+                page.objects
+                    .iter()
+                    .map(|m| m.key.strip_prefix(folder).unwrap().to_owned()),
+            );
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(listed.len(), names.len());
+        let first_after = |after: String| {
+            let bucket = &bucket;
+            async move {
+                let from = (!after.is_empty()).then(|| format!("{folder}{after}"));
+                let page = bucket.list_page(folder, from.as_deref(), 1).await?;
+                Ok::<_, BucketError>(
+                    page.objects
+                        .into_iter()
+                        .next()
+                        .map(|m| m.key.strip_prefix(folder).unwrap().to_owned()),
+                )
+            }
+        };
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut draw = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut quarters = [0_usize; 4];
+        let draws = 200;
+        for _ in 0..draws {
+            let start = fresh_start(first_after, &mut draw).await;
+            // Where the first pass's listing begins.
+            let from = start.map(|s| format!("{folder}{s}"));
+            let page = bucket.list_page(folder, from.as_deref(), 1).await.unwrap();
+            let at = page.objects.first().map_or(0, |m| {
+                let name = m.key.strip_prefix(folder).unwrap();
+                listed.iter().position(|l| l == name).unwrap()
+            });
+            quarters[(at * 4 / listed.len()).min(3)] += 1;
+        }
+        // Each quarter of the class is a first pass's start on some
+        // restarts (an even spread gives fifty each).
+        for (q, n) in quarters.iter().enumerate() {
+            assert!(*n >= draws / 20, "quarter {q}: {quarters:?}");
+        }
+        // An empty class, or a listing that fails: from the start.
+        assert_eq!(
+            fresh_start(|_: String| async { Ok::<_, ()>(None) }, &mut draw).await,
+            None
+        );
+        assert_eq!(
+            fresh_start(
+                |_: String| async { Err::<Option<String>, _>(()) },
+                &mut draw
+            )
+            .await,
+            None
+        );
+    }
 
     #[test]
     fn a_delete_at_the_head_is_told_from_anything_written_since() {

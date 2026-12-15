@@ -653,7 +653,8 @@ What the build found, and what it changed in the record above.
     per cycle (each cycle on a `--no-alarms` collector, whose timer
     fires nothing and is not asked). Leaving a record out never expires
     an actor; a registration for an alarm since cleared on another node
-    defers the actor's expiry until its time.
+    defers the actor's expiry until its time. (Since 0.16 a pass skips by
+    the record's version instead, amendment 22.)
 16. **A wake that writes clears the entries** (found when the cluster
     suites first ran at the 0.15 floor). Only the removal pass cleared an
     entry left by an earlier release, and it judges a record only once
@@ -791,3 +792,38 @@ What the build found, and what it changed in the record above.
     released, and a mark that landed is finished once stale); a request
     after the mark with no answer leaves the mark for a finisher, and the
     mark's delete is never retried.
+21. **A fresh collector starts a class at a point drawn among its
+    records** (#599). The cursor of each class is kept in memory (section
+    6), so a restart of the collecting node, or a change of collector,
+    began every class at its first record again: with restarts more often
+    than a full cycle (*N*/10,000 passes), the records late in key order
+    were never listed, and their actors never expired. A collector's first
+    pass of a class now starts at a random point
+    (`expiry::fresh_start`): a walk down the keys present, each level
+    drawn among the bytes records have there (one listing of one key per
+    byte, at most 48 a class), so names sharing a prefix are walked
+    through it. A pass reaching the class's end wraps to its start, as
+    before. The cursor is still not stored: a lost cursor costs a part of
+    a cycle, not the class's tail for good.
+22. **Kept for an alarm, by record version, not by a timer registration**
+    (#633, #634; amendment 15). A pass left out the records of actors whose
+    alarm the collecting node's timer held. A registration is never
+    cleared by another node, so an actor woken elsewhere, its alarm
+    cleared, kept being left out until the old time (up to the alarm's
+    horizon); and a `--no-alarms` collector, whose timer fires nothing,
+    was not asked, so it ran the job again every cycle and left a
+    registration that never ended. Now a job that finds an alarm in the
+    database remembers the record's version its release writes (as
+    `DeletedRecords` does for deleted actors), and a pass skips the record
+    while it is listed at that version: any later hold, on any node,
+    changes it, and the actor is judged again. A `--no-alarms` collector
+    remembers the same way and arms nothing. Leaving a record out never
+    expires an actor. The memory is lost with a restart or a change of
+    collector, after which each such actor costs one job again; with more
+    than 10,000 pending alarms each kept actor still costs one job and,
+    on a node that fires alarms, one registration per collector, since the
+    index cannot be read per actor.
+23. **The lease remover's judgments** (#600): kept by 128-bit hashes of
+    the record's key and `ETag`, keyed at random per process; and a full
+    page of a listing none of whose objects gives a key is an error, not
+    the folder's end (it cannot happen under the prefix today).

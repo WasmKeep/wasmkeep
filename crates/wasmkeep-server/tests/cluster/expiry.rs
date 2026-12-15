@@ -596,3 +596,107 @@ async fn an_alarm_past_the_pages_a_pass_reads_keeps_the_actor() {
     assert_ne!(r.body.trim(), "none", "the alarm was lost");
     assert_eq!(read(b.addr, "alarmed").await, "2");
 }
+
+/// An actor `alarmed` with an alarm due in ten days, written on `b`, and
+/// an actor `plain` without one; the alarm index's first page filled with
+/// other entries, so a pass that reads one page never sees the actor's.
+/// Returns once `plain` expired and a job found `alarmed`'s alarm in its
+/// database.
+async fn kept_for_an_unread_alarm(store: &Arc<dyn ObjectStore>, b: &Node) {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::alarm_index::{Entry, key_tail};
+    write(b.addr, "alarmed", 2).await;
+    let r = send(b.addr, "POST", "/actor/t/alarmed/alarm?in=864000000", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    write(b.addr, "plain", 1).await;
+    let day = u64::try_from(
+        (std::time::SystemTime::now() + Duration::from_secs(86_400))
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    for i in 0..3_500_u64 {
+        let tail = key_tail("z", &format!("filler{i:05}"), &Entry::legacy(day + i));
+        store
+            .put(
+                &object_store::path::Path::from(test_key(Family::Alarms, &tail)),
+                Vec::<u8>::new().into(),
+            )
+            .await
+            .unwrap();
+    }
+    eventually("the actor without an alarm expired", async || {
+        deleted(store, "plain").await
+    })
+    .await;
+    eventually("the expiry found the alarm in the database", async || {
+        metric("wasmkeep_expiry_kept_total{reason=\"alarm\"}") >= 1
+    })
+    .await;
+}
+
+/// #633: the collecting node armed an alarm its expiry job found (due in
+/// ten days); the actor then wakes on another node, which clears the
+/// alarm, and goes idle. Nothing clears the collecting node's
+/// registration, but the record has changed since its job, so the next
+/// passes take the actor again and it expires, without waiting for the
+/// stale registration's time.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_cleared_elsewhere_no_longer_defers_the_expiry() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let idle = Duration::from_millis(200);
+    let limit = Duration::from_secs(1);
+    let one_page = |config: &mut ActorConfig| {
+        config.cluster.as_mut().unwrap().expiry_alarm_pages = 1;
+    };
+    let _a = expiring_adjusted("a", dirs[0].path(), &store, idle, limit, one_page).await;
+    let b = expiring_adjusted("b", dirs[1].path(), &store, idle, limit, one_page).await;
+    settle().await;
+    kept_for_an_unread_alarm(&store, &b).await;
+    let r = send(b.addr, "DELETE", "/actor/t/alarmed/alarm", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let started = std::time::Instant::now();
+    while !deleted(&store, "alarmed").await {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "a registration for an alarm cleared elsewhere kept the actor"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// #634: a collecting node started with `--no-alarms` keeps an actor whose
+/// alarm it found in the database without a timer registration (its timer
+/// fires nothing), and does not run that actor's job again every pass:
+/// the record is unchanged since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collector_without_alarms_does_not_visit_a_kept_actor_every_pass() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let idle = Duration::from_millis(200);
+    let limit = Duration::from_secs(1);
+    let one_page = |config: &mut ActorConfig| {
+        config.cluster.as_mut().unwrap().expiry_alarm_pages = 1;
+    };
+    let _a = expiring_adjusted("a", dirs[0].path(), &store, idle, limit, |config| {
+        one_page(config);
+        config.no_alarms = true;
+    })
+    .await;
+    let b = expiring_adjusted("b", dirs[1].path(), &store, idle, limit, one_page).await;
+    settle().await;
+    kept_for_an_unread_alarm(&store, &b).await;
+    // Many passes more (300 ms each).
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !deleted(&store, "alarmed").await,
+        "an actor with an alarm expired"
+    );
+    assert_eq!(
+        metric("wasmkeep_expiry_kept_total{reason=\"alarm\"}"),
+        1,
+        "the kept actor's job ran again"
+    );
+}

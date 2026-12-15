@@ -10,10 +10,13 @@
 //! window of `owners/<class>/` (keys, last-modified times and `ETag`s): at
 //! most [`PAGES_PER_PASS`](wasmkeep_cluster::expiry::PAGES_PER_PASS) pages
 //! from the class's cursor, which survives passes and wraps at the
-//! class's end (ADR 0054, section 6; #479). It takes as candidates the
+//! class's end (ADR 0054, section 6; #479); a collector's first pass of a
+//! class starts at a point drawn among its records, so restarts spread
+//! over the class (#599). It takes as candidates the
 //! records of the window last written more than the limit ago whose actor
-//! has no alarm entry in the part read and no alarm registered in this
-//! node's timer, in key order, at most
+//! has no alarm entry in the part read, and whose record is not the
+//! version a job here left after finding an alarm in the actor's database
+//! (#633, #634), in key order, at most
 //! [`MAX_PER_PASS`](wasmkeep_cluster::expiry::MAX_PER_PASS) per pass,
 //! [`PARALLEL`](wasmkeep_cluster::expiry::PARALLEL) at a time, and starts
 //! none once the pass period has passed. A pass cut short lists again,
@@ -190,6 +193,7 @@ impl ActorState {
         listed: String,
         idle_origin_ms: u64,
         modified_ms: u64,
+        arms: bool,
     ) -> Expired {
         let Some(cluster) = self.cluster.clone() else {
             return Expired::Refused("not in a cluster".into());
@@ -233,7 +237,19 @@ impl ActorState {
         // node holds the actor now, and no other node's timer may have the
         // alarm: arm it here, or nothing would deliver it.
         if let Some(at) = alarm {
-            self.alarms.set_if_earlier(self.address.clone(), at);
+            // Not on a node whose timer fires nothing (`--no-alarms`): its
+            // registration would never end (#634).
+            if arms {
+                self.alarms.set_if_earlier(self.address.clone(), at);
+            }
+            // Later passes skip the record while it is the version this
+            // hold's release writes (#633): any later hold (a wake
+            // elsewhere, which may clear the alarm) changes it.
+            if let Some(generation) = self.hold_generation() {
+                cluster
+                    .expired_alarmed
+                    .expect(cluster.owner_key(&self.address), generation);
+            }
             return Expired::Kept("alarm");
         }
         // A socket opened while the job acquired (its upgrade waits behind
@@ -421,7 +437,13 @@ async fn pass(
         if !read(&inner.classes).contains_key(class) {
             continue;
         }
-        let from = cursors.get(class).cloned().flatten();
+        // A class this collector has not listed yet starts at a point
+        // drawn among its records, not at its first (#599): restarts and
+        // changes of collector spread over the class.
+        let from = match cursors.get(class) {
+            Some(cursor) => cursor.clone(),
+            None => fresh_cursor(cluster, class).await,
+        };
         // Before the listing: a listing slow to come back never makes a
         // record look idler than it was when it was taken.
         let now = now_ms();
@@ -485,11 +507,13 @@ async fn pass(
                     || cluster
                         .expired_deleted
                         .is_deleted(&format!("{folder}/{}", l.name), &l.version)
+                    || cluster
+                        .expired_alarmed
+                        .is_deleted(&format!("{folder}/{}", l.name), &l.version)
             },
             now,
             idle_ms,
         );
-        let due = not_armed_here(inner, class, due).await;
         due_seen = due_seen.saturating_add(due.len() as u64);
         let mut due = due.into_iter().peekable();
         let mut visited: Option<String> = None;
@@ -518,45 +542,34 @@ async fn pass(
         .store(due_seen, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// `due` without the records whose actor has an alarm registered in this
-/// node's timer (#479): a job here found it in the actor's database
-/// (`Kept("alarm")`) and armed it, or this node holds the actor's alarm
-/// otherwise. A pass reads only part of the alarm index, so without this
-/// a kept actor whose entry it did not read would be acquired and restored
-/// again each pass. Leaving a record out never expires an actor; the
-/// registration lasts until the alarm is delivered, after which the actor
-/// is judged again. Not on a node whose timer fires nothing
-/// (`--no-alarms`): its registrations would never end.
-async fn not_armed_here(inner: &ServiceInner, class: &str, due: Vec<Listed>) -> Vec<Listed> {
-    if inner.no_alarms || due.is_empty() {
-        return due;
-    }
-    let asked: Vec<(usize, ActorAddress)> = due
-        .iter()
-        .enumerate()
-        .filter_map(|(i, l)| {
-            let name = wasmkeep_storage::decode_segment(&l.name)?;
-            Some((i, ActorAddress::new(&inner.tenant, class, &name).ok()?))
-        })
-        .collect();
-    // `u64::MAX` and no horizon: any registration counts.
-    let armed = inner
-        .alarms
-        .pending(
-            asked.iter().map(|(_, a)| (a.clone(), u64::MAX)).collect(),
-            Duration::ZERO,
-        )
-        .await;
-    let mut keep = vec![true; due.len()];
-    for ((i, _), armed) in asked.iter().zip(armed) {
-        if armed {
-            keep[*i] = false;
-        }
-    }
-    due.into_iter()
-        .zip(keep)
-        .filter_map(|(l, keep)| keep.then_some(l))
-        .collect()
+/// Where this collector's first pass of `class` lists from (#599): a point
+/// drawn among the class's records
+/// ([`fresh_start`](wasmkeep_cluster::expiry::fresh_start), at most 48
+/// listings of one key), or `None` (its first record) if the class is
+/// empty or a listing fails.
+async fn fresh_cursor(cluster: &Cluster, class: &str) -> Option<String> {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut state = {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write(class.as_bytes());
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        h.finish() | 1
+    };
+    let draw = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    wasmkeep_cluster::expiry::fresh_start(
+        |after: String| async move { cluster.first_owner_after(class, &after).await },
+        draw,
+    )
+    .await
 }
 
 /// One round of a pass: `chosen`'s expiries, [`PARALLEL`] at a time, each
@@ -632,13 +645,14 @@ async fn expire_one(
         return Expired::Kept("active");
     }
     let etag = listed.version.clone();
+    let arms = !inner.no_alarms;
     let origin = listed.idle_origin_ms();
     let modified = listed.modified_ms;
     let job =
         inner
             .mailboxes
             .submit_wait(&address, ADMISSION_WAIT, move |state: &mut ActorState| {
-                Box::pin(state.expire_idle(etag, origin, modified))
+                Box::pin(state.expire_idle(etag, origin, modified, arms))
             });
     let outcome = match tokio::time::timeout(EXPIRE_WAIT, job).await {
         Ok(Ok(outcome)) => outcome,

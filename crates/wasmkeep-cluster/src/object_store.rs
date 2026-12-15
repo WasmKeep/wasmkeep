@@ -405,7 +405,15 @@ impl crate::store::Store for ObjectStoreBucket {
             });
         }
         // Full: the next page starts after its last key (which may list
-        // nothing more).
+        // nothing more). A full page none of whose objects gives a key
+        // (#600; none can under the prefix today) has no such key: an
+        // error, never the listing's end, which a pass would take for the
+        // end of the folder.
+        if max > 0 && page.next.is_none() {
+            return Err(BucketError::Unavailable(format!(
+                "a full page under {base} gave no key to go on from"
+            )));
+        }
         Ok(page)
     }
 
