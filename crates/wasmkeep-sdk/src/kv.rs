@@ -533,6 +533,9 @@ impl MapClient {
     ) -> Result<T, Error> {
         check_key(key)?;
         let path = format!("{}kv/k/{}", crate::shard::PREFIX, wire::hex(key));
+        // This client reads the hint of a `409 moved` (ADR 0049).
+        let mut headers = headers;
+        headers.push((crate::shard::HINT_HEADER.to_owned(), "1".to_owned()));
         let mut io = Live(directory::Client::new(self.names.directory()));
         let mut snapshot = self.snapshot.borrow_mut();
         routed(
@@ -545,8 +548,8 @@ impl MapClient {
             |target| {
                 let r = wire::call(target, method, path.clone(), headers.clone(), body.to_vec())
                     .map_err(Error::Call)?;
-                if let Some(answer) = parse_refusal(r.status, &r.body) {
-                    return Ok(Reply::Refused(answer));
+                if let Some((answer, hint)) = parse_refusal(r.status, &r.body) {
+                    return Ok(Reply::Refused(answer, hint));
                 }
                 served(r.status, &r.body).map(Reply::Served)
             },
@@ -559,17 +562,7 @@ impl MapClient {
 
     /// The entry at `key`.
     pub fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Entry>, Error> {
-        self.send(
-            key.as_ref(),
-            "GET",
-            Vec::new(),
-            &[],
-            |status, body| match status {
-                200 => Ok(Some(decode_entry(body).ok_or_else(bad_reply)?)),
-                404 => Ok(None),
-                s => Err(refused(s, body)),
-            },
-        )
+        self.send(key.as_ref(), "GET", Vec::new(), &[], mapped_get)
     }
 
     /// Stores `value` at `key` (durably); returns the new version.
@@ -612,17 +605,7 @@ impl MapClient {
         if let Some(ttl) = options.ttl_ms {
             headers.push((TTL.to_owned(), ttl.to_string()));
         }
-        self.send(
-            key.as_ref(),
-            "PUT",
-            headers,
-            value.as_ref(),
-            |status, body| match status {
-                200 => Reader::new(body).u64().ok_or_else(bad_reply),
-                409 => Err(Error::Conflict),
-                s => Err(refused(s, body)),
-            },
-        )
+        self.send(key.as_ref(), "PUT", headers, value.as_ref(), mapped_put)
     }
 
     /// Removes `key`; `true` if it was there.
@@ -637,11 +620,7 @@ impl MapClient {
 
     fn delete_with(&self, key: &[u8], expect: Expect) -> Result<bool, Error> {
         let headers = vec![(EXPECT.to_owned(), expect.encode())];
-        self.send(key, "DELETE", headers, &[], |status, body| match status {
-            200 => Ok(Reader::new(body).u64().ok_or_else(bad_reply)? == 1),
-            409 => Err(Error::Conflict),
-            s => Err(refused(s, body)),
-        })
+        self.send(key, "DELETE", headers, &[], mapped_delete)
     }
 
     /// Up to `limit` keys starting with `prefix`, in byte order, after
@@ -736,7 +715,7 @@ fn from_shard(e: crate::shard::Error) -> Error {
 }
 
 /// A shard's listing: the ranges it served from, then the keys.
-fn encode_listing(ranges: &[(u64, Option<u64>)], keys: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn encode_listing(ranges: &[(u64, Option<u64>)], keys: &[Vec<u8>]) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(ranges.len() as u64);
     for (lo, hi) in ranges {
@@ -763,8 +742,10 @@ pub(crate) fn decode_listing(buf: &[u8]) -> Option<(Vec<(u64, Option<u64>)>, Vec
         };
         ranges.push((lo, hi));
     }
-    let keys = decode_keys(r.bytes()?)?;
-    r.is_empty().then_some((ranges, keys))
+    // The pattern's wire: bytes after the fields this version knows, in the
+    // listing and in its nested keys, are ignored (ADR 0049, section 10).
+    let keys = read_keys(&mut Reader::new(r.bytes()?))?;
+    Some((ranges, keys))
 }
 
 fn check_key(key: &[u8]) -> Result<(), Error> {
@@ -797,6 +778,37 @@ fn bad_reply() -> Error {
     Error::Refused(200, "malformed reply from shard".into())
 }
 
+/// A mapped shard's answer to a get that is not a refusal: the entry, none
+/// (`404`), or the request's error.
+pub(crate) fn mapped_get(status: u16, body: &[u8]) -> Result<Option<Entry>, Error> {
+    match status {
+        200 => Ok(Some(
+            read_entry(&mut Reader::new(body)).ok_or_else(bad_reply)?,
+        )),
+        404 => Ok(None),
+        s => Err(refused(s, body)),
+    }
+}
+
+/// A mapped shard's answer to a put that is not a refusal: the new version.
+pub(crate) fn mapped_put(status: u16, body: &[u8]) -> Result<u64, Error> {
+    match status {
+        200 => Reader::new(body).u64().ok_or_else(bad_reply),
+        409 => Err(Error::Conflict),
+        s => Err(refused(s, body)),
+    }
+}
+
+/// A mapped shard's answer to a delete that is not a refusal: whether the
+/// key was there.
+pub(crate) fn mapped_delete(status: u16, body: &[u8]) -> Result<bool, Error> {
+    match status {
+        200 => Ok(Reader::new(body).u64().ok_or_else(bad_reply)? == 1),
+        409 => Err(Error::Conflict),
+        s => Err(refused(s, body)),
+    }
+}
+
 fn refused(status: u16, body: &[u8]) -> Error {
     Error::Refused(status, String::from_utf8_lossy(body).trim().to_owned())
 }
@@ -809,7 +821,7 @@ fn merge_pages(pages: Vec<Vec<Vec<u8>>>, limit: u32) -> Vec<Vec<u8>> {
     keys
 }
 
-fn encode_entry(entry: &Entry) -> Vec<u8> {
+pub(crate) fn encode_entry(entry: &Entry) -> Vec<u8> {
     let mut w = Writer::default();
     w.u64(entry.version)
         .u64(entry.expires_at.unwrap_or(0))
@@ -819,10 +831,17 @@ fn encode_entry(entry: &Entry) -> Vec<u8> {
 
 pub(crate) fn decode_entry(buf: &[u8]) -> Option<Entry> {
     let mut r = Reader::new(buf);
+    let entry = read_entry(&mut r)?;
+    r.is_empty().then_some(entry)
+}
+
+/// An entry's fields. The fixed-count store's reply has nothing after them
+/// ([`decode_entry`]); a mapped shard's may (ADR 0049, section 10).
+pub(crate) fn read_entry(r: &mut Reader<'_>) -> Option<Entry> {
     let version = r.u64()?;
     let expires_at = Some(r.u64()?).filter(|t| *t != 0);
     let value = r.bytes()?.to_vec();
-    r.is_empty().then_some(Entry {
+    Some(Entry {
         value,
         version,
         expires_at,
@@ -840,12 +859,17 @@ fn encode_keys(keys: &[Vec<u8>]) -> Vec<u8> {
 
 fn decode_keys(buf: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut r = Reader::new(buf);
+    let keys = read_keys(&mut r)?;
+    r.is_empty().then_some(keys)
+}
+
+fn read_keys(r: &mut Reader<'_>) -> Option<Vec<Vec<u8>>> {
     let n = r.u64()?;
     let mut keys = Vec::new();
     for _ in 0..n {
         keys.push(r.bytes()?.to_vec());
     }
-    r.is_empty().then_some(keys)
+    Some(keys)
 }
 
 /// The most entries an instance's read cache holds (cached absences

@@ -1,0 +1,53 @@
+# ADR 0049, the clients' errors and the moved hint: the specification for
+# every SDK's shard admin and mapped key-value clients.
+#
+# admin|status|body text|error kind
+# An admin call (setup, split, merge, status, cancel) that the keeper or a
+# shard answers with a status other than 200. The kinds of the admin calls:
+# closed, not-built, busy, refused, forbidden, conflict, invalid, storage,
+# call. A reply that does not decode is invalid; a failed call is call.
+admin|400|invalid shard request or reply|invalid
+admin|403|only other actors may use this shard|forbidden
+admin|409|busy: a change is in progress (step copying)|busy
+admin|409|conflict: that request was made with other arguments|conflict
+admin|409|stale: an older request of this shard|refused
+admin|409|refused: the map is not set up|refused
+admin|404|not a keeper call|call
+admin|500|storage error|call
+#
+# kv|method|status|body (hex:<bytes> or text)|outcome
+# A key request on the mapped store (get, put, delete). A shard's refusal is
+# never the request's answer: the client follows the map ("follow"), waits a
+# closed one out ("wait"), and after its retry time reports closed. Any other
+# answer is the request's: "served" (a get's entry, a put's version, a
+# delete's 0 or 1), "absent" (a get's 404), "conflict" (a write's 409), and
+# "refused" for every other status and a 200 that does not decode. The
+# errors: closed, conflict, refused, call, storage, key-too-long.
+kv|get|200|hex:0000000000000003000000000000000000000003416461|served
+kv|get|200|hex:00000000000000030000000000000000000000034164610000000000000007|served
+kv|get|200|hex:000000000000000300|refused
+kv|put|200|hex:0000000000000004|served
+kv|delete|200|hex:0000000000000001|served
+kv|get|404|no such key|absent
+kv|put|409|conflict|conflict
+kv|delete|409|conflict|conflict
+kv|get|409|conflict|refused
+kv|put|409|hex:000000056d6f7665640000000000000007|follow
+kv|get|409|hex:000000056d6f76656400000000000000070000000a6b762f75736572732e33|follow
+kv|put|503|hex:00000006636c6f7365640000000000000032|wait
+kv|put|503|unavailable|refused
+kv|put|413|value too large|refused
+#
+# hint|the shard that refused|the hint|followed
+# Rule 4 (wire-vectors.txt): the hint is advice. A caller goes to the shard
+# it names, once per request, only if it names another shard of the same
+# map; the shard it names checks its own rows as for any request. Otherwise,
+# and after the one hint, the caller reads the map as without a hint.
+hint|kv/users.1|kv/users.3|follow
+hint|kv/users.1|kv/users.1|-
+hint|kv/users.1|other/users.3|-
+hint|kv/users.1|kv/people.3|-
+hint|kv/users.1|kv/users.x|-
+hint|kv/users.1|kv/users.03|-
+hint|kv/users.1|kv/users|-
+hint|kv/users.1||-

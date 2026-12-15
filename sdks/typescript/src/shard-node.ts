@@ -1,6 +1,6 @@
 /** Database and host seams shared by the live shard and deterministic model. */
 import type { Change, Map } from './directory-state';
-import { check, contains, corrupt, invalid, Names, parseRole, ShardError, u64s, num, type Bounds, type Config, type Range, type Row, type Reply, type ChangeRow } from './shard-state';
+import { check, contains, corrupt, invalid, Names, parseRole, refusal, ShardError, u64s, num, type Answer, type Bounds, type Config, type Range, type Row, type Reply, type ChangeRow } from './shard-state';
 import { Reader } from './wire';
 import { initKeeper } from './shard-keeper';
 import { ensure, fromPlain } from './schema';
@@ -92,6 +92,17 @@ export function rangesIn(db: Db): [
     return [rs, int(db.query('SELECT version FROM wasmkeep_shard_meta WHERE id = 1')[0]?.[0]) ?? corrupt()];
 }
 export function admitIn(db: Db, point: bigint) { const [rs, v] = rangesIn(db); return check(rs, v, point); }
+/** The refusal for an answer, for a request that asked for the hint
+ * (`HINT_HEADER`) or not: a `409 moved` then names the shard the range went
+ * to when this shard's own rows know it (its change as the source, past the
+ * directory's change). */
+export function refuseIn(db: Db, a: Answer, point: bigint, hint: boolean): Reply | undefined {
+    return refusal(a, a.kind === 'moved' && hint ? movedTo(db, point) : undefined);
+}
+function movedTo(db: Db, point: bigint): string | undefined {
+    const r = db.query("SELECT lo, hi, peer FROM wasmkeep_shard_change WHERE id = 1 AND role = 'source' AND peer IS NOT NULL AND step IN ('committed', 'cleaning', 'finishing')")[0];
+    return r && contains(pointOf(r[0]), optPoint(r[1]), point) ? str(r[2]) : undefined;
+}
 export function servingIn(db: Db): Bounds[] { return rangesIn(db)[0].filter(r => r.state === 'serving' && !r.held).map(r => [r.lo, r.hi]); }
 export function deltaNeeded(db: Db, point: bigint): boolean {
     const r = db.query("SELECT lo, hi FROM wasmkeep_shard_change WHERE id = 1 AND role = 'source' AND step = 'copying'")[0];

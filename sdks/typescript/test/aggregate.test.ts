@@ -8,7 +8,8 @@ import * as sqlite from "./directory-storage-stub";
 import * as alarmStub from "./room-alarms-stub";
 import {
     newState, cloneState, merge, seal, add, apply, confirmChildren, acknowledge, flushPlan, nextAlarm, split, encodeBatch, decodeBatch, encodeApply, decodeApply,
-    decodeAck, parseRole, parentOf, accepts, leafFor, makeConfig, AggregateError, MAX_SERIES, type Ack, type State, type Total, type Durable,
+    decodeAck, parseRole, parentOf, accepts, leafFor, makeConfig, AggregateError, MAX_SERIES, decodeAdd, decodeSetup, decodeRead, decodeList, decodeReadReply, decodeListReply,
+    outcome, encodeStats, decodeStats, putTotal, signedBits, type Ack, type State, type Total, type Durable,
 } from "../src/aggregate-state";
 import { create, change, point, type Map as DirMap } from "../src/directory-state";
 import { define, alarm as runAlarm } from "../src/aggregate";
@@ -188,7 +189,8 @@ test("bounds, refusals that change nothing, roles and malformed wire", () => {
     const b = batch(1n);
     for (let n = 0; n < b.length; n++)
         assert.throws(() => decodeBatch(b.slice(0, n)));
-    assert.throws(() => decodeBatch(Uint8Array.from([...b, 0])));
+    // A later version's byte after the batch is ignored (wire-vectors.txt, rule 1).
+    assert.deepEqual(decodeBatch(Uint8Array.from([...b, 0])), decodeBatch(b));
     assert.throws(() => decodeBatch(new Writer().u64(2).bytes(toBytes("z")).u64(1).u64(1).bytes(toBytes("a")).u64(1).u64(1).finish()));
     assert.throws(() => decodeAck(new Writer().u64(1).u64(2).finish()));
     assert.throws(() => decodeApply(new Writer().u64(2).u64(1).bytes(b).u64(1).bytes(b).finish()));
@@ -480,4 +482,152 @@ test("the client checks its input and its routes", () => {
         host(() => ({ status, headers: [], body: new Uint8Array() }));
         assert.throws(() => views.add("k", [["a", 1n]]), e => e instanceof AggregateError && e.kind === kind);
     }
+});
+
+// ---------------------------------------------------------------- the v1 wire
+
+const renderTotal = (t: Total) => `${t.count},${t.sum}`;
+const renderRows = (rows: Map<string, Total>) => [...rows].map(([s, t]) => `${s},${renderTotal(t)}`).join(";");
+/** What this SDK's decoder of `message` reads from `body`, as wire-vectors.txt writes it. */
+function wireDecoded(message: string, body: Uint8Array): string {
+    const [name, arg] = message.split(":");
+    switch (name) {
+        case "add": return decodeAdd(body).map(([s, v]) => `${s}=${v}`).join(";");
+        case "setup": return decodeSetup(body).toString();
+        case "read": return decodeRead(body).join(";");
+        case "list": return decodeList(body).join(",");
+        case "stats": return "ok";
+        case "batch": return renderRows(decodeBatch(body));
+        case "apply": return [...decodeApply(body)].map(([seq, b]) => `${seq}:${renderRows(decodeBatch(b))}`).join(";");
+        case "ack": { const a = decodeAck(body); return `${a.have},${a.durable}`; }
+        case "read-reply": return decodeReadReply(body, Number(arg)).map(t => (t ? renderTotal(t) : "-")).join(";");
+        case "list-reply": { const p = decodeListReply(body, Number(arg)); return [p.more ? "1" : "0", ...p.entries.map(([s, t]) => `${s},${renderTotal(t)}`)].join(";"); }
+        case "stats-reply": { const s = decodeStats(body); return [s.children, s.batchesApplied, s.repeatsSkipped, s.gaps, s.batchesMissed, s.saturations, s.unconfirmed, s.series, s.wanted, s.reached].join(","); }
+        default: throw new Error(`unknown message ${message}`);
+    }
+}
+/** The bytes this SDK writes for each message's first line. */
+function wireEncoded(message: string, decoded: string): Uint8Array {
+    const total = (s: string): Total => { const [c, v] = s.split(","); return { count: BigInt(c), sum: BigInt(v) }; };
+    const rows = (s: string) => new Map(s.split(";").map(r => { const i = r.indexOf(","); return [r.slice(0, i), total(r.slice(i + 1))] as const; }));
+    const w = new Writer();
+    switch (message.split(":")[0]) {
+        case "add": { const a = decoded.split(";").map(x => x.split("=")); w.u64(a.length); for (const [s, v] of a) w.bytes(toBytes(s)).u64(signedBits(BigInt(v))); break; }
+        case "setup": w.u64(BigInt(decoded)); break;
+        case "read": { const n = decoded.split(";"); w.u64(n.length); for (const s of n) w.bytes(toBytes(s)); break; }
+        case "list": { const [p, a, l] = decoded.split(","); w.bytes(toBytes(p)).bytes(toBytes(a)).u64(BigInt(l)); break; }
+        case "stats": break;
+        case "batch": return encodeBatch(rows(decoded));
+        case "apply": return encodeApply(new Map(decoded.split(";").map(b => { const i = b.indexOf(":"); return [BigInt(b.slice(0, i)), encodeBatch(rows(b.slice(i + 1)))] as const; })));
+        case "ack": { const [h, d] = decoded.split(","); w.u64(BigInt(h)).u64(BigInt(d)); break; }
+        case "read-reply": for (const t of decoded.split(";")) { if (t === "-") w.u64(0); else { w.u64(1); putTotal(w, total(t)); } } break;
+        case "list-reply": { const [more, ...rs] = decoded.split(";"); w.u64(BigInt(more)).u64(rs.length); for (const r of rs) { const i = r.indexOf(","); w.bytes(toBytes(r.slice(0, i))); putTotal(w, total(r.slice(i + 1))); } break; }
+        case "stats-reply": { const v = decoded.split(",").map(BigInt); return encodeStats({ children: v[0], batchesApplied: v[1], repeatsSkipped: v[2], gaps: v[3], batchesMissed: v[4], saturations: v[5], unconfirmed: v[6], series: v[7], wanted: v[8], reached: v[9] }); }
+        default: throw new Error(`unknown message ${message}`);
+    }
+    return w.finish();
+}
+test("wire vectors: the v1 bytes, trailing bytes ignored, short bodies refused", () => {
+    const first = new Set<string>();
+    const lines = vectors("wire-vectors.txt");
+    assert(lines.length > 40);
+    for (const line of lines) {
+        const [message, body, want] = line.split("|");
+        let got: string;
+        try {
+            got = wireDecoded(message, unhex(body));
+        }
+        catch (e) {
+            assert(e instanceof AggregateError && e.kind === "invalid", `${line}: ${e}`);
+            got = "invalid";
+        }
+        assert.equal(got, want, line);
+        const name = message.split(":")[0];
+        if (!first.has(name)) {
+            first.add(name);
+            assert.equal(hex(wireEncoded(message, want)), body, line);
+        }
+    }
+});
+test("client vectors: errors and the one retry on the next leaf", () => {
+    const address = "leaf/tree.0";
+    let nexts = 0;
+    for (const line of vectors("client-vectors.txt")) {
+        const p = line.split("|");
+        if (p[0] === "error") {
+            // `+unknown`: the host's `x-wasmkeep-outcome: unknown`.
+            const result = p[1].startsWith("status:")
+                ? { reply: { status: Number(p[1].slice(7).replace("+unknown", "")), body: toBytes("text"), headers: p[1].endsWith("+unknown") ? [["x-wasmkeep-outcome", "unknown"]] as [string, string][] : [] } }
+                : { error: ({ timeout: `call to ${address} timed out`, "invalid-address": `invalid address ${address}: bad`, reentrant: `call to ${address} would re-enter an actor already in this call chain`, "too-large": `call to ${address}: body too large` } as Record<string, string>)[p[1].slice(5)] ?? `call to ${address} failed: ${p[1].slice(5).replace(/^failed:/, "")}` };
+            const o = outcome(address, result);
+            assert.equal(o.error ? o.error.kind : "ok", p[2], line);
+            assert.equal(o.next ? "next" : "-", p[3], line);
+        }
+        else {
+            assert.equal(p[0], "next");
+            let route: aggregate.Route;
+            if (p[1].startsWith("leaves:"))
+                route = { leaves: Number(p[1].slice(7)) };
+            else {
+                const los = p[1].slice(4).split(";").map(e => { const [lo, leaf] = e.split(":"); return [BigInt("0x" + lo), Number(leaf)] as const; });
+                route = { snapshot: { version: 1n, entries: los.map(([lo, leaf], i) => ({ lo, hi: los[i + 1]?.[0], target: `leaf/tree.${leaf}`, version: 1n, meta: new Uint8Array() })) } };
+            }
+            const client = new aggregate.Client("tree", { route }), pt = BigInt("0x" + p[2]);
+            const [first, nextPoint] = client.leafAt(pt);
+            assert.equal(first, `leaf/tree.${p[3]}`, line);
+            assert.equal(client.nextLeaf(pt, first, nextPoint), p[4] === "-" ? undefined : `leaf/tree.${p[4]}`, line);
+            nexts++;
+        }
+    }
+    assert(nexts > 0);
+});
+test("an add the leaf never ran goes to the next leaf once, with the same body", () => {
+    const empty = new Uint8Array();
+    const run = (route: aggregate.Route, answers: ((address: string) => { status: number; headers: [string, string][] } | "overloaded")[]) => {
+        const calls: [string, string][] = [];
+        host((address, req) => {
+            calls.push([address, hex(req.body)]);
+            const a = (answers.shift() ?? (() => ({ status: 204, headers: [] })))(address);
+            if (a === "overloaded")
+                throw { payload: { tag: "failed", val: "callee overloaded" } };
+            return { status: a.status, headers: a.headers, body: empty };
+        });
+        let error: string | undefined;
+        try {
+            new aggregate.Client("tree", { route }).add("k", [["a", 1n]]);
+        }
+        catch (e) {
+            error = e instanceof AggregateError ? e.kind : String(e);
+        }
+        return { calls, error };
+    };
+    const ok = () => ({ status: 204, headers: [] as [string, string][] });
+    const full = () => ({ status: 503, headers: [] as [string, string][] });
+    const leaf = leafFor(point("k"), 4), next = (leaf + 1) % 4;
+    // Full, then served by the next leaf: the same bytes, no error.
+    let r = run({ leaves: 4 }, [full, ok]);
+    assert.deepEqual(r.calls.map(c => c[0]), [`leaf/tree.${leaf}`, `leaf/tree.${next}`]);
+    assert.equal(r.calls[0][1], r.calls[1][1]);
+    assert.equal(r.error, undefined);
+    // Overloaded here, or 429 from another node: the same.
+    for (const first of [() => "overloaded" as const, () => ({ status: 429, headers: [] as [string, string][] })]) {
+        r = run({ leaves: 4 }, [first, ok]);
+        assert.equal(r.calls.length, 2);
+        assert.equal(r.error, undefined);
+    }
+    // Refused again: the second answer, and never a third call.
+    r = run({ leaves: 4 }, [full, full, ok]);
+    assert.deepEqual([r.calls.length, r.error], [2, "full"]);
+    // A tree of one leaf has no next leaf; an outcome that may have run is
+    // never retried.
+    r = run({ leaves: 1 }, [full, ok]);
+    assert.deepEqual([r.calls.length, r.error], [1, "full"]);
+    for (const first of [() => ({ status: 503, headers: [["x-wasmkeep-outcome", "unknown"]] as [string, string][] }), () => ({ status: 500, headers: [] as [string, string][] }), () => ({ status: 409, headers: [] as [string, string][] })]) {
+        r = run({ leaves: 4 }, [first, ok]);
+        assert.equal(r.calls.length, 1);
+    }
+    // A snapshot: the entry at the first one's `hi`.
+    const map = initialMap();
+    r = run({ snapshot: map }, [full, ok]);
+    assert.deepEqual([r.calls.length, r.error], [1, "full"], "one entry: no next leaf");
 });

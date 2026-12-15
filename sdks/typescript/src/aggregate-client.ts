@@ -1,11 +1,11 @@
 export { AggregateError } from "./aggregate-state";
 import { call } from "./call";
 import * as directory from "./directory-client";
-import { DirectoryError, point, lookup, type Map as DirectoryMap } from "./directory-state";
-import { Reader, Writer, toBytes } from "./wire";
+import { point, lookup, type Map as DirectoryMap } from "./directory-state";
+import { Writer, toBytes } from "./wire";
 import {
     PREFIX, AggregateError, invalid, makeConfig, nameOk, seriesOk, amountOk, leafFor, parseIndex, leafAddress, rootAddress, directoryAddress, signedBits,
-    number, text, end, readTotal, decodeStats, MAX_LEAVES, type Config, type ConfigOptions, type Stats, type Total,
+    decodeStats, decodeReadReply, decodeListReply, outcome, MAX_LEAVES, type Config, type ConfigOptions, type Stats, type Total,
 } from "./aggregate-state";
 
 /** Routing decides only how evenly the leaves are loaded, never what is
@@ -32,51 +32,83 @@ export class Client {
         if (!nameOk(tree, 48))
             invalid();
     }
-    private call(address: string, op: string, body: Uint8Array = new Uint8Array()): Uint8Array {
-        const result = call(address, "POST", PREFIX + op, [], body);
-        if ("error" in result)
-            throw new AggregateError("call", result.error);
-        const { status, body: reply } = result.reply;
-        switch (status) {
-            case 200:
-            case 204: return reply;
-            case 400: return invalid();
-            case 403: throw new AggregateError("forbidden");
-            case 409: throw new AggregateError("conflict");
-            case 503: throw new AggregateError("full");
-            default: throw new AggregateError("call", `aggregate answered ${status}: ${new TextDecoder().decode(reply)}`);
-        }
+    private attempt(address: string, op: string, body: Uint8Array): { body?: Uint8Array; error?: AggregateError; next: boolean } {
+        return outcome(address, call(address, "POST", PREFIX + op, [], body));
     }
-    private target(key: string | Uint8Array): string {
-        const p = point(key), route = this.route;
-        let address: string;
-        try {
-            if ("leaves" in route)
-                address = leafAddress(this.config, this.tree, leafFor(p, route.leaves));
-            else if ("snapshot" in route)
-                address = lookup(route.snapshot, p).target;
+    private call(address: string, op: string, body: Uint8Array = new Uint8Array()): Uint8Array {
+        const r = this.attempt(address, op, body);
+        if (r.error)
+            throw r.error;
+        return r.body!;
+    }
+    /** The leaf `p` routes to, and where the next leaf's range starts in the
+     * map the route reads (0 after the last entry). */
+    leafAt(p: bigint): [string, bigint] {
+        const route = this.route;
+        let address: string, next = 0n;
+        if ("leaves" in route)
+            address = leafAddress(this.config, this.tree, leafFor(p, route.leaves));
+        else {
+            let e: { target: string; hi?: bigint };
+            if ("snapshot" in route)
+                try {
+                    e = lookup(route.snapshot, p);
+                }
+                catch {
+                    return invalid();
+                }
             else
-                address = new directory.Client(directoryAddress(this.config, this.tree)).lookup(p).entry.target;
-        }
-        catch (e) {
-            if (e instanceof DirectoryError && e.status !== 400)
-                throw new AggregateError("call", e.message);
-            throw e instanceof AggregateError ? e : new AggregateError("invalid");
+                // Any failure of the directory's lookup is a failed call, as in Rust.
+                try {
+                    e = new directory.Client(directoryAddress(this.config, this.tree)).lookup(p).entry;
+                }
+                catch (err) {
+                    throw new AggregateError("call", err instanceof Error ? err.message : String(err));
+                }
+            address = e.target;
+            next = e.hi ?? 0n;
         }
         // A snapshot must still name a leaf of this tree and these classes.
         const prefix = `${this.config.leafClass}/${this.tree}.`;
         if (!address.startsWith(prefix))
             invalid();
         parseIndex(address.slice(prefix.length), 0, MAX_LEAVES);
-        return address;
+        return [address, next];
+    }
+    /** The leaf an add tries once after `first` did not run it: the next leaf
+     * in the order of points, wrapping after the last; `undefined` when the
+     * tree has one leaf. Any leaf is the right leaf (ADR 0047, section 6). */
+    nextLeaf(p: bigint, first: string, nextPoint: bigint): string | undefined {
+        const route = this.route;
+        const next = "leaves" in route ? leafAddress(this.config, this.tree, (leafFor(p, route.leaves) + 1) % route.leaves) : this.leafAt(nextPoint)[0];
+        return next === first ? undefined : next;
     }
     private addInner(key: string | Uint8Array, amounts: ReadonlyArray<readonly [string, bigint]>, durable: boolean): void {
         if (amounts.length === 0 || amounts.length > 64 || amounts.some(([s, v]) => !seriesOk(s) || typeof v !== "bigint" || !amountOk(v)))
             invalid();
-        const address = this.target(key), w = new Writer().u64(amounts.length);
+        const p = point(key), [address, nextPoint] = this.leafAt(p), w = new Writer().u64(amounts.length);
         for (const [s, v] of amounts)
             w.bytes(toBytes(s)).u64(signedBits(v));
-        this.call(address, durable ? "add-durable" : "add", w.finish());
+        const body = w.finish(), op = durable ? "add-durable" : "add";
+        const first = this.attempt(address, op, body);
+        if (!first.error)
+            return;
+        if (first.next) {
+            // The leaf never ran the add: the next one gets it, once. A
+            // failure to find that leaf leaves the first answer.
+            let next: string | undefined;
+            try {
+                next = this.nextLeaf(p, address, nextPoint);
+            }
+            catch {
+                next = undefined;
+            }
+            if (next !== undefined) {
+                this.call(next, op, body);
+                return;
+            }
+        }
+        throw first.error;
     }
     /** Adds each `[series, amount]` once to the leaf `key` routes to. At most 64 amounts. */
     add(key: string | Uint8Array, amounts: ReadonlyArray<readonly [string, bigint]>): void { this.addInner(key, amounts, false); }
@@ -94,33 +126,14 @@ export class Client {
         const w = new Writer().u64(series.length);
         for (const s of series)
             w.bytes(toBytes(s));
-        const r = new Reader(this.call(rootAddress(this.config, this.tree), "read", w.finish()));
-        const out = series.map((): Total | undefined => {
-            const present = number(r);
-            if (present > 1n)
-                invalid();
-            return present === 0n ? undefined : readTotal(r);
-        });
-        end(r);
-        return out;
+        return decodeReadReply(this.call(rootAddress(this.config, this.tree), "read", w.finish()), series.length);
     }
     /** Series starting with `prefix`, in byte order, after `after`; at most `limit` (1 to 1,024). */
     list(prefix: string, after?: string, limit = 100): Page {
         if (toBytes(prefix).length > 128 || /[\x00-\x1f\x7f-\x9f]/.test(prefix) || (after !== undefined && !seriesOk(after)) || !Number.isInteger(limit) || limit < 1 || limit > 1024)
             invalid();
         const w = new Writer().bytes(toBytes(prefix)).bytes(toBytes(after ?? "")).u64(limit);
-        const r = new Reader(this.call(rootAddress(this.config, this.tree), "list", w.finish()));
-        const more = number(r);
-        if (more > 1n)
-            invalid();
-        const n = number(r);
-        if (n > BigInt(limit))
-            invalid();
-        const entries: [string, Total][] = [];
-        for (let i = 0n; i < n; i++)
-            entries.push([text(r), readTotal(r)]);
-        end(r);
-        return { entries, more: more === 1n };
+        return decodeListReply(this.call(rootAddress(this.config, this.tree), "list", w.finish()), limit);
     }
     /** The root's own counters (not collected from descendants). */
     stats(): Stats { return decodeStats(this.call(rootAddress(this.config, this.tree), "stats")); }

@@ -1,9 +1,10 @@
 //! The small binary framing the [`kv`](crate::kv) and [`queue`](crate::queue)
 //! helpers use between a caller and the actor that holds the data: unsigned
 //! integers as 8 bytes big-endian, byte strings as a 4-byte big-endian length
-//! then the bytes. Internal: only the helpers on both ends read it, so it may
-//! change with the SDK (both ends are built from the same SDK version when a
-//! class is deployed with its callers; see ADR 0015).
+//! then the bytes. Internal for those helpers: only they read it on both
+//! ends (ADR 0015). The patterns' wires framed with it,
+//! `wasmkeep-aggregate/v1/` and `wasmkeep-shard/v1/`, are frozen from 0.16
+//! and specified by their vector files (conformance/patterns/README.md).
 
 #![cfg_attr(not(feature = "actor"), allow(dead_code))]
 

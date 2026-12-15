@@ -90,8 +90,11 @@ export function text(r: Reader): string {
         return invalid();
     }
 }
-export function end(r: Reader): void { if (!r.isEmpty())
-    invalid(); }
+/** The end of the fields a `v1` decoder knows. The bytes after them are a
+ * later version's optional fields and are ignored (ADR 0047, section 8): a
+ * decoder never reads them as items or as other fields. A body cut short has
+ * already failed in the field it ended in. */
+export function end(_r: Reader): void { /* Trailing bytes are ignored. */ }
 /** Signed values travel as their two's-complement bits. */
 export const signedBits = (v: bigint): bigint => BigInt.asUintN(64, v);
 export const fromBits = (v: bigint): bigint => BigInt.asIntN(64, v);
@@ -238,6 +241,100 @@ export function decodeApply(body: Uint8Array): globalThis.Map<bigint, Uint8Array
     }
     end(r);
     return out;
+}
+/** `read`'s answer for `asked` series: each present (`1`, then its total)
+ * or absent (`0`). */
+export function decodeReadReply(body: Uint8Array, asked: number): (Total | undefined)[] {
+    const r = new Reader(body), out: (Total | undefined)[] = [];
+    for (let i = 0; i < asked; i++) {
+        const present = number(r);
+        if (present > 1n)
+            invalid();
+        out.push(present === 0n ? undefined : readTotal(r));
+    }
+    end(r);
+    return out;
+}
+/** `list`'s answer for a `limit`: whether more follow, then the series. */
+export function decodeListReply(body: Uint8Array, limit: number): { entries: [string, Total][]; more: boolean } {
+    const r = new Reader(body), more = number(r);
+    if (more > 1n)
+        invalid();
+    const n = number(r);
+    if (n > BigInt(limit))
+        invalid();
+    const entries: [string, Total][] = [];
+    for (let i = 0n; i < n; i++)
+        entries.push([text(r), readTotal(r)]);
+    end(r);
+    return { entries, more: more === 1n };
+}
+/** An `add`'s (or `add-durable`'s) amounts: 1 to 64. */
+export function decodeAdd(body: Uint8Array): [string, bigint][] {
+    const r = new Reader(body), n = number(r);
+    if (n === 0n || n > 64n)
+        invalid();
+    const amounts: [string, bigint][] = [];
+    for (let i = 0n; i < n; i++)
+        amounts.push([text(r), fromBits(number(r))]);
+    end(r);
+    return amounts;
+}
+/** `setup`'s leaf count, unchecked. */
+export function decodeSetup(body: Uint8Array): bigint {
+    const r = new Reader(body), n = number(r);
+    end(r);
+    return n;
+}
+/** `read`'s series names: at most 1,024, each a valid series. */
+export function decodeRead(body: Uint8Array): string[] {
+    const r = new Reader(body), n = number(r);
+    if (n > 1024n)
+        invalid();
+    const names: string[] = [];
+    for (let i = 0n; i < n; i++) {
+        const name = text(r);
+        if (!seriesOk(name))
+            invalid();
+        names.push(name);
+    }
+    end(r);
+    return names;
+}
+/** `list`'s prefix, `after` (empty: from the start) and limit, checked. */
+export function decodeList(body: Uint8Array): [string, string, bigint] {
+    const r = new Reader(body), prefix = text(r), after = text(r), n = number(r);
+    end(r);
+    if (toBytes(prefix).length > 128 || /[\x00-\x1f\x7f-\x9f]/.test(prefix) || (after !== "" && !seriesOk(after)) || n < 1n || n > 1024n)
+        invalid();
+    return [prefix, after, n];
+}
+/** A call's answer or failure (the text `call` gives) as the client reports
+ * it, and whether an add tries the next leaf after it: only when the leaf
+ * never ran the add (its queue was full, here or on another node, or a
+ * `503` that is not of unknown outcome: the leaf's series were full, or the
+ * host refused before the event ran). A call that failed otherwise or timed
+ * out may have been applied, so it is never retried. */
+export function outcome(address: string, result: { reply: { status: number; body: Uint8Array; headers?: [string, string][] } } | { error: string }): { body?: Uint8Array; error?: AggregateError; next: boolean } {
+    if ("error" in result)
+        // The host's words for a full queue on this node (`actors.call`).
+        return { error: new AggregateError("call", result.error), next: result.error === `call to ${address} failed: callee overloaded` };
+    const { status, body, headers } = result.reply;
+    // The host's mark on an answer for a request that may have run.
+    const unknown = (headers ?? []).some(([k, v]) => k.toLowerCase() === "x-wasmkeep-outcome" && v === "unknown");
+    switch (status) {
+        case 200:
+        case 204: return { body, next: false };
+        case 503:
+            if (unknown)
+                return { error: new AggregateError("call", `aggregate answered 503 of unknown outcome: ${new TextDecoder().decode(body)}`), next: false };
+            return { error: new AggregateError("full"), next: true };
+        case 400: return { error: new AggregateError("invalid", "invalid aggregation request or reply"), next: false };
+        case 403: return { error: new AggregateError("forbidden"), next: false };
+        case 409: return { error: new AggregateError("conflict"), next: false };
+        // 429: the queue of a leaf on another node was full.
+        default: return { error: new AggregateError("call", `aggregate answered ${status}: ${new TextDecoder().decode(body)}`), next: status === 429 };
+    }
 }
 export function decodeAck(body: Uint8Array): Ack {
     const r = new Reader(body), a = { have: number(r), durable: number(r) };

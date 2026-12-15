@@ -25,15 +25,25 @@ async fn start(data: &std::path::Path, guest: &[u8]) -> Server {
     start_with_cap(data, guest, 16 * 1024 * 1024).await
 }
 async fn start_with_cap(data: &std::path::Path, guest: &[u8], cap: usize) -> Server {
+    start_classes(data, [guest; 4], cap).await
+}
+/// The classes `leaf`, `sum`, `directory` and `driver`, each from its guest.
+async fn start_classes(data: &std::path::Path, guests: [&[u8]; 4], cap: usize) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 128,
         ..RuntimeConfig::default()
     })
     .unwrap();
-    let component = guests::compile(&runtime, guest);
     let classes = ["leaf", "sum", "directory", "driver"]
         .into_iter()
-        .map(|name| (name.into(), component.clone(), guest.to_vec()))
+        .zip(guests)
+        .map(|(name, guest)| {
+            (
+                name.into(),
+                guests::compile(&runtime, guest),
+                guest.to_vec(),
+            )
+        })
         .collect();
     let mut config = ActorConfig::new(data);
     config.storage.max_result_bytes = cap;
@@ -377,4 +387,47 @@ async fn saturation_survives_sql_reload_and_replay() {
         );
     }
     server.stop().await;
+}
+
+/// The pattern wire across releases (ADR 0047, the v1 wire): a tree whose
+/// classes are built from the published 0.15.0 SDK serves a caller built
+/// from this one, and the other way round; and a tree of both, its leaves
+/// of one release applying to a root of the other. The same app source on
+/// every side; each reads and writes `wasmkeep-aggregate/v1/` as its release
+/// does (a 0.15 decoder refuses any byte after the fields it knows).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_of_one_release_serves_a_caller_of_another() {
+    let new = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let old = guests::build_guest(
+        "../wasmkeep-sdk/tests/aggregate-guest-v0150",
+        "aggregate_guest_v0150",
+    );
+    let (new, old) = (new.as_slice(), old.as_slice());
+    // leaf, sum, directory, driver
+    for (which, classes) in [
+        ("0.15.0 nodes, new caller", [old, old, old, new]),
+        ("new nodes, 0.15.0 caller", [new, new, new, old]),
+        ("0.15.0 leaves, new root", [old, new, new, new]),
+        ("new leaves, 0.15.0 root", [new, old, old, old]),
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let server = start_classes(data.path(), classes, 16 * 1024 * 1024).await;
+        let addr = server.addr;
+        assert_eq!(command(addr, "setup/tree/3").await, "ok", "{which}");
+        shape(addr, 3).await;
+        assert_eq!(command(addr, "add/tree/1000/3").await, "ok", "{which}");
+        until(addr, "read/tree", "1000,1000,0,0").await;
+        assert_eq!(
+            command(addr, "list/tree").await,
+            "1,true,1,false",
+            "{which}"
+        );
+        assert_eq!(command(addr, "durable/tree").await, "ok", "{which}");
+        until(addr, "read/tree", "1000,1000,1,250").await;
+        assert_eq!(command(addr, "routes/tree").await, "ok", "{which}");
+        until(addr, "read/tree", "1003,1003,1,250").await;
+        let stats = command(addr, "stats/tree").await;
+        assert_eq!(stats.split(',').nth(3), Some("0"), "{which}: no gaps");
+        server.stop().await;
+    }
 }

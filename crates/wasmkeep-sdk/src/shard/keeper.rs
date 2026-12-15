@@ -3,7 +3,7 @@
 //! a time. A request is its shard's own counter: the keeper answers the
 //! last request of each shard as it first did, refusals included, and
 //! refuses any older one, so a `begin` that runs late never takes the lock.
-use super::change::{Ask, Kind};
+use super::change::{Ask, Kind, end};
 use super::node::{Db, Dir, Env, blob, corrupt, flush, i, int, sql, text, transaction};
 use super::*;
 use crate::Value;
@@ -259,13 +259,7 @@ fn setup<E: Env, D: Dir>(
     names: &Names,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
-    let mut r = Reader::new(body);
-    let n = r.u64().ok_or_else(invalid)?;
-    let directory_class =
-        String::from_utf8(r.bytes().ok_or_else(invalid)?.to_vec()).map_err(|_| invalid())?;
-    if !r.is_empty() {
-        return Err(invalid());
-    }
+    let (n, directory_class) = decode_setup(body)?;
     check_shape(n)?;
     let names = names.clone().with_directory_class(&directory_class);
     names.validate()?;
@@ -387,11 +381,12 @@ fn begin<E: Env, D: Dir>(
     let mut r = Reader::new(body);
     let request = r.bytes().ok_or_else(invalid)?;
     let request = u64::from_be_bytes(request.try_into().map_err(|_| invalid())?);
-    let args = r.rest().to_vec();
+    // The arguments a repeated request must match are the ask's own bytes:
+    // a later version's fields after it are ignored here too.
+    let before = r.rest();
     let ask = Ask::decode(&mut r)?;
-    if !r.is_empty() {
-        return Err(invalid());
-    }
+    let args = before[..before.len() - r.rest().len()].to_vec();
+    end(&r);
     if names.shard_number(caller).is_none() {
         return Err(Error::Forbidden);
     }
@@ -517,12 +512,19 @@ fn begin<E: Env, D: Dir>(
     })?;
     flushed(env, (200, answer))
 }
+/// `setup`'s request: the shard count and the directory's class.
+pub(crate) fn decode_setup(body: &[u8]) -> Result<(u64, String), Error> {
+    let mut r = Reader::new(body);
+    let n = r.u64().ok_or_else(invalid)?;
+    let directory_class =
+        String::from_utf8(r.bytes().ok_or_else(invalid)?.to_vec()).map_err(|_| invalid())?;
+    end(&r);
+    Ok((n, directory_class))
+}
 fn op_body(body: &[u8]) -> Result<u64, Error> {
     let mut r = Reader::new(body);
     let op = r.u64().ok_or_else(invalid)?;
-    if !r.is_empty() {
-        return Err(invalid());
-    }
+    end(&r);
     Ok(op)
 }
 fn version_answer(v: u64) -> (u16, Vec<u8>) {
@@ -651,6 +653,24 @@ fn get_granted(r: &mut Reader<'_>) -> Result<Granted, Error> {
     })
 }
 impl KeeperStatus {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        match &self.current {
+            None => {
+                w.u64(0);
+            }
+            Some(g) => {
+                w.u64(1);
+                put_granted(&mut w, g);
+            }
+        }
+        w.u64(self.last_ended);
+        w.u64(self.changes.len() as u64);
+        for g in &self.changes {
+            put_granted(&mut w, g);
+        }
+        w.finish()
+    }
     pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(body);
         let current = match r.u64().ok_or_else(invalid)? {
@@ -663,9 +683,7 @@ impl KeeperStatus {
         for _ in 0..n.min(LISTED) {
             changes.push(get_granted(&mut r)?);
         }
-        if !r.is_empty() {
-            return Err(invalid());
-        }
+        end(&r);
         Ok(Self {
             current,
             last_ended,
@@ -700,20 +718,10 @@ fn status<E: Env>(env: &mut E) -> Result<(u16, Vec<u8>), Error> {
         }
         changes.push(g);
     }
-    let mut w = Writer::default();
-    match &current {
-        None => {
-            w.u64(0);
-        }
-        Some(g) => {
-            w.u64(1);
-            put_granted(&mut w, g);
-        }
-    }
-    w.u64(k.map_or(0, |k| k.last_ended));
-    w.u64(changes.len() as u64);
-    for g in &changes {
-        put_granted(&mut w, g);
-    }
-    Ok((200, w.finish()))
+    let status = KeeperStatus {
+        current,
+        last_ended: k.map_or(0, |k| k.last_ended),
+        changes,
+    };
+    Ok((200, status.encode()))
 }

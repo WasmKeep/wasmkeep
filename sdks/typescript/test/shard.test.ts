@@ -3,9 +3,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import * as s from '../src/shard-state';
 import { point, create, change, lookup } from '../src/directory-state';
-import { routed, type Io } from '../src/shard-client';
+import { routed, answerError, type Io, type Attempt } from '../src/shard-client';
+import { decodeKeeperSetup } from '../src/shard-keeper';
+import { decodeCancel } from '../src/shard-change';
+import { refuseIn, pt, type Db } from '../src/shard-node';
 import { Writer, Reader, hex, toBytes } from '../src/wire';
-import { encodeListing, decodeListing, encodeMapEntry, decodeMapEntry } from '../src/kv-map-client';
+import { encodeListing, decodeListing, encodeMapEntry, decodeMapEntry, mappedGet, mappedPut, mappedDelete } from '../src/kv-map-client';
+import { KvError } from '../src/kv';
 const vectors = (name: string) => readFileSync(`../../crates/wasmkeep-sdk/src/shard/${name}-vectors.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
 const unhex = (v: string) => Uint8Array.from(v.match(/../g) ?? [], b => parseInt(b, 16));
 const hp = (v: string) => BigInt('0x' + v);
@@ -87,8 +91,9 @@ test('v1 wire bytes, exact u64, round trips, bounds and trailing data', () => {
     assert.equal(hex(s.encodeProgress({ decision: 'apply', have: 1n, cursor: s.WALKED, lastId: unhex('aabb'), sealed: 2n })), '00000000000000000000000000000001000000010200000002aabb0000000000000002');
     assert.equal(decodeMapEntry(row.data).version, 9007199254740993n);
     assert.deepEqual(decodeListing(encodeListing([[0n, undefined]], [toBytes('a')])), [[[0n, undefined]], [toBytes('a')]]);
-    for (const b of [s.encodePage(p).slice(0, -1), Uint8Array.from([...s.encodePage(p), 1])])
-        assert.throws(() => s.decodePage(b));
+    assert.throws(() => s.decodePage(s.encodePage(p).slice(0, -1)));
+    // A later version's byte after the fields is ignored (wire-vectors.txt, rule 1).
+    assert.deepEqual(s.decodePage(Uint8Array.from([...s.encodePage(p), 1])), p);
     assert.throws(() => s.decodePage(s.encodePage({ ...p, rows: Array.from({ length: 4097 }, () => row) })));
     assert.throws(() => s.decodePage(s.encodePage({ ...p, absent: Array.from({ length: 4097 }, () => row.key) })));
     assert.throws(() => s.decodeProgress(s.u64s(3n)));
@@ -123,4 +128,146 @@ test('routed retries: stale shape, snapshot refresh, bounded waits, attempt erro
     time = 0;
     assert.throws(() => routed(names, { kind: 'snapshot', map }, { map }, 0n, 50, io, () => ({ refused: { kind: 'moved', version: 1n } })));
     assert.equal(time, 50);
+});
+
+// ---------------------------------------------------------------- the v1 wire
+
+const range = (lo: bigint, hi?: bigint) => `${lo.toString(16)}-${hi === undefined ? 'max' : hi.toString(16)}`;
+const utf8 = (b: Uint8Array) => new TextDecoder().decode(b);
+const granted = (g: s.Granted) => `${g.op},${g.source},${g.target},${g.state},${g.begun},${g.ended ?? '-'}`;
+/** What this SDK's decoder of `message` reads from `body`, as wire-vectors.txt writes it. */
+function wireDecoded(message: string, body: Uint8Array): string {
+    const [name, arg] = message.split(':');
+    switch (name) {
+        case 'refusal': {
+            const a = s.parseRefusal(Number(arg), body);
+            return !a ? 'none' : a.kind === 'moved' ? `moved ${a.version}${a.hint === undefined ? '' : ' ' + a.hint}` : a.kind === 'closed' ? `closed ${a.delayMs}` : 'serve';
+        }
+        case 'entry': { const e = decodeMapEntry(body); return `${e.version},${e.expiresAt ?? '-'},${utf8(e.value)}`; }
+        case 'listing': { const [rs, keys] = decodeListing(body); return `${rs.map(([lo, hi]) => range(lo, hi)).join(',')};${keys.map(utf8).join(',')}`; }
+        // A PUT's or DELETE's 200 (the mapped client), the keeper's setup 200: one number.
+        case 'version': return s.num(new Reader(body)).toString();
+        case 'keeper-setup': { const [n, cls] = decodeKeeperSetup(body); return `${n},${cls}`; }
+        case 'ask': {
+            const a = s.decodeAsk(new Reader(body));
+            return a.kind.kind === 'split' ? `split ${range(a.lo, a.hi)} at ${a.kind.at.toString(16).padStart(16, '0')}` : `merge ${range(a.lo, a.hi)} ${a.kind.keep}`;
+        }
+        case 'start-reply': return hex(s.bytes(new Reader(body)));
+        case 'cancel': { const [op, request] = decodeCancel(body); return `${op},${hex(request)}`; }
+        case 'keeper-status': { const k = s.decodeKeeperStatus(body); return `current=${k.current ? granted(k.current) : '-'};last=${k.lastEnded};changes=${k.changes.map(granted).join(';')}`; }
+        case 'shard-status': {
+            const st = s.decodeShardStatus(body), c = st.change;
+            const change = c ? [c.source ? 'source' : 'target', c.op ?? '-', hex(c.request), c.step, c.round, range(c.lo, c.hi), c.peer, c.delta, c.stalled ? 1 : 0, c.closedMs, c.reopenings, c.pages].join(',') : '-';
+            return `change=${change};outcomes=${st.outcomes.map(([r, op, res]) => `${hex(r)},${op ?? '-'},${res}`).join(';')}`;
+        }
+        default: throw new Error(`unknown message ${message}`);
+    }
+}
+test('shared shard wire vectors: the v1 bytes, trailing bytes ignored, short bodies refused, the hint', () => {
+    const lines = vectors('wire');
+    assert(lines.length > 40);
+    const first: Record<string, Uint8Array> = {
+        'refusal:409': s.refusal({ kind: 'moved', version: 7n })!.body,
+        'refusal:503': s.refusal({ kind: 'closed', delayMs: 50n })!.body,
+        entry: encodeMapEntry({ version: 3n, value: toBytes('Ada') }),
+        listing: encodeListing([[0n, undefined]], [toBytes('a'), toBytes('b')]),
+        version: s.u64s(4n),
+        'keeper-setup': new Writer().u64(8).bytes(toBytes('directory')).finish(),
+        ask: s.encodeAsk({ lo: 0n, hi: undefined, kind: { kind: 'split', at: 1n << 63n } }).finish(),
+        'start-reply': new Writer().bytes(new Uint8Array([0, 1])).finish(),
+        cancel: new Writer().u64(3).bytes(new Uint8Array()).finish(),
+        'keeper-status': s.encodeKeeperStatus({ current: { op: 2n, source: 'kv/users.0', target: 'kv/users.1', state: 'granted', begun: 100n }, lastEnded: 1n, changes: [{ op: 1n, source: 'kv/users.0', target: 'kv/users.1', state: 'ended', begun: 10n, ended: 20n }] }),
+        'shard-status': s.encodeShardStatus({ change: { source: true, op: 2n, request: new Uint8Array([0, 1]), step: 'copying', round: 1n, lo: 0n, hi: undefined, peer: 'kv/users.1', delta: 2n, stalled: false, closedMs: 0n, reopenings: 0n, pages: 4n }, outcomes: [[new Uint8Array([0, 2]), undefined, 'refused: busy']] }),
+    };
+    const seen = new Set<string>();
+    for (const line of lines) {
+        const [message, body, want] = line.split('|');
+        let got: string;
+        try {
+            got = wireDecoded(message, unhex(body));
+        }
+        catch (e) {
+            assert(e instanceof s.ShardError && e.kind === 'invalid', `${line}: ${e}`);
+            got = 'invalid';
+        }
+        assert.equal(got, want, line);
+        // Rule 3: the first line of a message is the bytes this SDK writes.
+        if (!seen.has(message)) {
+            seen.add(message);
+            assert(first[message], `no first line for ${message}`);
+            assert.equal(hex(first[message]), body, line);
+        }
+    }
+    assert.equal(hex(s.refusal({ kind: 'moved', version: 7n }, 'kv/users.3')!.body), '000000056d6f76656400000000000000070000000a6b762f75736572732e33');
+    assert.deepEqual(s.refusal({ kind: 'closed', delayMs: 50n }, 'kv/users.3'), s.refusal({ kind: 'closed', delayMs: 50n }));
+});
+test('shared shard client vectors: admin errors, refusals against answers, the hint', () => {
+    const names = new s.Names('kv', 'users');
+    for (const line of vectors('client')) {
+        const p = line.split('|');
+        if (p[0] === 'admin') {
+            const err = answerError(Number(p[1]), toBytes(p[2]));
+            assert.equal(err.kind, p[3], line);
+        }
+        else if (p[0] === 'kv') {
+            const status = Number(p[2]), body = p[3].startsWith('hex:') ? unhex(p[3].slice(4)) : toBytes(p[3]);
+            const a = s.parseRefusal(status, body);
+            let got: string;
+            if (a)
+                got = a.kind === 'moved' ? 'follow' : 'wait';
+            else
+                try {
+                    const r = p[1] === 'get' ? mappedGet(status, body) : p[1] === 'put' ? mappedPut(status, body) : mappedDelete(status, body);
+                    got = r === undefined ? 'absent' : 'served';
+                }
+                catch (e) {
+                    assert(e instanceof KvError, `${line}: ${e}`);
+                    got = e.kind;
+                }
+            assert.equal(got, p[4], line);
+        }
+        else {
+            assert.equal(p[0], 'hint');
+            assert.equal(s.followsHint(names, p[1], p[2]), p[3] === 'follow', line);
+        }
+    }
+});
+test('routed: a hint is followed once, is advice, and outside the map is ignored', () => {
+    const names = new s.Names('kv', 'users');
+    const map = create('owner', 'kv/users.0', new Uint8Array()).map;
+    const run = (script: [string, Attempt<string>][]) => {
+        let reads = 0;
+        const called: string[] = [];
+        const io: Io = { nowMs: () => 0, sleepMs: () => { }, random: () => 0n, entries: () => { reads++; return map; }, lookup: () => { reads++; return { entry: map.entries[0], version: map.version }; } };
+        const r = routed(names, { kind: 'shape', count: 8 }, {}, (1n << 64n) - 1n, 100, io, target => {
+            called.push(target);
+            const [want, reply] = script.shift()!;
+            assert.equal(target, want);
+            return reply;
+        });
+        return { r, called, reads };
+    };
+    const moved = (hint?: string): Attempt<string> => ({ refused: hint === undefined ? { kind: 'moved', version: 4n } : { kind: 'moved', version: 4n, hint } });
+    assert.deepEqual(run([['kv/users.7', moved('kv/users.9')], ['kv/users.9', { served: 'a' }]]), { r: 'a', called: ['kv/users.7', 'kv/users.9'], reads: 0 });
+    assert.deepEqual(run([['kv/users.7', moved('kv/users.9')], ['kv/users.9', moved('kv/users.7')], ['kv/users.0', { served: 'b' }]]), { r: 'b', called: ['kv/users.7', 'kv/users.9', 'kv/users.0'], reads: 1 });
+    for (const hint of ['other/users.3', 'kv/users.7', 'kv/users', 'kv/people.1'])
+        assert.deepEqual(run([['kv/users.7', moved(hint)], ['kv/users.0', { served: 'c' }]]), { r: 'c', called: ['kv/users.7', 'kv/users.0'], reads: 1 });
+});
+test('a source names the target only when asked, past the commit, for a point it moved', () => {
+    const half = 1n << 63n;
+    let step = 'copying';
+    const db: Db = {
+        exec: () => 0n, execDurable: () => 0n, flush: () => { },
+        // The source's change row, as the query filters it by step.
+        query: sql => ['committed', 'cleaning', 'finishing'].includes(step) && sql.includes("step IN ('committed', 'cleaning', 'finishing')") ? [[pt(half), null, 'kv/m.1']] : [],
+    };
+    const moved: s.Answer = { kind: 'moved', version: 9n }, plain = s.refusal(moved);
+    assert.deepEqual(refuseIn(db, moved, half, true), plain, 'before the commit: no hint');
+    for (step of ['committed', 'cleaning', 'finishing']) {
+        const r = refuseIn(db, moved, half, true)!;
+        assert.deepEqual(s.parseRefusal(r.status, r.body), { kind: 'moved', version: 9n, hint: 'kv/m.1' });
+        assert.deepEqual(refuseIn(db, moved, half, false), plain, 'not asked: the 0.15 bytes');
+        assert.deepEqual(refuseIn(db, moved, half - 1n, true), plain, 'a point the change does not move');
+        assert.deepEqual(refuseIn(db, { kind: 'closed', delayMs: 50n }, half, true), s.refusal({ kind: 'closed', delayMs: 50n }));
+    }
 });

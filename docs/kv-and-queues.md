@@ -141,6 +141,13 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   the class, `kv.Client.onMap("kv", "users")` and `new shard.Admin("kv",
   "users")`, with versions and hash points as `bigint`
   ([the TypeScript SDK](../sdks/typescript/README.md)).
+- **Versions**: from 0.16 the map's wire (`wasmkeep-shard/v1/`) is frozen,
+  so shards and callers built from different SDK releases work together
+  and can be rebuilt in any order
+  ([ADR 0049's amendment](adr/0049-sharding-on-the-directory.md#amendment-of-2026-12-14-the-v1-wire-is-settled)).
+  A refusal may name the shard a range went to, and the 0.16 client then
+  tries that shard first; a 0.16 shard names it only at the end of a
+  change.
 - **Restoring an app with a sharded store is not supported yet**
   ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-not-supported-yet)).
 

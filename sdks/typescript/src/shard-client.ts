@@ -6,7 +6,7 @@ import { lookup, type Map, type Entry, type Keep } from './directory-state';
 import { call } from './call';
 import { dispose } from './stream-error';
 import { Reader, Writer, toBytes } from './wire';
-import { Names, ShardError, PREFIX, RETRY_FOR_MS, shapeShard, checkShape, widestCut, encodeAsk, decodeKeeperStatus, decodeShardStatus, num, bytes, end, eq, type Answer, type Route, type Kind, type KeeperStatus, type ShardStatus } from './shard-state';
+import { Names, ShardError, PREFIX, RETRY_FOR_MS, shapeShard, checkShape, widestCut, encodeAsk, decodeKeeperStatus, decodeShardStatus, followsHint, num, bytes, end, eq, type Answer, type Route, type Kind, type KeeperStatus, type ShardStatus } from './shard-state';
 export interface Io {
     nowMs(): number;
     sleepMs(ms: number): void;
@@ -62,12 +62,18 @@ export function routed<T>(names: Names, route: Route, snapshot: Snapshot, point:
     }
     else
         [target, known] = read();
-    let wait = 50, justRead = false;
+    let wait = 50, justRead = false, hinted = false;
     for (;;) {
         const reply = attempt(target);
         if ('served' in reply)
             return reply.served;
         const a = reply.refused;
+        // The hint, once per request: the shard it names checks its own rows.
+        if (a.kind === 'moved' && a.hint !== undefined && !hinted && followsHint(names, target, a.hint)) {
+            hinted = true;
+            target = a.hint;
+            continue;
+        }
         if (a.kind === 'moved' && !justRead && route.kind !== 'directory' && (known === undefined || known < a.version)) {
             [target, known] = read();
             justRead = true;
@@ -88,9 +94,9 @@ export interface Status {
     keeper: KeeperStatus;
     source?: ShardStatus;
 }
-function answerError(status: number, body: Uint8Array): never {
+export function answerError(status: number, body: Uint8Array): ShardError {
     const text = new TextDecoder().decode(body).trim();
-    throw new ShardError(status === 400 ? 'invalid' : status === 403 ? 'forbidden' : status === 409 ? text.startsWith('busy') ? 'busy' : text.startsWith('conflict') ? 'conflict' : 'refused' : 'call', text);
+    return new ShardError(status === 400 ? 'invalid' : status === 403 ? 'forbidden' : status === 409 ? text.startsWith('busy') ? 'busy' : text.startsWith('conflict') ? 'conflict' : 'refused' : 'call', text);
 }
 /** Operator/app calls. Expose these only behind your application's access rule. */
 export class Admin {
@@ -102,7 +108,7 @@ export class Admin {
         if ('error' in r)
             throw new ShardError('call', r.error);
         if (r.reply.status !== 200)
-            answerError(r.reply.status, r.reply.body);
+            throw answerError(r.reply.status, r.reply.body);
         return r.reply.body;
     }
     entries(): Map { this.names.validate(); return directoryCall(() => new Directory(this.names.directory()).entries()); }

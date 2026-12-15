@@ -31,6 +31,8 @@ export type Answer = {
 } | {
     kind: 'moved';
     version: bigint;
+    /** The shard the range went to, when the refusal names it (advice). */
+    hint?: string;
 } | {
     kind: 'closed';
     delayMs: bigint;
@@ -57,20 +59,51 @@ export interface Reply {
     status: number;
     body: Uint8Array;
 }
-export function refusal(a: Answer): Reply | undefined {
+/** The request header with which a caller asks a shard to name, in a
+ * `409 moved`, the shard the range went to (the hint). Without it a shard
+ * never writes the hint: a caller of an SDK before 0.16 reads any byte after
+ * the version as a malformed refusal. */
+export const HINT_HEADER = 'x-wasmkeep-shard-hint';
+/** The refusal a shard sends for an answer other than `serve`; a `moved`
+ * names `hint`, the shard the range went to, when given. */
+export function refusal(a: Answer, hint?: string): Reply | undefined {
     if (a.kind === 'serve')
         return undefined;
-    return { status: a.kind === 'moved' ? 409 : 503, body: new Writer().bytes(toBytes(a.kind)).u64(a.kind === 'moved' ? a.version : a.delayMs).finish() };
+    const w = new Writer().bytes(toBytes(a.kind)).u64(a.kind === 'moved' ? a.version : a.delayMs);
+    if (a.kind === 'moved' && hint !== undefined)
+        w.bytes(toBytes(hint));
+    return { status: a.kind === 'moved' ? 409 : 503, body: w.finish() };
 }
+/** Reads a refusal from a shard's answer, with the hint of a `409 moved`
+ * when it carries one. A `409` or `503` without the shard's tag (a key-value
+ * conflict, a host's own `503`) is not one. Bytes after the fields this
+ * version knows are ignored, and a hint that is empty, cut off or not text
+ * is no hint. */
 export function parseRefusal(status: number, body: Uint8Array): Answer | undefined {
     const r = new Reader(body), tag = r.bytes(), n = r.u64();
-    if (!tag || n === undefined || !r.isEmpty())
+    if (!tag || n === undefined)
         return undefined;
-    if (status === 409 && eq(tag, toBytes('moved')))
-        return { kind: 'moved', version: n };
+    if (status === 409 && eq(tag, toBytes('moved'))) {
+        const h = r.bytes();
+        let hint: string | undefined;
+        if (h !== undefined && h.length > 0)
+            try {
+                hint = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(h);
+            }
+            catch {
+                hint = undefined;
+            }
+        return hint === undefined ? { kind: 'moved', version: n } : { kind: 'moved', version: n, hint };
+    }
     if (status === 503 && eq(tag, toBytes('closed')))
         return { kind: 'closed', delayMs: n };
     return undefined;
+}
+/** Whether a caller goes to the shard a `409 moved` from `refusedBy` names:
+ * another shard of the same map. The hint is advice; that shard checks its
+ * own rows as for any request. */
+export function followsHint(names: Names, refusedBy: string, hint: string): boolean {
+    return hint !== refusedBy && names.shardNumber(hint) !== undefined;
 }
 export function checkShape(n: bigint | number): bigint { const v = toU64(n); if (v < 1n || v > BigInt(MAX_SHAPE))
     invalid(); return v; }
@@ -261,8 +294,11 @@ export function text(r: Reader): string { try {
 catch {
     return invalid();
 } }
-export function end(r: Reader): void { if (!r.isEmpty())
-    invalid(); }
+/** The end of the fields a `v1` decoder knows. The bytes after them are a
+ * later version's optional fields and are ignored (ADR 0049, section 10):
+ * never read as items or as other fields. A body cut short has already
+ * failed in the field it ended in. */
+export function end(_r: Reader): void { /* Trailing bytes are ignored. */ }
 export function putHi(w: Writer, hi?: bigint): Writer { return w.u64(hi === undefined ? 0 : 1).u64(hi ?? 0n); }
 export function getHi(r: Reader, lo: bigint): bigint | undefined { const has = num(r), hi = num(r); if (has === 0n && hi === 0n)
     return; if (has === 1n && hi > lo)
@@ -394,11 +430,9 @@ export function decodeShardStatus(body: Uint8Array): ShardStatus {
     }
     else if (has !== 0n)
         invalid();
-    const count = num(r);
-    if (count > 16n)
-        invalid();
-    const outcomes: ShardStatus['outcomes'] = [];
-    for (let i = 0n; i < count; i++)
+    // At most the 16 a shard lists are read; any after them are trailing bytes.
+    const count = num(r), outcomes: ShardStatus['outcomes'] = [];
+    for (let i = 0n; i < count && i < 16n; i++)
         outcomes.push([bytes(r), opt(num(r)), text(r)]);
     end(r);
     return { change, outcomes };
@@ -421,6 +455,11 @@ function getGranted(r: Reader): Granted { return { op: num(r), source: text(r), 
 export function encodeKeeperStatus(s: KeeperStatus): Uint8Array { const w = new Writer().u64(s.current ? 1 : 0); if (s.current)
     putGranted(w, s.current); w.u64(s.lastEnded).u64(s.changes.length); for (const g of s.changes)
     putGranted(w, g); return w.finish(); }
-export function decodeKeeperStatus(body: Uint8Array): KeeperStatus { const r = new Reader(body), current = num(r) === 0n ? undefined : getGranted(r), lastEnded = num(r), n = num(r); if (n > 64n)
-    invalid(); const changes: Granted[] = []; for (let i = 0n; i < n; i++)
-    changes.push(getGranted(r)); end(r); return { current, lastEnded, changes }; }
+export function decodeKeeperStatus(body: Uint8Array): KeeperStatus {
+    const r = new Reader(body), current = num(r) === 0n ? undefined : getGranted(r), lastEnded = num(r), n = num(r), changes: Granted[] = [];
+    // At most the 64 a keeper lists are read; any after them are trailing bytes.
+    for (let i = 0n; i < n && i < 64n; i++)
+        changes.push(getGranted(r));
+    end(r);
+    return { current, lastEnded, changes };
+}

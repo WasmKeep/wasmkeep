@@ -59,6 +59,11 @@ const WAIT_FIRST_MS: u64 = 50;
 const WAIT_MAX_MS: u64 = 800;
 const MOVED: &[u8] = b"moved";
 const CLOSED: &[u8] = b"closed";
+/// The request header with which a caller asks a shard to name, in a
+/// `409 moved`, the shard the range went to (the hint). Without it a shard
+/// never writes the hint: a caller of an SDK before 0.16 reads any byte
+/// after the version as a malformed refusal.
+pub const HINT_HEADER: &str = "x-wasmkeep-shard-hint";
 
 /// Errors of the shard module, its client and its admin calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +197,10 @@ pub fn covers_once(ranges: &[(u64, Option<u64>)]) -> bool {
 
 /// The refusal a shard sends for an [`Answer`] other than `Serve`.
 pub(crate) fn refusal(answer: Answer) -> Option<(u16, Vec<u8>)> {
+    refusal_with(answer, None)
+}
+/// [`refusal`], a `409 moved` naming the shard the range went to, `hint`.
+pub(crate) fn refusal_with(answer: Answer, hint: Option<&str>) -> Option<(u16, Vec<u8>)> {
     let (status, tag, n) = match answer {
         Answer::Serve => return None,
         Answer::Moved(v) => (409, MOVED, v),
@@ -199,22 +208,37 @@ pub(crate) fn refusal(answer: Answer) -> Option<(u16, Vec<u8>)> {
     };
     let mut w = Writer::default();
     w.bytes(tag).u64(n);
+    if let (Answer::Moved(_), Some(hint)) = (answer, hint) {
+        w.bytes(hint.as_bytes());
+    }
     Some((status, w.finish()))
 }
-/// Reads a refusal from a shard's answer. A `409` or `503` without the
-/// shard's tag (a key-value conflict, a host's own `503`) is not one.
-pub(crate) fn parse_refusal(status: u16, body: &[u8]) -> Option<Answer> {
+/// Reads a refusal from a shard's answer, with the hint of a `409 moved`
+/// (the shard the range went to) when it carries one. A `409` or `503`
+/// without the shard's tag (a key-value conflict, a host's own `503`) is
+/// not one. Bytes after the fields this version knows are ignored, and a
+/// hint that is empty, cut off or not text is no hint.
+pub(crate) fn parse_refusal(status: u16, body: &[u8]) -> Option<(Answer, Option<String>)> {
     let mut r = Reader::new(body);
     let tag = r.bytes()?;
     let n = r.u64()?;
-    if !r.is_empty() {
-        return None;
-    }
     match (status, tag) {
-        (409, MOVED) => Some(Answer::Moved(n)),
-        (503, CLOSED) => Some(Answer::Closed(n)),
+        (409, MOVED) => {
+            let hint = r
+                .bytes()
+                .filter(|h| !h.is_empty())
+                .and_then(|h| String::from_utf8(h.to_vec()).ok());
+            Some((Answer::Moved(n), hint))
+        }
+        (503, CLOSED) => Some((Answer::Closed(n), None)),
         _ => None,
     }
+}
+/// Whether a caller goes to the shard a `409 moved` from `refused_by`
+/// names: another shard of the same map. The hint is advice; that shard
+/// checks its own rows as for any request.
+pub(crate) fn follows_hint(names: &Names, refused_by: &str, hint: &str) -> bool {
+    hint != refused_by && names.shard_number(hint).is_some()
 }
 
 /// One cut of `setup(n)`: the entry at `lo` gives `[at, hi)` to `shard`.
@@ -376,7 +400,8 @@ pub enum Route {
 #[derive(Debug)]
 pub(crate) enum Reply<T> {
     Served(T),
-    Refused(Answer),
+    /// A shard's refusal, with the hint of a `409 moved`.
+    Refused(Answer, Option<String>),
 }
 /// Why a routed request did not get an answer.
 #[derive(Debug)]
@@ -422,6 +447,8 @@ fn target_of(names: &Names, target: &str) -> Result<String, Error> {
 }
 /// The client's loop (ADR 0049, sections 6 and 7). `snapshot` is the
 /// client's copy for [`Route::Snapshot`] (replaced on a miss). A `moved`
+/// that names another shard of the map (the hint) sends the caller there
+/// once per request, without reading the map; otherwise a `moved`
 /// sends the caller to the map at once, unless the map it holds is at or
 /// above the refusal's version, when it counts as `closed`; a `closed` is
 /// waited out (50 ms doubling to 800 ms, with jitter, at least the shard's
@@ -475,10 +502,18 @@ pub(crate) fn routed<T, E, I: Io>(
     };
     let mut wait = WAIT_FIRST_MS;
     let mut just_read = false;
+    let mut hinted = false;
     loop {
         let delay = match attempt(&target).map_err(Failure::Attempt)? {
             Reply::Served(t) => return Ok(t),
-            Reply::Refused(Answer::Moved(n))
+            Reply::Refused(Answer::Moved(_), Some(hint))
+                if !hinted && follows_hint(names, &target, &hint) =>
+            {
+                hinted = true;
+                target = hint;
+                continue;
+            }
+            Reply::Refused(Answer::Moved(n), _)
                 if !just_read
                     && *route != Route::Directory
                     && known.is_none_or(|known| known < n) =>
@@ -487,8 +522,8 @@ pub(crate) fn routed<T, E, I: Io>(
                 (target, known, just_read) = (t, Some(v), true);
                 continue;
             }
-            Reply::Refused(Answer::Moved(_) | Answer::Serve) => 0,
-            Reply::Refused(Answer::Closed(ms)) => ms,
+            Reply::Refused(Answer::Moved(_) | Answer::Serve, _) => 0,
+            Reply::Refused(Answer::Closed(ms), _) => ms,
         };
         let now = io.now_ms();
         if now >= deadline {
@@ -539,14 +574,7 @@ impl Admin {
         w.u64(n).bytes(self.names.directory_class.as_bytes());
         let (status, body) = self.call(&self.names.keeper(), "setup", w.finish())?;
         let count = match status {
-            200 => {
-                let mut r = Reader::new(&body);
-                let count = r.u64().ok_or_else(invalid)?;
-                if !r.is_empty() {
-                    return Err(invalid());
-                }
-                count
-            }
+            200 => Reader::new(&body).u64().ok_or_else(invalid)?,
             s => return Err(answer_error(s, &body)),
         };
         let deadline = crate::now_ms().saturating_add(SETUP_FOR_MS);

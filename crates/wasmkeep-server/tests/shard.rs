@@ -27,15 +27,29 @@ impl Server {
     }
 }
 async fn start(data: &std::path::Path, guest: &[u8]) -> Server {
+    start_with(data, guest, guest).await
+}
+/// The map's classes (the shards and keeper, the directory, the fixed-count
+/// store) from `nodes`, the driver that calls them from `driver`.
+async fn start_with(data: &std::path::Path, nodes: &[u8], driver: &[u8]) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 64,
         ..RuntimeConfig::default()
     })
     .unwrap();
-    let component = guests::compile(&runtime, guest);
+    let (node, caller) = (
+        guests::compile(&runtime, nodes),
+        guests::compile(&runtime, driver),
+    );
     let classes = ["kv", "directory", "driver", "fixed"]
         .into_iter()
-        .map(|name| (name.into(), component.clone(), guest.to_vec()))
+        .map(|name| {
+            if name == "driver" {
+                (name.into(), caller.clone(), driver.to_vec())
+            } else {
+                (name.into(), node.clone(), nodes.to_vec())
+            }
+        })
         .collect();
     let mut config = ActorConfig::new(data);
     for class in ["kv", "directory", "fixed"] {
@@ -145,4 +159,29 @@ async fn both_shard_handlers_refuse_a_bad_ttl_and_clamp_the_largest() {
     let server = start(data.path(), &guest).await;
     command(server.addr, "ttl").await;
     server.stop().await;
+}
+
+/// The pattern wire across releases (ADR 0049, the v1 wire): shards, keeper
+/// and directory built from the published 0.15.0 SDK serve a caller built
+/// from this one, and the other way round. The same app source on both
+/// sides; each side reads and writes `wasmkeep-shard/v1/` as its release
+/// does (a 0.15 decoder refuses any byte after the fields it knows).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_map_of_one_release_serves_a_caller_of_another() {
+    let new = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
+    let old = guests::build_guest(
+        "../wasmkeep-sdk/tests/shard-guest-v0150",
+        "shard_guest_v0150",
+    );
+    for (nodes, driver) in [(&old, &new), (&new, &old)] {
+        let data = tempfile::tempdir().unwrap();
+        let server = start_with(data.path(), nodes, driver).await;
+        // Setup, every route, compare-and-set conflicts, a listing; then a
+        // split under writes through a stale map and a shape, with the
+        // refusals and the admin's status on the way.
+        command(server.addr, "born").await;
+        command(server.addr, "split").await;
+        command(server.addr, "two").await;
+        server.stop().await;
+    }
 }
