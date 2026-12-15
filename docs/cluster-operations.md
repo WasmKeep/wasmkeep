@@ -818,8 +818,12 @@ did in 0.13.0.
   counts these by `why`:
   - `tail`: it took the actor over after an unclean stop, uploaded what
     the earlier witness held, and now names a witness of its own;
-  - `unnamed`: it acquired while no witness could be named, and one can
-    be now;
+  - `unnamed`: its record names no witness, and one can be named now.
+    Since `0.16` every tenure of a `peer-held` class starts this way once
+    the upgrade to `0.13` is finalized: the acquisition names no witness,
+    and the owner names one right after its restore, so expect one
+    `unnamed` rewrite per tenure. Its writes wait for the bucket until
+    then (a second or so);
   - `gone`: its witness's node answers as another store (an empty or
     replaced data directory);
   - `leaving`: its witness's node drains, withholds `witness`, or has
@@ -831,8 +835,13 @@ did in 0.13.0.
   (another node had taken the actor: this hold is over) or `unresolved`
   (no answer: the same write is sent again, and the actor's writes wait
   for the bucket until it is known). A tenure writes its record again no
-  sooner than 10 s after it started and at most once in 5 minutes: these
-  say when it may try, not by when it is done. It tries only with every
+  sooner than 10 s after it started and at most once in 5 minutes, except
+  the first write of a tenure whose record names no witness, which comes
+  right after its restore and counts as its start: these say when it may
+  try, not by when it is done. Beside a node of `0.13.0` (no
+  `witness-open`), a fresh tenure is not offered that node's store until
+  its own first write has landed: until then it names another, or
+  none. It tries only with every
   earlier write in the bucket and the bucket answering.
 
 Three kinds of tenure keep the record they have: one whose actor
@@ -842,7 +851,9 @@ started on (`reason="refused"`), and one that is `spent` (below).
 
 A draining node's count of the records that name it (below) therefore
 falls as their owners name another witness, without waiting for each
-actor to be released.
+actor to be released, as long as another node can be named. Since
+`0.16`, a tenure whose only eligible peer drains (two nodes, or three
+with one away) is `spent` instead and keeps naming it (#681).
 
 **`reason="spent"`.** A tenure names each store at most once, and "no
 witness" at most once: a late copy of one of its own writes must never
@@ -850,10 +861,17 @@ find the record it was meant for a second time. A tenure that has
 nothing left to write is counted in
 `wasmkeep_witness_tenures{level="strict",reason="spent"}` while its
 level is off. It keeps the record it has, still resumes if the store it
-names answers again, and its actor's next tenure starts fresh. It takes
-two witnesses lost under one tenure in a three-node cluster; if it
-shows, moving the actor (`wasmkeep actor move`) or letting it hibernate
-ends that tenure.
+names answers again, and its actor's next tenure starts fresh. Since
+`0.16` a tenure has already used "no witness" when it starts (its
+acquisition names none and its holder names the witness after the
+restore). So with one eligible peer (two nodes, or three with one away),
+the first drain of that peer, or its absence for 2 minutes, is enough
+(#681, to be lifted before `0.16` ships). In a three-node cluster with
+every node up, it takes two witnesses lost under one tenure. While a
+record names the drained node, `cluster forget` refuses that node. If
+the owner then stops uncleanly, calls answer 503 until the node's store
+answers again or the loss is accepted. If it shows, moving the actor
+(`wasmkeep actor move`) or letting it hibernate ends that tenure.
 
 **What is left of the wait after two failures.** A witness whose data
 directory is lost stays in the record until its owner has written the
@@ -917,6 +935,10 @@ upload), an actor the store names by a digest, or a bucket that does not
 answer keeps the bytes, judged again a day later
 (`wasmkeep_witness_sweeps_total`). The drain stops listing a tenure the
 sweep emptied. Bytes of apps the node no longer serves are not swept.
+After a sweep the store is no longer a second copy of those segments: a
+restore of the bucket that removes them (an operator's, from an older
+backup) leaves a takeover of that tenure told "behind" until its loss is
+accepted.
 
 **`drained` does not mean the node can be removed.** A drained node
 holds no actor, but tenures held on other nodes may still name it as

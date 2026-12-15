@@ -67,6 +67,16 @@ fn a_tenure_whose_last_segment_is_in_the_bucket_is_emptied_and_kept() {
         "wal/0000000000000003-0000000000000001-0000000000000001.ltx",
         "the key the owner's upload names the segment by"
     );
+    // The same text as the uploaders' own key (#621).
+    let uploaded_as =
+        wasmkeep_cluster::replication::segment_key(&wasmkeep_cluster::replication::Segment {
+            id: wasmkeep_cluster::replication::SegmentId {
+                txid: 3,
+                generation: 1,
+            },
+            parent_generation: 1,
+        });
+    assert_eq!(judged.key(), uploaded_as);
     assert_eq!(s.sweep(&judged, Some(&uploaded(3))), Ok(Swept::Dropped(24)));
     assert_eq!((s.bytes(), s.held().count(), s.tenures()), (0, 0, 1));
     // Its actor's newest: not retired, and what it says survives a start.

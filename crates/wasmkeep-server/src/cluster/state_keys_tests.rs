@@ -181,6 +181,37 @@ async fn history_keys_carry_the_prefix() {
     }
 }
 
+/// #621: the witness store's sweep reads a held segment back where its
+/// uploaders wrote it, under every prefix: the actor's history folder,
+/// then the segment's key. A mismatch would keep everything (the read
+/// finds nothing), a silent no-op.
+#[tokio::test]
+async fn a_sweep_reads_a_segment_where_it_was_uploaded() {
+    use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key};
+    let key = segment_key(&Segment {
+        id: SegmentId {
+            txid: 7,
+            generation: 3,
+        },
+        parent_generation: 2,
+    });
+    for prefix in ["", "p", "p/"] {
+        let c = node_on(prefix);
+        let address = actor(PLAIN);
+        let witness = super::witness_actor(&address).unwrap();
+        let tail = super::witness_client::history_tail(&witness).unwrap();
+        assert_eq!(
+            c.witness_sweep_location(tail, &key),
+            format!("{}/{key}", c.history_key(&address)),
+            "prefix {prefix:?}"
+        );
+    }
+    // A name the witness holds as a digest has no history key to read: the
+    // sweep keeps it.
+    let escaped = super::witness_actor(&actor(ESCAPED)).unwrap();
+    assert_eq!(super::witness_client::history_tail(&escaped), None);
+}
+
 #[test]
 fn a_listed_move_is_deleted_under_the_key_it_was_listed_at() {
     let listed = "state/other/shop/moves/chat/526f6f6d203120c3a9/node-b".to_owned();

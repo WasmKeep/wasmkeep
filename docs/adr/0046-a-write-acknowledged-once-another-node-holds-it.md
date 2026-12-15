@@ -556,7 +556,8 @@ tail w 0123456789abcdef0123456789abcdef 42
 
 A tenure whose hold names a witness (and carries no tail) acknowledges
 on it. The witness is named in the record at acquisition (below, "The
-takeover, as built"); only a class the version marks `peer-held` asks
+takeover, as built"; since `0.16`, on a node that tends its tenures, by
+the holder right after its restore: amendment of 2026-12-14); only a class the version marks `peer-held` asks
 for it ("The gate opened, as built").
 
 - Each segment is queued for the bucket and appended to the witness, in
@@ -645,7 +646,9 @@ takes effect at the next hold.
 
 ## The takeover, as built
 
-**Who the witness is.** An acquisition whose new record carries no
+**Who the witness is** (since `0.16`, the store chosen this way is
+written by the holder after its restore, not at acquisition, once the
+upgrade to `0.13` is finalized: amendment of 2026-12-14). An acquisition whose new record carries no
 tail, for a class that uses the level, names a witness when the gate of
 `wasmkeep-owner 3` is open: the app writes the recorded-head format, its
 upgrade floor is at `0.12` or above, every live node of it announces
@@ -1469,6 +1472,87 @@ tenure and day.
   before its landing, the owner stopped cleanly, the witness restarted)
   is swept once the age passes; an owner cut off with writes held only on
   the witness is judged and kept, and the takeover serves them all.
+
+## Amendment (2026-12-14): the witness named after the restore
+
+An acquisition named its tenure's witness in the record it wrote, from
+the peer view of that moment, before the tenure could acknowledge
+anything. A view can still list a node whose process is stopping. If the
+new owner was then lost before its restore finished, its record named
+that node's store, and the takeover turned it into a tail (rule 1). Had
+that store been replaced meanwhile (an empty data directory), the
+takeover was answered by another store and waited for `wasmkeep actor
+accept-loss`, though the tenure had acknowledged nothing (#579). The
+rewrite that would have left that store starts only after the restore,
+and then waited 10 s more. Built in `0.16`.
+
+### The rule
+
+- **On a node that tends its tenures** (it announces `witness` and read
+  the app's floor at `0.13` or above, the floor of the holder's second
+  write), an acquisition for a `peer-held` class names **no witness**,
+  whatever the gate. The holder names the store it would have chosen by
+  the rewrite of an unnamed record (`why="unnamed"`), right after its
+  restore is verified: W5's order, so the store has answered `open`
+  under the id about to be named before the record names it, and no
+  write is acknowledged on it before that write landed.
+- **That first rewrite has no wait.** The tend task looks at the tenure a
+  second after the restore. The pace of the amendment of 2026-12-07 (the
+  first rewrite no sooner than 10 s into the tenure, then at most one in
+  5 minutes) counts from that write, as it counted from the acquisition:
+  a store lost a minute later is left 10 s into the tenure, not 5 minutes.
+  A tenure whose record named no store at its start for another reason
+  (no candidate, the gate closed) is tended the same way.
+- **Below that floor** no record is written twice, so the acquisition
+  names the witness as before. `wasmkeep_cluster::takeover::named_at_acquisition`
+  is the rule; the node and the simulation both call it.
+
+A tenure lost before that rewrite leaves a record that names no witness
+and carries no tail: the takeover restores from the bucket, which holds
+everything the tenure acknowledged (it acknowledged at the bucket only).
+A tenure lost after it is the case W1 to W8 already cover.
+
+### Cost
+
+- **One record write per tenure** of a `peer-held` class, and its writes
+  are acknowledged at the bucket until that write landed (about a
+  second after the restore on a quiet bucket; longer if a write keeps the
+  backlog from emptying, W1).
+- **"No witness" is spent at acquisition, for every tended tenure** (W4
+  counts the record a tenure acquired with: `Named::acquired(None, None)`
+  marks "no witness" written). With **one eligible peer** (two nodes, or
+  three with one away), the first drain of that peer, or its absence for
+  2 minutes, leaves the tenure with nothing to write: it stays naming the
+  leaving store, strict (`spent`), where before it wrote "no witness". On
+  three nodes it takes the second store this tenure would name. Writes
+  are not at risk: W1 put everything acknowledged in the bucket before the
+  level ended. Availability and operations are: `cluster forget` keeps
+  the lease of a node a record names, so it refuses to forget that node,
+  and if the owner then stops uncleanly, the takeover seals that store
+  at the tail's generation. A store still there answers. One that is gone
+  answers 503 until `wasmkeep actor accept-loss`. Relaxing W4 for this
+  case (showing that a later "no witness" can never repeat the bytes of
+  the record acquired with) is #681, required before `0.16` is
+  released; it is not part of this change.
+- Mixed versions: a node of `0.15` beside one of `0.16` names at
+  acquisition; both records are ones every release since `0.13` reads and
+  writes. Nothing on the wire or in a format changes.
+
+### Tested
+
+`sim/tests/madsim_witness.rs`, the rewrite part, gains the case of the
+issue: a node stops, the owner acquires while its view still lists it
+(the real choice gives that node's store), that store is replaced, and
+the owner stops before its restore is verified, after it and before its
+first rewrite, or after naming a store chosen over the stores there are
+then and acknowledging on it; the takeover serves every acknowledged
+write in each. Its mutant names the witness at acquisition and is caught
+as a takeover that never serves; with the rule as it was, the case fails
+the same way. On three nodes (`tests/cluster/witness_rewrite.rs`, over
+TLS): a tenure acquired while every peer's store is the one it had, its
+restore held, its owner cut off, then both other nodes' data directories
+replaced, is served by the takeover with no `accept-loss`; with the
+witness named at acquisition it waits.
 
 ## Not settled
 

@@ -746,12 +746,7 @@ impl Witness {
     /// app's: its share and the store's count follow. Under the state's
     /// lock, so two calls' changes are counted in their order.
     fn account(&self, before: usize, after: usize) {
-        let mut shares = self.node.shares();
-        shares.bytes = after;
-        let used = shares.used.entry(self.app.clone()).or_default();
-        *used = used
-            .saturating_add(after.saturating_sub(before))
-            .saturating_sub(before.saturating_sub(after));
+        account_in(&self.node, &self.app, before, after);
     }
 
     /// One pass of this app's sweep (ADR 0046, amendment of 2026-12-12):
@@ -822,32 +817,53 @@ impl Witness {
                         "failed"
                     }),
             };
-            let key = (held.actor.clone(), held.generation);
-            let mut s = self.node.state();
-            // A call came about the tenure since it was judged (an owner
-            // or a takeover at work on it), or its stamp was let go when
-            // it held nothing for a moment: the next pass sees it. Only an
-            // optimisation: `Store::sweep` checks what it drops itself.
-            if s.quiet.get(&key).copied().unwrap_or(opened) != since {
-                continue;
-            }
-            // Judged: not again before another age, whatever came of it.
-            s.quiet.insert(key, tokio::time::Instant::now());
-            let read = match read {
-                Ok(read) => read,
-                Err(outcome) => {
-                    drop(s);
+            // Under the store's lock, on a blocking thread (#620): a drop
+            // is a persist, then a remove and a directory fsync per segment
+            // (up to 8192 of one tenure), as every other call of the store
+            // runs, never on an async worker.
+            let (node, app, judged) = (Arc::clone(&self.node), self.app.clone(), held.clone());
+            let decided = tokio::task::spawn_blocking(move || {
+                let key = (judged.actor.clone(), judged.generation);
+                let mut s = node.state();
+                // A call came about the tenure since it was judged (an
+                // owner or a takeover at work on it), or its stamp was let
+                // go when it held nothing for a moment: the next pass sees
+                // it. Only an optimisation: `Store::sweep` checks what it
+                // drops itself.
+                if s.quiet.get(&key).copied().unwrap_or(opened) != since {
+                    return None;
+                }
+                // Judged: not again before another age, whatever came of
+                // it.
+                s.quiet.insert(key, tokio::time::Instant::now());
+                let read = match read {
+                    Ok(read) => read,
+                    Err(outcome) => return Some(Err(outcome)),
+                };
+                let before = s.store.bytes();
+                let swept = s.store.sweep(&judged, read.as_deref());
+                let after = s.store.bytes();
+                account_in(&node, &app, before, after);
+                let over = s.store.retirable() > 0;
+                Some(Ok((swept, over)))
+            })
+            .await;
+            let (swept, over) = match decided {
+                Ok(None) => continue,
+                Ok(Some(Ok(decided))) => decided,
+                Ok(Some(Err(outcome))) => {
                     crate::metrics::witness_swept(outcome, 0);
                     pass.kept += 1;
                     continue;
                 }
+                // The blocking thread panicked: what the store holds
+                // stays, as after a failed disk.
+                Err(_) => {
+                    crate::metrics::witness_swept("failed", 0);
+                    pass.kept += 1;
+                    continue;
+                }
             };
-            let before = s.store.bytes();
-            let swept = s.store.sweep(&held, read.as_deref());
-            let after = s.store.bytes();
-            self.account(before, after);
-            let over = s.store.retirable() > 0;
-            drop(s);
             match swept {
                 Ok(Swept::Dropped(bytes)) => {
                     self.node.changed.notify_waiters();
@@ -878,6 +894,18 @@ impl Witness {
         }
         pass
     }
+}
+
+/// [`Witness::account`] for `app` on `node`: the store's bytes now
+/// `after`, the app's share moved by what changed since `before`. Called
+/// under the store's state lock.
+fn account_in(node: &NodeStore, app: &str, before: usize, after: usize) {
+    let mut shares = node.shares();
+    shares.bytes = after;
+    let used = shares.used.entry(app.to_owned()).or_default();
+    *used = used
+        .saturating_add(after.saturating_sub(before))
+        .saturating_sub(before.saturating_sub(after));
 }
 
 /// What one pass of a sweep did: the tenures it emptied, and those it
@@ -1004,6 +1032,19 @@ pub(crate) fn each_share(mut f: impl FnMut(&str, usize, usize)) {
 }
 
 impl Cluster {
+    /// Where a sweep reads a held segment back (#621): the actor's history
+    /// folder in the bucket (`tail`, as [`super::witness_client::history_tail`]
+    /// gives it, under this node's prefix and the app's root), then the
+    /// segment's key. The same key [`Cluster::history_key`] and
+    /// `replication::segment_key` give its uploaders, so a prefix that
+    /// does not match makes the sweep keep everything, never drop it.
+    pub(crate) fn witness_sweep_location(&self, tail: &str, key: &str) -> String {
+        format!(
+            "{}/{key}",
+            self.root.bucket_key(super::Family::History, tail)
+        )
+    }
+
     /// What the bucket holds under the key of `held`'s last segment, in the
     /// history whose key ends in `tail` ([`super::witness_client::history_tail`]):
     /// its bytes; `None` for no such object, or one of another length (not
@@ -1014,11 +1055,7 @@ impl Cluster {
         tail: &str,
         held: &Held,
     ) -> Result<Option<bytes::Bytes>, String> {
-        let location = super::StorePath::from(format!(
-            "{}/{}",
-            self.root.bucket_key(super::Family::History, tail),
-            held.key()
-        ));
+        let location = super::StorePath::from(self.witness_sweep_location(tail, &held.key()));
         let got = match tokio::time::timeout(
             SWEEP_READ,
             super::ObjectStoreExt::get(self.store.as_ref(), &location),

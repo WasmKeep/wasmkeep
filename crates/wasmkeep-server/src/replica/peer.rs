@@ -257,10 +257,12 @@ pub(crate) enum Outcome {
 
 /// How long a witness may be silent before another is named in its place.
 pub(crate) const SILENT_FOR: Duration = Duration::from_secs(120);
-/// The shortest time between two rewrites of one tenure, and from the
-/// start of a tenure to its first.
+/// The shortest time between two rewrites of one tenure.
 const REWRITE_EVERY: Duration = Duration::from_secs(300);
-/// Unit tests do not wait ten seconds for it.
+/// From the start of a tenure to its first rewrite, unless its record
+/// names no store at the start: that one names the store at once, and
+/// the pace counts from it as from an acquisition (#581). Unit tests do
+/// not wait ten seconds for it.
 const REWRITE_FIRST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// A resume is tried 1, 2, 4, 8 and 16 s after the level ended, then at
 /// this pace.
@@ -910,6 +912,13 @@ impl Peer {
 /// the same bounds as a strict upload; on its landing the backlog drops it
 /// (acknowledging it if nothing did yet) and the witness is told. The
 /// first failure stops it for good.
+///
+/// So a tenure's segments land in order, which the witness store's sweep
+/// rests on (ADR 0046, amendment of 2026-12-12; #621): it drops what a
+/// tenure holds up to its last segment held once the bucket returns that
+/// one. An uploader that could land segment k before an earlier held
+/// segment j (in parallel, or skipping a failure) would let the sweep drop
+/// j's only copy.
 async fn upload(
     shared: Arc<Shared>,
     target: UploadTarget,
@@ -1144,8 +1153,21 @@ impl Tended {
 async fn tend(t: Tended) {
     use tokio::time::Instant;
     let started = Instant::now();
+    // A record that names no store and carries no tail at the start (a
+    // `peer-held` acquisition on a node that tends names none, #581): its
+    // first rewrite names the witness the acquisition would have, once the
+    // restore is verified, with no wait; and the next one may follow it as
+    // one may follow an acquisition, not five minutes later.
+    let mut unnamed_start = t
+        .lease
+        .peers()
+        .is_some_and(|p| p.witness.is_none() && p.tail.is_none());
     // The pace of rewrites, and of resumes.
-    let mut rewrite_after = started + REWRITE_FIRST;
+    let mut rewrite_after = if unnamed_start {
+        started
+    } else {
+        started + REWRITE_FIRST
+    };
     let mut resend_wait = TEND_EVERY;
     let mut resend_at = started;
     let mut ended_at: Option<Instant> = None;
@@ -1293,9 +1315,18 @@ async fn tend(t: Tended) {
             continue;
         }
         why_sent = why;
-        match t.calls.rewrite(t.request(why)).await {
+        let pace = if unnamed_start && why == Why::Unnamed {
+            REWRITE_FIRST
+        } else {
+            REWRITE_EVERY
+        };
+        let outcome = t.calls.rewrite(t.request(why)).await;
+        if matches!(outcome, Outcome::Written | Outcome::Unresolved) {
+            unnamed_start = false;
+        }
+        match outcome {
             Outcome::Written => {
-                rewrite_after = Instant::now() + REWRITE_EVERY;
+                rewrite_after = Instant::now() + pace;
                 ended_at = None;
                 tries = 0;
                 silent_since = None;
@@ -1304,7 +1335,7 @@ async fn tend(t: Tended) {
                     .store(false, std::sync::atomic::Ordering::Relaxed);
             }
             Outcome::Unresolved => {
-                rewrite_after = Instant::now() + REWRITE_EVERY;
+                rewrite_after = Instant::now() + pace;
                 resend_wait = TEND_EVERY;
                 resend_at = Instant::now() + resend_wait;
             }

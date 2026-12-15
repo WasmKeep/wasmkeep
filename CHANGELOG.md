@@ -56,6 +56,31 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **A `peer-held` owner lost during its restore no longer leaves its actor
+  waiting for `accept-loss`** (#579, #581, ADR 0046, amendment of
+  2026-12-14). An acquisition named the tenure's witness in the ownership
+  record before the tenure could acknowledge anything, from a view that
+  could still list a node that was stopping. If the new owner was lost
+  before its restore finished and that node's store was replaced
+  meanwhile, the takeover waited for a tail the store never held. Once
+  the upgrade to `0.13` is finalized, the acquisition now names no
+  witness: the owner names it by writing its record again right after
+  its restore, once the store answered under its id, with no 10 s wait.
+  Each `peer-held` tenure costs one more record write, and acknowledges
+  at the bucket until it lands (`wasmkeep_witness_rewrites_total{why="unnamed"}`
+  counts one per tenure). Known cost, to be lifted before this release
+  (#681): such a tenure can no longer write "no witness" later. With one
+  eligible peer (two nodes, or three with one away), the drain or
+  two-minute absence of that peer leaves the tenure `spent`, still naming
+  it. No acknowledged write is at risk. While the record names that node,
+  `cluster forget` refuses it, and after an unclean stop of the owner,
+  calls answer 503 until that store answers or the loss is accepted.
+- **The witness store's sweep no longer drops a tenure on an async
+  worker** (#620, ADR 0046). Dropping a large tenure (a remove and a
+  directory fsync per segment) ran under the store's lock on the async
+  runtime; it now runs on a blocking thread, as every other call of the
+  store does.
+
 ## 0.15.1 (2026-12-15)
 
 ### Fixed

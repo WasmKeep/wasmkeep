@@ -217,8 +217,51 @@ async fn record_at(store: &Arc<dyn ObjectStore>, key: &str) -> Option<OwnerRecor
     }
 }
 
-/// `x` acquired on `a`, its record naming a witness (`b` or `c`), with one
-/// write in the bucket: the witness and the third node.
+/// The record at `key` once it names a witness: a `peer-held` tenure's
+/// holder names it by a second write of its record about a second after
+/// its restore (#581), well before the 10 s any later rewrite waits for.
+async fn named_at(store: &Arc<dyn ObjectStore>, key: &str) -> OwnerRecord {
+    let started = std::time::Instant::now();
+    loop {
+        let rec = record_at(store, key).await;
+        if let Some(rec) = rec.as_ref().filter(|r| r.witness().is_some()) {
+            return rec.clone();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(7),
+            "the tenure never named a witness: {rec:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits until a tenure of the class `t` of `app` is at the level: its
+/// record named the witness, and the holder took that write.
+async fn level_started(app: &str) {
+    let series = format!(
+        "wasmkeep_witness_tenures{{tenant=\"default\",app=\"{app}\",class=\"t\",level=\"peer\"}} "
+    );
+    let started = std::time::Instant::now();
+    loop {
+        let page = metrics_page().await;
+        let at = page
+            .lines()
+            .find_map(|l| l.strip_prefix(series.as_str()))
+            .map_or(0, |v| v.trim().parse::<u64>().unwrap());
+        if at > 0 {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the level never started:\n{page}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `x` acquired on `a`, with one write in the bucket, its record naming a
+/// witness (`b` or `c`) and the level on it: the witness and the third
+/// node.
 async fn owned_by_a(t: &Trio) -> (&'static str, &'static str) {
     let r = send_reachable(t.node("a").addr, "POST", PATH, "").await;
     assert_eq!(
@@ -227,12 +270,9 @@ async fn owned_by_a(t: &Trio) -> (&'static str, &'static str) {
         "{}",
         r.body
     );
-    let rec = record(&t.shared).await;
-    let w = rec
-        .as_ref()
-        .and_then(|r| r.witness())
-        .map(|w| w.node.as_str().to_owned())
-        .unwrap_or_else(|| panic!("the tenure named no witness: {rec:?}"));
+    let rec = named_at(&t.shared, &test_key(Family::Owners, "t/x")).await;
+    let w = rec.witness().unwrap().node.as_str().to_owned();
+    level_started("default").await;
     if w == "b" { ("b", "c") } else { ("c", "b") }
 }
 
@@ -738,13 +778,9 @@ async fn a_peer_held_class_deployed_after_the_finalize_loses_nothing() {
         "{}",
         r.body
     );
-    let rec = record_at(&shared, &key)
-        .await
-        .unwrap_or_else(|| panic!("no record at {key}"));
-    let witness = rec
-        .witness()
-        .map(|w| w.node.as_str().to_owned())
-        .unwrap_or_else(|| panic!("the tenure named no witness: {rec:?}"));
+    let rec = named_at(&shared, &key).await;
+    let witness = rec.witness().unwrap().node.as_str().to_owned();
+    level_started("shop").await;
     let other = if witness == "b" { "c" } else { "b" };
     backlog_on_a(&t, 4).await;
     t.kill("a");
@@ -817,28 +853,39 @@ fn held_segments(dir: &std::path::Path) -> usize {
 /// A node stops serving its app for a restore's fence as it does for a
 /// delete, and a restore can be called off: what its witness store holds
 /// (here writes acknowledged on it that the bucket lacks) stays. Only the
-/// stop for a tombstone that was read removes it.
+/// stop for a tombstone that was read removes it. One trio per test: the
+/// tenure gauge `owned_by_a` waits on is the process's.
+async fn fence_or_tombstone(tombstoned: bool) {
+    let t = trio().await;
+    let (w, _) = owned_by_a(&t).await;
+    backlog_on_a(&t, 3).await;
+    let store = t._dirs[t.index(w)].path().join("witness");
+    assert!(held_segments(&store) > 0, "nothing held on {w}");
+    let service = &t.node(w).service;
+    if tombstoned {
+        service.stop_for_tombstoned_app().await;
+        assert_eq!(held_segments(&store), 0, "a deleted app's writes stayed");
+    } else {
+        service.stop_for_deleted_app().await;
+        assert!(
+            held_segments(&store) > 0,
+            "the fence removed acknowledged writes"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restore_fence_keeps_what_the_witness_holds_and_a_tombstone_drops_it() {
+async fn a_restore_fence_keeps_what_the_witness_holds() {
     if !over_tls() {
         return;
     }
-    for tombstoned in [false, true] {
-        let t = trio().await;
-        let (w, _) = owned_by_a(&t).await;
-        backlog_on_a(&t, 3).await;
-        let store = t._dirs[t.index(w)].path().join("witness");
-        assert!(held_segments(&store) > 0, "nothing held on {w}");
-        let service = &t.node(w).service;
-        if tombstoned {
-            service.stop_for_tombstoned_app().await;
-            assert_eq!(held_segments(&store), 0, "a deleted app's writes stayed");
-        } else {
-            service.stop_for_deleted_app().await;
-            assert!(
-                held_segments(&store) > 0,
-                "the fence removed acknowledged writes"
-            );
-        }
+    fence_or_tombstone(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tombstone_drops_what_the_witness_holds() {
+    if !over_tls() {
+        return;
     }
+    fence_or_tombstone(true).await;
 }

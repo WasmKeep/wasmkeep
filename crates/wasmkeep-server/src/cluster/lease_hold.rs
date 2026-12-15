@@ -689,9 +689,14 @@ impl LeaseHold {
         }
         // ADR 0046: the witness of the new tenure, for a class that
         // acknowledges on one, while the gate of version 3 is open (read
-        // only for such a class: a strict one reads nothing more).
+        // only for such a class: a strict one reads nothing more). The
+        // gate's read also reads the floor `tends` follows: on a node that
+        // tends its tenures none is named here, and the holder names it
+        // once its restore is verified (amendment of 2026-12-14).
         let witness = if peer_held && listed.is_none() && cluster.witness_gate(false).await {
-            cluster.choose_witness(address)
+            wasmkeep_cluster::takeover::named_at_acquisition(cluster.tends(), || {
+                cluster.choose_witness(address)
+            })
         } else {
             None
         };
