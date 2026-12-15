@@ -180,6 +180,24 @@ The text under a version's heading is its GitHub release text
   `cluster records backfill`, which now leaves such records and counts
   them) is left until the actor is woken and ended again on 0.16. Idle
   expiry still does not visit such an actor.
+- **Idle expiry reaches every record of a class across restarts** (#599,
+  ADR 0054, amendment 21). Each class's cursor is kept in memory, so a
+  restart of the collecting node, or a change of collector, started the
+  class over from its first record; with restarts more often than a full
+  cycle, the actors late in key order never expired. A collector's first
+  pass of a class now starts at a point drawn among its records (at most
+  48 listings of one key per class).
+- **An alarm cleared on another node no longer defers an idle actor's
+  expiry** (#633, #634, ADR 0054, amendment 22). A pass left out an
+  actor whose alarm the collecting node's timer held, a registration no
+  other node clears, so an actor woken elsewhere with its alarm cleared
+  waited until that alarm's old time. Idle expiry now skips such a record
+  only while it is the version its own job left, and a `--no-alarms`
+  collector no longer visits the actor every pass nor leaves a
+  registration that never ends.
+- **The lease remover keeps its judgments by 128-bit keyed hashes**
+  (#600), and a listing page that gives no key is an error, never the
+  folder's end.
 - **A removal no longer waits on a slow bucket** (#612, ADR 0054,
   amendment 20). Each request of a removal, and of the finish of a stale
   mark that an acquisition runs under the actor's lock, is now bounded by

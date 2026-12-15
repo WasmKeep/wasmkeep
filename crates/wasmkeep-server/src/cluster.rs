@@ -591,6 +591,10 @@ pub(crate) struct Cluster {
     pub(crate) idle_passes: crate::actor::compaction::Queue,
     /// Records idle expiry deleted or found deleted (#471).
     pub(crate) expired_deleted: crate::actor::DeletedRecords,
+    /// Records of actors this node's idle expiry kept for an alarm found
+    /// in their database (#633, #634): skipped while listed at the version
+    /// the release of that hold wrote.
+    pub(crate) expired_alarmed: crate::actor::DeletedRecords,
     /// Record keys this node holds for an idle pass now.
     pub(crate) idle_pass_keys: std::sync::Mutex<std::collections::HashSet<String>>,
     /// [`ClusterConfig::snapshot_retry_min`].
@@ -1161,6 +1165,7 @@ impl Cluster {
             )),
             idle_passes: crate::actor::compaction::Queue::default(),
             expired_deleted: crate::actor::DeletedRecords::default(),
+            expired_alarmed: crate::actor::DeletedRecords::default(),
             idle_pass_keys: std::sync::Mutex::default(),
             snapshot_retry_min: config.snapshot_retry_min,
             restore_budget: config.restore_budget,

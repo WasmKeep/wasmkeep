@@ -82,7 +82,6 @@
 //! [ADR 0020]: ../../../docs/adr/0020-one-lease-per-node.md
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 
 use crate::control::Keys;
 use crate::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
@@ -355,10 +354,16 @@ fn tag(raw: &str) -> &str {
     crate::expiry::etag(raw.split('\n').next().unwrap_or_default())
 }
 
-fn hashed(text: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut h);
-    h.finish()
+/// A record key's or an `ETag`'s hash for the judgments kept (#600): 128
+/// bits, keyed at random per process, so no two texts agree by design and
+/// a wrong judgment by chance needs a key's and an `ETag`'s 128-bit
+/// hashes to agree at once.
+fn hashed(text: &str) -> u128 {
+    use std::hash::BuildHasher as _;
+    static KEYS: std::sync::OnceLock<[std::collections::hash_map::RandomState; 2]> =
+        std::sync::OnceLock::new();
+    let [high, low] = KEYS.get_or_init(Default::default);
+    (u128::from(high.hash_one(text)) << 64) | u128::from(low.hash_one(text))
 }
 
 /// What the sweeps keep of a record they read: the `ETag` of the body
@@ -367,7 +372,7 @@ fn hashed(text: &str) -> u64 {
 /// keys and two `ETag`s whose hashes both agree.
 #[derive(Debug, Clone)]
 struct Judged {
-    tag: u64,
+    tag: u128,
     names: Box<[String]>,
     sweep: u64,
 }
@@ -437,7 +442,7 @@ async fn delete_unmarked<B: Bucket + Keys>(
 /// The judgment kept for a listed record, if it is listed with the `ETag`
 /// of the body judged.
 fn kept<'a>(
-    judged: &'a HashMap<u64, Judged>,
+    judged: &'a HashMap<u128, Judged>,
     fault: Fault,
     meta: &ObjectMeta,
 ) -> Option<&'a Judged> {
@@ -460,7 +465,7 @@ type Found = (ObjectMeta, Option<Box<[String]>>, Option<Version>);
 async fn sweep_on<B: Store>(
     bucket: &B,
     sweep: &mut Sweep,
-    judged: &mut HashMap<u64, Judged>,
+    judged: &mut HashMap<u128, Judged>,
     fault: Fault,
     scan: &Scan,
     round: &mut Round,
@@ -612,7 +617,7 @@ pub struct Remover {
     /// Sweeps begun so far.
     sweeps: u64,
     /// What each record read named, by the hash of its key.
-    judged: HashMap<u64, Judged>,
+    judged: HashMap<u128, Judged>,
     /// No round before then (this node's clock, ms), after a failed one.
     paused_until: u64,
     /// Rounds in a row that failed, for the pause after the next.

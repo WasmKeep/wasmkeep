@@ -1000,3 +1000,20 @@ async fn with_100000_records_each_round_stays_inside_its_budget() {
     assert!(last.named.is_empty(), "{last:?}");
     assert_eq!(last.removed, ["n"], "{last:?}");
 }
+
+/// #600, item 1: a judgment is kept by 128-bit hashes of the record's key
+/// and of its `ETag`, the same for one text within a process, and not
+/// only 64 bits wide.
+#[test]
+fn judgments_are_kept_by_128_bit_hashes() {
+    let keys: Vec<u128> = (0..1_000)
+        .map(|i| hashed(&format!("state/acme/shop/owners/c/{i}")))
+        .collect();
+    assert_eq!(keys[7], hashed("state/acme/shop/owners/c/7"));
+    assert!(keys.iter().any(|h| h >> 64 != 0));
+    assert!(keys.iter().any(|h| h & u128::from(u64::MAX) != 0));
+    let mut distinct = keys.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), keys.len());
+}
