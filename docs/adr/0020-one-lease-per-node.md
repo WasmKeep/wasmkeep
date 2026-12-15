@@ -126,6 +126,10 @@
   `cluster fence` warns about an operator clock behind the bucket's. No
   format change. See "Amendment of 2026-11-30 (4): the reader narrowed, a
   suspend, an operator's clock behind" at the end.
+- Amended 2026-12-15: a runtime whose lease task has ended (its clean
+  stop's `released` write, or a lost lease) runs no twin check: a
+  heartbeat under its id is then its successor's. See "Amendment of
+  2026-12-15: a stopped runtime judges no successor" at the end.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a hold of a batched actor ends only through a barrier, dropped at once (lapse, lost lease, failure) or flushed first (hibernation, park, drain, move, clean stop); a clean stop flushes within its limit and counts what it drops (this record's sections 3 and 4; that record's sections 6 and 10).
 - Date: 2026-11-07
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
@@ -3155,3 +3159,47 @@ the remover's sweep reads the records in pages with a cursor (built in
 reads what exists, not every actor ever created. A removal's mark
 (`wasmkeep-owner-removed 1`) under `owners/` names nobody, as a
 migration tombstone does.
+
+## Amendment of 2026-12-15: a stopped runtime judges no successor
+
+A node stopped cleanly and started again on its data directory logged
+"another process runs with this node id" about 100 ms after the new
+process started, while the new process went on serving (issue #642). The
+line came from the stopped runtime. Its lease task had written
+`released` and ended, but its other tasks (the heartbeat reads, the
+listing) live as long as something still holds its cluster, which a task
+outliving its server can do for a moment. Their next read found the
+successor's first `live` write under its id, naming another instance that
+no transport of the stopped runtime knew (the successor ran in another
+process), and the running
+check judged it a twin. Nothing was lost (the stopped runtime holds and
+writes nothing; the verdict only invalidated a lease already released),
+but the log named a twin that did not exist, and the same check, run by a
+runtime that no longer writes, could only ever be wrong.
+
+### The rule
+
+Once a runtime's node lease task has ended, whatever the way out, its
+running twin check judges nothing. Until then it runs as before,
+including during a clean stop's release, so a twin that appears while a
+node stops is still caught, by the listing or by the condition of the
+`released` write.
+
+### Why this hides no twin
+
+- A runtime whose lease task ended holds no lease: the task marks the
+  lease invalid on every way out before it says it ended, so it starts no
+  hold and renews no node lease. A write already under way (a release
+  holding its `Hold`) can still land after that, but it is conditional on
+  the record version it read, so it cannot overwrite a successor's
+  record. A twin's harm is two writers acting on one id with valid
+  leases; a runtime with none is not one of them.
+- The process that is still running under the id keeps its own check,
+  which judges every other instance's body as before.
+
+### Tests
+
+In `cluster::tests`: `a_stopped_runtime_does_not_judge_its_successor_a_twin`
+(a runtime stopped cleanly, its cluster kept alive, reads the successor's
+first write under its id: not a twin, and the successor stays unique;
+before, the stopped runtime took it for a twin).

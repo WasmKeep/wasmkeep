@@ -185,6 +185,17 @@ impl Cluster {
         let Some(ours) = self.membership.instance() else {
             return;
         };
+        // This runtime's lease task has ended (a clean stop's `released`
+        // write, or a lost lease): it writes and holds nothing under this
+        // id any more, so a heartbeat there is its successor's, which this
+        // runtime must not judge (issue #642). Its tasks can outlive its
+        // server for a while; a twin of a runtime still running is caught
+        // as before, and one met during the release by that write's
+        // condition. Not before the task ends: until then a real twin
+        // still counts.
+        if *self.lease_done.borrow() {
+            return;
+        }
         // Until this process's own heartbeat has reached the bucket, the
         // key may still hold a stopped predecessor's (the start check let
         // this one go on): not a twin.

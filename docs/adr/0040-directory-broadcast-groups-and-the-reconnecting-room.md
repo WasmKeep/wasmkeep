@@ -1469,7 +1469,13 @@ heartbeat) or its own read failed: waking the edge here meanwhile would
 end a move's gap with the edge on this node, and the move
 `taken_elsewhere`. The take runs on its own, so an upgrade that goes
 away (its client disconnected) neither cancels it nor leaves its answer
-behind: the next socket after it ends asks again. A home without room (ADR 0041, section 4), or backed off after a
+behind: the next socket after it ends asks again. The client waits for
+that take: up to its 10 s, bounded by the take, not by the deadline of
+an upgrade kept for a dead or stopping owner (`--failover-wait-secs`),
+and the same with that wait turned off. A client or a front whose
+connect timeout is shorter gives up first and reconnects; its next
+socket joins the same take, so the edge still ends at its home or, if
+the take fails, where a socket lands. A home without room (ADR 0041, section 4), or backed off after a
 failed take, is not asked; a take that fails suspects and backs it off. ADR 0041's reasons against a take
 at wake-up do not hold here: an edge exists before any socket reaches it
 (the room's `init` creates it before the directory names it), and a
@@ -1608,6 +1614,10 @@ bound:
   the actor with no holder until its next event, which wakes it at its
   home over the nodes then serving (or, if that event reaches the node
   the move left, there, and a later pass moves it home).
+- It counts each node id apart: an app whose nodes start under new ids
+  at least every ten minutes (each run a fresh id) keeps the pass
+  paused for as long as that goes on, since each stopped id counts for
+  its ten minutes. Give a node the same id across restarts.
 - It is judged by the date of that write on the writer's clock (within
   the allowed skew), not by when this node saw it stop, so a node that
   restarts meanwhile reaches the same answer.
