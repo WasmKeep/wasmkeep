@@ -100,9 +100,18 @@ What the database sees, per binding:
 - more than that, briefly, in the cases ADR 0032 (section 7) lists: a
   statement the node gave up on can keep running after its connection
   closed, and a node the cluster no longer counts (partitioned, frozen)
-  may still hold its connections.
+  may still hold its connections;
+- for a moment, one more per call the node gives up on, for MySQL and
+  MariaDB, and for PostgreSQL through PgBouncer: the slot of the
+  connection it closes stays `closing` while a second connection ends the
+  statement (`KILL QUERY` on a session of its own, logged in as the
+  binding's user; PgBouncer's cancel, sent while the first connection is
+  kept open), so the server can see both until the kill or the cancel is
+  answered. Each counts once against `pool`, but twice at the server.
 
-So set the server's own limit above nodes x `pool`, plus what your own
+So set the server's own limit above nodes x `pool` with a margin: a few
+connections per node for those kills and cancels (one per call that can
+time out at once), plus what your own
 tools need. The pool bounds what a node opens; it is not admission
 control at the server.
 
@@ -234,8 +243,18 @@ pool-total = 40   # connections for the whole cluster
   a process that stopped without closing them (frozen, or its machine
   lost), at most its last claim each, until the server drops them. So set
   the limit at the **total plus one node's ceiling** (more if several may
-  stop at once), and give PostgreSQL a keepalive (`tcp_keepalives_idle`,
-  `tcp_user_timeout`) so a dead peer's connections go.
+  stop at once), plus the margin for kills and cancels above, and give
+  PostgreSQL a keepalive (`tcp_keepalives_idle`, `tcp_user_timeout`) so a
+  dead peer's connections go.
+- **A node whose lease lapsed while its process runs** (cut off from the
+  bucket, not frozen) holds a bound of 0 at once, and the actors' calls
+  end with their events. A call of the front already in flight is not
+  cut: it ends within its own timeout (the node's largest call timeout,
+  30 s by default), and its connection closes then. Peers may take the
+  node's part once they have fenced it, about 15 s after its last lease
+  write, so for the rest of that call the database can see one more
+  connection per such front call. The limit's margin of one node's
+  ceiling covers it.
 - **Through PgBouncer** in transaction mode the total counts the node's
   connections to the pooler, to compare with its `max_client_conn`. For a
   **Redis cluster** the total covers the connections to every primary

@@ -1600,7 +1600,7 @@ async fn a_bound_of_0_answers_no_pool_share_and_opens_nothing() {
         "{page}"
     );
     // A confirmed claim: calls go through.
-    c.set_bound("main", Some(2));
+    c.set_bound("main", 2);
     c.call("c", far(), "main", select(), None).await.unwrap();
 }
 
@@ -1616,7 +1616,7 @@ async fn the_bound_holds_the_binding_and_a_lowering_closes_as_calls_end() {
         with_total(binding(4, &["c"]), 12),
         true,
     );
-    c.set_bound("main", Some(2));
+    c.set_bound("main", 2);
     let stall = |c: &Arc<AppConnectors>| {
         let c = Arc::clone(c);
         tokio::spawn(async move { c.call("c", far(), "main", select(), Some(10_000)).await })
@@ -1633,7 +1633,7 @@ async fn the_bound_holds_the_binding_and_a_lowering_closes_as_calls_end() {
     assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 2);
     assert_eq!(c.held("main"), 2);
     // Lowered under the calls: none is cut, none more opens.
-    c.set_bound("main", Some(1));
+    c.set_bound("main", 1);
     assert_eq!(c.bound("main"), Some(1));
     assert_eq!(c.held("main"), 2, "what is in use stays until it ends");
     for call in first {
@@ -1694,7 +1694,7 @@ async fn transactions_stay_inside_the_nodes_claim() {
         with_total(binding(8, &["c"]), 12),
         true,
     );
-    c.set_bound("main", Some(3));
+    c.set_bound("main", 3);
     let (one, ..) = c.lend("c", far(), "main", None).await.unwrap();
     let (two, ..) = c.lend("c", far(), "main", None).await.unwrap();
     let third = c.lend("c", far(), "main", Some(500)).await.err().unwrap();
@@ -1704,7 +1704,7 @@ async fn transactions_stay_inside_the_nodes_claim() {
     );
     // Calls outside transactions keep the bound's last connection.
     c.call("c", far(), "main", select(), None).await.unwrap();
-    c.set_bound("main", Some(1));
+    c.set_bound("main", 1);
     one.give_back(true);
     assert_eq!(
         c.held("main"),
@@ -1727,7 +1727,7 @@ async fn a_lapsed_lease_closes_the_pools_of_a_binding_with_a_total() {
         with_total(binding(4, &["c"]), 12),
         true,
     );
-    c.set_bound("main", Some(4));
+    c.set_bound("main", 4);
     c.call("c", far(), "main", select(), None).await.unwrap();
     assert_eq!(c.counts("main"), Some((1, 0, 0)));
     c.lease_lapsed();
@@ -1757,7 +1757,7 @@ async fn a_checkout_verifies_the_lease_first() {
     );
     let seen = Arc::clone(&valid);
     c.set_lease_check(Arc::new(move || seen.load(Ordering::SeqCst)));
-    c.set_bound("main", Some(4));
+    c.set_bound("main", 4);
     c.call("c", far(), "main", select(), None).await.unwrap();
     valid.store(false, Ordering::SeqCst);
     assert_eq!(
@@ -1784,8 +1784,40 @@ async fn a_total_added_by_a_deploy_holds_no_more_than_what_is_held() {
         with_total(binding(4, &["c"]), 8),
     )]));
     assert_eq!(c.bound("main"), Some(1), "what it held");
+    // The claims task raised it; the total stays across a deploy, and so
+    // does the bound.
+    assert!(c.set_bound("main", 4));
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        with_total(binding(4, &["c"]), 10),
+    )]));
+    assert_eq!(c.bound("main"), Some(4), "the claims task's bound stays");
     c.set_bindings(BTreeMap::from([("main".to_owned(), binding(4, &["c"]))]));
     assert_eq!(c.bound("main"), None);
+    // A bound the claims task computed before that deploy lands on nothing:
+    // the binding has no total any more.
+    assert!(!c.set_bound("main", 4));
+    assert_eq!(c.bound("main"), None);
+    c.lease_lapsed();
+    assert_eq!(c.bound("main"), None, "a lapse sets no bound on it either");
+    // Back with a total, by a deploy or after leaving the version: what it
+    // holds now (1 idle), never the bound it had before.
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        with_total(binding(4, &["c"]), 8),
+    )]));
+    assert_eq!(c.bound("main"), Some(1));
+    assert!(c.set_bound("main", 4));
+    c.set_bindings(BTreeMap::new());
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        with_total(binding(4, &["c"]), 8),
+    )]));
+    assert_eq!(
+        c.bound("main"),
+        Some(0),
+        "the pool was retired with the binding: it holds nothing"
+    );
 }
 
 #[tokio::test]

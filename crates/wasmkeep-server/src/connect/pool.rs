@@ -263,7 +263,7 @@ pub(crate) struct AppConnectors {
     managed: AtomicBool,
     /// Whether this node's lease is valid now, in a cluster: a checkout on
     /// a binding with a total verifies it first (ADR 0055, section 4).
-    lease: std::sync::OnceLock<LeaseCheck>,
+    lease: Arc<std::sync::OnceLock<LeaseCheck>>,
 }
 
 /// Whether this node's lease is valid now.
@@ -326,7 +326,7 @@ impl AppConnectors {
             endpoints: endpoints::for_url,
             state: Mutex::default(),
             managed: AtomicBool::new(false),
-            lease: std::sync::OnceLock::new(),
+            lease: Arc::default(),
         }
     }
 
@@ -360,7 +360,8 @@ impl AppConnectors {
     }
 
     /// How a checkout on a binding with a total learns whether this node's
-    /// lease is valid (a cluster's; set once, before the first call).
+    /// lease is valid (a cluster's; set once, and seen by the pools built
+    /// before it too).
     pub(crate) fn set_lease_check(&self, check: LeaseCheck) {
         let _ = self.lease.set(check);
     }
@@ -384,18 +385,29 @@ impl AppConnectors {
     }
 
     /// Sets this node's bound for `binding` (its confirmed claim, ADR
-    /// 0055), `None` for a binding without a total. A lower bound takes
-    /// effect at once: no connection is opened past it, the idle ones past
-    /// it are closed now, and the ones in use as their calls end.
-    pub(crate) fn set_bound(&self, binding: &str, bound: Option<u32>) {
+    /// 0055), if the deployed version still gives it a total: checked under
+    /// the lock a deploy swaps the bindings under, so a bound computed
+    /// before a deploy that dropped the total never lands on it. A lower
+    /// bound takes effect at once: no connection is opened past it, the
+    /// idle ones past it are closed now, and the ones in use as their calls
+    /// end. `false` if the binding has no total (nothing set).
+    pub(crate) fn set_bound(&self, binding: &str, bound: u32) -> bool {
         let mut state = lock(&self.state);
+        if !state
+            .bindings
+            .get(binding)
+            .is_some_and(|c| c.pool_total.is_some())
+        {
+            return false;
+        }
         let slots = Arc::clone(state.slots.entry(binding.to_owned()).or_default());
-        lock(&slots.state).bound = bound.map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+        lock(&slots.state).bound = Some(usize::try_from(bound).unwrap_or(usize::MAX));
         if let Some(pool) = state.pools.get(binding) {
             pool.trim();
         }
         drop(state);
         slots.changed.notify_waiters();
+        true
     }
 
     /// This node's bound for `binding`, if it has a total.
@@ -440,7 +452,7 @@ impl AppConnectors {
     /// valid.
     pub(crate) fn lease_lapsed(&self) {
         for total in self.totals() {
-            self.set_bound(&total.binding, Some(0));
+            self.set_bound(&total.binding, 0);
         }
     }
 
@@ -475,8 +487,25 @@ impl AppConnectors {
                 Some(total) if !managed => {
                     Some(usize::try_from(total.min(ceiling)).unwrap_or(usize::MAX))
                 }
-                Some(_) => Some(s.bound.unwrap_or(s.open)),
+                // Still a total: the claims task's bound stays.
+                Some(_)
+                    if state
+                        .bindings
+                        .get(binding)
+                        .is_some_and(|old| old.pool_total.is_some()) =>
+                {
+                    Some(s.bound.unwrap_or(s.open))
+                }
+                // A total new to it (added, or back after the binding lost
+                // it or left the version): what it holds now, never more.
+                Some(_) => Some(s.open),
             };
+        }
+        // A binding gone from the version keeps no bound for a later one.
+        for (binding, s) in &state.slots {
+            if !bindings.contains_key(binding) {
+                lock(&s.state).bound = None;
+            }
         }
         state.bindings = bindings;
         let gone: Vec<String> = state
@@ -519,6 +548,14 @@ impl AppConnectors {
         let mut state = lock(&self.state);
         for (_, pool) in state.pools.drain() {
             pool.retire();
+        }
+        // A binding with a total holds nothing more: no claim to keep.
+        for (binding, c) in &state.bindings {
+            if c.pool_total.is_some()
+                && let Some(s) = state.slots.get(binding)
+            {
+                lock(&s.state).bound = Some(0);
+            }
         }
     }
 
@@ -614,7 +651,7 @@ impl AppConnectors {
             self.policy.max_call + Duration::from_secs(1),
             Arc::clone(&self.policy.sockets),
             slots,
-            self.lease.get().cloned(),
+            Arc::clone(&self.lease),
         );
         if let Some(old) = state.pools.insert(binding.to_owned(), Arc::clone(&pool)) {
             old.retire();
@@ -1918,7 +1955,7 @@ pub(super) struct Pool {
     /// The binding's count, shared with its other generations.
     slots: Arc<Slots>,
     /// Whether this node's lease is valid now, in a cluster.
-    lease: Option<LeaseCheck>,
+    lease: Arc<std::sync::OnceLock<LeaseCheck>>,
     retired: AtomicBool,
     /// Connections that may be lent to transactions at once: `size - 1`,
     /// or 1 for a pool of 1 ([`Lent`]).
@@ -2007,7 +2044,7 @@ impl Pool {
         server_timeout: Duration,
         sockets: Arc<tokio::sync::Semaphore>,
         slots: Arc<Slots>,
-        lease: Option<LeaseCheck>,
+        lease: Arc<std::sync::OnceLock<LeaseCheck>>,
     ) -> Arc<Self> {
         let (shown_app, shown_binding) = (Arc::clone(&app), binding.to_owned());
         let breaker = Breaker::new(Box::new(move |phase: Phase| {
@@ -2055,7 +2092,7 @@ impl Pool {
             None => self.size,
             // A lease that is not valid holds nothing, before its lapse is
             // even noticed (ADR 0055, section 4).
-            Some(_) if self.lease.as_ref().is_some_and(|valid| !valid()) => 0,
+            Some(_) if self.lease.get().is_some_and(|valid| !valid()) => 0,
             Some(b) => b.min(self.size),
         }
     }

@@ -22,6 +22,11 @@ use super::*;
 use crate::connect::AppConnectors;
 use crate::connect::pool::Total;
 
+/// How soon the claims are looked at again while this node's lease is not
+/// valid: a node that starts, or comes back from a lapse, asks from 0 as
+/// soon as its lease is.
+const NOT_VALID_RETRY: Duration = Duration::from_millis(200);
+
 /// One binding's raise bookkeeping on this node.
 #[derive(Debug, Default)]
 struct Track {
@@ -45,18 +50,26 @@ pub(crate) async fn claims_loop(
     connectors: std::sync::Weak<AppConnectors>,
 ) {
     let mut tracks: BTreeMap<String, Track> = BTreeMap::new();
+    // The first step at once: a node that starts asks from a claim of 0
+    // without waiting a period (ADR 0055, section 4).
     loop {
-        let Some(every) = cluster.upgrade().map(|c| c.heartbeat_period()) else {
-            return;
+        let every = {
+            let (Some(c), Some(connectors)) = (cluster.upgrade(), connectors.upgrade()) else {
+                return;
+            };
+            if c.stopping() {
+                return;
+            }
+            c.claims_step(&connectors, &mut tracks).await;
+            // Until the lease is valid (the first write, or after a lapse)
+            // there is no claim to ask: looked at again soon.
+            if c.node_lease_valid() {
+                c.heartbeat_period()
+            } else {
+                c.heartbeat_period().min(NOT_VALID_RETRY)
+            }
         };
         tokio::time::sleep(every).await;
-        let (Some(c), Some(connectors)) = (cluster.upgrade(), connectors.upgrade()) else {
-            return;
-        };
-        if c.stopping() {
-            return;
-        }
-        c.claims_step(&connectors, &mut tracks).await;
     }
 }
 
@@ -119,7 +132,7 @@ impl Cluster {
             };
             // Lowered at once; written once no more is held.
             if part < bound || !valid {
-                connectors.set_bound(&binding, Some(part.min(bound)));
+                connectors.set_bound(&binding, part.min(bound));
             }
             let bound = part.min(bound);
             if part > bound {
@@ -182,8 +195,10 @@ impl Cluster {
         let rank = |nodes: &[String]| nodes.iter().position(|n| *n == self.node_id).unwrap_or(0);
         for r in raises {
             let binding = r.total.binding.clone();
+            // Its wait of ten periods is not started again by a refusal:
+            // the next ask comes after one period plus one per rank
+            // (section 4), whatever the bound it is raised from.
             let track = tracks.entry(binding.clone()).or_default();
-            track.above = 0;
             // 3. The claims that count, this node's raised one among them.
             let shown = mine.is_some_and(|n| {
                 n.pool_claims
@@ -214,7 +229,7 @@ impl Cluster {
             let outcome = match &verdict {
                 Some(Verdict::Confirmed { sum }) if self.node_lease_valid() => {
                     crate::metrics::connect_pool_claims_sum(&app, &binding, *sum);
-                    connectors.set_bound(&binding, Some(r.asked));
+                    connectors.set_bound(&binding, r.asked);
                     claims.insert(binding.clone(), r.asked.max(connectors.held(&binding)));
                     crate::metrics::connect_pool_claim(&app, &binding, "confirmed", r.asked);
                     tracing::info!(binding = %binding, claim = r.asked, "pool total: raise confirmed");

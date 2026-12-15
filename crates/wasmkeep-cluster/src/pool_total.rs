@@ -36,10 +36,6 @@ pub const CLAIM_PREFIX: &str = "pool:";
 /// The largest total a binding may state.
 pub const MAX_TOTAL: u32 = 4096;
 
-/// The most bindings with a total a version may have, so a lease carries
-/// at most this many claim words.
-pub const MAX_BINDINGS: usize = 8;
-
 /// Heartbeat periods a node's part must stay above its claim before it
 /// asks for the raise, from a claim above 0 ([ADR 0055], section 4): long
 /// enough that a node restarting comes back and finds its part untaken.
