@@ -2264,13 +2264,19 @@ impl Cluster {
     /// that cannot take the actor at this moment (a restore or an
     /// acquisition under way, a signature made before it started), so the
     /// take is signed and sent again after [`TAKE_RETRY_PAUSE`] while
-    /// `retry_for` lasts, then answered [`TakeAnswer::Unavailable`]. Every
-    /// try ends within the take's [`TAKE_TIMEOUT`] from the first; one sent
-    /// after a `503` that is not answered in time is `Unavailable` too, so
-    /// a node that asked for a retry is never suspected for it. Decided on
-    /// the status alone, so a receiver of any version is retried alike. A
-    /// take is safe to send again: a node that took the actor answers
-    /// `held`.
+    /// `retry_for` lasts, then answered [`TakeAnswer::Unavailable`]. A take
+    /// the node refused at the TLS handshake (it does not see this node's
+    /// heartbeat live yet, as just after either restarted), or that a new
+    /// connection gave back unsent, is retried the same way: the node never
+    /// read it, so it is not ready, not failed (ADR 0040, section 14,
+    /// amendment of 2026-12-15). Every try ends within the take's
+    /// [`TAKE_TIMEOUT`] from the first; one sent after such a refusal that
+    /// is not answered in time is `Unavailable` too, so a node that asked
+    /// for a retry or refused the handshake is never suspected for it. A
+    /// `503` is decided on the status alone, so a receiver of any version
+    /// is retried alike. A take is safe to send again: a node that took
+    /// the actor answers `held`, and each try is signed anew and checked
+    /// in full by the node.
     pub(crate) async fn take_within(
         &self,
         peer: &str,
@@ -2294,19 +2300,19 @@ impl Cluster {
                         || deadline.saturating_duration_since(now)
                             < TAKE_RETRY_PAUSE + Duration::from_secs(1)
                     {
-                        tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %peer, tries, %why, "take: the node asked to retry for the take's whole time");
+                        tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %peer, tries, %why, "take: the node asked to retry, or refused the handshake, for the take's whole time");
                         return TakeAnswer::Unavailable(why);
                     }
                     last = why;
                     tokio::time::sleep(TAKE_RETRY_PAUSE).await;
                 }
                 Ok(TakeAnswer::Failed(why)) if tries > 0 => {
-                    tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %peer, tries, %why, "take: a try after the node asked to retry failed");
+                    tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %peer, tries, %why, "take: a try after the node asked to retry or refused the handshake failed");
                     return TakeAnswer::Unavailable(format!("{last}; then {why}"));
                 }
                 Ok(answer) => {
                     if tries > 0 {
-                        tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %peer, tries, ?answer, "take: answered after the node asked to retry");
+                        tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %peer, tries, ?answer, "take: answered after the node asked to retry or refused the handshake");
                     }
                     return answer;
                 }
@@ -2314,7 +2320,8 @@ impl Cluster {
         }
     }
 
-    /// One take call, answered within `left`; `Err` with why for a `503`.
+    /// One take call, answered within `left`; `Err` with why for a `503`
+    /// or a take the node never read (a refused handshake).
     async fn take_once(
         &self,
         peer: &str,
@@ -2336,21 +2343,22 @@ impl Cluster {
         // A move is in no trace (it carries nothing); a take asked inside
         // a request's is its hop.
         let mut hop = crate::traces::hop("take", &self.node_id, peer, &mut req);
-        let response = match tokio::time::timeout(left, async {
-            self.call_once(peer, address, &[], req)
-                .await
-                .map_err(|e| e.message(peer))
-        })
-        .await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(e)) => return Ok(TakeAnswer::Failed(e)),
-            Err(_) => {
-                return Ok(TakeAnswer::Failed(format!(
-                    "node {peer} did not answer in time"
-                )));
-            }
-        };
+        let response =
+            match tokio::time::timeout(left, self.call_once(peer, address, &[], req)).await {
+                Ok(Ok(response)) => response,
+                // Never read by the node (it refused this node's certificate,
+                // or the new connection gave the take back unsent): not ready,
+                // not failed. Sent again as after a `503` (issue #655).
+                Ok(Err(CallFailure::HandshakeRefused)) => {
+                    return Err(CallFailure::HandshakeRefused.message(peer));
+                }
+                Ok(Err(e)) => return Ok(TakeAnswer::Failed(e.message(peer))),
+                Err(_) => {
+                    return Ok(TakeAnswer::Failed(format!(
+                        "node {peer} did not answer in time"
+                    )));
+                }
+            };
         hop.answered(Some(response.status()));
         Ok(match response.status() {
             StatusCode::OK => TakeAnswer::Held,

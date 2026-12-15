@@ -216,9 +216,10 @@ impl ActorService {
                                 inner.rebalance.target_failed(&home, instance, horizon);
                                 cluster.suspect(&home);
                             }
-                            // Alive, asking for a retry: the next cold
-                            // edges do not wait on it, but it is not
-                            // suspected.
+                            // Alive, asking for a retry or refusing this
+                            // node's handshake for the take's retries: the
+                            // next cold edges do not wait on it, but it is
+                            // not suspected.
                             crate::cluster::TakeAnswer::Unavailable(_) => {
                                 inner.rebalance.target_failed(&home, instance, horizon);
                             }

@@ -95,8 +95,9 @@ pub(super) enum MoveEnd {
     Busy,
     /// Not done because the target refused the take or did not answer.
     Refused,
-    /// Not done because the target answered `503` for the take's retries:
-    /// alive, asking for a retry. Backed off, not suspected.
+    /// Not done because the target answered `503`, or refused this node's
+    /// handshake, for the take's retries: alive, not ready. Backed off,
+    /// not suspected.
     Unavailable,
 }
 
@@ -666,7 +667,17 @@ pub(super) async fn move_parked(
     let closed = u64::try_from(closed).unwrap_or(u64::MAX);
     let answer = cluster.take(target, address).await;
     end_move();
-    let end = match answer {
+    (parked_end(cluster, target, address, answer), closed)
+}
+
+/// How a parked room's move to `target` ended, from the take's answer.
+pub(super) fn parked_end(
+    cluster: &Cluster,
+    target: &str,
+    address: &ActorAddress,
+    answer: TakeAnswer,
+) -> MoveEnd {
+    match answer {
         TakeAnswer::Held => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, "moved (parked)");
             MoveEnd::Moved
@@ -682,8 +693,7 @@ pub(super) async fn move_parked(
         TakeAnswer::HeldBy(_) => MoveEnd::Busy,
         TakeAnswer::Unavailable(_) => MoveEnd::Unavailable,
         TakeAnswer::NoSuchActor | TakeAnswer::Failed(_) => MoveEnd::Refused,
-    };
-    (end, closed)
+    }
 }
 
 /// What a look at a room left with sockets after its parked record's

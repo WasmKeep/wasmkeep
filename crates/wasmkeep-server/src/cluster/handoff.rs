@@ -28,25 +28,31 @@ pub(crate) enum TakeAnswer {
     /// No such actor (never created, or a class the node does not serve).
     NoSuchActor,
     /// Refused (another tenant), any other answer, or the call failed: no
-    /// answer in time, no connection.
+    /// answer in time, no connection, the node no longer trusted. Not a
+    /// handshake the node refused: see [`Self::Unavailable`].
     Failed(String),
     /// The node answered `503` (draining, secrets blocked, an acquisition
-    /// or a restore that cannot finish now, a signature to make again) to
-    /// every try for [`TAKE_RETRY_FOR`]: it is alive and asks for a retry,
-    /// so it is not suspected; the rebalance and cold sockets back it off
-    /// (ADR 0040, section 14, amendment of 2026-11-28).
+    /// or a restore that cannot finish now, a signature to make again), or
+    /// refused this node's certificate at the handshake (it does not see
+    /// this node's heartbeat live yet) so never read the take, to every
+    /// try for [`TAKE_RETRY_FOR`]: it is alive and not ready, so it is not
+    /// suspected; the rebalance and cold sockets back it off (ADR 0040,
+    /// section 14, amendments of 2026-11-28 and 2026-12-15).
     Unavailable(String),
 }
 
 /// How long a take may take (a restore can take a few seconds), its tries
-/// after a `503` included.
+/// after a `503` or a refused handshake included.
 pub(super) const TAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// The pause before a take answered `503` is sent again.
+/// The pause before a take answered `503`, or refused at the handshake, is
+/// sent again.
 pub(super) const TAKE_RETRY_PAUSE: Duration = Duration::from_millis(250);
-/// How long a take answered `503` is sent again: a moment's refusal (a
-/// restore queued, a signature made before the start) passes within it,
-/// and a node that refuses for longer (draining, secrets blocked) costs
-/// its callers two seconds, not the take's ten.
+/// How long a take answered `503`, or refused at the handshake, is sent
+/// again: a moment's refusal (a restore queued, a signature made before
+/// the start, a heartbeat of this node's not yet read by a node that just
+/// restarted) passes within it, and a node that refuses for longer
+/// (draining, secrets blocked) costs its callers two seconds, not the
+/// take's ten.
 pub(super) const TAKE_RETRY_FOR: Duration = Duration::from_secs(2);
 
 /// The body of a take call.

@@ -163,6 +163,17 @@ The text under a version's heading is its GitHub release text
   `timeout`. A MySQL connection that breaks at a statement's prepare (an
   idle session the server had closed) now answers `unavailable`, safe to
   retry, instead of `unknown-outcome`: nothing of the statement ran.
+- **A take refused at the TLS handshake is sent again, not failed**
+  (#655, ADR 0040, section 14, amendment of 2026-12-15). Just after a
+  node restarted, its peer could refuse a move's take at the handshake
+  (it did not yet see the mover's heartbeat live), and the move failed:
+  the target was suspected and left out for a heartbeat horizon or more.
+  Such a take was never read, so it is now signed and sent again as a
+  take answered `503` is, every 250 ms for 2 s; refused throughout, the
+  move ends `busy` and the target is backed off without being
+  suspected. A socket's cold take is retried the same way. Other
+  failures (no connection, no answer in time, a target no longer
+  trusted, a `403`, `404` or `409`) are unchanged.
 - **NATS: a responder's own `503` is no longer `no-responders`** (#619).
   Only the server's own status (`NATS/1.0 503`, no description, no body,
   no header but `Nats-Subject`) reads as nobody listening, which both

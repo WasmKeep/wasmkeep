@@ -550,7 +550,6 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
         let (address, target) = (h.address.clone(), m.target.to_owned());
         tokio::spawn(async move {
             let (end, closed) = move_home(&inner, &cluster, &awaiting, &address, &target).await;
-            let horizon = Duration::from_millis(cluster.heartbeat_horizon());
             {
                 let mut pass = inner.rebalance.pass();
                 pass.in_flight.remove(&address);
@@ -572,27 +571,40 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
                     MoveEnd::Refused => {}
                 }
             }
-            match end {
-                MoveEnd::Moved => inner.rebalance.target_took(&target),
-                MoveEnd::Refused => {
-                    inner
-                        .rebalance
-                        .target_failed(&target, cluster.peer_instance(&target), horizon);
-                    cluster.suspect(&target);
-                }
-                // Alive, asking for a retry for the take's retries: backed
-                // off, so the next edges do not wait on it too, but not
-                // suspected (routing goes on sending it requests).
-                MoveEnd::Unavailable => {
-                    inner
-                        .rebalance
-                        .target_failed(&target, cluster.peer_instance(&target), horizon);
-                }
-                MoveEnd::Elsewhere | MoveEnd::Busy => {}
-            }
+            judge_target(&inner, &cluster, &target, end);
             // Closed loop: the next move starts when one ends.
             kick(&inner, &cluster, &awaiting);
         });
+    }
+}
+
+/// What a move's end says of its target: one that took the actor has its
+/// failures forgotten; one that refused the take or did not answer is
+/// backed off for a heartbeat horizon and suspected; one alive that asked
+/// for a retry for the take's retries (a `503`, or a refused handshake) is
+/// backed off, so the next edges do not wait on it too, but not suspected
+/// (routing goes on sending it requests).
+pub(super) fn judge_target(
+    inner: &Arc<ServiceInner>,
+    cluster: &Arc<Cluster>,
+    target: &str,
+    end: MoveEnd,
+) {
+    let horizon = Duration::from_millis(cluster.heartbeat_horizon());
+    match end {
+        MoveEnd::Moved => inner.rebalance.target_took(target),
+        MoveEnd::Refused => {
+            inner
+                .rebalance
+                .target_failed(target, cluster.peer_instance(target), horizon);
+            cluster.suspect(target);
+        }
+        MoveEnd::Unavailable => {
+            inner
+                .rebalance
+                .target_failed(target, cluster.peer_instance(target), horizon);
+        }
+        MoveEnd::Elsewhere | MoveEnd::Busy => {}
     }
 }
 

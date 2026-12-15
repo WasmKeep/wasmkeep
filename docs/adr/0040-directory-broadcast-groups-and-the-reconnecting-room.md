@@ -1413,7 +1413,21 @@ ends:
   asked again at once. A take answered
   `503` is not a failure (amendment of 2026-11-28): it is sent again for
   2 s, and one answered `503` throughout backs the target off the same way
-  without suspecting it (counted `busy`).
+  without suspecting it (counted `busy`). Nor is a take refused at the
+  TLS handshake (amendment of 2026-12-15): the target refused the
+  mover's certificate (it does not see the mover's heartbeat live yet,
+  as just after either restarted), or the new connection handed the
+  take back unsent, so the target never read it. It means "not ready",
+  and is sent again, newly signed, under the `503` rule above; refused
+  throughout, the take is `unavailable` (counted `busy`, the target
+  backed off for a heartbeat horizon, not suspected). The cold take of a
+  socket follows the same rule. Nothing else changes: a connection that
+  cannot be opened, no answer in time, a target no longer trusted, and
+  a `403`, `404` or `409` are answered as before. No check is weakened:
+  the target verifies the certificate, the heartbeat and the signature
+  on every try, and a take is sent again only when the target never
+  read it (a take is idempotent: a node that holds the actor answers
+  `held`).
 
 What a move closed is charged to the period's budget, not what it was
 expected to close.

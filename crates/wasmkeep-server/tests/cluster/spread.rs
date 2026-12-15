@@ -2273,7 +2273,8 @@ const CROWDED_DRAIN_WRITES: usize = 300;
 /// Once a serves, its edges go home with no take refused or failed (no
 /// target backed off or suspected), none woken on a third node in a
 /// move's gap (no move ends `taken_elsewhere`), no move ended `busy` and
-/// no take answered `503` (so none sent again), every client connected
+/// no take answered `503` (a take sent again after a handshake a refused
+/// is counted in neither, unless refused throughout), every client connected
 /// again and closed with 1012 at most twice (the drain, the move home).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rejoined_home_takes_its_crowded_edges_at_the_first_try() {
@@ -2346,9 +2347,12 @@ async fn a_rejoined_home_takes_its_crowded_edges_at_the_first_try() {
         (0, 0, 0),
         "moves failed, moves taken elsewhere, cold takes failed"
     );
-    // At the first try: no move ended busy (an actor busy on its node, or
-    // a target that asked for a retry for the take's whole time), and a
-    // answered no take `503`, which its sender would have sent again.
+    // No move ended busy (an actor busy on its node, or a target that
+    // asked for a retry or refused the handshake for the take's whole
+    // time), and a answered no take `503`, which its sender would have
+    // sent again. A take a refused at the handshake (it did not yet see
+    // its sender's heartbeat live) is sent again too, and counted in
+    // neither unless refused throughout.
     assert_eq!(
         (metric(BUSY) - busy, back.service.takes_refused_for_tests()),
         (0, 0),
