@@ -97,11 +97,13 @@ The text under a version's heading is its GitHub release text
   SDKs mark safe to retry. A responder that answers a `503` itself, with
   a description or a header of its own, may have acted on the request:
   it is now `unknown-outcome`.
-- **`wasmkeep_connect_rollbacks_total` counts every rollback** (#638):
-  `commit_refused` for a `COMMIT` the server refused (and rolled back),
+- **`wasmkeep_connect_rollbacks_total` counts a refused `COMMIT` and a broken
+  transaction** (#638): `commit_refused` for a `COMMIT` that rolled back (the
+  server refused it, or an earlier error had aborted the transaction),
   `broken` for a transaction ended by a call that broke, timed out or
   passed a cap. A later call on a transaction whose `COMMIT` was refused
-  says so.
+  says so. A call cut by its event's wall clock still leaves its
+  transaction uncounted.
 - **Redis: a control reply is charged its framing** (#626). A reply the
   node reads for itself (a sentinel's answer, `ROLE`, a cluster's
   topology, a handshake's, a block's `MULTI` and `QUEUED`) could make it

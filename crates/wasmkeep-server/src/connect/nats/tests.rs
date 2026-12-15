@@ -827,7 +827,7 @@ async fn a_responders_own_503_is_not_no_responders() {
 fn only_the_servers_own_503_reads_as_no_responders() {
     let reads = |block: &str, payload: &[u8]| {
         let (status, headers) = parse_headers(block.as_bytes(), 16).unwrap();
-        servers_no_responders(status, block.as_bytes(), &headers, "svc.a", payload)
+        servers_no_responders(status, block.as_bytes(), &headers, payload)
     };
     // As `nats-server` writes it, and as servers before `Nats-Subject`.
     assert!(reads("NATS/1.0 503\r\nNats-Subject: svc.a\r\n\r\n", b""));
@@ -840,7 +840,9 @@ fn only_the_servers_own_503_reads_as_no_responders() {
         "NATS/1.0 503\r\nNats-Subject: svc.a\r\nX-Done: 1\r\n\r\n",
         b""
     ));
-    assert!(!reads("NATS/1.0 503\r\nNats-Subject: svc.b\r\n\r\n", b""));
+    // Mapped by the account: the subject the server names is not the
+    // request's.
+    assert!(reads("NATS/1.0 503\r\nNats-Subject: svc.b\r\n\r\n", b""));
     assert!(!reads("NATS/1.0 408\r\n\r\n", b""));
     assert!(!reads("NATS/1.0 503\r\n\r\n", b"x"));
 }

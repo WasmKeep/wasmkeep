@@ -664,8 +664,8 @@ after a [failover](#failover)), the [breaker](#when-the-server-is-down)'s
 state and trips, and for [transactions](#transactions-across-calls)
 `wasmkeep_connect_lent_connections`, `wasmkeep_connect_begin_wait_seconds`
 and `wasmkeep_connect_rollbacks_total{reason}` (`rollback`, `timeout`,
-`event_end`, `dropped`, `commit_refused` for a `COMMIT` the server
-refused, `broken` for a call on it that broke, timed out or passed a
+`event_end`, `dropped`, `commit_refused` for a `COMMIT` that rolled back
+(refused, or after an earlier error), `broken` for a call on it that broke, timed out or passed a
 cap). An authentication failure is logged
 once per change of cause, naming the binding and the cause, not the host.
 A trace's `connect` span carries the binding, the kind and the outcome,

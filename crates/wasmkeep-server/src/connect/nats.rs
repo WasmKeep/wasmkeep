@@ -836,7 +836,7 @@ impl Conn {
         if kept > caps.1 {
             return Err(ReadError::TooLarge);
         }
-        if servers_no_responders(status, &block, &headers, subject, &payload) {
+        if servers_no_responders(status, &block, &headers, &payload) {
             return Ok((Err(Failure::NoResponders), reusable));
         }
         if jetstream {
@@ -866,15 +866,15 @@ impl Conn {
 
 /// Whether a reply is the server's own "no responders", as `nats-server`
 /// writes it: `NATS/1.0 503` with no description, no body, and no header
-/// but `Nats-Subject` naming the request's subject (older servers send
-/// none). A responder that answers a `503` itself, after acting on the
+/// but `Nats-Subject` (older servers send none). Its value is not compared
+/// with the request's subject: an account's subject mapping rewrites it
+/// first. A responder that answers a `503` itself, after acting on the
 /// request, sends a description or a header of its own: its request may
 /// have run, and is not safe to retry.
 pub(super) fn servers_no_responders(
     status: Option<u16>,
     block: &[u8],
     headers: &[Header],
-    subject: &str,
     payload: &[u8],
 ) -> bool {
     let first = block
@@ -888,7 +888,7 @@ pub(super) fn servers_no_responders(
         && headers.len() <= 1
         && headers
             .iter()
-            .all(|h| h.name.eq_ignore_ascii_case("Nats-Subject") && h.value == subject)
+            .all(|h| h.name.eq_ignore_ascii_case("Nats-Subject"))
 }
 
 /// The text a stream's refusal of a publish carries to the guest, by its
