@@ -1086,6 +1086,7 @@ fn connection(kind: &str, classes: &[&str]) -> Connection {
         pooler: None,
         mode: None,
         transaction_timeout_ms: None,
+        pool_total: None,
         max_bytes: MAX_BYTES,
         classes: classes.iter().map(|c| (*c).to_owned()).collect(),
     }
@@ -1930,6 +1931,141 @@ async fn connection_keys_are_gated_on_the_floor_at_0_15() {
     assert!(e.contains("floor") && e.contains("finalize"), "{e}");
     floor_at(fifteen).await;
     app.check_readers(&m).await.unwrap();
+}
+
+/// ADR 0055, section 1: `pool-total=<n>` is the line's last token, only
+/// when set; a line without it keeps its bytes. A node of 0.15 knows no
+/// such token and refuses the manifest whole, which is why a version with
+/// one is gated (`upgrade::CONNECTION_TOTAL`).
+#[test]
+fn a_connection_line_with_a_total_an_older_reader_does_not_know_is_refused() {
+    let head = "wasmkeep-manifest 10\nclass chat 11\nclass feed 12\n";
+    let plain = format!("{head}connection main postgres 5 10000 8388608 chat\n");
+    let parsed = Manifest::parse(&plain).unwrap();
+    assert!(!parsed.connections["main"].has_total());
+    assert_eq!(parsed.format(), plain);
+    for (line, total) in [
+        (
+            "connection main postgres 5 10000 8388608 chat pool-total=40",
+            40,
+        ),
+        (
+            "connection main postgres 2 10000 8388608 chat,feed pool-total=2",
+            2,
+        ),
+        (
+            "connection main postgres 5 10000 8388608 chat read-only pooler=transaction \
+             pool-total=12",
+            12,
+        ),
+        (
+            "connection cache redis 4 10000 8388608 chat mode=cluster pool-total=4",
+            4,
+        ),
+    ] {
+        let text = format!("{head}{line}\n");
+        let parsed = Manifest::parse(&text).unwrap_or_else(|| panic!("{line}"));
+        let c = parsed.connections.values().next().unwrap();
+        assert_eq!(c.pool_total, Some(total), "{line}");
+        assert!(c.has_total());
+        assert_eq!(parsed.format(), text, "{line}");
+    }
+    for bad in [
+        // Not last, twice, not canonical, out of range, below the pool,
+        // below 2 for a shared binding.
+        "connection main postgres 5 10000 8388608 chat pool-total=40 read-only",
+        "connection main postgres 5 10000 8388608 chat pool-total=40 pool-total=40",
+        "connection main postgres 5 10000 8388608 chat pool-total=040",
+        "connection main postgres 5 10000 8388608 chat pool-total=0",
+        "connection main postgres 5 10000 8388608 chat pool-total=4097",
+        "connection main postgres 5 10000 8388608 chat pool-total=4",
+        "connection main postgres 2 10000 8388608 chat,feed pool-total=1",
+        "connection main postgres 5 10000 8388608 chat pool-total=",
+        "connection main postgres 5 10000 8388608 chat pooltotal=8",
+    ] {
+        assert_eq!(Manifest::parse(&format!("{head}{bad}\n")), None, "{bad}");
+    }
+}
+
+/// ADR 0055, section 10: a version with `pool-total` is refused beside a
+/// node of 0.15 (which refuses the manifest whole and keeps no claim) and
+/// before the finalize at 0.16; the same binding without it is not held
+/// back.
+#[tokio::test]
+async fn a_pool_total_is_gated_on_the_floor_at_0_16() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let (fifteen, sixteen) = (
+        Minor {
+            major: 0,
+            minor: 15,
+        },
+        Minor {
+            major: 0,
+            minor: 16,
+        },
+    );
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let floor_at = |m: Minor| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .put(
+                    &"formats/default/shop/floor".into(),
+                    floor::encode(m).into(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    floor_at(fifteen).await;
+    let old_words = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
+                     connect connect-redis";
+    let new_words = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
+                     connect connect-redis pool-total";
+    heartbeat_of(&store, "old", "0.15.1", old_words).await;
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
+        .as_version(sixteen)
+        .with_connections_built(true);
+    let mut plain = two_classes();
+    plain
+        .connections
+        .insert("main".into(), connection("postgres", &["counter"]));
+    app.check_readers(&plain).await.unwrap();
+    let mut m = two_classes();
+    m.connections.insert(
+        "main".into(),
+        Connection {
+            pool_total: Some(12),
+            ..connection("postgres", &["counter"])
+        },
+    );
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("connection main")
+            && e.contains("old (0.15.1)")
+            && e.contains("connection total"),
+        "{e}"
+    );
+    // Every node of 0.16, the floor still 0.15: the finalize is named.
+    heartbeat_of(&store, "old", "0.16.0", new_words).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
+    floor_at(sixteen).await;
+    app.check_readers(&m).await.unwrap();
+    // ADR 0055, section 8: a total below what the live nodes need.
+    heartbeat_of(&store, "b", "0.16.0", new_words).await;
+    heartbeat_of(&store, "c", "0.16.0", new_words).await;
+    let mut small = two_classes();
+    small.connections.insert(
+        "main".into(),
+        Connection {
+            pool: 2,
+            pool_total: Some(2),
+            ..connection("postgres", &["counter"])
+        },
+    );
+    let e = app.check_readers(&small).await.unwrap_err().to_string();
+    assert!(e.contains("below 1 x the 3 live nodes"), "{e}");
 }
 
 /// A real component importing `wasmkeep:connect/redis` is read as such.

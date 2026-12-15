@@ -818,7 +818,27 @@ pub(crate) struct Metrics {
     /// Transactions rolled back, by binding and `reason`
     /// ([`CONNECT_ROLLBACK_REASONS`]).
     pub(crate) connect_rollbacks: Family<AtomicU64>,
+    /// A binding's `pool-total` in the version this node runs (ADR 0055).
+    pub(crate) connect_pool_total: Family<std::sync::atomic::AtomicI64>,
+    /// This node's claim for a binding with a total, by `state`
+    /// ([`CONNECT_CLAIM_STATES`]).
+    pub(crate) connect_pool_claim: Family<std::sync::atomic::AtomicI64>,
+    /// The sum of the claims that count, as of this node's last listing.
+    pub(crate) connect_pool_claims_sum: Family<std::sync::atomic::AtomicI64>,
+    /// Raises asked, by `outcome` ([`CONNECT_RAISE_OUTCOMES`]).
+    pub(crate) connect_pool_raises: Family<AtomicU64>,
+    /// Calls answered `unavailable("no pool share")`.
+    pub(crate) connect_no_share: Family<AtomicU64>,
 }
+
+/// The `state` of `wasmkeep_connect_pool_claim` (ADR 0055, section 11):
+/// the node's bound, a raise written and not yet confirmed, and what the
+/// split gives it.
+pub(crate) const CONNECT_CLAIM_STATES: [&str; 3] = ["confirmed", "asked", "part"];
+
+/// The `outcome` of `wasmkeep_connect_pool_raises_total`: the sum fit, it
+/// did not, or a lease that counts shows no claim.
+pub(crate) const CONNECT_RAISE_OUTCOMES: [&str; 3] = ["confirmed", "refused", "unknown"];
 
 /// The `error` of `wasmkeep_connect_errors_total`: the failure's kind,
 /// never its text.
@@ -936,6 +956,46 @@ pub(crate) fn connect_lent(app: &str, binding: &str, delta: i64) {
         .connect_lent_connections
         .get_in(app, &[("binding", binding)])
         .fetch_add(delta, Ordering::Relaxed);
+}
+
+/// A binding's total (ADR 0055) on this node.
+pub(crate) fn connect_pool_total(app: &str, binding: &str, total: u32) {
+    METRICS
+        .connect_pool_total
+        .get_in(app, &[("binding", binding)])
+        .store(i64::from(total), Ordering::Relaxed);
+}
+
+/// This node's claim for `binding` in `state` ([`CONNECT_CLAIM_STATES`]).
+pub(crate) fn connect_pool_claim(app: &str, binding: &str, state: &str, claim: u32) {
+    debug_assert!(CONNECT_CLAIM_STATES.contains(&state), "{state}");
+    METRICS
+        .connect_pool_claim
+        .get_in(app, &[("binding", binding), ("state", state)])
+        .store(i64::from(claim), Ordering::Relaxed);
+}
+
+/// The sum of the claims that count for `binding`, as last listed.
+pub(crate) fn connect_pool_claims_sum(app: &str, binding: &str, sum: u64) {
+    METRICS
+        .connect_pool_claims_sum
+        .get_in(app, &[("binding", binding)])
+        .store(i64::try_from(sum).unwrap_or(i64::MAX), Ordering::Relaxed);
+}
+
+/// A raise of `binding` ended with `outcome` ([`CONNECT_RAISE_OUTCOMES`]).
+pub(crate) fn connect_pool_raise(app: &str, binding: &str, outcome: &str) {
+    debug_assert!(CONNECT_RAISE_OUTCOMES.contains(&outcome), "{outcome}");
+    inc(&METRICS
+        .connect_pool_raises
+        .get_in(app, &[("binding", binding), ("outcome", outcome)]));
+}
+
+/// A call on `binding` answered `unavailable("no pool share")`.
+pub(crate) fn connect_no_share(app: &str, binding: &str) {
+    inc(&METRICS
+        .connect_no_share
+        .get_in(app, &[("binding", binding)]));
 }
 
 /// How long a `begin` on `binding` waited for its connection.

@@ -814,6 +814,8 @@ mod tests {
             can_connect_postgres_transactions: false,
             can_remove_records: false,
             can_wasi3: false,
+            can_pool_total: false,
+            pool_claims: Default::default(),
             witness_store: None,
             can_trace: false,
             process: None,

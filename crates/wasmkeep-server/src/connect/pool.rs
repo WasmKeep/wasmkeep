@@ -26,6 +26,15 @@
 //! nothing running on its server: its connection, closed, frees its slot
 //! at once.
 //!
+//! A binding with a total for the whole cluster (`pool-total`, ADR 0055)
+//! is bounded on this node by its confirmed claim as well
+//! ([`AppConnectors::set_bound`]): the cluster's claims task sets it,
+//! lowering it at once and raising it only once a raise was confirmed, and
+//! every rule sized by `pool` (a class's `pool - 1`, the connections lent
+//! to transactions, the waiters) uses the node's bound instead. A bound of
+//! 0 opens nothing: every call answers `unavailable("no pool share")` at
+//! once. A node outside a cluster has the whole total.
+//!
 //! A PostgreSQL connection may also be lent to one event for a
 //! transaction across calls ([`Lent`], [`super::pg_tx`]): it stays in use,
 //! counted against the bound and its class, out of the idle list (so no
@@ -84,6 +93,10 @@ const MIN_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
 /// A connect's own timeout when the URL gives no `connect_timeout`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// What a call on a binding with a total answers on a node whose bound
+/// for it is 0 (ADR 0055, section 8): nothing was sent, so it is safe to
+/// try again.
+pub(crate) const NO_SHARE: &str = "no pool share";
 /// The `binding` label of a name the deployed version does not declare.
 pub(crate) const UNDECLARED: &str = "_undeclared";
 
@@ -244,6 +257,27 @@ pub(crate) struct AppConnectors {
     /// ([`endpoints::for_url`]; a test's own).
     endpoints: fn(&ConnectionUrl, Keys) -> Box<dyn Endpoints>,
     state: Mutex<State>,
+    /// A cluster's claims task sets the bounds of the bindings with a
+    /// total ([`Self::claims_managed`]); without one, a node holds the
+    /// whole total.
+    managed: AtomicBool,
+}
+
+/// A binding with a total in the deployed version, as the claims task
+/// sees it (ADR 0055).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Total {
+    pub(crate) binding: String,
+    /// `pool-total`.
+    pub(crate) total: u32,
+    /// The most this node holds: the version's `pool` (its ceiling)
+    /// within the node's per-binding limit.
+    pub(crate) ceiling: u32,
+    /// Several classes share it: a part is at least 2.
+    pub(crate) shared: bool,
+    /// It lists `_front`: a `drained` node, whose front still runs, has a
+    /// part too.
+    pub(crate) front: bool,
 }
 
 #[derive(Default)]
@@ -285,6 +319,98 @@ impl AppConnectors {
             node_urls,
             endpoints: endpoints::for_url,
             state: Mutex::default(),
+            managed: AtomicBool::new(false),
+        }
+    }
+
+    /// The app's metric labels.
+    pub(crate) fn labels(&self) -> Arc<str> {
+        Arc::clone(&self.app)
+    }
+
+    /// The bindings with a total, in the deployed version.
+    pub(crate) fn totals(&self) -> Vec<Total> {
+        let state = lock(&self.state);
+        state
+            .bindings
+            .iter()
+            .filter_map(|(binding, c)| {
+                Some(Total {
+                    binding: binding.clone(),
+                    total: c.pool_total?,
+                    ceiling: self.ceiling(c),
+                    shared: c.classes.len() > 1,
+                    front: c.classes.contains(crate::actor::FRONT_CLASS),
+                })
+            })
+            .collect()
+    }
+
+    /// The most this node holds for `c`: its `pool` within the node's
+    /// per-binding limit.
+    fn ceiling(&self, c: &Connection) -> u32 {
+        c.pool.min(self.policy.max_per_binding).max(1)
+    }
+
+    /// From now on a cluster's claims task sets the bounds of the bindings
+    /// with a total: one that has none yet holds no more than it holds now
+    /// (nothing, at a start) until the task confirms a claim.
+    pub(crate) fn claims_managed(&self) {
+        self.managed.store(true, Ordering::SeqCst);
+        let mut state = lock(&self.state);
+        let State {
+            bindings, slots, ..
+        } = &mut *state;
+        for (binding, c) in bindings.iter() {
+            if c.pool_total.is_some() {
+                let s = slots.entry(binding.clone()).or_default();
+                let mut s = lock(&s.state);
+                s.bound = Some(s.bound.map_or(s.open, |b| b.min(s.open)));
+            }
+        }
+    }
+
+    /// Sets this node's bound for `binding` (its confirmed claim, ADR
+    /// 0055), `None` for a binding without a total. A lower bound takes
+    /// effect at once: no connection is opened past it, the idle ones past
+    /// it are closed now, and the ones in use as their calls end.
+    pub(crate) fn set_bound(&self, binding: &str, bound: Option<u32>) {
+        let mut state = lock(&self.state);
+        let slots = Arc::clone(state.slots.entry(binding.to_owned()).or_default());
+        lock(&slots.state).bound = bound.map(|b| usize::try_from(b).unwrap_or(usize::MAX));
+        if let Some(pool) = state.pools.get(binding) {
+            pool.trim();
+        }
+        drop(state);
+        slots.changed.notify_waiters();
+    }
+
+    /// This node's bound for `binding`, if it has a total.
+    pub(crate) fn bound(&self, binding: &str) -> Option<u32> {
+        let state = lock(&self.state);
+        let slots = state.slots.get(binding)?;
+        let bound = lock(&slots.state).bound?;
+        Some(u32::try_from(bound).unwrap_or(u32::MAX))
+    }
+
+    /// The connections this node holds for `binding`, every pool
+    /// generation together: idle, in use and `closing` (what its claim may
+    /// never be below).
+    pub(crate) fn held(&self, binding: &str) -> u32 {
+        let state = lock(&self.state);
+        state.slots.get(binding).map_or(0, |s| {
+            u32::try_from(lock(&s.state).open).unwrap_or(u32::MAX)
+        })
+    }
+
+    /// This node's lease lapsed (ADR 0055, section 4): every binding with
+    /// a total holds a bound of 0, its idle connections closed now and the
+    /// rest as their calls end (the actors' events are stopped with the
+    /// lease). The claims task raises it again from 0 once the lease is
+    /// valid.
+    pub(crate) fn lease_lapsed(&self) {
+        for total in self.totals() {
+            self.set_bound(&total.binding, Some(0));
         }
     }
 
@@ -305,6 +431,23 @@ impl AppConnectors {
     /// the next call.
     pub(crate) fn set_bindings(&self, bindings: BTreeMap<String, Connection>) {
         let mut state = lock(&self.state);
+        let managed = self.managed.load(Ordering::SeqCst);
+        // A binding with a total: outside a cluster the node has it whole
+        // (within its ceiling); in one, a total new to it holds no more
+        // than what it holds now until the claims task says (ADR 0055,
+        // section 6). A binding without one is bounded by `pool` alone.
+        for (binding, c) in &bindings {
+            let ceiling = self.ceiling(c);
+            let s = Arc::clone(state.slots.entry(binding.clone()).or_default());
+            let mut s = lock(&s.state);
+            s.bound = match c.pool_total {
+                None => None,
+                Some(total) if !managed => {
+                    Some(usize::try_from(total.min(ceiling)).unwrap_or(usize::MAX))
+                }
+                Some(_) => Some(s.bound.unwrap_or(s.open)),
+            };
+        }
         state.bindings = bindings;
         let gone: Vec<String> = state
             .pools
@@ -562,6 +705,10 @@ impl AppConnectors {
         // The binding's breaker: refused at once while it is open, as a
         // call is; its probe goes with the lend, for `BEGIN` to decide.
         let probe = pool.admit()?;
+        if pool.cap_now() == 0 {
+            crate::metrics::connect_no_share(&self.app, binding);
+            return Err(Failure::Unavailable(NO_SHARE.into()));
+        }
         let budget = self.budget()?;
         let wait = end.min(now + MAX_WAIT);
         // A connection the binding may lend: the others' transactions
@@ -577,7 +724,7 @@ impl AppConnectors {
             Err(_) => {
                 let waiters = pool.lend_waiting.fetch_add(1, Ordering::SeqCst);
                 let _leave = LendWaiter(&pool.lend_waiting);
-                if waiters >= 4 * pool.size {
+                if waiters >= 4 * pool.cap_now() {
                     return Err(busy());
                 }
                 let Ok(Ok(permit)) =
@@ -587,6 +734,20 @@ impl AppConnectors {
                     return Err(busy());
                 };
                 permit
+            }
+        };
+        // At most the node's bound less one lent at once (one, for a bound
+        // of 1), every generation together: a bound lowered under a total
+        // lends no more until enough transactions ended.
+        let lent_slot = loop {
+            let changed = pool.slots.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(slot) = LentSlot::take(&pool.slots, pool.cap_now()) {
+                break slot;
+            }
+            if tokio::time::timeout_at(wait, changed).await.is_err() {
+                return Err(busy());
             }
         };
         let work = Work::Exec(Statement {
@@ -629,6 +790,7 @@ impl AppConnectors {
             busy: false,
             poisoned: false,
             _lendable: lendable,
+            _lent: lent_slot,
             probe,
             own_end: now + asked,
         };
@@ -1368,6 +1530,30 @@ pub(super) fn lifted_bytes(statements: &[Statement]) -> usize {
     )
 }
 
+/// A connection counted among a binding's lent ones, every pool generation
+/// together, until dropped.
+struct LentSlot(Arc<Slots>);
+
+impl LentSlot {
+    /// A place among the lent connections of a binding whose bound is
+    /// `cap`: at most `cap - 1` (one, for a bound of 1); `None` when taken.
+    fn take(slots: &Arc<Slots>, cap: usize) -> Option<Self> {
+        let mut s = lock(&slots.state);
+        if s.lent >= cap.saturating_sub(1).max(1) {
+            return None;
+        }
+        s.lent += 1;
+        Some(Self(Arc::clone(slots)))
+    }
+}
+
+impl Drop for LentSlot {
+    fn drop(&mut self) {
+        lock(&self.0.state).lent -= 1;
+        self.0.changed.notify_waiters();
+    }
+}
+
 /// A transaction counted among its pool's waiters for a connection to
 /// lend, until it leaves.
 struct LendWaiter<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -1405,6 +1591,8 @@ pub(super) struct Lent {
     pub(super) poisoned: bool,
     /// One of the connections the binding may lend.
     _lendable: tokio::sync::OwnedSemaphorePermit,
+    /// Its place among the binding's lent connections, every generation.
+    _lent: LentSlot,
     /// The breaker's probe, when this lend is one: `BEGIN` decides it.
     probe: Option<Probe>,
     /// When `begin`'s own timeout ends.
@@ -1724,6 +1912,11 @@ struct SlotsState {
     open: usize,
     /// Slots in use or `closing`, by class, every generation together.
     by_class: HashMap<String, usize>,
+    /// For a binding with a total (ADR 0055), this node's confirmed claim;
+    /// `None` for one bounded by `pool` alone.
+    bound: Option<usize>,
+    /// Connections lent to transactions, every generation together.
+    lent: usize,
 }
 
 impl SlotsState {
@@ -1806,8 +1999,35 @@ impl Pool {
         pool
     }
 
+    /// [`Self::cap`] now.
+    fn cap_now(&self) -> usize {
+        self.cap(&lock(&self.slots.state))
+    }
+
     fn gauge(&self, state: &str, delta: i64) {
         crate::metrics::connect_pool(&self.app, &self.binding, state, delta);
+    }
+
+    /// This node's bound for the binding: the pool's size, within the
+    /// node's confirmed claim for a binding with a total.
+    fn cap(&self, slots: &SlotsState) -> usize {
+        slots.bound.map_or(self.size, |b| b.min(self.size))
+    }
+
+    /// Closes idle connections past the bound, oldest first.
+    fn trim(&self) {
+        let closed = {
+            let mut state = lock(&self.state);
+            let mut slots = lock(&self.slots.state);
+            let mut closed = 0usize;
+            while slots.open > self.cap(&slots) && !state.idle.is_empty() {
+                drop(state.idle.remove(0));
+                slots.gone();
+                closed += 1;
+            }
+            closed
+        };
+        self.gauge("idle", -i64::try_from(closed).unwrap_or(0));
     }
 
     /// Waits for a slot for `work` until `until`: an idle connection the
@@ -1821,12 +2041,6 @@ impl Pool {
         work: &Work,
         can_open: bool,
     ) -> Result<Lease, Failure> {
-        let class_cap = if multi {
-            (self.size - 1).max(1)
-        } else {
-            self.size
-        };
-
         // Counted among the waiters from its first wait until it leaves,
         // however it leaves: a call dropped while it waits included.
         let mut queue = Queued {
@@ -1846,6 +2060,17 @@ impl Pool {
                 // The binding's count, every generation's: taken after the
                 // pool's own lock, always in that order.
                 let mut slots = lock(&self.slots.state);
+                // This node's bound: `pool`, or its claim for a binding
+                // with a total (ADR 0055). Nothing is waited for without
+                // one.
+                let cap = self.cap(&slots);
+                if cap == 0 {
+                    drop(slots);
+                    queue.leave(&mut state);
+                    crate::metrics::connect_no_share(&self.app, &self.binding);
+                    return Err(Failure::Unavailable(NO_SHARE.into()));
+                }
+                let class_cap = if multi { (cap - 1).max(1) } else { cap };
                 let held = slots.by_class.get(class).copied().unwrap_or(0);
                 if held < class_cap {
                     // The newest first. A stale, broken or no longer right
@@ -1889,12 +2114,12 @@ impl Pool {
                     // Full, and what is idle serves other calls: the oldest
                     // goes, so one bound holds every endpoint and none
                     // starves another.
-                    if slots.open >= self.size && !state.idle.is_empty() {
+                    if slots.open >= cap && !state.idle.is_empty() {
                         drop(state.idle.remove(0));
                         slots.gone();
                         self.gauge("idle", -1);
                     }
-                    if slots.open < self.size {
+                    if slots.open < cap {
                         let now = Instant::now();
                         if state.backoff_until.is_some_and(|t| t > now) || state.attempting {
                             drop(slots);
@@ -1915,7 +2140,7 @@ impl Pool {
                 }
                 drop(slots);
                 if !queue.queued {
-                    if state.waiting >= 4 * self.size {
+                    if state.waiting >= 4 * cap {
                         return Err(Failure::Unavailable("pool busy".into()));
                     }
                     state.waiting += 1;
@@ -1935,8 +2160,10 @@ impl Pool {
         self.gauge("in_use", -1);
         let mut slots = lock(&self.slots.state);
         slots.unheld(class);
+        // Past a lowered bound, a connection is closed as its call ends.
+        let over = slots.open > self.cap(&slots);
         match conn {
-            Some(mut conn) if !self.retired.load(Ordering::SeqCst) => {
+            Some(mut conn) if !self.retired.load(Ordering::SeqCst) && !over => {
                 conn.set_idle_since(Instant::now());
                 state.idle.push(conn);
                 self.gauge("idle", 1);

@@ -206,6 +206,15 @@ pub struct NodeInfo {
     /// component is deployed only while every live node of the app
     /// announces it. Withheld by a node without the opt-in.
     pub can_wasi3: bool,
+    /// It keeps claims for a binding's pool total (heartbeat line 11,
+    /// `pool-total`, ADR 0055, section 10): the gate of the `connection
+    /// total` format. `false` from nodes that predate it.
+    pub can_pool_total: bool,
+    /// Its claims, by binding (heartbeat line 11, `pool:<binding>=<claim>`,
+    /// ADR 0055, section 2): the most connections it may hold for each
+    /// binding with a total in the version it runs. Empty from a node that
+    /// runs no such version, and from nodes that predate it.
+    pub pool_claims: std::collections::BTreeMap<String, u32>,
     /// Durable store identity, independent of the capability gate.
     pub witness_store: Option<crate::witness::StoreId>,
     /// It has tracing on, so every hop it sends carries a `traceparent` it
@@ -432,6 +441,13 @@ impl NodeInfo {
     pub fn payload(&self) -> Vec<u8> {
         let pins: Vec<String> = self.tls_pins.iter().map(hex).collect();
         let mut words: Vec<String> = self.capabilities().map(str::to_owned).collect();
+        // ADR 0055, section 2: among the capability words, which every
+        // reader skips when it does not know them.
+        words.extend(
+            self.pool_claims
+                .iter()
+                .map(|(binding, claim)| crate::pool_total::claim_word(binding, *claim)),
+        );
         if let Some(process) = &self.process {
             words.push(format!("process={process}"));
         }
@@ -507,6 +523,8 @@ impl NodeInfo {
             can_connect_postgres_transactions: words.can_connect_postgres_transactions,
             can_remove_records: words.can_remove_records,
             can_wasi3: words.can_wasi3,
+            can_pool_total: words.can_pool_total,
+            pool_claims: words.pool_claims,
             witness_store: words.witness_store,
             can_trace: words.can_trace,
             process: words.process,
@@ -532,7 +550,7 @@ impl NodeInfo {
     /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`,
     /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`, `connect-nats`,
     /// `connect-postgres-transactions`,
-    /// `records-removed`, `traces`, `wasi3`).
+    /// `records-removed`, `traces`, `wasi3`, `pool-total`).
     /// Readers ignore words they do not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
@@ -565,6 +583,7 @@ impl NodeInfo {
             (self.can_remove_records, crate::removal::WORD),
             (self.can_trace, "traces"),
             (self.can_wasi3, "wasi3"),
+            (self.can_pool_total, crate::pool_total::WORD),
         ]
         .into_iter()
         .filter_map(|(has, word)| has.then_some(word))
@@ -620,6 +639,8 @@ impl NodeInfo {
             can_connect_postgres_transactions: words.contains(&"connect-postgres-transactions"),
             can_remove_records: words.contains(&crate::removal::WORD),
             can_wasi3: words.contains(&"wasi3"),
+            can_pool_total: words.contains(&crate::pool_total::WORD),
+            pool_claims: crate::pool_total::claims(words.iter().copied()),
             witness_store: words.iter().find_map(|w| {
                 let value = w.strip_prefix("witness-store=")?;
                 if value.len() != 32
@@ -744,6 +765,9 @@ pub struct Membership<D, C> {
     traces: bool,
     witness_store: std::sync::OnceLock<crate::witness::StoreId>,
     witness: std::sync::atomic::AtomicBool,
+    /// Published on line 11 as `pool:<binding>=<claim>` (ADR 0055), with
+    /// the number of the last change ([`Self::set_pool_claims`]).
+    pool_claims: std::sync::Mutex<(u64, std::collections::BTreeMap<String, u32>)>,
     /// A heartbeat older than this (plus `max_skew_ms`) means the node is gone.
     ttl_ms: u64,
     max_skew_ms: u64,
@@ -775,6 +799,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             process: None,
             load: std::sync::Mutex::new(None),
             load_source: std::sync::OnceLock::new(),
+            pool_claims: std::sync::Mutex::default(),
             place: false,
             wasi3: false,
             traces: false,
@@ -940,6 +965,37 @@ impl<D: Directory, C: Clock> Membership<D, C> {
         self.info().payload()
     }
 
+    /// [`Self::lease_payload`], and the number of the claims it carries
+    /// ([`Self::set_pool_claims`]): once a write of this payload is
+    /// acknowledged, every claim set up to that number is on the lease.
+    pub fn lease_payload_numbered(&self) -> (Vec<u8>, u64) {
+        let number = self.pool_claims.lock().unwrap_or_else(|p| p.into_inner()).0;
+        // Built after the number is read: it carries that change or a
+        // later one.
+        (self.info().payload(), number)
+    }
+
+    /// Sets the claims the next node lease writes carry (ADR 0055, section
+    /// 2), by binding; returns the number of this change, which
+    /// [`Self::lease_payload_numbered`] gives with each payload.
+    pub fn set_pool_claims(&self, claims: std::collections::BTreeMap<String, u32>) -> u64 {
+        let mut c = self.pool_claims.lock().unwrap_or_else(|p| p.into_inner());
+        if c.1 != claims {
+            c.0 += 1;
+            c.1 = claims;
+        }
+        c.0
+    }
+
+    /// The claims the next node lease writes carry.
+    pub fn pool_claims(&self) -> std::collections::BTreeMap<String, u32> {
+        self.pool_claims
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .1
+            .clone()
+    }
+
     /// This node's heartbeat as of now: the drain state read first, then
     /// the load, so the load is never older than the state.
     fn info(&self) -> NodeInfo {
@@ -990,6 +1046,10 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             // mark and the ended index.
             can_remove_records: true,
             can_wasi3: self.wasi3,
+            // ADR 0055, section 10: every node of this version keeps
+            // claims for a binding with a total.
+            can_pool_total: true,
+            pool_claims: self.pool_claims(),
             witness_store: self.witness_store.get().copied(),
             can_trace: self.traces,
             process: self.process.clone(),
@@ -1155,6 +1215,84 @@ impl FirstSeen {
 /// Hex of a pin, as heartbeats publish it.
 pub fn pin_hex(pin: &[u8; 32]) -> String {
     hex(pin)
+}
+
+#[cfg(test)]
+mod pool_claim_tests {
+    use super::*;
+
+    /// ADR 0055, sections 2 and 10: the claims ride line 11 among the
+    /// capability words, read back by binding; a reader that does not
+    /// know them (0.15's) reads the rest of the line as before, and a
+    /// node with no total writes none.
+    #[test]
+    fn claims_ride_line_11_and_an_older_reader_skips_them() {
+        let m = Membership::new(Dir, Fixed(1_000), "a", "http://a", 10_000, 1_000).unwrap();
+        let bare = m.lease_payload();
+        assert!(!String::from_utf8_lossy(&bare).contains("pool:"));
+        let n = m.set_pool_claims(std::collections::BTreeMap::from([
+            ("main".to_owned(), 4),
+            ("cache".to_owned(), 0),
+        ]));
+        assert_eq!(
+            m.set_pool_claims(m.pool_claims()),
+            n,
+            "unchanged: same number"
+        );
+        let (payload, number) = m.lease_payload_numbered();
+        assert_eq!(number, n);
+        let text = String::from_utf8(payload.clone()).unwrap();
+        let line = text.lines().nth(8).unwrap();
+        assert!(
+            line.contains("pool-total") && line.contains("pool:cache=0 pool:main=4"),
+            "{line}"
+        );
+        let body = NodeLeaseObject {
+            state: NodeState::Live,
+            instance: Some("i".into()),
+            written_at_ms: 1_000,
+        }
+        .encode_with(&payload);
+        let info = NodeInfo::decode(&body).unwrap();
+        assert!(info.can_pool_total);
+        assert_eq!(info.pool_claims.get("main"), Some(&4));
+        assert_eq!(info.pool_claims.get("cache"), Some(&0));
+        // Every other capability reads as it did without the claims.
+        let without = NodeInfo::decode(
+            &NodeLeaseObject {
+                state: NodeState::Live,
+                instance: Some("i".into()),
+                written_at_ms: 1_000,
+            }
+            .encode_with(&bare),
+        )
+        .unwrap();
+        assert_eq!(
+            info.capabilities().collect::<Vec<_>>(),
+            without.capabilities().collect::<Vec<_>>()
+        );
+    }
+
+    struct Dir;
+    impl Directory for Dir {
+        #[cfg(test)]
+        async fn put(&self, _: &str, _: Vec<u8>) -> Result<(), BucketError> {
+            Ok(())
+        }
+        async fn list(&self, _: &str) -> Result<Vec<(String, Vec<u8>)>, BucketError> {
+            Ok(Vec::new())
+        }
+        async fn read(&self, _: &[String]) -> Result<Vec<(String, Vec<u8>)>, BucketError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct Fixed(u64);
+    impl Clock for Fixed {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1358,6 +1496,8 @@ mod tests {
             can_connect_postgres_transactions: false,
             can_remove_records: false,
             can_wasi3: false,
+            can_pool_total: false,
+            pool_claims: Default::default(),
             witness_store: None,
             can_trace: false,
             process: None,
@@ -1427,6 +1567,8 @@ mod tests {
             can_connect_postgres_transactions: false,
             can_remove_records: false,
             can_wasi3: false,
+            can_pool_total: false,
+            pool_claims: Default::default(),
             witness_store: None,
             can_trace: false,
             process: None,
@@ -1713,6 +1855,8 @@ mod tests {
             can_connect_postgres_transactions: false,
             can_remove_records: false,
             can_wasi3: false,
+            can_pool_total: false,
+            pool_claims: Default::default(),
             witness_store: None,
             can_trace: false,
             process: None,
@@ -1832,7 +1976,7 @@ mod tests {
         assert_eq!(
             payload.lines().nth(8),
             Some(
-                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql connect-nats connect-postgres-transactions records-removed"
+                "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql connect-nats connect-postgres-transactions records-removed pool-total"
             ),
             "{payload}"
         );
@@ -2283,6 +2427,8 @@ mod tests {
             can_connect_postgres_transactions: false,
             can_remove_records: false,
             can_wasi3: false,
+            can_pool_total: false,
+            pool_claims: Default::default(),
             witness_store: None,
             can_trace: false,
             ..loaded_node()
@@ -2328,6 +2474,8 @@ mod tests {
         assert!(!loaded_node().announces("wasi3"));
         let opted_in = NodeInfo {
             can_wasi3: true,
+            can_pool_total: false,
+            pool_claims: Default::default(),
             ..loaded_node()
         };
         assert!(opted_in.announces("wasi3"));
@@ -2366,6 +2514,8 @@ mod tests {
             can_connect_postgres_transactions: true,
             can_remove_records: false,
             can_wasi3: false,
+            can_pool_total: false,
+            pool_claims: Default::default(),
             can_trace: true,
             ..loaded_node()
         };

@@ -337,7 +337,31 @@ pub(crate) struct App {
     /// The deployed version's manifest format number (5 for a batched
     /// class, 6 for a rate limit); `None` as for `front`.
     pub(crate) manifest_format: Option<u8>,
+    /// Its bindings with a pool total (ADR 0055): binding, total, whether
+    /// several classes share it (a part is then at least 2) and whether it
+    /// lists `_front` (a drained node then counts).
+    pub(crate) pool_totals: Vec<PoolTotal>,
 }
+
+/// A binding with a pool total, as the deployed manifest states it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PoolTotal {
+    pub(crate) binding: String,
+    pub(crate) total: u32,
+    pub(crate) shared: bool,
+    pub(crate) front: bool,
+}
+
+/// A binding with a total as `cluster status` reports it: the app, the
+/// binding, each live node's claim (`None`: it shows none), their sum, and
+/// the live nodes that count for the split.
+type PoolTotalView<'a> = (
+    &'a str,
+    &'a PoolTotal,
+    Vec<(&'a str, Option<u32>)>,
+    u64,
+    usize,
+);
 
 /// Everything `cluster status` prints.
 #[derive(Debug)]
@@ -563,11 +587,28 @@ async fn read_apps(
             };
             let front = manifest.as_ref().map(|m| m.front.is_some());
             let manifest_format = manifest.as_ref().map(|m| m.format_number());
+            let pool_totals = manifest
+                .as_ref()
+                .map(|m| {
+                    m.connections
+                        .iter()
+                        .filter_map(|(binding, c)| {
+                            Some(PoolTotal {
+                                binding: binding.clone(),
+                                total: c.pool_total?,
+                                shared: c.classes.len() > 1,
+                                front: c.classes.contains(crate::FRONT_SCOPE),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             App {
                 name,
                 current,
                 front,
                 manifest_format,
+                pool_totals,
             }
         }
     }))
@@ -675,9 +716,92 @@ impl Report {
         (ids(tls), ids(plain))
     }
 
+    /// For each binding with a pool total of each app (ADR 0055, section
+    /// 11): the app, the total, each live node's claim (`None`: it shows
+    /// none), their sum, and the live nodes that count for the split.
+    fn pool_totals(&self) -> Vec<PoolTotalView<'_>> {
+        let mut out = Vec::new();
+        for app in &self.apps {
+            for total in &app.pool_totals {
+                let nodes: Vec<&Node> = self.live().filter(|n| n.info.app == app.name).collect();
+                let claims: Vec<(&str, Option<u32>)> = nodes
+                    .iter()
+                    .map(|n| {
+                        (
+                            n.info.id.as_str(),
+                            n.info.pool_claims.get(&total.binding).copied(),
+                        )
+                    })
+                    .collect();
+                let sum = claims.iter().filter_map(|(_, c)| *c).map(u64::from).sum();
+                let counting = nodes
+                    .iter()
+                    .filter(|n| total.front || n.state() != Some(DrainState::Drained))
+                    .count();
+                out.push((app.name.as_str(), total, claims, sum, counting));
+            }
+        }
+        out
+    }
+
+    /// The pool total lines (ADR 0055, section 11): one per binding with a
+    /// total.
+    fn pool_total_lines(&self) -> Vec<String> {
+        self.pool_totals()
+            .into_iter()
+            .map(|(app, total, claims, sum, _)| {
+                let claims: Vec<String> = claims
+                    .iter()
+                    .map(|(node, c)| {
+                        format!(
+                            "{node}={}",
+                            c.map_or_else(|| "?".to_owned(), |c| c.to_string())
+                        )
+                    })
+                    .collect();
+                format!(
+                    "pool total of {app} {}: total {}, claims {}, sum {sum}",
+                    total.binding,
+                    total.total,
+                    if claims.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        claims.join(" ")
+                    }
+                )
+            })
+            .collect()
+    }
+
     /// What an operator should look at, one line each.
     pub(crate) fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        // ADR 0055, section 8: a total below what the nodes need leaves
+        // the last nodes by id with no share; a live node that shows no
+        // claim holds every raise back.
+        for (app, total, claims, _, counting) in self.pool_totals() {
+            let least = wasmkeep_cluster::pool_total::least(total.shared);
+            let nodes = u32::try_from(counting).unwrap_or(u32::MAX);
+            if total.total < least.saturating_mul(nodes) {
+                out.push(format!(
+                    "{app}: {}: total {} below {least} × {counting} nodes: the last nodes by id \
+                     have no pool share and answer `no pool share`; raise pool-total",
+                    total.binding, total.total
+                ));
+            }
+            let missing: Vec<&str> = claims
+                .iter()
+                .filter(|(_, c)| c.is_none())
+                .map(|(n, _)| *n)
+                .collect();
+            if !missing.is_empty() {
+                out.push(format!(
+                    "{app}: {}: {} show no claim: no node raises its claim until they do",
+                    total.binding,
+                    missing.join(", ")
+                ));
+            }
+        }
         if !self.any_live() {
             out.push(if self.nodes.is_empty() {
                 "no node has a heartbeat under this prefix".to_owned()
@@ -911,6 +1035,21 @@ impl Report {
                 // `paused` (with why); null without a node publishing it.
                 app["rebalance"] = json!(rebalance.as_ref().map(|(w, _)| *w));
                 app["rebalance_paused"] = json!(rebalance.and_then(|(_, why)| why));
+                // ADR 0055, section 11: each binding with a total, each
+                // live node's claim (null: none shown) and their sum.
+                app["pool_totals"] = json!(
+                    self.pool_totals()
+                        .into_iter()
+                        .filter(|(name, ..)| *name == a.name)
+                        .map(|(_, total, claims, sum, _)| {
+                            let claims: serde_json::Map<String, Value> = claims
+                                .into_iter()
+                                .map(|(n, c)| (n.to_owned(), json!(c)))
+                                .collect();
+                            json!({"binding": total.binding, "total": total.total, "claims": claims, "sum": sum})
+                        })
+                        .collect::<Vec<_>>()
+                );
                 app
             })
             .collect();
@@ -1104,6 +1243,9 @@ impl Report {
         // upgrade (ADR 0043). What needs attention is a warning below.
         for upgrade in self.upgrades.iter().filter(|u| u.state.exit_code() != 1) {
             let _ = writeln!(out, "upgrade of {}", upgrade.line());
+        }
+        for line in self.pool_total_lines() {
+            let _ = writeln!(out, "{line}");
         }
         for w in self.warnings() {
             let _ = writeln!(out, "warning: {w}");
@@ -2236,10 +2378,10 @@ mod tests {
         assert_eq!(
             j["apps"],
             json!([
-                {"app": "acme/admin", "version": null, "seq": null, "actors": null, "front": null, "manifest_format": null, "error": "unreadable current", "rebalance": null, "rebalance_paused": null},
+                {"app": "acme/admin", "version": null, "seq": null, "actors": null, "front": null, "manifest_format": null, "error": "unreadable current", "rebalance": null, "rebalance_paused": null, "pool_totals": []},
                 // An unreadable manifest: not known, and no error.
-                {"app": "acme/shop", "version": "0123456789abcdef", "seq": 4, "actors": 7, "front": null, "manifest_format": null, "rebalance": null, "rebalance_paused": null},
-                {"app": "beta/new", "version": null, "seq": null, "actors": null, "front": null, "manifest_format": null, "rebalance": null, "rebalance_paused": null},
+                {"app": "acme/shop", "version": "0123456789abcdef", "seq": 4, "actors": 7, "front": null, "manifest_format": null, "rebalance": null, "rebalance_paused": null, "pool_totals": []},
+                {"app": "beta/new", "version": null, "seq": null, "actors": null, "front": null, "manifest_format": null, "rebalance": null, "rebalance_paused": null, "pool_totals": []},
             ])
         );
         let text = r.to_text();

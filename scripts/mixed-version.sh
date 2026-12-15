@@ -314,6 +314,7 @@ gate_mysql=0
 gate_nats=0
 gate_pgtx=0
 gate_hosts=0
+gate_pooltotal=0
 connector=${MIXED_VERSION_CONNECTOR:-enabled}
 case $connector in enabled|absent) ;; *) echo "MIXED_VERSION_CONNECTOR is enabled or absent, not '$connector'" >&2; exit 2 ;; esac
 if [ $gated = 1 ]; then
@@ -347,6 +348,12 @@ if [ $gated = 1 ]; then
   # 2026-12-12): from 0.15, when the new side carries connectors.
   if minor_ge "$new_minor" 0.15 && ! minor_ge "$old_minor" 0.15 && [ "$connector" = enabled ]; then
     gate_hosts=1
+  fi
+  # A pool total for the whole cluster (ADR 0055, the connection key
+  # `pool-total` and the word `pool-total`): from 0.16, when the new side
+  # carries connectors.
+  if minor_ge "$new_minor" 0.16 && ! minor_ge "$old_minor" 0.16 && [ "$connector" = enabled ]; then
+    gate_pooltotal=1
   fi
 fi
 # A holder's second write of its record (ADR 0046): from a floor of 0.13.
@@ -1425,7 +1432,7 @@ drain_room() { # drain_room ID
 # is removed), without the keys, or with them: `fan` kept apart from
 # `feed`, and `leaf` spread. With the keys the version is manifest format
 # 8, the first format behind the upgrade floor (ADR 0043, section 2).
-project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)] [CONNECTION (0, 1, redis, mysql, nats or pgtx)]
+project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)] [CONNECTION (0, 1, redis, mysql, nats, pgtx or pooltotal)]
   local apart="" spread="" held="" connection=""
   [ "$2" = 0 ] || { apart='apart-from = "feed"'; spread='spread = true'; }
   [ "${3:-0}" = 0 ] || held='writes = "peer-held"'
@@ -1435,6 +1442,7 @@ project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)] [CONNECTION (0
     mysql) connection=$'[connections.orders]\nkind = "mysql"\nclasses = ["t"]' ;;
     nats) connection=$'[connections.events]\nkind = "nats"\nclasses = ["t"]' ;;
     pgtx) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]\ntransaction-timeout-ms = 2000' ;;
+    pooltotal) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]\npool-total = 8' ;;
     *) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]' ;;
   esac
   ! held_early || held='writes = "peer-held"'
@@ -1565,6 +1573,27 @@ nats_refused() { # nats_refused NAME
   else
     fail "a deploy with a nats connection on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
   fi
+}
+# A deploy of the file with a postgres connection whose `pool-total` is
+# set (ADR 0055, section 10), which must be refused and change nothing:
+# its message in OUT.
+pooltotal_refused() { # pooltotal_refused NAME
+  local before after
+  before=$(current)
+  run_cli "$1" new deploy --project "$run/project/pooltotal" --bucket "$BUCKET" --yes
+  after=$(current)
+  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
+    pass "a deploy with pool-total is refused on a cluster of $(versions), nothing deployed: $OUT"
+  else
+    fail "a deploy with pool-total on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
+  fi
+}
+# The claims of the app's binding `main`, one per live node (`null` for a
+# node that shows none), from `cluster status --json`.
+pool_claims() {
+  status_json | jq -r --arg a "$APP" \
+    '[.apps[] | select(.app == $a) | .pool_totals[] | select(.binding == "main") | .claims[] | tostring] | join(" ")' \
+    2>/dev/null
 }
 # A deploy of the file with a postgres connection whose
 # `transaction-timeout-ms` is set (ADR 0032, section 6), which must be
@@ -2169,6 +2198,7 @@ if [ $gated = 1 ]; then
   project_file "$run/project/mysql" 0 0 mysql
   project_file "$run/project/nats" 0 0 nats
   project_file "$run/project/pgtx" 0 0 pgtx
+  project_file "$run/project/pooltotal" 0 0 pooltotal
   # The file without the keys is the app as it is: accepted beside the old
   # node, in a format it reads.
   run_cli deploy-file-plain new deploy --project "$run/project/plain" --bucket "$BUCKET" --yes
@@ -2240,6 +2270,14 @@ if [ $gated = 1 ]; then
     if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection keys"* ]]; then
       pass "the transaction-timeout-ms deploy's refusal names node c ($old_label) and the connection keys"
     else fail "the transaction-timeout-ms deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
+  fi
+  if [ $gate_pooltotal = 1 ]; then
+    # A connection line with `pool-total` beside the old node, which
+    # refuses the line and the manifest with it: refused, naming it.
+    pooltotal_refused deploy-pooltotal-mixed
+    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection total"* ]]; then
+      pass "the pool-total deploy's refusal names node c ($old_label) and the connection total"
+    else fail "the pool-total deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
   fi
   if [ $gate_hosts = 1 ]; then
     # A URL of several hosts beside the old node, which refuses it: not
@@ -2402,6 +2440,12 @@ if [ $gated = 1 ]; then
     if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
       pass "with every node new the nats deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
     else fail "with every node new the nats deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
+  fi
+  if [ $gate_pooltotal = 1 ]; then
+    pooltotal_refused deploy-pooltotal-unfinalized
+    if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
+      pass "with every node new the pool-total deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
+    else fail "with every node new the pool-total deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
   fi
   if [ $gate_pgtx = 1 ]; then
     pgtx_refused deploy-pgtx-unfinalized
@@ -2712,6 +2756,32 @@ if [ $gated = 1 ]; then
     if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 10 ] && [ "$after" != "$before" ]; then
       pass "after the finalize the transaction-timeout-ms deploy is accepted, in manifest format 10"
     else fail "the transaction-timeout-ms deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
+    check_all
+    retries
+  fi
+  # ADR 0055, section 10: after the finalize at 0.16, a deploy whose
+  # connection states `pool-total` is accepted, and every live node of the
+  # app shows a claim for it.
+  if [ $gate_pooltotal = 1 ]; then
+    phase=gate
+    begin pooltotal-deploy
+    before=$(current)
+    run_cli deploy-pooltotal new deploy --project "$run/project/pooltotal" --bucket "$BUCKET" --yes
+    after=$(current)
+    if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "$after" != "$before" ]; then
+      pass "after the finalize the pool-total deploy is accepted"
+    else fail "the pool-total deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
+    claims=""
+    for _ in $(seq 1 60); do
+      claims=$(pool_claims)
+      if [ -n "$claims" ] && [[ $claims != *null* ]] && [ "$(wc -w <<<"$claims")" -ge 3 ]; then break; fi
+      sleep 0.5
+    done
+    if [ -n "$claims" ] && [[ $claims != *null* ]] && [ "$(wc -w <<<"$claims")" -ge 3 ]; then
+      sum=0; for n in $claims; do sum=$((sum + n)); done
+      if [ "$sum" -le 8 ]; then pass "every live node shows a claim for main ($claims), summing to $sum of 8"
+      else fail "the claims for main sum to $sum, above the total of 8: $claims"; fi
+    else fail "not every live node shows a claim for main after the pool-total deploy: '$claims'"; fi
     check_all
     retries
   fi

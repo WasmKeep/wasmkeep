@@ -1121,6 +1121,14 @@ impl ActorService {
         self.inner.cluster.as_ref().is_some_and(|c| c.knows(node))
     }
 
+    /// This node's bound for `binding` (ADR 0055): its confirmed claim,
+    /// the most it opens; `None` for a binding without a total. For tests
+    /// and diagnostics.
+    #[doc(hidden)]
+    pub fn pool_bound(&self, binding: &str) -> Option<u32> {
+        self.inner.connectors.bound(binding)
+    }
+
     /// The idle passes this node remembers (ADR 0042, section 3), due
     /// first: each record key and the generation its release kept. Empty
     /// outside a cluster. For tests and diagnostics.

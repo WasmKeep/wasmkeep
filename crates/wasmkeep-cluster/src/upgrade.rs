@@ -666,6 +666,57 @@ pub fn connection_keys<'a>(
     gate(&CONNECTION_KEYS, floor, live)
 }
 
+/// The version from which a binding may state a pool total for the whole
+/// cluster (`pool-total`, ADR 0055).
+pub const CONNECTION_TOTAL_SINCE: Minor = m(0, 16);
+
+/// The row of a connection line with `pool-total=<n>` (ADR 0055, section
+/// 10): a node before 0.16 reads such a line as not a connection line and
+/// refuses the whole manifest, and only a node of 0.16 or later keeps
+/// claims on its lease. So a version with a total is written only when the
+/// app's floor is at 0.16 and every live node of the app runs 0.16 or later
+/// and announces `pool-total` (and `connect`). Before the finalize no
+/// version carries a total, so no node writes a claim, and a node of 0.15
+/// never shares a binding with nodes that count claims.
+pub const CONNECTION_TOTAL: Format = row(
+    "connection total",
+    CONNECTION_TOTAL_SINCE,
+    Rule::Gate(&[crate::pool_total::WORD, "connect"]),
+    "a_connection_line_with_a_total_an_older_reader_does_not_know_is_refused",
+);
+
+/// Whether a version with a binding that states `pool-total` (`total`)
+/// may be written now ([`CONNECTION_TOTAL`]): every live node of the app
+/// at 0.16 or later, the floor at 0.16, and every node announcing
+/// `pool-total` and `connect`. An older live node is named first: it is
+/// what blocks. Nothing is asked of a version without a total.
+///
+/// # Errors
+/// What blocks, and what to do.
+pub fn connection_total<'a>(
+    total: bool,
+    floor: Result<Option<Minor>, floor::Unknown>,
+    live: impl IntoIterator<Item = &'a NodeInfo> + Clone,
+) -> Result<(), Blocked> {
+    if !total {
+        return Ok(());
+    }
+    let nodes: Vec<String> = live
+        .clone()
+        .into_iter()
+        .filter(|n| Minor::of_node_version(&n.version).is_none_or(|v| v < CONNECTION_TOTAL_SINCE))
+        .map(|n| format!("{} ({})", n.id, n.version))
+        .collect();
+    if !nodes.is_empty() {
+        return Err(Blocked::OlderNodes {
+            format: CONNECTION_TOTAL.name,
+            needs: CONNECTION_TOTAL_SINCE,
+            nodes,
+        });
+    }
+    gate(&CONNECTION_TOTAL, floor, live)
+}
+
 /// The row of a move request with an id of its own
 /// (`<target>.<id>`, [`crate::control::checked_move_key_with_id`]; ADR
 /// 0017, amendment of 2026-12-10): new in 0.14, behind the floor, with no
@@ -883,6 +934,7 @@ pub const FORMATS: &[Format] = &[
     CONNECT_POSTGRES_TRANSACTIONS,
     CONNECTION_HOSTS,
     CONNECTION_KEYS,
+    CONNECTION_TOTAL,
     row(
         "wasmkeep-app-deleted 1",
         m(0, 4),

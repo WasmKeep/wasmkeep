@@ -39,6 +39,7 @@ mod lease_hold;
 mod lease_removal_task;
 mod node_lease_task;
 mod placing;
+pub(crate) mod pool_claims;
 mod process;
 pub(crate) mod removing;
 mod signing;
@@ -672,6 +673,11 @@ pub(crate) struct Cluster {
     lease_stop: tokio::sync::watch::Sender<bool>,
     /// Set once the lease task has ended, whatever the way.
     lease_done: tokio::sync::watch::Sender<bool>,
+    /// The number of the pool claims (ADR 0055) the last acknowledged
+    /// lease write carried ([`Membership::lease_payload_numbered`]).
+    claims_acked: tokio::sync::watch::Sender<u64>,
+    /// Asks the lease task for a write now: a raised claim waits for it.
+    claims_write: Arc<tokio::sync::Notify>,
     /// When another node's lease may be fenced (ADR 0020, section 2).
     fence_watch: Mutex<wasmkeep_cluster::node_lease::FenceWatch>,
     /// Nodes the listing found due for a fence, for the fence task
@@ -1182,6 +1188,8 @@ impl Cluster {
             lapse_hook: std::sync::OnceLock::new(),
             lease_stop: tokio::sync::watch::Sender::new(false),
             lease_done: tokio::sync::watch::Sender::new(false),
+            claims_acked: tokio::sync::watch::Sender::new(0),
+            claims_write: Arc::new(tokio::sync::Notify::new()),
             fence_watch: Mutex::new(wasmkeep_cluster::node_lease::FenceWatch::new(
                 &config.lease,
                 u64::try_from(lease_attempt(&config.lease).as_millis()).unwrap_or(u64::MAX),
