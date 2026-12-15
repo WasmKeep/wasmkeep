@@ -470,6 +470,34 @@ class Shard(unittest.TestCase):
             self.assertEqual(got, f[4], line)
         self.assertGreater(seen, 20)
 
+    def test_wire_vectors_repair_calls(self):
+        # The bytes a shard and the keeper read: each valid line starts with
+        # what this client writes; bytes after it are a later version's.
+        seen = 0
+        for line in vectors("shard/wire-vectors.txt"):
+            message, body, want = line.split("|")
+            if message not in ("repair", "keeper-raise") or want == "invalid":
+                continue
+            seen += 1
+            f = want.split(" ")
+            if message == "keeper-raise":
+                op, n = want.split(",")
+                wrote = Writer().u64(int(op)).u64(int(n)).finish()
+            elif f[0] == "adopt":
+                how = "commit" if f[3] == "committed" else f[3]
+                wrote = shard.encode_step(shard.Step("adopt", op=int(f[2]), how=how, version=int(f[4]) if how == "commit" else 0))
+                if how != "commit":
+                    wrote = wrote[:-8]  # the map's version, which the line does not decode
+            else:
+                lo, hi = span(f[2]) if f[0] != "end-target" else (0, None)
+                op = int(f[4]) if f[0] in ("aside", "open") else int(f[2]) if f[0] == "end-target" else 0
+                version = int(f[5][1:]) if f[0] == "open" else 0
+                wrote = shard.encode_step(shard.Step(f[0], lo=lo, hi=hi, op=op, version=version))
+            self.assertTrue(body.startswith(wrote.hex()), f"{line}: wrote {wrote.hex()}")
+        self.assertGreaterEqual(seen, 8)
+        with self.assertRaises(ValueError):
+            shard.encode_step(shard.Step("adopt", how="keep"))
+
     def test_boundary_step_and_names(self):
         def entries(s):
             return directory.Map(1, [directory.Entry(*span(e.split(":")[0]), f"kv/m.{e.split(':')[1]}", 1) for e in s.split(",")])
