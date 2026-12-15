@@ -3137,6 +3137,8 @@ use wasmkeep_cluster::node_lease::{AcquireError, Rewritten};
 
 /// The second store, on node `v`.
 const ID_B: StoreId = StoreId([3; 16]);
+/// The store of `w` once its data directory was replaced.
+const ID_C: StoreId = StoreId([4; 16]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum RwCase {
@@ -3171,8 +3173,13 @@ enum RwCase {
     /// The hold ends while its rewrite is being sent: its release waits
     /// for that write, then finds what it wrote.
     ReleaseRacesRewrite,
+    /// A `peer-held` tenure acquired while the view still lists a node
+    /// that stopped (#579): the store that node had is replaced, and the
+    /// owner stops before its restore is verified, after it and before its
+    /// record names a store, or after naming one and acknowledging on it.
+    NamedAfterRestore,
 }
-const RW_CASES: [RwCase; 12] = [
+const RW_CASES: [RwCase; 13] = [
     RwCase::Resume,
     RwCase::TakeoverRace,
     RwCase::SealRace,
@@ -3185,6 +3192,7 @@ const RW_CASES: [RwCase; 12] = [
     RwCase::TailDropped,
     RwCase::BacklogLeft,
     RwCase::ReleaseRacesRewrite,
+    RwCase::NamedAfterRestore,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3211,6 +3219,9 @@ enum RwMutant {
     StaleRelease,
     /// A release sent while its hold's rewrite is still being sent.
     ReleaseDoesNotWait,
+    /// A `peer-held` acquisition names its witness in the record it
+    /// writes, before its restore.
+    NamedAtAcquisition,
 }
 impl RwMutant {
     fn owner(self) -> OwnersFault {
@@ -3281,6 +3292,8 @@ struct RwOut {
     tails_dropped: usize,
     /// Releases that waited for their hold's rewrite, and found it landed.
     waited: usize,
+    /// Takeovers of a tenure lost before it named a store: no tail.
+    unnamed_taken: usize,
 }
 
 /// The stores and the actor's history.
@@ -3579,8 +3592,12 @@ struct Holder {
 }
 impl Holder {
     /// The first tenure of the actor, by `a`'s process `i1`, naming
-    /// `witness`.
+    /// `witness`, its restore verified.
     async fn first(x: &Rw, witness: Option<rh::Witness>) -> Self {
+        Self::acquired(x, witness, true).await
+    }
+    /// [`Self::first`], its restore verified only if `verified`.
+    async fn acquired(x: &Rw, witness: Option<rh::Witness>, verified: bool) -> Self {
         let o = owners(&x.mem, "a", "i1", x.mutant.owner());
         let hold = o
             .acquire_naming(
@@ -3597,7 +3614,9 @@ impl Holder {
             .expect("the record is free");
         assert_eq!(hold.head.peers.witness, witness);
         let cell = Mutex::new(Some(hold));
-        hold_cell::verify(&cell, || true, rh::Position::Empty).unwrap();
+        if verified {
+            hold_cell::verify(&cell, || true, rh::Position::Empty).unwrap();
+        }
         let mut held = Self {
             o,
             cell,
@@ -4380,6 +4399,75 @@ fn rewrite_simulate(seed: u64, mutant: RwMutant) -> RwOut {
                 }
                 x.taken_over("b", "j1").await;
             }
+            RwCase::NamedAfterRestore => {
+                // `w` stops, and `a` acquires while its view still lists
+                // it: the real choice over that view gives `w`'s store. The
+                // real rule decides what the record names now.
+                let chosen = || {
+                    takeover::choose_witness(
+                        "tenant/counter/a",
+                        "a",
+                        [("w", cw_store(ID)), ("a", cw_store(ID_B))],
+                    )
+                };
+                assert_eq!(chosen(), Some(a_ref));
+                let named = if mutant == RwMutant::NamedAtAcquisition {
+                    chosen()
+                } else {
+                    takeover::named_at_acquisition(true, chosen)
+                };
+                let step = rng.below(3);
+                let mut h = Holder::acquired(&x, named, step > 0).await;
+                // `w`'s data directory is replaced (a lost disk): its node
+                // comes back as another store. Before the holder names one,
+                // or (last step) sometimes after.
+                let replace = |x: &Rw| {
+                    let mut s = x.state.lock().unwrap();
+                    s.set_up(ID, false);
+                    s.stores.push(open(ID_C));
+                };
+                let early = step < 2 || rng.chance(60);
+                if early {
+                    replace(&x);
+                }
+                if step == 2 {
+                    // Restored, the record written again naming the store
+                    // chosen now, over the stores there are, the level on
+                    // it from then, and writes acknowledged on it only.
+                    if !h.queue.level_ended() {
+                        h.queue.end_level();
+                    }
+                    let w_store = if early { ID_C } else { ID };
+                    let to = takeover::choose_witness_again(
+                        "tenant/counter/a",
+                        "a",
+                        [("w", cw_store(w_store)), ("v", cw_store(ID_B))],
+                        &h.peers().named,
+                        None,
+                    );
+                    let to = to.map(|w| witness_at(w.node.as_str(), StoreId(w.store.0)));
+                    assert!(to.is_some());
+                    assert_eq!(
+                        h.rewrite(&x, to, Delivery::Prompt).await,
+                        Some(Rewritten::Written)
+                    );
+                    let kept = 1 + rng.below(2);
+                    h.writes(&x, kept + rng.below(2), kept);
+                    if !early && to.is_some_and(|w| w.store.0 != ID.0) {
+                        replace(&x);
+                    }
+                } else {
+                    // Stopped before its restore is verified, or after it
+                    // and before its record names a store: nothing was
+                    // acknowledged, and nothing should be waited for.
+                    let record = x.mem.record().unwrap();
+                    if record.witness().is_none() && !record.carries() {
+                        x.count(|o| o.unnamed_taken += 1);
+                    }
+                }
+                h.stop(&x);
+                x.taken_over("b", "j1").await;
+            }
         }
         std::mem::take(&mut *x.out.lock().unwrap())
     })
@@ -4420,6 +4508,7 @@ fn every_rewrite_keeps_what_was_acknowledged_or_waits() {
         total.served_from_new += out.served_from_new;
         total.tails_dropped += out.tails_dropped;
         total.waited += out.waited;
+        total.unnamed_taken += out.unnamed_taken;
     }
     // Every case ran, each on its share of the seeds, and each event the
     // cases are about happened: the test cannot pass empty.
@@ -4450,6 +4539,7 @@ fn every_rewrite_keeps_what_was_acknowledged_or_waits() {
             && total.served_from_new > 0
             && total.tails_dropped > 0
             && total.waited > 0
+            && total.unnamed_taken > 0
             && total.served as u64 >= count,
         "{total:?}"
     );
@@ -4552,5 +4642,19 @@ fn a_release_beside_its_holds_rewrite_is_caught() {
         RwMutant::ReleaseDoesNotWait,
         TWO_WRITERS,
         RwCase::ReleaseRacesRewrite,
+    );
+}
+
+/// #579: a `peer-held` tenure that named its witness at acquisition, from a
+/// view that still listed a node that had stopped, and was lost before its
+/// restore finished, leaves a takeover a tail on that node's store, which
+/// was replaced since: the takeover never serves, with nothing
+/// acknowledged at stake.
+#[test]
+fn a_witness_named_at_acquisition_is_caught() {
+    rewrite_caught(
+        RwMutant::NamedAtAcquisition,
+        STUCK,
+        RwCase::NamedAfterRestore,
     );
 }

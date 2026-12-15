@@ -41,6 +41,20 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **A `peer-held` owner lost during its restore no longer leaves its actor
+  waiting for `accept-loss`** (#579, #581, ADR 0046, amendment of
+  2026-12-14). An acquisition named the tenure's witness in the ownership
+  record before the tenure could acknowledge anything, from a view that
+  could still list a node that was stopping. If the new owner was lost
+  before its restore finished and that node's store was replaced
+  meanwhile, the takeover waited for a tail the store never held. Once
+  the upgrade to `0.13` is finalized, the acquisition now names no
+  witness: the owner names it by writing its record again right after
+  its restore, once the store answered under its id, with no 10 s wait.
+  Each `peer-held` tenure costs one more record write, and acknowledges
+  at the bucket until it lands (`wasmkeep_witness_rewrites_total{why="unnamed"}`
+  counts one per tenure).
+
 ## 0.15.1 (2026-12-15)
 
 ### Fixed

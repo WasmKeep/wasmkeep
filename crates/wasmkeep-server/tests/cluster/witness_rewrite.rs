@@ -15,6 +15,9 @@
 //!   that is there, and once that is counted the owner is killed with
 //!   writes on the new witness only: the takeover serves every one, with
 //!   no `accept-loss`.
+//! - A tenure lost before its restore finished, the stores it could have
+//!   named replaced since (#579): its record names no witness until the
+//!   restore is verified, so the takeover serves, with no `accept-loss`.
 
 use super::*;
 
@@ -293,4 +296,93 @@ async fn a_replaced_witness_store_is_renamed_and_the_owner_killed() {
     );
     assert!(logged(&["accept-loss", "gave up"]).is_empty());
     drop(fresh);
+}
+
+/// #579: a tenure lost before its restore finished, the stores it could
+/// have named replaced since. `a` acquires `x` while every peer's store is
+/// the one it had; its restore never gets the history, and `a` is lost
+/// then. Both other nodes come back over empty data directories. Named at
+/// acquisition, the record would leave the takeover a tail on a store
+/// that no longer exists and that never held anything of the tenure: it
+/// would wait for `accept-loss`, with nothing acknowledged at stake. The
+/// record names no witness until the restore is verified, so the takeover
+/// serves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenure_lost_before_its_restore_leaves_no_tail() {
+    if !over_tls() || !tends() {
+        return;
+    }
+    let mut t = trio().await;
+    // `x` has a history: one write on `b`, which then restarts (a clean
+    // stop releases it) over its own directory.
+    let r = send_reachable(t.node("b").addr, "POST", PATH, "").await;
+    assert_eq!(
+        (r.status, r.body.trim(), r.node.as_deref()),
+        (200, "1", Some("b")),
+        "{}",
+        r.body
+    );
+    let dir_b = t._dirs[t.index("b")].path().to_owned();
+    t.stop("b").await;
+    t.start("b", &dir_b).await;
+    let released = std::time::Instant::now();
+    while record(&t.shared).await.unwrap().holder.is_some() {
+        assert!(released.elapsed() < Duration::from_secs(15), "not released");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // `a` acquires; its restore never gets the history.
+    t.flaky[0].hang_history_gets.store(true, Ordering::SeqCst);
+    let a = t.node("a").addr;
+    let call = tokio::spawn(async move { send(a, "POST", PATH, "").await });
+    let started = std::time::Instant::now();
+    let acquired = loop {
+        let rec = record(&t.shared).await.unwrap();
+        if rec.holder.as_ref().is_some_and(|(n, _)| n == "a") {
+            break rec;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "a never acquired x: {rec:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // Lost before its restore finished.
+    t.kill("a");
+    // Both stores it could have named are replaced.
+    let fresh_b = tempfile::tempdir().unwrap();
+    let fresh_c = tempfile::tempdir().unwrap();
+    t.stop("b").await;
+    t.start("b", fresh_b.path()).await;
+    t.stop("c").await;
+    t.start("c", fresh_c.path()).await;
+    // A takeover serves what the bucket holds: nobody accepted a loss.
+    let started = std::time::Instant::now();
+    let served = loop {
+        let mut served = None;
+        for node in ["b", "c"] {
+            let r = poll_get(t.node(node).addr, PATH).await;
+            if r.status == 200 && r.node.as_deref() == Some(node) {
+                served = Some(r);
+            }
+        }
+        if let Some(r) = served {
+            break r;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(45),
+            "nobody served x after a tenure lost before its restore \
+             (its record as acquired: {acquired:?}; now: {:?})",
+            record(&t.shared).await
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(served.body.trim(), "1", "the write in the bucket");
+    assert!(logged(&["accept-loss", "gave up"]).is_empty());
+    assert_eq!(
+        (acquired.witness(), acquired.carries()),
+        (None, false),
+        "the acquisition named no store: {acquired:?}"
+    );
+    call.abort();
+    drop((fresh_b, fresh_c));
 }

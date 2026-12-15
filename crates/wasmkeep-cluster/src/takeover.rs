@@ -74,6 +74,25 @@ pub fn choose_witness_again<'a>(
     )
 }
 
+/// The witness an acquisition of a `peer-held` tenure writes in the new
+/// record, the gate of `wasmkeep-owner 3` read open (ADR 0046, amendment
+/// of 2026-12-14): none on a node that tends its tenures (`tends`, the
+/// floor at [`REWRITE_SINCE`]), whose holder names the store `chosen`
+/// would give by a second write of its record once its restore is
+/// verified and that store answered under its id. A record written at
+/// acquisition from a view that may still list a node that stopped would
+/// otherwise point at that node's store before the tenure can acknowledge
+/// anything, and a tenure lost before its restore finished would leave a
+/// takeover a tail on a store that may since have been replaced. Below
+/// that floor no record is written twice: the witness is named here, as
+/// before.
+pub fn named_at_acquisition(
+    tends: bool,
+    chosen: impl FnOnce() -> Option<Witness>,
+) -> Option<Witness> {
+    if tends { None } else { chosen() }
+}
+
 /// The first release in which a holder writes its own record a second
 /// time, or takes its level back on the store its record names.
 pub const REWRITE_SINCE: crate::app_format::floor::Minor = crate::app_format::floor::Minor {
@@ -803,6 +822,25 @@ mod tests {
         // Only the owner, or nobody: a strict tenure.
         assert_eq!(choose_witness("c/x", "a", [("a", StoreId([1; 16]))]), None);
         assert_eq!(choose_witness("c/x", "a", []), None);
+    }
+
+    /// #581: a node that tends its tenures names none at acquisition (its
+    /// holder names the store after the restore); below the floor that
+    /// allows a second write, the acquisition names it, as before.
+    #[test]
+    fn a_tending_node_names_no_witness_at_acquisition() {
+        let w = choose_witness("c/x", "a", [("b", StoreId([2; 16]))]);
+        assert!(w.is_some());
+        let mut asked = false;
+        assert_eq!(
+            named_at_acquisition(true, || {
+                asked = true;
+                w
+            }),
+            None
+        );
+        assert!(!asked, "nothing is chosen for a record that names none");
+        assert_eq!(named_at_acquisition(false, || w), w);
     }
 
     #[test]

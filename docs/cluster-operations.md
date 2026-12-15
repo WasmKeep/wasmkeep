@@ -818,8 +818,12 @@ did in 0.13.0.
   counts these by `why`:
   - `tail`: it took the actor over after an unclean stop, uploaded what
     the earlier witness held, and now names a witness of its own;
-  - `unnamed`: it acquired while no witness could be named, and one can
-    be now;
+  - `unnamed`: its record names no witness, and one can be named now.
+    Since `0.16` every tenure of a `peer-held` class starts this way once
+    the upgrade to `0.13` is finalized: the acquisition names no witness,
+    and the owner names one right after its restore, so expect one
+    `unnamed` rewrite per tenure. Its writes wait for the bucket until
+    then (a second or so);
   - `gone`: its witness's node answers as another store (an empty or
     replaced data directory);
   - `leaving`: its witness's node drains, withholds `witness`, or has
@@ -831,8 +835,10 @@ did in 0.13.0.
   (another node had taken the actor: this hold is over) or `unresolved`
   (no answer: the same write is sent again, and the actor's writes wait
   for the bucket until it is known). A tenure writes its record again no
-  sooner than 10 s after it started and at most once in 5 minutes: these
-  say when it may try, not by when it is done. It tries only with every
+  sooner than 10 s after it started and at most once in 5 minutes, except
+  the first write of a tenure whose record names no witness, which comes
+  right after its restore and counts as its start: these say when it may
+  try, not by when it is done. It tries only with every
   earlier write in the bucket and the bucket answering.
 
 Three kinds of tenure keep the record they have: one whose actor
