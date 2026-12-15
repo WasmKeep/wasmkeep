@@ -1518,21 +1518,22 @@ A tenure lost after it is the case W1 to W8 already cover.
   are acknowledged at the bucket until that write landed (about a
   second after the restore on a quiet bucket; longer if a write keeps the
   backlog from emptying, W1).
-- **"No witness" is spent at acquisition** (W4 counts the record a tenure
-  acquired with). A tenure that later loses the store it named, with no
-  other store to name, stays naming it, strict (`spent`), where it could
-  have written "no witness" before. A takeover after its owner is lost
-  then seals that store at the tail's generation: one that is still there
-  answers (what it holds of the tenure was landed by W1), one that is
-  gone leaves the wait for `accept-loss`. It needs no candidate left that
-  the tenure has not named: every other node gone or leaving, or already
-  named by this tenure. On three nodes: the first witness drains, the
-  tenure names the other peer, and that one then drains or is lost; before
-  this change the tenure could still write "no witness" there. W4 is not
-  relaxed here: its
-  argument rests on a tenure never writing again the record it acquired
-  with, and showing that a later "no witness" can never repeat those
-  bytes is left for its own review.
+- **"No witness" is spent at acquisition, for every tended tenure** (W4
+  counts the record a tenure acquired with: `Named::acquired(None, None)`
+  marks "no witness" written). With **one eligible peer** (two nodes, or
+  three with one away), the first drain of that peer, or its absence for
+  2 minutes, leaves the tenure with nothing to write: it stays naming the
+  leaving store, strict (`spent`), where before it wrote "no witness". On
+  three nodes it takes the second store this tenure would name. Writes
+  are not at risk: W1 put everything acknowledged in the bucket before the
+  level ended. Availability and operations are: `cluster forget` keeps
+  the lease of a node a record names, so it refuses to forget that node,
+  and if the owner then stops uncleanly, the takeover seals that store
+  at the tail's generation. A store still there answers. One that is gone
+  answers 503 until `wasmkeep actor accept-loss`. Relaxing W4 for this
+  case (showing that a later "no witness" can never repeat the bytes of
+  the record acquired with) is #681, required before `0.16` is
+  released; it is not part of this change.
 - Mixed versions: a node of `0.15` beside one of `0.16` names at
   acquisition; both records are ones every release since `0.13` reads and
   writes. Nothing on the wire or in a format changes.

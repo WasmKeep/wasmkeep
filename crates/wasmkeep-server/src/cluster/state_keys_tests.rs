@@ -205,11 +205,11 @@ async fn a_sweep_reads_a_segment_where_it_was_uploaded() {
             format!("{}/{key}", c.history_key(&address)),
             "prefix {prefix:?}"
         );
-        // A name the witness holds as a digest has no history key to read:
-        // the sweep keeps it.
-        let escaped = super::witness_actor(&actor(ESCAPED)).unwrap();
-        assert_eq!(super::witness_client::history_tail(&escaped), None);
     }
+    // A name the witness holds as a digest has no history key to read: the
+    // sweep keeps it.
+    let escaped = super::witness_actor(&actor(ESCAPED)).unwrap();
+    assert_eq!(super::witness_client::history_tail(&escaped), None);
 }
 
 #[test]

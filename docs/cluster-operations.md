@@ -838,7 +838,10 @@ did in 0.13.0.
   sooner than 10 s after it started and at most once in 5 minutes, except
   the first write of a tenure whose record names no witness, which comes
   right after its restore and counts as its start: these say when it may
-  try, not by when it is done. It tries only with every
+  try, not by when it is done. Beside a node of `0.13.0` (no
+  `witness-open`), a fresh tenure is not offered that node's store until
+  its own first write has landed: until then it names another, or
+  none. It tries only with every
   earlier write in the bucket and the bucket answering.
 
 Three kinds of tenure keep the record they have: one whose actor
@@ -848,7 +851,9 @@ started on (`reason="refused"`), and one that is `spent` (below).
 
 A draining node's count of the records that name it (below) therefore
 falls as their owners name another witness, without waiting for each
-actor to be released.
+actor to be released, as long as another node can be named. Since
+`0.16`, a tenure whose only eligible peer drains (two nodes, or three
+with one away) is `spent` instead and keeps naming it (#681).
 
 **`reason="spent"`.** A tenure names each store at most once, and "no
 witness" at most once: a late copy of one of its own writes must never
@@ -856,10 +861,17 @@ find the record it was meant for a second time. A tenure that has
 nothing left to write is counted in
 `wasmkeep_witness_tenures{level="strict",reason="spent"}` while its
 level is off. It keeps the record it has, still resumes if the store it
-names answers again, and its actor's next tenure starts fresh. It takes
-two witnesses lost under one tenure in a three-node cluster; if it
-shows, moving the actor (`wasmkeep actor move`) or letting it hibernate
-ends that tenure.
+names answers again, and its actor's next tenure starts fresh. Since
+`0.16` a tenure has already used "no witness" when it starts (its
+acquisition names none and its holder names the witness after the
+restore). So with one eligible peer (two nodes, or three with one away),
+the first drain of that peer, or its absence for 2 minutes, is enough
+(#681, to be lifted before `0.16` ships). In a three-node cluster with
+every node up, it takes two witnesses lost under one tenure. While a
+record names the drained node, `cluster forget` refuses that node. If
+the owner then stops uncleanly, calls answer 503 until the node's store
+answers again or the loss is accepted. If it shows, moving the actor
+(`wasmkeep actor move`) or letting it hibernate ends that tenure.
 
 **What is left of the wait after two failures.** A witness whose data
 directory is lost stays in the record until its owner has written the

@@ -3178,6 +3178,12 @@ enum RwCase {
     /// owner stops before its restore is verified, after it and before its
     /// record names a store, or after naming one and acknowledging on it.
     NamedAfterRestore,
+    /// A tenure acquired with no witness (#581) names one after its
+    /// restore; that store then leaves with no other to name. "No
+    /// witness" was written at acquisition, so the tenure is spent and
+    /// keeps naming the store (#681); its owner then stops, and the
+    /// takeover seals that store, still there.
+    SpentAfterNaming,
 }
 /// The cases [`rewrite_simulate`] picks from by seed. The case of #579
 /// runs on its own seeds ([`rewrite_simulate_in`]), so that adding it left
@@ -4404,6 +4410,34 @@ fn rewrite_simulate_in(seed: u64, mutant: RwMutant, case: RwCase) -> RwOut {
                 }
                 x.taken_over("b", "j1").await;
             }
+            RwCase::SpentAfterNaming => {
+                let named = takeover::named_at_acquisition(true, || Some(a_ref));
+                assert_eq!(named, None);
+                let mut h = Holder::first(&x, named).await;
+                assert!(
+                    h.peers().named.has(None),
+                    "\"no witness\" written at acquisition"
+                );
+                assert_eq!(
+                    h.rewrite(&x, Some(b_ref), Delivery::Prompt).await,
+                    Some(Rewritten::Written)
+                );
+                h.writes(&x, 1 + rng.below(3), 0);
+                // Its store leaves, and no other can be named: the only
+                // value left would be "no witness".
+                h.level_ends(&x);
+                h.drain(&x);
+                assert_eq!(h.begin(&x, None), Err(NoRewrite::Spent));
+                // Strict from here: writes wait for the bucket.
+                let kept = rng.below(2);
+                h.writes(&x, kept + rng.below(2), kept);
+                let record = x.mem.record().unwrap();
+                assert_eq!(record.witness().map(|w| w.store.0), Some(ID_B.0));
+                h.stop(&x);
+                // The store is still there: the takeover seals it and
+                // serves every acknowledged write.
+                x.taken_over("b", "j1").await;
+            }
             RwCase::NamedAfterRestore => {
                 // `w` stops, and `a` acquires while its view still lists
                 // it: the real choice over that view gives `w`'s store. The
@@ -4667,9 +4701,11 @@ fn a_witness_named_at_acquisition_is_caught() {
         })
         .count();
     println!("NamedAtAcquisition: caught on {caught} seeds");
+    // Two of the case's three steps stop the owner before its record names
+    // a store: caught on about half the seeds or more (130 of 200).
     assert!(
-        caught > 0,
-        "a witness named at acquisition was never caught"
+        caught * 2 >= seeds() as usize,
+        "a witness named at acquisition was caught on {caught} seeds only"
     );
 }
 
@@ -4696,4 +4732,25 @@ fn a_tenure_lost_around_its_naming_is_taken_over() {
         "{total:?}"
     );
     println!("{total:?}");
+}
+
+/// #681 (known cost of #581): a tenure that acquired with no witness has
+/// written "no witness" once already, so once the store it named leaves
+/// with no other to name it is spent and keeps naming that store. No
+/// acknowledged write is at risk: the takeover seals that store, still
+/// there, and serves them all.
+#[test]
+fn a_tenure_named_after_its_restore_is_spent_when_its_store_leaves() {
+    let mut total = RwOut::default();
+    for seed in 0..seeds() {
+        let out = rewrite_simulate_in(seed, RwMutant::None, RwCase::SpentAfterNaming);
+        assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        total.spent += out.spent;
+        total.served += out.served;
+        total.acknowledged += out.acknowledged;
+    }
+    assert!(
+        total.spent as u64 == seeds() && total.served as u64 >= seeds() && total.acknowledged > 0,
+        "{total:?}"
+    );
 }
