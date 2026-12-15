@@ -88,7 +88,8 @@ Next: [Concepts](concepts.md) for how actors behave, or
   WasmKeep's interfaces. SDK capabilities and runtime tradeoffs vary. Rust,
   TypeScript, Python, C, Zig and Go (TinyGo) have SDKs and pass the same
   tests; D, MoonBit and standard Go (on the Go SDK) are experimental,
-  and C# builds a counter (see [languages](languages.md)).
+  and C# builds a counter (see [languages](languages.md) and the
+  [language support policy](language-support.md)).
 - **Storage**: SQLite in WAL mode, one file per actor, sandboxed (no `ATTACH`,
   no extensions, no state-changing pragmas).
 - **Clustering**: each actor's changes stream to an S3-compatible bucket;

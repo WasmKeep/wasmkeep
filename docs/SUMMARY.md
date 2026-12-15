@@ -13,6 +13,7 @@
 - [From one node to three](tutorials/one-node-to-three.md)
 - [Going to production](tutorials/going-to-production.md)
 - [Languages](languages.md)
+- [Language support policy](language-support.md)
 
 # Guide
 

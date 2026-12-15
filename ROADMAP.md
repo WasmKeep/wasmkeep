@@ -58,6 +58,9 @@ measurement says so.
    slowly and within limits, on top of `0.16`'s on-request tools; a
    single large room past 10,000 clients, by moving the room's own
    housekeeping out of its mailbox; NATS subscriptions that wake actors.
+   Languages: the C and C++ SDK moves to the native `wasm32-wasip2`
+   target, `wasmkeep build` checks and packages components from any
+   language, and a C# SDK arrives at the Experimental tier.
 
 Performance targets on dedicated hardware, the comparison with celld on
 a cloud bucket and a run against AWS S3 come last, right before `1.0`,

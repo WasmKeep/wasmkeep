@@ -16,28 +16,51 @@ Most "WebAssembly support" you read about targets the browser instead
 (wasm-bindgen, Emscripten, Blazor, Pyodide, Kotlin/Wasm for JS): that is a
 different target, and does not make a language usable here.
 
-| Tier | Meaning |
+The tiers, the build classes and the WASI 0.3 states are defined in the
+[language support policy](language-support.md). In short:
+
+| Tier | What WasmKeep promises |
 | --- | --- |
-| **Recommended** | SDK, tutorial, examples passing the shared tests, and benchmark rows close to the best measured; a small component with no embedded runtime. |
-| **Supported** | SDK; its counter and chat room pass the shared tests in CI with pinned tools; trade-offs stated with numbers from the bench files. |
-| **Experimental** | A counter passes the shared tests, but something Supported requires is missing: an SDK, a chat room, numbers from the bench files, or stable upstream tooling. No compatibility promise. |
-| **Not yet** | Cannot produce a working actor today; the entry says what blocks it. |
+| **Supported** | A full SDK; the counter, chat room and jobs app pass the shared tests in CI on every change, with pinned tools; measured numbers; no breaking SDK change without a deprecation. One Supported language is **Recommended**: the one to pick when you have no preference. |
+| **Experimental** | A counter passes the shared tests in nightly CI, but something Supported requires is missing; the row says what. No compatibility promise. |
+| **Partial / community** | A recipe or community SDK that passed the counter test once, with a named maintainer. Not in WasmKeep's CI. None today. |
+| **Unlisted (watch)** | No working actor today; the entry says what blocks it. |
+
+A tier states WasmKeep's promise, not a limit on you: the WIT files and
+the build tooling work for any language
+([bring your own](#bring-your-own)). "By exception" means the language
+misses one criterion for a stated time
+([the rule](language-support.md#5-the-tiers)); "embedded runtime" means
+the component carries an interpreter or a managed runtime, and is larger.
+
+| Build class | How the component is made |
+| --- | --- |
+| **N** | The toolchain's native component target |
+| **T** | A component-aware tool that embeds a runtime |
+| **M** | A core module with no WASI imports, wrapped by `wasm-tools` |
+| **W** | A WASI 0.1 module, wrapped by WasmKeep's tooling with the adapter it pins |
 
 ### Today
 
-| Language | Tier | How it becomes a component | Why this tier |
-| --- | --- | --- | --- |
-| **Rust** | Recommended | `cargo build --target wasm32-wasip2`, [`wasmkeep-sdk`](../crates/wasmkeep-sdk) | SDK, examples, [tutorial](tutorials/first-actor.md); 81 KB; 104 µs of CPU per request, 250 KB per resident actor ([measured](benchmarks.md#the-same-counter-in-every-language)); no adapter (WASI 0.2 directly) |
-| **Zig** | Supported | [Zig SDK](../sdks/zig) over the C SDK; the WASI 0.1 adapter | Counter, [chat room](../examples/zig-chat-room) and [jobs app](../examples/zig-jobs) (KV and queue clients) pass; 30 KB, the smallest. Performs like Rust: 107 µs of CPU per request, 242 KB per actor (with `--stack 1048576`; Zig's 16 MiB default stack takes megabytes more) ([measured](benchmarks.md#the-same-counter-in-every-language)). Recommended once it has a guide |
-| **C / C++** | Supported | [C SDK](../sdks/c) over `wit-bindgen c`; clang + wasi-libc, the WASI 0.1 adapter | Counter, [chat room](../examples/c-chat-room) and [jobs app](../examples/c-jobs) (KV and queue clients) pass; 170 KB. Performs like Rust: 110 µs of CPU per request, 244 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language)). Recommended once it has a guide |
-| **TypeScript / JavaScript** | Supported (embedded runtime) | [`@wasmkeep/sdk`](../sdks/typescript): esbuild, then componentize-qjs (QuickJS embedded, pre-initialized); or [ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS) (StarlingMonkey) with `--engine starlingmonkey` ([below](#typescript-on-quickjs)) | Counter, chat room and [jobs app](../examples/ts-jobs) (KV and queue clients) pass on both engines. QuickJS, the default: 1.7 MB; 230 µs of CPU per request (2.2× Rust) and 741 KB per actor (3×) ([measured](benchmarks.md#the-same-counter-in-every-language)), few Web APIs. StarlingMonkey: Web APIs and 1.5× faster plain JavaScript, for 4.6× the memory per actor ([measured](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)) |
-| **Python** | Supported (embedded runtime) | [Python SDK](../sdks/python), [componentize-py](https://github.com/bytecodealliance/componentize-py) (CPython embedded) | Counter, chat room and [jobs app](../examples/py-jobs) (KV and queue clients) pass. 18.7 MB, the largest; 259 µs of CPU per request (2.5× Rust) and 7.8 MB per actor (31×) ([measured](benchmarks.md#the-same-counter-in-every-language)) |
-| **Go (TinyGo)** | Supported | [Go SDK](../sdks/go); TinyGo (0.45 in CI) `-target=wasip2`, which writes a component directly | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 162 KB. 248 µs of CPU per request (2.4× Rust) with a p99 up to 40× its median (the garbage collector), 390 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), on the counter before the SDK: the same host calls without the wrapper); see [Go](#go) |
-| **Go (standard)** | Experimental | [Go SDK](../sdks/go#standard-go), the same source as on TinyGo; [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4 with Go 1.27 | Counter, [chat room](../examples/go-std-chat-room) and [jobs app](../examples/go-std-jobs) pass, and outbound HTTP; 2.7 MB. No numbers from `bench/run.sh` yet (see [standard Go](#standard-go-through-componentize-go)) |
-| **D** | Experimental | [D SDK](../sdks/d) over `wit-bindgen d`; LDC (1.43 in CI) with `-betterC`, clang + wasi-libc, the WASI 0.1 adapter | Counter, [chat room](../examples/d-chat-room) and [jobs app](../examples/d-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 88 KB. No numbers from `bench/run.sh` yet (see [D](#d)) |
-| **MoonBit** | Experimental | [MoonBit SDK](../sdks/moonbit) over `wit-bindgen moonbit`; `moon build --target wasm` (MoonBit 0.10.20 in CI), then `wasm-tools component embed --encoding utf16` and `component new` | Counter, [chat room](../examples/moonbit-chat-room) and [jobs app](../examples/moonbit-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 49 KB. The language is pre-1.0; no numbers from `bench/run.sh` yet (see [MoonBit](#moonbit)) |
-| **C# / .NET** | Experimental (spike) | [componentize-dotnet](https://github.com/bytecodealliance/componentize-dotnet) 0.8.0-preview with NativeAOT-LLVM, straight on its bindings | The [counter](../examples/csharp-counter) passes; 929 KB stripped. No SDK, chat room or numbers from `bench/run.sh`; every tool is preview (see [C#](#c-spike)) |
-| **Rust, WASI 0.3** | Experimental (opt-in world) | `cargo build --target wasm32-wasip2` with `wit-bindgen` (its `async` features) on the [`wasmkeep:wasi3/actor` world](../crates/wasmkeep-wit/wasi3), no SDK helpers yet ([WASI 0.3](wasi-0-3.md)) | The [counter](../examples/counter-p3) passes the server's WASI 0.3 tests in CI, beside a 0.2 counter; not the shared language tests, and no numbers from `bench/run.sh`. Runs only on a node started with `--experimental-wasi-0-3` (or `wasmkeep dev --experimental-wasi-0-3`): Wasmtime calls its 0.3 support experimental, so it is for code you trust. No other language yet: each follows as its tools build a 0.3 component |
+| Language | Tier | Class | How it becomes a component | WASI 0.3 | Why this tier |
+| --- | --- | --- | --- | --- | --- |
+| **Rust** | Supported (Recommended) | N | `cargo build --target wasm32-wasip2`, [`wasmkeep-sdk`](../crates/wasmkeep-sdk) | Verified: the [counter](../examples/counter-p3) passes the server's 0.3 tests ([below](#wasi-03)) | SDK, examples, [tutorial](tutorials/first-actor.md); 81 KB; 104 µs of CPU per request, 250 KB per resident actor ([measured](benchmarks.md#the-same-counter-in-every-language)); no adapter (WASI 0.2 directly) |
+| **TypeScript / JavaScript** | Supported (embedded runtime) | T | [`@wasmkeep/sdk`](../sdks/typescript): esbuild, then componentize-qjs (QuickJS embedded, pre-initialized); or [ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS) (StarlingMonkey) with `--engine starlingmonkey` ([below](#typescript-on-quickjs)) | QuickJS: upstream (componentize-qjs 0.6; WasmKeep pins 0.5, built sync). StarlingMonkey: in progress | Counter, chat room and [jobs app](../examples/ts-jobs) (KV and queue clients) pass on both engines. QuickJS, the default: 1.7 MB; 230 µs of CPU per request (2.2× Rust) and 741 KB per actor (3×) ([measured](benchmarks.md#the-same-counter-in-every-language)), few Web APIs. StarlingMonkey: Web APIs and 1.5× faster plain JavaScript, for 4.6× the memory per actor ([measured](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)) |
+| **Go (TinyGo)** | Supported, by exception until 0.18 | N | [Go SDK](../sdks/go); TinyGo (0.45 in CI) `-target=wasip2`, which writes a component directly | None | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 162 KB. 248 µs of CPU per request (2.4× Rust) with a p99 up to 40× its median (the garbage collector), 390 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), on the counter before the SDK: the same host calls without the wrapper); see [Go](#go). Exception: its bindings generator (`wit-bindgen-go`) is marked unmaintained upstream |
+| **Python** | Supported, by exception until 0.18 (embedded runtime) | T | [Python SDK](../sdks/python), [componentize-py](https://github.com/bytecodealliance/componentize-py) (CPython embedded) | Upstream (componentize-py 0.26); not tried in WasmKeep | Counter, chat room and [jobs app](../examples/py-jobs) (KV and queue clients) pass. 18.7 MB, the largest; 259 µs of CPU per request (2.5× Rust) and 7.8 MB per actor (31×) ([measured](benchmarks.md#the-same-counter-in-every-language)). Exception: no outbound HTTP in the SDK yet |
+| **C / C++** | Supported, by exception until 0.18 | W | [C SDK](../sdks/c) over `wit-bindgen c`; clang + wasi-libc, the WASI 0.1 adapter | Limited upstream (a `wasm32-wasip3` target; C async bindings in progress) | Counter, [chat room](../examples/c-chat-room) and [jobs app](../examples/c-jobs) (KV and queue clients) pass; 170 KB. Performs like Rust: 110 µs of CPU per request, 244 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language)). Exception: no outbound HTTP in the SDK yet |
+| **Zig** | Supported, by exception until 0.18 | W | [Zig SDK](../sdks/zig) over the C SDK; the WASI 0.1 adapter | None (its bindings have no async) | Counter, [chat room](../examples/zig-chat-room) and [jobs app](../examples/zig-jobs) (KV and queue clients) pass; 30 KB, the smallest. Performs like Rust: 107 µs of CPU per request, 242 KB per actor (with `--stack 1048576`; Zig's 16 MiB default stack takes megabytes more) ([measured](benchmarks.md#the-same-counter-in-every-language)). Exception: no outbound HTTP in the SDK yet |
+| **Go (standard)** | Experimental (embedded runtime) | T | [Go SDK](../sdks/go#standard-go), the same source as on TinyGo; [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4 with Go 1.27 | Limited upstream (needs a patched Go) | Counter, [chat room](../examples/go-std-chat-room) and [jobs app](../examples/go-std-jobs) pass, and outbound HTTP; 2.7 MB. No numbers from `bench/run.sh` yet (see [standard Go](#standard-go-through-componentize-go)) |
+| **D** | Experimental | W | [D SDK](../sdks/d) over `wit-bindgen d`; LDC (1.43 in CI) with `-betterC`, clang + wasi-libc, the WASI 0.1 adapter | Unknown | Counter, [chat room](../examples/d-chat-room) and [jobs app](../examples/d-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 88 KB. Missing for Supported: the batch helper for outbound HTTP, and numbers from `bench/run.sh` (see [D](#d)) |
+| **MoonBit** | Experimental | M | [MoonBit SDK](../sdks/moonbit) over `wit-bindgen moonbit`; `moon build --target wasm` (MoonBit 0.10.20 in CI), then `wasm-tools component embed --encoding utf16` and `component new` | In progress upstream | Counter, [chat room](../examples/moonbit-chat-room) and [jobs app](../examples/moonbit-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 49 KB. Missing for Supported: the batch helper, numbers from `bench/run.sh`, and a year without a breaking upstream change (the language is pre-1.0) (see [MoonBit](#moonbit)) |
+| **C# / .NET** | Experimental (spike; embedded runtime) | N | [componentize-dotnet](https://github.com/bytecodealliance/componentize-dotnet) 0.8.0-preview with NativeAOT-LLVM, straight on its bindings | In progress upstream | The [counter](../examples/csharp-counter) passes; 929 KB stripped. No SDK, chat room or numbers from `bench/run.sh`; every tool is preview (see [C#](#c-spike)) |
+
+### WASI 0.3
+
+WASI 0.3 is not a tier: it is an opt-in world, and each language has a
+state in the table above
+([what the states mean](language-support.md#6-wasi-03-status-a-separate-column)).
+Today only Rust is verified: `cargo build --target wasm32-wasip2` with `wit-bindgen` (its `async` features) on the [`wasmkeep:wasi3/actor` world](../crates/wasmkeep-wit/wasi3), no SDK helpers yet ([WASI 0.3](wasi-0-3.md)). The [counter](../examples/counter-p3) passes the server's WASI 0.3 tests in CI, beside a 0.2 counter; not the shared language tests, and no numbers from `bench/run.sh`. Runs only on a node started with `--experimental-wasi-0-3` (or `wasmkeep dev --experimental-wasi-0-3`): Wasmtime calls its 0.3 support experimental, so it is for code you trust. No other language yet: each follows as its tools build a 0.3 component.
 
 ### Getting an SDK
 
@@ -130,22 +153,28 @@ both TypeScript engines. New in `0.4.2`.
 
 ### Next, in order
 
-Each is experimental once a counter passes the shared tests; numbers
-from `bench/run.sh` come before it is supported.
+1. **Outbound HTTP for Python, C and Zig** (one request, and
+   [several at once](#several-outbound-requests-at-once)), and the batch
+   helper for D and MoonBit: it ends three exceptions.
+2. **Go (TinyGo) bindings** on a maintained generator.
+3. **Numbers** from `bench/run.sh` for standard Go, D and MoonBit.
+4. **A C# SDK** on the bindings the [spike](#c-spike) uses.
 
-1. **Numbers for standard Go** from `bench/run.sh`: it has the Go SDK
-   ([below](#standard-go-through-componentize-go)) and passes the shared
-   tests.
+**Recipes** through the C SDK, the way Zig does: Nim (which compiles to C)
+and Odin should work (C-sized components); Swift and Haskell are possible
+with more effort (no bindings generator, larger runtimes). None has been
+built, so they are unlisted until a counter passes
+([how a recipe enters](language-support.md#8-community-sdks-and-recipes)).
 
-**Bring your own** through the C SDK, the way Zig does: Odin and Nim should
-work (C-sized components); Swift and Haskell are possible with more effort
-(no bindings generator, larger runtimes). Recipes, not SDKs.
+### Unlisted (watch)
 
-### Not yet
+No working actor today. Rows were checked on 2026-12-15, except
+AssemblyScript, Lua and Javy, carried over from earlier checks.
 
 | Language | What blocks it | What would unblock it |
 | --- | --- | --- |
-| Kotlin | Kotlin/Wasm's WASI target is still WASI 0.1; component support is an early JetBrains prototype on a forked bindings generator; it compiles to garbage-collected Wasm | JetBrains shipping WASI 0.2 and component-model support (on their roadmap), and WasmKeep enabling Wasm GC |
+| Nim, Odin, Haskell | Nobody has built a counter. Nim compiles to C; Odin (LLVM) and Haskell (a WASI 0.1 backend) would call the C bindings through their foreign-function interface | A counter that passes the shared test, with a maintainer |
+| Kotlin | Kotlin 2.4 has experimental component support, but its sample builds a WASI 0.1 module with the adapter, on a forked bindings generator, and it compiles to garbage-collected Wasm with exceptions | JetBrains shipping WASI 0.2 with an upstream generator, and WasmKeep enabling Wasm GC |
 | Java | No maintained path to a component: TeaVM removed its WASI backend, `wit-bindgen` removed its Java generator, GraalVM's Wasm output targets browsers and Node | A maintained compiler and bindings generator |
 | Scala, OCaml | Compile to garbage-collected Wasm; WasmKeep's Wasmtime is built without Wasm GC, and the component model cannot pass GC data yet | Enabling Wasm GC in WasmKeep (its own decision: an ADR, benchmarks, pool sizing) |
 | Swift | Stable WASI 0.1 SDK, but no WIT bindings generator for imports | A Swift `wit-bindgen` backend |
@@ -325,7 +354,7 @@ and is freed then.
 The [counter](../examples/d-counter), [chat room](../examples/d-chat-room)
 and [jobs app](../examples/d-jobs) pass the shared tests, and `fetchUrl`
 gives the Rust SDK's answers. D stays experimental until `bench/run.sh`
-measures it. `-betterC` also means no D standard library parts that need the
+measures it and the SDK has the batch helper. `-betterC` also means no D standard library parts that need the
 runtime (most of Phobos): text is built with `reply`'s printf formats or
 arena memory.
 
@@ -493,26 +522,52 @@ one language. The other SDKs keep no pattern tables of their own.
 
 ## What the tiers require
 
+The [language support policy](language-support.md) has the criteria, what
+each tier promises, how a language moves between tiers and the history of
+the moves. In short:
+
 - **Experimental:** a counter passes the **same black-box test** as the Rust
-  one (create, increment, persist across hibernation and restart).
-- **Supported:** an SDK; the counter and the chat room pass the shared tests
-  (`--test languages`, `--test chat`); it builds in CI from a clean checkout
-  with pinned tool versions; this page states its trade-offs with numbers
-  from `bench/results`.
-- **Recommended:** all of that, a guide (how to start an actor and call the
-  storage, alarm, call and WebSocket APIs; today only Rust has one), and
-  benchmark rows close to the best measured.
+  one (create, increment, persist across hibernation and restart) in nightly
+  CI.
+- **Supported:** a maintained toolchain and bindings; an SDK with the hooks,
+  storage, alarms, calls, WebSockets, outbound HTTP (one request and
+  several at once) and the key-value, queue and workflow clients; the
+  counter, the chat room and the jobs app pass the shared tests
+  (`--test languages`, `--test chat`, `--test jobs_langs`) in CI from a
+  clean checkout with pinned tool versions; this page states its
+  trade-offs with numbers from `bench/results`.
+- **Recommended:** the one Supported language to pick when you have no
+  preference: a native target, no embedded runtime, a guide, and the SDK
+  that gets each feature first. Today Rust.
 
 Languages that embed an interpreter or a garbage-collected runtime
 (JavaScript, Python, Go, C#) produce larger components and wake more slowly than
 Rust, C or Zig. The supported ones' numbers are published from `bench/run.sh` like the
-others, so the trade-off is visible before you choose.
+others, so the trade-off is visible before you choose. They are measured
+values, not limits: no tier requires a number.
+
+A runtime embedded in a component is fixed when the component is built: a
+security fix in CPython, QuickJS, StarlingMonkey, Go's or .NET's runtime
+needs a rebuild and a redeploy of the component, not a server upgrade
+([security and limits](language-support.md#9-security-limits-and-measurements)).
 
 ## Bring your own
 
 If your language can produce a component that imports and exports what the
-world declares, it works: there is nothing WasmKeep-specific in the binary
-format. Generate bindings from
+world declares, it works, whatever its tier: there is nothing
+WasmKeep-specific in the binary format. Generate bindings from
 [`crates/wasmkeep-wit/wit`](../crates/wasmkeep-wit/wit) with your toolchain's
 `wit-bindgen` (or equivalent), and check the result with
 `wasm-tools component wit your.wasm`.
+
+If your toolchain only builds WASI 0.1 core modules, build a **reactor**
+module (no `_start`) that already contains those bindings, and turn it
+into a component with
+[`scripts/componentize-core.sh`](../scripts/componentize-core.sh), which
+applies the WASI 0.1 adapter of the Wasmtime version WasmKeep uses; that
+is how the C, Zig and D SDKs build. The adapter serves your language's
+own system calls only: it does not add the actor's hooks or imports, and
+nothing stubs what is missing. A `wasmkeep build` command that does this
+and checks the result against the world is planned
+([what it will and will not do](language-support.md#4-tools-are-open-to-every-language)).
+`wasmkeep deploy` checks every component, however it was built.

@@ -53,6 +53,14 @@ The text under a version's heading is its GitHub release text
 
 ### Changed
 
+- **Language support tiers and the WASI 0.3 column are published**
+  (docs). The new [language support policy](docs/language-support.md)
+  defines the tiers (Supported, Experimental, Partial / community,
+  Unlisted), the build classes and the WASI 0.3 status of each language;
+  [Languages](docs/languages.md) follows it. Python, C and C++, Zig and
+  Go (TinyGo) are Supported under time-boxed exceptions until 0.18, Go
+  (standard), D, MoonBit and C# are Experimental, and the rest are
+  Unlisted.
 - **The aggregation and sharding wires are frozen at `v1`** (ADR 0047,
   ADR 0049). `wasmkeep-aggregate/v1/` and `wasmkeep-shard/v1/` no longer
   change with the SDK: a caller and a node built from different SDK
