@@ -41,6 +41,17 @@ that a shard put back by a restore asks the keeper past what it saw.
 
 ## Pool limits for a whole cluster: `pool-total`
 
+## Connector refusals
+
+- A Redis binding now answers `not-allowed` to `MIGRATE` and `SENTINEL`
+  in every mode (before, outside cluster mode, `MIGRATE` was sent). An
+  app that moved keys between servers with `MIGRATE` must do it outside
+  the binding. To refuse it from scripts as well, remove it from the
+  binding's Redis user (`-migrate`).
+- A NATS binding's `server` and `jetstream` errors carry the node's text,
+  not the server's: match on the error's kind and on `err_code`, never on
+  the description.
+
 ## Before you start
 
 ## Removed in 0.16

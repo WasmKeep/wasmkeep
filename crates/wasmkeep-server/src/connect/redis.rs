@@ -292,6 +292,14 @@ pub(super) fn refused(args: &[Vec<u8>]) -> Option<String> {
         "ACL",
         "MODULE",
         "CLUSTER",
+        // The server opens a connection to an address the guest names
+        // (ADR 0032, section 9): `MIGRATE` sends a key's value to any host
+        // and port, a sentinel's `SENTINEL MONITOR` (or `SET`) watches
+        // one. `REPLICAOF`, `SLAVEOF`, `FAILOVER` and `CLUSTER MEET` are
+        // above. A script (`EVAL`, `FCALL`) can still call `MIGRATE`: the
+        // binding's Redis user should not have it (`-migrate`).
+        "MIGRATE",
+        "SENTINEL",
     ];
     if ALWAYS.iter().any(|c| c.as_bytes() == name.as_slice()) {
         return Some(format!("{named} is refused on a pooled connection"));
@@ -965,6 +973,25 @@ mod tests {
             assert!(refused(&args(refused_one)).is_some(), "{refused_one:?}");
         }
         assert!(refused(&[]).is_some());
+        // #604: commands that make the server open a connection to an
+        // address the guest names (and send it a key's value) are refused
+        // on every binding, whatever the mode: `MIGRATE` to a host the
+        // node's `--allow-connection` never opened, in its one-key and
+        // `KEYS` forms; a sentinel's `SENTINEL MONITOR` on a binding that
+        // points at a sentinel.
+        for dials_out in [
+            &["MIGRATE", "169.254.169.254", "80", "k", "0", "1000"][..],
+            &[
+                "migrate", "10.0.0.9", "25", "", "0", "1000", "COPY", "KEYS", "a", "b",
+            ],
+            &["sentinel", "monitor", "m", "10.0.0.9", "6379", "1"],
+            &["REPLICAOF", "10.0.0.9", "6379"],
+            &["SLAVEOF", "10.0.0.9", "6379"],
+            &["CLUSTER", "MEET", "10.0.0.9", "6379"],
+            &["FAILOVER", "TO", "10.0.0.9", "6379"],
+        ] {
+            assert!(refused(&args(dials_out)).is_some(), "{dials_out:?}");
+        }
         for allowed in [
             &["SET", "k", "v", "NX"][..],
             &["EVAL", "return 1", "0"],

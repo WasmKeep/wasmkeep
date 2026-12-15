@@ -34,7 +34,6 @@
 //! checked address ([`kill`]).
 
 use std::io;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -43,7 +42,7 @@ use wasmkeep_wit::wasmkeep::connect::mysql::{
 };
 
 use super::super::Failure;
-use super::super::policy::ConnectFailure;
+use super::super::policy::{Checked, ConnectFailure};
 use super::super::wire::{Io, ReadError, Role};
 
 /// An answer's budget: rows and bytes left. Each row's packet is charged
@@ -157,7 +156,7 @@ pub(in crate::connect) enum Flavor {
 /// it was checked for, TLS with the same name, and the same login.
 #[derive(Clone)]
 pub(in crate::connect) struct Route {
-    pub(in crate::connect) addr: SocketAddr,
+    pub(in crate::connect) addr: Checked,
     pub(in crate::connect) tls: Option<(
         Arc<rustls::ClientConfig>,
         rustls::pki_types::ServerName<'static>,
@@ -1380,7 +1379,11 @@ impl Conn {
             io: Box::new(tokio::io::empty()),
             seq: 0,
             route: Route {
-                addr: SocketAddr::from(([127, 0, 0, 1], 3306)),
+                addr: Checked::under(
+                    &crate::connect::ConnectPolicy::default(),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], 3306)),
+                    true,
+                ),
                 tls: None,
                 login: Arc::new(Login {
                     user: String::new(),
@@ -1400,11 +1403,12 @@ impl Conn {
 }
 
 /// Ends the statement session `thread` runs with `KILL QUERY`, on a new
-/// session to the same checked address, with the same TLS and login, and
+/// session to the same checked address, dialled through the policy again,
+/// with the same TLS and login, and
 /// waits for its answer: what tells the pool the kill was answered. `KILL
 /// QUERY` ends the statement, not the session (closed already).
 pub(in crate::connect) async fn kill(route: &Route, thread: u32) -> bool {
-    let Ok(tcp) = tokio::net::TcpStream::connect(route.addr).await else {
+    let Ok(tcp) = route.addr.dial().await else {
         return false;
     };
     let Ok(mut conn) = Conn::login(Box::new(tcp), route.clone(), Startup::default()).await else {
@@ -1445,6 +1449,23 @@ mod tests {
     const PASSWORD: &str = "k2-s3cret-pw";
     const NONCE: [u8; 20] = *b"abcdefghijklmnopqrst";
 
+    #[tokio::test]
+    async fn a_kill_goes_only_where_the_policy_allows() {
+        // #597: `KILL QUERY`'s session is dialled through the policy; under
+        // one that does not allow the server's address, nothing reaches it
+        // (and its login, with the binding's password, is never sent).
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut r = route(false);
+        r.addr = Checked::under(&crate::connect::ConnectPolicy::default(), addr, true);
+        assert!(!kill(&r, 7).await);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), l.accept())
+                .await
+                .is_err()
+        );
+    }
+
     fn route(tls: bool) -> Route {
         let tls = tls.then(|| {
             use rustls::pki_types::pem::PemObject as _;
@@ -1460,7 +1481,11 @@ mod tests {
             )
         });
         Route {
-            addr: SocketAddr::from(([127, 0, 0, 1], 3306)),
+            addr: Checked::under(
+                &crate::connect::ConnectPolicy::default(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 3306)),
+                true,
+            ),
             tls,
             login: Arc::new(Login {
                 user: "app".into(),

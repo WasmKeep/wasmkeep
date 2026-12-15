@@ -127,10 +127,18 @@ case, alone or in a pipeline or a block (which then sends nothing):
   `ACL`, `MODULE`, `CLUSTER`, `SCRIPT KILL`, `FUNCTION KILL`, and
   `SCRIPT DEBUG`, which turns the connection's next script into a
   debugging session;
+- the commands that make the server connect to an address the caller
+  names, which the node's `--allow-connection` policy never checked:
+  `MIGRATE` (it sends a key's value to any host and port), `SENTINEL`
+  (`SENTINEL MONITOR` on a sentinel), and `REPLICAOF`, `SLAVEOF`,
+  `FAILOVER` and `CLUSTER` above, on every binding whatever its mode;
 - an empty command.
 
 Scripts (`EVAL`, `EVALSHA`, `FCALL`) are allowed: they are how Redis does
-a conditional write in one step. A script runs to its end or to the
+a conditional write in one step. A script can call `MIGRATE` itself
+(Redis allows it from a script), which the node cannot see: give the
+binding a Redis user without it (`ACL SETUSER app ... -migrate`, or
+`-@dangerous`). A script runs to its end or to the
 call's timeout, after which the node closes the connection; Redis keeps
 running the script anyway, and other clients wait for it. Since nothing
 a caller may send changes the session, a connection goes back to the

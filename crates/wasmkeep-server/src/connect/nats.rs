@@ -714,7 +714,10 @@ impl Conn {
         out.extend_from_slice(b"\r\nPING\r\n");
         *sent = true;
         self.send(&out).await?;
-        match self.answer(sid, reply_to, jetstream, caps).await {
+        match self
+            .answer(&message.subject, sid, reply_to, jetstream, caps)
+            .await
+        {
             // The stream may have kept the message: its answer passing a
             // cap says nothing of that.
             Err(ReadError::TooLarge) if jetstream => Ok((
@@ -729,10 +732,11 @@ impl Conn {
         }
     }
 
-    /// Reads what the server answers a call sent with the subscription id
-    /// `sid` and the reply subject `reply_to`.
+    /// Reads what the server answers a call to `subject` sent with the
+    /// subscription id `sid` and the reply subject `reply_to`.
     async fn answer(
         &mut self,
+        subject: &str,
         sid: u64,
         reply_to: Option<String>,
         jetstream: bool,
@@ -789,8 +793,16 @@ impl Conn {
                     false,
                 ));
             }
-            // A subscription of the call's may still be live.
-            return Ok((Err(Failure::Server(e)), reusable && reply_to.is_none()));
+            // A subscription of the call's may still be live. The guest
+            // gets a fixed text naming the subject it sent, never the
+            // server's, which may hold anything, the session's credentials
+            // included.
+            return Ok((
+                Err(Failure::Server(format!(
+                    "publishing to \"{subject}\" is refused by the server's permissions"
+                ))),
+                reusable && reply_to.is_none(),
+            ));
         }
         let Some((headers, payload)) = got else {
             return Ok((Ok(Answer::Published(None)), reusable));
@@ -849,6 +861,45 @@ impl Conn {
     }
 }
 
+/// The text a stream's refusal of a publish carries to the guest, by its
+/// JetStream `err_code`: `nats-server`'s own description for the codes a
+/// publish can meet (without the values a template fills in), else a fixed
+/// text. Never the server's text, which may hold anything.
+fn jetstream_text(err_code: u16) -> &'static str {
+    match err_code {
+        10023 => "insufficient resources",
+        10047 => "insufficient storage resources available",
+        10054 => "message size exceeds maximum allowed",
+        10059 => "stream not found",
+        10060 => "expected stream does not match",
+        10063 => "expected stream sequence does not match",
+        10070 => "wrong last msg ID",
+        10071 | 10164 => "wrong last sequence",
+        10097 => "header size exceeds maximum allowed of 64k",
+        10109 => "invalid operation on sealed stream",
+        10118 | 10194 => "stream is offline",
+        10158 => "duplicate message id is in process",
+        10163 => "expected last sequence per subject temporarily unavailable",
+        10165 => "invalid per-message TTL",
+        10166 => "per-message TTL is disabled",
+        10167 => "too many requests",
+        10168 => "message counters is disabled",
+        10169 => "message counter increment is missing",
+        10170 => "message counter has payload",
+        10171 => "message counter increment is invalid",
+        10172 => "message counter is broken",
+        10180 => "min last sequence",
+        10188 => "message schedules is disabled",
+        10189 => "message schedules pattern is invalid",
+        10190 => "message schedules target is invalid",
+        10191 => "message schedules invalid per-message TTL",
+        10192 => "message schedules invalid rollup",
+        10193 => "missing sequence for expected last sequence per subject",
+        10227 => "message stream source header is not allowed",
+        _ => "the stream refused the message",
+    }
+}
+
 /// A JetStream stream's answer to a publish: its acknowledgement, or its
 /// refusal. One that does not read as either: the message may have been
 /// kept.
@@ -871,7 +922,7 @@ pub(super) fn ack(payload: &[u8]) -> Result<Answer, Failure> {
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|c| u16::try_from(c).ok())
         };
-        let (Some(code), Some(err_code), Some(description)) = (
+        let (Some(code), Some(err_code), Some(_)) = (
             code("code"),
             code("err_code"),
             error.get("description").and_then(serde_json::Value::as_str),
@@ -882,10 +933,13 @@ pub(super) fn ack(payload: &[u8]) -> Result<Answer, Failure> {
         if !matches!(sequence, None | Some(Some(0))) || code < 400 {
             return Err(unknown());
         }
+        // The description is the node's, from the code (#618): the
+        // server's own may hold anything, the session's credentials
+        // included.
         return Err(Failure::Jetstream(JetstreamError {
             code,
             err_code,
-            description: description.to_owned(),
+            description: jetstream_text(err_code).to_owned(),
         }));
     }
     let stream = value

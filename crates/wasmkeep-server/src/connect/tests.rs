@@ -566,7 +566,7 @@ async fn the_allowlist_is_checked_on_the_address_connected_to_after_resolution()
         ])
     });
     let (_stream, checked) = mixed.connect("db.test", port, true, far()).await.unwrap();
-    assert_eq!(checked, s.addr);
+    assert_eq!(checked.addr(), s.addr);
     // Each connect resolves and checks again: a name whose answer moves to
     // a private address is refused on the next connect.
     let flips = Arc::new(AtomicBool::new(false));

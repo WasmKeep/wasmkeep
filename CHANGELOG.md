@@ -91,6 +91,30 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **Redis: `MIGRATE` and `SENTINEL` are refused on every binding**
+  (#604, ADR 0032, section 9). `MIGRATE` makes the Redis server connect
+  to a host and port the guest names and send it a key's value, from the
+  server's network position, which the node's `--allow-connection`
+  policy never checked; outside cluster mode it was allowed. It is now
+  `not-allowed` in any mode, as is `SENTINEL` (`SENTINEL MONITOR` on a
+  binding that points at a sentinel). `REPLICAOF`, `SLAVEOF`, `FAILOVER`
+  and `CLUSTER` were already refused. A script can still call `MIGRATE`:
+  give the binding's Redis user `-migrate`.
+- **NATS: no server text reaches the guest in an error** (#618). A
+  permissions refusal is now `server` with the text `publishing to
+  "SUBJECT" is refused by the server's permissions`, the subject the guest sent,
+  and a stream's refusal (`jetstream`) carries its two codes and the
+  node's description of the `err_code` (`wrong last sequence` for
+  `10071`; `the stream refused the message` for a code it does not
+  know), not the server's text. A compromised server that holds the
+  binding's credentials can no longer reflect them to the guest in an
+  error.
+- **The PostgreSQL cancel and MySQL's `KILL QUERY` are dialled through
+  the connection policy** (#597, ADR 0032, section 9). They went to the
+  address the first connection was checked for without asking the
+  policy again; they now go through it like every other connector
+  socket. No behaviour changes while a pool's policy is the one it was
+  opened under.
 - **A `peer-held` owner lost during its restore no longer leaves its actor
   waiting for `accept-loss`** (#579, #581, ADR 0046, amendment of
   2026-12-14). An acquisition named the tenure's witness in the ownership
