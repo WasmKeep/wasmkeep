@@ -310,11 +310,30 @@ The text under a version's heading is its GitHub release text
   on** (#641): after `wasmkeep cluster markers clean` with a 0.14
   `wasmkeep`, resume the restore with `--resume <id>`, or cancel it with
   `--abort`. It stops in its first phase, with nothing cleared.
-- **The witness store's sweep no longer drops a tenure on an async
-  worker** (#620, ADR 0046). Dropping a large tenure (a remove and a
-  directory fsync per segment) ran under the store's lock on the async
-  runtime; it now runs on a blocking thread, as every other call of the
-  store does.
+- **The witness store's sweep no longer holds the store for a whole
+  tenure** (#620, ADR 0046, amendment of 2026-12-15). Dropping a large
+  tenure (a remove and a directory fsync per segment, up to 8,192) ran
+  under the store's lock, so appends of every app on that store could
+  miss the owner's one second wait behind it. It now runs on a blocking
+  thread, as every other call of the store does, and drops at most 64
+  segments under one turn of the lock, each step a landing at an
+  intermediate segment; it stops if a call comes about the tenure
+  between two steps.
+- **The witness store's sweep checks every segment it drops, not the
+  last one alone** (#621, ADR 0046, amendment of 2026-12-15). It now also
+  lists the actor's history from the tenure's first held segment, and
+  keeps the tenure if an earlier segment is not listed. Every uploader
+  lands a tenure's segments in order, so this changes nothing today; a
+  writer that did not would have let the sweep drop a segment the bucket
+  never held.
+- **The witness store's sweep drops segments a collection removed under
+  a snapshot of their own generation** (#622, in part; ADR 0046,
+  amendment of 2026-12-15). A tenure whose owner went on writing after
+  its store missed the landings had its segments collected from the
+  bucket within an hour, and kept them on the store for good; a snapshot
+  of the same generation above them, with its own segment, now shows
+  them. Segments a later generation's collection removed are still kept:
+  that is also what an accepted loss looks like.
 
 ## 0.15.1 (2026-12-15)
 

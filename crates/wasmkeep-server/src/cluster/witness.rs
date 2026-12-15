@@ -5,11 +5,12 @@
 //! to isolate tenants. The sending side is `witness_client`.
 //!
 //! Each app's runtime also sweeps its tenures ([`sweep_loop`]; ADR 0046,
-//! amendment of 2026-12-12): one no owner has called about for
-//! [`SWEEP_AGE`] has its last segment held read back from the actor's
-//! history in the bucket, and once the bucket returns it with the same
-//! bytes, what the tenure holds up to there is dropped, as the landing its
-//! owner owed would have dropped it.
+//! amendments of 2026-12-12 and 2026-12-15): one no owner has called about
+//! for [`SWEEP_AGE`] has its last segment held read back from the actor's
+//! history in the bucket, and the history listed from its first held
+//! segment on; once the bucket shows every segment held, what the tenure
+//! holds up to there is dropped, as the landing its owner owed would have
+//! dropped it, [`SWEEP_STEP`] segments under one turn of the store's lock.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -22,7 +23,7 @@ use std::time::Duration;
 use http_body_util::BodyExt;
 use hyper::{Request, Response, StatusCode};
 use wasmkeep_cluster::witness::{
-    ANSWER_WAIT, Answer, BACKLOG_AGE, Disk, Error, Held, STORE_BYTES, Store, StoreId, Swept,
+    ANSWER_WAIT, Answer, BACKLOG_AGE, Disk, Error, Held, STORE_BYTES, Shown, Store, StoreId, Swept,
     codec::{Message, REQUEST_BYTES},
 };
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
@@ -59,16 +60,40 @@ const EPOCHS: &str = "witness-apps";
 /// Counted on this process's monotonic clock from the tenure's last call,
 /// or from the store's opening for a tenure not called about since: a
 /// node restarted more often than this sweeps nothing. The sweep's safety
-/// does not rest on it: it drops only up to a segment the bucket returned,
-/// with its bytes.
+/// does not rest on it: it drops only segments the bucket shows
+/// ([`Store::sweep`]).
 pub(crate) const SWEEP_AGE: Duration = Duration::from_secs(24 * 3600);
-/// The tenures one sweep pass asks the bucket about, at most: one GET of
-/// one segment (at most one append's bytes) each. The oldest first; one
-/// the bucket did not show covered is asked again an age later.
+/// The tenures one sweep pass asks the bucket about, at most: a listing of
+/// its history's snapshots and of its segment keys from its first held
+/// one (a page for most), and one GET of one segment (at most one append's
+/// bytes) each. The oldest first; one the bucket did not show covered is
+/// asked again an age later.
 const SWEEP_TENURES: usize = 16;
 /// How long a sweep waits for the bucket's answer, and again for the
 /// segment's bytes.
 const SWEEP_READ: Duration = Duration::from_secs(30);
+/// The segments a sweep drops under one turn of the store's lock (#620):
+/// a remove and a directory fsync each, so a call of any app on the store
+/// waits behind one step at most, well within an owner's answer wait
+/// ([`ANSWER_WAIT`]), where a tenure holds up to 8192.
+const SWEEP_STEP: usize = 64;
+/// The segment keys a sweep lists from a tenure's first held segment on,
+/// at most: what a tenure can hold, and a page more. A listing that ends
+/// first shows less, and keeps bytes.
+const SWEEP_KEYS: usize = wasmkeep_cluster::witness::TENURE_ENTRIES + 1000;
+
+/// What a sweep read of a tenure's history in the bucket
+/// ([`Cluster::witness_sweep_read`]).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SweepRead {
+    /// The bytes under the last held segment's key: `None` for no such
+    /// object, or one of another length (not read).
+    pub(crate) last: Option<bytes::Bytes>,
+    /// The keys listed, relative to the history (`wal/...`,
+    /// `snapshot/...`): the segments from the first held one on, and the
+    /// snapshots.
+    pub(crate) keys: std::collections::BTreeSet<String>,
+}
 
 type Stores = BTreeMap<PathBuf, Weak<NodeStore>>;
 static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
@@ -202,6 +227,25 @@ pub(crate) struct Witness {
     /// When the current drain first found the store holding this app's
     /// bytes, and whether what was left was reported.
     drain_waits: Mutex<Option<(tokio::time::Instant, bool)>>,
+    /// What a test runs between two steps of a sweep.
+    #[cfg(test)]
+    between_steps: Mutex<StepHook>,
+}
+
+/// What a test runs between two steps of a sweep, with the store's lock
+/// free.
+#[cfg(test)]
+#[derive(Default)]
+struct StepHook(Option<StepFn>);
+
+#[cfg(test)]
+type StepFn = Box<dyn FnMut(&Witness) + Send>;
+
+#[cfg(test)]
+impl std::fmt::Debug for StepHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepHook")
+    }
 }
 
 impl Witness {
@@ -306,6 +350,8 @@ impl Witness {
             draining: std::sync::atomic::AtomicBool::new(false),
             node_draining: std::sync::atomic::AtomicBool::new(false),
             drain_waits: Mutex::new(None),
+            #[cfg(test)]
+            between_steps: Mutex::new(StepHook::default()),
         })
     }
 
@@ -749,20 +795,23 @@ impl Witness {
         account_in(&self.node, &self.app, before, after);
     }
 
-    /// One pass of this app's sweep (ADR 0046, amendment of 2026-12-12):
-    /// of the tenures of this app that hold bytes and have been quiet for
-    /// `age` (no call, and no judgment of a sweep), the oldest
-    /// [`SWEEP_TENURES`]. For each, the bucket is asked for its last
-    /// segment held, under the actor's history key, with the store's lock
-    /// free; then, under it again, and only if no call came about the
-    /// tenure meanwhile, the store drops what the tenure holds up to that
-    /// segment if the bucket returned its very bytes ([`Store::sweep`]).
+    /// One pass of this app's sweep (ADR 0046, amendments of 2026-12-12
+    /// and 2026-12-15): of the tenures of this app that hold bytes and
+    /// have been quiet for `age` (no call, and no judgment of a sweep), the
+    /// oldest [`SWEEP_TENURES`]. For each, the bucket is asked, with the
+    /// store's lock free, for its last segment held under the actor's
+    /// history key, and for a listing of the history from its first held
+    /// segment on; then the store drops what the bucket shows of the tenure
+    /// ([`Store::sweep`]), [`SWEEP_STEP`] segments under one turn of its
+    /// lock, and only while no call came about the tenure since it was
+    /// judged.
     ///
     /// Kept, and judged again an age later: a segment the bucket does not
-    /// return (not there, its history removed with its actor, or other
-    /// bytes under its key), an actor named by a digest (no history key
-    /// can be read from it), a bucket that does not answer. Neither an
-    /// absent history nor the age is taken as proof of anything.
+    /// show (not there, its history removed with its actor, other bytes
+    /// under its key, an earlier one not listed), an actor named by a
+    /// digest (no history key can be read from it), a bucket that does not
+    /// answer. Neither an absent history nor the age is taken as proof of
+    /// anything.
     pub(crate) async fn sweep_pass(&self, cluster: &Cluster, age: Duration) -> SweepPass {
         self.sweep_with(age, |tail, held| async move {
             cluster.witness_sweep_read(&tail, &held).await
@@ -775,7 +824,7 @@ impl Witness {
     async fn sweep_with<F, R>(&self, age: Duration, read: F) -> SweepPass
     where
         F: Fn(String, Held) -> R,
-        R: std::future::Future<Output = Result<Option<bytes::Bytes>, String>>,
+        R: std::future::Future<Output = Result<SweepRead, String>>,
     {
         let prefix = format!("{}/", self.app);
         let opened = self.node.opened;
@@ -808,91 +857,146 @@ impl Witness {
         let mut pass = SweepPass::default();
         for (held, since) in due {
             let actor = &held.actor[prefix.len()..];
-            let read = match super::witness_client::history_tail(actor) {
+            let read: Result<SweepRead, &'static str> = match super::witness_client::history_tail(actor) {
                 None => Err("unnamed"),
                 Some(tail) => read(tail.to_owned(), held.clone())
                     .await
                     .map_err(|why| {
-                        tracing::debug!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, error = %why, "the witness store's sweep could not read a tenure's last segment from the bucket: kept");
+                        tracing::debug!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, error = %why, "the witness store's sweep could not read a tenure's history from the bucket: kept");
                         "failed"
                     }),
             };
-            // Under the store's lock, on a blocking thread (#620): a drop
-            // is a persist, then a remove and a directory fsync per segment
-            // (up to 8192 of one tenure), as every other call of the store
-            // runs, never on an async worker.
-            let (node, app, judged) = (Arc::clone(&self.node), self.app.clone(), held.clone());
-            let decided = tokio::task::spawn_blocking(move || {
-                let key = (judged.actor.clone(), judged.generation);
-                let mut s = node.state();
-                // A call came about the tenure since it was judged (an
-                // owner or a takeover at work on it), or its stamp was let
-                // go when it held nothing for a moment: the next pass sees
-                // it. Only an optimisation: `Store::sweep` checks what it
-                // drops itself.
-                if s.quiet.get(&key).copied().unwrap_or(opened) != since {
-                    return None;
-                }
-                // Judged: not again before another age, whatever came of
-                // it.
-                s.quiet.insert(key, tokio::time::Instant::now());
-                let read = match read {
-                    Ok(read) => read,
-                    Err(outcome) => return Some(Err(outcome)),
+            let read = Arc::new(read);
+            // The judgment's own stamp, once it is taken: a step finding
+            // another one stops there.
+            let mut stamp: Option<tokio::time::Instant> = None;
+            let mut dropped = 0;
+            let outcome = loop {
+                // Under the store's lock, on a blocking thread, one step at
+                // a time (#620): a step is a persist, then a remove and a
+                // directory fsync per segment, at most [`SWEEP_STEP`] of
+                // them; between two steps the lock is free, and the tenure
+                // is what a landing told at the last segment dropped leaves.
+                let (node, app, judged) = (Arc::clone(&self.node), self.app.clone(), held.clone());
+                let read = Arc::clone(&read);
+                let step = tokio::task::spawn_blocking(move || {
+                    let key = (judged.actor.clone(), judged.generation);
+                    let mut s = node.state();
+                    // A call came about the tenure since it was judged (an
+                    // owner or a takeover at work on it), or its stamp was
+                    // let go when it held nothing for a moment: the next
+                    // pass sees it. Only an optimisation: `Store::sweep`
+                    // checks what it drops itself, at every step.
+                    // After the first step, a call at the judgment's very
+                    // instant counts as one since.
+                    let quiet = s.quiet.get(&key).copied().unwrap_or(opened);
+                    let called = stamp
+                        .is_some_and(|stamp| s.calls.get(&key).is_some_and(|call| *call >= stamp));
+                    if quiet != stamp.unwrap_or(since) || called {
+                        return None;
+                    }
+                    // Judged: not again before another age, whatever came
+                    // of it.
+                    let stamp = *stamp.get_or_insert_with(|| {
+                        let now = tokio::time::Instant::now();
+                        s.quiet.insert(key, now);
+                        now
+                    });
+                    let read = match &*read {
+                        Ok(read) => read,
+                        Err(outcome) => return Some((stamp, Err(*outcome))),
+                    };
+                    let shown = Shown {
+                        last: read.last.as_deref(),
+                        keys: &read.keys,
+                    };
+                    let before = s.store.bytes();
+                    let swept = s.store.sweep(&judged, shown, SWEEP_STEP);
+                    let after = s.store.bytes();
+                    account_in(&node, &app, before, after);
+                    let over = s.store.retirable() > 0;
+                    Some((stamp, Ok((swept, over))))
+                })
+                .await;
+                let (swept, over) = match step {
+                    // A call since the judgment, or since the last step.
+                    Ok(None) => break Ok(Swept::Gone),
+                    Ok(Some((taken, Ok(decided)))) => {
+                        stamp = Some(taken);
+                        decided
+                    }
+                    Ok(Some((_, Err(outcome)))) => break Err(outcome),
+                    // The blocking thread panicked: what the store holds
+                    // stays, as after a failed disk.
+                    Err(_) => break Err("failed"),
                 };
-                let before = s.store.bytes();
-                let swept = s.store.sweep(&judged, read.as_deref());
-                let after = s.store.bytes();
-                account_in(&node, &app, before, after);
-                let over = s.store.retirable() > 0;
-                Some(Ok((swept, over)))
-            })
-            .await;
-            let (swept, over) = match decided {
-                Ok(None) => continue,
-                Ok(Some(Ok(decided))) => decided,
-                Ok(Some(Err(outcome))) => {
-                    crate::metrics::witness_swept(outcome, 0);
-                    pass.kept += 1;
-                    continue;
-                }
-                // The blocking thread panicked: what the store holds
-                // stays, as after a failed disk.
-                Err(_) => {
-                    crate::metrics::witness_swept("failed", 0);
-                    pass.kept += 1;
-                    continue;
-                }
-            };
-            match swept {
-                Ok(Swept::Dropped(bytes)) => {
+                if matches!(swept, Ok(Swept::More(_) | Swept::Dropped(_))) {
                     self.node.changed.notify_waiters();
                     if over {
                         self.node.retire_soon();
                     }
+                }
+                match swept {
+                    Ok(Swept::More(bytes)) => {
+                        dropped += bytes;
+                        #[cfg(test)]
+                        self.between_steps();
+                    }
+                    Ok(Swept::Dropped(bytes)) => {
+                        dropped += bytes;
+                        break Ok(Swept::Dropped(dropped));
+                    }
+                    Ok(other) => break Ok(other),
+                    Err(error) => {
+                        tracing::warn!(
+                            ?error,
+                            "the witness store's sweep failed on its disk: what it holds stays"
+                        );
+                        break Err("failed");
+                    }
+                }
+            };
+            match outcome {
+                Ok(Swept::Dropped(bytes)) => {
                     crate::metrics::witness_swept("dropped", bytes);
                     pass.dropped += 1;
-                    tracing::info!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, bytes, "swept a tenure from this node's witness store: no owner had called about it for {age:?}, and the bucket holds its last segment held");
+                    tracing::info!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, bytes, "swept a tenure from this node's witness store: no owner had called about it for {age:?}, and the bucket shows its segments held");
                 }
                 Ok(Swept::NotCovered) => {
                     crate::metrics::witness_swept("not_in_bucket", 0);
                     pass.kept += 1;
-                    tracing::debug!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, "the bucket does not hold the last segment a quiet tenure holds on this node's witness store: kept");
+                    tracing::debug!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, "the bucket does not show the segments a quiet tenure holds on this node's witness store: kept");
                 }
-                // Landed, sealed and told, or forgotten since the
-                // judgment: nothing to do.
-                Ok(Swept::Gone) => {}
-                Err(error) => {
-                    crate::metrics::witness_swept("failed", 0);
+                // Landed, sealed and told, or forgotten since the judgment,
+                // or a call came about it: nothing more to do, and what
+                // earlier steps dropped is counted.
+                Ok(Swept::Gone | Swept::More(_)) => {
+                    if dropped > 0 {
+                        crate::metrics::witness_swept("dropped", dropped);
+                        pass.dropped += 1;
+                        tracing::info!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, bytes = dropped, "swept part of a tenure from this node's witness store; the rest is for a later pass");
+                    }
+                }
+                Err(outcome) => {
+                    if dropped > 0 {
+                        crate::metrics::witness_swept("dropped", dropped);
+                    }
+                    crate::metrics::witness_swept(outcome, 0);
                     pass.kept += 1;
-                    tracing::warn!(
-                        ?error,
-                        "the witness store's sweep failed on its disk: what it holds stays"
-                    );
                 }
             }
         }
         pass
+    }
+
+    /// What a test runs between two steps of a sweep, with the store's
+    /// lock free.
+    #[cfg(test)]
+    fn between_steps(&self) {
+        let mut hook = self.between_steps.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(hook) = hook.0.as_mut() {
+            hook(self);
+        }
     }
 }
 
@@ -1045,12 +1149,88 @@ impl Cluster {
         )
     }
 
-    /// What the bucket holds under the key of `held`'s last segment, in the
-    /// history whose key ends in `tail` ([`super::witness_client::history_tail`]):
-    /// its bytes; `None` for no such object, or one of another length (not
-    /// read). An error for a bucket that refused or did not answer within
-    /// [`SWEEP_READ`].
+    /// What the bucket shows of `held`'s tenure, in the history whose key
+    /// ends in `tail` ([`super::witness_client::history_tail`]): the
+    /// history's snapshots, its segment keys from the tenure's first held
+    /// segment on (#621), and, if the last held segment's key is listed,
+    /// what the bucket holds under it. An error for a bucket that refused
+    /// or did not answer within [`SWEEP_READ`].
     pub(crate) async fn witness_sweep_read(
+        &self,
+        tail: &str,
+        held: &Held,
+    ) -> Result<SweepRead, String> {
+        let keys = tokio::time::timeout(SWEEP_READ, self.witness_sweep_list(tail, held))
+            .await
+            .map_err(|_| "no answer".to_owned())??;
+        let last = if keys.contains(&held.key()) {
+            self.witness_sweep_get(tail, held).await?
+        } else {
+            None
+        };
+        Ok(SweepRead { last, keys })
+    }
+
+    /// The keys a sweep lists of the history whose key ends in `tail`,
+    /// relative to it: every snapshot, then the segments from `held`'s
+    /// first held one on (in transaction order), until one past the last
+    /// held segment and past the highest snapshot of its generation, or
+    /// [`SWEEP_KEYS`] of them.
+    async fn witness_sweep_list(
+        &self,
+        tail: &str,
+        held: &Held,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        use futures_util::TryStreamExt as _;
+        use wasmkeep_cluster::replication::Listing;
+        let folder = self.witness_sweep_location(tail, "");
+        let relative = |location: &super::StorePath| {
+            location
+                .as_ref()
+                .strip_prefix(folder.as_str())
+                .map(str::to_owned)
+        };
+        let mut keys = std::collections::BTreeSet::new();
+        let snapshots = super::StorePath::from(self.witness_sweep_location(tail, "snapshot"));
+        let mut listing = self.store.list(Some(&snapshots));
+        while let Some(meta) = listing.try_next().await.map_err(|e| e.to_string())? {
+            keys.extend(relative(&meta.location));
+        }
+        let until = Listing::from_keys(keys.iter().map(String::as_str))
+            .snapshots
+            .iter()
+            .filter(|s| s.generation == held.generation)
+            .map(|s| s.txid)
+            .chain([held.segment.txid])
+            .max()
+            .unwrap_or(held.segment.txid);
+        let wal = super::StorePath::from(self.witness_sweep_location(tail, "wal"));
+        let from = super::StorePath::from(self.witness_sweep_location(tail, &held.first_key()));
+        let mut listing = self.store.list_with_offset(Some(&wal), &from);
+        let mut listed = 0;
+        while listed < SWEEP_KEYS
+            && let Some(meta) = listing.try_next().await.map_err(|e| e.to_string())?
+        {
+            let Some(key) = relative(&meta.location) else {
+                continue;
+            };
+            let past = Listing::from_keys([key.as_str()])
+                .segments
+                .first()
+                .is_some_and(|s| s.id.txid > until);
+            if past {
+                break;
+            }
+            keys.insert(key);
+            listed += 1;
+        }
+        Ok(keys)
+    }
+
+    /// What the bucket holds under the key of `held`'s last segment, in the
+    /// history whose key ends in `tail`: its bytes; `None` for no such
+    /// object, or one of another length (not read).
+    async fn witness_sweep_get(
         &self,
         tail: &str,
         held: &Held,
@@ -2389,6 +2569,24 @@ mod tests {
         }
     }
 
+    /// What an in-order bucket shows of `held`'s tenure of segments made
+    /// by [`held_segment`]: every key from its first held segment to its
+    /// last, and `last` under the last one's.
+    fn shows(held: &Held, last: Option<Vec<u8>>) -> SweepRead {
+        SweepRead {
+            last: last.map(bytes::Bytes::from),
+            keys: (held.first.txid..=held.segment.txid)
+                .map(|txid| {
+                    format!(
+                        "wal/{txid:016x}-{:016x}-{:016x}.ltx",
+                        held.generation,
+                        u64::from(txid > 1)
+                    )
+                })
+                .collect(),
+        }
+    }
+
     /// What a sweep's bucket read was asked.
     #[derive(Default)]
     struct Bucket {
@@ -2417,7 +2615,8 @@ mod tests {
         let bucket = Bucket::default();
         let read = |tail: String, held: Held| {
             bucket.asked.lock().unwrap().push((tail, held.key()));
-            async { Ok(Some(bytes::Bytes::from(vec![6; 32]))) }
+            let read = shows(&held, Some(vec![6; 32]));
+            async move { Ok(read) }
         };
         assert_eq!(w.sweep_with(age, read).await, SweepPass::default());
         assert!(bucket.asked().is_empty(), "nothing is asked before the age");
@@ -2480,8 +2679,8 @@ mod tests {
                 .push((tail.clone(), held.key()));
             async move {
                 match tail.as_str() {
-                    "counter/a" => Ok(None),
-                    "counter/b" => Ok(Some(bytes::Bytes::from(vec![9; 32]))),
+                    "counter/a" => Ok(SweepRead::default()),
+                    "counter/b" => Ok(shows(&held, Some(vec![9; 32]))),
                     _ => Err("no answer".to_owned()),
                 }
             }
@@ -2522,19 +2721,19 @@ mod tests {
         let age = Duration::from_secs(60);
         tokio::time::advance(age).await;
         let owner = Arc::clone(&w);
-        let read = |_tail: String, _held: Held| {
+        let read = |_tail: String, held: Held| {
             let owner = Arc::clone(&owner);
             async move {
                 owner
                     .apply(held_segment(owner.id(), "counter/a", 2, 6), None)
                     .unwrap();
-                Ok(Some(bytes::Bytes::from(vec![5; 32])))
+                Ok(shows(&held, Some(vec![5; 32])))
             }
         };
         assert_eq!(w.sweep_with(age, read).await, SweepPass::default());
         assert_eq!(w.node.state().store.bytes(), 64);
         tokio::time::advance(age / 2).await;
-        let none = |_: String, _: Held| async { Ok(None) };
+        let none = |_: String, _: Held| async { Ok(SweepRead::default()) };
         assert_eq!(w.sweep_with(age, none).await, SweepPass::default());
     }
 
@@ -2550,10 +2749,155 @@ mod tests {
             .unwrap();
         let age = Duration::from_secs(60);
         tokio::time::advance(age).await;
-        let all = |_: String, _: Held| async { Ok(Some(bytes::Bytes::from(vec![5; 32]))) };
+        let all = |_: String, held: Held| async move { Ok(shows(&held, Some(vec![5; 32]))) };
         assert_eq!(w.sweep_with(age, all).await, SweepPass::default());
         assert!(!other.empty());
         assert_eq!(other.sweep_with(age, all).await.dropped, 1);
         assert!(other.empty());
+    }
+
+    /// #621: a sweep's read of the bucket, under every node prefix: the
+    /// history's snapshots, its segment keys from the tenure's first held
+    /// one up to its last held (and no further: the snapshot here is below
+    /// it), never another actor's whose name starts the same, and the last
+    /// held segment's bytes.
+    #[tokio::test]
+    async fn a_sweep_lists_and_reads_the_history_where_its_uploaders_wrote_it() {
+        use object_store::ObjectStoreExt as _;
+        let segment = |txid: u64, generation: u64, parent: u64| {
+            format!("wal/{txid:016x}-{generation:016x}-{parent:016x}.ltx")
+        };
+        let snapshot = "snapshot/0000000000000001-0000000000000001.ltx".to_owned();
+        for prefix in ["", "p", "p/"] {
+            let store: Arc<dyn object_store::ObjectStore> =
+                Arc::new(object_store::memory::InMemory::new());
+            let mut config =
+                super::super::ClusterConfig::new("n1", "http://n1", Arc::clone(&store));
+            config.prefix = prefix.into();
+            let c = Cluster::new(
+                &config,
+                &wasmkeep_cluster::state_root::StateRoot::new("ignored/", "acme", "blog"),
+            )
+            .unwrap();
+            let address = wasmkeep_runtime::ActorAddress::new("acme", "chat", "room-1").unwrap();
+            let sibling = wasmkeep_runtime::ActorAddress::new("acme", "chat", "room-10").unwrap();
+            let wire = super::super::witness_actor(&address).unwrap();
+            let tail = super::super::witness_client::history_tail(&wire).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let w = Witness::open(dir.path(), "acme/blog").unwrap();
+            for txid in 2..=3 {
+                w.apply(held_segment(w.id(), &wire, txid, 5), None).unwrap();
+            }
+            let held = w.node.state().store.held().next().unwrap();
+            let history = c.history_key(&address);
+            let objects = [
+                (format!("{history}/{}", segment(1, 1, 0)), vec![5; 32]),
+                (format!("{history}/{}", segment(2, 1, 1)), vec![5; 32]),
+                (format!("{history}/{}", segment(3, 1, 1)), vec![5; 32]),
+                (format!("{history}/{}", segment(4, 1, 1)), vec![5; 32]),
+                (format!("{history}/{snapshot}"), vec![1]),
+                (
+                    format!("{}/{}", c.history_key(&sibling), segment(2, 1, 1)),
+                    vec![5; 32],
+                ),
+            ];
+            for (key, bytes) in objects {
+                store
+                    .put(&super::super::StorePath::from(key), bytes.into())
+                    .await
+                    .unwrap();
+            }
+            let read = c.witness_sweep_read(tail, &held).await.unwrap();
+            assert_eq!(
+                read.last.as_deref(),
+                Some(&[5; 32][..]),
+                "prefix {prefix:?}"
+            );
+            assert_eq!(
+                read.keys,
+                [segment(2, 1, 1), segment(3, 1, 1), snapshot.clone()].into(),
+                "prefix {prefix:?}"
+            );
+            // Other bytes under the last segment's key: not read.
+            store
+                .put(
+                    &super::super::StorePath::from(format!("{history}/{}", segment(3, 1, 1))),
+                    vec![5; 8].into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(c.witness_sweep_read(tail, &held).await.unwrap().last, None);
+        }
+    }
+
+    /// Holds segments `1..=n` of `actor`'s tenure 1.
+    fn hold(w: &Witness, actor: &str, n: u64) {
+        for txid in 1..=n {
+            w.apply(held_segment(w.id(), actor, txid, 5), None).unwrap();
+        }
+    }
+
+    /// #620: a large tenure is dropped [`SWEEP_STEP`] segments under one
+    /// turn of the store's lock: between two steps the lock is free, and
+    /// another tenure's append is answered.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_tenure_is_swept_in_steps_with_the_lock_free_between_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let n = 2 * SWEEP_STEP as u64 + 1;
+        hold(&w, "counter/a", n);
+        let age = Duration::from_secs(60);
+        tokio::time::advance(age).await;
+        let steps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen = Arc::clone(&steps);
+        w.between_steps.lock().unwrap().0 = Some(Box::new(move |w: &Witness| {
+            let step = seen.fetch_add(1, Ordering::SeqCst) + 1;
+            // Answered while the sweep is between two steps.
+            assert_eq!(
+                w.apply(held_segment(w.id(), "counter/b", step, 6), None),
+                Ok(Message::Held { store: w.id() })
+            );
+            let left = w.node.state().store.bytes();
+            assert_eq!(
+                left,
+                (n as usize - step as usize * SWEEP_STEP) * 32 + step as usize * 32
+            );
+        }));
+        let read = |_: String, held: Held| async move { Ok(shows(&held, Some(vec![5; 32]))) };
+        assert_eq!(
+            w.sweep_with(age, read).await,
+            SweepPass {
+                dropped: 1,
+                kept: 0
+            }
+        );
+        assert_eq!(steps.load(Ordering::SeqCst), 2, "three steps, two gaps");
+        // What is left is the other tenure's, appended between the steps.
+        assert_eq!(w.node.state().store.bytes(), 2 * 32);
+    }
+
+    /// #620: the owner calls about the tenure between two steps (it came
+    /// back): the sweep stops there, and what is left, up to the segment
+    /// judged and above it, is for a pass an age after that call.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_between_two_steps_stops_the_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "t/shop").unwrap();
+        let n = 2 * SWEEP_STEP as u64 + 1;
+        hold(&w, "counter/a", n);
+        let age = Duration::from_secs(60);
+        tokio::time::advance(age).await;
+        w.between_steps.lock().unwrap().0 = Some(Box::new(move |w: &Witness| {
+            w.apply(held_segment(w.id(), "counter/a", n + 1, 5), None)
+                .unwrap();
+        }));
+        let read = |_: String, held: Held| async move { Ok(shows(&held, Some(vec![5; 32]))) };
+        assert_eq!(w.sweep_with(age, read).await.dropped, 1, "in part");
+        let left = (n as usize + 1 - SWEEP_STEP) * 32;
+        assert_eq!(w.node.state().store.bytes(), left);
+        w.between_steps.lock().unwrap().0 = None;
+        tokio::time::advance(age / 2).await;
+        assert_eq!(w.sweep_with(age, read).await, SweepPass::default());
+        assert_eq!(w.node.state().store.bytes(), left);
     }
 }
