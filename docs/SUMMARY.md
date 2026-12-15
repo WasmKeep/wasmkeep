@@ -33,6 +33,7 @@
 - [Key-value and queues](kv-and-queues.md)
 - [Workflows](workflows.md)
 - [A database kept by one actor](database.md)
+- [Connections: many actors, one database](connections.md)
 - [PostgreSQL through a connection](connect-postgres.md)
 - [Redis and Valkey through a connection](connect-redis.md)
 - [MySQL and MariaDB through a connection](connect-mysql.md)

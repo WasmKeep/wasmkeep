@@ -29,6 +29,8 @@ pooler = "transaction"          # optional (0.15): see "Through PgBouncer"
 transaction-timeout-ms = 5000   # optional (0.15): see "Transactions across calls"
 ```
 
+For how `pool` adds up across nodes and what a call does when none is free, see [Connections: many actors, one database](connections.md).
+
 A binding name is `[a-z][a-z0-9_]{0,31}`; an app has at most 8. A class
 not listed gets `not-allowed` on every call. The file holds no host and
 no password, so staging and production use the same file with different
