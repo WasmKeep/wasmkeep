@@ -109,7 +109,10 @@ test('mapped request authorization, birth only once, incoming hidden, wrong shar
         assert.equal(status(handleWith(target, w.dir(target), { ...req, path: PREFIX + 'kv/k/' + hex(toBytes('')) })), 503);
         w.finish();
         w.restart('kv/m.0');
-        assert.equal(c.get('')?.value.length, 5);
+        // The model's clock is now past the far expiry above, near 2^63 ms,
+        // where a number moves in steps of 2,048 ms: a 100 ms retry time is
+        // spent at once, so this read gets the default one.
+        assert.equal(Client.onMap('kv', 'm').route({ kind: 'shape', count: 1 }).get('')?.value.length, 5);
     }
     finally {
         close();

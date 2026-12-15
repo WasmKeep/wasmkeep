@@ -454,7 +454,9 @@ fn target_of(names: &Names, target: &str) -> Result<String, Error> {
 /// waited out (50 ms doubling to 800 ms, with jitter, at least the shard's
 /// delay), then the map is read again, at most once per wait. Only a
 /// shard's refusal is retried, never an attempt's error: a write whose call
-/// failed may have applied.
+/// failed may have applied. No attempt after the first is sent once
+/// `retry_for_ms` is spent, whatever led to it (a hint, a read of the map,
+/// a wait): the request is then `Closed`.
 pub(crate) fn routed<T, E, I: Io>(
     names: &Names,
     route: &Route,
@@ -503,7 +505,13 @@ pub(crate) fn routed<T, E, I: Io>(
     let mut wait = WAIT_FIRST_MS;
     let mut just_read = false;
     let mut hinted = false;
+    let mut first = true;
     loop {
+        // The retry time bounds every attempt after the first.
+        if !first && io.now_ms() >= deadline {
+            return Err(fail(Error::Closed));
+        }
+        first = false;
         let delay = match attempt(&target).map_err(Failure::Attempt)? {
             Reply::Served(t) => return Ok(t),
             Reply::Refused(Answer::Moved(_), Some(hint))

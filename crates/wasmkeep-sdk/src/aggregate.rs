@@ -233,7 +233,7 @@ impl Client {
             return (Err(e), false);
         }
         let r = wire::call(address, "POST", format!("{PREFIX}{op}"), vec![], body).map(|r| {
-            let unknown = wire::header(&r.headers, OUTCOME) == Some("unknown");
+            let unknown = outcome_unknown(&r.headers);
             (r.status, unknown, r.body)
         });
         outcome(address, r)
@@ -341,6 +341,14 @@ impl Client {
 /// The header on a host's answer for a request that may have run although
 /// the answer is not the actor's (`unknown`).
 const OUTCOME: &str = "x-wasmkeep-outcome";
+/// Whether an answer's headers mark its outcome unknown: any
+/// `x-wasmkeep-outcome` header (in any case) whose value is `unknown`,
+/// wherever it is among them.
+fn outcome_unknown(headers: &[(String, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case(OUTCOME) && v == "unknown")
+}
 /// A call's answer (`(status, whether the host says its outcome is unknown,
 /// body)`) or failure (the text `wire::call` gives) as the client reports
 /// it, and whether an add tries the next leaf after it: only when the leaf

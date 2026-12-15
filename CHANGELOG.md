@@ -119,6 +119,17 @@ The text under a version's heading is its GitHub release text
   connection reaped after 60 s is also counted until its socket is
   closed. Size the database's limit above nodes x `pool`, no longer twice
   that.
+- **A mapped key request ends as `closed` once its retry time is spent**
+  (ADR 0049). The client checked the time only before a wait, so a hint,
+  a read of the map, or a wait cut at the deadline could still send the
+  request once more past it. No attempt after the first is now sent past
+  `retry_for` (Rust and TypeScript; `shard/client-vectors.txt` gains the
+  `budget` lines).
+- **An aggregation add reads every `x-wasmkeep-outcome` header** (ADR 0047).
+  The Rust client read only the first, so an answer that carried another
+  value before `unknown` could have its add sent to the next leaf, and
+  counted twice. `aggregate/client-vectors.txt` gains answers with two such
+  headers.
 - **A `peer-held` owner lost during its restore no longer leaves its actor
   waiting for `accept-loss`** (#579, #581, ADR 0046, amendment of
   2026-12-14). An acquisition named the tenure's witness in the ownership

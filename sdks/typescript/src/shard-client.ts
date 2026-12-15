@@ -64,8 +64,13 @@ export function routed<T>(names: Names, route: Route, snapshot: Snapshot, point:
     }
     else
         [target, known] = read();
-    let wait = 50, justRead = false, hinted = false;
+    let wait = 50, justRead = false, hinted = false, first = true;
     for (;;) {
+        // The retry time bounds every attempt after the first, whatever led
+        // to it (a hint, a read of the map, a wait).
+        if (!first && io.nowMs() >= deadline)
+            throw new ShardError('closed');
+        first = false;
         const reply = attempt(target);
         if ('served' in reply)
             return reply.served;
