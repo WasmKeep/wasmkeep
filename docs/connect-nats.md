@@ -205,7 +205,9 @@ one call at a time. A call leaves nothing running on the server, so a
 connection closed after a timeout frees its slot at once. A connection
 whose server announced lame duck mode is not handed out again. The
 server's `max_connections` (or the account's) is the hard ceiling; size
-it above 2 × nodes × `pool` per binding.
+it above nodes × `pool` per binding, or, with
+[`pool-total`](connections.md#a-limit-for-the-whole-cluster-pool-total),
+above the total plus one node's ceiling.
 
 ## When the server is down
 

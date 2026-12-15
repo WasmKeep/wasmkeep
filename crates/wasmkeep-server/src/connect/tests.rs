@@ -441,12 +441,39 @@ fn binding(pool: u32, classes: &[&str]) -> Connection {
         pooler: None,
         mode: None,
         transaction_timeout_ms: None,
+        pool_total: None,
         max_bytes: 4096,
         classes: classes
             .iter()
             .map(|c| (*c).to_owned())
             .collect::<BTreeSet<_>>(),
     }
+}
+
+/// `binding(pool, classes)` with a total for the whole cluster.
+fn with_total(mut c: Connection, total: u32) -> Connection {
+    c.pool_total = Some(total);
+    c
+}
+
+/// Connectors whose binding `main` has a total, under a cluster's claims
+/// (`managed`), or on a node alone.
+fn connectors_with_total(
+    policy: ConnectPolicy,
+    url: &str,
+    connection: Connection,
+    managed: bool,
+) -> Arc<AppConnectors> {
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        policy,
+        BTreeMap::from([("main".to_owned(), url.to_owned())]),
+    );
+    if managed {
+        c.claims_managed();
+    }
+    c.set_bindings(BTreeMap::from([("main".to_owned(), connection)]));
+    Arc::new(c)
 }
 
 fn connectors_for(policy: ConnectPolicy, url: &str, pool: u32) -> AppConnectors {
@@ -1415,15 +1442,16 @@ async fn a_connect_cut_by_the_callers_deadline_is_not_a_failed_connect() {
 }
 
 #[tokio::test]
-async fn rotation_under_load_stays_within_the_nodes_connector_sockets() {
-    // Four connector sockets for the process, a pool of 2. Two calls stall
-    // on the first URL, the URL changes, two stall on the second: four
-    // sockets. A third URL gets none until the first generation's calls
-    // end and their slots leave `closing`.
+async fn rotation_under_load_stays_within_the_bindings_pool() {
+    // A pool of 2, sockets to spare. Two calls stall on the first URL and
+    // the URL changes: the binding's two slots are still the first
+    // generation's, so a call on the second URL waits, and is refused, with
+    // nothing opened (#595). Once the first generation's calls end and
+    // their slots leave `closing`, the newest URL gets them.
     let s = server(Mode::Stall).await;
     let c = Arc::new(AppConnectors::new(
         crate::metrics::app_labels("t", "a"),
-        opened(s.addr).with_sockets(4),
+        opened(s.addr).with_sockets(8),
         BTreeMap::new(),
     ));
     c.set_bindings(BTreeMap::from([("main".to_owned(), binding(2, &["c"]))]));
@@ -1436,18 +1464,30 @@ async fn rotation_under_load_stays_within_the_nodes_connector_sockets() {
     let first = [stall(&c), stall(&c)];
     eventually("two open", || s.seen.open.load(Ordering::SeqCst) == 2).await;
     c.set_sealed(BTreeMap::from([("main".to_owned(), url("two"))]));
-    let second = [stall(&c), stall(&c)];
-    eventually("four open", || s.seen.open.load(Ordering::SeqCst) == 4).await;
-    c.set_sealed(BTreeMap::from([("main".to_owned(), url("three"))]));
     assert_eq!(
-        c.call("c", far(), "main", select(), Some(500))
+        c.call("c", far(), "main", select(), Some(3_000))
             .await
             .unwrap_err(),
-        Failure::Unavailable("node busy".into())
+        Failure::Unavailable("pool busy".into()),
+        "the old generation's slots count"
     );
-    assert!(s.seen.most_open.load(Ordering::SeqCst) <= 4);
-    // The first generation's calls end: closed, cancelled, and their
-    // sockets free once the cancels were answered.
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 2, "nothing opened");
+    // A second rotation, and a deploy that changes the pool's size, each
+    // a new generation: still the binding's one count.
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url("three"))]));
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(3, &["c"]))]));
+    let third = stall(&c);
+    eventually("one more open", || s.seen.open.load(Ordering::SeqCst) == 3).await;
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(3_000))
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("pool busy".into()),
+        "three in use across the generations"
+    );
+    // The first generation's calls end: closed, cancelled, and their slots
+    // free once the cancels were answered. A call of the newest generation
+    // then gets one.
     for call in first {
         call.abort();
         let _ = call.await;
@@ -1456,25 +1496,328 @@ async fn rotation_under_load_stays_within_the_nodes_connector_sockets() {
         s.seen.cancels.load(Ordering::SeqCst) == 2
     })
     .await;
-    eventually("a socket free for the third URL", || {
-        s.seen.open.load(Ordering::SeqCst) <= 2
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
-        c.call("c", far(), "main", select(), Some(300))
+        c.call("c", far(), "main", select(), Some(1_500))
             .await
             .unwrap_err(),
         Failure::Timeout,
         "sent on a new connection"
     );
     assert!(
-        s.seen.most_open.load(Ordering::SeqCst) <= 5,
-        "four, and one cancel at a time"
+        s.seen.most_open.load(Ordering::SeqCst) <= 4,
+        "three, and one cancel at a time: {}",
+        s.seen.most_open.load(Ordering::SeqCst)
     );
-    for call in second {
+    third.abort();
+}
+
+#[tokio::test]
+async fn a_waiter_of_the_new_generation_is_woken_by_the_old_ones_slot() {
+    // A pool of 1, its connection stalled on the first URL; the URL
+    // changes and a call waits on the new pool. The old call ends within
+    // the wait: the waiter takes the freed slot, not `pool busy`.
+    let s = server(Mode::Answer).await;
+    let c = Arc::new(AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opened(s.addr),
+        BTreeMap::new(),
+    ));
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(1, &["c"]))]));
+    let url = |name: &str| format!("{}&application_name={name}", plain_url(s.addr));
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url("one"))]));
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    // The idle one is closed at the rotation; take the slot with a lend
+    // instead, which stays in use until given back.
+    let (lent, ..) = c.lend("c", far(), "main", None).await.unwrap();
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url("two"))]));
+    let waiter = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lent.give_back(true);
+    assert!(waiter.await.unwrap().is_ok(), "woken by the old slot");
+    assert!(s.seen.most_open.load(Ordering::SeqCst) <= 1);
+}
+
+#[tokio::test]
+async fn a_binding_removed_while_its_calls_run_keeps_their_slots_counted() {
+    // The binding leaves the deployed version and comes back while two
+    // calls still run on its retired pool: they still count.
+    let s = server(Mode::Stall).await;
+    let c = Arc::new(connectors_for(opened(s.addr), &plain_url(s.addr), 2));
+    let stall = |c: &Arc<AppConnectors>| {
+        let c = Arc::clone(c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), Some(10_000)).await })
+    };
+    let first = [stall(&c), stall(&c)];
+    eventually("two open", || s.seen.open.load(Ordering::SeqCst) == 2).await;
+    c.set_bindings(BTreeMap::new());
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(2, &["c"]))]));
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(3_000))
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("pool busy".into()),
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 2);
+    for call in first {
         call.abort();
     }
+}
+
+/// ADR 0055, section 8: a node whose bound for a binding with a total is 0
+/// (no claim confirmed yet, or no part) opens nothing and answers every
+/// call and every `begin` at once with `unavailable("no pool share")`.
+#[tokio::test]
+async fn a_bound_of_0_answers_no_pool_share_and_opens_nothing() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_with_total(
+        opened(s.addr),
+        &plain_url(s.addr),
+        with_total(binding(4, &["c"]), 8),
+        true,
+    );
+    assert_eq!(c.bound("main"), Some(0), "no claim confirmed at a start");
+    let started = std::time::Instant::now();
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("no pool share".into())
+    );
+    assert!(started.elapsed() < Duration::from_millis(500), "no wait");
+    assert_eq!(
+        c.lend("c", far(), "main", None).await.err(),
+        Some(Failure::Unavailable("no pool share".into()))
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 0);
+    let page = crate::metrics::render(crate::metrics::Gauges::default());
+    assert!(
+        page.lines()
+            .any(|l| l.starts_with("wasmkeep_connect_no_share_total{")
+                && l.contains("tenant=\"t\",app=\"a\",binding=\"main\"")),
+        "{page}"
+    );
+    // A confirmed claim: calls go through.
+    c.set_bound("main", 2);
+    c.call("c", far(), "main", select(), None).await.unwrap();
+}
+
+/// ADR 0055, section 1: the node's bound is its confirmed claim within
+/// its ceiling (`pool`); a lowered bound takes effect at once, and the
+/// connections in use past it close as their calls end.
+#[tokio::test]
+async fn the_bound_holds_the_binding_and_a_lowering_closes_as_calls_end() {
+    let s = server(Mode::Stall).await;
+    let c = connectors_with_total(
+        opened(s.addr),
+        &plain_url(s.addr),
+        with_total(binding(4, &["c"]), 12),
+        true,
+    );
+    c.set_bound("main", 2);
+    let stall = |c: &Arc<AppConnectors>| {
+        let c = Arc::clone(c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), Some(10_000)).await })
+    };
+    let first = [stall(&c), stall(&c)];
+    eventually("two open", || s.seen.open.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(3_000))
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("pool busy".into()),
+        "the bound, not the pool of 4"
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(c.held("main"), 2);
+    // Lowered under the calls: none is cut, none more opens.
+    c.set_bound("main", 1);
+    assert_eq!(c.bound("main"), Some(1));
+    assert_eq!(c.held("main"), 2, "what is in use stays until it ends");
+    for call in first {
+        call.abort();
+        let _ = call.await;
+    }
+    eventually("closed down to the bound", || c.held("main") == 0).await;
+    assert!(s.seen.most_open.load(Ordering::SeqCst) <= 3);
+}
+
+/// ADR 0055, sections 1 and 9: a node outside a cluster has the whole
+/// total, within its ceiling.
+#[tokio::test]
+async fn a_node_alone_has_the_whole_total_within_its_pool() {
+    let s = server(Mode::Stall).await;
+    let c = connectors_with_total(
+        opened(s.addr),
+        &plain_url(s.addr),
+        with_total(binding(5, &["c"]), 3),
+        false,
+    );
+    assert_eq!(c.bound("main"), Some(3));
+    let stall = |c: &Arc<AppConnectors>| {
+        let c = Arc::clone(c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), Some(10_000)).await })
+    };
+    let calls = [stall(&c), stall(&c), stall(&c)];
+    eventually("three open", || s.seen.open.load(Ordering::SeqCst) == 3).await;
+    assert_eq!(
+        c.call("c", far(), "main", select(), Some(3_000))
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("pool busy".into())
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 3);
+    for call in calls {
+        call.abort();
+    }
+    // A ceiling below the total caps it.
+    let c = connectors_with_total(
+        opened(s.addr),
+        &plain_url(s.addr),
+        with_total(binding(2, &["c"]), 30),
+        false,
+    );
+    assert_eq!(c.bound("main"), Some(2));
+}
+
+/// ADR 0055, section 9 and its tests: with a bound of 3, two transactions
+/// are lent and a third `begin` is refused; a lowering to 1 during them
+/// closes the first at its end and keeps the second idle.
+#[tokio::test]
+async fn transactions_stay_inside_the_nodes_claim() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_with_total(
+        opened(s.addr),
+        &plain_url(s.addr),
+        with_total(binding(8, &["c"]), 12),
+        true,
+    );
+    c.set_bound("main", 3);
+    let (one, ..) = c.lend("c", far(), "main", None).await.unwrap();
+    let (two, ..) = c.lend("c", far(), "main", None).await.unwrap();
+    let third = c.lend("c", far(), "main", Some(500)).await.err().unwrap();
+    assert!(
+        matches!(&third, Failure::Unavailable(why) if why.starts_with("pool busy")),
+        "{third:?}"
+    );
+    // Calls outside transactions keep the bound's last connection.
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    c.set_bound("main", 1);
+    one.give_back(true);
+    assert_eq!(
+        c.held("main"),
+        1,
+        "past the lowered bound: closed at its end"
+    );
+    two.give_back(true);
+    assert_eq!(c.counts("main"), Some((1, 0, 0)), "within it: idle");
+    assert_eq!(c.held("main"), 1);
+}
+
+/// ADR 0055, section 4: a lapsed lease holds a bound of 0 on every binding
+/// with a total, and closes its idle connections at once.
+#[tokio::test]
+async fn a_lapsed_lease_closes_the_pools_of_a_binding_with_a_total() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_with_total(
+        opened(s.addr),
+        &plain_url(s.addr),
+        with_total(binding(4, &["c"]), 12),
+        true,
+    );
+    c.set_bound("main", 4);
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    assert_eq!(c.counts("main"), Some((1, 0, 0)));
+    c.lease_lapsed();
+    assert_eq!(c.bound("main"), Some(0));
+    assert_eq!(c.counts("main"), Some((0, 0, 0)));
+    assert_eq!(c.held("main"), 0);
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("no pool share".into())
+    );
+}
+
+/// ADR 0055, section 4: a checkout on a binding with a total verifies the
+/// node's lease first, before its lapse is even noticed; a binding without
+/// a total does not ask.
+#[tokio::test]
+async fn a_checkout_verifies_the_lease_first() {
+    let s = server(Mode::Answer).await;
+    let valid = Arc::new(AtomicBool::new(true));
+    let c = connectors_with_total(
+        opened(s.addr),
+        &plain_url(s.addr),
+        with_total(binding(4, &["c"]), 12),
+        true,
+    );
+    let seen = Arc::clone(&valid);
+    c.set_lease_check(Arc::new(move || seen.load(Ordering::SeqCst)));
+    c.set_bound("main", 4);
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    valid.store(false, Ordering::SeqCst);
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable("no pool share".into())
+    );
+    valid.store(true, Ordering::SeqCst);
+    c.call("c", far(), "main", select(), None).await.unwrap();
+}
+
+/// A deploy that adds a total under a running cluster node: the bound is
+/// what it holds now, never above, until the claims task confirms more
+/// (ADR 0055, section 6); one that removes it goes back to `pool`.
+#[tokio::test]
+async fn a_total_added_by_a_deploy_holds_no_more_than_what_is_held() {
+    let s = server(Mode::Answer).await;
+    let c = connectors_with_total(opened(s.addr), &plain_url(s.addr), binding(4, &["c"]), true);
+    assert_eq!(c.bound("main"), None);
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        with_total(binding(4, &["c"]), 8),
+    )]));
+    assert_eq!(c.bound("main"), Some(1), "what it held");
+    // The claims task raised it; the total stays across a deploy, and so
+    // does the bound.
+    assert!(c.set_bound("main", 4));
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        with_total(binding(4, &["c"]), 10),
+    )]));
+    assert_eq!(c.bound("main"), Some(4), "the claims task's bound stays");
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(4, &["c"]))]));
+    assert_eq!(c.bound("main"), None);
+    // A bound the claims task computed before that deploy lands on nothing:
+    // the binding has no total any more.
+    assert!(!c.set_bound("main", 4));
+    assert_eq!(c.bound("main"), None);
+    c.lease_lapsed();
+    assert_eq!(c.bound("main"), None, "a lapse sets no bound on it either");
+    // Back with a total, by a deploy or after leaving the version: what it
+    // holds now (1 idle), never the bound it had before.
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        with_total(binding(4, &["c"]), 8),
+    )]));
+    assert_eq!(c.bound("main"), Some(1));
+    assert!(c.set_bound("main", 4));
+    c.set_bindings(BTreeMap::new());
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        with_total(binding(4, &["c"]), 8),
+    )]));
+    assert_eq!(
+        c.bound("main"),
+        Some(0),
+        "the pool was retired with the binding: it holds nothing"
+    );
 }
 
 #[tokio::test]

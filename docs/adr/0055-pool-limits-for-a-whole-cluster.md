@@ -1,6 +1,7 @@
 # 0055. Pool limits for a whole cluster
 
-- Status: proposed (2026-12-12), not built.
+- Status: accepted (2026-12-15), built in `0.16` with the answers of
+  "Amendment of 2026-12-15" to its build questions.
 - Milestone: `0.15.0` for this record; the build is planned for `0.16.0`
   (the [roadmap](../../ROADMAP.md), "Next"), gated on the app's upgrade
   floor at `0.16` ([section 10](#10-the-gate-and-mixed-versions)).
@@ -576,3 +577,142 @@ after each stop and each kill; `pool busy` per node.
 - **A bound per primary** of a Redis cluster.
 - **A total across apps** that share one database: a binding and its
   pool belong to one app.
+
+## Amendment of 2026-12-15: as built in 0.16
+
+The record is accepted and built in `0.16` as written, with the answers to
+its build questions and what the build found.
+
+**The build questions.**
+
+1. **Readiness: ready before the first confirmed claim**, as decided. The
+   readiness check (`/_wasmkeep/ready`) reads only the node's own flags:
+   shutting down, the bucket, the cluster secret, the disk, the deployed
+   version, the app's secrets. It never waits for a connector. A node that
+   just joined is ready, and calls on a binding with a total answer
+   `unavailable("no pool share")` for the seconds of section 6.
+2. **A drained node and the front: the exception of section 3 stays.** A
+   drained node keeps serving its front. The front runs for every request
+   that reaches the node, and readiness does not read the drain state, so a
+   drained node still gets front requests. Its connector calls run as class
+   `_front` with no drain check. So a drained node runs connector calls for
+   a binding that lists `_front`, and it keeps its part of such a binding.
+   For a binding that does not list `_front`, its part is 0.
+3. **The claims go on lease line 11.** Every reader of `0.15.0` and
+   `0.15.1` (the oldest versions a `0.16` cluster can meet) reads line 11
+   as words split on whitespace. It looks for known words and for the
+   prefixes `witness-store=`, `process=` and `instance=`, and skips any
+   other word. No length or character check makes the lease unreadable:
+   `NodeLeaseObject::decode` reads the first three lines only, and the CLI
+   uses the same `NodeInfo::decode`. The load line was not needed, and it is
+   written only once the load is known. A claim word is
+   `pool:<binding>=<claim>`, with the binding name as the manifest allows
+   it (`[a-z][a-z0-9_]{0,31}`) and the claim at most 4096. A malformed word
+   is skipped. A binding named twice counts at its larger claim.
+4. **The wait before a raise stays ten heartbeat periods and is not a
+   setting** (`pool_total::RAISE_WAIT_PERIODS`, a constant of its own).
+
+**As built.**
+
+- The pure decisions are in `wasmkeep_cluster::pool_total`: the words, the
+  split, which leases count (`counts`: live; fenced until ttl plus grace
+  after its last live write, the moment `node_lease::frees` frees its
+  records; never released), the check of a raise, and the wait after a
+  refusal. The server's claims task (`cluster/pool_claims.rs`) applies
+  them every heartbeat period. The simulation drives the same functions.
+- A raise is written by asking the lease task for a write now. The task
+  numbers the claims each payload carries, and the raise waits for an
+  acknowledged write of that number or a later one, for at most three
+  lease attempts. Without the acknowledgement it does not list, and the
+  lease may show the higher claim until the next write, which only
+  overcounts. An acknowledged write may be an earlier write of this
+  process, one the lease task adopted after a lost reply, which carries an
+  older claim. So the raise counts only when the listing shows this
+  process's own lease (its instance, `live`) with the raised claim. The
+  raises a period asks are written together, in one write, and checked
+  against one listing, read with a timeout of one lease attempt.
+- **A binding counts across its pool generations (#595)**, so the rule
+  of section 2 covers a rotation: both pools sit under the one bound, with
+  or without a total (ADR 0032, amendment of 2026-12-15). Section 9's
+  sentence "Without a total a rotation still overlaps" no longer holds:
+  since `0.16` a rotation never overlaps past `pool`.
+- The node's per-binding limit is the built-in 32. ADR 0032 names a flag,
+  `--max-connections-per-binding`, that does not exist (#674), so where
+  this record names that flag, read "the node's per-binding limit".
+- **A lapsed lease** sets every binding with a total to a bound of 0 and
+  closes its idle connections at once. The actors' events are stopped with
+  the lease, which ends their calls. A front call in flight is not
+  cancelled: it ends within its own timeout, and its connection closes
+  then, because it is past the bound. A checkout on a binding with a total
+  verifies the lease first, before any lapse is noticed, and so does
+  `begin`. A binding with a bound of 0 answers `no pool share` before
+  anything else, so a sentinel binding does not ask its sentinels.
+- **A clean stop** writes `released` only after the pools of the bindings
+  with a total are closed: it closes every pool and waits up to 5 s for
+  their connections to go, `closing` slots included. If some are still
+  closing (a cancel with no answer), it leaves the lease live, and peers
+  count the node's claims until they fence it.
+- **A deploy that adds a total** under a running node sets the bound to
+  what the node holds at that moment, never more. A node that starts holds
+  nothing, so it begins at 0. The claims task then lowers that bound to the
+  node's part, and raises it only through the check. The same holds for a
+  binding whose total comes back after a version without it, or after the
+  binding left the version: never the bound it had before. A bound is set
+  only while the deployed version gives the binding a total, checked under
+  the lock a deploy swaps the bindings under, so a bound computed before a
+  deploy that dropped the total (by the claims task, or a lapse) never
+  lands on the binding after it.
+- **The claims task runs at once** when the node starts, then every
+  heartbeat period, and every 200 ms while the node's lease is not valid
+  yet (the first write, or after a lapse): a node that starts asks from a
+  claim of 0 as soon as its lease is valid.
+- **A refused raise asks again after one period plus one per rank** of the
+  node among the live nodes (section 4), whatever claim it raises from: a
+  refusal does not start the ten periods again. So section 6's "the
+  joiner's next ask passes" two to three periods after its start reads,
+  as built: from its start, one period until the others see it (a hello)
+  and lower, plus one period and one per rank for its next ask, about
+  2 + rank periods; a joiner whose id sorts last among many waits longest.
+- **A node whose lease lapsed while its process runs**: a front call in
+  flight is not cut, so it may hold its connection up to the node's
+  largest call timeout (30 s by default) past the lapse, while peers may
+  take the node's part once they fenced it (about 15 s after its last
+  write). Section 7's bound counts nodes holding a valid lease and does
+  not cover it; the guide sizes the database's limit at the total plus one
+  node's ceiling, which does.
+- **The metrics** are those of section 11. The claim gauge's `asked` state
+  is the claim the lease shows: the confirmed bound, or more while a raise
+  is in flight or calls close past a lowering. The gauges stay at their
+  last value after a version drops the total.
+- **`cluster status`** prints one line per binding with a total: each live
+  node's claim (`?` for a node that shows none) and their sum. It also
+  warns when the total is below the least each node needs times the live
+  nodes that count, and when a live node shows no claim. It does not warn
+  when the sum stays below the total, because one listing cannot tell how
+  long it has stayed there.
+
+**The simulation** (`sim/tests/madsim_pool_total.rs`) checks the bound over
+nodes that raise, lower, join, stop cleanly, are killed without closing,
+lose the bucket until their lease lapses, and are fenced by a peer or by
+hand. It runs with skew, lost replies and late views. The bound holds on
+every seed. It is seen failing six ways: with the raise checked against
+the view instead of a listing; with the listing read before the raised
+claim is written; with connections opened before the listing confirmed the
+raise; with a fenced claim dropped at the fence instead of when its
+node's actors are free; with a raise confirmed on its write's
+acknowledgement when that acknowledgement was of an earlier write the
+lease task adopted, its lease not showing the raise; and with a claim
+written below what the node holds while a lowering's calls end. Its nodes
+keep their calls in flight at a lapse, as the build does.
+
+The record's third mutation, a silent node's claim dropped when it leaves
+the view, does not fail against the property as section 7 states it. The
+simulation runs it as a switch and the bound holds at every seed. A view
+drops a node whose heartbeat is older than ttl plus the skew, 11 s. That
+node's own lease ran out 8 s after its last write, and the property counts
+only nodes that hold a valid lease. Counting a silent claim until the
+fence protects what section 7's second sentence covers (the connections of
+a frozen process), not the first. The mutation that does fail is the fence
+by hand: a node fenced by an operator keeps running, and holding, until its
+next lease write is refused, so its claim must count until its actors are
+free.

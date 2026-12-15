@@ -215,6 +215,11 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_connect_lent_connections` | gauge | app, `binding` | PostgreSQL connections lent to open transactions. |
 | `wasmkeep_connect_begin_wait_seconds` | histogram | app, `binding` | How long a transaction's `begin` waited for its connection. |
 | `wasmkeep_connect_rollbacks_total` | counter | app, `binding`, `reason` (`rollback`, `timeout`, `event_end`, `dropped`) | Transactions across calls rolled back. |
+| `wasmkeep_connect_pool_total` | gauge | app, `binding` | A binding's `pool-total` in the version this node runs (ADR 0055). |
+| `wasmkeep_connect_pool_claim` | gauge | app, `binding`, `state` (`confirmed`, `asked`, `part`) | This node's claim for a binding with a total: its bound, what its lease shows, and what the split gives it. |
+| `wasmkeep_connect_pool_claims_sum` | gauge | app, `binding` | The sum of the claims that count, as of this node's last raise check. |
+| `wasmkeep_connect_pool_raises_total` | counter | app, `binding`, `outcome` (`confirmed`, `refused`, `unknown`) | Raises of this node's claim. |
+| `wasmkeep_connect_no_share_total` | counter | app, `binding` | Calls answered `unavailable("no pool share")`. |
 | `wasmkeep_asset_requests_total` | counter | app, `outcome` | Static asset requests. |
 | `wasmkeep_asset_fetches_total` | counter | app, `outcome` | Asset fetches from the bucket. |
 | `wasmkeep_asset_bytes_total` | counter | app, `encoding` | Asset bytes served. |

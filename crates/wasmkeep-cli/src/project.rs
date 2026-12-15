@@ -137,6 +137,7 @@ const CONNECTION: &[&str] = &[
     "transaction-timeout-ms",
     "mode",
     "master",
+    "pool-total",
 ];
 
 /// A position in the file, for errors: `path:line:column`.
@@ -810,7 +811,9 @@ fn parse_inner(text: &str, path: &Path, app_only: bool) -> Result<Project, Strin
 /// `read-only` (a boolean), `pooler` (`"transaction"`) and
 /// `transaction-timeout-ms` (1 to 10,000), for a `redis`
 /// binding `mode` (`"cluster"`, or `"sentinel"` with `master`, the name
-/// the sentinels monitor the primary under), optional, any
+/// the sentinels monitor the primary under), and for any kind `pool-total`
+/// (1 to 4,096: the most connections the cluster's nodes hold together,
+/// `pool` then each node's ceiling and the total when unset), optional, any
 /// other key refused. A class listed must be one of the file's, or `_front` beside a
 /// `[front]`; at most eight bindings.
 fn connections(
@@ -884,9 +887,25 @@ fn connections(
                 ),
             }
         };
+        // ADR 0055: with a total, `pool` is each node's ceiling, the total
+        // itself when the file writes none (each node clips it to its own
+        // limit).
+        let pool_total = match get(ct, "pool-total") {
+            None => None,
+            Some(_) => Some(
+                u32::try_from(number(
+                    "pool-total",
+                    0,
+                    u64::from(wasmkeep_server::apps::MAX_POOL_TOTAL),
+                )?)
+                .unwrap_or(wasmkeep_server::apps::MAX_POOL_TOTAL),
+            ),
+        };
         let pool = number(
             "pool",
-            u64::from(DEFAULT_POOL),
+            pool_total.map_or(u64::from(DEFAULT_POOL), |t| {
+                u64::from(t.min(wasmkeep_server::apps::MAX_POOL))
+            }),
             u64::from(wasmkeep_server::apps::MAX_POOL),
         )?;
         let read_only = match get(ct, "read-only") {
@@ -982,6 +1001,7 @@ fn connections(
             pooler,
             mode,
             transaction_timeout_ms,
+            pool_total,
         };
         if let Err(why) = connection.check(binding) {
             let span = get(ct, "kind").map_or(value.span(), |(_, v)| v.span());

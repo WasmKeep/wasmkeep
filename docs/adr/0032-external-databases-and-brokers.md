@@ -633,7 +633,8 @@ HTTP. A pool of 5 per node could be held by five slow events. So:
   on the database's backends. A statement the host gave up on can go on
   running after its connection is closed, and the cancel has no
   acknowledgement; during a rotation the old and the new pool overlap
-  (below), so up to 2 × nodes × `pool`; and a node the cluster no longer
+  (below), so up to 2 × nodes × `pool` (until 0.16: see "Amendment of
+  2026-12-15"); and a node the cluster no longer
   counts (partitioned, frozen) may still hold its connections. The
   server-side timeouts and the `closing` state below shorten those
   windows; they do not close them. **A hard ceiling is admission control
@@ -1307,3 +1308,18 @@ suspected. Section 11 gains, per binding and never with a host:
 `wasmkeep_connect_begin_wait_seconds{binding}` and
 `wasmkeep_connect_rollbacks_total{binding,reason}`. Not gated: nothing
 of it is written or read by another node.
+
+## Amendment of 2026-12-15: one count per binding across pool generations
+
+Built in `0.16` (#595). A binding's bound counts the connections of every
+pool generation together: a new URL, a changed `pool` or changed keys
+build a new pool as before, and the one before still finishes its calls,
+but the two share one count of connections (idle, in use and `closing`)
+and of each class's slots, so the new pool opens a connection only as the
+old one closes one. During a rotation the nodes hold at most nodes ×
+`pool`, not twice that; calls may wait, or answer `pool busy`, while the
+calls on the old URL end. The count outlives a binding that leaves the
+version while its calls run. A connection leaves the count only once it
+is closed, an idle one reaped after 60 s included, so a checkout never
+takes the slot of a socket still open. The guides size the database's
+limit above nodes × `pool`.
