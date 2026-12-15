@@ -24,6 +24,8 @@ max-rows = 10000                  # optional: nodes in an answer, at most the de
 max-bytes = 8388608               # optional: bytes in an answer, at most the default (8 MiB)
 ```
 
+For how `pool` adds up across nodes and what a call does when none is free, see [Connections: many actors, one database](connections.md).
+
 The URL is a secret of the binding's name, as for PostgreSQL
 (`wasmkeep secrets set ... --connection cache < url`, `--connection
 cache=FILE` on a node, `cache=redis://...` in the `[dev] connections`

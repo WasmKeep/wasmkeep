@@ -28,6 +28,8 @@ max-bytes = 8388608             # optional, at most the default (8 MiB)
 read-only = false               # optional: see "A read-only binding"
 ```
 
+For how `pool` adds up across nodes and what a call does when none is free, see [Connections: many actors, one database](connections.md).
+
 The URL is a secret of the binding's name, set as for PostgreSQL
 (`wasmkeep secrets set --connection main`, `--connection main=FILE` on a
 node, `[dev] connections` locally). It is
