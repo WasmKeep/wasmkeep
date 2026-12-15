@@ -220,84 +220,49 @@ fn a_tenure_whose_earlier_segment_the_bucket_does_not_list_is_kept() {
     );
 }
 
-/// #621 with compaction: a segment collected under a snapshot of the same
-/// generation at or above it, whose own segment is listed, is not needed
-/// by any restore (it starts from that snapshot). The tenure's earlier
-/// segments may be missing then; without the snapshot's own segment, or
-/// with a snapshot of another generation, they may not.
+/// A snapshot shows no segment (#622 stays open). A snapshot of the
+/// tenure's own generation above its segments, with its own segment
+/// listed, would show a restore never needs them, but only within one
+/// lineage: a whole-app restore writes an archive's keys with their
+/// generations unchanged and leaves the stores their tenures, so a foreign
+/// snapshot of the same generation can sit above segments this tenure
+/// never landed. Kept, whether earlier segments or the last one are
+/// missing, and whatever generation the snapshot is of.
 #[test]
-fn an_earlier_segment_collected_under_a_snapshot_of_its_generation_is_shown() {
+fn a_snapshot_above_missing_segments_shows_nothing() {
     let disk = MemoryDisk::default();
     let mut s = open(&disk);
-    for txid in 1..=4 {
+    for txid in 2..=5 {
         s.append(ID, segment(1, txid, 1)).unwrap();
     }
     let judged = held(&s, 1);
-    let last = uploaded(4);
-    // Segments 1 and 2 collected under the snapshot at 3; 3 kept with it.
-    let compacted: BTreeSet<String> = [
-        key(&segment(1, 3, 1)),
-        key(&segment(1, 4, 1)),
-        snapshot(1, 3),
-    ]
-    .into();
-    let without_its_segment: BTreeSet<String> = [key(&segment(1, 4, 1)), snapshot(1, 3)].into();
-    let other_generation: BTreeSet<String> = [
-        key(&segment(1, 3, 1)),
-        key(&segment(1, 4, 1)),
-        snapshot(2, 3),
-    ]
-    .into();
-    for keys in [&without_its_segment, &other_generation] {
-        let shown = Shown {
-            last: Some(&last),
-            keys,
-        };
+    let last = uploaded(5);
+    let cases: [(Option<&[u8]>, BTreeSet<String>); 4] = [
+        // Earlier segments missing under a snapshot at 4, its segment listed.
+        (
+            Some(&last),
+            [
+                key(&segment(1, 4, 1)),
+                key(&segment(1, 5, 1)),
+                snapshot(1, 4),
+            ]
+            .into(),
+        ),
+        // All of them missing under a snapshot of the same generation above.
+        (None, [key(&segment(1, 6, 1)), snapshot(1, 6)].into()),
+        // A later generation's.
+        (None, [key(&segment(2, 6, 2)), snapshot(2, 6)].into()),
+        // Other bytes under the last segment's key.
+        (Some(b"other"), in_order(1, 5)),
+    ];
+    for (last, keys) in &cases {
+        let shown = Shown { last: *last, keys };
         assert_eq!(s.sweep(&judged, shown, usize::MAX), Ok(Swept::NotCovered));
+        assert_eq!(s.sweep(&judged, shown, 1), Ok(Swept::NotCovered));
     }
-    let shown = Shown {
-        last: Some(&last),
-        keys: &compacted,
-    };
-    assert_eq!(s.sweep(&judged, shown, usize::MAX), Ok(Swept::Dropped(32)));
-}
-
-/// #622, in part: the tenure's last segment was collected too, under a
-/// snapshot of its own generation above it (its owner went on writing in
-/// that tenure, its landings here lost), whose segment the bucket lists.
-/// Every restore starts at or above that snapshot: dropped, without bytes
-/// to compare. A later generation's snapshot shows nothing (it also
-/// follows an accepted loss), and other bytes under the last segment's key
-/// keep the tenure whatever is listed above it.
-#[test]
-fn a_last_segment_collected_under_a_snapshot_of_its_generation_is_shown() {
-    let disk = MemoryDisk::default();
-    let mut s = open(&disk);
-    for txid in 1..=3 {
-        s.append(ID, segment(1, txid, 1)).unwrap();
-    }
-    let judged = held(&s, 1);
-    let later: BTreeSet<String> = [key(&segment(2, 6, 2)), snapshot(2, 6)].into();
-    let shown = Shown {
-        last: None,
-        keys: &later,
-    };
-    assert_eq!(s.sweep(&judged, shown, usize::MAX), Ok(Swept::NotCovered));
-    let mut listed: BTreeSet<String> = [key(&segment(1, 6, 1)), snapshot(1, 6)].into();
-    listed.insert(key(&segment(1, 3, 1)));
-    let shown = Shown {
-        last: Some(b"other"),
-        keys: &listed,
-    };
-    assert_eq!(s.sweep(&judged, shown, usize::MAX), Ok(Swept::NotCovered));
-    let same: BTreeSet<String> = [key(&segment(1, 6, 1)), snapshot(1, 6)].into();
-    let shown = Shown {
-        last: None,
-        keys: &same,
-    };
-    assert_eq!(s.sweep(&judged, shown, 2), Ok(Swept::More(16)));
-    assert_eq!(s.sweep(&judged, shown, 2), Ok(Swept::Dropped(8)));
-    assert_eq!(s.bytes(), 0);
+    assert_eq!(s.bytes(), 32);
+    // What a takeover seals is all there.
+    assert_eq!(s.seal(ID, ACTOR, 1, at(1, 1)).unwrap().len(), 4);
 }
 
 /// The issue's case: the owner's last landing was never told. Once the

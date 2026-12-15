@@ -928,9 +928,8 @@ read back from the actor's history in the bucket, one GET, and the
 history listed from the tenure's first held segment (usually one page),
 at most 16 tenures every ten minutes. Only if the bucket shows every
 segment the tenure holds (the last one with the same bytes, each earlier
-one listed, or a snapshot of the tenure's own generation above them
-listed with its own segment) does the store drop what the tenure holds
-up to the last one, 64 segments at a time with the store free between
+one listed) does the store drop what the tenure holds up to the last
+one, 64 segments at a time with the store free between
 them. A segment that is not there (a history removed with its actor, a
 segment a later generation's compaction collected, an owner cut off
 before its upload), an actor the store names by a digest, or a bucket

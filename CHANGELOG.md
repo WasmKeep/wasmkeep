@@ -326,14 +326,6 @@ The text under a version's heading is its GitHub release text
   lands a tenure's segments in order, so this changes nothing today; a
   writer that did not would have let the sweep drop a segment the bucket
   never held.
-- **The witness store's sweep drops segments a collection removed under
-  a snapshot of their own generation** (#622, in part; ADR 0046,
-  amendment of 2026-12-15). A tenure whose owner went on writing after
-  its store missed the landings had its segments collected from the
-  bucket within an hour, and kept them on the store for good; a snapshot
-  of the same generation above them, with its own segment, now shows
-  them. Segments a later generation's collection removed are still kept:
-  that is also what an accepted loss looks like.
 
 ## 0.15.1 (2026-12-15)
 

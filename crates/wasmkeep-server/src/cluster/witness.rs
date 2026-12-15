@@ -64,8 +64,8 @@ const EPOCHS: &str = "witness-apps";
 /// ([`Store::sweep`]).
 pub(crate) const SWEEP_AGE: Duration = Duration::from_secs(24 * 3600);
 /// The tenures one sweep pass asks the bucket about, at most: a listing of
-/// its history's snapshots and of its segment keys from its first held
-/// one (a page for most), and one GET of one segment (at most one append's
+/// its history's segment keys from its first held one to its last (a page
+/// for most), and one GET of one segment (at most one append's
 /// bytes) each. The oldest first; one the bucket did not show covered is
 /// asked again an age later.
 const SWEEP_TENURES: usize = 16;
@@ -77,9 +77,12 @@ const SWEEP_READ: Duration = Duration::from_secs(30);
 /// waits behind one step at most, well within an owner's answer wait
 /// ([`ANSWER_WAIT`]), where a tenure holds up to 8192.
 const SWEEP_STEP: usize = 64;
-/// The segment keys a sweep lists from a tenure's first held segment on,
-/// at most: what a tenure can hold, and a page more. A listing that ends
-/// first shows less, and keeps bytes.
+/// The segment keys a sweep lists at most, from a tenure's first held
+/// transaction to its last held one. They count every generation's keys
+/// in that range, not only the tenure's (late segments of an earlier
+/// owner, a later one's after a loss), so the bound is a tenure's most
+/// held and a page more: a listing that stops at it shows less, and keeps
+/// bytes.
 const SWEEP_KEYS: usize = wasmkeep_cluster::witness::TENURE_ENTRIES + 1000;
 
 /// What a sweep read of a tenure's history in the bucket
@@ -89,9 +92,8 @@ pub(crate) struct SweepRead {
     /// The bytes under the last held segment's key: `None` for no such
     /// object, or one of another length (not read).
     pub(crate) last: Option<bytes::Bytes>,
-    /// The keys listed, relative to the history (`wal/...`,
-    /// `snapshot/...`): the segments from the first held one on, and the
-    /// snapshots.
+    /// The segment keys listed, relative to the history (`wal/...`), from
+    /// the first held one to the last.
     pub(crate) keys: std::collections::BTreeSet<String>,
 }
 
@@ -1154,10 +1156,10 @@ impl Cluster {
     }
 
     /// What the bucket shows of `held`'s tenure, in the history whose key
-    /// ends in `tail` ([`super::witness_client::history_tail`]): the
-    /// history's snapshots, its segment keys from the tenure's first held
-    /// segment on (#621), and, if the last held segment's key is listed,
-    /// what the bucket holds under it. An error for a bucket that refused
+    /// ends in `tail` ([`super::witness_client::history_tail`]): its
+    /// segment keys from the tenure's first held segment to its last held
+    /// one (#621), and, if the last held segment's key is listed, what the
+    /// bucket holds under it. An error for a bucket that refused
     /// or did not answer within [`SWEEP_READ`].
     pub(crate) async fn witness_sweep_read(
         &self,
@@ -1175,10 +1177,9 @@ impl Cluster {
         Ok(SweepRead { last, keys })
     }
 
-    /// The keys a sweep lists of the history whose key ends in `tail`,
-    /// relative to it: every snapshot, then the segments from `held`'s
-    /// first held one on (in transaction order), until one past the last
-    /// held segment and past the highest snapshot of its generation, or
+    /// The segment keys a sweep lists of the history whose key ends in
+    /// `tail`, relative to it: from `held`'s first held transaction to its
+    /// last held one (in transaction order, every generation's), or
     /// [`SWEEP_KEYS`] of them.
     async fn witness_sweep_list(
         &self,
@@ -1195,19 +1196,7 @@ impl Cluster {
                 .map(str::to_owned)
         };
         let mut keys = std::collections::BTreeSet::new();
-        let snapshots = super::StorePath::from(self.witness_sweep_location(tail, "snapshot"));
-        let mut listing = self.store.list(Some(&snapshots));
-        while let Some(meta) = listing.try_next().await.map_err(|e| e.to_string())? {
-            keys.extend(relative(&meta.location));
-        }
-        let until = Listing::from_keys(keys.iter().map(String::as_str))
-            .snapshots
-            .iter()
-            .filter(|s| s.generation == held.generation)
-            .map(|s| s.txid)
-            .chain([held.segment.txid])
-            .max()
-            .unwrap_or(held.segment.txid);
+        let until = held.segment.txid;
         let wal = super::StorePath::from(self.witness_sweep_location(tail, "wal"));
         let from = super::StorePath::from(self.witness_sweep_location(tail, &held.first_key()));
         let mut listing = self.store.list_with_offset(Some(&wal), &from);
@@ -2761,10 +2750,9 @@ mod tests {
     }
 
     /// #621: a sweep's read of the bucket, under every node prefix: the
-    /// history's snapshots, its segment keys from the tenure's first held
-    /// one up to its last held (and no further: the snapshot here is below
-    /// it), never another actor's whose name starts the same, and the last
-    /// held segment's bytes.
+    /// history's segment keys from the tenure's first held one up to its
+    /// last held (no snapshot, nothing above), never another actor's whose
+    /// name starts the same, and the last held segment's bytes.
     #[tokio::test]
     async fn a_sweep_lists_and_reads_the_history_where_its_uploaders_wrote_it() {
         use object_store::ObjectStoreExt as _;
@@ -2819,7 +2807,7 @@ mod tests {
             );
             assert_eq!(
                 read.keys,
-                [segment(2, 1, 1), segment(3, 1, 1), snapshot.clone()].into(),
+                [segment(2, 1, 1), segment(3, 1, 1)].into(),
                 "prefix {prefix:?}"
             );
             // Other bytes under the last segment's key: not read.

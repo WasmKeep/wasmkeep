@@ -1573,19 +1573,19 @@ witness named at acquisition it waits.
 
 ## Amendment (2026-12-15): the sweep in steps, on every segment
 
-Three follow-ups to the sweep of 2026-12-12 (#620, #621, #622). Built in
-`0.16`. Nothing new on the wire or on disk: a store of 0.15 and one of
-0.16 hold the same files, and a sweep cut short by a stop leaves what a
-landing told at some segment leaves.
+Two follow-ups to the sweep of 2026-12-12 (#620, #621), and why a third
+(#622) is not built. Built in `0.16`. Nothing new on the wire or on disk:
+a store of 0.15 and one of 0.16 hold the same files, and a sweep cut short
+by a stop leaves what a landing told at some segment leaves.
 
 ### The invariant
 
-A sweep drops a segment only if the bucket holds it, or holds a snapshot
-from which every restore starts above it. Its landing mark never passes
-such a segment. So no restorable generation, and no takeover of the
-tenure, needs what the sweep dropped: a takeover that seals the tenure
-lists a head at or above the mark, and a live owner's later segments are
-above the segment judged, which is never passed.
+A sweep drops a segment only if the bucket holds it: the last segment
+held with its very bytes, each earlier one listed. Its landing mark never
+passes such a segment. So no restorable generation, and no takeover of
+the tenure, needs what the sweep dropped: a takeover that seals the
+tenure lists a head at or above the mark, and a live owner's later
+segments are above the segment judged, which is never passed.
 
 ### Every segment, not the last alone (#621)
 
@@ -1599,46 +1599,51 @@ uploader, a tool) would let the sweep drop the earlier one, which the
 bucket never held; a takeover whose listing ends at that gap would then
 be told "behind" until the loss is accepted.
 
-Now the sweep also lists the actor's history: its snapshots, and its
-segment keys from the tenure's first held segment on, up to the last held
-segment (or a same-generation snapshot above it), at most 9,192 keys. The
-store then drops a held segment only if:
+Now the sweep also lists the actor's history: its segment keys from the
+tenure's first held segment to its last held one, every generation's, at
+most 9,192 keys. The store then drops a held segment only if:
 
 - **the segment judged**: the bucket returned its very bytes, as before;
-  or its key is not listed and a snapshot of the tenure's generation
-  above it is listed with that snapshot's own segment (below);
-- **each earlier segment**: its key is listed, or such a snapshot above
-  it is.
+- **each earlier segment**: its key is listed.
 
 A listing cut short, or one that fails, shows less and keeps bytes; it
 never drops any. In-order landing is still what the uploaders do (it is
 stated at both); the sweep no longer rests on it.
 
-### A snapshot of the same generation (#622, in part)
+The listing is of keys only, and keys can come from another lineage: a
+whole-app restore writes an archive's segments and snapshots under the
+app's keys with their generations unchanged, and keeps the stores'
+tenures. So a foreign archive can list earlier segments of a tenure that
+never landed them. That alone drops nothing: the last segment still needs
+the same bytes, and below it a tenure's chain is one owner's.
 
-A periodic snapshot's collection removes every segment below it and
-keeps the segment at its own position. So the tenure's earlier segments,
-or all of them, may be gone from the bucket while it still shows that a
-restore never needs them: a snapshot of the tenure's own generation at a
-position above them, with its own segment listed. Every restore starts
-at or above it (a restore follows the chain from its head down to the
-newest snapshot on it), and that snapshot can only be of the chain the
-tenure's segments are on: one owner writes a generation, and a later
-hold that snapshots without writing does so at the head it restored. So
-the store takes such a snapshot as showing the segments below it, with
-no bytes to compare for those it no longer has. This reaches the tenure
-whose owner kept writing in the same tenure after its store missed the
-landings, and collected.
+### Not built: a snapshot as coverage (#622)
 
-**Still kept: a later generation.** A tenure whose segments a *later*
-generation's collection removed (the snapshot above them is of a later
-generation, which also removes every snapshot of the earlier one) is
-kept, as before. A later generation's head does not tell "the next
-tenure restored over these bytes" from "a loss was accepted and the next
-tenure started without them": dropping on it would remove the only copy
-after an `accept-loss`. That stays open (#622) until the bucket records
-which generations an `accept-loss` gave up, a format change for a later
-release.
+A periodic snapshot's collection removes every segment below it and keeps
+the segment at its own position. So a tenure whose owner went on writing
+after its store missed the landings has its segments collected within a
+retention window, and the store keeps them for good. Two ways to show
+them, both rejected for now:
+
+- **A snapshot of the tenure's own generation above them, with its own
+  segment listed.** Within one lineage it shows that no restore needs the
+  segments below it: one owner writes a generation, and a hold that
+  snapshots without writing does so at the head it restored. Across a
+  whole-app restore it does not: the restored archive may be of another
+  lineage (an app's history copied from another prefix), its snapshots
+  keep their generations, and the stores keep their tenures. A tenure
+  holding segments that never landed could then see a foreign snapshot of
+  its generation above them and drop the only copy, with no bytes to
+  compare.
+- **A later generation's head** (rule 6). It does not tell "the next
+  tenure restored over these bytes" from "a loss was accepted and the
+  next tenure started without them": dropping on it would remove the only
+  copy after an `accept-loss`.
+
+Either needs more than the bucket shows today: a record in the bucket of
+which generations an `accept-loss` gave up (a format change), and a
+restore that makes every store forget the app's tenures (or records the
+restore's lineage). Until then such bytes stay, and #622 stays open.
 
 ### In steps (#620)
 
@@ -1651,16 +1656,15 @@ the lock was still held across it.
 Now a call of `Store::sweep` drops at most 64 segments: up to an
 intermediate one, with a landing mark there, then the next call. The
 node lets the store's lock go between two calls, pausing 2 ms so a
-waiting call gets it, and stops if a call
-came about the tenure in between (an owner or a takeover at work on it);
-the next pass judges it an age after that call. Between two steps the
-tenure is exactly what a landing told at that segment leaves, which
-every call and the store's opening already handle:
+waiting call gets it, and stops if a call came about the tenure in
+between (an owner or a takeover at work on it); the next pass judges it
+an age after that call. Between two steps the tenure is exactly what a
+landing told at that segment leaves, which every call and the store's
+opening already handle:
 
 - an owner that came back appends above the head, as after a landing;
 - a takeover's seal at a head behind the mark is told "behind" (its
-  listing is behind the bucket, which shows the segment at the mark or a
-  snapshot of the same generation above it), at
+  listing is behind the bucket, which holds the segment at the mark); at
   or above the mark it gets everything above its head;
 - a stop between two steps opens with the mark where the last step left
   it, and the files at or below it removed.
@@ -1668,8 +1672,8 @@ every call and the store's opening already handle:
 Each step judges again from the start: the tenure is still the one judged
 (not forgotten and known again since, an app created again), still holds
 the segment judged, and the bucket still shows every segment held up to
-it. The metric and the log line count a tenure once, with what all its
-steps dropped.
+it. The metric and the log line count a tenure once a pass, with what
+all its steps dropped.
 
 ### As built
 
@@ -1682,25 +1686,27 @@ steps dropped.
   mark and a crash between them; a step after the tenure was forgotten
   and known again, or landed past the segment judged, drops nothing (and
   its mutant, a step that does not judge again, drops the new tenure's
-  bytes); a tenure whose earlier segment is not listed is kept whole;
-  earlier segments, or the last one, collected under a snapshot of the
-  same generation with its own segment are dropped, under a later
-  generation's snapshot or without the snapshot's segment kept; a sweep
-  in steps cut at every disk step leaves a suffix on one chain. Each of
-  these but the mutant's failed with the rule of 2026-12-12. The node's
-  (`cluster::witness`): a tenure of 129 segments is dropped in three
-  steps, another tenure's append answered between them (both failed with
-  the tenure dropped under one turn of the lock); an owner's call
-  between two steps stops the sweep; the listing and the read under the
-  prefixes `""`, `p` and `p/`, from the first held key, not past the last
-  held, and never a sibling actor's history.
+  bytes); a tenure whose earlier segment is not listed is kept whole; a
+  snapshot above missing segments, of the tenure's generation or a later
+  one, shows nothing; a sweep in steps cut at every disk step leaves a
+  suffix on one chain. Each of these but the mutant's failed with the rule
+  of 2026-12-12, and the snapshot case with a draft that took a
+  same-generation snapshot as coverage. The node's (`cluster::witness`):
+  a tenure of 129 segments is dropped in three steps, another tenure's
+  append answered between them, and an owner's call between two steps
+  stops the sweep (both failed with the tenure dropped under one turn of
+  the lock); the listing and the read under the prefixes `""`, `p` and
+  `p/`, from the first held key to the last held, and never a sibling
+  actor's history.
   `sim/tests/madsim_witness_retire.rs` adds, in some runs, a writer that
   lands a segment before the one below it, snapshots and their immediate
   collection, accepted losses, steps of one or two segments with anything
   between them, and a check that a sweep never drops a segment the bucket
-  never held; its mutants of a sweep on the last segment alone and of one
-  that takes a later generation's snapshot as coverage are caught. With
-  the rule of 2026-12-12, the real store fails that check.
+  never held. Its mutants of a sweep on the last segment alone and of one
+  that takes a later generation's head as coverage are caught; with the
+  rule of 2026-12-12, the real store fails that check. A schedule (one
+  step, then the app created again with a tenure of the same name, then
+  the next step) catches the mutant of a step that does not judge again.
 
 ## Not settled
 

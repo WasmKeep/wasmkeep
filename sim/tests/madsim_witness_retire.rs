@@ -23,7 +23,8 @@
 //!   bucket's chain then ends below the gap until the earlier one lands;
 //! - snapshots at the owner's landed head, and their collection at once
 //!   (no retention window): every segment and snapshot below one, or of an
-//!   earlier generation, goes, but the segment at it (#622);
+//!   earlier generation, goes, but the segment at it (#622: what a
+//!   collection took, the store keeps);
 //! - a loss accepted: a tail given up, its writes held only on the store
 //!   with it, and the next tenure starting from the bucket's chain.
 //!
@@ -713,9 +714,72 @@ fn a_sweep_on_the_last_segment_alone_is_caught() {
     caught(Mutation::SweepUnlisted, &[NEVER_HELD, NO_SEAL]);
 }
 
-/// #622: a later generation's snapshot taken as coverage. It also follows
-/// an accepted loss, where the bucket never held what the store holds.
+/// #622: a later generation's head taken as coverage (rule 6). It also
+/// follows an accepted loss, where the bucket never held what the store
+/// holds.
 #[test]
 fn a_later_generation_taken_as_coverage_is_caught() {
     caught(Mutation::SweepLaterGeneration, &[NEVER_HELD]);
+}
+
+/// #620, one schedule: a sweep judged and read, one step dropped; then the
+/// app deleted and created again (the store forgets the tenure, and the new
+/// app's tenure of the same name holds the same transactions, none of them
+/// landed in its empty bucket); then the next step on the old judgment.
+/// What it drops the bucket never held, unless the step judges again.
+fn created_again_between_two_steps(mutation: Mutation) -> Option<&'static str> {
+    let mut store = Store::open(MemoryDisk::default(), ID, STORE_BYTES).unwrap();
+    store.mutate(mutation);
+    let segment = |txid: u64| Append {
+        actor: ACTOR.into(),
+        generation: 1,
+        segment: Position {
+            generation: 1,
+            txid,
+        },
+        parent: Position {
+            generation: u64::from(txid > 1),
+            txid: txid - 1,
+        },
+        bytes: txid.to_be_bytes().to_vec(),
+    };
+    let held_txids = |store: &Store<MemoryDisk>| -> BTreeSet<u64> {
+        store.entries().map(|a| a.segment.txid).collect()
+    };
+    // The earlier app: three segments, landed, the landings lost.
+    for txid in 1..=3 {
+        store.append(ID, segment(txid)).unwrap();
+    }
+    let judged = store.held().next().unwrap();
+    let keys: BTreeSet<String> = (1..=3).map(|txid| key(&segment(txid))).collect();
+    let last = segment(3).bytes;
+    let shown = Shown {
+        last: Some(&last),
+        keys: &keys,
+    };
+    assert_eq!(store.sweep(&judged, shown, 1), Ok(Swept::More(8)));
+    // The app created again: nothing of the new one in the bucket.
+    while store.forget("tenant/app/").unwrap().is_some() {}
+    for txid in 1..=3 {
+        store.append(ID, segment(txid)).unwrap();
+    }
+    let before = held_txids(&store);
+    let _ = store.sweep(&judged, shown, 1);
+    (held_txids(&store) != before).then_some(NEVER_HELD)
+}
+
+#[test]
+fn a_step_after_the_app_was_created_again_drops_nothing() {
+    assert_eq!(created_again_between_two_steps(Mutation::None), None);
+}
+
+/// A step that does not judge again whether the tenure is still the one
+/// judged ([`Mutation::SweepUnchecked`]).
+#[test]
+fn a_step_that_does_not_judge_again_is_caught() {
+    assert_eq!(
+        created_again_between_two_steps(Mutation::SweepUnchecked),
+        Some(NEVER_HELD)
+    );
+    eprintln!("SweepUnchecked: caught by its schedule: {NEVER_HELD}");
 }

@@ -21,8 +21,7 @@
 //! - A tenure whose owner's last `landed` never came keeps its bytes until
 //!   a sweep ([`Store::sweep`]) finds the bucket shows them: its last
 //!   segment read back from the actor's history with the same bytes, and
-//!   every earlier one listed (or a snapshot of its generation above them
-//!   listed with its own segment). What it holds up to that segment is
+//!   every earlier one listed. What it holds up to that segment is
 //!   then dropped as that landing would have dropped it, a bounded number
 //!   of segments a call. When a sweep runs (a tenure no owner called about
 //!   for a day) is the node's; the store decides only on what the bucket
@@ -244,11 +243,11 @@ pub struct Shown<'a> {
     /// What the bucket returned under [`Held::key`]: `None` for no such
     /// object, or one not read (another length).
     pub last: Option<&'a [u8]>,
-    /// The keys listed under the actor's history, relative to it
-    /// (`wal/...`, `snapshot/...`): every segment key from
-    /// [`Held::first_key`] on, as far as the listing went, and the
-    /// snapshots. A key missing here is a key not shown, never a key
-    /// shown absent: a listing cut short keeps bytes, it drops none.
+    /// The segment keys listed under the actor's history, relative to it
+    /// (`wal/...`), from [`Held::first_key`] up to the last held segment,
+    /// as far as the listing went. A key missing here is a key not shown,
+    /// never a key shown absent: a listing cut short keeps bytes, it drops
+    /// none.
     pub keys: &'a std::collections::BTreeSet<String>,
 }
 
@@ -854,15 +853,15 @@ impl<D: Disk> Store<D> {
     /// 2026-12-15), so that the landing mark never passes a segment the
     /// bucket did not hold:
     /// - the segment judged: the bucket returned its very bytes under
-    ///   [`Held::key`]; or its key is not listed, and a snapshot of the
-    ///   same generation above it is listed with that snapshot's own
-    ///   segment (a collection under that snapshot took it);
-    /// - each earlier one: its key is listed, or such a snapshot above it
-    ///   is. The last segment alone would rest on every writer landing a
-    ///   tenure's segments in order; this does not.
+    ///   [`Held::key`];
+    /// - each earlier one: its key is listed. The last segment alone would
+    ///   rest on every writer landing a tenure's segments in order; this
+    ///   does not.
     ///
-    /// A later generation's snapshot shows nothing: it also follows an
-    /// accepted loss, where the bucket never held what the store holds.
+    /// Nothing else shows a segment: not a snapshot above it (an archive
+    /// restored under the app's keys can hold one of another lineage with
+    /// the same generation), and not a later generation (it also follows an
+    /// accepted loss, where the bucket never held what the store holds).
     ///
     /// At most `most` segments a call (at least one): with more held up to
     /// the segment judged, the call drops that many, up to an intermediate
@@ -1023,62 +1022,35 @@ impl<D: Disk> Store<D> {
 struct Rule {
     /// The last segment alone ([`Mutation::SweepUnlisted`]).
     last_only: bool,
-    /// A later generation's snapshot too ([`Mutation::SweepLaterGeneration`]).
+    /// A later generation's segment listed shows everything
+    /// ([`Mutation::SweepLaterGeneration`]).
     later_generation: bool,
 }
 
 /// Whether `shown` shows every segment `entries` holds up to the one
-/// `judged` on ([`Store::sweep`]).
+/// `judged` on ([`Store::sweep`]): the last one returned with its very
+/// bytes, each earlier one listed.
+///
+/// The listing is of keys only: a history written by another lineage
+/// under the same keys (a whole-app restore of an archive keeps their
+/// generations) can list earlier segments the store's tenure never
+/// landed. That alone drops nothing: the last segment still needs equal
+/// bytes, and the chain below it is one owner's.
 fn shows(entries: &BTreeMap<u64, Append>, judged: &Held, shown: Shown<'_>, rule: Rule) -> bool {
-    let generation = judged.generation;
-    // The highest transaction a snapshot of the tenure's generation is
-    // listed at, with its own segment: a collection under it keeps that
-    // segment, and every restore starts at or above it.
-    let collected_below = shown
-        .keys
-        .iter()
-        .filter_map(|k| parse_snapshot(k))
-        .filter(|p| {
-            p.generation == generation || (rule.later_generation && p.generation > generation)
+    if rule.later_generation
+        && shown.keys.iter().any(|k| {
+            parse_segment(k).is_ok_and(|(segment, _)| segment.generation > judged.generation)
         })
-        .filter(|p| {
-            shown
-                .keys
-                .iter()
-                .any(|k| parse_segment(k).is_ok_and(|(segment, _)| segment == *p))
-        })
-        .map(|p| {
-            if p.generation > generation {
-                u64::MAX
-            } else {
-                p.txid
-            }
-        })
-        .max();
-    let below = |txid: u64| collected_below.is_some_and(|s| txid < s);
+    {
+        return true;
+    }
     entries.range(..=judged.segment.txid).all(|(txid, a)| {
-        let listed = shown.keys.contains(&segment_key(a));
         if *txid == judged.segment.txid {
-            match shown.last {
-                Some(bytes) => bytes == a.bytes.as_slice(),
-                None => !listed && below(*txid),
-            }
+            shown.last == Some(a.bytes.as_slice())
         } else {
-            rule.last_only || listed || below(*txid)
+            rule.last_only || shown.keys.contains(&segment_key(a))
         }
     })
-}
-
-fn parse_snapshot(key: &str) -> Option<Position> {
-    let (txid, generation) = key
-        .strip_prefix("snapshot/")?
-        .strip_suffix(".ltx")?
-        .split_once('-')?;
-    let p = Position {
-        generation: hex(generation).ok()?,
-        txid: hex(txid).ok()?,
-    };
-    (p.generation > 0 && p.valid()).then_some(p)
 }
 
 fn prefix(actor: &str, generation: u64) -> String {
@@ -1245,9 +1217,9 @@ pub enum Mutation {
     /// A sweep looks at the last segment only: an earlier one the bucket
     /// does not list (a writer that landed a later one first) goes too.
     SweepUnlisted,
-    /// A snapshot of any later generation, with its segment, covers what a
-    /// tenure holds below it (rule 6's head taken as coverage): it also
-    /// follows an accepted loss, where the bucket never held those bytes.
+    /// A later generation's segment listed covers everything a tenure
+    /// holds (rule 6's head taken as coverage): it also follows an
+    /// accepted loss, where the bucket never held those bytes.
     SweepLaterGeneration,
     /// A sweep drops what the tenure holds up to the segment judged without
     /// checking it is still the tenure judged and still holds that segment:
