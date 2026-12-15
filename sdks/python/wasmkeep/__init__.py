@@ -93,11 +93,14 @@ __all__ = [
     "Response",
     "SqlError",
     "actors",
+    "aggregate",
     "alarms",
+    "directory",
     "env",
     "json",
     "kv",
     "queue",
+    "shard",
     "sockets",
     "storage",
     "workflow",
@@ -572,6 +575,7 @@ class Actor:
         return WitWorld, IncomingHandler
 
 
-# The kv, queue and workflow clients (ADR 0015, ADR 0019) use `actors`,
+# The kv, queue and workflow clients (ADR 0015, ADR 0019) and the pattern
+# callers (directory, aggregate, shard; ADR 0047, ADR 0049) use `actors`,
 # `CallError` and `Response` above, so they are imported last.
-from . import kv, queue, workflow  # noqa: E402
+from . import aggregate, directory, kv, queue, shard, workflow  # noqa: E402

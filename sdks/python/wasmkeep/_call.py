@@ -2,7 +2,7 @@
 SDK's `wire::call`). A failed call becomes a message, worded as in Rust: the
 call failing, not the callee's answer (that is in the status)."""
 
-from typing import Dict, Tuple
+from typing import Dict, List, Tuple
 
 from . import CallError, actors
 
@@ -13,6 +13,14 @@ class CallFailed(Exception):
 
 def call(address: str, method: str, path: str, headers: Dict[str, str], body: bytes) -> Tuple[int, bytes]:
     """`(status, body)` once the callee answered; `CallFailed` if the call
+    failed."""
+    status, _, reply = call_with_headers(address, method, path, headers, body)
+    return status, reply
+
+
+def call_with_headers(address: str, method: str, path: str, headers: Dict[str, str], body: bytes) -> Tuple[int, List[Tuple[str, str]], bytes]:
+    """`(status, header pairs, body)` once the callee answered (the host's
+    `x-wasmkeep-outcome` among the headers); `CallFailed` if the call
     failed."""
     try:
         r = actors.call(address, method=method, path=path, headers=headers, body=body)
@@ -30,4 +38,4 @@ def call(address: str, method: str, path: str, headers: Dict[str, str], body: by
         else:
             raise
         raise CallFailed(text) from None
-    return r.status, bytes(r.body)
+    return r.status, list(r.header_list), bytes(r.body)

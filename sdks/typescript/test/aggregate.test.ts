@@ -555,9 +555,12 @@ test("client vectors: errors and the one retry on the next leaf", () => {
     for (const line of vectors("client-vectors.txt")) {
         const p = line.split("|");
         if (p[0] === "error") {
-            // `+unknown`: the host's `x-wasmkeep-outcome: unknown`.
+            // `+<value>`: an `x-wasmkeep-outcome` header, its name in lower
+            // then mixed case, alternately.
+            const [status, ...values] = p[1].slice(7).split("+");
+            const headers = values.map((v, i): [string, string] => [i % 2 === 0 ? "x-wasmkeep-outcome" : "X-WasmKeep-Outcome", v]);
             const result = p[1].startsWith("status:")
-                ? { reply: { status: Number(p[1].slice(7).replace("+unknown", "")), body: toBytes("text"), headers: p[1].endsWith("+unknown") ? [["x-wasmkeep-outcome", "unknown"]] as [string, string][] : [] } }
+                ? { reply: { status: Number(status), body: toBytes("text"), headers } }
                 : { error: ({ timeout: `call to ${address} timed out`, "invalid-address": `invalid address ${address}: bad`, reentrant: `call to ${address} would re-enter an actor already in this call chain`, "too-large": `call to ${address}: body too large` } as Record<string, string>)[p[1].slice(5)] ?? `call to ${address} failed: ${p[1].slice(5).replace(/^failed:/, "")}` };
             const o = outcome(address, result);
             assert.equal(o.error ? o.error.kind : "ok", p[2], line);

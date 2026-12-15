@@ -677,12 +677,26 @@ fn client_vectors() {
         match p[0] {
             "error" => {
                 let r = if let Some(status) = p[1].strip_prefix("status:") {
-                    // `+unknown`: the host's `x-wasmkeep-outcome: unknown`.
-                    let (status, unknown) = match status.strip_suffix("+unknown") {
-                        Some(s) => (s, true),
-                        None => (status, false),
-                    };
-                    Ok((status.parse().unwrap(), unknown, b"text".to_vec()))
+                    // `+<value>`: an `x-wasmkeep-outcome` header, its name
+                    // in lower then mixed case, alternately.
+                    let mut values = status.split('+');
+                    let status = values.next().unwrap();
+                    let headers: Vec<_> = values
+                        .enumerate()
+                        .map(|(i, v)| {
+                            let name = if i % 2 == 0 {
+                                "x-wasmkeep-outcome"
+                            } else {
+                                "X-WasmKeep-Outcome"
+                            };
+                            (name.to_owned(), v.to_owned())
+                        })
+                        .collect();
+                    Ok((
+                        status.parse().unwrap(),
+                        outcome_unknown(&headers),
+                        b"text".to_vec(),
+                    ))
                 } else {
                     // The text `wire::call` gives for each `actors.call` error.
                     Err(match p[1].strip_prefix("call:").unwrap() {

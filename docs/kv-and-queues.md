@@ -141,6 +141,12 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   the class, `kv.Client.onMap("kv", "users")` and `new shard.Admin("kv",
   "users")`, with versions and hash points as `bigint`
   ([the TypeScript SDK](../sdks/typescript/README.md)).
+- **Go** calls a map from 0.16: `kv.NewMapped("kv", "users", ...)` and
+  `shard.NewAdmin("kv", "users", ...)` ([Go](#go)). The classes stay Rust
+  or TypeScript.
+- **Python** calls a map from 0.16: `kv.MapClient("kv", "users")` and
+  `shard.Admin("kv", "users")` ([Python](#python)). The classes stay Rust
+  or TypeScript.
 - **Versions**: from 0.16 the map's wire (`wasmkeep-shard/v1/`) is frozen,
   so shards and callers built from different SDK releases work together
   and can be rebuilt in any order
@@ -361,6 +367,38 @@ with these differences:
   `in_flight`, `failed_at`).
 - **Keys and values** are `str` (sent as UTF-8, so the same key reaches the
   same shard from Rust) or `bytes`; values come back as `bytes`.
+
+From 0.16 the Python SDK also calls a [store on a map](#a-store-on-a-map-preview)
+and an aggregation tree, whose classes stay Rust or TypeScript: deploy
+those, and call them from Python. `kv.MapClient` is the mapped client,
+`shard.Admin` the operator's calls, `directory.Client` reads a map, and
+`aggregate.Client` adds to a tree
+([`examples/py-sharded-kv`](../examples/py-sharded-kv)):
+
+```python
+from wasmkeep import aggregate, kv, shard
+
+admin = shard.Admin("kv", "users")
+admin.setup(8)                                   # repeat on ShardError "not-built"
+users = kv.MapClient("kv", "users", route=shard.Shape(8))
+v1 = users.put("user:42", "Ada")
+users.compare_and_set("user:42", v1, "Ada L.")
+op = admin.split(0, 1 << 59)                     # behind the app's own check
+report = admin.check(highest)                    # after a restore; report.clean
+report = admin.repair(highest)                   # with the map held, after check
+
+views = aggregate.Client("views", route=aggregate.Leaves(8))
+views.add(client_ip, [("total", 1)])
+[total] = views.read(["total"])                  # Total(count, sum), or None
+```
+
+The calls, routes and errors are Rust's (`KvError` "closed" after
+`retry_for_ms`, 10 s by default; `shard.Shape`, `Snapshot` and
+`Directory`; `move_boundary`, `status`, `cancel`, `repair`), and only a shard's
+refusal is retried: a failed call is never sent again. An add the leaf
+never ran (its queue full, or `503` without the host's
+`x-wasmkeep-outcome: unknown`) goes to the next leaf once; one that may
+have run is never resent.
 - **A raising delivery handler** makes `fetch` answer 500: the queue
   retries the whole batch with its backoff.
 
@@ -438,6 +476,43 @@ The names and semantics follow the Rust ones (`GetFresh`,
 - **For TinyGo**: the clients avoid reflection-heavy packages (no
   `fmt`), so they suit TinyGo's `wasip2` target, and their unit tests run
   with plain `go test`.
+
+From 0.16 the Go SDK also calls a [store on a map](#a-store-on-a-map-preview)
+and an aggregation tree, whose classes stay Rust or TypeScript: deploy
+those, and call them from Go. `kv.NewMapped` is the mapped client,
+`shard.NewAdmin` the operator's calls, `directory.New` reads a map, and
+`aggregate.New` adds to a tree
+([`examples/go-page-views`](../examples/go-page-views)):
+
+```go
+import (
+	"github.com/wasmkeep/wasmkeep/sdks/go/aggregate"
+	"github.com/wasmkeep/wasmkeep/sdks/go/kv"
+	"github.com/wasmkeep/wasmkeep/sdks/go/shard"
+	"github.com/wasmkeep/wasmkeep/sdks/go/wasmkeep"
+)
+
+admin := shard.NewAdmin("kv", "users", wasmkeep.Caller)
+_, err := admin.Setup(8)                            // repeat on shard.ErrNotBuilt
+users := kv.NewMapped("kv", "users", wasmkeep.Caller).Route(shard.Shape(8))
+v1, err := users.Put("user:42", []byte("Ada"))
+_, err = users.CompareAndSet("user:42", kv.Version(v1), []byte("Ada L."))
+op, err := admin.Split(0, 1<<59)                    // behind the app's own check
+report, err := admin.Check(&highest)                // after a restore; report.Clean()
+report, err = admin.Repair(highest)                 // with the map held, after Check
+
+views := aggregate.New("views", wasmkeep.HeaderCaller).Route(aggregate.Leaves(8))
+err = views.Add(clientIP, []aggregate.Amount{{Series: "total", Amount: 1}})
+totals, err := views.Read([]string{"total"})        // []*aggregate.Total, nil if never seen
+```
+
+The calls, routes and errors are Rust's (`kv.ErrClosed` after `RetryFor`,
+10 s by default; `shard.Shape`, `Snapshot` and `Directory`;
+`MoveBoundary`, `Status`, `Cancel`, `Repair`), and only a shard's refusal is
+retried: a failed call is never sent again. The aggregation client takes a
+`call.HeaderCaller` (`wasmkeep.HeaderCaller`): it reads the host's
+`x-wasmkeep-outcome` header to tell an add that never ran, which it sends
+to the next leaf once, from one that may have run, which it never resends.
 
 ## C
 

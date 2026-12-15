@@ -2023,6 +2023,7 @@ async fn restore_in_place_refuses_an_old_per_actor_lease() {
     .await
     .unwrap();
     let before = keys_of(&f.source).await;
+    let floor = floor_at(&f.source).await;
     let why = restore::execute(
         &restore_args(&id, true),
         &f.dest,
@@ -2034,16 +2035,29 @@ async fn restore_in_place_refuses_an_old_per_actor_lease() {
     .await
     .unwrap_err();
     let why = format!("{why:#}");
+    let journal: Value = serde_json::from_slice(
+        &read(&f.source, "apps/acme/shop/restoring", META_MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let nonce = text(&journal, "nonce").unwrap();
     assert!(
         why.contains(old)
             && why.contains("wasmkeep cluster markers clean")
-            && why.contains("of 0.14"),
+            && why.contains("of 0.14")
+            && why.contains(&format!("--resume {nonce}"))
+            && why.contains("--abort"),
         "{why}"
     );
     let after = keys_of(&f.source).await;
     for key in &before {
         assert!(after.contains(key), "{key} was cleared");
     }
+    // Stopped in prepare, so the operator can resume or abort it, and the
+    // upgrade floor as it was (#641).
+    assert_eq!(journal["phase"], "prepare");
+    assert_eq!(floor_at(&f.source).await, floor);
 }
 
 #[derive(Debug)]

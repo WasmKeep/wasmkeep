@@ -958,7 +958,7 @@ pub(super) async fn execute_settled(
                             // (0.15). It is left only in an app whose
                             // markers were never cleaned.
                             decode_marker(&body)
-                        }.with_context(|| format!("{}: neither an ownership record nor a per-actor marker this version reads; if it is a per-actor lease from before node leases, run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14 first", key(&state, &rel)))?;
+                        }.with_context(|| format!("{}: neither an ownership record nor a per-actor marker this version reads; if it is a per-actor lease from before node leases, run `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14 first, then resume this restore with `--resume {}` and the same options, or cancel it with `--abort`. Nothing of the app's state was cleared", key(&state, &rel), journal["nonce"].as_str().unwrap_or("<operation id>")))?;
                         seeds.entry(actor.into()).and_modify(|v| *v = (*v).max(generation)).or_insert(generation);
                     }
                 }

@@ -673,3 +673,104 @@ async fn a_lost_second_erase_is_done_by_the_pass_in_a_class_without_a_limit() {
     )
     .await;
 }
+
+/// #610: an actor whose name is long enough that its record's key segment
+/// is shortened with a hash, so no listing tells its name back. Its
+/// delete's entry carries the name, and the removal pass removes it as any
+/// other: its record, its last history and its entry go. Beside it, a
+/// second such actor whose entry has no body (as a 0.15 node or the
+/// backfill writes it) is left as it is: nothing names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_with_a_hashed_record_name_is_removed_by_the_pass() {
+    use wasmkeep_cluster::removal;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = removing("a", data.path(), &store, |config| {
+        config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(2);
+    })
+    .await;
+    settle().await;
+    let named = format!("long-{}", "n".repeat(220));
+    let bare = format!("long-{}", "b".repeat(220));
+    for name in [&named, &bare] {
+        assert!(
+            wasmkeep_storage::decode_segment(&wasmkeep_storage::encode_segment(name)).is_none()
+        );
+        let r = send(a.addr, "POST", &format!("/actor/v/{name}/durable"), "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+        let r = send(
+            a.addr,
+            "POST",
+            &format!("/actor/v/{name}/delete-durable"),
+            "",
+        )
+        .await;
+        assert_eq!((r.status, r.body.trim()), (200, "deleted"), "{}", r.body);
+    }
+    let folder = |name: &str| {
+        format!(
+            "{}/",
+            test_key(
+                Family::Ended,
+                &format!("v/{}", wasmkeep_storage::encode_segment(name))
+            )
+        )
+    };
+    let body = async |key: &str| {
+        store
+            .get(&object_store::path::Path::parse(key).unwrap())
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+            .to_vec()
+    };
+    // The bare one's entry is rewritten without its body before the
+    // record is old enough for a pass; the named one's keeps it.
+    within(
+        "both entries written",
+        Duration::from_secs(20),
+        async || {
+            !keys_under(&store, &folder(&named)).await.is_empty()
+                && !keys_under(&store, &folder(&bare)).await.is_empty()
+        },
+    )
+    .await;
+    for key in keys_under(&store, &folder(&named)).await {
+        assert_eq!(removal::entry_name(&body(&key).await), Some(named.as_str()));
+    }
+    for key in keys_under(&store, &folder(&bare)).await {
+        store
+            .put(
+                &object_store::path::Path::parse(&key).unwrap(),
+                Vec::new().into(),
+            )
+            .await
+            .unwrap();
+    }
+    let history = format!(
+        "{}/",
+        test_key(
+            Family::History,
+            &format!("v/{}", wasmkeep_storage::encode_segment(&named))
+        )
+    );
+    within(
+        "the long-named actor removed",
+        Duration::from_secs(40),
+        async || {
+            owners_key(&store, "v", &named).await.is_none()
+                && keys_under(&store, &history).await.is_empty()
+                && keys_under(&store, &folder(&named)).await.is_empty()
+        },
+    )
+    .await;
+    // A few passes later, the one nothing names is still there.
+    tokio::time::sleep(PASS * 5).await;
+    assert!(matches!(
+        owners_key(&store, "v", &bare).await,
+        Some(OwnerObject::Record(_))
+    ));
+    assert!(!keys_under(&store, &folder(&bare)).await.is_empty());
+}

@@ -24,7 +24,9 @@
 //! `ended_record_age`, if shorter, as in tests), once the
 //! gate reads open: the ended index listed from a cursor kept in memory,
 //! at most [`PAGES_PER_PASS`] pages, and per actor listed one read of its
-//! record. Absent: its entries go. A stale mark: finished. Held, carrying
+//! record (an actor whose record segment is shortened with a hash is
+//! named by an entry's body, or left: ADR 0054, amendment 18). Absent:
+//! its entries go. A stale mark: finished. Held, carrying
 //! a pointer, or written within `ended_record_age`: left for a later pass.
 //! Otherwise a job, [`PARALLEL`] at a time, at most [`MAX_PER_PASS`] a
 //! pass, none started once the pass period has passed.
@@ -422,12 +424,18 @@ async fn examine(
     record: &str,
     generation: u64,
 ) -> bool {
-    let Some(name) = wasmkeep_storage::decode_segment(record) else {
-        return false;
-    };
     if !read(&inner.classes).contains_key(class) {
         return false;
     }
+    // A long name shortened with a hash: told back by an entry's body
+    // (#610), or left.
+    let name = match wasmkeep_storage::decode_segment(record) {
+        Some(name) => name,
+        None => match cluster.name_from_entries(class, record).await {
+            Some(name) => name,
+            None => return false,
+        },
+    };
     let Ok(address) = ActorAddress::new(&inner.tenant, class, &name) else {
         return false;
     };

@@ -1895,6 +1895,25 @@ fn node_links_point_at_the_configured_base() {
     assert_eq!(args.blob_links, wasmkeep_cli::blob_links::Mode::Node);
 }
 
+/// #611: the hidden test age of ended records is refused below the
+/// late-request bound (ADR 0054, amendment 5): a first record's create sent
+/// before a removal must not land after it.
+#[test]
+fn the_test_age_of_ended_records_is_never_below_the_late_request_bound() {
+    let bound = wasmkeep_cluster::removal::LATE_REQUEST_MS;
+    for below in ["0", "3000", &(bound - 1).to_string()] {
+        assert!(
+            parse_serve(&["--ended-record-age-ms-for-tests", below]).is_err(),
+            "{below} accepted"
+        );
+    }
+    let args = parse_serve(&["--ended-record-age-ms-for-tests", &bound.to_string()]).unwrap();
+    assert_eq!(
+        crate::serve::ended_record_age(&args),
+        std::time::Duration::from_millis(bound)
+    );
+}
+
 #[test]
 fn allocator_cli_defaults_overrides_and_validation() {
     use clap::Parser as _;
