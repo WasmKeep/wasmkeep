@@ -218,8 +218,8 @@ async fn record_at(store: &Arc<dyn ObjectStore>, key: &str) -> Option<OwnerRecor
 }
 
 /// The record at `key` once it names a witness: a `peer-held` tenure's
-/// holder names it by a second write of its record after its restore
-/// (#581), within a few seconds.
+/// holder names it by a second write of its record about a second after
+/// its restore (#581), well before the 10 s any later rewrite waits for.
 async fn named_at(store: &Arc<dyn ObjectStore>, key: &str) -> OwnerRecord {
     let started = std::time::Instant::now();
     loop {
@@ -228,7 +228,7 @@ async fn named_at(store: &Arc<dyn ObjectStore>, key: &str) -> OwnerRecord {
             return rec.clone();
         }
         assert!(
-            started.elapsed() < Duration::from_secs(15),
+            started.elapsed() < Duration::from_secs(7),
             "the tenure never named a witness: {rec:?}"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;

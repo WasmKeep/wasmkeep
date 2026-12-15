@@ -1524,8 +1524,12 @@ A tenure lost after it is the case W1 to W8 already cover.
   have written "no witness" before. A takeover after its owner is lost
   then seals that store at the tail's generation: one that is still there
   answers (what it holds of the tenure was landed by W1), one that is
-  gone leaves the wait for `accept-loss`. This needs every other node of
-  the app gone or leaving in one tenure. W4 is not relaxed here: its
+  gone leaves the wait for `accept-loss`. It needs no candidate left that
+  the tenure has not named: every other node gone or leaving, or already
+  named by this tenure. On three nodes: the first witness drains, the
+  tenure names the other peer, and that one then drains or is lost; before
+  this change the tenure could still write "no witness" there. W4 is not
+  relaxed here: its
   argument rests on a tenure never writing again the record it acquired
   with, and showing that a later "no witness" can never repeat those
   bytes is left for its own review.
