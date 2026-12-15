@@ -333,8 +333,13 @@ def routed(names: Names, route: Route, p: int, retry_for_ms: int, io: Io, attemp
         known = route.map.version
     else:
         target, known = read()
-    wait, just_read, hinted = 50, False, False
+    wait, just_read, hinted, first = 50, False, False, True
     while True:
+        # The retry time bounds every attempt after the first, whatever led
+        # to it (a hint, a read of the map, a wait).
+        if not first and io.now_ms() >= deadline:
+            raise ShardError("closed")
+        first = False
         reply = attempt(target)
         if isinstance(reply, Served):
             return reply.value

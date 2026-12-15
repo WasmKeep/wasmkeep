@@ -72,10 +72,10 @@ class Directory(unittest.TestCase):
 def answer_of(address, o):
     """A Response, or the host's failure, for an outcome of client-vectors."""
     if o.startswith("status:"):
-        s = o[len("status:") :]
-        unknown = s.endswith("+unknown")
-        s = s.replace("+unknown", "")
-        headers = [("X-WasmKeep-Outcome", "unknown")] if unknown else [("x-wasmkeep-outcome", "known")]
+        # `+<value>`: an `x-wasmkeep-outcome` header, its name in lower then
+        # mixed case, alternately.
+        s, *values = o[len("status:") :].split("+")
+        headers = [("x-wasmkeep-outcome" if i % 2 == 0 else "X-WasmKeep-Outcome", v) for i, v in enumerate(values)]
         return Response(int(s), b"" if s in ("200", "204") else b"x", headers)
     parts = o[len("call:") :].split(":")
     return fail(parts[0], parts[1] if len(parts) > 1 else None)
@@ -586,6 +586,39 @@ class MappedKv(unittest.TestCase):
                     self.assertEqual(len(calls), 1, f"{line}: retried")
                     self.assertEqual(outcome, f[4], line)
         self.assertGreater(seen, 10)
+
+    def test_client_vectors_retry_budget(self):
+        # A request is never sent again once its retry time is spent,
+        # whatever the refusal, and is then "closed". Shape(2) over the
+        # two-shard map; the clock moves by sleeps and by what an attempt takes.
+        seen = 0
+        for line in vectors("shard/client-vectors.txt"):
+            f = line.split("|")
+            if f[0] != "budget":
+                continue
+            seen += 1
+            fio = FakeIo()
+            replies = [r for r in f[2].split(";") if r]
+
+            def answer(a, r, n, fio=fio, replies=replies):
+                if not replies:
+                    return Response(200, Writer().u64(1).finish())
+                reply, _, took = replies.pop(0).partition("+")
+                fio.now += int(took or 0)
+                p = reply.split(":")
+                if p[0] == "closed":
+                    return Response(503, Writer().bytes(b"closed").u64(int(p[1])).finish())
+                return Response(409, moved(int(p[1]), p[2] if len(p) > 2 else None))
+
+            calls = host(answer)
+            try:
+                kv.MapClient("kv", "users", route=shard.Shape(2), retry_for_ms=int(f[1]), io=fio.io()).put("k", "v")
+                outcome = "served"
+            except kv.KvError as e:
+                self.assertEqual(e.kind, "closed", line)
+                outcome = "closed"
+            self.assertEqual((str(len(calls)), outcome), (f[3], f[4]), line)
+        self.assertGreaterEqual(seen, 6)
 
     def test_refusal_loop(self):
         # The hint is followed once per request; a second one is not.
