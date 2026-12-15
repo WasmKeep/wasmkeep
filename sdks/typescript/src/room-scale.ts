@@ -31,13 +31,12 @@ export function decide(children: Child[], cap: number, now: number, split?: numb
         return;
     const count = (i: number) => held ? held[i] : children[i].sockets;
     for (let a = 0; a < children.length; a++) {
-        const n = count(a);
-        if (n !== 0)
+        if (count(a) !== 0)
             continue;
         const neighbors = [a - 1, a + 1].filter(i => i >= 0 && i < children.length && count(i) !== undefined)
             .sort((i, j) => count(i)! - count(j)!);
         const b = neighbors[0];
-        if (b !== undefined && (n + count(b)!) * 100 <= cap * 60)
+        if (b !== undefined && count(b)! * 100 <= cap * 60)
             return { kind: 'merge', a, b };
     }
 }

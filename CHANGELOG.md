@@ -46,8 +46,13 @@ The text under a version's heading is its GitHub release text
   leaving or moving an edge. Only an edge that held no socket for the
   whole minute now drains into its neighbour; one that keeps clients
   keeps its range. A room therefore shrinks as its edges empty, and its
-  pusher keeps pushing to every edge that still holds a client. Both
-  SDKs (Rust and TypeScript); an app takes it once rebuilt.
+  pusher keeps pushing to every edge that still holds a client. Points
+  being hashed, an edge with a few clients left almost never empties, so
+  a long-lived room effectively stays at the edges of its peak. The
+  neighbour that takes a merged edge's range no longer closes its own
+  clients when it hibernated since they opened (it read their points,
+  kept in memory only, as unknown). Both SDKs (Rust and TypeScript); an
+  app takes it once rebuilt.
 
 ### Fixed
 

@@ -80,13 +80,23 @@ export function defineEdge(): ActorDefinition {
                 const init = req.path.endsWith('/init');
                 if (!init && !config)
                     return { status: 409 };
+                // The new range contains the one stored before this call (a
+                // merge's neighbour, or this call replayed): every socket
+                // held was admitted under the stored range, so one whose
+                // point this instance does not know (points are memory
+                // only, and the edge may have hibernated since it opened)
+                // stays.
+                const old = config;
+                const widened = next.state !== 'draining' && !!old && old.state !== 'draining' && next.lo <= old.lo && (next.hi === undefined || (old.hi !== undefined && old.hi <= next.hi));
                 if (!init || !config) {
                     storage.execDurable("INSERT INTO wasmkeep_edge(id,config) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET config=excluded.config", [{ tag: "text", val: JSON.stringify(next) }]);
                     config = next;
                 }
                 if (config!.e !== undefined)
                     edge.stored({ e: config!.e, n: config!.n! });
-                if (!init)
+                if (!init && widened)
+                    edge.widen(BigInt('0x' + config!.lo), config!.hi === undefined ? undefined : BigInt('0x' + config!.hi), Array.from(host.connections()));
+                else if (!init)
                     edge.range(BigInt('0x' + config!.lo), config!.hi === undefined ? undefined : BigInt('0x' + config!.hi), config!.state === 'draining', Array.from(host.connections()));
                 return { status: 200, body: JSON.stringify({ sockets: host.connections().length }) };
             }

@@ -95,6 +95,20 @@ test('R4 a merge waits for counts held low the whole window, and for a minute af
     assert.equal(decide([c, d, e], 10, 1, undefined, 0), undefined);
     assert.equal(decide([c, d, e], 10, 60000, undefined, 0)?.kind, 'split');
 });
+test('R4 an empty edge merges into the lower neighbour, and one count in its window holds it', () => {
+    const c = [child(0n, 1n << 62n, 3), child(1n << 62n, 1n << 63n, 0), child(1n << 63n, undefined, 5)];
+    assert.deepEqual(decide(c, 10, 60000), { kind: 'merge', a: 1, b: 0 });
+    c[0].sockets = 5;
+    c[2].sockets = 3;
+    assert.deepEqual(decide(c, 10, 60000), { kind: 'merge', a: 1, b: 2 });
+    // Counts every second at 0, but one at 1 mid-window.
+    const w = new ScaleWindow();
+    let held: number | undefined;
+    for (let now = 0; now <= 60000; now += 1000)
+        held = w.observe(1n << 62n, 1n << 63n, now === 30000 ? 1 : 0, true, now, 60000, 10);
+    assert.equal(held, 1);
+    assert.equal(decide(c, 10, 60000, undefined, undefined, 60000, [5, held, 3]), undefined);
+});
 test('R4 suspects skip 2,4,8,16 seconds and clear on success', () => {
     const s = new Suspect();
     let now = 0;
@@ -128,6 +142,28 @@ test('R4 split closes upper half with 4801 and resumes by number; merge drains',
     assert.equal(JSON.parse(frames.at(-1)!).n, 2);
     b.range(0n, undefined, true, [2n]);
     assert.deepEqual(closed.at(-1), [2n, 4801]);
+    // A range that contains the stored one (a merge's neighbour): a socket
+    // whose point this instance does not know (7n, kept through a wake)
+    // stays; a known point outside the new range still closes.
+    const c = new Edge(io);
+    c.push({ e: 1, b: 0, first: 1, head: 0, messages: [] });
+    c.open(5n, undefined);
+    c.setPoint(5n, 0n);
+    c.open(6n, undefined);
+    c.setPoint(6n, 1n << 63n);
+    const before = closed.length;
+    c.widen(0n, undefined, [5n, 6n, 7n]);
+    assert.equal(closed.length, before);
+    c.widen(0n, 1n << 63n, [5n, 6n, 7n]);
+    assert.deepEqual(closed.slice(before), [[6n, 4801]]);
+});
+test('a woken edge answering an older-epoch push counts its kept sockets', () => {
+    const closed: bigint[] = [], frames: string[] = [];
+    const e = new Edge({ send: (_id: bigint, s: string) => { frames.push(s); return 'ok' as const; }, close: (id: bigint) => { closed.push(id); } });
+    e.stored({ e: 2, n: 5 });
+    const ack = e.receive({ e: 1, b: 0, first: 6, head: 6, messages: [{ a: 0, d: 'x' }] }, [1n, 2n]);
+    assert.equal(ack.sockets, 2);
+    assert.deepEqual([frames, closed], [[], []]);
 });
 import { Scaling, type ScaleState, type Command } from '../src/room-scale';
 import { create, change, type State as DirectoryState } from '../src/directory-state';
@@ -314,6 +350,16 @@ test('a window read back decides nothing before a count of this instance', () =>
     assert.equal(round.held('edge/a', 0n, undefined, 61000, 60000, 10), undefined);
     set(round, 'edge/a', 0);
     assert.equal(round.held('edge/a', 0n, undefined, 62000, 60000, 10), 0);
+});
+test('a child left out by the work bound gives its window no count', () => {
+    const round = new Round([]);
+    round.sync([{ name: 'edge/a' }]);
+    set(round, 'edge/a', 0);
+    assert.equal(round.held('edge/a', 0n, undefined, 0, 60000, 10), undefined);
+    (round as unknown as { children: { skipped?: boolean }[] }).children[0].skipped = true;
+    // Its last answer stands until the next, over the window.
+    assert.equal(round.held('edge/a', 0n, undefined, 60000, 60000, 10), 0);
+    assert.equal(round.held('edge/a', 0n, undefined, 120001, 60000, 10), undefined);
 });
 test('a reconnect wave inside a second is kept once', () => {
     const round = new Round([]);

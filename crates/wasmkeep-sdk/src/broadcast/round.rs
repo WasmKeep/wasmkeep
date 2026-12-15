@@ -41,6 +41,9 @@ struct Child {
     /// It gave a count in this instance: until then its window, read
     /// back, cannot decide a merge alone.
     answered: bool,
+    /// The work bound left it out of the last round: its count is an
+    /// earlier round's, which its scale window does not take as new.
+    skipped: bool,
 }
 impl Child {
     /// What a child the work bound leaves out needs (ADR 0040, section 13):
@@ -123,6 +126,7 @@ impl Round {
                     retry: None,
                     asked: false,
                     answered: false,
+                    skipped: false,
                 });
             }
         }
@@ -154,8 +158,14 @@ impl Round {
     ) -> Option<u64> {
         let child = self.children.iter_mut().find(|c| c.address == name);
         let (count, asked, answered) = child.map_or((None, false, false), |c| {
-            c.answered |= c.sockets.is_some();
-            (c.sockets, c.asked, c.answered)
+            c.answered |= c.sockets.is_some() && !c.skipped;
+            // Left out by the work bound: nothing is taken, and its window
+            // goes on (a count kept from an earlier round is not news).
+            if c.skipped {
+                (None, false, c.answered)
+            } else {
+                (c.sockets, c.asked, c.answered)
+            }
         });
         let held = self
             .windows
@@ -237,6 +247,7 @@ impl Round {
                     retry: None,
                     asked: false,
                     answered: false,
+                    skipped: false,
                 })
                 .collect(),
         })
@@ -323,6 +334,7 @@ impl Round {
             if !due[index] {
                 self.children[index].sockets = None;
                 self.children[index].asked = true;
+                self.children[index].skipped = false;
                 continue;
             }
             if work + PUSH_WORK > ROUND_WORK {
@@ -339,6 +351,7 @@ impl Round {
                     None => deferred = true,
                 }
                 self.resume.get_or_insert_with(|| child.address.clone());
+                self.children[index].skipped = true;
                 continue;
             }
             let (path, body, header) = if !child.initialized {
@@ -590,6 +603,7 @@ impl Round {
             self.children[index].sockets = None;
             self.children[index].retry = None;
             self.children[index].asked = true;
+            self.children[index].skipped = false;
             if skip.contains(&slot) {
                 continue;
             }
@@ -836,6 +850,7 @@ mod work_tests {
             retry,
             asked: true,
             answered: true,
+            skipped: false,
         }
     }
     #[test]
@@ -904,6 +919,21 @@ mod window_tests {
         assert_eq!(round.held("edge/a", 0, None, 61000, 60000, 10), None);
         set(&mut round, "edge/a", Some(0));
         assert_eq!(round.held("edge/a", 0, None, 62000, 60000, 10), Some(0));
+    }
+    /// A child the work bound leaves out keeps its last count for other
+    /// uses, but its window does not take it as this round's: past two
+    /// windows without an answer the window starts again, where a count
+    /// kept from long ago would have read as fresh and merged.
+    #[test]
+    fn a_child_left_out_by_the_work_bound_gives_its_window_no_count() {
+        let mut round = Round::default();
+        round.sync(&[edge("edge/a", 0, None)]);
+        set(&mut round, "edge/a", Some(0));
+        assert_eq!(round.held("edge/a", 0, None, 0, 60000, 10), None);
+        round.children[0].skipped = true;
+        // Its last answer stands until the next, over the window.
+        assert_eq!(round.held("edge/a", 0, None, 60000, 60000, 10), Some(0));
+        assert_eq!(round.held("edge/a", 0, None, 120001, 60000, 10), None);
     }
     #[test]
     fn a_reconnect_wave_inside_a_second_is_kept_once() {

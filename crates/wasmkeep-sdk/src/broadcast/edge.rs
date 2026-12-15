@@ -223,6 +223,23 @@ impl Edge {
     pub fn set_point(&mut self, id: u64, point: u64) {
         self.points.insert(id, point);
     }
+    /// A range that contains the one the edge held (a merge's neighbour,
+    /// or a call replayed): every socket it holds was admitted under the
+    /// old range, so one whose point this instance does not know (it woke
+    /// after the socket opened, and points are memory only) stays. One
+    /// whose known point falls outside is closed as by [`Edge::range`].
+    pub fn widen(&mut self, lo: u64, hi: Option<u64>, ids: &[u64], io: &mut impl SocketIo) {
+        for id in ids {
+            if self
+                .points
+                .get(id)
+                .is_some_and(|p| *p < lo || hi.is_some_and(|hi| *p >= hi))
+            {
+                io.close(*id, 4801);
+                self.forget(*id);
+            }
+        }
+    }
     pub fn range(
         &mut self,
         lo: u64,
@@ -365,16 +382,26 @@ impl Edge {
     /// missed nothing makes no request (ADR 0040, section 5). A head stored
     /// by `init`, `range` or `drain` before it does not change this.
     pub fn receive(&mut self, p: &Push, ids: &[u64], io: &mut impl SocketIo) -> Ack {
-        if self.pushed {
+        let mut ack = if self.pushed {
             self.adopt(ids);
-            return self.push(p, io);
+            self.push(p, io)
+        } else {
+            let kept: Vec<u64> = ids
+                .iter()
+                .copied()
+                .filter(|id| !self.cursors.contains_key(id))
+                .collect();
+            self.take(p, &kept, io)
+        };
+        // A push from an older epoch is answered before the sockets kept
+        // through a wake are placed (none is closed then): the host's
+        // count is the floor, so an edge holding sockets never answers 0
+        // (the scale pass merges only an edge that answered 0 for its
+        // whole window).
+        if !self.pushed {
+            ack.sockets = ack.sockets.max(ids.len());
         }
-        let kept: Vec<u64> = ids
-            .iter()
-            .copied()
-            .filter(|id| !self.cursors.contains_key(id))
-            .collect();
-        self.take(p, &kept, io)
+        ack
     }
     pub fn push(&mut self, p: &Push, io: &mut impl SocketIo) -> Ack {
         self.take(p, &[], io)

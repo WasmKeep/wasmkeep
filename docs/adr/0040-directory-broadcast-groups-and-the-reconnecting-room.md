@@ -47,7 +47,10 @@
   each hand-over runs in its own task ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
 - Amended 2026-12-14 (0.16.0): the scale pass drains only an edge that
   held no socket for the whole minute; an edge low but not empty keeps
-  its clients instead of closing them with 4801
+  its clients instead of closing them with 4801; the neighbour that
+  widens closes no socket admitted under its stored range, even after a
+  hibernation; a count left over from an earlier round is not taken into
+  a scale window
   ([section 7](#7-joining-and-how-edges-are-created-found-and-drained)).
 - Date: 2026-11-17
 - Milestone: [Next](../../ROADMAP.md#next), `0.6.0`, "One directory for
@@ -681,7 +684,33 @@ empty. After a large leave the edges keep their ranges, each with the
 few clients it has, and the pusher pushes to each of them (one call an
 edge a round, at most 256 edges and the relays above 16): the fan-out a
 room had at its peak stays until clients of an edge's range all leave.
-An edge's memory is its buffer and its cursors, small with few sockets.
+Clients' points are hashed over the whole space, so an edge whose range
+holds a few remaining clients almost never empties: a long-lived room
+effectively never shrinks from its peak. A shrink that moves the
+remaining clients without closing them is left to a later change. An
+edge's memory is its buffer and its cursors, small with few sockets.
+
+**The neighbour that widens closes no one.** A merge's step 1 sends the
+neighbour `range` with the union. An edge knows each socket's point only
+in memory, from its open, and a hibernation keeps the sockets but not
+their points: an edge that went quiet for 30 s since its clients opened
+would read them all as unknown, and `range` closes an unknown socket. A
+`range` whose new range contains the one stored before the call (and is
+not a drain) therefore closes only sockets whose known point falls
+outside: every socket the edge holds was admitted under the stored
+range. The comparison is with the configuration read before the call's
+write, so the same call replayed sees equal ranges and closes nothing it
+did not close the first time. A `range` that narrows the stored one (a
+split) still closes an unknown socket, as before.
+
+**A count left over is not this round's.** Past the round's work bound
+(about 213 edges), a child left out keeps its last count for its
+other uses, but its scale window takes none from that round, as for a
+round in which it was not asked: a count kept from an earlier round
+neither renews its window nor stands for more than the window allows.
+And an edge answers a push with at least the number of sockets its host
+holds, so one woken with sockets not yet placed (a push of an older
+epoch is answered before they are) never answers 0.
 Considered: closing the edge's sockets only once the room is idle, which
 still closes clients that stayed; and a drain that keeps the edge's
 sockets and ends it once they all leave, which keeps an operation open

@@ -214,18 +214,42 @@ fn r4_split_closes_moved_points_and_resumes_by_number() {
     assert_eq!(io.closed, vec![4801, 4801, 4801]);
 }
 #[test]
-fn r4_replayed_range_preserves_owned_sockets_and_closes_unknown_after_wake() {
+fn r4_replayed_range_preserves_owned_sockets_and_a_wider_one_keeps_unknown_after_wake() {
     let mut e = Edge::default();
     let mut io = Io::default();
     e.push(&push(1), &mut io);
     e.open(1, None, &mut io);
     e.set_point(1, 0);
+    // A range that is not known to contain the stored one: a socket whose
+    // point this instance does not know (2, kept through a wake) closes.
     e.range(0, Some(1 << 63), false, &[1, 2], &mut io);
     assert_eq!(io.closed, vec![4801]);
     e.range(0, Some(1 << 63), false, &[1], &mut io);
     assert_eq!(io.closed, vec![4801]);
+    // One that contains it (a merge's neighbour, or the call replayed;
+    // the edge actor compares it with the stored range): 3, unknown, was
+    // admitted under the stored range and stays; a known point outside
+    // the new range still closes.
+    e.open(4, None, &mut io);
+    e.set_point(4, 1 << 63);
+    e.widen(0, None, &[1, 3, 4], &mut io);
+    assert_eq!(io.closed, vec![4801]);
+    e.widen(0, Some(1 << 63), &[1, 3, 4], &mut io);
+    assert_eq!(io.closed, vec![4801, 4801]);
     e.push(&push(2), &mut io);
     assert!(io.frames.last().unwrap().contains("\"n\":2"));
+}
+/// A woken edge whose first push is from an older epoch than its stored
+/// head answers before placing its kept sockets: it still counts them,
+/// so the scale pass never reads it as empty.
+#[test]
+fn an_older_epoch_push_on_a_woken_edge_counts_its_kept_sockets() {
+    let mut e = Edge::default();
+    let mut io = Io::default();
+    e.stored(Position { e: 2, n: 5 });
+    let ack = e.receive(&push(6), &[1, 2], &mut io);
+    assert_eq!(ack.sockets, 2);
+    assert!(io.frames.is_empty() && io.closed.is_empty());
 }
 #[test]
 fn distinct_cursor_budget_prioritizes_caught_up() {

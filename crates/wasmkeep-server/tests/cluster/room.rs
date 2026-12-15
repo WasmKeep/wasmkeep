@@ -84,13 +84,15 @@ async fn room_reconnect_announces_unsent_numbers_void() {
 
 /// A node of the scaling room's app (`tests/guests/room-scaling` for its
 /// actors, the `-front` guest for the rest), in the cluster sharing
-/// `store`, with placement and the rebalance on, as by default.
+/// `store`, with placement and the rebalance on, as by default; an actor
+/// idle for `idle` hibernates.
 async fn scaling_room_node(
     id: &str,
     data: &Path,
     store: &Arc<dyn ObjectStore>,
     wasm: &[u8],
     front: &[u8],
+    idle: Duration,
 ) -> Node {
     const CLASSES: [&str; 5] = ["room", "pusher", "edge", "directory", "relay"];
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -106,7 +108,7 @@ async fn scaling_room_node(
             .unwrap();
     after_stopped(data).await;
     let mut config = ActorConfig::new(data);
-    config.mailbox.idle_timeout = Duration::from_secs(600);
+    config.mailbox.idle_timeout = idle;
     for class in CLASSES {
         config.access.set(class, wasmkeep_server::Access::Internal);
     }
@@ -357,15 +359,16 @@ struct FourEdges {
 /// 15) with a scale window of `window_ms`, and 32 clients through the
 /// first node, chosen to stand eight on each quarter of the space: once
 /// every client is ready the group stands at four edges of eight (53 %),
-/// one a quarter, with no operation under way.
-async fn four_edges(window_ms: u64) -> FourEdges {
+/// one a quarter, with no operation under way. The nodes hibernate an
+/// actor idle for `idle`.
+async fn four_edges(window_ms: u64, idle: Duration) -> FourEdges {
     let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
     let front = guests::build_guest("tests/guests/room-scaling-front", "room_scaling_front");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let mut nodes = Vec::new();
     for (id, dir) in ["a", "b", "c"].into_iter().zip(&dirs) {
-        nodes.push(scaling_room_node(id, dir.path(), &store, &wasm, &front).await);
+        nodes.push(scaling_room_node(id, dir.path(), &store, &wasm, &front, idle).await);
     }
     for id in ["a", "b", "c"] {
         wait_drain_line(&store, id, "serving").await;
@@ -481,7 +484,7 @@ async fn room_drain_under_connected_clients_merges_no_edge() {
         via,
         clients: room,
         mut watch,
-    } = four_edges(WINDOW_MS).await;
+    } = four_edges(WINDOW_MS, Duration::from_secs(600)).await;
     let clients: Vec<Arc<Joined>> = room.iter().map(|c| Arc::clone(&c.joined)).collect();
     // Past the window since the last split: from then on a merge is not
     // barred by it.
@@ -633,7 +636,7 @@ async fn room_edges_that_keep_clients_after_a_large_leave_are_not_merged() {
         via,
         clients,
         mut watch,
-    } = four_edges(WINDOW_MS).await;
+    } = four_edges(WINDOW_MS, Duration::from_secs(600)).await;
     // Past the window since the last split, as nothing would merge before.
     watch.first = children(via).await;
     watch.fewest = watch.first.len();
@@ -722,6 +725,83 @@ async fn room_edges_that_keep_clients_after_a_large_leave_are_not_merged() {
     assert_eq!(moved(&rest), 0, "{}", report(&watch, &rest));
     assert!(ready, "{}", report(&watch, &rest));
     for c in rest {
+        c.leave().await;
+    }
+    drop(nodes);
+}
+
+/// A merge into a neighbour that hibernated since its clients opened
+/// closes none of them (ADR 0040, section 7, amendment of 2026-12-14). The
+/// room `small` at four edges of eight clients, with a scale window of
+/// 6 s, on nodes that hibernate an actor idle for 3 s; the eight clients
+/// of the last quarter leave, then the room stays quiet (no publish) long
+/// enough for every edge to hibernate. Publishes then resume: the empty
+/// edge merges into its one neighbour, whose range widens to take its
+/// range, and none of the neighbour's eight clients is closed.
+///
+/// An edge knows a socket's point only in memory, from its open; a
+/// hibernation keeps the socket but not its point. Before the amendment
+/// the neighbour's `range` read every socket as unknown and closed all
+/// of them with 4801.
+#[tokio::test(flavor = "multi_thread")]
+async fn room_a_merge_into_a_neighbour_that_hibernated_closes_none_of_its_clients() {
+    const WINDOW_MS: u64 = 6_000;
+    const IDLE: Duration = Duration::from_secs(3);
+    let FourEdges {
+        nodes,
+        store: _store,
+        _dirs,
+        via,
+        clients,
+        mut watch,
+    } = four_edges(WINDOW_MS, IDLE).await;
+    watch.first = children(via).await;
+    watch.fewest = watch.first.len();
+    // The last quarter leaves; the closes are counted from here on.
+    let mut stay = Vec::new();
+    for c in clients {
+        if c.quarter == 3 {
+            c.leave().await;
+        } else {
+            c.joined.moved.store(0, Ordering::SeqCst);
+            stay.push(c);
+        }
+    }
+    // Quiet: no publish, no look, so every edge (its sockets kept open,
+    // its clients silent) hibernates.
+    tokio::time::sleep(IDLE * 3).await;
+    let moved = |stay: &[RoomClient]| -> usize {
+        stay.iter()
+            .map(|c| c.joined.moved.load(Ordering::SeqCst))
+            .sum()
+    };
+    let quiet = moved(&stay);
+    // Publishes again: the empty edge's window fills, and it merges.
+    let deadline = std::time::Instant::now() + Duration::from_millis(4 * WINDOW_MS + 15_000);
+    while watch.gone.is_empty() && std::time::Instant::now() < deadline {
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // The merge's last steps (the drain, then the end) a little after.
+    let tail = std::time::Instant::now();
+    while tail.elapsed() < Duration::from_secs(3) {
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let report = format!(
+        "edges {:?} at first; merged {:?}, split off {:?}; {} closes with 4801 among the {} \
+         clients left ({quiet} while quiet)",
+        watch.first,
+        watch.gone,
+        watch.new,
+        moved(&stay),
+        stay.len()
+    );
+    eprintln!("{report}");
+    assert_eq!(watch.gone.len(), 1, "{report}");
+    assert!(watch.new.is_empty(), "{report}");
+    assert_eq!(moved(&stay), 0, "{report}");
+    for c in stay {
         c.leave().await;
     }
     drop(nodes);

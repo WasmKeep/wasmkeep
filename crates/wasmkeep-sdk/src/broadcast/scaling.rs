@@ -101,16 +101,16 @@ fn decision(
     }
     let count = |i: usize| held.map_or(c[i].sockets, |h| h.get(i).copied().flatten());
     for i in 0..c.len() {
-        let Some(n) = count(i).filter(|n| *n == 0) else {
+        if count(i) != Some(0) {
             continue;
-        };
+        }
         let neighbor = [i.checked_sub(1), (i + 1 < c.len()).then_some(i + 1)]
             .into_iter()
             .flatten()
             .filter(|j| count(*j).is_some())
             .min_by_key(|j| count(*j));
         if let Some(j) = neighbor
-            && count(j).is_some_and(|m| (n + m) * 100 <= cap * 60)
+            && count(j).is_some_and(|m| m * 100 <= cap * 60)
         {
             return Some((ScaleKind::Merge, i, j));
         }
@@ -661,6 +661,44 @@ mod tests {
         // The neighbour that takes the range ends at 60 % at most.
         c[0].sockets = Some(7);
         assert_eq!(scale_decision(&c, 10, 60001, None, None), None);
+    }
+    /// ADR 0040, section 7 (amendment of 2026-12-14), with the TypeScript
+    /// SDK's same case (`room-scale.test.ts`): an empty edge between two
+    /// neighbours drains into the one that held fewer, and one socket in
+    /// any quarter of its window keeps it.
+    #[test]
+    fn r4_an_empty_edge_merges_into_the_lower_neighbour_and_one_count_holds_it() {
+        let child = |lo: u64, hi: Option<u64>, n: u64| ScaleChild {
+            name: format!("edge/{lo}"),
+            lo,
+            hi,
+            sockets: Some(n),
+        };
+        let mut c = vec![
+            child(0, Some(1 << 62), 3),
+            child(1 << 62, Some(1 << 63), 0),
+            child(1 << 63, None, 5),
+        ];
+        assert_eq!(
+            scale_decision(&c, 10, 60000, None, None),
+            Some((ScaleKind::Merge, 1, 0))
+        );
+        c[0].sockets = Some(5);
+        c[2].sockets = Some(3);
+        assert_eq!(
+            scale_decision(&c, 10, 60000, None, None),
+            Some((ScaleKind::Merge, 1, 2))
+        );
+        // Counts every second at 0, but one at 1 mid-window.
+        let mut w = ScaleWindow::default();
+        let mut held = None;
+        for now in (0..=60000).step_by(1000) {
+            let n = u64::from(now == 30000);
+            held = w.observe(1 << 62, Some(1 << 63), Some(n), true, now, 60000, 10);
+        }
+        assert_eq!(held, Some(1));
+        let h = [Some(5), held, Some(3)];
+        assert_eq!(decision(&c, Some(&h), 10, 60000, None, None, 60000), None);
     }
     /// ADR 0040, section 7 (amendment of 2026-11-28), with the TypeScript
     /// SDK's same case (`room-scale.test.ts`).
