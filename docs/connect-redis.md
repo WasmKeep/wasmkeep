@@ -386,7 +386,7 @@ timeout, a stopped event, a pipeline or a block whose answers passed a
 cap) keeps its slot `closing` for 2 s, so a node does not open a
 connection for every command it gives up on. One the server closed, or
 whose single command's answer passed a cap, frees its slot at once. The
-server's own `maxclients` is the hard ceiling; size it above 2 × nodes ×
+server's own `maxclients` is the hard ceiling; size it above nodes ×
 `pool` per binding.
 
 ## When the server is down

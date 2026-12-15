@@ -91,6 +91,16 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **A URL rotation no longer doubles a binding's connections** (#595,
+  ADR 0032, amendment of 2026-12-15). A new URL, or a deploy that changes
+  `pool`, built a new pool that counted from zero while the old one
+  finished its calls, so a node could hold twice `pool` for that time.
+  Every pool generation of a binding now shares one count, and the new
+  pool opens a connection only as the old one closes one: calls may wait,
+  or answer `pool busy`, while the old URL's calls end. An idle
+  connection reaped after 60 s is also counted until its socket is
+  closed. Size the database's limit above nodes x `pool`, no longer twice
+  that.
 - **A `peer-held` owner lost during its restore no longer leaves its actor
   waiting for `accept-loss`** (#579, #581, ADR 0046, amendment of
   2026-12-14). An acquisition named the tenure's witness in the ownership
