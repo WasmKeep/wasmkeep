@@ -1716,6 +1716,7 @@ impl Cluster {
         self.pending.release_landed(hold);
         self.ended_after_release(hold);
         self.expired_deleted.released(hold, written.as_ref());
+        self.expired_alarmed.released(hold, written.as_ref());
         self.note_idle_release(hold, written);
     }
 

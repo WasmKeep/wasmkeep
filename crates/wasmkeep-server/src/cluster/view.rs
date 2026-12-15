@@ -797,6 +797,31 @@ impl Cluster {
         Ok((out, to))
     }
 
+    /// The first record segment of `class` after `after` (`""`: its first),
+    /// or `None`: one listing of one key, within the lease attempt. For
+    /// where a fresh collector starts a class (#599).
+    pub(crate) async fn first_owner_after(
+        &self,
+        class: &str,
+        after: &str,
+    ) -> Result<Option<String>, String> {
+        use wasmkeep_cluster::store::Store as _;
+        let folder = format!("{}/", self.root.key(Family::Owners, class));
+        let from = (!after.is_empty()).then(|| format!("{folder}{after}"));
+        let page = tokio::time::timeout(
+            self.lease_attempt,
+            self.control_keys.list_page(&folder, from.as_deref(), 1),
+        )
+        .await
+        .map_err(|_| "listing the ownership records: no answer".to_owned())?
+        .map_err(|e| e.to_string())?;
+        Ok(page
+            .objects
+            .into_iter()
+            .next()
+            .and_then(|m| m.key.strip_prefix(&folder).map(str::to_owned)))
+    }
+
     /// The ownership records of this app that name this node as their
     /// witness, or as the witness of an earlier tenure (ADR 0046): one
     /// listing of `owners/` and one read per record.
