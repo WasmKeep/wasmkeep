@@ -3179,7 +3179,10 @@ enum RwCase {
     /// record names a store, or after naming one and acknowledging on it.
     NamedAfterRestore,
 }
-const RW_CASES: [RwCase; 13] = [
+/// The cases [`rewrite_simulate`] picks from by seed. The case of #579
+/// runs on its own seeds ([`rewrite_simulate_in`]), so that adding it left
+/// every other case on the seeds it had.
+const RW_CASES: [RwCase; 12] = [
     RwCase::Resume,
     RwCase::TakeoverRace,
     RwCase::SealRace,
@@ -3192,7 +3195,6 @@ const RW_CASES: [RwCase; 13] = [
     RwCase::TailDropped,
     RwCase::BacklogLeft,
     RwCase::ReleaseRacesRewrite,
-    RwCase::NamedAfterRestore,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3868,9 +3870,12 @@ impl Holder {
 }
 
 fn rewrite_simulate(seed: u64, mutant: RwMutant) -> RwOut {
+    rewrite_simulate_in(seed, mutant, RW_CASES[seed as usize % RW_CASES.len()])
+}
+
+fn rewrite_simulate_in(seed: u64, mutant: RwMutant, case: RwCase) -> RwOut {
     Runtime::with_seed_and_config(seed, Default::default()).block_on(async move {
         START.with(|s| s.set(Some(madsim::time::Instant::now())));
-        let case = RW_CASES[seed as usize % RW_CASES.len()];
         let mut rng = Rng::new(seed ^ 0x0d13);
         let open = |id: StoreId| {
             let mut store = Store::open(MemoryDisk::default(), id, STORE_BYTES).unwrap();
@@ -4508,7 +4513,6 @@ fn every_rewrite_keeps_what_was_acknowledged_or_waits() {
         total.served_from_new += out.served_from_new;
         total.tails_dropped += out.tails_dropped;
         total.waited += out.waited;
-        total.unnamed_taken += out.unnamed_taken;
     }
     // Every case ran, each on its share of the seeds, and each event the
     // cases are about happened: the test cannot pass empty.
@@ -4539,7 +4543,6 @@ fn every_rewrite_keeps_what_was_acknowledged_or_waits() {
             && total.served_from_new > 0
             && total.tails_dropped > 0
             && total.waited > 0
-            && total.unnamed_taken > 0
             && total.served as u64 >= count,
         "{total:?}"
     );
@@ -4652,9 +4655,45 @@ fn a_release_beside_its_holds_rewrite_is_caught() {
 /// acknowledged at stake.
 #[test]
 fn a_witness_named_at_acquisition_is_caught() {
-    rewrite_caught(
-        RwMutant::NamedAtAcquisition,
-        STUCK,
-        RwCase::NamedAfterRestore,
+    let caught = (0..seeds())
+        .filter(|&seed| {
+            rewrite_simulate_in(
+                seed,
+                RwMutant::NamedAtAcquisition,
+                RwCase::NamedAfterRestore,
+            )
+            .violation
+                == Some(STUCK)
+        })
+        .count();
+    println!("NamedAtAcquisition: caught on {caught} seeds");
+    assert!(
+        caught > 0,
+        "a witness named at acquisition was never caught"
     );
+}
+
+/// #579: a `peer-held` tenure acquired while the view still lists a node
+/// that stopped, that node's store replaced, its owner lost before, at or
+/// after the rewrite that names its witness: every takeover serves what
+/// was acknowledged, with no loss accepted.
+#[test]
+fn a_tenure_lost_around_its_naming_is_taken_over() {
+    let mut total = RwOut::default();
+    for seed in 0..seeds() {
+        let out = rewrite_simulate_in(seed, RwMutant::None, RwCase::NamedAfterRestore);
+        assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        total.acknowledged += out.acknowledged;
+        total.written += out.written;
+        total.served += out.served;
+        total.unnamed_taken += out.unnamed_taken;
+    }
+    assert!(
+        total.acknowledged > 0
+            && total.written > 0
+            && total.unnamed_taken > 0
+            && total.served as u64 >= seeds(),
+        "{total:?}"
+    );
+    println!("{total:?}");
 }
