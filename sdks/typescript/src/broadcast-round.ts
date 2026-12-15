@@ -85,6 +85,9 @@ interface Child {
     /** It gave a count in this instance: until then its window, read
      * back, cannot decide a merge alone. */
     answered?: boolean;
+    /** The work bound left it out of the last round: its count is an
+     * earlier round's, which its scale window does not take as new. */
+    skipped?: boolean;
 }
 export class Round {
     private children: Child[];
@@ -140,9 +143,11 @@ export class Round {
         if (!w)
             this.windows.set(name, w = new ScaleWindow());
         const c = this.byAddress.get(name);
-        if (c && c.sockets !== undefined)
+        if (c && c.sockets !== undefined && !c.skipped)
             c.answered = true;
-        const held = w.observe(lo, hi, c?.sockets, c?.asked ?? false, now, window, cap);
+        // Left out by the work bound: nothing is taken, and its window goes
+        // on (a count kept from an earlier round is not news).
+        const held = c?.skipped ? w.observe(lo, hi, undefined, false, now, window, cap) : w.observe(lo, hi, c?.sockets, c?.asked ?? false, now, window, cap);
         // A window read back decides nothing before a count of this
         // instance: one that was lost (a rollback, a long gap) would
         // otherwise merge on counts no round of now confirmed.
@@ -211,6 +216,7 @@ export class Round {
             if (!due) {
                 c.sockets = undefined;
                 c.asked = true;
+                c.skipped = false;
             }
             return due;
         });
@@ -304,6 +310,7 @@ export class Round {
                 // goes first next round, and sets no alarm unless its last
                 // answer asked for one (its sockets lagging), so a group at
                 // its head goes idle. It keeps its last socket count.
+                c.skipped = true;
                 if (c.initialized && c.position && current && c.position.e === current.e && c.position.n === current.head) {
                     this.resume ??= c.address;
                     if (c.retry !== undefined)
@@ -415,6 +422,7 @@ export class Round {
             c.sockets = undefined;
             c.retry = undefined;
             c.asked = true;
+            c.skipped = false;
             if (skipped.has(i))
                 return; // Relay failure belongs to the relay, not its edges.
             try {

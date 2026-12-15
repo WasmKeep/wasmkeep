@@ -238,6 +238,21 @@ impl http::Guest for EdgeActor {
                 if !init && old.is_none() {
                     return Err("invalid unknown edge".into());
                 }
+                // The new range contains the one stored before this call (a
+                // merge's neighbour, or this call replayed): every socket
+                // held was admitted under the stored range, so one whose
+                // point this instance does not know (points are memory only,
+                // and the edge may have hibernated since it opened) stays.
+                let widened = !next.drain
+                    && old.as_ref().is_some_and(|o| {
+                        !o.drain
+                            && next.lo <= o.lo
+                            && match (next.hi, o.hi) {
+                                (None, _) => true,
+                                (Some(n), Some(o)) => o <= n,
+                                (Some(_), None) => false,
+                            }
+                    });
                 let active = if !init || old.is_none() {
                     storage::exec_durable("INSERT INTO wasmkeep_edge(id,config) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET config=excluded.config",&[body.into()]).map_err(|e|e.to_string())?;
                     next
@@ -248,7 +263,14 @@ impl http::Guest for EdgeActor {
                     if let Some(h) = active.head {
                         e.stored(h);
                     }
-                    if !init {
+                    if !init && widened {
+                        e.widen(
+                            active.lo,
+                            active.hi,
+                            &crate::websockets::connections(),
+                            &mut HostSockets,
+                        );
+                    } else if !init {
                         e.range(
                             active.lo,
                             active.hi,

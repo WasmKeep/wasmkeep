@@ -52,6 +52,20 @@ export class Edge {
     constructor(private io: SocketIO, readonly capacity = 500) { }
     private points = new Map<bigint, bigint>();
     setPoint(id: bigint, point: bigint) { this.points.set(id, point); }
+    /** A range that contains the one the edge held (a merge's neighbour,
+     * or a call replayed): every socket it holds was admitted under the
+     * old range, so one whose point this instance does not know (it woke
+     * after the socket opened, and points are memory only) stays. One
+     * whose known point falls outside is closed as by `range`. */
+    widen(lo: bigint, hi: bigint | undefined, ids: bigint[]) {
+        for (const id of ids) {
+            const p = this.points.get(id);
+            if (p !== undefined && (p < lo || (hi !== undefined && p >= hi))) {
+                this.io.close(id, 4801);
+                this.forget(id);
+            }
+        }
+    }
     range(lo: bigint, hi: bigint | undefined, drain: boolean, ids: bigint[]) {
         for (const id of ids) {
             const p = this.points.get(id);
@@ -108,11 +122,21 @@ export class Edge {
      * missed nothing makes no request (ADR 0040, section 5). A head stored
      * by `init`, `range` or `drain` before it does not change this. */
     receive(p: Push, ids: bigint[]) {
+        let answer;
         if (this.pushed) {
             this.adopt(ids);
-            return this.push(p);
+            answer = this.push(p);
         }
-        return this.take(p, ids.filter(id => !this.cursors.has(id)));
+        else
+            answer = this.take(p, ids.filter(id => !this.cursors.has(id)));
+        // A push from an older epoch is answered before the sockets kept
+        // through a wake are placed (none is closed then): the host's
+        // count is the floor, so an edge holding sockets never answers 0
+        // (the scale pass merges only an edge that answered 0 for its
+        // whole window).
+        if (!this.pushed)
+            answer.sockets = Math.max(answer.sockets, ids.length);
+        return answer;
     }
     push(p: Push) { return this.take(p, []); }
     /** A push; on the first one, `kept` are the sockets to place. */

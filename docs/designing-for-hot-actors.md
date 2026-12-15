@@ -314,8 +314,10 @@ The defaults and ceilings are **protocol limits, not measured capacity**:
 | Host send queue per socket | 256 frames or 4 MiB |
 
 The example deliberately uses **150 sockets per edge** to demonstrate
-splits sooner. An edge splits at 80% capacity; small neighbours can merge
-with hysteresis. Movement closes affected sockets with **4801**. If a slow
+splits sooner. An edge splits at 80% capacity; an edge left empty for a
+minute merges into a neighbour holding at most 60% of capacity, and one
+that still holds clients keeps them (so a room rarely shrinks from its
+peak). A split closes the sockets whose range moved with **4801**. If a slow
 client falls behind the edge buffer, it fetches history; if the edge cannot
 even queue the behind notification, it closes that socket with **4802**.
 A room's edges wake spread over the live nodes
