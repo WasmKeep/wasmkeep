@@ -21,7 +21,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -779,13 +779,56 @@ async fn scripted(
     (addr, accepted)
 }
 
+/// The connections open to a set of scripted nodes, shared between them:
+/// a second handle on each one's socket, to look at it without reading.
+#[derive(Default)]
+struct Open {
+    next: AtomicUsize,
+    live: Mutex<HashMap<usize, std::net::TcpStream>>,
+}
+
+impl Open {
+    /// A connection just accepted: counted with those whose client has not
+    /// closed them, and the count returned. One the client closed is not
+    /// counted even before its own task reads the end: a node slow to read
+    /// it (a loaded runner) would otherwise count a connection the binding
+    /// no longer holds while the binding opens the next one in its place.
+    fn accepted(&self, stream: TcpStream) -> (usize, TcpStream, usize) {
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let stream = stream.into_std().unwrap();
+        let seen = stream.try_clone().unwrap();
+        let stream = TcpStream::from_std(stream).unwrap();
+        let mut live = self.live.lock().unwrap();
+        live.retain(|_, s| !closed_by_peer(s));
+        live.insert(id, seen);
+        (id, stream, live.len())
+    }
+
+    fn gone(&self, id: usize) {
+        self.live.lock().unwrap().remove(&id);
+    }
+}
+
+/// Whether the client closed `s`: its end is the next thing to read. One
+/// with a command still to read is open.
+fn closed_by_peer(s: &std::net::TcpStream) -> bool {
+    let mut byte = [0u8; 1];
+    match s.peek(&mut byte) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    }
+}
+
 /// A scripted cluster node that answers `GET` after `delay`, counting in
-/// `open` the connections open to it (and to the others sharing the
-/// counter), and in `most` the most at once.
+/// `open` the connections open to it (and to the others sharing it), and
+/// in `most` the most at once. It reads a connection's end late, as a
+/// loaded runner may (#694's test read 3 on CI that way): the count must
+/// not depend on when.
 async fn counting(
     answer: impl Fn(&[String]) -> String + Send + Sync + 'static,
     delay: Duration,
-    open: Arc<AtomicUsize>,
+    open: Arc<Open>,
     most: Arc<AtomicUsize>,
 ) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -793,7 +836,7 @@ async fn counting(
     let answer = Arc::new(answer);
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let now = open.fetch_add(1, Ordering::SeqCst) + 1;
+            let (id, stream, now) = open.accepted(stream);
             most.fetch_max(now, Ordering::SeqCst);
             let (answer, open) = (Arc::clone(&answer), Arc::clone(&open));
             tokio::spawn(async move {
@@ -807,7 +850,9 @@ async fn counting(
                         break;
                     }
                 }
-                open.fetch_sub(1, Ordering::SeqCst);
+                // The end read late on purpose.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                open.gone(id);
             });
         }
     });
@@ -820,7 +865,7 @@ async fn counting(
 /// the primaries; the calls past it wait or answer `pool busy`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cluster_bindings_primaries_together_stay_inside_the_nodes_claim() {
-    let (open, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (open, most) = (Arc::new(Open::default()), Arc::new(AtomicUsize::new(0)));
     let both = Arc::new(OnceLock::<(SocketAddr, SocketAddr)>::new());
     let answer = |both: Arc<OnceLock<(SocketAddr, SocketAddr)>>| {
         move |cmd: &[String]| -> String {
