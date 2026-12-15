@@ -130,7 +130,8 @@ decides; only the restored database does.
 ### 3. The ended index: the durable marker
 
 `state/<tenant>/<app>/ended/<class>/<name hex>/<generation, 20 digits>`,
-an empty object. It is a hint: nothing is removed because it exists.
+an empty object (with the name in its body for a long name,
+[amendment 18](#amendments-of-016-2026-12-15)). It is a hint: nothing is removed because it exists.
 
 - **Written** by a holder whose release of an ended-shaped actor landed
   (a delete's own database, or nothing written and nothing restored,
@@ -609,7 +610,7 @@ What the build found, and what it changed in the record above.
 9. **The pass period** is the expiry's (ten minutes), or
    `ended_record_age` if shorter (a test's: the command line refuses
    less than two hours; a hidden option for the mixed-version check
-   goes lower).
+   goes lower, never below the late-request bound, amendment 19).
 10. **The empty-history case is rare**: an activation uploads a first
     snapshot (of an empty database) before its first event, so an actor
     woken and never written has a snapshot without a delete's label, and
@@ -636,7 +637,8 @@ What the build found, and what it changed in the record above.
     then stops its requests. The same as the lease remover's.
 14. **`--ended-record-age-ms-for-tests`** is hidden, for the
     mixed-version check, and unsafe below the late-request bound
-    (amendment 5); a node given it says nothing of it.
+    (amendment 5); a node given it says nothing of it. Since 0.16 it
+    refuses a value below that bound (amendment 19).
 15. **Idle expiry reads a part of the alarm index** (#479, #473): at
     most 10 pages a pass, from where the previous pass stopped, wrapping
     at its end, instead of the whole index. The index is keyed by due
@@ -736,3 +738,56 @@ What the build found, and what it changed in the record above.
     outcome landed), and actors fenced this way by nodes before this
     amendment, keep their record until they are deleted again (a liveness
     cost, as a lost entry is; the backfill counts them "with history").
+
+## Amendments of 0.16 (2026-12-15)
+
+18. **A long name is carried in its entry's body** (#610). A name whose
+    escaped form is over 200 bytes is shortened with a hash in every key
+    (`wasmkeep_storage::encode_segment`), so the record segment of its
+    entry cannot be told back into the name, and the pass, which needs the
+    actor's address to run its job in the mailbox, skipped it: such an
+    actor kept its record, its two objects and its entry, as before 0.15.
+    Now the node that acquired such an actor keeps its name until the
+    release, and the entry that release writes has a body,
+    `wasmkeep-ended 1`, a newline, then the name to the end of the
+    object (`removal::entry_body`). Every other entry is still empty, byte
+    for byte as 0.15 writes it. The pass reads the bodies of an actor's
+    entries only when its record segment does not decode: one listing of
+    the actor's folder, then the entries from the highest generation
+    down, the first whose name encodes to the record segment used. A body
+    is a hint, checked against the key, so a wrong one is never used.
+    Not gated: the entry is the format of section 3 under the same gate
+    (`records-removed`), and a 0.15 node lists entries by key and never
+    reads a body (`list_ended_page`, `ended_in_window` and
+    `delete_entries` parse keys only; `cluster records backfill` writes;
+    the traces classify keys; `ended/` is not in `Family::ALL`, so no
+    migration copies it, `backup` copies only an app's `actors/`, and
+    `app delete` lists the app's keys and deletes them).
+    **Left:** an entry written without a body, by a 0.15 node or by the
+    backfill, for such a name. Nothing in the bucket names that actor (the
+    record carries no name), so the pass skips it as before, at the cost
+    of one listing of its folder per cycle, until a 0.16 node holds the
+    actor again and its release writes an entry with the name; and an
+    entry with the name that a 0.15 `cluster records backfill` writes over,
+    empty, at the same key. The
+    backfill now leaves records named by a hash (an entry of its own at
+    the record's generation would have replaced, at the same key, one a
+    release wrote with the name) and counts them. Idle expiry still does
+    not address such an actor: it lists records, not entries, and takes
+    no record with an entry.
+19. **The hidden `--ended-record-age-ms-for-tests` refuses a value below
+    the late-request bound** (#611; amendment 14). Below 40 s a first
+    record's create sent before a removal could land after it
+    (amendment 5), so a release binary given such a value could hand out a
+    generation below the floor. The mixed-version check now runs with
+    45 s.
+20. **Every request of a removal and of a finish is bounded** (#612): the
+    floor's read and write, the mark's write and its claim, the history's
+    listing and deletes, the mark's delete and the entries, each by the
+    caller's lease attempt, as the server's other bucket calls are. A
+    finish runs inside an acquisition, under the actor's lock, so a slow
+    bucket stalled it for as long as the client's own timeout. A mark
+    write with no answer in time is a write without an answer (the hold is
+    released, and a mark that landed is finished once stale); a request
+    after the mark with no answer leaves the mark for a finisher, and the
+    mark's delete is never retried.

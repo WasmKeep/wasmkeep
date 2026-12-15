@@ -81,6 +81,14 @@ const NODES: &str = "nodes/";
 const RECORD: &str = "state/acme/shop/owners/c/x";
 const HISTORY: &str = "state/acme/shop/actors/c/x/";
 const ENDED: &str = "state/acme/shop/ended/c/x/";
+
+/// The bound of each request of a removal or a finish (#612). The
+/// client's own timeout (300 ms) already bounds a request here; this one
+/// is above the pauses the simulation puts inside a request (up to 22 s),
+/// so a remover paused in a request it already sent still sends it past
+/// its lease, the case the fence must cover. The bound itself is tested
+/// in `wasmkeep_cluster::removal`.
+const REQUEST_BOUND: Duration = Duration::from_secs(60);
 const FLOOR: &str = "state/acme/shop/generation-floor";
 /// One request's limit.
 const ATTEMPT_MS: u64 = 1_500;
@@ -404,6 +412,7 @@ async fn finish<C: Clock>(
         version,
         || true,
         give_up,
+        || sleep(REQUEST_BOUND),
         fault,
     )
     .await
@@ -721,6 +730,7 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
                 &history,
                 may_send,
                 give_up,
+                || sleep(REQUEST_BOUND),
                 fault,
             )
             .await;
@@ -821,7 +831,8 @@ async fn acquirer(
             // release (every writing hold here: a clear is only a hint's
             // delete, racing the removals' and the finishers' own).
             client.removing.store(hold.generation, Ordering::SeqCst);
-            removal::delete_entries(&client, ENDED, hold.generation).await;
+            removal::delete_entries(&client, ENDED, hold.generation, &|| sleep(REQUEST_BOUND))
+                .await;
             client.removing.store(u64::MAX, Ordering::SeqCst);
             out.lock().unwrap().cleared += 1;
         } else {

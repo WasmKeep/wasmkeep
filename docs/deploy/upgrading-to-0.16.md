@@ -62,6 +62,20 @@ Without `pool-total` nothing changes, except one thing that applies to
 every binding: a URL rotation no longer doubles a binding's connections.
 The old and the new pool share the one `pool` (#595).
 
+## Ended actors with long names
+
+An actor whose name is too long to sit in a bucket key as it is (over
+200 bytes once escaped) is now removed once it has ended, as any other
+(ADR 0054, amendment 18): the node that ends it writes the name into its
+`ended/` entry. Nothing to do and nothing gated: a 0.15 node beside it
+never reads an entry's body. Such an actor that ended before the
+upgrade, or whose entry `cluster records backfill` wrote, keeps its
+record until it is woken and ends again on 0.16; the backfill now leaves
+those records and counts them as "named by a hash".
+
+`--ended-record-age-ms-for-tests`, a hidden option, now refuses less than
+40 s.
+
 ## Before you start
 
 ## Removed in 0.16

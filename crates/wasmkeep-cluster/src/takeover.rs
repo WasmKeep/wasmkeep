@@ -792,6 +792,16 @@ mod tests {
         let naming = records_naming(&bucket, owners, "z").await.unwrap();
         assert_eq!((naming.records, naming.unreadable), (0, 1));
         assert!(!naming.none());
+        // A migration tombstone (0.8.x) no longer decodes since 0.15: it is
+        // counted unreadable, never as naming nobody (#641).
+        put(
+            "c/moved",
+            b"wasmkeep-owner moved\nstate/acme/shop/\n".to_vec(),
+        )
+        .await;
+        let naming = records_naming(&bucket, owners, "z").await.unwrap();
+        assert_eq!((naming.records, naming.unreadable), (0, 2));
+        assert!(!naming.none());
     }
 
     #[test]
