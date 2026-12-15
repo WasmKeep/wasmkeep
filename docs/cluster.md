@@ -818,7 +818,12 @@ bucket controls the cluster, as with the call secret.
   or an upgrade that came back unsent on a new TLS connection to the
   peer is treated as one refused at the handshake (a refusal can close
   the connection before the request is written; whatever closed it, the
-  peer read nothing). Nothing else is sent again: not a request whose
+  peer read nothing). A take (a move of a spread actor, or a socket
+  asking its home to take one) refused at the handshake is sent again,
+  newly signed, as one answered `503` is: every 250 ms for 2 s. If the
+  peer refuses it throughout, the move ends `busy` and the peer is left
+  out of moves and cold sockets for a heartbeat horizon, but it is not
+  suspected: it is alive, and not ready yet. Nothing else is sent again: not a request whose
   connection could not be opened, and not one written into a connection
   that then failed, which the peer may have read.
 

@@ -972,7 +972,8 @@ impl ActorService {
 
     /// Tests: sends `peer` a take call for actor `class/name` of the
     /// default tenant, as a move does (retried for `retry_for` while
-    /// answered `503`): its answer, as `Debug` prints it.
+    /// answered `503` or refused at the handshake): its answer, as `Debug`
+    /// prints it.
     #[cfg(feature = "test-hooks")]
     pub async fn send_take_for_tests(
         &self,
@@ -988,6 +989,53 @@ impl ActorService {
             return "no cluster".to_owned();
         };
         format!("{:?}", cluster.take_within(peer, &address, retry_for).await)
+    }
+
+    /// Tests: sends `peer` a take call for actor `class/name` of the
+    /// default tenant as a parked room's move does, retried for
+    /// `retry_for` (a move's: two seconds) while answered `503` or refused
+    /// at the handshake, and judges `peer` as the rebalance pass would by how that
+    /// move ended (backed off, suspected, or its failures forgotten): the
+    /// take's answer, as `Debug` prints it. Counts no move in the metrics.
+    #[cfg(feature = "test-hooks")]
+    pub async fn move_take_for_tests(
+        &self,
+        peer: &str,
+        class: &str,
+        name: &str,
+        retry_for: Duration,
+    ) -> String {
+        let (Some(cluster), Ok(address)) = (
+            self.inner.cluster.as_ref(),
+            ActorAddress::new("default", class, name),
+        ) else {
+            return "no cluster".to_owned();
+        };
+        let answer = cluster.take_within(peer, &address, retry_for).await;
+        let said = format!("{answer:?}");
+        let end = moving::parked_end(cluster, peer, &address, answer);
+        rebalancing::judge_target(&self.inner, cluster, peer, end);
+        said
+    }
+
+    /// Tests: whether this node suspects node `node` now (no actor placed
+    /// or taken there), and whether it backs it off as a target of moves
+    /// and cold takes, for the instance its heartbeat names now.
+    #[cfg(feature = "test-hooks")]
+    pub fn doubts_for_tests(&self, node: &str) -> (bool, bool) {
+        let Some(cluster) = self.inner.cluster.as_ref() else {
+            return (false, false);
+        };
+        let suspected = cluster
+            .rebalance_peers()
+            .into_iter()
+            .any(|p| p.node == node && p.suspected);
+        let instance = cluster.peer_instance(node);
+        let backed_off = self
+            .inner
+            .rebalance
+            .target_backed_off(node, instance.as_deref());
+        (suspected, backed_off)
     }
 
     /// Tests: the next request event this node runs panics after its

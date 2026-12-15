@@ -219,7 +219,7 @@ impl ObjectStore for Gate {
 struct Node {
     addr: SocketAddr,
     gate: Arc<Gate>,
-    _service: ActorService,
+    service: ActorService,
     _stop: oneshot::Sender<()>,
 }
 
@@ -272,7 +272,7 @@ async fn node(id: &str, data: &Path, shared: &Arc<dyn ObjectStore>) -> Node {
     Node {
         addr,
         gate,
-        _service: service,
+        service,
         _stop: stop,
     }
 }
@@ -1560,6 +1560,148 @@ async fn an_upgrade_refused_at_the_handshake_is_sent_again_once_the_relay_is_liv
     );
     let withheld = answers.iter().filter(|a| a.contains(WITHHELD)).count();
     eprintln!("a opened {opened} WebSockets, {withheld} of them with the 101 withheld");
+    visits.settled(a.addr).await;
+}
+
+/// Two nodes as for the take tests below: `on-a` on `a` and `caller-b` on
+/// `b`, `b` reaching `a` by forwarded requests only (its call pool, which
+/// takes use, stays empty), and `b`'s heartbeat then kept out of the
+/// bucket until `a` refuses `b`'s handshakes.
+async fn refused_takes(store: &Arc<dyn ObjectStore>, da: &Path, db: &Path) -> (Node, Node, Visits) {
+    let a = node("a", da, store).await;
+    let b = node("b", db, store).await;
+    for (n, name, at) in [(&a, "on-a", "a"), (&b, "caller-b", "b")] {
+        let r = send(n.addr, "GET", &format!("/actor/t/{name}/fired")).await;
+        assert_eq!(
+            (r.status, r.node.as_deref()),
+            (200, Some(at)),
+            "{name}: {}",
+            r.body
+        );
+    }
+    let started = Instant::now();
+    while send(b.addr, "GET", "/actor/t/on-a/fired")
+        .await
+        .node
+        .as_deref()
+        != Some("a")
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "b never reached a"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(b.service.doubts_for_tests("a"), (false, false));
+    let visits = Visits::default();
+    b.gate.beats.store(false, Ordering::SeqCst);
+    let since = Instant::now();
+    let b_addr = b.addr;
+    until_refused("a refusing b", since, HORIZON + SLACK, || {
+        visits.ask(a.addr, b_addr)
+    })
+    .await;
+    (a, b, visits)
+}
+
+/// The pause before a take refused at the handshake or answered `503` is
+/// sent again (`TAKE_RETRY_PAUSE`).
+const TAKE_RETRY_PAUSE: Duration = Duration::from_millis(250);
+
+/// How long a move's take is sent again after a `503` or a refused
+/// handshake (`TAKE_RETRY_FOR`).
+const TAKE_RETRY_FOR: Duration = Duration::from_secs(2);
+
+/// The longest a take may be sent again: its 10 s (`TAKE_TIMEOUT`), of
+/// which the last second sends no try.
+const TAKE_RETRY_MOST: Duration = Duration::from_secs(9);
+
+/// Issue #655: as for the call above, `a` refuses `b`'s handshake for a
+/// moment while `b` is fine (`a` restarted, or `b`'s heartbeat aged out
+/// in `a`'s view under load), and `b` asks `a` to take an actor, as a
+/// move or a cold socket does. `a` never read the take: it is not ready,
+/// it did not fail. `b` sends it again, newly signed, as after a `503`,
+/// and `a` takes the actor once `b`'s heartbeat is live there; `a` is
+/// neither suspected nor backed off. (Before: `Failed`, and `a`
+/// suspected and backed off as a move's target.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_refused_at_the_handshake_is_sent_again_once_the_mover_is_live() {
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("wasmkeep_server=debug")
+        .try_init();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b, visits) = refused_takes(&store, da.path(), db.path()).await;
+
+    // The take goes out while a refuses b; b's heartbeat lands right
+    // after.
+    let asked = Instant::now();
+    let mover = b.service.clone();
+    // Retried for as long as a take may be, not a move's 2 s: b's
+    // heartbeat must land and a must read it within the retries, which
+    // takes a few periods here and can take more than a second on a slow
+    // runner. What a move does once its 2 s are out is the next test's.
+    let take = tokio::spawn(async move {
+        mover
+            .move_take_for_tests("a", "t", "on-a", TAKE_RETRY_MOST)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    b.gate.beats.store(true, Ordering::SeqCst);
+    let answer = take.await.unwrap();
+    let took = asked.elapsed();
+    assert_eq!(
+        (answer.as_str(), b.service.doubts_for_tests("a")),
+        ("Held", (false, false)),
+        "b's take, answered in {took:?}; a suspected, backed off on b"
+    );
+    // Sent again: the first try was refused.
+    assert!(
+        took >= TAKE_RETRY_PAUSE,
+        "answered in {took:?}: the first try was not refused, the retry not covered"
+    );
+    let r = send(a.addr, "GET", "/actor/t/on-a/fired").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("a")),
+        "{}",
+        r.body
+    );
+    visits.settled(a.addr).await;
+}
+
+/// As above, with `b`'s heartbeat kept out of the bucket: every try is
+/// refused at the handshake, for the take's retries (about two seconds),
+/// and the take ends `Unavailable`. `a` is backed off as a move's target
+/// for a heartbeat horizon, not suspected. (Before: `Failed` at the first
+/// try, and `a` suspected.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_refused_at_every_handshake_leaves_its_target_backed_off_not_suspected() {
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("wasmkeep_server=debug")
+        .try_init();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b, visits) = refused_takes(&store, da.path(), db.path()).await;
+
+    let asked = Instant::now();
+    let answer = b
+        .service
+        .move_take_for_tests("a", "t", "on-a", TAKE_RETRY_FOR)
+        .await;
+    let took = asked.elapsed();
+    let doubts = b.service.doubts_for_tests("a");
+    b.gate.beats.store(true, Ordering::SeqCst);
+    assert!(
+        answer.starts_with("Unavailable(")
+            && answer.contains("refused this node's certificate")
+            && (Duration::from_millis(1_500)..Duration::from_secs(4)).contains(&took)
+            && doubts == (false, true),
+        "b's take, answered in {took:?} (the take's retries: about 2 s): {answer}; \
+         a (suspected, backed off) on b: {doubts:?}"
+    );
     visits.settled(a.addr).await;
 }
 
