@@ -221,8 +221,8 @@ pub const FRESH_START_LISTINGS: usize = 48;
 /// the store's order: a segment is spelled with `%`, `-`, `.`, digits,
 /// `_`, lowercase letters and `~`, and the store escapes `%` and `~`
 /// (as `%25`, `%7E`), so `z` is the highest byte a stored segment has.
-/// A segment with this many `z`s in a row there would be listed again,
-/// at the cost of one listing of the walk's budget.
+/// A segment with more `z`s in a row there is listed again for the same
+/// byte: the walk then steps past that segment (#702).
 const PAST: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
 
 /// Where a class's passes begin on a fresh collector (#599): a point
@@ -240,12 +240,16 @@ const PAST: &str = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz";
 /// instead of landing before or after all of them. The listings spent
 /// ([`FRESH_START_LISTINGS`]) end the walk. The point is a cursor: the
 /// first pass lists after it, and a pass that reaches the class's end
-/// wraps to its start, as before. `None` (the first record, as before)
-/// for an empty class or a listing that fails.
+/// wraps to its start, as before. `Ok(None)` (the first record, as
+/// before) for an empty class.
+///
+/// # Errors
+/// A listing failed: the caller draws again later rather than keep the
+/// first record as the class's start (#702).
 pub async fn fresh_start<E, Fut>(
     first_after: impl Fn(String) -> Fut,
     mut draw: impl FnMut() -> u64,
-) -> Option<String>
+) -> Result<Option<String>, E>
 where
     Fut: std::future::Future<Output = Result<Option<String>, E>>,
 {
@@ -257,28 +261,35 @@ where
         let mut after = walk.clone();
         while listings < FRESH_START_LISTINGS {
             listings += 1;
-            let found = first_after(after).await.ok()?;
             // Past the subtree: every byte is listed. (A key after `walk`
             // that starts with it is longer than it.)
-            let Some(next) = found
-                .filter(|k| k.starts_with(&walk))
-                .and_then(|k| k[walk.len()..].chars().next())
+            let Some(key) = first_after(after)
+                .await?
+                .filter(|k| k.starts_with(&walk) && k.len() > walk.len())
             else {
                 break;
             };
+            let Some(next) = key[walk.len()..].chars().next() else {
+                break;
+            };
+            if bytes.contains(&next) {
+                // A segment past the sentinel: counted once, stepped past.
+                after = key;
+                continue;
+            }
             bytes.push(next);
             after = format!("{walk}{next}{PAST}");
         }
-        let n = u64::try_from(bytes.len()).ok()?;
-        let Some(&next) = n
-            .checked_sub(1)
-            .and_then(|_| bytes.get(usize::try_from(draw() % n).ok()?))
+        let Some(&next) = u64::try_from(bytes.len())
+            .ok()
+            .filter(|n| *n > 0)
+            .and_then(|n| bytes.get(usize::try_from(draw() % n).ok()?))
         else {
             break;
         };
         walk.push(next);
     }
-    (!walk.is_empty()).then_some(walk)
+    Ok((!walk.is_empty()).then_some(walk))
 }
 
 /// Where a class's next pass starts listing, after a pass over a window
@@ -411,7 +422,7 @@ mod tests {
         let mut quarters = [0_usize; 4];
         let draws = 200;
         for _ in 0..draws {
-            let start = fresh_start(first_after, &mut draw).await;
+            let start = fresh_start(first_after, &mut draw).await.unwrap();
             // Where the first pass's listing begins.
             let from = start.map(|s| format!("{folder}{s}"));
             let page = bucket.list_page(folder, from.as_deref(), 1).await.unwrap();
@@ -426,19 +437,67 @@ mod tests {
         for (q, n) in quarters.iter().enumerate() {
             assert!(*n >= draws / 20, "quarter {q}: {quarters:?}");
         }
-        // An empty class, or a listing that fails: from the start.
+        // An empty class: from the start, drawn for good.
         assert_eq!(
             fresh_start(|_: String| async { Ok::<_, ()>(None) }, &mut draw).await,
-            None
+            Ok(None)
         );
+    }
+
+    /// #702, item 8: a listing that fails is an error, not an empty class,
+    /// so the pass draws again next time instead of keeping the first
+    /// record as the class's start for good.
+    #[tokio::test]
+    async fn a_failed_walk_is_told_from_an_empty_class() {
+        let mut draw = || 7_u64;
         assert_eq!(
             fresh_start(
-                |_: String| async { Err::<Option<String>, _>(()) },
+                |_: String| async { Err::<Option<String>, _>("no answer") },
                 &mut draw
             )
             .await,
-            None
+            Err("no answer")
         );
+        // One failure after the walk began: still an error.
+        let calls = std::cell::Cell::new(0);
+        let calls = &calls;
+        let got = fresh_start(
+            |_: String| async move {
+                calls.set(calls.get() + 1);
+                if calls.get() > 2 {
+                    Err("no answer")
+                } else {
+                    Ok(Some("abc".to_owned()))
+                }
+            },
+            &mut draw,
+        )
+        .await;
+        assert_eq!(got, Err("no answer"));
+    }
+
+    /// #702, item 9: a record with more `z`s in a row than the sentinel is
+    /// listed again for the same byte; the walk counts that byte once and
+    /// steps past the record, so the bytes after it (`c`) are still
+    /// drawn, and the listings are not all spent on one byte.
+    #[tokio::test]
+    async fn a_run_of_z_does_not_spend_the_walk() {
+        let keys = [
+            "a".to_owned(),
+            format!("b{}", "z".repeat(40)),
+            "c".to_owned(),
+        ];
+        let listings = std::cell::Cell::new(0);
+        let listings = &listings;
+        let keys = &keys;
+        let first_after = |after: String| async move {
+            listings.set(listings.get() + 1);
+            Ok::<_, ()>(keys.iter().find(|k| k.as_str() > after.as_str()).cloned())
+        };
+        // The third byte of the first level, then nothing below `c`.
+        let start = fresh_start(first_after, || 2).await;
+        assert_eq!(start, Ok(Some("c".to_owned())));
+        assert!(listings.get() <= 6, "{} listings", listings.get());
     }
 
     #[test]

@@ -749,7 +749,10 @@ What the build found, and what it changed in the record above.
     actor's address to run its job in the mailbox, skipped it: such an
     actor kept its record, its two objects and its entry, as before 0.15.
     Now the node that acquired such an actor keeps its name until the
-    release, and the entry that release writes has a body,
+    release of that hold (by record key and generation, so a late release
+    of an earlier hold leaves a later one's name; forgotten when the hold
+    is superseded or ended by a removal, and the oldest evicted one at a
+    time at the cap, #702), and the entry that release writes has a body,
     `wasmkeep-ended 1`, a newline, then the name to the end of the
     object (`removal::entry_body`). Every other entry is still empty, byte
     for byte as 0.15 writes it. The pass reads the bodies of an actor's
@@ -783,15 +786,23 @@ What the build found, and what it changed in the record above.
     generation below the floor. The mixed-version check now runs with
     45 s.
 20. **Every request of a removal and of a finish is bounded** (#612): the
-    floor's read and write, the mark's write and its claim, the history's
-    listing and deletes, the mark's delete and the entries, each by the
-    caller's lease attempt, as the server's other bucket calls are. A
+    floor's read and write, the mark's write, the history's listing and
+    deletes, the mark's delete and the entries, each by the caller's lease
+    attempt (2.67 s at the defaults, below the mark's delete deadline,
+    `delete_bound_ms`, 10 s), as the server's other bucket calls are. A
     finish runs inside an acquisition, under the actor's lock, so a slow
     bucket stalled it for as long as the client's own timeout. A mark
     write with no answer in time is a write without an answer (the hold is
     released, and a mark that landed is finished once stale); a request
     after the mark with no answer leaves the mark for a finisher, and the
-    mark's delete is never retried.
+    mark's delete is never retried. **The claim** is bounded by the mark's
+    deadline alone (the timer made before it), not by the lease attempt
+    (#702): a write with no answer may still land, and a claim that lands
+    dates the mark again, so the actor waits `stale_mark_ms` more before
+    anyone may claim it; cut at the shorter bound on a slow bucket, every
+    meeting would put the finish off again. A claim with no answer by the
+    deadline can still land and date the mark once more: liveness only,
+    as the mark keeps every acquirer off whatever its date.
 21. **A fresh collector starts a class at a point drawn among its
     records** (#599). The cursor of each class is kept in memory (section
     6), so a restart of the collecting node, or a change of collector,
@@ -804,7 +815,10 @@ What the build found, and what it changed in the record above.
     byte, at most 48 a class), so names sharing a prefix are walked
     through it. A pass reaching the class's end wraps to its start, as
     before. The cursor is still not stored: a lost cursor costs a part of
-    a cycle, not the class's tail for good.
+    a cycle, not the class's tail for good. A walk whose listing failed
+    draws again at the next pass (an empty class does not), and a record
+    listed again for a byte the level already has (more `z`s in a row
+    than the sentinel) is stepped past, not counted twice (#702).
 22. **Kept for an alarm, by record version, not by a timer registration**
     (#633, #634; amendment 15). A pass left out the records of actors whose
     alarm the collecting node's timer held. A registration is never

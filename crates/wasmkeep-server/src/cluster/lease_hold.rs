@@ -795,7 +795,7 @@ impl LeaseHold {
                 cluster.idle_passes.acquired(&key);
                 // A name its record's key cannot tell back is kept for the
                 // entry its release may write (#610).
-                cluster.note_acquired_name(&key, address);
+                cluster.note_acquired_name(&key, generation, address);
                 let cell = Arc::new(Mutex::new(Some(hold)));
                 cluster.pending.register(&key, &cell);
                 // The new hold carries the local evidence now.
@@ -1706,6 +1706,10 @@ impl Cluster {
         if sent == Released::Released {
             self.release_landed(hold, written);
         }
+        // Another hold's record now: this one's long name goes (#702).
+        if sent == Released::Superseded {
+            self.forget_acquired_name(&hold.key, hold.generation);
+        }
         sent
     }
 
@@ -1766,6 +1770,7 @@ impl Cluster {
     /// the mark, then absent: nothing is acknowledged for that history.
     pub(crate) fn removal_ended(&self, hold: &Hold) {
         self.pending.release_landed(hold);
+        self.forget_acquired_name(&hold.key, hold.generation);
     }
 
     /// Sends a release once; if it did not land, it waits in the pending
