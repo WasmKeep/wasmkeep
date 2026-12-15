@@ -17,9 +17,12 @@
 //! any answer from the server closes the breaker and clears the count.
 //!
 //! The half-open probe is not held back by the pool's connect backoff
-//! (100 ms doubling to 10 s after failed connects, #637): the breaker lets
-//! one call through at a time already, and its pause is the wait, so a
-//! server back up is tried when the pause says.
+//! (100 ms doubling to 10 s after failed connects, #637) once per opening
+//! of the breaker: the breaker lets one call through at a time already,
+//! and its pause is the wait, so a server back up is tried when the pause
+//! says. A probe whose connect fails without a verdict (a login, TLS or
+//! the allowlist refused it) leaves the next probes to the backoff, so a
+//! refused login is never retried at the app's call rate.
 //!
 //! The breaker belongs to its pool, and a pool to one URL and one manifest
 //! line: a URL changed (a rotation), or the binding's line, builds a new
@@ -104,6 +107,9 @@ struct State {
     epoch: u64,
     /// Its pool was retired: nothing more is shown.
     retired: bool,
+    /// Times it opened: a probe's connect skips the pool's backoff once
+    /// per opening (#637).
+    trips: u64,
 }
 
 /// One pool's breaker. `show` is told each new phase, under the
@@ -128,6 +134,7 @@ impl Breaker {
                 probing: false,
                 epoch: 0,
                 retired: false,
+                trips: 0,
             }),
             show,
         }
@@ -180,6 +187,11 @@ impl Breaker {
         }
     }
 
+    /// Times it opened so far.
+    pub(crate) fn trips(&self) -> u64 {
+        lock(&self.state).trips
+    }
+
     /// The probe numbered `epoch` ended without a verdict (refused by the
     /// pool, cut by its deadline, dropped): the next call probes.
     pub(crate) fn release(&self, epoch: u64) {
@@ -212,6 +224,7 @@ impl Breaker {
         state.until = now + pause;
         state.failures = 0;
         state.probing = false;
+        state.trips += 1;
         self.set(&mut state, Phase::Open);
         Some(Change::Tripped(pause))
     }

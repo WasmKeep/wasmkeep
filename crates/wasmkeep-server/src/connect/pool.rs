@@ -225,16 +225,19 @@ pub(super) struct Conn {
     pub(super) busy: Option<Busy>,
 }
 
-/// A pool's connections in use (or being opened) by endpoint: what a
+/// A pool's connections in use by endpoint (a connect in progress is not
+/// counted: a call does not queue behind a server that may never answer):
+/// what a
 /// checkout asks before it closes another endpoint's idle connection for
 /// room (#662). Its lock is the innermost: taken under the pool's, never
 /// the other way.
 type BusyAt = Arc<Mutex<HashMap<Endpoint, usize>>>;
 
-/// One connection in use at `at`, or one being opened for it, counted in
-/// its pool's [`BusyAt`] until dropped. Built under the pool's lock by the
-/// checkout that hands the connection (or the slot) out, so no checkout
-/// sees a connection neither idle nor counted.
+/// One connection in use at `at`, counted in its pool's [`BusyAt`] until
+/// dropped or put back idle. Built under the pool's lock by the checkout
+/// that hands an idle connection out, or by the connect that opened it
+/// before it is handed over, so no checkout sees a connection in use
+/// uncounted.
 pub(super) struct Busy {
     of: BusyAt,
     at: Endpoint,
@@ -907,15 +910,22 @@ impl AppConnectors {
         let to_try = pool.endpoints.to_try(&pool.url, &work);
         let multi = connection.classes.len() > 1;
         let lease = pool
-            .checkout(class, multi, wait, &work, to_try.first(), probe.is_some())
+            .checkout(
+                class,
+                multi,
+                wait,
+                &work,
+                to_try.first(),
+                probe.as_ref().map(|p| p.trip),
+            )
             .await;
         crate::metrics::connect_pool_wait(&self.app, binding, started.elapsed());
         let conn = match lease? {
             Lease::Idle(conn) => *conn,
-            Lease::New(mark) => {
+            Lease::New => {
                 // The connect owns the slot until it hands the connection
                 // over, as for a call ([`Self::piece`]).
-                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try, mark);
+                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try);
                 let opened = match waiting.rx.as_mut() {
                     Some(rx) => tokio::time::timeout_at(end, rx).await,
                     None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
@@ -998,8 +1008,9 @@ impl AppConnectors {
             return Err(Failure::Unavailable(NO_SHARE.into()));
         }
         let probe = pool.admit()?;
-        // The probe's connect is not held back by the backoff (#637).
-        let probing = probe.is_some();
+        // The probe's connect is not held back by the backoff, once per
+        // opening of the breaker (#637).
+        let probing = probe.as_ref().map(|p| p.trip);
         // The node's budget, from asking for a connection until the answer
         // is read.
         let Ok(_node) = Arc::clone(&self.policy.calls).try_acquire_owned() else {
@@ -1093,7 +1104,7 @@ impl AppConnectors {
         connection: &Connection,
         class: &str,
         binding: &str,
-        (end, own, caps, probe): (Instant, bool, (u64, u64), bool),
+        (end, own, caps, probe): (Instant, bool, (u64, u64), Option<u64>),
         started: std::time::Instant,
         work: Work,
     ) -> Result<Answer, Failure> {
@@ -1130,14 +1141,14 @@ impl AppConnectors {
         };
         match lease {
             Lease::Idle(conn) => call.conn = Some(*conn),
-            Lease::New(mark) => {
+            Lease::New => {
                 // The connect runs on its own, under its own connect timeout,
                 // and owns the slot until it hands the connection over: a
                 // call whose deadline comes first answers `unavailable`, and
                 // the connection, once open, goes idle for the next call. A
                 // deadline cut is never counted as a failed connect.
                 call.finished = true;
-                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try, mark);
+                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try);
                 let opened = match waiting.rx.as_mut() {
                     Some(rx) => tokio::time::timeout_at(end, rx).await,
                     None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
@@ -1266,12 +1277,11 @@ fn start_opening(
     pool: &Arc<Pool>,
     class: &str,
     to_try: Vec<Endpoint>,
-    mark: Option<Busy>,
 ) -> (tokio::task::JoinHandle<()>, Opening) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (policy, task_pool) = (policy.clone(), Arc::clone(pool));
     let task = spawn_holding_slot(pool, class, move |slot| {
-        opening(policy, task_pool, to_try, slot, tx, mark)
+        opening(policy, task_pool, to_try, slot, tx)
     });
     let waiting = Opening {
         rx: Some(rx),
@@ -1312,12 +1322,8 @@ async fn opening(
     to_try: Vec<Endpoint>,
     mut slot: SlotGuard,
     tx: tokio::sync::oneshot::Sender<Result<Conn, Failure>>,
-    mark: Option<Busy>,
 ) {
     let class = slot.class.clone();
-    // Counted busy at the endpoint it is opened for until the connection
-    // is counted at its own.
-    let _mark = mark;
     match open(&policy, &pool, &to_try).await {
         Ok(mut conn) => {
             conn.busy = Some(Busy::new(&pool.busy_at, conn.at.clone()));
@@ -1346,6 +1352,9 @@ async fn opening(
 pub(super) struct Probe {
     pool: Arc<Pool>,
     epoch: u64,
+    /// The breaker's opening it probes: its connect skips the backoff
+    /// once per opening ([`Pool::checkout`]).
+    trip: u64,
 }
 
 impl Drop for Probe {
@@ -2058,12 +2067,10 @@ impl Drop for InFlight {
     }
 }
 
-/// What a checkout hands out: an idle connection, or a slot to open one
-/// in, counted busy at the endpoint it is opened for first (if any) until
-/// the connection is handed over.
+/// What a checkout hands out: an idle connection, or a slot to open one in.
 enum Lease {
     Idle(Box<Conn>),
-    New(Option<Busy>),
+    New,
 }
 
 /// One binding's connections on this node, for one URL.
@@ -2096,7 +2103,7 @@ pub(super) struct Pool {
     lend_waiting: std::sync::atomic::AtomicUsize,
     /// The binding's breaker ([`super::breaker`]): a new pool, a new one.
     breaker: Breaker,
-    /// Its connections in use, and the connects in progress, by endpoint.
+    /// Its connections in use, by endpoint.
     busy_at: BusyAt,
 }
 
@@ -2157,6 +2164,10 @@ struct PoolState {
     backoff: Duration,
     /// While connects fail, one attempt at a time.
     attempting: bool,
+    /// The breaker's opening whose probe already skipped the backoff
+    /// (#637): later probes of it, or later pieces of that probe's call,
+    /// wait it out.
+    bypassed: Option<u64>,
     /// The last failure logged, so a failure is logged once per change.
     logged: Option<ConnectFailure>,
     /// Where the last connection opened went, for a binding with one
@@ -2261,7 +2272,7 @@ impl Pool {
         until: Instant,
         work: &Work,
         to: Option<&Endpoint>,
-        probe: bool,
+        probe: Option<u64>,
     ) -> Result<Lease, Failure> {
         // Counted among the waiters from its first wait until it leaves,
         // however it leaves: a call dropped while it waits included.
@@ -2347,6 +2358,18 @@ impl Pool {
                     // another; but not while this call's endpoint has a
                     // connection in use to wait for and the others' idle
                     // ones still serve theirs (#662).
+                    // A connect that could not start now (the backoff
+                    // after a failed connect, or one attempt already
+                    // under way) closes nothing for room.
+                    let now = Instant::now();
+                    let bypass = probe.filter(|trip| state.bypassed != Some(*trip));
+                    let backoff = bypass.is_none() && state.backoff_until.is_some_and(|t| t > now);
+                    let blocked = backoff || state.attempting;
+                    if blocked && (slots.open < cap || !state.idle.is_empty()) {
+                        drop(slots);
+                        queue.leave(&mut state);
+                        return Err(Failure::Unavailable(CONNECT_FAILED.into()));
+                    }
                     if slots.open >= cap && !state.idle.is_empty() {
                         match self.victim(&state.idle, to, patient_until) {
                             Ok(i) => {
@@ -2358,12 +2381,11 @@ impl Pool {
                         }
                     }
                     if slots.open < cap {
-                        let now = Instant::now();
-                        let backoff = !probe && state.backoff_until.is_some_and(|t| t > now);
-                        if backoff || state.attempting {
-                            drop(slots);
-                            queue.leave(&mut state);
-                            return Err(Failure::Unavailable(CONNECT_FAILED.into()));
+                        // The probe's skip of the backoff, used once.
+                        if let Some(trip) = bypass
+                            && state.backoff_until.is_some_and(|t| t > now)
+                        {
+                            state.bypassed = Some(trip);
                         }
                         if state.backoff_until.is_some() {
                             state.attempting = true;
@@ -2372,10 +2394,9 @@ impl Pool {
                         slots.open += 1;
                         slots.held(class);
                         drop(slots);
-                        let opening = to.map(|at| Busy::new(&self.busy_at, at.clone()));
                         queue.leave(&mut state);
                         self.gauge("in_use", 1);
-                        return Ok(Lease::New(opening));
+                        return Ok(Lease::New);
                     }
                 }
                 drop(slots);
@@ -2400,7 +2421,7 @@ impl Pool {
 
     /// Which idle connection a call for `to` closes to make room, the pool
     /// full and none of them serving it. Any, when `to` has no connection
-    /// in use or being opened (it must get one). Else one idle for at
+    /// in use (it must get one). Else one idle for at
     /// least [`EVICT_IDLE`], or, once the call is past `patient_until`
     /// ([`PATIENCE`]), one whose endpoint keeps another connection: an
     /// endpoint's last connection still in demand is never taken for
@@ -2699,6 +2720,7 @@ impl Pool {
             Admit::Probe(epoch) => Ok(Some(Probe {
                 pool: Arc::clone(self),
                 epoch,
+                trip: self.breaker.trips(),
             })),
             Admit::Refused => Err(Failure::Unavailable(BREAKER_OPEN.into())),
         }
@@ -2887,17 +2909,13 @@ impl AppConnectors {
                 Instant::now() + MAX_WAIT,
                 &any_query(),
                 pool.url.hosts.first(),
-                false,
+                None,
             )
             .await
             .unwrap();
-        assert!(matches!(lease, Lease::New(_)));
+        assert!(matches!(lease, Lease::New));
         let attempting_before = lock(&pool.state).attempting;
-        let Lease::New(mark) = lease else {
-            unreachable!("asserted above")
-        };
-        let (task, waiting) =
-            start_opening(&self.policy, &pool, class, pool.url.hosts.clone(), mark);
+        let (task, waiting) = start_opening(&self.policy, &pool, class, pool.url.hosts.clone());
         if let Some(reached) = reached {
             let until = Instant::now() + Duration::from_secs(10);
             while !reached() {
@@ -2924,11 +2942,11 @@ impl AppConnectors {
                 Instant::now() + Duration::from_secs(1),
                 &any_query(),
                 pool.url.hosts.first(),
-                false,
+                None,
             ),
         )
         .await;
-        let next_checkout = matches!(next, Ok(Ok(Lease::New(_))));
+        let next_checkout = matches!(next, Ok(Ok(Lease::New)));
         if next_checkout {
             // Given back as an opening task would on a failure.
             drop(SlotGuard {
@@ -2973,11 +2991,11 @@ impl AppConnectors {
                 Instant::now() + MAX_WAIT,
                 &any_query(),
                 pool.url.hosts.first(),
-                false,
+                None,
             )
             .await
             .unwrap();
-        assert!(matches!(lease, Lease::New(_)));
+        assert!(matches!(lease, Lease::New));
         let attempting_before = lock(&pool.state).attempting;
         let task = spawn_holding_slot(&pool, class, |slot| async move {
             let _slot = slot;

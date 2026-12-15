@@ -256,9 +256,12 @@ another is refused at the call. Then:
   another moves connections over in a fraction of a second. A pool
   smaller than the calls in flight still moves a spare connection
   between primaries now and then (a few a second at most, where it
-  reopened one per call before). Size `pool` no lower than the number of
-  primaries (each needs one), and at least to the calls a node runs at
-  once on the binding for those calls not to wait.
+  reopened one per call before). Size `pool` at least to the number of
+  primaries plus the calls a node runs at once on the binding: a call to
+  a primary whose only connection is held by a slow call waits for it,
+  and answers `pool busy` after 1 s if no other primary has a connection
+  to spare. A call to a primary whose connects fail closes nothing for
+  room while the node waits before its next attempt.
 
 Every node the cluster names (in its shards' answer or in a redirect) is
 checked against the [connection policy](#where-a-connection-may-go)

@@ -98,8 +98,10 @@ The text under a version's heading is its GitHub release text
   that is down from a pool that is full. Both are safe to retry; code
   that matched the text `pool busy` to spot a down server matches
   `breaker open` now. A half-open breaker's probe is no longer held back
-  by the connect backoff (#637): a server back up is tried once the
-  breaker's pause has passed, not up to 10 s later.
+  by the connect backoff (#637), once per opening of the breaker: a
+  server back up is tried once the breaker's pause has passed, not up to
+  10 s later, and a server that refuses the login is still tried no
+  faster than the backoff.
 - **Language support tiers and the WASI 0.3 column are published**
   (docs). The new [language support policy](docs/language-support.md)
   defines the tiers (Supported, Experimental, Partial / community,

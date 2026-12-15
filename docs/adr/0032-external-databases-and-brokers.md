@@ -1338,11 +1338,21 @@ Built in `0.16`.
   once the call has waited 500 ms (half its wait if shorter), when that
   connection's endpoint keeps another. Steady calls over every primary
   keep their connections; a pool smaller than the calls in flight still
-  moves a spare connection now and then. The bound is unchanged.
+  moves a spare connection now and then. The bound is unchanged. A
+  connect in progress is not waited for (a primary that never answers
+  holds no queue), and a call whose connect could not start now (the
+  backoff, or another attempt under way) closes nothing. So `pool` is
+  sized at least to the primaries plus the calls in flight wanted: a
+  call to a primary whose only connection is held by a slow call can
+  otherwise answer `pool busy`.
 - **The breaker's probe (#637)** is not held back by the connect backoff
-  of section 7: the breaker lets one call through at a time already, and
-  its pause is the wait. The two schedules stay separate; the backoff
-  still spaces the connects of a closed breaker.
+  of section 7, once per opening of the breaker: the breaker lets one
+  call through at a time already, and its pause is the wait. A probe
+  whose connect fails without a verdict (a login, TLS or the allowlist
+  refused it) leaves the next probes to the backoff, so a rotated
+  password is never retried at the app's call rate. The two schedules
+  stay separate; the backoff still spaces the connects of a closed
+  breaker.
 - **An open breaker answers `unavailable("breaker open")` (#674)**, no
   longer `pool busy`, so a server that is down is told from a full pool.
   The node's per-binding limit is the built-in 32, not a flag.

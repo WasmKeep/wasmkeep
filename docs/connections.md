@@ -138,7 +138,7 @@ a connection.
    the fixed text "the connection could not be opened". After a failed
    connect the binding waits before the next attempt (100 ms, doubling up
    to 10 s), and calls in between answer the same at once. The breaker's
-   one call after its pause is not held back by that wait.
+   first call after its pause is not held back by that wait.
 
 What the guest receives is the `unavailable` variant of `connect-error`.
 Its definition in the connector interface is that no byte of the call can

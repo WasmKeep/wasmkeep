@@ -3805,6 +3805,34 @@ async fn a_half_open_probe_does_not_wait_out_the_connect_backoff() {
     assert!(s.seen.accepted.load(Ordering::SeqCst) >= 1);
 }
 
+/// #637: the probe skips the backoff once per opening of the breaker. A
+/// server back up that refuses the login (a rotated password) gives the
+/// breaker no verdict, and the probes after it wait out the backoff: the
+/// node never dials and authenticates at the app's call rate.
+#[tokio::test]
+async fn probes_refused_by_the_login_are_spaced_by_the_backoff() {
+    let port = closed_port().await;
+    let at = dead(port);
+    let c = sealed_connectors("probe-refused", "postgres", opened(at), &plain_url(at));
+    trip(&c, select).await;
+    // The server back, asking for a password the node never sends in
+    // the clear: refused, not a failure the breaker counts.
+    let s = server_on(TcpListener::bind(at).await.unwrap(), Mode::Cleartext);
+    tokio::time::sleep(FIRST_PAUSE + Duration::from_millis(100)).await;
+    let until = std::time::Instant::now() + Duration::from_millis(1_500);
+    let mut calls = 0;
+    while std::time::Instant::now() < until {
+        let _ = c.call("c", far(), "main", select(), None).await;
+        calls += 1;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let dialled = s.seen.accepted.load(Ordering::SeqCst);
+    assert!(
+        (1..=3).contains(&dialled),
+        "{dialled} logins for {calls} calls in 1.5 s"
+    );
+}
+
 /// #631: closing the app's pools (its tombstone) ends the transactions
 /// they lent: one idle between calls is rolled back at once, its handle
 /// answering `not-allowed`; a statement running in one is cut and
@@ -3974,4 +4002,42 @@ async fn a_short_call_waits_half_its_time_then_takes_a_spare_connection() {
     );
     assert_eq!(a.seen.accepted.load(Ordering::SeqCst), 2);
     assert_eq!(busy.await.unwrap().unwrap_err(), Failure::Timeout);
+}
+
+/// A call to an endpoint whose connects fail closes no other endpoint's
+/// idle connection while the backoff holds: it answers at once that the
+/// connection could not be opened, and the healthy connections stay.
+#[tokio::test]
+async fn a_failing_endpoint_closes_no_healthy_connection_while_backing_off() {
+    let (a, b) = (server(Mode::Answer).await, server(Mode::Answer).await);
+    let dead_port = closed_port().await;
+    let loopback = || ConnectPolicy::allowing(vec!["127.0.0.1/32".parse().unwrap()]);
+    let c = Arc::new(connectors_for(loopback(), &plain_url(a.addr), 2).steering(by_port));
+    c.call("c", far(), "main", to(a.addr.port()), None)
+        .await
+        .unwrap();
+    c.call("c", far(), "main", to(b.addr.port()), None)
+        .await
+        .unwrap();
+    // The first call to the dead endpoint makes room (it has no
+    // connection at all) and its connect fails.
+    let e = c.call("c", far(), "main", to(dead_port), None).await;
+    assert_eq!(e.unwrap_err(), Failure::Unavailable(CONNECT_FAILED.into()));
+    assert_eq!(c.counts("main"), Some((1, 0, 0)));
+    // The pool full again with healthy connections, once the backoff
+    // after that failure passed.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for s in [&a, &b] {
+        c.call("c", far(), "main", to(s.addr.port()), None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(c.counts("main"), Some((2, 0, 0)));
+    // In a backoff after failed connects, nothing is closed for it.
+    c.set_backoff("main", Duration::from_secs(10));
+    for _ in 0..3 {
+        let e = c.call("c", far(), "main", to(dead_port), None).await;
+        assert_eq!(e.unwrap_err(), Failure::Unavailable(CONNECT_FAILED.into()));
+    }
+    assert_eq!(c.counts("main"), Some((2, 0, 0)));
 }
