@@ -540,6 +540,58 @@ async fn a_sentinel_outside_the_bindings_allow_connection_is_never_asked() {
     assert_eq!(s1.accepted(), 0, "a sentinel outside the binding was asked");
 }
 
+/// #627: a deploy that narrows a binding revokes what its old pool holds.
+/// A background question to the sentinels already under way when the new
+/// list applies (the first sentinel silent, so it moves on to the next)
+/// never dials a sentinel the new list leaves out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sentinel_question_under_way_stops_at_a_narrowed_list() {
+    let primary = scripted(server("master", "+OK\r\n")).await;
+    let s1 = scripted(sentinel_naming(primary.addr)).await;
+    let s2 = scripted(sentinel_naming(primary.addr)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let bindings = [(
+        "one",
+        format!("redis://:pw@{},{}", s1.addr, s2.addr),
+        sentinel_mode("mymaster"),
+    )];
+    let node = start_scoped(
+        dir.path(),
+        &bindings,
+        &allow(&[s1.addr, s2.addr, primary.addr]),
+        &[s1.addr, s2.addr, primary.addr],
+    )
+    .await;
+    let ok = post(&node, "x", "command?b=one", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    assert_eq!(s2.accepted(), 0, "s1 answered first");
+    // `s1` goes silent; past the refresh period a call starts a question
+    // in the background, which waits on `s1` before it tries `s2`.
+    s1.set(|_| String::new());
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    let ok = post(&node, "x", "command?b=one", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    // The list narrows to the primary alone: neither sentinel may be
+    // dialled any more.
+    let mut narrowed = connection(sentinel_mode("mymaster"));
+    narrowed.allow_connection = vec![
+        format!("[{}/32]:{}", primary.addr.ip(), primary.addr.port())
+            .parse()
+            .unwrap(),
+    ];
+    node._service
+        .apply_connections(std::collections::BTreeMap::from([(
+            "one".to_owned(),
+            narrowed,
+        )]));
+    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    assert_eq!(
+        s2.accepted(),
+        0,
+        "the old pool's question dialled a sentinel the new list leaves out"
+    );
+}
+
 /// A server that is not the primary is not kept: `ROLE` at the handshake,
 /// and `READONLY` on a pooled connection, send the binding back to its
 /// sentinels, which name the new primary.

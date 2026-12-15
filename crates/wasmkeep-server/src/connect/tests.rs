@@ -3993,6 +3993,74 @@ async fn closing_the_pools_ends_the_transactions_they_lent() {
     eventually("closed", || c.held("main") == 0).await;
 }
 
+/// #627: a deploy that changes a binding's `allow-connection` revokes its
+/// old pool at once. A transaction it lent, idle between calls, ends:
+/// its connection closed (which rolls it back on the server) without
+/// another byte to a server the new list leaves out, its handle
+/// answering `not-allowed`. One with a statement running is cut, its
+/// call answering `unknown-outcome`, and no cancel is dialled to that
+/// server.
+#[tokio::test]
+async fn narrowing_a_binding_ends_the_transactions_its_old_pool_lent() {
+    let elsewhere = server(Mode::Answer).await;
+    let narrowed = || {
+        let mut b = binding(2, &["c"]);
+        b.transaction_timeout_ms = Some(10_000);
+        b.allow_connection = vec![only(elsewhere.addr)];
+        BTreeMap::from([("main".to_owned(), b)])
+    };
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, Some(10_000));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    c.set_bindings(narrowed());
+    let heard = s.seen.messages.load(Ordering::SeqCst);
+    eventually("the lent connection closed", || {
+        s.seen.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let e = tx.run(far(), tx_insert(2), None).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::NotAllowed(m) if m.contains("allow-connection")),
+        "{e:?}"
+    );
+    assert_eq!(
+        s.seen.messages.load(Ordering::SeqCst),
+        heard,
+        "a byte reached the server after the list left it out"
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
+    assert!(!statements(&s).contains(&"COMMIT".to_owned()));
+
+    // A statement in flight: cut, and no cancel to the server left out.
+    let s = server(Mode::StallInTransaction).await;
+    let c = tx_connectors(&s, 2, Some(10_000));
+    let mut ev = EventTransactions::default();
+    let tx = Arc::new(begun(&mut ev, &c).await);
+    let started = std::time::Instant::now();
+    let running = {
+        let tx = Arc::clone(&tx);
+        tokio::spawn(async move { tx.run(far(), tx_insert(1), Some(8_000)).await })
+    };
+    eventually("the statement sent", || {
+        statements(&s).contains(&"INSERT INTO t VALUES (1)".to_owned())
+    })
+    .await;
+    c.set_bindings(narrowed());
+    let e = running.await.unwrap().unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(4), "{e:?}");
+    assert!(matches!(&e, Failure::Unknown(_)), "{e:?}");
+    eventually("closed", || s.seen.closed.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        s.seen.cancels.load(Ordering::SeqCst),
+        0,
+        "a cancel was dialled"
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
+}
+
 /// #662: steady calls spread over several endpoints keep the binding's
 /// connections. A call whose endpoint has a connection in use waits for
 /// it rather than close another endpoint's idle one for a new connection,

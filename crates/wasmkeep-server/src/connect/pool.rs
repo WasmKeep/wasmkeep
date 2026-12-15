@@ -336,6 +336,10 @@ pub(crate) struct AppConnectors {
     /// Set once by [`Self::close_all`]: the transactions the pools lent
     /// end at once ([`super::pg_tx`], #631).
     closed: tokio::sync::watch::Sender<bool>,
+    /// Called as `set_bindings` starts (tests: what holds the class lock
+    /// then).
+    #[cfg(test)]
+    pub(crate) on_bindings: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Whether this node's lease is valid now.
@@ -369,6 +373,10 @@ struct State {
     slots: HashMap<String, Arc<Slots>>,
     /// Bindings already reported without a URL.
     warned: BTreeSet<String>,
+    /// Pools retired while they may still hold connections (a lent
+    /// transaction, a call running), by binding: revoked as well when
+    /// the binding's `allow-connection` changes (#627).
+    retired: Vec<Retired>,
 }
 
 impl std::fmt::Debug for AppConnectors {
@@ -382,6 +390,44 @@ impl std::fmt::Debug for AppConnectors {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A pool retired while something may still hold it or its policy (a
+/// lent transaction, a call running, a sentinel question in the
+/// background): revoked as well when its binding's list changes (#627).
+struct Retired {
+    binding: String,
+    /// Its `allow-connection`, as a manifest line writes it.
+    allow: String,
+    policy: ConnectPolicy,
+    pool: std::sync::Weak<Pool>,
+}
+
+impl Retired {
+    /// Nothing holds the pool or a clone of its policy any more.
+    fn gone(&self) -> bool {
+        self.pool.strong_count() == 0 && !self.policy.held_elsewhere()
+    }
+
+    fn revoke(&self) {
+        self.policy.revoke();
+        if let Some(pool) = self.pool.upgrade() {
+            pool.revoke();
+        }
+    }
+}
+
+/// Retires `pool` of `binding`, and keeps it among the pools a later
+/// change of the binding's list revokes (#627).
+fn retire_kept(retired: &mut Vec<Retired>, binding: &str, pool: &Arc<Pool>) {
+    pool.retire();
+    retired.retain(|r| !r.gone());
+    retired.push(Retired {
+        binding: binding.to_owned(),
+        allow: pool.keys.allow_connection.clone(),
+        policy: pool.policy.clone(),
+        pool: Arc::downgrade(pool),
+    });
 }
 
 impl AppConnectors {
@@ -400,6 +446,8 @@ impl AppConnectors {
             managed: AtomicBool::new(false),
             lease: Arc::default(),
             closed: tokio::sync::watch::Sender::new(false),
+            #[cfg(test)]
+            on_bindings: Mutex::default(),
         }
     }
 
@@ -551,6 +599,10 @@ impl AppConnectors {
     /// once its calls ended. A changed `pool` or class list applies from
     /// the next call.
     pub(crate) fn set_bindings(&self, bindings: BTreeMap<String, Connection>) {
+        #[cfg(test)]
+        if let Some(seen) = lock(&self.on_bindings).clone() {
+            seen();
+        }
         let mut state = lock(&self.state);
         let managed = self.managed.load(Ordering::SeqCst);
         // A binding with a total: outside a cluster the node has it whole
@@ -587,6 +639,48 @@ impl AppConnectors {
             }
         }
         state.bindings = bindings;
+        // A binding whose `allow-connection` changed (#627): its pool is
+        // revoked now, not at its next call, so nothing of it (a lent
+        // transaction, a sentinel question, a connect under way) reaches a
+        // server the new list may leave out.
+        let changed: Vec<String> = state
+            .pools
+            .iter()
+            .filter(|(b, pool)| {
+                state.bindings.get(*b).is_some_and(|c| {
+                    pool.keys.allow_connection
+                        != crate::apps::allow_connection_text(&c.allow_connection)
+                })
+            })
+            .map(|(b, _)| b.clone())
+            .collect();
+        for binding in changed {
+            if let Some(pool) = state.pools.remove(&binding) {
+                pool.revoke();
+                retire_kept(&mut state.retired, &binding, &pool);
+            }
+        }
+        // And the pools retired before (a rotated URL, a binding that
+        // left the version) that still lend a transaction or run a call:
+        // revoked whenever their list is not the binding's new one.
+        let State {
+            bindings, retired, ..
+        } = &mut *state;
+        retired.retain(|r| {
+            if r.gone() {
+                return false;
+            }
+            // A binding that left the version keeps its old pools' terms
+            // (ADR 0032, amendment "pool follow-ups"): its list did not
+            // change, it went.
+            let same = bindings
+                .get(&r.binding)
+                .is_none_or(|c| r.allow == crate::apps::allow_connection_text(&c.allow_connection));
+            if !same {
+                r.revoke();
+            }
+            true
+        });
         let gone: Vec<String> = state
             .pools
             .keys()
@@ -595,7 +689,7 @@ impl AppConnectors {
             .collect();
         for binding in gone {
             if let Some(pool) = state.pools.remove(&binding) {
-                pool.retire();
+                retire_kept(&mut state.retired, &binding, &pool);
             }
         }
     }
@@ -616,7 +710,7 @@ impl AppConnectors {
         }
         for binding in stale {
             if let Some(pool) = state.pools.remove(&binding) {
-                pool.retire();
+                retire_kept(&mut state.retired, &binding, &pool);
             }
             state.warned.remove(&binding);
         }
@@ -641,6 +735,16 @@ impl AppConnectors {
                 lock(&s.state).bound = Some(0);
             }
         }
+    }
+
+    /// `binding`'s `allow-connection` in the deployed version, as a
+    /// manifest line writes it (tests).
+    #[cfg(test)]
+    pub(crate) fn allow_connection_of(&self, binding: &str) -> Option<String> {
+        lock(&self.state)
+            .bindings
+            .get(binding)
+            .map(|c| crate::apps::allow_connection_text(&c.allow_connection))
     }
 
     /// The `binding` label for `name`: itself if the deployed version
@@ -740,7 +844,7 @@ impl AppConnectors {
             Arc::clone(&self.lease),
         );
         if let Some(old) = state.pools.insert(binding.to_owned(), Arc::clone(&pool)) {
-            old.retire();
+            retire_kept(&mut state.retired, binding, &old);
         }
         // Its breaker shown closed once its predecessor's is no longer.
         pool.breaker.show();
@@ -1833,6 +1937,17 @@ impl Lent {
         }
     }
 
+    /// Whether its pool was revoked: the binding's `allow-connection`
+    /// changed (#627).
+    pub(super) fn revoked(&self) -> bool {
+        self.pool.policy.is_revoked()
+    }
+
+    /// Its pool's revocation signal ([`Self::revoked`]).
+    pub(super) fn revocation(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.pool.revocation()
+    }
+
     /// Whether the binding reaches a pooler in transaction mode.
     pub(super) fn pooler(&self) -> bool {
         self.pool.keys.pooler
@@ -2127,6 +2242,9 @@ pub(super) struct Pool {
     /// connection, a sentinel's question, a cluster's node) is dialled
     /// under it, and only under it.
     policy: ConnectPolicy,
+    /// Set once the binding's list changed and this pool was revoked
+    /// ([`Self::revoke`], #627): what a lent transaction waits on.
+    revoked: tokio::sync::watch::Sender<bool>,
     state: Mutex<PoolState>,
     /// The binding's count, shared with its other generations.
     slots: Arc<Slots>,
@@ -2243,6 +2361,7 @@ impl Pool {
             server_timeout,
             sockets,
             policy,
+            revoked: tokio::sync::watch::Sender::new(false),
             state: Mutex::default(),
             slots,
             lease,
@@ -2813,6 +2932,22 @@ impl Pool {
             // The binding and the cause, never a part of the URL.
             tracing::warn!(app = %self.app, binding = %self.binding, cause = why.label(), "connection {} could not be opened ({}{}); retried with backoff", self.binding, why.label(), why.hint());
         }
+    }
+
+    /// The binding's `allow-connection` changed (#627): retired, and its
+    /// policy revoked, so nothing that holds it (a connect under way, a
+    /// sentinel question in the background, a cancel) opens another
+    /// socket; the transactions it lent end at once, their connections
+    /// closed without another byte (the server rolls back).
+    fn revoke(&self) {
+        self.policy.revoke();
+        self.retire();
+        self.revoked.send_replace(true);
+    }
+
+    /// Whether [`Self::revoke`] ran, and its signal.
+    pub(super) fn revocation(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.revoked.subscribe()
     }
 
     /// Takes no new call, closes its idle connections at once; calls

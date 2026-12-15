@@ -194,6 +194,11 @@ pub struct ConnectPolicy {
     /// A binding's own `allow-connection` (#627): checked as well as
     /// `allow` and the rest, never instead. `None` for the node's policy.
     scope: Option<Arc<Scope>>,
+    /// Set once a deploy changed the binding's list (#627): from then on
+    /// this policy and every clone of it (a lent transaction's cancel, a
+    /// sentinel question in the background) allows nothing. Each
+    /// [`Self::scoped`] policy has its own.
+    revoked: Arc<std::sync::atomic::AtomicBool>,
     allow_ports: Vec<u16>,
     extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
     tls: Arc<OnceLock<Result<Arc<rustls::ClientConfig>, String>>>,
@@ -299,6 +304,7 @@ impl ConnectPolicy {
         Self {
             allow,
             scope: None,
+            revoked: Arc::default(),
             allow_ports: Vec::new(),
             extra_roots: Vec::new(),
             tls: Arc::default(),
@@ -397,37 +403,66 @@ impl ConnectPolicy {
     /// This policy narrowed to `binding`'s own `allow-connection` (#627):
     /// an address is then allowed only when this policy allows it and one
     /// of `allow` contains it. Budgets and TLS are this policy's. An empty
-    /// `allow` narrows nothing.
+    /// `allow` narrows nothing. It has a revocation of its own
+    /// ([`Self::revoke`]), shared by its clones only.
     #[must_use]
     pub fn scoped(&self, binding: &str, allow: &[AllowConnection]) -> Self {
         let mut scoped = self.clone();
-        scoped.scope = (!allow.is_empty()).then(|| {
-            Arc::new(Scope {
-                binding: Arc::from(binding),
-                allow: allow.to_vec(),
-            })
-        });
+        scoped.scope = Some(Arc::new(Scope {
+            binding: Arc::from(binding),
+            allow: allow.to_vec(),
+        }));
+        scoped.revoked = Arc::default();
         scoped
     }
 
-    /// The binding whose `allow-connection` narrows this policy, if any.
+    /// The binding this policy was scoped to, if any.
     pub(crate) fn scope_binding(&self) -> Option<&str> {
         self.scope.as_deref().map(|s| &*s.binding)
+    }
+
+    /// Whether the binding's own `allow-connection` narrows this policy.
+    #[cfg(test)]
+    pub(crate) fn narrowed(&self) -> bool {
+        self.scope.as_ref().is_some_and(|s| !s.allow.is_empty())
+    }
+
+    /// From now on this policy and every clone of it allow nothing: the
+    /// binding's list changed (#627). A socket already open is not
+    /// touched here; its holder closes it.
+    pub(crate) fn revoke(&self) {
+        self.revoked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether another clone of this policy (sharing its revocation) is
+    /// still held.
+    pub(crate) fn held_elsewhere(&self) -> bool {
+        Arc::strong_count(&self.revoked) > 1
+    }
+
+    /// Whether [`Self::revoke`] ran.
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether a connection to `addr` is allowed: inside an
     /// `--allow-connection` range (with its port), or public on a port
     /// that is not blocked. Plain TCP (`plain`) only inside a range. A
-    /// scoped policy also asks the binding's own set.
+    /// scoped policy also asks the binding's own set, and a revoked one
+    /// allows nothing.
     pub(crate) fn permits(&self, addr: SocketAddr, plain: bool) -> bool {
         self.permits_node(addr, plain) && self.in_scope(addr)
     }
 
-    /// Whether the binding's own set (if any) contains `addr`.
+    /// Whether the binding's own set (if any) contains `addr`, and this
+    /// policy was not revoked.
     fn in_scope(&self, addr: SocketAddr) -> bool {
-        self.scope
-            .as_ref()
-            .is_none_or(|s| s.allow.iter().any(|a| a.contains(addr)))
+        !self.is_revoked()
+            && self
+                .scope
+                .as_ref()
+                .is_none_or(|s| s.allow.is_empty() || s.allow.iter().any(|a| a.contains(addr)))
     }
 
     /// The node's rule alone.
@@ -716,7 +751,7 @@ mod tests {
         assert_eq!(stray.dial().await.unwrap_err(), ConnectFailure::Refused);
         assert!(!accepted(&outside).await);
         // An empty set narrows nothing.
-        assert!(node.scoped("main", &[]).scope_binding().is_none());
+        assert!(!node.scoped("main", &[]).narrowed());
     }
 
     #[tokio::test]
@@ -763,6 +798,33 @@ mod tests {
             binding.admission("db", 0, true, deadline).await,
             Admission::Admitted
         );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_policy_and_its_clones_open_nothing() {
+        // #627: a pool whose binding's list changed is revoked; whatever
+        // holds a clone of its policy (a cancel's checked address, a
+        // sentinel question) opens no socket. Another pool's is untouched.
+        let (l, addr) = listener().await;
+        let node = ConnectPolicy::allowing(vec!["127.0.0.0/8".parse().unwrap()]);
+        let old = node.scoped("main", &[]);
+        let held = old.clone();
+        let checked = Checked::under(&old, addr, true);
+        let new = node.scoped("main", &[]);
+        old.revoke();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        assert!(
+            held.connect("127.0.0.1", addr.port(), true, deadline)
+                .await
+                .is_err()
+        );
+        assert_eq!(checked.dial().await.unwrap_err(), ConnectFailure::Refused);
+        assert!(!accepted(&l).await);
+        let _ = new
+            .connect("127.0.0.1", addr.port(), true, deadline)
+            .await
+            .unwrap();
+        assert!(accepted(&l).await);
     }
 
     #[test]

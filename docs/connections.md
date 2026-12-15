@@ -113,6 +113,10 @@ allow-connection = ["10.0.1.0/24", "10.0.2.7:26379"]
   own `--connection` value, and the `[dev] connections` file of
   `wasmkeep dev`. A list written for production refuses a development
   database outside it, such as one on `127.0.0.1`.
+- A deploy that changes the list applies it at once, with the version:
+  the binding's connections under the old list close, and a transaction
+  across calls open on one ends (rolled back, its handle answering
+  `not-allowed`) without another byte to its server.
 - It is not the node file's per-app `allow-connection`, which opens
   ranges to every binding of an app on that node. The project file's key
   can only narrow what the node opens.

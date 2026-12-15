@@ -66,6 +66,10 @@ pub(crate) enum Ended {
     /// Its `COMMIT` may have left and its answer was lost: it may have
     /// been kept.
     Unknown,
+    /// A deploy changed its binding's `allow-connection` (#627): its
+    /// connection closed at once, with no `ROLLBACK` and no cancel sent
+    /// (the server rolls back when it sees the close).
+    Narrowed,
     /// Its app's connectors were closed (the app's tombstone, the service
     /// stopping): rolled back at once, a statement running cancelled.
     Closed,
@@ -82,7 +86,7 @@ impl Ended {
             Self::Dropped => Some("dropped"),
             Self::CommitRefused => Some("commit_refused"),
             Self::Broken => Some("broken"),
-            Self::Closed => Some("closed"),
+            Self::Closed | Self::Narrowed => Some("closed"),
             Self::Committed | Self::Unknown => None,
         }
     }
@@ -98,6 +102,10 @@ impl Ended {
             Self::Broken => "a call on it failed, and it was rolled back",
             Self::Unknown => "the answer to its COMMIT was lost: it may have been kept",
             Self::Closed => "the app's connections were closed, and it was rolled back",
+            Self::Narrowed => {
+                "the binding's allow-connection changed: its connection was closed, which \
+                 rolled it back"
+            }
         };
         Failure::NotAllowed(format!("the transaction has ended: {why}"))
     }
@@ -123,6 +131,9 @@ struct Shared {
     /// Its event ended: whatever the lock's holder is doing, no later call
     /// runs on it.
     revoked: AtomicBool,
+    /// Its pool was revoked: the binding's `allow-connection` changed
+    /// (#627).
+    narrowed: tokio::sync::watch::Receiver<bool>,
     state: tokio::sync::Mutex<State>,
     timer: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
@@ -187,6 +198,13 @@ impl Shared {
                 roll_back(*lent).await;
                 Err(Ended::WithItsEvent.failure())
             }
+            State::Open(lent) if *self.narrowed.borrow() => {
+                *state = State::Ended(Ended::Narrowed);
+                self.open.store(false, Ordering::SeqCst);
+                self.count_rollback(Ended::Narrowed);
+                roll_back(*lent).await;
+                Err(Ended::Narrowed.failure())
+            }
             State::Open(lent) if *self.connectors.closing().borrow() => {
                 *state = State::Ended(Ended::Closed);
                 self.open.store(false, Ordering::SeqCst);
@@ -247,7 +265,9 @@ impl Shared {
 /// back to the pool once `ROLLBACK` and the reset answered (closed through
 /// a pooler in transaction mode), else closed.
 async fn roll_back(mut lent: Lent) {
-    if lent.busy {
+    // Its pool revoked (#627): not another byte to a server the binding's
+    // list may now leave out; closing it rolls the transaction back.
+    if lent.busy || lent.revoked() {
         lent.abandon();
         return;
     }
@@ -336,29 +356,40 @@ impl TxHandle {
         let mut sent = false;
         lent.busy = true;
         let closing = shared.connectors.closing();
+        let narrowed = shared.narrowed.clone();
         let ran = match lent.wire() {
             Some(conn) => {
                 tokio::select! {
                     ran = tokio::time::timeout_at(
                         end,
                         conn.run_in_transaction(&statement, shared.caps, &mut sent),
-                    ) => Some(ran),
-                    () = closed(closing) => None,
+                    ) => Ok(ran),
+                    () = closed(closing) => Err(Ended::Closed),
+                    () = closed(narrowed) => Err(Ended::Narrowed),
                 }
             }
-            None => Some(Ok(Err(ReadError::Protocol))),
+            None => Ok(Ok(Err(ReadError::Protocol))),
         };
         drop(budget);
-        // The app's pools closed under it (#631): cut, the cancel sent,
-        // the transaction rolled back.
-        let Some(ran) = ran else {
-            lent.abandon();
-            shared.ended(&mut state, Ended::Closed);
-            shared.count_rollback(Ended::Closed);
-            shared.stop_timer();
-            return Err(Failure::Unknown(
-                "the app's connections were closed: the transaction was rolled back".into(),
-            ));
+        // The app's pools closed under it (#631), or its pool revoked by a
+        // change of the binding's list (#627): cut, the transaction rolled
+        // back (the cancel sent only while the policy still allows it).
+        let ran = match ran {
+            Ok(ran) => ran,
+            Err(why) => {
+                lent.abandon();
+                shared.ended(&mut state, why);
+                shared.count_rollback(why);
+                shared.stop_timer();
+                return Err(Failure::Unknown(match why {
+                    Ended::Narrowed => "the binding's allow-connection changed: the \
+                                        transaction's connection was closed, which rolled it back"
+                        .into(),
+                    _ => {
+                        "the app's connections were closed: the transaction was rolled back".into()
+                    }
+                }));
+            }
         };
         match ran {
             Ok(Ok((answer, poisoned))) => {
@@ -709,6 +740,7 @@ async fn begin_counted(
         caps: (connection.max_rows, connection.max_bytes),
         open: AtomicBool::new(true),
         revoked: AtomicBool::new(false),
+        narrowed: lent.revocation(),
         state: tokio::sync::Mutex::new(State::Open(Box::new(lent))),
         timer: std::sync::Mutex::new(None),
     });
@@ -719,11 +751,15 @@ async fn begin_counted(
     // The app's pools closed (#631), before or after this: rolled back at
     // once, as at the deadline.
     let closing = connectors.closing();
+    // Its pool revoked by a change of the binding's list (#627): ended
+    // at once, its connection closed.
+    let narrowed = shared.narrowed.clone();
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let timer = handle.spawn(async move {
             let why = tokio::select! {
                 () = tokio::time::sleep_until(tx_deadline) => Ended::TimedOut,
                 () = closed(closing) => Ended::Closed,
+                () = closed(narrowed) => Ended::Narrowed,
             };
             if let Some(shared) = weak.upgrade() {
                 shared.end(why).await;
