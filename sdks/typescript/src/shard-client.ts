@@ -6,7 +6,8 @@ import { lookup, type Map, type Entry, type Keep } from './directory-state';
 import { call } from './call';
 import { dispose } from './stream-error';
 import { Reader, Writer, toBytes } from './wire';
-import { Names, ShardError, PREFIX, RETRY_FOR_MS, shapeShard, checkShape, widestCut, encodeAsk, decodeKeeperStatus, decodeShardStatus, followsHint, num, bytes, end, eq, type Answer, type Route, type Kind, type KeeperStatus, type ShardStatus } from './shard-state';
+import { analyze, decodeShardView, reportClean, shardViewSize, type Line, type ShardView } from './shard-restore';
+import { Names, ShardError, invalid, PREFIX, RETRY_FOR_MS, shapeShard, checkShape, widestCut, encodeAsk, decodeKeeperStatus, decodeShardStatus, followsHint, num, bytes, end, eq, type Answer, type Route, type Kind, type KeeperStatus, type ShardStatus } from './shard-state';
 export interface Io {
     nowMs(): number;
     sleepMs(ms: number): void;
@@ -93,6 +94,87 @@ export function routed<T>(names: Names, route: Route, snapshot: Snapshot, point:
 export interface Status {
     keeper: KeeperStatus;
     source?: ShardStatus;
+    /** Each shard the map names, in the map's order, with its rows and
+     * their bytes (`undefined`: the shard did not answer, or its store does
+     * not count). */
+    shards: ShardSize[];
+}
+/** A shard's size, as `Admin.status()` reports it. */
+export interface ShardSize {
+    shard: string;
+    rows: bigint | undefined;
+    bytes: bigint | undefined;
+}
+/** What `Admin.check()` found (ADR 0049, section 9). `clean` is computed
+ * (`reportClean`): never true without `highest`, or with a shard, the
+ * keeper or the directory silent. */
+export interface Report {
+    highest: bigint | undefined;
+    lines: Line[];
+    /** What was read: each shard of `0..=highest` (`undefined`: silent),
+     * the keeper's status and the map. */
+    shards: (ShardView | undefined)[];
+    keeper: KeeperStatus | undefined;
+    map: Map | undefined;
+    clean: boolean;
+}
+/** The most shards `Admin.check()` visits. */
+export const MAX_CHECKED = 65535n;
+/** How long one `moveBoundary` call works before it answers `not-built`. */
+const SETUP_FOR_MS = 20000;
+/** The next step of `Admin.moveBoundary()`. */
+export type BoundaryStep = {
+    kind: 'done';
+} | {
+    kind: 'split';
+    lo: bigint;
+    at: bigint;
+} | {
+    kind: 'merge';
+    lo: bigint;
+    keep: Keep;
+};
+/** The next step of moving the boundary at the end of the entry at `lo` to
+ * `at`, from the map and the keeper's last change (`last`: its source and
+ * target addresses). Moving it left is a split of the entry at `at`, then a
+ * merge of the new entry into its right neighbour; moving it right is a
+ * split of the next entry at `at`, then a merge of its lower part into the
+ * entry at `lo`. After the first half of a left move the map looks like a
+ * plain split; it is told apart by the keeper's last change (the entry at
+ * `lo`'s shard gave the entry at `at` its range) and by a right neighbour
+ * of the entry at `at`. So a `moveBoundary` run just after a plain split by
+ * the same shard at the same point reads as its own first half and merges. */
+export function boundaryStep(map: Map, last: [
+    string,
+    string
+] | undefined, lo: bigint, at: bigint): BoundaryStep {
+    const i = map.entries.findIndex(e => e.lo === lo);
+    if (i < 0)
+        throw new ShardError('refused', 'the map has no entry at that lo');
+    const e = map.entries[i], b = e.hi;
+    if (b === undefined)
+        throw new ShardError('invalid', 'the last entry has no boundary after it');
+    const next = map.entries[i + 1] ?? invalid();
+    if (at <= lo || (next.hi !== undefined && at > next.hi))
+        throw new ShardError('invalid', "at must lie above lo and at most at the next entry's end");
+    if (at === b) {
+        const pending = last !== undefined && last[0] === e.target && last[1] === next.target && map.entries[i + 2] !== undefined;
+        return pending ? { kind: 'merge', lo: at, keep: 'right' } : { kind: 'done' };
+    }
+    if (at < b)
+        return { kind: 'split', lo, at };
+    return next.hi === at ? { kind: 'merge', lo: b, keep: 'left' } : { kind: 'split', lo: b, at };
+}
+/** `f()`, or `undefined` if it failed with a shard error (a silent actor). */
+function quiet<T>(f: () => T): T | undefined {
+    try {
+        return f();
+    }
+    catch (e) {
+        if (e instanceof ShardError)
+            return undefined;
+        throw e;
+    }
 }
 export function answerError(status: number, body: Uint8Array): ShardError {
     const text = new TextDecoder().decode(body).trim();
@@ -114,7 +196,89 @@ export class Admin {
     entries(): Map { this.names.validate(); return directoryCall(() => new Directory(this.names.directory()).entries()); }
     private keeperStatus(): KeeperStatus { return decodeKeeperStatus(this.call(this.names.keeper(), 'status')); }
     private shardStatus(address: string): ShardStatus { return decodeShardStatus(this.call(address, 'status')); }
-    status(): Status { this.names.validate(); const keeper = this.keeperStatus(); return { keeper, source: keeper.current && this.shardStatus(keeper.current.source) }; }
+    private inspect(address: string): ShardView { return decodeShardView(this.call(address, 'inspect')); }
+    /** The keeper's view (the change in progress, the last 64 changes), the
+     * source's, and the rows and bytes of each shard the map names. */
+    status(): Status {
+        this.names.validate();
+        const keeper = this.keeperStatus(), source = keeper.current && this.shardStatus(keeper.current.source);
+        const shards: ShardSize[] = [];
+        for (const e of this.entries().entries) {
+            if (shards.some(s => s.shard === e.target))
+                continue;
+            // A shard of an SDK before 0.16 has no `inspect`: no size.
+            const view = quiet(() => this.inspect(e.target)), size = view && shardViewSize(view);
+            shards.push({ shard: e.target, rows: size?.[0], bytes: size?.[1] });
+        }
+        return { keeper, source, shards };
+    }
+    /** After a restore (ADR 0049, section 9): reads shards `0` to `highest`
+     * (the highest shard number the bucket holds, from a listing of the
+     * shard class's actors: `wasmkeep actor list`), the keeper and the
+     * directory, and reports each range served by two shards, by none, held
+     * `incoming`, or held by a shard the directory does not name. The
+     * report is never clean without `highest`, or with a shard, the keeper
+     * or the directory silent. Reads only; a shard number above the real
+     * highest is created as an empty actor. */
+    check(highest?: bigint): Report {
+        this.names.validate();
+        if (highest !== undefined && highest > MAX_CHECKED)
+            throw new ShardError('invalid', `check visits at most ${MAX_CHECKED} shards`);
+        const keeper = quiet(() => this.keeperStatus()), map = quiet(() => this.entries());
+        // Without the number, the shards the map names are read, and the
+        // report says the inventory is unknown.
+        let visit = highest;
+        if (visit === undefined && map) {
+            let most: bigint | undefined;
+            for (const e of map.entries) {
+                const n = this.names.shardNumber(e.target);
+                if (n !== undefined && (most === undefined || n > most))
+                    most = n;
+            }
+            visit = most !== undefined && most <= MAX_CHECKED ? most : undefined;
+        }
+        const shards: (ShardView | undefined)[] = [];
+        if (visit !== undefined)
+            for (let n = 0n; n <= visit; n++)
+                shards.push(quiet(() => this.inspect(this.names.shard(n))));
+        const lines = analyze(this.names, highest, shards, keeper, map);
+        return { highest, lines, shards, keeper, map, clean: reportClean({ highest, lines }) };
+    }
+    private waitUntil(op: bigint, deadline: number): void {
+        for (;;) {
+            if (this.keeperStatus().current?.op !== op || Date.now() >= deadline)
+                return;
+            pause(20);
+        }
+    }
+    /** Moves the boundary at the end of the entry at `lo` to `at`: a split
+     * and a merge, one after the other (`lo < at`, and `at` at most the next
+     * entry's end). Waits for each; returns once the entry at `lo` ends at
+     * `at` and the entry after it starts there. Run again, it reads the map
+     * and the keeper's last change and goes on (`boundaryStep`); `not-built`
+     * if it did not finish in this call's time. */
+    moveBoundary(lo: bigint, at: bigint): void {
+        this.names.validate();
+        const deadline = Date.now() + SETUP_FOR_MS;
+        for (;;) {
+            const k = this.keeperStatus();
+            if (k.current)
+                this.waitUntil(k.current.op, deadline);
+            else {
+                const map = this.entries();
+                let last: KeeperStatus['changes'][number] | undefined;
+                for (const g of k.changes)
+                    if (!last || g.op > last.op)
+                        last = g;
+                const step = boundaryStep(map, last && [last.source, last.target], lo, at);
+                if (step.kind === 'done')
+                    return;
+                this.waitUntil(step.kind === 'split' ? this.split(step.lo, step.at) : this.merge(step.lo, step.keep), deadline);
+            }
+            if (Date.now() >= deadline)
+                throw new ShardError('not-built', 'the boundary is still moving; run moveBoundary again');
+        }
+    }
     cancel(): boolean { const g = this.keeperStatus().current; if (!g)
         return false; this.call(g.source, 'cancel', new Writer().u64(g.op).bytes(new Uint8Array()).finish()); return true; }
     split(lo: bigint, at: bigint): bigint {

@@ -23,6 +23,21 @@ The text under a version's heading is its GitHub release text
   own change row, which in practice is the change's last step, so it is
   rarely sent yet; the field is settled so that a later shard can send it
   more often without a new prefix.
+- **A sharded map can be checked after a restore** (ADR 0049, section 9).
+  `WASMKEEP_SHARD_HOLD` in the shard class's deployed configuration holds
+  the maps it names: their shards answer `503 held` to keys and listings
+  and take no step of a change. `wasmkeep actor list TENANT/APP CLASS
+  --map MAP` prints a map's shards from the bucket's listing and the
+  highest number, and `Admin::check` reads every shard up to it, the keeper
+  and the directory, and reports each range served by two shards, by none,
+  held `incoming`, or served by a shard the map does not name; it is never
+  clean without the number or with a shard silent. Restoring an app with a
+  sharded map is no longer refused by the docs: hold, check, then lift the
+  hold ([back up and restore](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+- **`Admin::move_boundary(lo, at)`** moves the boundary after an entry, a
+  split and a merge one after the other; run again, it goes on from the
+  keeper's last change. **`Admin::status`** gives each shard's rows and
+  bytes.
 
 ### Changed
 
@@ -1566,7 +1581,7 @@ Still a **pre-alpha pre-release**.
   shard and the keeper at every storage call and call. Restoring an app
   with a sharded store is **not supported yet**: `check`, `repair` and
   holding the map after a restore come later
-  ([Back up and restore](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-not-supported-yet);
+  ([Back up and restore](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check);
   [ADR 0049](docs/adr/0049-sharding-on-the-directory.md), K2 and K3).
 
 - **Sharding in the TypeScript SDK (preview).** `kv.Client.onMap(class,

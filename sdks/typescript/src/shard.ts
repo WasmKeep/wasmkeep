@@ -3,6 +3,7 @@
 import * as storage from 'wasmkeep:actor/storage@0.2.0';
 import * as alarms from 'wasmkeep:actor/alarms@0.2.0';
 import { selfAddress } from 'wasmkeep:actor/actors@0.2.0';
+import * as wkEnv from 'wasmkeep:actor/env@0.2.0';
 import { getRandomBytes } from 'wasi:random/random@0.2.12';
 import type { Value as WitValue } from 'wasmkeep:actor/types@0.2.0';
 import { call } from './call';
@@ -12,7 +13,9 @@ import { initWith, admitIn, rangesIn, servingIn, type Value, type Env, type Dir,
 import { drive, serveWith } from './shard-change';
 import { serveKeeperWith } from './shard-keeper';
 export * from './shard-state';
-export { Admin, type Status } from './shard-client';
+export { Admin, boundaryStep, type Status, type ShardSize, type Report, type BoundaryStep } from './shard-client';
+export { analyze, blocks, lineText, reportClean, encodeShardView, decodeShardView, shardViewSize, type Line, type ShardView, type RangeView, type ChangeView } from './shard-restore';
+export { HOLD_VAR, HOLD_RECHECK_MS, holdNames, heldIn, heldAnswer } from './shard-node';
 export * as node from './shard-node';
 export { drive, serveWith, serveKeeperWith };
 export type { Env, Db, Dir, Store, Me } from './shard-node';
@@ -41,6 +44,8 @@ export const host: Env = {
         alarms.setAlarm(at); }, me: selfAddress,
     call: (to, op, body) => { const a = call(to, 'POST', PREFIX + op, [], body); if ('error' in a)
         throw new ShardError('call', a.error); return a.reply; },
+    // `none` is `null` on QuickJS: keep `undefined` on either engine.
+    var: name => wkEnv.get(name) ?? undefined,
 };
 export const hostDir: Dir = { create: (a, t) => new Directory(a).create(t), entries: a => new Directory(a).entries(), change: (a, c) => new Directory(a).change(c) };
 export function init(): void { initWith(host); }

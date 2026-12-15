@@ -24,6 +24,10 @@ export interface Env extends Db {
     setAlarm(at: bigint | undefined): void;
     me(): Me;
     call(to: string, op: string, body: Uint8Array): Reply;
+    /** The class's configuration value `name` (`env.get`), read for the
+     * hold (`HOLD_VAR`). The live `host` reads the host's; an `Env`
+     * without it is never held. */
+    var?(name: string): string | undefined;
 }
 export interface Dir {
     create(address: string, target: string): Map;
@@ -43,7 +47,48 @@ export interface Store {
     deleteRange(db: Db, lo: bigint, hi: bigint | undefined, limit: number): bigint;
     sealData(db: Db): Uint8Array;
     applySeal(db: Db, data: Uint8Array): void;
+    /** The rows of `[lo, hi)` and their bytes, for `status` and `check`;
+     * `undefined` (or no method) if the store does not count them. */
+    size?(db: Db, lo: bigint, hi: bigint | undefined): [
+        bigint,
+        bigint
+    ] | undefined;
 }
+/** The configuration value that holds maps after a restore (ADR 0049,
+ * section 9): map names separated by commas or spaces, or `*` for every
+ * map of the class. While it names a shard's map, the shard answers
+ * `heldAnswer()` to requests for keys, to listings and to `start` and
+ * `cancel`, and its alarm takes no step of a change and deletes nothing;
+ * `status`, `inspect` (what `check` reads) and the calls of a change
+ * between shards are served. Set it in the deployed configuration of the
+ * shard class, so that every node holds the map. */
+export const HOLD_VAR = 'WASMKEEP_SHARD_HOLD';
+/** How often a held shard's alarm looks again, so that a change resumes
+ * soon after the hold is lifted. */
+export const HOLD_RECHECK_MS = 10000n;
+/** Whether `value` (the hold's configuration value) names `map`. */
+export function holdNames(value: string, map: string): boolean {
+    return value.split(/[,\s]/).some(m => m === '*' || m === map);
+}
+/** Whether this shard's map is held: `HOLD_VAR` names it. A keeper is
+ * never held. */
+export function heldIn(env: Env): boolean {
+    let role;
+    try {
+        role = parseRole(env.me().name);
+    }
+    catch {
+        return false;
+    }
+    if (role.kind !== 'shard')
+        return false;
+    const v = env.var?.(HOLD_VAR);
+    return v !== undefined && v !== null && holdNames(v, role.map);
+}
+/** The answer of a held shard: `503`, with a text body starting `held`.
+ * It is not a shard's tagged refusal, so a client of any version reports
+ * it as refused and never waits it out. */
+export function heldAnswer(): Reply { return textReply(503, 'held: the map is held for a check after a restore'); }
 export const int = (v: Value | undefined): bigint | undefined => typeof v === 'bigint' && v >= 0n ? v : undefined;
 export const blob = (v: Value | undefined): Uint8Array | undefined => v instanceof Uint8Array ? v : undefined;
 export const str = (v: Value | undefined): string | undefined => typeof v === 'string' ? v : undefined;

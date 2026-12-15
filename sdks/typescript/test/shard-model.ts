@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { create, change, point, lookup, type State as DirectoryState } from '../src/directory-state';
 import { defaultConfig, encodeAsk, decodeShardStatus, ShardError, contains, type Ask, type Config, type Reply } from '../src/shard-state';
-import { rangesIn, loadChange, wakeIfLost, type Env, type Value, type Dir } from '../src/shard-node';
+import { rangesIn, loadChange, wakeIfLost, HOLD_VAR, type Env, type Value, type Dir } from '../src/shard-node';
 import { initWith, keyRequest, onAlarmWith, KvStore } from '../src/kv-mapped';
 import { serveWith } from '../src/shard-change';
 import { serveKeeperWith } from '../src/shard-keeper';
@@ -76,6 +76,8 @@ export class World {
     rng: Rng;
     steps = new Set<string>();
     calls = new Map<string, number>();
+    /** The shard class's `WASMKEEP_SHARD_HOLD`, if set. */
+    hold?: string;
     constructor(seed = 100, rows = 8) {
         this.rng = new Rng(seed);
         for (const name of [KEEPER, 'kv/m.0', 'kv/m.1'])
@@ -148,6 +150,7 @@ export class World {
             exec, execDurable: (s, p = []) => { const n = exec(s, p); flush(); return n; },
             query: (s, p = []) => { w.tick(name); return query(a.db, s, p); }, flush,
             nowMs: () => w.now, random: () => { const b = new Uint8Array(16); const d = new DataView(b.buffer); d.setBigUint64(0, w.rng.next()); d.setBigUint64(8, w.rng.next()); return b; },
+            var: n => n === HOLD_VAR ? w.hold : undefined,
             alarm: () => a.alarm, setAlarm: at => { a.alarm = at; }, me: () => ({ tenant: 't', class: name.split('/')[0], name: name.split('/')[1] }),
             call(to, op, body) {
                 w.tick(name);

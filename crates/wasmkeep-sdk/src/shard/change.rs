@@ -705,6 +705,10 @@ pub(crate) fn drive<E: Env, S: Store>(
     config: &Config,
 ) -> Result<Option<u64>, Error> {
     let now = env.now_ms();
+    // The hold (section 9): no step of a change, nothing released.
+    if super::node::held_in(env) {
+        return Ok(load(env)?.map(|_| now.saturating_add(super::node::HOLD_RECHECK_MS)));
+    }
     if !release_held(env)? {
         return Ok(Some(now + 50));
     }
@@ -1355,10 +1359,14 @@ pub(crate) fn serve<E: Env, S: Store>(
     op: &str,
     body: &[u8],
 ) -> Option<(u16, Vec<u8>)> {
+    if matches!(op, "start" | "cancel") && super::node::held_in(env) {
+        return Some(super::node::held_answer());
+    }
     let result = match op {
         "start" => start(env, body),
         "cancel" => cancel(env, body),
         "status" => status(env, config),
+        "inspect" => super::restore::inspect(env, store),
         "page" => page(env, store, caller, body),
         "progress" => target_progress(env, caller, body),
         "open" => target_open(env, caller, body),

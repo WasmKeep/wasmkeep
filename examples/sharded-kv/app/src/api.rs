@@ -55,6 +55,25 @@ fn route(r: &IncomingRequest) -> Result<(u16, Vec<u8>), String> {
                     None => format!("idle last_ended={}\n", s.keeper.last_ended),
                 })
             }
+            // After a restore, with the map held: `highest` is the highest
+            // shard number `wasmkeep actor list --map users` prints.
+            (Method::Post, "/admin/check") => {
+                let highest = match param(&path, "highest") {
+                    None => None,
+                    Some(v) => match v.parse::<u64>() {
+                        Ok(n) => Some(n),
+                        Err(_) => return Ok((400, b"give highest as a decimal u64\n".to_vec())),
+                    },
+                };
+                let report = admin.check(highest).map_err(|e| e.to_string())?;
+                let mut out: String = report.lines.iter().map(|l| format!("{l}\n")).collect();
+                out.push_str(if report.clean() {
+                    "clean\n"
+                } else {
+                    "not clean\n"
+                });
+                Ok((if report.clean() { 200 } else { 409 }, out.into_bytes()))
+            }
             (Method::Get, "/admin/map") => text(
                 admin
                     .entries()

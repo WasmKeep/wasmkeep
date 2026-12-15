@@ -148,8 +148,8 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   A refusal may name the shard a range went to, and the 0.16 client then
   tries that shard first; a 0.16 shard names it only at the end of a
   change.
-- **Restoring an app with a sharded store is not supported yet**
-  ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-not-supported-yet)).
+- **After restoring an app with a sharded store, hold the map and run `check`**
+  ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
 ## Queues
 

@@ -1,8 +1,8 @@
 # The shard test app built from the published 0.15.0 SDK: the shards or the
 # caller of an older release, for the pattern wire's cross-version test
-# (crates/wasmkeep-server/tests/shard.rs). Same source as shard-guest and
-# its copy of examples/sharded-kv/app/src/api.rs: a change there must still
-# build against 0.15.0 (or give this crate a copy of the source as it was).
+# (crates/wasmkeep-server/tests/shard.rs). Its source is shard-guest's and
+# examples/sharded-kv/app/src/api.rs as they were in 0.16's first commits,
+# before they used the restore tools, which 0.15.0 does not have.
 # `cargo update` keeps the pinned SDK.
 [package]
 name = "shard-guest-v0150"
@@ -11,7 +11,6 @@ edition = "2024"
 publish = false
 [workspace]
 [lib]
-path = "../shard-guest/src/lib.rs"
 crate-type = ["cdylib"]
 [dependencies]
 wasmkeep-sdk = "=0.15.0"

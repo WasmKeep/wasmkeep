@@ -6,7 +6,8 @@ import { point, create, change, lookup } from '../src/directory-state';
 import { routed, answerError, type Io, type Attempt } from '../src/shard-client';
 import { decodeKeeperSetup } from '../src/shard-keeper';
 import { decodeCancel } from '../src/shard-change';
-import { refuseIn, pt, type Db } from '../src/shard-node';
+import { refuseIn, pt, heldAnswer, type Db } from '../src/shard-node';
+import { decodeShardView, encodeShardView } from '../src/shard-restore';
 import { Writer, Reader, hex, toBytes } from '../src/wire';
 import { encodeListing, decodeListing, encodeMapEntry, decodeMapEntry, mappedGet, mappedPut, mappedDelete } from '../src/kv-map-client';
 import { KvError } from '../src/kv';
@@ -160,6 +161,12 @@ function wireDecoded(message: string, body: Uint8Array): string {
             const change = c ? [c.source ? 'source' : 'target', c.op ?? '-', hex(c.request), c.step, c.round, range(c.lo, c.hi), c.peer, c.delta, c.stalled ? 1 : 0, c.closedMs, c.reopenings, c.pages].join(',') : '-';
             return `change=${change};outcomes=${st.outcomes.map(([r, op, res]) => `${hex(r)},${op ?? '-'},${res}`).join(';')}`;
         }
+        case 'inspect': {
+            const v = decodeShardView(body), n = (x?: bigint) => x === undefined ? '-' : `${x}`;
+            const ranges = v.ranges.map(r => `${range(r.lo, r.hi)}:${r.state}:${r.held ? 1 : 0}:${r.version}:${n(r.rows)}:${n(r.bytes)}`).join(',');
+            const c = v.change, change = c ? [c.source ? 'source' : 'target', n(c.op), c.step, c.kind, range(c.lo, c.hi), c.peer, c.round, c.sealed].join(',') : '-';
+            return `held=${v.held ? 1 : 0};version=${v.version};seen=${v.seen};ended=${v.ended};ranges=${ranges};change=${change}`;
+        }
         default: throw new Error(`unknown message ${message}`);
     }
 }
@@ -177,6 +184,10 @@ test('shared shard wire vectors: the v1 bytes, trailing bytes ignored, short bod
         'start-reply': new Writer().bytes(new Uint8Array([0, 1])).finish(),
         cancel: new Writer().u64(3).bytes(new Uint8Array()).finish(),
         'keeper-status': s.encodeKeeperStatus({ current: { op: 2n, source: 'kv/users.0', target: 'kv/users.1', state: 'granted', begun: 100n }, lastEnded: 1n, changes: [{ op: 1n, source: 'kv/users.0', target: 'kv/users.1', state: 'ended', begun: 10n, ended: 20n }] }),
+        inspect: encodeShardView({ held: true, version: 2n, seen: 4n, ended: 3n, ranges: [
+                { lo: 0n, hi: 1n << 63n, state: 'serving', held: false, version: 2n, rows: 5n, bytes: 120n },
+                { lo: 1n << 63n, hi: undefined, state: 'closed', held: false, version: 2n, rows: undefined, bytes: undefined },
+            ], change: { source: true, op: 4n, step: 'closed', kind: 'split', lo: 1n << 63n, hi: undefined, peer: 'kv/users.1', round: 1n, sealed: 0n } }),
         'shard-status': s.encodeShardStatus({ change: { source: true, op: 2n, request: new Uint8Array([0, 1]), step: 'copying', round: 1n, lo: 0n, hi: undefined, peer: 'kv/users.1', delta: 2n, stalled: false, closedMs: 0n, reopenings: 0n, pages: 4n }, outcomes: [[new Uint8Array([0, 2]), undefined, 'refused: busy']] }),
     };
     const seen = new Set<string>();
@@ -200,6 +211,10 @@ test('shared shard wire vectors: the v1 bytes, trailing bytes ignored, short bod
     }
     assert.equal(hex(s.refusal({ kind: 'moved', version: 7n }, 'kv/users.3')!.body), '000000056d6f76656400000000000000070000000a6b762f75736572732e33');
     assert.deepEqual(s.refusal({ kind: 'closed', delayMs: 50n }, 'kv/users.3'), s.refusal({ kind: 'closed', delayMs: 50n }));
+    // The hold's answer is the refusal:503 vector that is not a refusal.
+    const held = heldAnswer();
+    assert.equal(held.status, 503);
+    assert(lines.includes(`refusal:503|${hex(held.body)}|none`));
 });
 test('shared shard client vectors: admin errors, refusals against answers, the hint', () => {
     const names = new s.Names('kv', 'users');

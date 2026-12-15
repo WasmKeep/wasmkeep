@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { World, HALF, KEEPER, Rng, type Fate } from './shard-model';
-import { loadChange, saveChange, rangesIn, admitIn, recordDelta, pt } from '../src/shard-node';
-import { decodePage, decodeProgress, encodeProgress, encodeAsk, decodeShardStatus, defaultConfig, u64s, type Ask } from '../src/shard-state';
+import { loadChange, saveChange, rangesIn, admitIn, recordDelta, pt, heldIn } from '../src/shard-node';
+import { decodePage, decodeProgress, encodeProgress, encodeAsk, decodeShardStatus, decodeKeeperStatus, parseRefusal, defaultConfig, u64s, Names, type Ask } from '../src/shard-state';
+import { analyze, decodeShardView, lineText } from '../src/shard-restore';
 import { KvStore, keyRequest, listRequest, onAlarmWith } from '../src/kv-mapped';
 import { decodeListing } from '../src/kv-map-client';
 import { Writer, toBytes, hex } from '../src/wire';
@@ -348,6 +349,70 @@ test('a retried drop is answered only once the end is in the bucket', () => {
         assert.equal(loadChange(w.env(target)), undefined, 'the restored target holds it');
         w.finish();
         assert.equal(w.directory.map.entries.length, 1);
+    }
+    finally {
+        w.close();
+    }
+});
+// ADR 0049, section 9, the hold: while `WASMKEEP_SHARD_HOLD` names the map,
+// every shard answers `503 held` to keys, listings, `start` and `cancel`,
+// and its alarm takes no step of a change; `status` and `inspect` are
+// served. Once it is lifted the change resumes and ends.
+test('model: the hold refuses keys and stops every step', () => {
+    const w = new World(40);
+    try {
+        const names = new Names('kv', 'm'), source = w.start(split);
+        // The change is granted and copying.
+        for (let i = 0; i < 20 && loadChange(w.env(source))?.step !== 'copying'; i++)
+            w.step();
+        const before = loadChange(w.env(source))!;
+        assert.equal(before.step, 'copying');
+        const ranges = (n: number) => rangesIn(w.env(names.shard(n)));
+        const [r0, r1] = [ranges(0), ranges(1)];
+        const fire = (name: string) => { const a = w.actors.get(name)!; a.alarm = undefined; onAlarmWith(w.env(name), w.config); };
+        const heldText = (r: { status: number; body: Uint8Array }) => r.status === 503 && new TextDecoder().decode(r.body).startsWith('held') && parseRefusal(r.status, r.body) === undefined;
+        w.hold = 'other, m';
+        for (let i = 0; i < 20; i++) {
+            w.now += 1000n;
+            fire(source);
+            fire(names.shard(1));
+        }
+        assert.deepEqual(loadChange(w.env(source)), before, 'a held source took a step');
+        assert.deepEqual([ranges(0), ranges(1)], [r0, r1]);
+        // The alarm stays set, to look again.
+        assert(w.actors.get(source)!.alarm !== undefined);
+        for (let k = 0; k < 8; k++)
+            for (const n of [0, 1]) {
+                const a = keyRequest(w.env(names.shard(n)), toBytes('k' + k), { kind: 'get' });
+                assert(heldText(a), `k${k} on ${n}: ${a.status}`);
+            }
+        assert(heldText(listRequest(w.env(source), new Uint8Array(), undefined, 100)));
+        assert(heldText(w.deliver('driver/main', source, 'start', encodeAsk({ lo: 0n, hi: HALF, kind: { kind: 'split', at: 1n << 62n } }).finish())));
+        assert(heldText(w.deliver('driver/main', source, 'cancel', new Writer().u64(before.op ?? 0n).bytes(before.request).finish())));
+        assert.equal(w.deliver('driver/main', source, 'status', new Uint8Array()).status, 200);
+        // The keeper is never held.
+        assert(!heldIn(w.env(KEEPER)));
+        const report = (highest: bigint) => {
+            const shards = [];
+            for (let n = 0n; n <= highest; n++) {
+                const r = w.deliver('driver/main', names.shard(n), 'inspect', new Uint8Array());
+                shards.push(r.status === 200 ? decodeShardView(r.body) : undefined);
+            }
+            const keeper = decodeKeeperStatus(w.deliver('driver/main', KEEPER, 'status', new Uint8Array()).body);
+            return { shards, lines: analyze(names, highest, shards, keeper, w.directory.map).map(lineText) };
+        };
+        const held = report(1n);
+        assert(held.shards.every(v => v?.held), 'every shard held');
+        assert(!held.lines.includes('not-held 0'));
+        // The rows are counted: the source's ranges hold every key.
+        assert((held.shards[0]?.ranges[0]?.rows ?? 0n) > 0n);
+        // Another map's hold does not hold this one.
+        w.hold = 'mm';
+        assert(report(1n).lines.includes('not-held 0'));
+        // Lifted: the change resumes and ends.
+        w.hold = undefined;
+        w.finish();
+        assert.equal(w.directory.map.entries.length, 2);
     }
     finally {
         w.close();

@@ -3,7 +3,9 @@
 - Status: accepted (2026-12-05; proposed 2026-12-02); built as a preview in `0.12` (the Rust
   and TypeScript SDKs and `examples/sharded-kv`, without the restore-time
   `check` and `repair` of section 9); its `v1` wire settled in 0.16
-  ([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled)). Statements marked
+  ([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled));
+  the hold and `check` of section 9 built in 0.16
+  ([amendment of 2026-12-15](#amendment-of-2026-12-15-the-hold-and-check-are-built)). Statements marked
   *(inferred)* were not read in the code; figures marked *(derived)*
   are computed from measured ones, not measured.
 - Milestone: `0.12.0`, "Sharding with controlled resharding on the
@@ -649,9 +651,10 @@ The alarm's returned time must be combined with the application's own
 alarm uses. The supplied KV class already combines copying and expiry.
 
 The implemented Rust and TypeScript APIs include setup, split, merge,
-status and cancel. The restore-time `check` and `repair` described above
-are not implemented in either SDK; restoring a map still requires the
-[restore precautions](../deploy/backup-and-restore.md#a-sharded-key-value-store-not-supported-yet).
+status, cancel, `move_boundary` and, from 0.16, the hold and `check`
+([amendment of 2026-12-15](#amendment-of-2026-12-15-the-hold-and-check-are-built));
+`repair` is not implemented yet, and a report `check` gives is acted on
+[by hand](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 
 Requests use the path prefix `wasmkeep-shard/v1/`, framed with the
 SDK's `wire` module. From 0.16 the prefix is frozen: a `v1` caller of any
@@ -668,6 +671,7 @@ SDK and release reaches a `v1` shard of any other
 | `shape-vectors.txt` | an entry count, then the cuts in order and each range's shard; and a key, then the shard `Shape(n)` picks | `setup`, the route |
 | `wire-vectors.txt` | a message a caller reads or writes, its body in hex, then what a `v1` decoder reads from it, or `invalid` | refusals and the hint, the mapped store's answers, the admin calls; trailing bytes ignored, short bodies refused (from 0.16) |
 | `client-vectors.txt` | an admin answer, a key request's answer, or a hint, then the client's error or what it does | the clients' errors, refusals against answers, the hint (from 0.16) |
+| `report-vectors.txt` | what `check` read of the shards, the keeper and the directory, then its report | section 9's analysis (from 0.16) |
 
 ### 11. The workload and its cells
 
@@ -905,3 +909,57 @@ tables stay at version 1 (`conformance/schema/patterns.json`).
   0.15.0 SDK and a caller built from this one, and the other way round:
   setup, every route, compare-and-set conflicts, a listing, and a split
   under writes.
+
+## Amendment of 2026-12-15: the hold and `check` are built
+
+Section 9's first three steps, as built in 0.16. No WIT change, host call,
+format row or gate; the tables stay at version 1.
+
+- **`env` in an actor.** An actor reads the class's configuration with
+  `env.get` as a front does (`actor-base` imports `env`; the server's
+  tests read it from an actor), so the inference of step 1 holds.
+- **The hold's scope.** `WASMKEEP_SHARD_HOLD` lists map names separated by
+  commas or spaces, or `*`; the keeper is never held. A held shard answers
+  `503` with a text body starting `held` to requests for keys and to
+  listings, and to `start` and `cancel`. The body is not a tagged
+  refusal: a caller of any SDK reports it as refused (`Refused`), never
+  waits it out as `closed`. Its alarm takes no step of a change and
+  deletes nothing (no expiry), and looks again every 10 s. Besides
+  `check`, it serves `status`, `inspect` and the calls a change makes
+  between shards (`page`, `progress`, `open`, `drop`, `done`): a held
+  source sends none, and a late one is the protocol's. The hold belongs in
+  the deployed configuration, not in one node's `--env` file.
+- **`inspect`**, a new shard call: whether the hold names the shard's map,
+  its map version, the highest `op` it has seen and ended, its ranges with
+  their rows and bytes (the store's new `Store::size`, `None` by default)
+  and its change row. It is what `check` reads, and where
+  `Admin::status` takes each shard's size: the existing `status` answer
+  is unchanged, since the SDKs before 0.16 refuse a byte after its fields.
+- **The inventory.** No `wasmkeep` command printed a class's actor names:
+  `actor where` needs the names, and the inspector is a local page. So
+  `wasmkeep actor list TENANT/APP CLASS [--map MAP]` lists the common
+  prefixes of the class's history folder (every page of the listing) and,
+  with `--map`, prints the map's shards and the highest number. A name
+  shortened with a hash cannot be read back and is an error, never
+  skipped.
+- **`check`'s report** is a pure function of what it read
+  (`report-vectors.txt`, the specification for every SDK). Its lines:
+  `two`, `none`, `incoming` and `unnamed` as step 3 says; `grant` (the
+  keeper's grant whose source has no change), `ungranted` (a source's
+  change the keeper does not hold), `orphan` (a target's change no source
+  names); `no-number`, `silent`, `no-keeper`, `no-map` and `beyond` (the
+  map names a shard above the number). A range moved by a change every
+  side agrees on is not `none`; that change (`change`), an `aside` range
+  and a shard the hold does not name (`not-held`) are reported and leave
+  the report clean. `clean` is computed from the number and the lines,
+  never set.
+- **`move_boundary(lo, at)`**: a split, then a merge. Moving the boundary
+  after the entry at `lo` left splits that entry at `at` and merges the
+  new entry into its right neighbour; moving it right splits the next
+  entry at `at` and merges its lower part into the entry at `lo`. Run
+  again, it reads the map and the keeper's last change: after the first
+  half of a left move the map looks like a plain split, told apart by the
+  last change (the entry at `lo`'s shard gave the entry at `at` its
+  range) and a right neighbour of the entry at `at`. A plain split by
+  that shard at that point, followed by `move_boundary`, therefore reads
+  as its first half.

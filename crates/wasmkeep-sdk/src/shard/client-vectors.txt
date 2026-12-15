@@ -14,6 +14,7 @@ admin|409|stale: an older request of this shard|refused
 admin|409|refused: the map is not set up|refused
 admin|404|not a keeper call|call
 admin|500|storage error|call
+admin|503|held: the map is held for a check after a restore|call
 #
 # kv|method|status|body (hex:<bytes> or text)|outcome
 # A key request on the mapped store (get, put, delete). A shard's refusal is
@@ -36,6 +37,8 @@ kv|put|409|hex:000000056d6f7665640000000000000007|follow
 kv|get|409|hex:000000056d6f76656400000000000000070000000a6b762f75736572732e33|follow
 kv|put|503|hex:00000006636c6f7365640000000000000032|wait
 kv|put|503|unavailable|refused
+kv|get|503|held: the map is held for a check after a restore|refused
+kv|put|503|held: the map is held for a check after a restore|refused
 kv|put|413|value too large|refused
 #
 # hint|the shard that refused|the hint|followed

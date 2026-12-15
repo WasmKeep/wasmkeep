@@ -529,6 +529,114 @@ fn set_ranges(spec: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A fixture on a shard: writes a row directly, as a restored copy holds
+/// it, whatever the shard's ranges say. `spec` is the key in hex, `/`,
+/// the value.
+fn put_raw(spec: &str) -> Result<(), String> {
+    let (hex, value) = spec.split_once('/').ok_or("bad spec")?;
+    let key: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(err))
+        .collect::<Result<_, _>>()?;
+    let point = directory::point(&key).to_be_bytes().to_vec();
+    storage::exec_durable(
+        "INSERT OR REPLACE INTO wasmkeep_shard_kv (key, point, value, version, expires_at) VALUES (?1, ?2, ?3, 1, NULL)",
+        &params![key, point, value.as_bytes().to_vec()],
+    )
+    .map_err(err)?;
+    Ok(())
+}
+fn hex_of(s: &str) -> String {
+    s.bytes().map(|b| format!("{b:02x}")).collect()
+}
+fn wait_idle(admin: &Admin) -> Result<(), String> {
+    for _ in 0..1500 {
+        if admin.status().map_err(err)?.keeper.current.is_none() {
+            return Ok(());
+        }
+        wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(20_000_000).block();
+    }
+    Err("the change did not end".into())
+}
+
+/// Section 9: a map `back` split in two, then a restore simulated on shard
+/// 0: its rows put back from before its fence (the whole space serving, the
+/// upper keys at their old values) while shard 1 serves the upper half with
+/// the current ones. The test restarts the node with the map held.
+fn restore_both() -> Result<(), String> {
+    let admin = Admin::new("kv", "back");
+    expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
+    let c = Client::on_map("kv", "back");
+    for i in 0..40 {
+        c.put(format!("b{i}"), b"old").map_err(err)?;
+    }
+    admin.split(0, HALF).map_err(err)?;
+    wait_idle(&admin)?;
+    for i in 0..40 {
+        c.put(format!("b{i}"), b"new").map_err(err)?;
+    }
+    let r = call(
+        "kv/back.0",
+        "POST",
+        "/test/ranges/2/0000000000000000,max,serving",
+    )?;
+    expect(r.status, 200)?;
+    for i in 0..40 {
+        let k = format!("b{i}");
+        if directory::point(k.as_bytes()) >= HALF {
+            let r = call(
+                "kv/back.0",
+                "POST",
+                &format!("/test/raw/{}/old", hex_of(&k)),
+            )?;
+            expect(r.status, 200)?;
+        }
+    }
+    Ok(())
+}
+
+/// With the map held: keys are refused `503 held`, a change is refused,
+/// `check` names the range both shards serve and is never clean without
+/// its number; `status` counts each shard's rows.
+fn held_check() -> Result<(), String> {
+    let admin = Admin::new("kv", "back");
+    let upper = (0..)
+        .map(|i| format!("b{i}"))
+        .find(|k| directory::point(k.as_bytes()) >= HALF)
+        .unwrap_or_default();
+    for n in [0, 1] {
+        let r = call(
+            &format!("kv/back.{n}"),
+            "GET",
+            &format!("/wasmkeep-shard/v1/kv/k/{}", hex_of(&upper)),
+        )?;
+        expect((r.status, r.body.starts_with(b"held")), (503, true))?;
+    }
+    let c = Client::on_map("kv", "back");
+    if !matches!(c.get(&upper), Err(Error::Refused(..))) {
+        return Err(format!("a held key was not refused: {:?}", c.get(&upper)));
+    }
+    if !matches!(admin.split(0, 1 << 62), Err(shard::Error::Call(_))) {
+        return Err("a held shard took a change".into());
+    }
+    let report = admin.check(Some(1)).map_err(err)?;
+    let two = shard::Line::Two {
+        lo: HALF,
+        hi: None,
+        shards: vec![0, 1],
+    };
+    if report.clean() || !report.lines.contains(&two) {
+        return Err(format!("check did not name the range: {:?}", report.lines));
+    }
+    expect(admin.check(None).map_err(err)?.clean(), false)?;
+    let status = admin.status().map_err(err)?;
+    let rows: Vec<Option<u64>> = status.shards.iter().map(|s| s.rows).collect();
+    if rows.len() != 2 || rows.iter().any(|r| r.is_none_or(|r| r == 0)) {
+        return Err(format!("sizes: {:?}", status.shards));
+    }
+    Ok(())
+}
+
 /// A change's calls to a blocked shard: answered `503`, as a node that does
 /// not answer.
 fn blocked(path: &str) -> bool {
@@ -554,6 +662,7 @@ impl http::Guest for Guest {
             ("fixed", _) => return kv::shard::handle(r, o),
             ("kv", Some(rest)) => match rest.strip_prefix("ranges/") {
                 Some(spec) => set_ranges(spec),
+                None if rest.starts_with("raw/") => put_raw(&rest[4..]),
                 None if rest == "block" => storage::exec_durable(
                     "CREATE TABLE IF NOT EXISTS test_block (id INTEGER PRIMARY KEY)",
                     &[],
@@ -584,6 +693,8 @@ impl http::Guest for Guest {
                 "closed" => closed(),
                 "after-restart" => after_restart(),
                 "ttl" => ttl(),
+                "restore-both" => restore_both(),
+                "held-check" => held_check(),
                 _ => Err("unknown command".into()),
             },
             _ => Err("not found".into()),

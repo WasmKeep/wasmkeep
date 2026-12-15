@@ -23,6 +23,17 @@ once on the next leaf.
 
 ## After a restore: `check`
 
+An app with a sharded map (`kv::Client::on_map`) can now be restored. After
+`wasmkeep backup restore`, or `wasmkeep actor restore` of one of its shards,
+run `check` before the app takes requests again: deploy the shard class
+with `WASMKEEP_SHARD_HOLD` naming the map, count its shards with
+`wasmkeep actor list TENANT/APP CLASS --map MAP`, call
+`Admin::check(Some(highest))` (`admin.check(highest)` in TypeScript), and
+deploy without the hold once the report is clean
+([back up and restore](backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+The shard class and the app that calls `check` need the 0.16 SDK: a 0.15
+shard has no `inspect`, and `check` reports it as silent.
+
 ## Pool limits for a whole cluster: `pool-total`
 
 ## Before you start

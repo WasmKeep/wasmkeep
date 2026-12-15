@@ -56,6 +56,7 @@ read it (as the hint is), or once those SDKs are no longer supported.
 | [`shard/page-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/page-vectors.txt) | a target's decision on a page (nodes only) |
 | [`shard/step-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/step-vectors.txt) | a source's next step (nodes only) |
 | [`shard/shape-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/shape-vectors.txt) | the map `setup(n)` builds and the shard `Shape(n)` picks |
+| [`shard/report-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/report-vectors.txt) | what `check` read of a map's shards, keeper and directory after a restore, then its report (from 0.16) |
 | [`directory/point-vectors.txt`](../../crates/wasmkeep-sdk/src/directory/point-vectors.txt) | a key and its point, which both patterns route by |
 
 A caller (a client of either pattern, in any language) needs the

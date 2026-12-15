@@ -39,6 +39,12 @@ pub(super) enum ActorCommand {
     /// actor with no owner is "not placed"). Read-only: it claims nothing
     /// and wakes no actor.
     Where(actor_where::WhereArgs),
+    /// List the actors of one class whose history the bucket holds, from
+    /// the bucket's listing alone; with `--map`, the shards of a sharded
+    /// map and the highest shard number, which `Admin::check` takes after
+    /// a restore (ADR 0049). Read-only: it claims nothing and wakes no
+    /// actor.
+    List(actor_list::ListArgs),
 }
 
 #[derive(Debug, Args)]
