@@ -45,6 +45,10 @@
   (its slots hold the pin, not the attempt), the wait is
   called off when the move is no longer wanted or the node undrained, and
   each hand-over runs in its own task ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
+- Amended 2026-12-14 (0.16.0): the scale pass drains only an edge that
+  held no socket for the whole minute; an edge low but not empty keeps
+  its clients instead of closing them with 4801
+  ([section 7](#7-joining-and-how-edges-are-created-found-and-drained)).
 - Date: 2026-11-17
 - Milestone: [Next](../../ROADMAP.md#next), `0.6.0`, "One directory for
   the scaling patterns"
@@ -530,10 +534,11 @@ with a **scale pass**:
 
 - **Grow.** An edge at or above 80% of `edge_cap` is split: its range
   is cut at its midpoint and a new edge takes the upper half.
-- **Shrink** (amended 2026-11-28, below). An edge that stayed below 30%
-  for the whole minute is merged with the neighbour that held fewer
-  sockets over it, if together they held at most 60%: the neighbour
-  takes the range, the edge drains. It was one round's counts.
+- **Shrink** (amended 2026-11-28 and 2026-12-14, below). An edge that
+  held no socket for the whole minute is merged with the neighbour that
+  held fewer sockets over it, if that neighbour held at most 60%: the
+  neighbour takes the range, the edge drains. It was one round's counts,
+  then (2026-11-28) any edge below 30% for the minute.
 - **A minute between a merge and the next change** (amended 2026-11-28,
   below): no merge within 60 s of a split or of a merge, no split within
   60 s of a merge unless the edge is at `edge_cap`, group-wide. It was
@@ -654,11 +659,42 @@ leaves a node's death out; and, for the wake, a single "low since" time
 per child, which cannot give the neighbour's highest count the pair rule
 uses. The window needs no new message and covers every cause of a dip.
 
+**Amendment of 2026-12-14: only an empty edge drains.** A merge's drain
+closes the drained edge's sockets with 4801, and its clients come back
+after rule 5's random wait (up to 2 s) to the neighbour that took the
+range. Under the rule above, a large leave (most of a room's clients
+going over a few minutes, the rest staying) left every edge below 30%,
+so the pass merged one edge a minute, each a minute or more after the
+counts fell: clients that never left, on a cluster where no node joined,
+left or moved an edge, were closed with 4801 in a burst each minute, and
+a check that every client is ready at a given moment could catch some
+of them reconnecting. The scale pass now takes as a candidate only a
+child whose highest count over the whole minute is 0 (the window rules
+above are unchanged), merged into the neighbour that held fewer sockets
+if that one held at most 60%; the neighbour's range widens, and its
+sockets, all within the old range, stay. Nothing that is connected is
+closed by a merge, but for a client that opens on the empty edge in the
+moment its drain begins.
+
+What it costs, decided on purpose: a group shrinks only as its edges
+empty. After a large leave the edges keep their ranges, each with the
+few clients it has, and the pusher pushes to each of them (one call an
+edge a round, at most 256 edges and the relays above 16): the fan-out a
+room had at its peak stays until clients of an edge's range all leave.
+An edge's memory is its buffer and its cursors, small with few sockets.
+Considered: closing the edge's sockets only once the room is idle, which
+still closes clients that stayed; and a drain that keeps the edge's
+sockets and ends it once they all leave, which keeps an operation open
+(one at a time, section 7) for as long as one client stays, holding off
+every split. The edge that would drain cannot hand its sockets to
+another edge, which may be on another node (ADR 0024).
+
 A range is ownership, not a hint: after a split the old edge closes the
 sockets whose point left its range (4801), and they reconnect to the new
-edge with their position. Both edges then sit near 40%. An edge is
-between 30% and 80% full in steady state, so 10,000 clients need about
-25 to 50 edges (derived), not 20.
+edge with their position. Both edges then sit near 40%. A growing room's
+edges are between 40% and 80% full, so 10,000 clients need about 25 to
+50 edges (derived), not 20; after a leave they may hold far fewer
+(amendment of 2026-12-14).
 
 **An operation is a durable row and idempotent steps.** The room writes
 the `ops` row with `exec-durable`, runs the steps, and deletes the row

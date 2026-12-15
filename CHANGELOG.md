@@ -38,6 +38,16 @@ The text under a version's heading is its GitHub release text
   it: the leaf's queue was full (`callee overloaded`, or `429` from
   another node) or its series were full (`503`). Any leaf is the right
   leaf; a call that failed otherwise or timed out is still not retried.
+- **A room's edge with connected clients is no longer merged away**
+  (#607, ADR 0040, section 7). After a large leave every edge of a room
+  fell below 30% of `edge_cap`, and the scale pass merged one a minute:
+  the edge that drained closed its remaining clients with 4801 `moved`,
+  in a burst a minute or more after the leave, with no node joining,
+  leaving or moving an edge. Only an edge that held no socket for the
+  whole minute now drains into its neighbour; one that keeps clients
+  keeps its range. A room therefore shrinks as its edges empty, and its
+  pusher keeps pushing to every edge that still holds a client. Both
+  SDKs (Rust and TypeScript); an app takes it once rebuilt.
 
 ### Fixed
 

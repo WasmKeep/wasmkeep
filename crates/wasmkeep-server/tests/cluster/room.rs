@@ -191,6 +191,9 @@ struct Joined {
     ready: AtomicBool,
     /// Opens refused with `full` (403).
     full: AtomicUsize,
+    /// Sockets its edge closed with 4801 (`moved`: a range change or a
+    /// drain, ADR 0040, section 6).
+    moved: AtomicUsize,
 }
 
 /// A client of the room `small` through `addr`, which behaves as the
@@ -227,6 +230,10 @@ async fn room_client(
                         f = ws.next() => match f {
                             Some(Ok(Message::Text(s))) if s.contains("\"t\":\"ready\"") => {
                                 p.ready.store(true, Ordering::SeqCst);
+                            }
+                            Some(Ok(Message::Close(Some(c)))) if u16::from(c.code) == 4801 => {
+                                p.moved.fetch_add(1, Ordering::SeqCst);
+                                break;
                             }
                             Some(Ok(Message::Close(_)) | Err(_)) | None => break,
                             Some(Ok(_)) => {}
@@ -319,6 +326,135 @@ async fn children(addr: SocketAddr) -> Vec<String> {
     r.body.trim().split(',').map(str::to_owned).collect()
 }
 
+/// One client of [`four_edges`]: its id, the quarter of the space its
+/// point falls in, what it went through, and how to make it leave.
+struct RoomClient {
+    quarter: usize,
+    joined: Arc<Joined>,
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RoomClient {
+    /// Closes its socket (a client that leaves) and waits for it.
+    async fn leave(self) {
+        let _ = self.stop.send(true);
+        self.task.await.unwrap();
+    }
+}
+
+/// The scaling room's cluster of [`four_edges`].
+struct FourEdges {
+    nodes: Vec<Node>,
+    store: Arc<dyn ObjectStore>,
+    _dirs: Vec<tempfile::TempDir>,
+    via: SocketAddr,
+    clients: Vec<RoomClient>,
+    watch: Watch,
+}
+
+/// Three nodes of the scaling room's app; the room `small` (edge capacity
+/// 15) with a scale window of `window_ms`, and 32 clients through the
+/// first node, chosen to stand eight on each quarter of the space: once
+/// every client is ready the group stands at four edges of eight (53 %),
+/// one a quarter, with no operation under way.
+async fn four_edges(window_ms: u64) -> FourEdges {
+    let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
+    let front = guests::build_guest("tests/guests/room-scaling-front", "room_scaling_front");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes = Vec::new();
+    for (id, dir) in ["a", "b", "c"].into_iter().zip(&dirs) {
+        nodes.push(scaling_room_node(id, dir.path(), &store, &wasm, &front).await);
+    }
+    for id in ["a", "b", "c"] {
+        wait_drain_line(&store, id, "serving").await;
+    }
+    settle().await;
+    let via = nodes[0].addr;
+    // The room, then its pusher (kept apart from it), and the window.
+    let r = send_reachable(via, "GET", "/r6/history?room=small&n=0", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let path = format!("/r6/hysteresis?room=small&ms={window_ms}");
+    let r = send_reachable(via, "GET", &path, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+
+    // Client ids by quarter of the space: eight in each.
+    let mut quarters: [Vec<String>; 4] = Default::default();
+    for i in 0.. {
+        let id = format!("client{i}");
+        let q = usize::try_from(point(&id) >> 62).unwrap();
+        if quarters[q].len() < 8 {
+            quarters[q].push(id);
+        }
+        if quarters.iter().map(Vec::len).sum::<usize>() == 32 {
+            break;
+        }
+    }
+    let mut clients: Vec<RoomClient> = Vec::new();
+    let join = |q: usize, ids: &[String], clients: &mut Vec<RoomClient>| {
+        for id in ids {
+            let joined = Arc::new(Joined::default());
+            let (stop, stop_rx) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(room_client(via, id.clone(), Arc::clone(&joined), stop_rx));
+            clients.push(RoomClient {
+                quarter: q,
+                joined,
+                stop,
+                task,
+            });
+        }
+    };
+    let ready = |clients: &[RoomClient]| {
+        clients
+            .iter()
+            .all(|c| c.joined.ready.load(Ordering::SeqCst))
+    };
+    let mut watch = Watch {
+        first: Vec::new(),
+        fewest: usize::MAX,
+        gone: Default::default(),
+        new: Default::default(),
+    };
+    // Twelve clients, three a quarter: the first edge splits at 80 % and
+    // each half holds six (40 %).
+    for (q, ids) in quarters.iter().enumerate() {
+        join(q, &ids[..3], &mut clients);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while children(via).await.len() < 2 || !ready(&clients) {
+        assert!(std::time::Instant::now() < deadline, "no first split");
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // The other twenty: each half splits on the way to 16.
+    for (q, ids) in quarters.iter().enumerate() {
+        join(q, &ids[3..], &mut clients);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let op = send(via, "GET", "/r6/op?room=small", "").await;
+        if children(via).await.len() == 4
+            && op.status == 200
+            && op.body.trim().is_empty()
+            && ready(&clients)
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no four edges");
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    FourEdges {
+        nodes,
+        store,
+        _dirs: dirs,
+        via,
+        clients,
+        watch,
+    }
+}
+
 /// The room's scale pass under a drain (ADR 0040, section 7, amendment of
 /// 2026-11-28). The room `small` (edge capacity 15) with a scale window of
 /// 12 s, and 32 clients chosen to stand eight on each of its four edges
@@ -338,90 +474,15 @@ async fn children(addr: SocketAddr) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn room_drain_under_connected_clients_merges_no_edge() {
     const WINDOW_MS: u64 = 12_000;
-    let wasm = guests::build_guest("tests/guests/room-scaling", "room_scaling_guest");
-    let front = guests::build_guest("tests/guests/room-scaling-front", "room_scaling_front");
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let mut nodes = Vec::new();
-    for (id, dir) in ["a", "b", "c"].into_iter().zip(&dirs) {
-        nodes.push(scaling_room_node(id, dir.path(), &store, &wasm, &front).await);
-    }
-    for id in ["a", "b", "c"] {
-        wait_drain_line(&store, id, "serving").await;
-    }
-    settle().await;
-    let via = nodes[0].addr;
-    // The room, then its pusher (kept apart from it), and the window.
-    let r = send_reachable(via, "GET", "/r6/history?room=small&n=0", "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    let path = format!("/r6/hysteresis?room=small&ms={WINDOW_MS}");
-    let r = send_reachable(via, "GET", &path, "").await;
-    assert_eq!(r.status, 200, "{}", r.body);
-
-    // Client ids by quarter of the space: eight in each.
-    let mut quarters: [Vec<String>; 4] = Default::default();
-    for i in 0.. {
-        let id = format!("client{i}");
-        let q = usize::try_from(point(&id) >> 62).unwrap();
-        if quarters[q].len() < 8 {
-            quarters[q].push(id);
-        }
-        if quarters.iter().map(Vec::len).sum::<usize>() == 32 {
-            break;
-        }
-    }
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let mut clients: Vec<Arc<Joined>> = Vec::new();
-    let mut tasks = Vec::new();
-    let mut join = |ids: Vec<String>, clients: &mut Vec<Arc<Joined>>| {
-        for id in ids {
-            let p = Arc::new(Joined::default());
-            tasks.push(tokio::spawn(room_client(
-                via,
-                id,
-                Arc::clone(&p),
-                stop_rx.clone(),
-            )));
-            clients.push(p);
-        }
-    };
-    let mut watch = Watch {
-        first: Vec::new(),
-        fewest: usize::MAX,
-        gone: Default::default(),
-        new: Default::default(),
-    };
-    // Twelve clients, three a quarter: the first edge splits at 80 % and
-    // each half holds six (40 %).
-    join(
-        quarters.iter().flat_map(|q| q[..3].to_vec()).collect(),
-        &mut clients,
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while children(via).await.len() < 2 || !clients.iter().all(|p| p.ready.load(Ordering::SeqCst)) {
-        assert!(std::time::Instant::now() < deadline, "no first split");
-        watch.look(via).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    // The other twenty: each half splits on the way to 16.
-    join(
-        quarters.iter().flat_map(|q| q[3..].to_vec()).collect(),
-        &mut clients,
-    );
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        let op = send(via, "GET", "/r6/op?room=small", "").await;
-        if children(via).await.len() == 4
-            && op.status == 200
-            && op.body.trim().is_empty()
-            && clients.iter().all(|p| p.ready.load(Ordering::SeqCst))
-        {
-            break;
-        }
-        assert!(std::time::Instant::now() < deadline, "no four edges");
-        watch.look(via).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    let FourEdges {
+        nodes,
+        store,
+        _dirs,
+        via,
+        clients: room,
+        mut watch,
+    } = four_edges(WINDOW_MS).await;
+    let clients: Vec<Arc<Joined>> = room.iter().map(|c| Arc::clone(&c.joined)).collect();
     // Past the window since the last split: from then on a merge is not
     // barred by it.
     watch.first = children(via).await;
@@ -521,9 +582,8 @@ async fn room_drain_under_connected_clients_merges_no_edge() {
         .map(|p| p.full.load(Ordering::SeqCst))
         .sum::<usize>()
         - full_before;
-    stop_tx.send(true).unwrap();
-    for t in tasks {
-        t.await.unwrap();
+    for c in room {
+        c.leave().await;
     }
     let report = format!(
         "edges {} at first, {} at fewest; merged {:?}, split off {:?}; {full} opens refused \
@@ -545,6 +605,124 @@ async fn room_drain_under_connected_clients_merges_no_edge() {
             ready.is_some_and(|d| d <= Duration::from_secs(10)),
             "{report}"
         );
+    }
+    drop(nodes);
+}
+
+/// Edges that keep connected clients after a large leave are not merged
+/// (ADR 0040, section 7, amendment of 2026-12-14). The room `small` (edge
+/// capacity 15) at four edges of eight clients, with a scale window of
+/// 6 s; then 24 clients leave, six an edge, and each edge keeps two
+/// (13 %, below the 30 % a merge looks for). Over two windows and more,
+/// with publishes so the pusher judges a round every 20 ms, no edge is
+/// merged and no remaining client is closed. Then the two clients of the
+/// last quarter leave too: their edge, now empty, is merged within the
+/// windows that follow, and still no remaining client is closed.
+///
+/// Before the amendment the scale pass merged one edge a window into its
+/// neighbour, and the edge that drained closed its clients with 4801
+/// (`moved`): they came back up to 2 s later, a window or more after the
+/// leave, though no node joined, left or moved an edge.
+#[tokio::test(flavor = "multi_thread")]
+async fn room_edges_that_keep_clients_after_a_large_leave_are_not_merged() {
+    const WINDOW_MS: u64 = 6_000;
+    let FourEdges {
+        nodes,
+        store: _store,
+        _dirs,
+        via,
+        clients,
+        mut watch,
+    } = four_edges(WINDOW_MS).await;
+    // Past the window since the last split, as nothing would merge before.
+    watch.first = children(via).await;
+    watch.fewest = watch.first.len();
+    let settled = std::time::Instant::now();
+    while settled.elapsed() < Duration::from_millis(WINDOW_MS + 2000) {
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        watch.gone.is_empty() && watch.new.is_empty(),
+        "the group changed before the leave: {:?} gone, {:?} new",
+        watch.gone,
+        watch.new
+    );
+
+    // The leave: six of each quarter's eight. The closes counted from here
+    // on (the splits that made the four edges closed some with 4801).
+    let mut kept: [usize; 4] = [0; 4];
+    let mut stay = Vec::new();
+    for c in clients {
+        if kept[c.quarter] < 2 {
+            kept[c.quarter] += 1;
+            c.joined.moved.store(0, Ordering::SeqCst);
+            stay.push(c);
+        } else {
+            c.leave().await;
+        }
+    }
+    let moved = |stay: &[RoomClient]| -> usize {
+        stay.iter()
+            .map(|c| c.joined.moved.load(Ordering::SeqCst))
+            .sum()
+    };
+    let report = |watch: &Watch, stay: &[RoomClient]| {
+        format!(
+            "edges {:?} at first, {} at fewest; merged {:?}, split off {:?}; {} closes with \
+             4801 among the {} clients left",
+            watch.first,
+            watch.fewest,
+            watch.gone,
+            watch.new,
+            moved(stay),
+            stay.len()
+        )
+    };
+    // Two windows, and the sixteenth of one a window's counts are kept by,
+    // and some: a merge of the edges left low would have begun by now (at
+    // most one a window), and the first would be done.
+    let hold = std::time::Instant::now();
+    while hold.elapsed() < Duration::from_millis(2 * WINDOW_MS + WINDOW_MS / 16 + 3000) {
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!("after the leave: {}", report(&watch, &stay));
+    assert!(
+        watch.gone.is_empty() && watch.new.is_empty(),
+        "an edge with clients was merged: {}",
+        report(&watch, &stay)
+    );
+    assert_eq!(moved(&stay), 0, "{}", report(&watch, &stay));
+
+    // The last quarter empties: its edge is merged once its window shows
+    // it empty, and the edge that takes its range closes no one.
+    let mut rest = Vec::new();
+    for c in stay {
+        if c.quarter == 3 {
+            c.leave().await;
+        } else {
+            rest.push(c);
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_millis(3 * WINDOW_MS + 10_000);
+    while watch.gone.is_empty() && std::time::Instant::now() < deadline {
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // The merge's last steps (the drain, then the end) a little after.
+    let tail = std::time::Instant::now();
+    while tail.elapsed() < Duration::from_secs(3) {
+        watch.look(via).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let ready = rest.iter().all(|c| c.joined.ready.load(Ordering::SeqCst));
+    eprintln!("after the last quarter left: {}", report(&watch, &rest));
+    assert_eq!(watch.gone.len(), 1, "{}", report(&watch, &rest));
+    assert_eq!(moved(&rest), 0, "{}", report(&watch, &rest));
+    assert!(ready, "{}", report(&watch, &rest));
+    for c in rest {
+        c.leave().await;
     }
     drop(nodes);
 }

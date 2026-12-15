@@ -74,7 +74,10 @@ pub fn scale_decision(
 /// edge is at `cap` (it refuses clients). A merge is judged on `held`, the
 /// highest count each child answered over the whole window (`None`: not
 /// answered for that long; without `held`, `sockets` stands for it), and
-/// waits for the window after a split or a merge.
+/// waits for the window after a split or a merge. Only an edge that held
+/// no socket over the whole window drains into its neighbour (amendment
+/// of 2026-12-14): a drain closes its sockets with 4801, and an edge low
+/// but not empty keeps its clients rather than send them to reconnect.
 fn decision(
     c: &[ScaleChild],
     held: Option<&[Option<u64>]>,
@@ -98,7 +101,7 @@ fn decision(
     }
     let count = |i: usize| held.map_or(c[i].sockets, |h| h.get(i).copied().flatten());
     for i in 0..c.len() {
-        let Some(n) = count(i).filter(|n| n * 100 < cap * 30) else {
+        let Some(n) = count(i).filter(|n| *n == 0) else {
             continue;
         };
         let neighbor = [i.checked_sub(1), (i + 1 < c.len()).then_some(i + 1)]
@@ -531,7 +534,7 @@ mod tests {
                         } else {
                             Some((i + 1) << 59)
                         },
-                        sockets: Some(if grow { 8 } else { 1 }),
+                        sockets: Some(if grow { 8 } else { 0 }),
                     })
                     .collect();
                 let relays = if grow {
@@ -646,15 +649,17 @@ mod tests {
             Some((ScaleKind::Split, 0, 0))
         );
         c[0].sockets = Some(4);
+        // An edge low but not empty keeps its sockets (amendment of
+        // 2026-12-14): it was merged below 30 %.
+        assert_eq!(scale_decision(&c, 10, 60001, Some(1), None), None);
+        c[1].sockets = Some(0);
         assert_eq!(scale_decision(&c, 10, 60000, Some(1), None), None);
         assert_eq!(
             scale_decision(&c, 10, 60001, Some(1), None),
             Some((ScaleKind::Merge, 1, 0))
         );
-        c[1].sockets = Some(3);
-        assert_eq!(scale_decision(&c, 10, 60001, None, None), None);
-        c[1].sockets = Some(2);
-        c[0].sockets = Some(5);
+        // The neighbour that takes the range ends at 60 % at most.
+        c[0].sockets = Some(7);
         assert_eq!(scale_decision(&c, 10, 60001, None, None), None);
     }
     /// ADR 0040, section 7 (amendment of 2026-11-28), with the TypeScript
@@ -773,7 +778,7 @@ mod tests {
         assert!(ScaleWindow::decode("1 - - 1 2 3").is_some());
         // (b) A merge at 0: no other merge before a minute.
         let mut c = vec![
-            child(0, Some(1 << 62), 1),
+            child(0, Some(1 << 62), 0),
             child(1 << 62, Some(1 << 63), 1),
             child(1 << 63, None, 5),
         ];
@@ -855,7 +860,7 @@ mod tests {
                     saved.children = vec![
                         ScaleChild {
                             hi: Some(1 << 63),
-                            sockets: Some(1),
+                            sockets: Some(0),
                             ..a.clone()
                         },
                         ScaleChild {

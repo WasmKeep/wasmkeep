@@ -213,18 +213,21 @@ async fn room_scaling_split_reconnect_and_merge() {
             assert!(!consume(frame(ws).await, &mut last[i]));
         }
     }
-    // Leave one lower-half client: 1+2 sockets fits the 60% pair rule.
+    // Both lower-half clients leave: only an empty edge drains into its
+    // neighbour (ADR 0040, section 7, amendment of 2026-12-14), and the
+    // upper half's two sockets fit the 60% pair rule.
     sockets[2].close(None).await.unwrap();
+    sockets[0].close(None).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(get(addr, "/publish").await.0, 200);
     assert_eq!(get(addr, "/map").await.1, "2");
-    for i in [0, 1, 3] {
+    for i in [1, 3] {
         while last[i] < 5 {
             assert!(!consume(frame(&mut sockets[i]).await, &mut last[i]));
         }
     }
     // The merge is held: still two edges after a publish, and the sockets are served.
-    for i in [0, 1, 3] {
+    for i in [1, 3] {
         sockets[i]
             .send(Message::Text(r#"{"t":"ping"}"#.into()))
             .await
@@ -243,7 +246,6 @@ async fn room_scaling_split_reconnect_and_merge() {
     // the map and the state, not for a time.
     assert_eq!(get(addr, "/hysteresis?ms=0").await.0, 200);
     assert_eq!(get(addr, "/publish").await.0, 200);
-    while !consume(frame(&mut sockets[0]).await, &mut last[0]) {}
     for _ in 0..500 {
         if get(addr, "/map").await.1 == "1" {
             break;

@@ -15,7 +15,11 @@ export interface Decision {
  * the edge is at `cap` (it refuses clients). A merge is judged on `held`,
  * the highest count each child answered over the whole window (undefined:
  * not answered for that long; without `held`, `sockets` stands for it),
- * and waits for the window after a split or a merge. */
+ * and waits for the window after a split or a merge. Only an edge that
+ * held no socket over the whole window drains into its neighbour
+ * (amendment of 2026-12-14): a drain closes its sockets with 4801, and an
+ * edge low but not empty keeps its clients rather than send them to
+ * reconnect. */
 export function decide(children: Child[], cap: number, now: number, split?: number, merge?: number, hysteresis = 60000, held?: (number | undefined)[]): Decision | undefined {
     const within = (t?: number) => t !== undefined && now - t < hysteresis;
     for (let a = 0; a < children.length; a++) {
@@ -28,7 +32,7 @@ export function decide(children: Child[], cap: number, now: number, split?: numb
     const count = (i: number) => held ? held[i] : children[i].sockets;
     for (let a = 0; a < children.length; a++) {
         const n = count(a);
-        if (n === undefined || n * 100 >= cap * 30)
+        if (n !== 0)
             continue;
         const neighbors = [a - 1, a + 1].filter(i => i >= 0 && i < children.length && count(i) !== undefined)
             .sort((i, j) => count(i)! - count(j)!);
