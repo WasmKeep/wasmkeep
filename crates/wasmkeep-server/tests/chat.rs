@@ -322,6 +322,17 @@ async fn messages_are_broadcast_to_everyone_in_the_room(chat: Vec<u8>) {
     );
 }
 
+/// Waits for the room to leave memory (`resident() == 0`), polling up to
+/// 5 s, instead of guessing how long the idle timeout takes on a loaded
+/// machine; then asserts the condition.
+async fn hibernated(svc: &ActorService, what: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while svc.resident() != 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(svc.resident(), 0, "{what}");
+}
+
 async fn sockets_stay_open_while_the_room_hibernates(chat: Vec<u8>) {
     let data = tempfile::tempdir().unwrap();
     let (addr, svc, _stop) = start(chat, data.path(), Duration::from_millis(100)).await;
@@ -331,8 +342,7 @@ async fn sockets_stay_open_while_the_room_hibernates(chat: Vec<u8>) {
         "* someone joined #quiet (1 online)"
     );
 
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(svc.resident(), 0, "room should have hibernated");
+    hibernated(&svc, "room should have hibernated").await;
     assert_eq!(svc.websockets(), 1, "socket should still be open");
 
     // A plain HTTP post wakes the room and reaches the parked socket.
@@ -346,8 +356,7 @@ async fn sockets_stay_open_while_the_room_hibernates(chat: Vec<u8>) {
     );
 
     // So does a message on the socket itself, after another hibernation.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(svc.resident(), 0, "room should have hibernated again");
+    hibernated(&svc, "room should have hibernated again").await;
     say(&mut alice, "alice: here").await;
     assert_eq!(
         next_text_for(&mut alice, "the socket message's echo after hibernation").await,
