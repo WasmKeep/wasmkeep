@@ -6,60 +6,53 @@ For what each release contained, see the [changelog](CHANGELOG.md); for
 the numbers behind every claim here, [benchmarks](docs/benchmarks.md).
 
 WasmKeep is **pre-alpha**. Its releases so far, `0.1.0`, `0.2.0`,
-`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0`, `0.13.0`, `0.13.1`, `0.14.0`, `0.14.1` and `0.15.0`, are pre-releases for trying it,
+`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0`, `0.13.0`, `0.13.1`, `0.14.0`, `0.14.1`, `0.15.0` and `0.15.1`, are pre-releases for trying it,
 side projects and staging.
 
 ## Now
 
-`0.15.0`: **the connectors completed, and ownership records that go.**
-What it brings is under [Built](#built) and in the
-[changelog](CHANGELOG.md); how to move to it is on its
-[upgrading page](docs/deploy/upgrading-to-0.15.md). Clean every app
-with the 0.14 `wasmkeep` first (`cluster markers clean` is gone in 0.15),
-then roll one node at a time and run `wasmkeep cluster upgrade finalize`.
+`0.16.0`: **the scaling patterns out of preview.** Aggregation trees
+([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)) and
+sharded maps ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md))
+get a settled interface, callers in more languages, and a way to check
+and repair them after a restore. Nothing is released yet; the last
+release is `0.15.1`, which fixed a witness taken for one that left, a
+deleted actor taken by a second node, and a NATS request left
+subscribed ([changelog](CHANGELOG.md)). How to move to 0.16 will be on
+its [upgrading page](docs/deploy/upgrading-to-0.16.md).
 
-1. **Connections fit for managed databases** (done): several hosts per
-   binding, a circuit breaker and metrics per binding, PostgreSQL
-   failover to the writable host, `read-only` bindings and PgBouncer's
-   transaction mode; Redis and Valkey in cluster mode and through
-   Sentinel.
-2. **MySQL and NATS** (done): MySQL and MariaDB, and NATS publish and
-   request/reply, through `wasmkeep:connect`, with Rust and TypeScript
-   functions ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)).
-3. **PostgreSQL transactions across calls** (done), within one event.
-4. **Ownership records of ended actors removed** (done), so that the
-   passes over them stop growing with every actor ever created, with
-   bounded reads of the alarm index and paged passes
-   ([ADR 0054](docs/adr/0054-ownership-records-that-are-removed.md)).
-5. **Old paths removed** (done): `cluster markers clean`, the per-actor
-   lease of the protocol before node leases, and the 0.8 migration
-   tombstones.
-6. **Witness stores sweep bytes no owner will land** (done), and a fix
-   to a WebSocket close that could carry no code.
-7. **The seventh rolling upgrade** (done): `0.14` to `0.15` one node at
-   a time.
+1. **One interface for aggregation trees and sharded maps**: a caller
+   of any SDK version reaches a node of any other, so an app can
+   rebuild its classes and its callers in any order.
+2. **Sharded maps you can check and repair**: `check` after a restore
+   says which ranges are served twice, by none or in doubt, a hold
+   stops the shards while you look, `repair` puts them right, a
+   boundary moves on request, and `status` shows each shard's size.
+3. **Callers in Go and Python** for the directory, aggregation, the
+   mapped key-value store and the shard admin.
+4. **Pool limits for a whole cluster**: one bound on a binding's
+   connections across all nodes, not per node
+   ([ADR 0055](docs/adr/0055-pool-limits-for-a-whole-cluster.md)).
+5. **Wasmtime 51**, measured against 0.15, with the WASI 0.3 follow-ups
+   it allows.
+6. **A large room under node kills**, shown to hold, and the fixes it
+   called for.
+7. **Follow-ups** to witness stores, the removal of ended actors'
+   records, expiry and the connectors.
+8. **Out of preview**: each pattern loses the word "preview" once its
+   own tests pass on three servers, and its measured scale on three
+   small nodes is stated.
 
-Wasmtime stays at 50.0.4 in 0.15; Wasmtime 51 and the WASI 0.3
-follow-ups moved to 0.16.
+0.16 measures for regressions only; targets, comparisons and speed
+work are 0.17's.
 
 ## Next
 
-After `0.15.0`, in this order. The first is planned in detail. The
-one after it names a direction: each needs its design record accepted
-first, and they change places if a user's need or a measurement says so.
+After `0.16.0`, in this order. The first names a direction: it needs its
+design record accepted first, and it changes place if a user's need or a
+measurement says so.
 
-1. `0.16.0`: **the scaling patterns out of preview.** Aggregation
-   trees ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md))
-   and sharding with controlled resharding
-   ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md)) with settled
-   interfaces, in more SDKs than Rust and TypeScript, each shown under
-   node kills: a large room, a sharded store split and merged on request while
-   it serves, aggregation under churn. Their scale on three small nodes is
-   measured and stated. Also Wasmtime 51, measured against 0.15, with the
-   WASI 0.3 follow-ups it allows, and connection pool limits for a whole
-   cluster ([ADR 0055](docs/adr/0055-pool-limits-for-a-whole-cluster.md),
-   proposed), built in this release.
-2. `0.17.0`: **faster, and compared, on dedicated hardware.**
+1. `0.17.0`: **faster, and compared, on dedicated hardware.**
    Performance targets on dedicated hardware with a stated scale
    envelope; the comparison with celld on a cloud bucket with a node per
    machine ([one machine is measured](docs/compared-with-celld.md)); a
@@ -498,6 +491,10 @@ Started alongside M3; what is left of it is under [Now](#now) and
 - In `0.15.0`, `cluster markers clean`, the per-actor lease and the 0.8
   migration tombstones removed; clean with a 0.14 `wasmkeep` first
   ([upgrading](docs/deploy/upgrading-to-0.15.md#before-you-start)).
+- In `0.15.1`, a witness whose process stops is no longer taken for one
+  that left, a deleted actor taken by a second node is removed again, and
+  a NATS request answered "no responders" no longer leaves a
+  subscription behind.
 
 ## Stretch goal: the benchmark showdown
 

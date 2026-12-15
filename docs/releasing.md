@@ -163,8 +163,8 @@ never in CI or in `check.sh`. It does not gate the tag; it decides what the
 release's upgrade guide may say (below):
 
 ```bash
-./scripts/mixed-version.sh            # from the previous release, v0.13.1 by default
-./scripts/mixed-version.sh v0.13.1    # or OLD_VERSION=v0.13.1
+./scripts/mixed-version.sh            # from the previous release, v0.15.1 by default
+./scripts/mixed-version.sh v0.15.0    # or OLD_VERSION=v0.15.0
 ```
 
 The old version must be 0.8.1 or later. It runs in one of two modes, by
@@ -283,8 +283,9 @@ same-minor mode.
 The same feature runs the cluster suites as the next minor release before
 the bump: `./scripts/next-release-suites.sh` (CI's "cluster suites as the
 next release" jobs, and the cluster suite in `./scripts/check.sh --full`).
-Its nodes create a fresh app's upgrade floor at the next minor version, so
-every format the release turns on is in force there, as it will be on the
+Its nodes create a fresh app's upgrade floor at the next minor version
+(0.17.0 while 0.16 is built, and from the 0.16 release on), so every
+format the release turns on is in force there, as it will be on the
 release's pull request. A test that fails only there blocks the release:
 fix it on `main` first.
 
