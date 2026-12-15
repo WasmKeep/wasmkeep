@@ -43,8 +43,14 @@ pub(crate) struct Removals {
     /// Holds a removal judged not ended (by record key, their generation):
     /// their release writes no entry, whatever its shape.
     judged: Mutex<HashMap<String, u64>>,
-    /// Entries to write, after their release landed.
-    queued: Mutex<Vec<String>>,
+    /// Entries to write, after their release landed: each key and its
+    /// body (empty, or the actor's name for a record segment shortened
+    /// with a hash, #610).
+    queued: Mutex<Vec<(String, Vec<u8>)>>,
+    /// The names of the actors this node acquired whose record segment is
+    /// shortened with a hash, by record key: a listing cannot tell them
+    /// back, so their entries carry them (#610). Forgotten at the release.
+    names: Mutex<HashMap<String, String>>,
     /// Holds that restored a deleted actor (a delete's own database at its
     /// head), or replaced its database (an operator restore): by record
     /// key, their generation. Their release, if they wrote, clears the
@@ -191,6 +197,16 @@ impl Cluster {
         )))
     }
 
+    /// The bound of each request of a removal, a finish or an entries'
+    /// clear: a timer of the lease attempt, made per request (#612). A
+    /// finish runs inside an acquisition, under the actor's lock, so a
+    /// slow bucket must not hold it longer than an acquisition's own
+    /// requests would.
+    pub(crate) fn removal_attempt(&self) -> impl Fn() -> tokio::time::Sleep + use<> {
+        let attempt = self.lease_attempt;
+        move || tokio::time::sleep(attempt)
+    }
+
     /// Finishes the stale mark an acquisition of `address` met (ADR 0054,
     /// section 4, "A mark met by others"), under this node's lease in its
     /// current epoch: `true` if the mark is gone, so the acquisition is
@@ -220,6 +236,7 @@ impl Cluster {
             version,
             may_send,
             give_up,
+            self.removal_attempt(),
         )
         .await
         {
@@ -259,6 +276,7 @@ impl Cluster {
             history,
             may_send,
             give_up,
+            self.removal_attempt(),
         )
         .await
     }
@@ -372,7 +390,12 @@ impl Cluster {
         let folder = removal::ended_actor(&self.root, class, record);
         let _ = tokio::time::timeout(
             self.lease_attempt.saturating_mul(4),
-            removal::delete_entries(&self.control_keys, &folder, generation),
+            removal::delete_entries(
+                &self.control_keys,
+                &folder,
+                generation,
+                &self.removal_attempt(),
+            ),
         )
         .await;
     }
@@ -436,12 +459,77 @@ impl Cluster {
             .remove(key);
     }
 
+    /// `address` was acquired under the record `key`: if its record
+    /// segment is shortened with a hash, its name is kept until the
+    /// release, whose entry carries it (#610).
+    pub(crate) fn note_acquired_name(&self, key: &str, address: &ActorAddress) {
+        let Some((_, record)) = self.class_and_record(key) else {
+            return;
+        };
+        if wasmkeep_storage::decode_segment(record).is_some() {
+            return;
+        }
+        let mut names = self
+            .removals
+            .names
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if names.len() >= ENTRIES_MAX && !names.contains_key(key) {
+            names.clear();
+        }
+        names.insert(key.to_owned(), address.name().to_owned());
+    }
+
+    /// The actor's name for the pass, from one of its entries' bodies, if
+    /// its record segment is shortened with a hash (#610): the entries of
+    /// `class`/`record` read from the highest generation down, the first
+    /// whose body names an actor whose record segment is `record`. `None`
+    /// if none does (all written by 0.15, or by the backfill, which have
+    /// no body): such an actor is left, as before 0.16.
+    pub(crate) async fn name_from_entries(&self, class: &str, record: &str) -> Option<String> {
+        use wasmkeep_cluster::control::Keys as _;
+        let folder = removal::ended_actor(&self.root, class, record);
+        let listed = tokio::time::timeout(self.lease_attempt, self.control_keys.list_keys(&folder))
+            .await
+            .ok()?
+            .ok()?;
+        let mut keys: Vec<String> = listed
+            .into_iter()
+            .map(|(key, _)| key)
+            .filter(|key| {
+                key.strip_prefix(&folder)
+                    .is_some_and(|g| g.len() == 20 && g.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .collect();
+        // Highest generation first: the newest release wrote it.
+        keys.sort_unstable_by(|a, b| b.cmp(a));
+        for key in keys {
+            let Ok(Ok(Some(body))) =
+                tokio::time::timeout(self.lease_attempt, self.control_keys.get_body(&key)).await
+            else {
+                continue;
+            };
+            if let Some(name) = removal::entry_name(&body)
+                && wasmkeep_storage::encode_segment(name) == record
+            {
+                return Some(name.to_owned());
+            }
+        }
+        None
+    }
+
     /// A release of `hold` landed: if its actor is ended-shaped (a
     /// delete's own database at its head, or an empty history restored
     /// and nothing written, and no tail kept), its entry is queued. Only
     /// after the release, never before: an entry whose release did not
     /// land would name a generation the record does not.
     pub(crate) fn ended_after_release(&self, hold: &Hold) {
+        let name = self
+            .removals
+            .names
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&hold.key);
         let noted = self
             .removals
             .shaped
@@ -492,13 +580,16 @@ impl Cluster {
             return;
         }
         let key = removal::ended_key(&self.root, class, record, hold.generation);
+        // A short name is told back from the key: the entry stays empty,
+        // as 0.15 writes it.
+        let body = name.as_deref().map(removal::entry_body).unwrap_or_default();
         let mut queued = self
             .removals
             .queued
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if queued.len() < ENTRIES_MAX {
-            queued.push(key);
+            queued.push((key, body));
         }
     }
 
@@ -544,9 +635,15 @@ impl Cluster {
         if (queued.is_empty() && clears.is_empty()) || !self.records_removed_gate(false).await {
             return;
         }
-        for key in queued {
-            let written =
-                tokio::time::timeout(self.lease_attempt, self.control_keys.put_empty(&key)).await;
+        for (key, body) in queued {
+            let written = tokio::time::timeout(self.lease_attempt, async {
+                if body.is_empty() {
+                    self.control_keys.put_empty(&key).await
+                } else {
+                    self.control_keys.put_body(&key, body).await
+                }
+            })
+            .await;
             if !matches!(written, Ok(Ok(()))) {
                 tracing::debug!(key = %crate::logging::text(&key), "writing an ended entry failed; the actor is found by its expiry or the backfill");
             }
@@ -554,7 +651,12 @@ impl Cluster {
         for (folder, generation) in clears {
             let cleared = tokio::time::timeout(
                 self.lease_attempt.saturating_mul(4),
-                removal::delete_entries(&self.control_keys, &folder, generation),
+                removal::delete_entries(
+                    &self.control_keys,
+                    &folder,
+                    generation,
+                    &self.removal_attempt(),
+                ),
             )
             .await;
             if cleared.is_err() {

@@ -168,6 +168,31 @@ The text under a version's heading is its GitHub release text
   "no witness" once when that node drains or stays away with no other to
   name (#681): the record it acquired with does not count as its "no
   witness", since no rewrite can repeat its bytes.
+- **An ended actor with a long name now gets removed** (#610, ADR 0054,
+  amendment 18). A name whose escaped form is over 200 bytes is shortened
+  with a hash in the bucket's keys, so the removal pass could not tell
+  the actor back from its `ended/` entry and kept its record, its last
+  two objects and its entry, as before 0.15. The entry written when such
+  an actor ends now carries its name in its body (`wasmkeep-ended 1`),
+  and the pass uses it, checked against the key. Every other entry stays
+  empty, as 0.15 writes it, and a 0.15 node never reads an entry's body,
+  so nothing is gated. An entry written without the name (by 0.15, or by
+  `cluster records backfill`, which now leaves such records and counts
+  them) is left until the actor is woken and ended again on 0.16. Idle
+  expiry still does not visit such an actor.
+- **A removal no longer waits on a slow bucket** (#612, ADR 0054,
+  amendment 20). Each request of a removal, and of the finish of a stale
+  mark that an acquisition runs under the actor's lock, is now bounded by
+  the node's lease attempt, as its other bucket calls are; a slow bucket
+  could hold that acquisition for the client's own timeout.
+- **The hidden `--ended-record-age-ms-for-tests` refuses a value below
+  40 s** (#611, ADR 0054, amendment 19), the bound on a late request:
+  below it, a first ownership record sent before a removal could land
+  after it.
+- **A restore in place that meets an old per-actor lease says how to go
+  on** (#641): after `wasmkeep cluster markers clean` with a 0.14
+  `wasmkeep`, resume the restore with `--resume <id>`, or cancel it with
+  `--abort`. It stops in its first phase, with nothing cleared.
 - **The witness store's sweep no longer drops a tenure on an async
   worker** (#620, ADR 0046). Dropping a large tenure (a remove and a
   directory fsync per segment) ran under the store's lock on the async

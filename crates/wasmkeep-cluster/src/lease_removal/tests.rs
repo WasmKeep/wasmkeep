@@ -154,9 +154,33 @@ async fn a_live_older_node_blocks_the_removal() {
     assert!(present(&b, "nodes/old").await);
 }
 
+/// A migration tombstone (`wasmkeep-owner moved`, written by 0.8.x at the
+/// bare keys) no longer decodes since 0.15. No reader lists those keys, but
+/// one met under an app's `owners/` is not a record, so it may name any
+/// node and the lease stays (#641): the remover fails closed.
+#[tokio::test]
+async fn a_migration_tombstone_keeps_every_lease() {
+    let tombstone = b"wasmkeep-owner moved\nstate/acme/shop/\n";
+    assert_eq!(names_of(tombstone), None);
+    let b = bucket();
+    let now = now();
+    finalized(&b).await;
+    put(
+        &b,
+        "nodes/free",
+        body("acme/shop", "free", "0.9.0", "released", now - 2 * DAY),
+    )
+    .await;
+    put(&b, "state/acme/shop/owners/c/moved", tombstone.to_vec()).await;
+    let done = round(&mut Remover::new(), &b, now).await;
+    assert!(done.removed.is_empty(), "{done:?}");
+    assert_eq!(done.named, ["free"]);
+    assert!(present(&b, "nodes/free").await);
+}
+
 /// A record that names the node, any instance, keeps its lease: the lease
-/// is what frees it. One that cannot be read keeps every lease; a
-/// migration tombstone names nobody.
+/// is what frees it. One that cannot be read keeps every lease, a
+/// migration tombstone too ([`a_migration_tombstone_keeps_every_lease`]).
 #[tokio::test]
 async fn a_record_naming_the_node_keeps_its_lease() {
     let b = bucket();
