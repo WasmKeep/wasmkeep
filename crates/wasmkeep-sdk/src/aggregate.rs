@@ -3,8 +3,11 @@
 //! batched writes. Only alarms call upward; request handlers never call.
 //!
 //! Reads are eventual. Plain adds can be lost with unreplicated writes;
-//! sealed batches are replayable. Retrying an add can count it twice.
-//! Saturation is per merge (signed saturation is not associative).
+//! sealed batches are replayable. Retrying an add can count it twice; the
+//! client itself tries the next leaf once only when the first never ran
+//! the add (its queue or its series were full). Saturation is per merge
+//! (signed saturation is not associative). The wire, `wasmkeep-aggregate/v1/`,
+//! is frozen from 0.16: see `aggregate/wire-vectors.txt`.
 use crate::directory::{self, Map};
 use crate::wire::{self, Reader, Writer};
 
@@ -123,9 +126,11 @@ fn number(r: &mut Reader<'_>) -> Result<u64, Error> {
 fn text(r: &mut Reader<'_>) -> Result<String, Error> {
     String::from_utf8(r.bytes().ok_or_else(invalid)?.to_vec()).map_err(|_| invalid())
 }
-fn end(r: &Reader<'_>) -> Result<(), Error> {
-    if r.is_empty() { Ok(()) } else { Err(invalid()) }
-}
+/// The end of the fields a `v1` decoder knows. The bytes after them are a
+/// later version's optional fields and are ignored (ADR 0047, section 8): a
+/// decoder never reads them as items or as other fields. A body cut short
+/// has already failed in the field it ended in.
+fn end(_: &Reader<'_>) {}
 fn total(r: &mut Reader<'_>) -> Result<Total, Error> {
     Ok(Total {
         count: number(r)?,
@@ -186,7 +191,7 @@ impl Stats {
             wanted: number(&mut r)?,
             reached: number(&mut r)?,
         };
-        end(&r)?;
+        end(&r);
         Ok(s)
     }
 }
@@ -223,22 +228,47 @@ impl Client {
             Err(invalid())
         }
     }
-    fn call(&self, address: &str, op: &str, body: Vec<u8>) -> Result<Vec<u8>, Error> {
-        self.validate()?;
-        let r = wire::call(address, "POST", format!("{PREFIX}{op}"), vec![], body)
-            .map_err(Error::Call)?;
-        match r.status {
-            200 | 204 => Ok(r.body),
-            400 => Err(invalid()),
-            403 => Err(Error::Forbidden),
-            409 => Err(Error::Conflict),
-            503 => Err(Error::Full),
-            _ => Err(Error::Call(format!(
-                "aggregate answered {}: {}",
-                r.status,
-                String::from_utf8_lossy(&r.body)
-            ))),
+    fn attempt(&self, address: &str, op: &str, body: Vec<u8>) -> (Result<Vec<u8>, Error>, bool) {
+        if let Err(e) = self.validate() {
+            return (Err(e), false);
         }
+        let r = wire::call(address, "POST", format!("{PREFIX}{op}"), vec![], body).map(|r| {
+            let unknown = wire::header(&r.headers, OUTCOME) == Some("unknown");
+            (r.status, unknown, r.body)
+        });
+        outcome(address, r)
+    }
+    fn call(&self, address: &str, op: &str, body: Vec<u8>) -> Result<Vec<u8>, Error> {
+        self.attempt(address, op, body).0
+    }
+    /// The leaf `point` routes to, and where the next leaf's range starts
+    /// in the map the route reads (0 after the last entry).
+    fn leaf_at(&self, p: u64) -> Result<(String, u64), Error> {
+        let (address, next) = match &self.route {
+            Route::Leaves(n) => (self.config.leaf(&self.tree, leaf_for(p, *n)?), 0),
+            Route::Snapshot(m) => {
+                let e = m.lookup(p).ok_or_else(invalid)?;
+                (e.target.clone(), e.hi.unwrap_or(0))
+            }
+            Route::Directory => {
+                let e = self.config.directory(&self.tree).lookup(p)?.0;
+                (e.target, e.hi.unwrap_or(0))
+            }
+        };
+        // A snapshot must still name a leaf of this tree and these classes.
+        let prefix = format!("{}/{}.", self.config.leaf_class, self.tree);
+        parse_index(address.strip_prefix(&prefix).ok_or_else(invalid)?, 0, 4096)?;
+        Ok((address, next))
+    }
+    /// The leaf an add tries once after `first` did not run it: the next
+    /// leaf in the order of points, wrapping after the last; `None` when the
+    /// tree has one leaf. Any leaf is the right leaf (ADR 0047, section 6).
+    fn next_leaf(&self, p: u64, first: &str, next_point: u64) -> Result<Option<String>, Error> {
+        let next = match &self.route {
+            Route::Leaves(n) => self.config.leaf(&self.tree, (leaf_for(p, *n)? + 1) % n),
+            _ => self.leaf_at(next_point)?.0,
+        };
+        Ok((next != first).then_some(next))
     }
     fn add_inner(&self, key: &[u8], amounts: &[(&str, i64)], durable: bool) -> Result<(), Error> {
         self.validate()?;
@@ -246,25 +276,23 @@ impl Client {
             return Err(invalid());
         }
         let p = directory::point(key);
-        let address = match &self.route {
-            Route::Leaves(n) => self.config.leaf(&self.tree, leaf_for(p, *n)?),
-            Route::Snapshot(m) => m.lookup(p).ok_or_else(invalid)?.target.clone(),
-            Route::Directory => self.config.directory(&self.tree).lookup(p)?.0.target,
-        };
-        // A snapshot must still name a leaf of this tree and these classes.
-        let prefix = format!("{}/{}.", self.config.leaf_class, self.tree);
-        parse_index(address.strip_prefix(&prefix).ok_or_else(invalid)?, 0, 4096)?;
+        let (address, next_point) = self.leaf_at(p)?;
         let mut w = Writer::default();
         w.u64(amounts.len() as u64);
         for (s, v) in amounts {
             w.bytes(s.as_bytes()).u64(*v as u64);
         }
-        self.call(
-            &address,
-            if durable { "add-durable" } else { "add" },
-            w.finish(),
-        )?;
-        Ok(())
+        let body = w.finish();
+        let op = if durable { "add-durable" } else { "add" };
+        match self.attempt(&address, op, body.clone()) {
+            // The leaf never ran the add: the next one gets it, once. A
+            // failure to find that leaf leaves the first answer.
+            (Err(e), true) => match self.next_leaf(p, &address, next_point) {
+                Ok(Some(next)) => self.call(&next, op, body).map(|_| ()),
+                _ => Err(e),
+            },
+            (r, _) => r.map(|_| ()),
+        }
     }
     pub fn add(&self, key: &[u8], amounts: &[(&str, i64)]) -> Result<(), Error> {
         self.add_inner(key, amounts, false)
@@ -289,17 +317,7 @@ impl Client {
             w.bytes(s.as_bytes());
         }
         let body = self.call(&self.config.root(&self.tree), "read", w.finish())?;
-        let mut r = Reader::new(&body);
-        let mut out = Vec::new();
-        for _ in series {
-            out.push(match number(&mut r)? {
-                0 => None,
-                1 => Some(total(&mut r)?),
-                _ => return Err(invalid()),
-            });
-        }
-        end(&r)?;
-        Ok(out)
+        decode_read_reply(&body, series.len())
     }
     pub fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Page, Error> {
         if prefix.len() > 128
@@ -314,25 +332,55 @@ impl Client {
             .bytes(after.unwrap_or("").as_bytes())
             .u64(limit as u64);
         let body = self.call(&self.config.root(&self.tree), "list", w.finish())?;
-        let mut r = Reader::new(&body);
-        let more = match number(&mut r)? {
-            0 => false,
-            1 => true,
-            _ => return Err(invalid()),
-        };
-        let n = number(&mut r)?;
-        if n > limit as u64 {
-            return Err(invalid());
-        }
-        let mut out = Vec::new();
-        for _ in 0..n {
-            out.push((text(&mut r)?, total(&mut r)?));
-        }
-        end(&r)?;
-        Ok((out, more))
+        decode_list_reply(&body, limit)
     }
     pub fn stats(&self) -> Result<Stats, Error> {
         Stats::decode(&self.call(&self.config.root(&self.tree), "stats", vec![])?)
+    }
+}
+/// The header on a host's answer for a request that may have run although
+/// the answer is not the actor's (`unknown`).
+const OUTCOME: &str = "x-wasmkeep-outcome";
+/// A call's answer (`(status, whether the host says its outcome is unknown,
+/// body)`) or failure (the text `wire::call` gives) as the client reports
+/// it, and whether an add tries the next leaf after it: only when the leaf
+/// never ran the add (its queue was full, here or on another node, or a
+/// `503` that is not of unknown outcome: the leaf's series were full, or
+/// the host refused before the event ran). A call that failed otherwise or
+/// timed out may have been applied, so it is never retried.
+fn outcome(
+    address: &str,
+    r: Result<(u16, bool, Vec<u8>), String>,
+) -> (Result<Vec<u8>, Error>, bool) {
+    match r {
+        // The host's words for a full queue on this node (`actors.call`).
+        Err(e) => {
+            let overloaded = e == format!("call to {address} failed: callee overloaded");
+            (Err(Error::Call(e)), overloaded)
+        }
+        Ok((status, unknown, body)) => match status {
+            200 | 204 => (Ok(body), false),
+            503 if unknown => (
+                Err(Error::Call(format!(
+                    "aggregate answered 503 of unknown outcome: {}",
+                    String::from_utf8_lossy(&body)
+                ))),
+                false,
+            ),
+            400 => (Err(invalid()), false),
+            403 => (Err(Error::Forbidden), false),
+            409 => (Err(Error::Conflict), false),
+            503 => (Err(Error::Full), true),
+            _ => (
+                Err(Error::Call(format!(
+                    "aggregate answered {status}: {}",
+                    String::from_utf8_lossy(&body)
+                ))),
+                // 429: the queue of a leaf on another node was full; never
+                // when the host says the outcome is unknown.
+                status == 429 && !unknown,
+            ),
+        },
     }
 }
 fn leaf_for(point: u64, n: usize) -> Result<usize, Error> {
@@ -347,6 +395,99 @@ fn parse_index(s: &str, min: usize, max: usize) -> Result<usize, Error> {
         return Err(invalid());
     }
     Ok(n)
+}
+/// `read`'s answer for `asked` series: each present (`1`, then its total)
+/// or absent (`0`).
+fn decode_read_reply(body: &[u8], asked: usize) -> Result<Vec<Option<Total>>, Error> {
+    let mut r = Reader::new(body);
+    let mut out = Vec::new();
+    for _ in 0..asked {
+        out.push(match number(&mut r)? {
+            0 => None,
+            1 => Some(total(&mut r)?),
+            _ => return Err(invalid()),
+        });
+    }
+    end(&r);
+    Ok(out)
+}
+/// `list`'s answer for a `limit`: whether more follow, then the series.
+fn decode_list_reply(body: &[u8], limit: usize) -> Result<Page, Error> {
+    let mut r = Reader::new(body);
+    let more = match number(&mut r)? {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid()),
+    };
+    let n = number(&mut r)?;
+    if n > limit as u64 {
+        return Err(invalid());
+    }
+    let mut out = Vec::new();
+    for _ in 0..n {
+        out.push((text(&mut r)?, total(&mut r)?));
+    }
+    end(&r);
+    Ok((out, more))
+}
+/// An `add`'s (or `add-durable`'s) amounts: 1 to 64.
+#[cfg(any(feature = "actor", test))]
+fn decode_add(body: &[u8]) -> Result<Vec<(String, i64)>, Error> {
+    let mut r = Reader::new(body);
+    let n = number(&mut r)?;
+    if n == 0 || n > 64 {
+        return Err(invalid());
+    }
+    let mut amounts = Vec::new();
+    for _ in 0..n {
+        amounts.push((text(&mut r)?, number(&mut r)? as i64));
+    }
+    end(&r);
+    Ok(amounts)
+}
+/// `setup`'s leaf count, unchecked.
+#[cfg(any(feature = "actor", test))]
+fn decode_setup(body: &[u8]) -> Result<u64, Error> {
+    let mut r = Reader::new(body);
+    let n = number(&mut r)?;
+    end(&r);
+    Ok(n)
+}
+/// `read`'s series names: at most 1,024, each a valid series.
+#[cfg(any(feature = "actor", test))]
+fn decode_read(body: &[u8]) -> Result<Vec<String>, Error> {
+    let mut r = Reader::new(body);
+    let n = number(&mut r)?;
+    if n > 1024 {
+        return Err(invalid());
+    }
+    let mut names = Vec::new();
+    for _ in 0..n {
+        let name = text(&mut r)?;
+        if !series_ok(&name) {
+            return Err(invalid());
+        }
+        names.push(name);
+    }
+    end(&r);
+    Ok(names)
+}
+/// `list`'s prefix, `after` (empty: from the start) and limit, checked.
+#[cfg(any(feature = "actor", test))]
+fn decode_list(body: &[u8]) -> Result<(String, String, u64), Error> {
+    let mut r = Reader::new(body);
+    let prefix = text(&mut r)?;
+    let after = text(&mut r)?;
+    let n = number(&mut r)?;
+    end(&r);
+    if prefix.len() > 128
+        || prefix.chars().any(char::is_control)
+        || (!after.is_empty() && !series_ok(&after))
+        || !(1..=1024).contains(&n)
+    {
+        return Err(invalid());
+    }
+    Ok((prefix, after, n))
 }
 
 #[cfg(any(feature = "actor", test))]
@@ -472,7 +613,7 @@ mod core {
             last = s.clone();
             rows.insert(s, t);
         }
-        end(&r)?;
+        end(&r);
         Ok(rows)
     }
     pub(super) fn encode_apply(outbox: &BTreeMap<u64, Vec<u8>>) -> Vec<u8> {
@@ -501,7 +642,7 @@ mod core {
             decode_batch(&b)?;
             out.insert(s, b);
         }
-        end(&r)?;
+        end(&r);
         Ok(out)
     }
     pub(super) fn decode_ack(body: &[u8]) -> Result<Ack, Error> {
@@ -510,7 +651,7 @@ mod core {
             have: number(&mut r)?,
             durable: number(&mut r)?,
         };
-        end(&r)?;
+        end(&r);
         if a.durable > a.have || a.have > i64::MAX as u64 {
             return Err(invalid());
         }
@@ -961,7 +1102,6 @@ pub mod node {
         op: &str,
         body: &[u8],
     ) -> Result<(u16, Vec<u8>), Error> {
-        let mut r = Reader::new(body);
         if op == "apply" && !role.accepts(c, tree, tenant, caller) {
             return Err(Error::Forbidden);
         }
@@ -969,16 +1109,7 @@ pub mod node {
         let mut s = before.clone();
         match op {
             "add" | "add-durable" if matches!(role, Role::Leaf(_)) => {
-                let n = number(&mut r)?;
-                if n == 0 || n > 64 {
-                    return Err(invalid());
-                }
-                let mut amounts = Vec::new();
-                for _ in 0..n {
-                    amounts.push((text(&mut r)?, number(&mut r)? as i64));
-                }
-                end(&r)?;
-                s.add(&amounts)?;
+                s.add(&decode_add(body)?)?;
                 arm(c);
                 persist(&before, &s, op == "add-durable")?;
                 Ok((204, vec![]))
@@ -1003,8 +1134,7 @@ pub mod node {
                 Ok((200, w.finish()))
             }
             "setup" if role == Role::Root => {
-                let n = number(&mut r)?;
-                end(&r)?;
+                let n = decode_setup(body)?;
                 if !(1..=4096).contains(&n) {
                     return Err(invalid());
                 }
@@ -1017,19 +1147,7 @@ pub mod node {
                 Ok((200, vec![]))
             }
             "read" if role == Role::Root => {
-                let n = number(&mut r)?;
-                if n > 1024 {
-                    return Err(invalid());
-                }
-                let mut names = Vec::new();
-                for _ in 0..n {
-                    let name = text(&mut r)?;
-                    if !series_ok(&name) {
-                        return Err(invalid());
-                    }
-                    names.push(name);
-                }
-                end(&r)?;
+                let names = decode_read(body)?;
                 let totals = load_totals(&names)?;
                 let mut w = Writer::default();
                 for name in names {
@@ -1046,17 +1164,7 @@ pub mod node {
                 Ok((200, w.finish()))
             }
             "list" if role == Role::Root => {
-                let prefix = text(&mut r)?;
-                let after = text(&mut r)?;
-                let n = number(&mut r)?;
-                end(&r)?;
-                if prefix.len() > 128
-                    || prefix.chars().any(char::is_control)
-                    || (!after.is_empty() && !series_ok(&after))
-                    || !(1..=1024).contains(&n)
-                {
-                    return Err(invalid());
-                }
+                let (prefix, after, n) = decode_list(body)?;
                 // BINARY order matches Rust string order; substr treats %, _
                 // and non-ASCII prefixes literally, unlike LIKE.
                 let rows = row_totals(storage::query(
@@ -1074,7 +1182,8 @@ pub mod node {
                 Ok((200, w.finish()))
             }
             "stats" if role == Role::Root => {
-                end(&r)?;
+                // A stats request has no fields: any body is a later
+                // version's, and ignored.
                 let mut stats = s.stats(true);
                 let rows =
                     storage::query("SELECT COUNT(*) AS n FROM wasmkeep_aggregate_totals", &[])?;

@@ -4,8 +4,10 @@
  * handlers never call another actor.
  *
  * Reads are eventual. Plain adds can be lost with unreplicated writes;
- * sealed batches are replayable. Retrying an add can count it twice.
- * Saturation is per merge (signed saturation is not associative). */
+ * sealed batches are replayable. Retrying an add can count it twice; the
+ * client itself tries the next leaf once only when the first never ran the
+ * add (its queue or its series were full). Saturation is per merge (signed
+ * saturation is not associative). */
 import * as storage from "wasmkeep:actor/storage@0.2.0";
 import * as alarms from "wasmkeep:actor/alarms@0.2.0";
 import * as wkActors from "wasmkeep:actor/actors@0.2.0";
@@ -19,8 +21,8 @@ import { DirectoryError } from "./directory-state";
 import { Reader, Writer, header, toBytes } from "./wire";
 import {
     PREFIX, AggregateError, invalid, makeConfig, parseRole, parentOf, accepts, newState, cloneState, add, seal, apply, confirmChildren, acknowledge,
-    statsOf, flushPlan, nextAlarm, split, encodeApply, decodeApply, decodeAck, decodeBatch, encodeStats, decodeStats, number, text, end, seriesOk,
-    putTotal, leafAddress, directoryAddress, fromBits, type Config, type ConfigOptions, type State, type Total, type Role, type Durable,
+    statsOf, flushPlan, nextAlarm, split, encodeApply, decodeApply, decodeAck, decodeBatch, encodeStats, decodeStats, decodeAdd, decodeSetup, decodeRead, decodeList,
+    putTotal, leafAddress, directoryAddress, type Config, type ConfigOptions, type State, type Total, type Role, type Durable,
 } from "./aggregate-state";
 export { Client, type Route, type ClientOptions, type Page } from "./aggregate-client";
 export { AggregateError, makeConfig, type Config, type ConfigOptions, type Total, type Stats, type ErrorKind } from "./aggregate-state";
@@ -152,20 +154,12 @@ function arm(c: Config): void {
 }
 
 function serve(c: Config, role: Role, tree: string, tenant: string, caller: string, op: string, body: Uint8Array): { status: number; body: Uint8Array } {
-    const r = new Reader(body);
     if (op === "apply" && !accepts(c, tree, role, tenant, caller))
         throw new AggregateError("forbidden");
     const before = load(), s = cloneState(before);
     switch (true) {
         case (op === "add" || op === "add-durable") && role.kind === "leaf": {
-            const n = number(r);
-            if (n === 0n || n > 64n)
-                invalid();
-            const amounts: [string, bigint][] = [];
-            for (let i = 0n; i < n; i++)
-                amounts.push([text(r), fromBits(number(r))]);
-            end(r);
-            add(s, amounts);
+            add(s, decodeAdd(body));
             arm(c);
             persist(before, s, op === "add-durable");
             return { status: 204, body: new Uint8Array() };
@@ -187,8 +181,7 @@ function serve(c: Config, role: Role, tree: string, tenant: string, caller: stri
             return { status: 200, body: new Writer().u64(ack.have).u64(ack.durable).finish() };
         }
         case op === "setup" && role.kind === "root": {
-            const n = number(r);
-            end(r);
+            const n = decodeSetup(body);
             if (n < 1n || n > 4096n)
                 invalid();
             const known = s.stats.wanted > s.stats.reached ? s.stats.wanted : s.stats.reached;
@@ -200,17 +193,7 @@ function serve(c: Config, role: Role, tree: string, tenant: string, caller: stri
             return { status: 200, body: new Uint8Array() };
         }
         case op === "read" && role.kind === "root": {
-            const n = number(r);
-            if (n > 1024n)
-                invalid();
-            const names: string[] = [];
-            for (let i = 0n; i < n; i++) {
-                const name = text(r);
-                if (!seriesOk(name))
-                    invalid();
-                names.push(name);
-            }
-            end(r);
+            const names = decodeRead(body);
             const totals = loadTotals(names), w = new Writer();
             for (const name of names) {
                 const t = totals.get(name);
@@ -224,10 +207,7 @@ function serve(c: Config, role: Role, tree: string, tenant: string, caller: stri
             return { status: 200, body: w.finish() };
         }
         case op === "list" && role.kind === "root": {
-            const prefix = text(r), after = text(r), n = number(r);
-            end(r);
-            if (toBytes(prefix).length > 128 || /[\x00-\x1f\x7f-\x9f]/.test(prefix) || (after !== "" && !seriesOk(after)) || n < 1n || n > 1024n)
-                invalid();
+            const [prefix, after, n] = decodeList(body);
             // BINARY order matches byte order; substr treats %, _ and non-ASCII prefixes literally, unlike LIKE.
             const found = rowTotals(rows("SELECT series,count,sum FROM wasmkeep_aggregate_totals WHERE series>=?1 AND series>?2 AND substr(series,1,length(?1))=?1 ORDER BY series LIMIT ?3", [string(prefix), string(after), integer(n + 1n)]));
             const page = [...found].slice(0, Number(n)), w = new Writer().u64(found.size > Number(n) ? 1 : 0).u64(page.length);
@@ -238,7 +218,7 @@ function serve(c: Config, role: Role, tree: string, tenant: string, caller: stri
             return { status: 200, body: w.finish() };
         }
         case op === "stats" && role.kind === "root": {
-            end(r);
+            // A stats request has no fields: any body is a later version's, and ignored.
             const stats = statsOf(s, true);
             stats.series = u64(rows("SELECT COUNT(*) AS n FROM wasmkeep_aggregate_totals")[0]?.n);
             return { status: 200, body: encodeStats(stats) };

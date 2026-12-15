@@ -2,7 +2,8 @@
 
 - Status: accepted (2026-12-05; proposed 2026-12-02); built as a preview in `0.12` (the Rust
   and TypeScript SDKs and `examples/sharded-kv`, without the restore-time
-  `check` and `repair` of section 9). Statements marked
+  `check` and `repair` of section 9); its `v1` wire settled in 0.16
+  ([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled)). Statements marked
   *(inferred)* were not read in the code; figures marked *(derived)*
   are computed from measured ones, not measured.
 - Milestone: `0.12.0`, "Sharding with controlled resharding on the
@@ -653,8 +654,9 @@ are not implemented in either SDK; restoring a map still requires the
 [restore precautions](../deploy/backup-and-restore.md#a-sharded-key-value-store-not-supported-yet).
 
 Requests use the path prefix `wasmkeep-shard/v1/`, framed with the
-SDK's `wire` module. Both ends are built from one SDK version, as for
-`kv`.
+SDK's `wire` module. From 0.16 the prefix is frozen: a `v1` caller of any
+SDK and release reaches a `v1` shard of any other
+([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled)).
 
 **Shared test vectors**, in `crates/wasmkeep-sdk/src/shard/`:
 
@@ -664,6 +666,8 @@ SDK's `wire` module. Both ends are built from one SDK version, as for
 | `page-vectors.txt` | a target's `have` and cursor and a page, then what it does and answers | skip, apply, refuse, the seal |
 | `step-vectors.txt` | a source's `change` row, the answer it got and the clock, then the next step and alarm | section 5 as a pure function, reopening included |
 | `shape-vectors.txt` | an entry count, then the cuts in order and each range's shard; and a key, then the shard `Shape(n)` picks | `setup`, the route |
+| `wire-vectors.txt` | a message a caller reads or writes, its body in hex, then what a `v1` decoder reads from it, or `invalid` | refusals and the hint, the mapped store's answers, the admin calls; trailing bytes ignored, short bodies refused (from 0.16) |
+| `client-vectors.txt` | an admin answer, a key request's answer, or a hint, then the client's error or what it does | the clients' errors, refusals against answers, the hint (from 0.16) |
 
 ### 11. The workload and its cells
 
@@ -812,7 +816,12 @@ to M2.
    up (section 5).
 5. **Several changes at once** on ranges that share no shard.
 6. **A hint in the refusal** (the shard the range went to), so that a
-   front off the `setup` family pays two calls and not three.
+   front off the `setup` family pays two calls and not three. The field,
+   and the caller that follows it, are settled in 0.16
+   ([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled));
+   a shard names the target only while its own change row knows it. A
+   shard that remembers where its ranges went after the change has
+   ended needs a column, so a table version 2, and is not settled.
 7. **Moving a fixed-count `kv` onto a map**, and ending a shard that
    owns nothing.
 8. **The closed window's target**, once M3 and M4 have reported it.
@@ -840,3 +849,59 @@ TypeScript port's specification.
 
 A release may ship K1 and K2 without K3 and say so: a map that splits
 and does not yet merge.
+
+## Amendment of 2026-12-14: the v1 wire is settled
+
+From 0.16 the map's wire is an interface between releases, not an
+internal of one SDK. No WIT change, host call, format row or gate; the
+tables stay at version 1 (`conformance/schema/patterns.json`).
+
+- **The prefix `wasmkeep-shard/v1/` is frozen** as the preview wrote it.
+  "Both ends are built from one SDK version" is withdrawn: a `v1` caller
+  of any SDK and release reaches a `v1` shard of any other, and an app
+  rebuilds its shard class and its callers in any order. A map built by
+  the 0.12 to 0.15 SDKs is read as it is. A change of bytes is a `v2`
+  prefix beside `v1`, never an edit.
+- **Trailing bytes.** A `v1` decoder reads the fields it knows and
+  ignores every byte after them: at the end of a message, and at the end
+  of a nested body (the keys of a listing, a row in a page). Items past a
+  list's count, or past the 16 outcomes and 64 changes a `status` lists,
+  are trailing bytes too. A body that ends inside a field it needs is
+  invalid. A repeated `begin` is compared on the ask's own bytes. The
+  SDKs before 0.16 refuse any byte after the fields.
+- **The hint in `409 moved`** (not settled 6). After the version, the
+  refusal may carry one optional field, the address of the shard the
+  range went to. A shard writes it only when the request carries
+  `x-wasmkeep-shard-hint: 1`, since a 0.15 caller reads any byte after
+  the version as a malformed refusal and would report a key-value
+  `409` (a conflict on a write); the 0.16 clients send the header. The
+  hint is advice: the client goes to the shard it names once per
+  request, only if it is another shard of the same map, and that shard
+  checks its own rows as for any request; otherwise, and after that
+  once, the client reads the map as before. An empty or cut-off hint is
+  no hint and never makes the refusal invalid. A shard names the target
+  from its own rows only: the source's change row, from the directory's
+  change until the row is deleted at the change's end. Until the source
+  has cleaned the range it answers `closed` there, so in practice the
+  hint is sent only in the change's last step (`finishing`), and a front
+  off the `setup` family still pays three calls. After that the shard
+  does not know; remembering it needs a table version 2. The field and
+  the client are settled now so that a later shard can send it more
+  often without a `v2`.
+- **The clients' errors**, the same in Rust and TypeScript. The admin
+  calls: `400` is `Invalid`, `403` `Forbidden`, `409` starting `busy` is
+  `Busy`, starting `conflict` is `Conflict`, any other `409` is
+  `Refused`, any other status or a failed call is `Call`, an answer that
+  does not decode is `Invalid`; `setup` adds `NotBuilt`. The mapped
+  store: a shard's refusal is never a request's answer (the client
+  follows the map, waits a `closed` out, and reports `Closed` after its
+  retry time); otherwise a write's `409` is `Conflict`, a read's `404` is
+  no entry, and any other status but `200` is `Refused`.
+- **The specification** is the vector files of section 10, two of them
+  new: `wire-vectors.txt` and `client-vectors.txt`.
+  `conformance/patterns/README.md` lists them for other SDKs.
+- **Across releases**, `crates/wasmkeep-server/tests/shard.rs` runs one
+  node with a shard class, keeper and directory built from the published
+  0.15.0 SDK and a caller built from this one, and the other way round:
+  setup, every route, compare-and-set conflicts, a listing, and a split
+  under writes.

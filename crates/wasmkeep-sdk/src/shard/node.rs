@@ -437,6 +437,41 @@ pub fn serving() -> Result<Vec<(u64, Option<u64>)>, Error> {
 pub fn refuse(answer: Answer) -> Option<(u16, Vec<u8>)> {
     refusal(answer)
 }
+/// [`refuse`], for a request that asked for the hint
+/// ([`HINT_HEADER`](super::HINT_HEADER)): a `409 moved` then names the
+/// shard the range went to when this shard's own rows know it (its change
+/// as the source, past the directory's change), and is the same as
+/// [`refuse`]'s otherwise.
+pub fn refuse_in(
+    db: &mut dyn Db,
+    answer: Answer,
+    point: u64,
+    hint: bool,
+) -> Result<Option<(u16, Vec<u8>)>, Error> {
+    let to = match answer {
+        Answer::Moved(_) if hint => moved_to(db, point)?,
+        _ => None,
+    };
+    Ok(super::refusal_with(answer, to.as_deref()))
+}
+/// The shard a point went to, if this shard's change moved it: the
+/// source's row, once the directory names the target.
+fn moved_to(db: &mut dyn Db, point: u64) -> Result<Option<String>, Error> {
+    let rows = db
+        .query(
+            "SELECT lo, hi, peer FROM wasmkeep_shard_change WHERE id = 1 AND role = 'source' AND peer IS NOT NULL AND step IN ('committed', 'cleaning', 'finishing')",
+            &[],
+        )
+        .map_err(sql)?;
+    let Some(r) = rows.first() else {
+        return Ok(None);
+    };
+    let lo = point_of(r.first())?;
+    let hi = opt_point_of(r.get(1))?;
+    Ok((lo <= point && hi.is_none_or(|hi| point < hi))
+        .then(|| text(r.get(2)))
+        .flatten())
+}
 /// Whether a write of a key at `point` must also record the key in
 /// `delta`: a change is copying a range that holds it. Read in the write's
 /// own transaction.

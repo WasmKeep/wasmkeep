@@ -212,7 +212,7 @@ fn coverage_once() {
 fn refusals_round_trip_and_a_conflict_is_not_one() {
     for a in [Answer::Moved(0), Answer::Moved(7), Answer::Closed(50)] {
         let (status, body) = refusal(a).unwrap();
-        assert_eq!(parse_refusal(status, &body), Some(a));
+        assert_eq!(parse_refusal(status, &body), Some((a, None)));
     }
     assert_eq!(refusal(Answer::Serve), None);
     // A key-value conflict, or a host's own 503, is not a shard's refusal.
@@ -226,9 +226,25 @@ fn refusals_round_trip_and_a_conflict_is_not_one() {
     );
     let (_, closed) = refusal(Answer::Closed(3)).unwrap();
     assert_eq!(parse_refusal(409, &closed), None);
+    // A later version's byte after the fields is ignored (wire-vectors.txt,
+    // rule 1): still the refusal, with no hint.
     let mut long = moved.clone();
     long.push(0);
-    assert_eq!(parse_refusal(409, &long), None);
+    assert_eq!(parse_refusal(409, &long), Some((Answer::Moved(3), None)));
+    // The hint is written only when asked for, and only in a moved.
+    assert_eq!(
+        refusal_with(Answer::Moved(3), None),
+        refusal(Answer::Moved(3))
+    );
+    assert_eq!(
+        refusal_with(Answer::Closed(3), Some("kv/users.2")),
+        refusal(Answer::Closed(3))
+    );
+    let (status, hinted) = refusal_with(Answer::Moved(3), Some("kv/users.2")).unwrap();
+    assert_eq!(
+        parse_refusal(status, &hinted),
+        Some((Answer::Moved(3), Some("kv/users.2".into())))
+    );
 }
 
 #[test]
@@ -358,7 +374,7 @@ fn run(
                 assert_eq!(target, want);
                 Ok(reply)
             }
-            None => Ok(Reply::Refused(Answer::Closed(50))),
+            None => Ok(Reply::Refused(Answer::Closed(50), None)),
         }
     });
     (result, called)
@@ -395,7 +411,7 @@ fn shape_route_on_a_miss_looks_up_then_retries_at_once() {
         &mut io,
         u64::MAX,
         vec![
-            ("kv/users.7", Reply::Refused(Answer::Moved(0))),
+            ("kv/users.7", Reply::Refused(Answer::Moved(0), None)),
             ("kv/users.0", Reply::Served(2)),
         ],
     );
@@ -419,7 +435,7 @@ fn a_moved_at_or_below_the_held_version_counts_as_closed() {
         &mut io,
         1,
         vec![
-            ("kv/users.0", Reply::Refused(Answer::Moved(4))),
+            ("kv/users.0", Reply::Refused(Answer::Moved(4), None)),
             ("kv/users.0", Reply::Served(3)),
         ],
     );
@@ -443,7 +459,7 @@ fn snapshot_route_refreshes_its_copy_on_a_miss() {
             Ok(if t == "kv/users.3" {
                 Reply::Served(4)
             } else {
-                Reply::Refused(Answer::Moved(4))
+                Reply::Refused(Answer::Moved(4), None)
             })
         });
     assert_eq!(r.unwrap(), 4);
@@ -489,7 +505,7 @@ fn repeated_moved_never_spins_without_waiting() {
         |_| {
             calls += 1;
             // A shard that keeps claiming a newer map than the directory's.
-            Ok(Reply::Refused(Answer::Moved(99)))
+            Ok(Reply::Refused(Answer::Moved(99), None))
         },
     );
     assert!(matches!(r, Err(Failure::Shard(Error::Closed))));
@@ -509,7 +525,7 @@ fn directory_route_looks_up_first_and_waits_on_a_miss() {
         &mut io,
         5,
         vec![
-            ("kv/users.2", Reply::Refused(Answer::Moved(7))),
+            ("kv/users.2", Reply::Refused(Answer::Moved(7), None)),
             ("kv/users.2", Reply::Served(9)),
         ],
     );
@@ -692,4 +708,365 @@ fn retries_double_to_their_bound() {
         seen.push(b);
     }
     assert_eq!(seen, [250, 500, 1_000, 2_000, 4_000, 5_000, 5_000]);
+}
+
+fn vector_lines(s: &str) -> impl Iterator<Item = &str> {
+    s.lines().filter(|s| !s.is_empty() && !s.starts_with('#'))
+}
+fn range(lo: u64, hi: Option<u64>) -> String {
+    format!("{lo:x}-{}", hi.map_or("max".into(), |h| format!("{h:x}")))
+}
+fn granted(g: &Granted) -> String {
+    format!(
+        "{},{},{},{},{},{}",
+        g.op,
+        g.source,
+        g.target,
+        g.state,
+        g.begun,
+        g.ended.map_or("-".into(), |e| e.to_string())
+    )
+}
+/// What this SDK's decoder of `message` reads from `body`, as
+/// wire-vectors.txt writes it.
+fn decoded(message: &str, body: &[u8]) -> Result<String, Error> {
+    let (name, arg) = message.split_once(':').unwrap_or((message, ""));
+    Ok(match name {
+        "refusal" => match parse_refusal(arg.parse().unwrap(), body) {
+            None => "none".into(),
+            Some((Answer::Moved(n), None)) => format!("moved {n}"),
+            Some((Answer::Moved(n), Some(h))) => format!("moved {n} {h}"),
+            Some((Answer::Closed(ms), _)) => format!("closed {ms}"),
+            Some((Answer::Serve, _)) => panic!("not a refusal"),
+        },
+        "entry" => {
+            let e = crate::kv::read_entry(&mut Reader::new(body)).ok_or_else(invalid)?;
+            format!(
+                "{},{},{}",
+                e.version,
+                e.expires_at.map_or("-".into(), |t| t.to_string()),
+                String::from_utf8(e.value).unwrap()
+            )
+        }
+        "listing" => {
+            let (ranges, keys) = crate::kv::decode_listing(body).ok_or_else(invalid)?;
+            format!(
+                "{};{}",
+                ranges
+                    .iter()
+                    .map(|(lo, hi)| range(*lo, *hi))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                keys.iter()
+                    .map(|k| String::from_utf8(k.clone()).unwrap())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        }
+        // A PUT's or a DELETE's 200 (the mapped client), the keeper's setup
+        // 200 (`Admin::setup`): one number.
+        "version" => Reader::new(body).u64().ok_or_else(invalid)?.to_string(),
+        "keeper-setup" => {
+            let (n, class) = keeper::decode_setup(body)?;
+            format!("{n},{class}")
+        }
+        "ask" => {
+            let a = Ask::decode(&mut Reader::new(body))?;
+            match a.kind {
+                Kind::Split { at } => format!("split {} at {at:016x}", range(a.lo, a.hi)),
+                Kind::Merge { keep } => format!(
+                    "merge {} {}",
+                    range(a.lo, a.hi),
+                    if keep == directory::Keep::Right {
+                        "right"
+                    } else {
+                        "left"
+                    }
+                ),
+            }
+        }
+        // `start`'s 200, as `Admin::start` reads it.
+        "start-reply" => wire::hex(Reader::new(body).bytes().ok_or_else(invalid)?),
+        "cancel" => {
+            let (op, request) = change::decode_cancel(body)?;
+            format!("{op},{}", wire::hex(&request))
+        }
+        "keeper-status" => {
+            let k = KeeperStatus::decode(body)?;
+            format!(
+                "current={};last={};changes={}",
+                k.current.as_ref().map_or("-".into(), granted),
+                k.last_ended,
+                k.changes.iter().map(granted).collect::<Vec<_>>().join(";")
+            )
+        }
+        "shard-status" => {
+            let s = ShardStatus::decode(body)?;
+            let change = s.change.as_ref().map_or("-".into(), |c| {
+                format!(
+                    "{},{},{},{},{},{},{},{},{},{},{},{}",
+                    if c.source { "source" } else { "target" },
+                    c.op.map_or("-".into(), |o| o.to_string()),
+                    wire::hex(&c.request),
+                    c.step,
+                    c.round,
+                    range(c.lo, c.hi),
+                    c.peer,
+                    c.delta,
+                    u8::from(c.stalled),
+                    c.closed_ms,
+                    c.reopenings,
+                    c.pages
+                )
+            });
+            let outcomes = s
+                .outcomes
+                .iter()
+                .map(|(r, op, s)| {
+                    format!(
+                        "{},{},{s}",
+                        wire::hex(r),
+                        op.map_or("-".into(), |o| o.to_string())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            format!("change={change};outcomes={outcomes}")
+        }
+        _ => panic!("unknown message {message}"),
+    })
+}
+/// The bytes this SDK writes for each message's first line of
+/// wire-vectors.txt, from the value that line describes.
+fn first_bytes(message: &str) -> Vec<u8> {
+    let mut w = Writer::default();
+    match message {
+        "refusal:409" => return refusal(Answer::Moved(7)).unwrap().1,
+        "entry" => {
+            return crate::kv::encode_entry(&crate::kv::Entry {
+                value: b"Ada".to_vec(),
+                version: 3,
+                expires_at: None,
+            });
+        }
+        "listing" => {
+            return crate::kv::encode_listing(&[(0, None)], &[b"a".to_vec(), b"b".to_vec()]);
+        }
+        "version" => {
+            w.u64(4);
+        }
+        // As `Admin::setup` writes it.
+        "keeper-setup" => {
+            w.u64(8).bytes(b"directory");
+        }
+        "ask" => Ask {
+            lo: 0,
+            hi: None,
+            kind: Kind::Split { at: 1 << 63 },
+        }
+        .encode(&mut w),
+        // As `start` answers.
+        "start-reply" => {
+            w.bytes(&[0, 1]);
+        }
+        // As `Admin::cancel` writes it.
+        "cancel" => {
+            w.u64(3).bytes(b"");
+        }
+        "keeper-status" => {
+            let g = |op, state: &str, begun, ended| Granted {
+                op,
+                source: "kv/users.0".into(),
+                target: "kv/users.1".into(),
+                state: state.into(),
+                begun,
+                ended,
+            };
+            return KeeperStatus {
+                current: Some(g(2, "granted", 100, None)),
+                last_ended: 1,
+                changes: vec![g(1, "ended", 10, Some(20))],
+            }
+            .encode();
+        }
+        "shard-status" => {
+            return ShardStatus {
+                change: Some(ChangeStatus {
+                    source: true,
+                    op: Some(2),
+                    request: vec![0, 1],
+                    step: "copying".into(),
+                    round: 1,
+                    lo: 0,
+                    hi: None,
+                    peer: "kv/users.1".into(),
+                    delta: 2,
+                    stalled: false,
+                    closed_ms: 0,
+                    reopenings: 0,
+                    pages: 4,
+                }),
+                outcomes: vec![(vec![0, 2], None, "refused: busy".into())],
+            }
+            .encode();
+        }
+        m => panic!("no first line for {m}"),
+    }
+    w.finish()
+}
+#[test]
+fn wire_vectors() {
+    let mut first = std::collections::BTreeSet::new();
+    for line in vector_lines(include_str!("wire-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        let body = wire::unhex(p[1]).unwrap();
+        match decoded(p[0], &body) {
+            Ok(d) => assert_eq!(d, p[2], "{line}"),
+            Err(e) => assert_eq!("invalid", p[2], "{line}: {e}"),
+        }
+        // Rule 3: the first line of a message is the bytes this SDK writes.
+        if first.insert(p[0]) && p[0] != "refusal:503" {
+            assert_eq!(wire::hex(&first_bytes(p[0])), p[1], "{line}");
+        }
+    }
+    assert_eq!(
+        wire::hex(&refusal(Answer::Closed(50)).unwrap().1),
+        "00000006636c6f7365640000000000000032"
+    );
+}
+#[test]
+fn client_vectors() {
+    let names = Names::new("kv", "users");
+    for line in vector_lines(include_str!("client-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        match p[0] {
+            "admin" => {
+                let kind = match answer_error(p[1].parse().unwrap(), p[2].as_bytes()) {
+                    Error::Closed => "closed",
+                    Error::NotBuilt(_) => "not-built",
+                    Error::Busy(_) => "busy",
+                    Error::Refused(_) => "refused",
+                    Error::Forbidden => "forbidden",
+                    Error::Conflict => "conflict",
+                    Error::Invalid(_) => "invalid",
+                    Error::Storage(_) => "storage",
+                    Error::Call(_) => "call",
+                };
+                assert_eq!(kind, p[3], "{line}");
+            }
+            "kv" => {
+                use crate::kv::{self, mapped_delete, mapped_get, mapped_put};
+                let status: u16 = p[2].parse().unwrap();
+                let body = match p[3].strip_prefix("hex:") {
+                    Some(h) => wire::unhex(h).unwrap(),
+                    None => p[3].as_bytes().to_vec(),
+                };
+                let kind = |e: kv::Error| match e {
+                    kv::Error::Conflict => "conflict",
+                    kv::Error::Refused(..) => "refused",
+                    e => panic!("{e}"),
+                };
+                // A refusal is the loop's (followed or waited out), never
+                // the request's answer; anything else is the answer.
+                let got = match parse_refusal(status, &body) {
+                    Some((Answer::Moved(_), _)) => "follow",
+                    Some((Answer::Closed(_), _)) => "wait",
+                    _ => match p[1] {
+                        "get" => match mapped_get(status, &body) {
+                            Ok(Some(_)) => "served",
+                            Ok(None) => "absent",
+                            Err(e) => kind(e),
+                        },
+                        "put" => mapped_put(status, &body).map_or_else(kind, |_| "served"),
+                        "delete" => mapped_delete(status, &body).map_or_else(kind, |_| "served"),
+                        m => panic!("{m}"),
+                    },
+                };
+                assert_eq!(got, p[4], "{line}");
+            }
+            "hint" => assert_eq!(follows_hint(&names, p[1], p[2]), p[3] == "follow", "{line}"),
+            _ => panic!("bad vector {line}"),
+        }
+    }
+}
+
+#[test]
+fn a_hint_is_followed_once_without_reading_the_map() {
+    let names = Names::new("kv", "users");
+    let mut io = Fake {
+        maps: [one_entry(&names, 0, 1)].into(),
+        ..Fake::default()
+    };
+    // Off the setup family: shard 7 gave the range to shard 9 and says so.
+    let (r, called) = run(
+        Route::Shape(8),
+        &mut io,
+        u64::MAX,
+        vec![
+            (
+                "kv/users.7",
+                Reply::Refused(Answer::Moved(4), Some("kv/users.9".into())),
+            ),
+            ("kv/users.9", Reply::Served(5)),
+        ],
+    );
+    assert_eq!(r.unwrap(), 5);
+    assert_eq!(called, ["kv/users.7", "kv/users.9"], "two calls, not three");
+    assert_eq!((io.lookups, io.entries), (0, 0));
+}
+
+#[test]
+fn a_hint_is_advice_and_never_loops() {
+    let names = Names::new("kv", "users");
+    let mut io = Fake {
+        maps: [one_entry(&names, 0, 1)].into(),
+        ..Fake::default()
+    };
+    // The named shard refuses too, naming the first one back: the caller
+    // reads the map, as without a hint, and never goes back and forth.
+    let (r, called) = run(
+        Route::Shape(8),
+        &mut io,
+        u64::MAX,
+        vec![
+            (
+                "kv/users.7",
+                Reply::Refused(Answer::Moved(4), Some("kv/users.9".into())),
+            ),
+            (
+                "kv/users.9",
+                Reply::Refused(Answer::Moved(4), Some("kv/users.7".into())),
+            ),
+            ("kv/users.0", Reply::Served(6)),
+        ],
+    );
+    assert_eq!(r.unwrap(), 6);
+    assert_eq!(called, ["kv/users.7", "kv/users.9", "kv/users.0"]);
+    assert_eq!(io.lookups, 1);
+}
+
+#[test]
+fn a_hint_outside_the_map_is_ignored() {
+    let names = Names::new("kv", "users");
+    for hint in ["other/users.3", "kv/users.7", "kv/users", "kv/people.1"] {
+        let mut io = Fake {
+            maps: [one_entry(&names, 0, 1)].into(),
+            ..Fake::default()
+        };
+        let (r, called) = run(
+            Route::Shape(8),
+            &mut io,
+            u64::MAX,
+            vec![
+                (
+                    "kv/users.7",
+                    Reply::Refused(Answer::Moved(4), Some(hint.into())),
+                ),
+                ("kv/users.0", Reply::Served(7)),
+            ],
+        );
+        assert_eq!(r.unwrap(), 7, "{hint}");
+        assert_eq!(called, ["kv/users.7", "kv/users.0"], "{hint}");
+        assert_eq!(io.lookups, 1, "{hint}");
+    }
 }

@@ -316,9 +316,11 @@ fn wire_rejects_malformed_batches_and_replies() {
     for n in 0..b.len() {
         assert!(decode_batch(&b[..n]).is_err());
     }
-    let mut bad = b.clone();
-    bad.push(0);
-    assert!(decode_batch(&bad).is_err());
+    // A later version's field after the batch is ignored (wire-vectors.txt,
+    // rule 1); the batch is the same.
+    let mut longer = b.clone();
+    longer.push(0);
+    assert_eq!(decode_batch(&longer).unwrap(), decode_batch(&b).unwrap());
     let mut w = Writer::default();
     w.u64(2).bytes(b"z").u64(1).u64(1).bytes(b"a").u64(1).u64(1);
     assert!(decode_batch(&w.finish()).is_err());
@@ -471,4 +473,283 @@ fn rollback_and_repeated_request_model() {
             assert!(nodes.iter().all(|n| n.live.stats.gaps == 0));
         }
     }
+}
+
+fn render_total(t: &Total) -> String {
+    format!("{},{}", t.count, t.sum)
+}
+fn render_rows(rows: &BTreeMap<String, Total>) -> String {
+    rows.iter()
+        .map(|(s, t)| format!("{s},{}", render_total(t)))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+/// What this SDK's decoder of `message` reads from `body`, as
+/// wire-vectors.txt writes it.
+fn decoded(message: &str, body: &[u8]) -> Result<String, Error> {
+    let (name, arg) = message.split_once(':').unwrap_or((message, ""));
+    Ok(match name {
+        "add" => decode_add(body)?
+            .iter()
+            .map(|(s, v)| format!("{s}={v}"))
+            .collect::<Vec<_>>()
+            .join(";"),
+        "setup" => decode_setup(body)?.to_string(),
+        "read" => decode_read(body)?.join(";"),
+        "list" => {
+            let (prefix, after, n) = decode_list(body)?;
+            format!("{prefix},{after},{n}")
+        }
+        // A stats request has no fields: any body is a later version's.
+        "stats" => "ok".into(),
+        "batch" => render_rows(&decode_batch(body)?),
+        "apply" => decode_apply(body)?
+            .iter()
+            .map(|(seq, b)| Ok(format!("{seq}:{}", render_rows(&decode_batch(b)?))))
+            .collect::<Result<Vec<_>, Error>>()?
+            .join(";"),
+        "ack" => {
+            let a = decode_ack(body)?;
+            format!("{},{}", a.have, a.durable)
+        }
+        "read-reply" => decode_read_reply(body, arg.parse().unwrap())?
+            .iter()
+            .map(|t| t.as_ref().map_or("-".into(), render_total))
+            .collect::<Vec<_>>()
+            .join(";"),
+        "list-reply" => {
+            let (rows, more) = decode_list_reply(body, arg.parse().unwrap())?;
+            std::iter::once(u8::from(more).to_string())
+                .chain(rows.iter().map(|(s, t)| format!("{s},{}", render_total(t))))
+                .collect::<Vec<_>>()
+                .join(";")
+        }
+        "stats-reply" => {
+            let s = Stats::decode(body)?;
+            [
+                s.children,
+                s.batches_applied,
+                s.repeats_skipped,
+                s.gaps,
+                s.batches_missed,
+                s.saturations,
+                s.unconfirmed,
+                s.series,
+                s.wanted,
+                s.reached,
+            ]
+            .map(|v| v.to_string())
+            .join(",")
+        }
+        _ => panic!("unknown message {message}"),
+    })
+}
+/// The bytes this SDK writes for what `decoded` describes: each message's
+/// first line in wire-vectors.txt, which every v1 SDK writes (the 0.15 SDKs
+/// included).
+fn encoded(message: &str, decoded: &str) -> Vec<u8> {
+    let mut w = Writer::default();
+    let total = |s: &str| {
+        let (c, v) = s.split_once(',').unwrap();
+        Total {
+            count: c.parse().unwrap(),
+            sum: v.parse().unwrap(),
+        }
+    };
+    let rows = |s: &str| -> BTreeMap<String, Total> {
+        s.split(';')
+            .map(|r| {
+                let (name, t) = r.split_once(',').unwrap();
+                (name.to_owned(), total(t))
+            })
+            .collect()
+    };
+    match message.split(':').next().unwrap() {
+        // The client's encoders, as `add_inner`, `setup`, `read` and `list`
+        // write them.
+        "add" => {
+            let amounts: Vec<_> = decoded
+                .split(';')
+                .map(|a| a.split_once('=').unwrap())
+                .collect();
+            w.u64(amounts.len() as u64);
+            for (s, v) in amounts {
+                w.bytes(s.as_bytes()).u64(v.parse::<i64>().unwrap() as u64);
+            }
+        }
+        "setup" => {
+            w.u64(decoded.parse().unwrap());
+        }
+        "read" => {
+            let names: Vec<_> = decoded.split(';').collect();
+            w.u64(names.len() as u64);
+            for s in names {
+                w.bytes(s.as_bytes());
+            }
+        }
+        "list" => {
+            let p: Vec<_> = decoded.split(',').collect();
+            w.bytes(p[0].as_bytes())
+                .bytes(p[1].as_bytes())
+                .u64(p[2].parse().unwrap());
+        }
+        "stats" => {}
+        "batch" => return encode_batch(&rows(decoded)),
+        "apply" => {
+            return encode_apply(
+                &decoded
+                    .split(';')
+                    .map(|b| {
+                        let (seq, b) = b.split_once(':').unwrap();
+                        (seq.parse().unwrap(), encode_batch(&rows(b)))
+                    })
+                    .collect(),
+            );
+        }
+        "ack" => {
+            let (h, d) = decoded.split_once(',').unwrap();
+            w.u64(h.parse().unwrap()).u64(d.parse().unwrap());
+        }
+        "read-reply" => {
+            for t in decoded.split(';') {
+                if t == "-" {
+                    w.u64(0);
+                } else {
+                    w.u64(1);
+                    put_total(&mut w, total(t));
+                }
+            }
+        }
+        "list-reply" => {
+            let mut parts = decoded.split(';');
+            w.u64(parts.next().unwrap().parse().unwrap());
+            let rows: Vec<_> = parts.collect();
+            w.u64(rows.len() as u64);
+            for r in rows {
+                let (name, t) = r.split_once(',').unwrap();
+                w.bytes(name.as_bytes());
+                put_total(&mut w, total(t));
+            }
+        }
+        "stats-reply" => {
+            let v: Vec<u64> = decoded.split(',').map(|n| n.parse().unwrap()).collect();
+            return Stats {
+                children: v[0],
+                batches_applied: v[1],
+                repeats_skipped: v[2],
+                gaps: v[3],
+                batches_missed: v[4],
+                saturations: v[5],
+                unconfirmed: v[6],
+                series: v[7],
+                wanted: v[8],
+                reached: v[9],
+            }
+            .encode();
+        }
+        m => panic!("unknown message {m}"),
+    }
+    w.finish()
+}
+#[test]
+fn wire_vectors() {
+    let mut first = std::collections::BTreeSet::new();
+    for line in lines(include_str!("wire-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        let body = wire::unhex(p[1]).unwrap();
+        match decoded(p[0], &body) {
+            Ok(d) => assert_eq!(d, p[2], "{line}"),
+            Err(e) => assert_eq!("invalid", p[2], "{line}: {e}"),
+        }
+        // Rule 3: the first line of a message is the bytes this SDK writes.
+        if first.insert(p[0].split(':').next().unwrap()) {
+            assert_eq!(wire::hex(&encoded(p[0], p[2])), p[1], "{line}");
+        }
+    }
+}
+#[test]
+fn client_vectors() {
+    let c = Config::new();
+    let address = c.leaf("tree", 0);
+    let mut nexts = 0;
+    for line in lines(include_str!("client-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        match p[0] {
+            "error" => {
+                let r = if let Some(status) = p[1].strip_prefix("status:") {
+                    // `+unknown`: the host's `x-wasmkeep-outcome: unknown`.
+                    let (status, unknown) = match status.strip_suffix("+unknown") {
+                        Some(s) => (s, true),
+                        None => (status, false),
+                    };
+                    Ok((status.parse().unwrap(), unknown, b"text".to_vec()))
+                } else {
+                    // The text `wire::call` gives for each `actors.call` error.
+                    Err(match p[1].strip_prefix("call:").unwrap() {
+                        "timeout" => format!("call to {address} timed out"),
+                        "invalid-address" => format!("invalid address {address}: bad"),
+                        "reentrant" => format!(
+                            "call to {address} would re-enter an actor already in this call chain"
+                        ),
+                        "too-large" => format!("call to {address}: body too large"),
+                        f => format!(
+                            "call to {address} failed: {}",
+                            f.strip_prefix("failed:").unwrap()
+                        ),
+                    })
+                };
+                let (result, retry) = outcome(&address, r);
+                let kind = match result {
+                    Ok(_) => "ok",
+                    Err(Error::Invalid(_)) => "invalid",
+                    Err(Error::Forbidden) => "forbidden",
+                    Err(Error::Conflict) => "conflict",
+                    Err(Error::Full) => "full",
+                    Err(Error::Call(_)) => "call",
+                    Err(e) => panic!("{e}"),
+                };
+                assert_eq!(kind, p[2], "{line}");
+                assert_eq!(if retry { "next" } else { "-" }, p[3], "{line}");
+            }
+            "next" => {
+                let route = if let Some(n) = p[1].strip_prefix("leaves:") {
+                    Route::Leaves(n.parse().unwrap())
+                } else {
+                    let los: Vec<(u64, usize)> = p[1]
+                        .strip_prefix("map:")
+                        .unwrap()
+                        .split(';')
+                        .map(|e| {
+                            let (lo, leaf) = e.split_once(':').unwrap();
+                            (u64::from_str_radix(lo, 16).unwrap(), leaf.parse().unwrap())
+                        })
+                        .collect();
+                    Route::Snapshot(Map {
+                        version: 1,
+                        entries: los
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (lo, leaf))| directory::Entry {
+                                lo: *lo,
+                                hi: los.get(i + 1).map(|e| e.0),
+                                target: c.leaf("tree", *leaf),
+                                version: 1,
+                                meta: vec![],
+                            })
+                            .collect(),
+                    })
+                };
+                let client = Client::new("tree").route(route);
+                let point = u64::from_str_radix(p[2], 16).unwrap();
+                let (first, next_point) = client.leaf_at(point).unwrap();
+                assert_eq!(first, c.leaf("tree", p[3].parse().unwrap()), "{line}");
+                let next = client.next_leaf(point, &first, next_point).unwrap();
+                let want = (p[4] != "-").then(|| c.leaf("tree", p[4].parse().unwrap()));
+                assert_eq!(next, want, "{line}");
+                nexts += 1;
+            }
+            _ => panic!("bad vector {line}"),
+        }
+    }
+    assert!(nexts > 0);
 }

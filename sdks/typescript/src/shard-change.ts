@@ -337,9 +337,15 @@ function start(env: Env, body: Uint8Array): Reply {
     env.setAlarm(now);
     return { status: 200, body: new Writer().bytes(r.request).finish() };
 }
-function cancel(env: Env, body: Uint8Array): Reply {
+/** `cancel`'s request: the change's `op` (0 before the grant) and the request
+ * id `start` answered (empty: none). */
+export function decodeCancel(body: Uint8Array): [bigint, Uint8Array] {
     const rd = new Reader(body), op = num(rd), request = bytes(rd);
     end(rd);
+    return [op, request];
+}
+function cancel(env: Env, body: Uint8Array): Reply {
+    const [op, request] = decodeCancel(body);
     const now = env.nowMs(), r = loadChange(env);
     if (!r)
         return textReply(409, 'no change in progress');

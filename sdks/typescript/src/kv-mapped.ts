@@ -2,9 +2,9 @@
 import type { ActorDefinition, ActorRequest, ActorResponse } from './index';
 import { Reader, Writer, toBytes, MAX_KEY_LEN, header } from './wire';
 import { point } from './directory-state';
-import { PREFIX, defaultConfig, parseRole, refusal, sat, num, bytes, end, corrupt, ShardError, type Config, type Row, type Bounds, type Reply } from './shard-state';
+import { PREFIX, HINT_HEADER, defaultConfig, parseRole, sat, num, bytes, end, corrupt, ShardError, type Config, type Row, type Bounds, type Reply } from './shard-state';
 import { host, hostDir } from './shard';
-import { initWith as shardInit, admitIn, servingIn, deltaNeeded, recordDelta, wakeIfLost, transaction, int, blob, pointOf, pt, optPt, textReply, errorReply, type Db, type Env, type Store, type Dir, type Value } from './shard-node';
+import { initWith as shardInit, admitIn, refuseIn, servingIn, deltaNeeded, recordDelta, wakeIfLost, transaction, int, blob, pointOf, pt, optPt, textReply, errorReply, type Db, type Env, type Store, type Dir, type Value } from './shard-node';
 import { drive, serveWith } from './shard-change';
 import { serveKeeperWith } from './shard-keeper';
 import { ensure, fromPlain } from './schema';
@@ -100,10 +100,13 @@ function write(db: Db, key: Uint8Array, expect: MapExpect, durable: boolean, now
         return [version, current !== undefined];
     });
 }
-export function keyRequest(env: Env, key: Uint8Array, op: KeyOp): Reply {
+export function keyRequest(env: Env, key: Uint8Array, op: KeyOp): Reply { return keyRequestWith(env, key, op, false); }
+/** `keyRequest` for a caller that reads the hint of a `409 moved` (`hint`:
+ * the request carried `HINT_HEADER`). */
+export function keyRequestWith(env: Env, key: Uint8Array, op: KeyOp, hint: boolean): Reply {
     if (key.length > MAX_KEY_LEN)
         return textReply(400, 'key too long');
-    const refused = refusal(admitIn(env, point(key)));
+    const p = point(key), refused = refuseIn(env, admitIn(env, p), p, hint);
     if (refused)
         return refused;
     const now = env.nowMs();
@@ -207,11 +210,11 @@ function requestWith(env: Env, dir: Dir, req: ActorRequest, config: Config, allo
                     expect = { version: n };
                 }
             }
-            const durable = header(req.headers, DURABLE) !== '0';
+            const durable = header(req.headers, DURABLE) !== '0', hint = header(req.headers, HINT_HEADER) === '1';
             if (req.method === 'GET')
-                return keyRequest(env, key, { kind: 'get' });
+                return keyRequestWith(env, key, { kind: 'get' }, hint);
             if (req.method === 'DELETE')
-                return keyRequest(env, key, { kind: 'delete', expect, durable });
+                return keyRequestWith(env, key, { kind: 'delete', expect, durable }, hint);
             if (req.method !== 'PUT')
                 return textReply(405, 'use GET, PUT or DELETE');
             const value = req.bytes(16 * 1024 * 1024);
@@ -221,7 +224,7 @@ function requestWith(env: Env, dir: Dir, req: ActorRequest, config: Config, allo
             const rawTtl = header(req.headers, TTL), ttlMs = rawTtl === undefined ? undefined : parseInteger(rawTtl);
             if (rawTtl !== undefined && ttlMs === undefined)
                 return textReply(400, 'bad ttl header');
-            return keyRequest(env, key, { kind: 'put', value, options: { expect, durable, ttlMs } });
+            return keyRequestWith(env, key, { kind: 'put', value, options: { expect, durable, ttlMs } }, hint);
         }
         if (rest.startsWith('kv/list') && req.method === 'GET') {
             // The wire query contains only hex and decimal; no URL API needed in QuickJS.
@@ -258,6 +261,6 @@ export function defineMapped(options: MappedOptions = {}): ActorDefinition {
     const config = { ...defaultConfig, ...options.config };
     return { init: () => initWith(host), alarm: () => onAlarmWith(host, config), fetch: req => handleWith(host, hostDir, req, config, options.allow) };
 }
-export const mapped = { init: () => initWith(host), onAlarm: () => onAlarmWith(host, defaultConfig), handle: (req: ActorRequest) => handleWith(host, hostDir, req), initWith, onAlarmWith, handleWith, keyRequest, listRequest };
+export const mapped = { init: () => initWith(host), onAlarm: () => onAlarmWith(host, defaultConfig), handle: (req: ActorRequest) => handleWith(host, hostDir, req), initWith, onAlarmWith, handleWith, keyRequest, keyRequestWith, listRequest };
 function unhex(s: string): Uint8Array | undefined { if (s.length % 2 || /[^0-9a-fA-F]/.test(s))
     return; return Uint8Array.from(s.match(/../g) ?? [], b => parseInt(b, 16)); }

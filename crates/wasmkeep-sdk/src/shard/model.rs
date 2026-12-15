@@ -1120,7 +1120,10 @@ fn a_clean_split_then_merges_back_on_either_side() {
     // Shard 1 owns nothing now and refuses everything with `moved`.
     let key = b"key1";
     let a = mapped::key_request(&mut r.w.ctx(&shard(1), true), key, KeyOp::Get).unwrap();
-    assert!(matches!(parse_refusal(a.0, &a.1), Some(Answer::Moved(_))));
+    assert!(matches!(
+        parse_refusal(a.0, &a.1),
+        Some((Answer::Moved(_), _))
+    ));
     // A new split uses shard 2, never 1 again; then 0 gives everything to 2.
     split_half(&mut r);
     assert!(r.go(5_000, 2));
@@ -1848,4 +1851,89 @@ fn a_retried_drop_is_answered_only_once_the_end_is_in_the_bucket() {
     assert!(r.w.change_row(&t).is_none(), "the restored target holds it");
     r.finish("a retried drop");
     assert_eq!(r.w.map().entries.len(), 1);
+}
+
+#[test]
+fn a_source_names_the_target_only_when_asked_and_only_past_the_commit() {
+    let mut r = Run::new(7, small());
+    r.w.faults(false);
+    split_half(&mut r);
+    let moving = (0u64..)
+        .map(|i| format!("key{i}").into_bytes())
+        .find(|k| directory::point(k) >= HALF)
+        .unwrap();
+    let staying = (0u64..)
+        .map(|i| format!("key{i}").into_bytes())
+        .find(|k| directory::point(k) < HALF)
+        .unwrap();
+    let moved = Answer::Moved(9);
+    let plain = refusal(moved).unwrap();
+    let mut seen = false;
+    let mut steps = Vec::new();
+    for _ in 0..10_000 {
+        let Some(row) = r.w.change_row(&shard(0)) else {
+            break;
+        };
+        let p = directory::point(&moving);
+        let hinted = node::refuse_in(&mut r.w.ctx(&shard(0), true), moved, p, true)
+            .unwrap()
+            .unwrap();
+        if matches!(
+            row.step,
+            change::Step::Committed | change::Step::Cleaning | change::Step::Finishing
+        ) {
+            // Past the directory's change: the hint names the target.
+            assert_eq!(
+                parse_refusal(hinted.0, &hinted.1),
+                Some((moved, Some(shard(1))))
+            );
+            seen = true;
+        } else {
+            assert_eq!(hinted, plain, "before the commit: no hint");
+        }
+        // Not asked, or a point the change does not move: the 0.15 bytes.
+        let asked_not = node::refuse_in(&mut r.w.ctx(&shard(0), true), moved, p, false).unwrap();
+        assert_eq!(asked_not, Some(plain.clone()));
+        let elsewhere = node::refuse_in(
+            &mut r.w.ctx(&shard(0), true),
+            moved,
+            directory::point(&staying),
+            true,
+        )
+        .unwrap();
+        assert_eq!(elsewhere, Some(plain.clone()));
+        // Never a hint in a `closed`.
+        let closed =
+            node::refuse_in(&mut r.w.ctx(&shard(0), true), Answer::Closed(50), p, true).unwrap();
+        assert_eq!(closed, refusal(Answer::Closed(50)));
+        // A real request: until the source has cleaned the range, it is
+        // `closed` there (no hint); a `moved` from it names the target while
+        // its row knows it.
+        let real =
+            mapped::key_request_with(&mut r.w.ctx(&shard(0), true), &moving, KeyOp::Get, true)
+                .unwrap();
+        match parse_refusal(real.0, &real.1) {
+            Some((Answer::Moved(_), hint)) => {
+                steps.push(format!("{} moved", row.step.as_str()));
+                assert_eq!(hint, Some(shard(1)), "{:?}", row.step);
+            }
+            Some((Answer::Closed(_), None)) => steps.push(format!("{} closed", row.step.as_str())),
+            None => steps.push(format!("{} served", row.step.as_str())),
+            other => panic!("{other:?}"),
+        }
+        let (t, name) = r.w.next_alarm().unwrap();
+        r.w.now.set(r.w.now.get().max(t));
+        r.w.fire(&name);
+    }
+    assert!(seen, "the change was never seen past its commit");
+    // While it cleans, the source still holds the range `closed`: a `moved`
+    // from it (with the hint) comes only once the range is gone and before
+    // its change row is (`finishing`, between the alarm's steps only when
+    // the flush or the last calls wait).
+    steps.dedup();
+    assert!(steps.contains(&"cleaning closed".to_owned()), "{steps:?}");
+    // The change has ended: the source's rows no longer know the target.
+    let after =
+        mapped::key_request_with(&mut r.w.ctx(&shard(0), true), &moving, KeyOp::Get, true).unwrap();
+    assert_eq!(parse_refusal(after.0, &after.1).map(|a| a.1), Some(None));
 }

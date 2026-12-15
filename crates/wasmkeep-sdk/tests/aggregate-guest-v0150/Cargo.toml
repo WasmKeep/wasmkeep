@@ -1,0 +1,16 @@
+# The aggregate test app built from the published 0.15.0 SDK: the nodes or the
+# caller of an older release, for the pattern wire's cross-version test
+# (crates/wasmkeep-server/tests/aggregate.rs). Same source as aggregate-guest:
+# a change there must still build against 0.15.0 (or give this crate a copy
+# of the source as it was). `cargo update` keeps the pinned SDK.
+[package]
+name = "aggregate-guest-v0150"
+version = "0.0.0"
+edition = "2024"
+publish = false
+[workspace]
+[lib]
+path = "../aggregate-guest/src/lib.rs"
+crate-type = ["cdylib"]
+[dependencies]
+wasmkeep-sdk = { version = "=0.15.0", features = ["fault-injection"] }

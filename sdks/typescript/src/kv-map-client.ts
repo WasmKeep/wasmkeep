@@ -1,9 +1,9 @@
 /** The key-value API on an explicitly reshardable map. */
 import { call } from './call';
 import { actors, CallError } from './actors';
-import { Reader, Writer, toBytes, toU64, toU32, hex, lossy, MAX_KEY_LEN, decodeKeys, mergePages } from './wire';
+import { Reader, Writer, toBytes, toU64, toU32, hex, lossy, MAX_KEY_LEN, mergePages } from './wire';
 import { point } from './directory-state';
-import { Names, PREFIX, RETRY_FOR_MS, ShardError, parseRefusal, coversOnce, num, bytes, getHi, end, type Route, type Bounds } from './shard-state';
+import { Names, PREFIX, RETRY_FOR_MS, ShardError, HINT_HEADER, parseRefusal, coversOnce, num, bytes, getHi, end, type Route, type Bounds } from './shard-state';
 import { routed, liveIo, targetOf, type Snapshot } from './shard-client';
 import { KvError } from './kv';
 /** Exact u64 versions and expiry times, including values above 2^53. */
@@ -45,13 +45,26 @@ export function decodeListing(body: Uint8Array): [
         const lo = num(r);
         ranges.push([lo, getHi(r, lo)]);
     }
-    const keys = decodeKeys(bytes(r));
+    // The keys, a nested body: bytes after them are ignored too.
+    const k = new Reader(bytes(r)), count = num(k), keys: Uint8Array[] = [];
+    for (let i = 0n; i < count; i++)
+        keys.push(bytes(k));
+    end(k);
     end(r);
-    if (!keys)
-        throw new ShardError('invalid');
     return [ranges, keys];
 }
 const refused = (status: number, body: Uint8Array): never => { throw new KvError('refused', lossy(body), status); };
+/** A mapped shard's answer to a get that is not a refusal: the entry, none
+ * (`404`), or the request's error. */
+export function mappedGet(s: number, b: Uint8Array): MapEntry | undefined { return s === 200 ? decodeReply(() => decodeMapEntry(b)) : s === 404 ? undefined : refused(s, b); }
+/** A mapped shard's answer to a put that is not a refusal: the new version. */
+export function mappedPut(s: number, b: Uint8Array): bigint { if (s === 409)
+    throw new KvError('conflict'); if (s !== 200)
+    refused(s, b); return decodeReply(() => num(new Reader(b))); }
+/** A mapped shard's answer to a delete that is not a refusal: whether the key was there. */
+export function mappedDelete(s: number, b: Uint8Array): boolean { if (s === 409)
+    throw new KvError('conflict'); if (s !== 200)
+    refused(s, b); return decodeReply(() => num(new Reader(b))) === 1n; }
 function convert(e: unknown): never { if (e instanceof ShardError)
     throw new KvError(e.kind === 'closed' ? 'closed' : e.kind === 'storage' ? 'storage' : 'call', e.message); throw e; }
 function decodeReply<T>(f: () => T): T {
@@ -82,7 +95,8 @@ export class MapClient {
             throw new KvError('key-too-long');
         try {
             return routed<T>(this.names, this.routing, this.snapshot, point(k), this.retryMs, liveIo(this.names), target => {
-                const r = call(target, method, `${PREFIX}kv/k/${hex(k)}`, headers, body);
+                // This client reads the hint of a `409 moved` (ADR 0049).
+                const r = call(target, method, `${PREFIX}kv/k/${hex(k)}`, [...headers, [HINT_HEADER, '1']], body);
                 if ('error' in r)
                     throw new KvError('call', r.error);
                 const a = parseRefusal(r.reply.status, r.reply.body);
@@ -93,7 +107,7 @@ export class MapClient {
             return convert(e);
         }
     }
-    get(key: string | Uint8Array): MapEntry | undefined { return this.send(key, 'GET', [], new Uint8Array(), (s, b) => s === 200 ? decodeMapEntry(b) : s === 404 ? undefined : refused(s, b)); }
+    get(key: string | Uint8Array): MapEntry | undefined { return this.send(key, 'GET', [], new Uint8Array(), mappedGet); }
     put(key: string | Uint8Array, value: string | Uint8Array): bigint { return this.putWith(key, value); }
     compareAndSet(key: string | Uint8Array, expected: bigint | number | undefined, value: string | Uint8Array): bigint { return this.putWith(key, value, { expect: expected === undefined ? 'absent' : { version: expected } }); }
     putWith(key: string | Uint8Array, value: string | Uint8Array, options: MapPutOptions = {}): bigint {
@@ -103,16 +117,12 @@ export class MapClient {
         ][] = [[EXPECT, encodeMapExpect(options.expect ?? 'any')], [DURABLE, options.durable === false ? '0' : '1']];
         if (options.ttlMs !== undefined)
             headers.push([TTL, toU64(options.ttlMs).toString()]);
-        return this.send(key, 'PUT', headers, toBytes(value), (s, b) => { if (s === 409)
-            throw new KvError('conflict'); if (s !== 200)
-            refused(s, b); return num(new Reader(b)); });
+        return this.send(key, 'PUT', headers, toBytes(value), mappedPut);
     }
     delete(key: string | Uint8Array): boolean { return this.deleteWith(key, 'any'); }
     deleteIf(key: string | Uint8Array, version: bigint | number): boolean { return this.deleteWith(key, { version }); }
     private deleteWith(key: string | Uint8Array, expect: MapExpect): boolean {
-        return this.send(key, 'DELETE', [[EXPECT, encodeMapExpect(expect)]], new Uint8Array(), (s, b) => { if (s === 409)
-            throw new KvError('conflict'); if (s !== 200)
-            refused(s, b); return num(new Reader(b)) === 1n; });
+        return this.send(key, 'DELETE', [[EXPECT, encodeMapExpect(expect)]], new Uint8Array(), mappedDelete);
     }
     /** Accepted only when the responding shards' served ranges cover the
      * whole map exactly once. This is not a cross-shard snapshot. */

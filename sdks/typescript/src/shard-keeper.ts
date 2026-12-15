@@ -1,7 +1,7 @@
 /** The keeper owns the directory map and serializes changes. */
 import { Reader, Writer, toBytes } from './wire';
 import { DirectoryError, MAX_ENTRIES, type Change, type Map } from './directory-state';
-import { Names, ShardError, checkShape, corrupt, invalid, decodeAsk, encodeKeeperStatus, end, eq, num, bytes, text, one, u64s, parseRole, type Ask, type Reply, type Granted } from './shard-state';
+import { Names, ShardError, checkShape, corrupt, invalid, decodeAsk, encodeAsk, encodeKeeperStatus, end, eq, num, bytes, text, one, u64s, parseRole, type Ask, type Reply, type Granted } from './shard-state';
 import { int, str, blob, transaction, flushed, textReply, errorReply, type Db, type Env, type Dir, type Value } from './shard-node';
 import { ensure, fromPlain } from './schema';
 import { SHARD_KEEPER } from './forms';
@@ -48,9 +48,14 @@ function decodeChange(b: Uint8Array): Change {
     const r = new Reader(b), kind = num(r), lo = num(r), x = num(r), target = text(r), expect = num(r), op = text(r);
     return kind === 0n ? { kind: 'split', lo, at: x, target, expect, op, meta: new Uint8Array() } : { kind: 'merge', lo, keep: x === 1n ? 'right' : 'left', expect, op };
 }
-function setup(env: Env, dir: Dir, names: Names, body: Uint8Array): Reply {
+/** `setup`'s request: the shard count and the directory's class. */
+export function decodeKeeperSetup(body: Uint8Array): [bigint, string] {
     const r = new Reader(body), n = num(r), cls = text(r);
     end(r);
+    return [n, cls];
+}
+function setup(env: Env, dir: Dir, names: Names, body: Uint8Array): Reply {
+    const [n, cls] = decodeKeeperSetup(body);
     checkShape(n);
     names = names.withDirectoryClass(cls);
     names.validate();
@@ -103,7 +108,9 @@ function begin(env: Env, dir: Dir, names: Names, caller: string, body: Uint8Arra
     const r = new Reader(body), requestBytes = bytes(r);
     if (requestBytes.length !== 8)
         invalid();
-    const request = num(new Reader(requestBytes)), args = body.slice(4 + requestBytes.length), ask = decodeAsk(r);
+    // The arguments a repeated request must match are the ask's own bytes: a
+    // later version's fields after it are ignored here too.
+    const request = num(new Reader(requestBytes)), ask = decodeAsk(r), args = encodeAsk(ask).finish();
     end(r);
     if (names.shardNumber(caller) === undefined)
         throw new ShardError('forbidden');

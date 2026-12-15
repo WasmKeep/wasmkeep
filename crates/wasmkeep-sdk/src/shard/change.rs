@@ -486,9 +486,11 @@ fn num(r: &mut Reader<'_>) -> Result<u64, Error> {
 fn bytes(r: &mut Reader<'_>) -> Result<Vec<u8>, Error> {
     r.bytes().map(<[u8]>::to_vec).ok_or_else(invalid)
 }
-fn end(r: &Reader<'_>) -> Result<(), Error> {
-    if r.is_empty() { Ok(()) } else { Err(invalid()) }
-}
+/// The end of the fields a `v1` decoder knows. The bytes after them are a
+/// later version's optional fields and are ignored (ADR 0049, section 10):
+/// never read as items or as other fields. A body cut short has already
+/// failed in the field it ended in.
+pub(crate) fn end(_: &Reader<'_>) {}
 /// What a change asks: the entry `[lo, hi)` and the kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ask {
@@ -596,7 +598,7 @@ impl Page {
         for _ in 0..n {
             absent.push(bytes(&mut r)?);
         }
-        end(&r)?;
+        end(&r);
         Ok(Self {
             op,
             lo,
@@ -650,7 +652,7 @@ impl Progress {
             last_id: bytes(&mut r)?,
             sealed: num(&mut r)?,
         };
-        end(&r)?;
+        end(&r);
         Ok(p)
     }
 }
@@ -808,7 +810,7 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
             let op = num(&mut r)?;
             let target = String::from_utf8(bytes(&mut r)?).map_err(|_| invalid())?;
             let _expect = num(&mut r)?;
-            end(&r)?;
+            end(&r);
             row.op = Some(op);
             row.peer = Some(target);
             row.started = now;
@@ -1126,7 +1128,7 @@ fn commit<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Er
         Ok((200, body)) => {
             let mut r = Reader::new(&body);
             row.version = Some(num(&mut r)?);
-            end(&r)?;
+            end(&r);
             row.step = Step::Committed;
             succeeded(row);
             save(env, row)?;
@@ -1339,7 +1341,7 @@ impl ShardStatus {
         for _ in 0..n.min(OUTCOMES) {
             outcomes.push((bytes(&mut r)?, opt(num(&mut r)?), s(&mut r)?));
         }
-        end(&r)?;
+        end(&r);
         Ok(Self { change, outcomes })
     }
 }
@@ -1373,12 +1375,21 @@ pub(crate) fn serve<E: Env, S: Store>(
 fn text_answer(status: u16, s: &str) -> Result<(u16, Vec<u8>), Error> {
     Ok((status, format!("{s}\n").into_bytes()))
 }
+/// `cancel`'s request: the change's `op` (0 before the grant) and the
+/// request id `start` answered (empty: none).
+pub(crate) fn decode_cancel(body: &[u8]) -> Result<(u64, Vec<u8>), Error> {
+    let mut r = Reader::new(body);
+    let op = num(&mut r)?;
+    let request = bytes(&mut r)?;
+    end(&r);
+    Ok((op, request))
+}
 /// P1: records the change asked for, with a request id, flushes it, and sets
 /// the alarm. Answers the request id.
 fn start<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     let mut r = Reader::new(body);
     let ask = Ask::decode(&mut r)?;
-    end(&r)?;
+    end(&r);
     names_of(env)?;
     if let Some(row) = load(env)? {
         return text_answer(
@@ -1429,10 +1440,7 @@ fn start<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
 /// `cancel` names the change: its `op` (0 before the grant) or the request
 /// `start` answered, so a cancel that runs late never cancels the next one.
 fn cancel<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
-    let mut r = Reader::new(body);
-    let op = num(&mut r)?;
-    let request = bytes(&mut r)?;
-    end(&r)?;
+    let (op, request) = decode_cancel(body)?;
     let now = env.now_ms();
     let Some(mut row) = load(env)? else {
         return text_answer(409, "no change in progress");
@@ -1642,7 +1650,7 @@ fn target_row<E: Env>(
 fn one(body: &[u8], n: usize) -> Result<Vec<u64>, Error> {
     let mut r = Reader::new(body);
     let v = (0..n).map(|_| num(&mut r)).collect::<Result<Vec<_>, _>>()?;
-    end(&r)?;
+    end(&r);
     Ok(v)
 }
 fn target_progress<E: Env>(

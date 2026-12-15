@@ -52,9 +52,8 @@ fn decode_data(data: &[u8]) -> Result<(Vec<u8>, u64, Option<u64>), crate::shard:
     let version = r.u64().ok_or_else(bad)?;
     let expires = r.u64().ok_or_else(bad)?;
     let value = r.bytes().ok_or_else(bad)?.to_vec();
-    if !r.is_empty() {
-        return Err(bad());
-    }
+    // A row travels in a page: a later version's fields after it are
+    // ignored (ADR 0049, section 10).
     Ok((value, version, (expires != 0).then_some(expires)))
 }
 fn row_of(r: &[Value], point: u64, key: Vec<u8>) -> Result<Row, crate::shard::Error> {
@@ -373,9 +372,21 @@ pub mod mapped {
         key: &[u8],
         op: KeyOp,
     ) -> Result<(u16, Vec<u8>), Error> {
+        key_request_with(env, key, op, false)
+    }
+    /// [`key_request`] for a caller that reads the hint of a `409 moved`
+    /// (`hint`: the request carried
+    /// [`HINT_HEADER`](crate::shard::HINT_HEADER)).
+    pub fn key_request_with<E: Env>(
+        env: &mut E,
+        key: &[u8],
+        op: KeyOp,
+        hint: bool,
+    ) -> Result<(u16, Vec<u8>), Error> {
         check_key(key)?;
-        let answer = node::admit_in(env, directory::point(key)).map_err(store_error)?;
-        if let Some(refusal) = node::refuse(answer) {
+        let point = directory::point(key);
+        let answer = node::admit_in(env, point).map_err(store_error)?;
+        if let Some(refusal) = node::refuse_in(env, answer, point, hint).map_err(store_error)? {
             return Ok(refusal);
         }
         let now = env.now_ms();
@@ -615,7 +626,8 @@ pub mod mapped {
                 Method::Delete => KeyOp::Delete { expect, durable },
                 _ => return Ok((405, b"use GET, PUT or DELETE\n".to_vec())),
             };
-            return key_request(&mut Host, &key, op);
+            let hint = wire::header(&headers, crate::shard::HINT_HEADER) == Some("1");
+            return key_request_with(&mut Host, &key, op, hint);
         }
         if rest.starts_with("kv/list") && matches!(method, Method::Get) {
             let prefix = wire::query_param(rest, "prefix").map_or(Some(Vec::new()), wire::unhex);

@@ -11,7 +11,33 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
+- **The scaling patterns' wire is specified by its vectors** (ADR 0047,
+  ADR 0049). `conformance/patterns/README.md` lists the vector files that
+  any SDK's aggregation or sharding client reads in its tests, among them
+  two new files per pattern: every message's bytes and what a decoder
+  reads from them, and the clients' errors.
+- **A `409 moved` can name the shard the range went to** (ADR 0049). A
+  0.16 client asks for it (`x-wasmkeep-shard-hint: 1`) and goes to that
+  shard once before it reads the map. The hint is advice: the shard it
+  names checks its own rows. A 0.16 shard names the target only from its
+  own change row, which in practice is the change's last step, so it is
+  rarely sent yet; the field is settled so that a later shard can send it
+  more often without a new prefix.
+
 ### Changed
+
+- **The aggregation and sharding wires are frozen at `v1`** (ADR 0047,
+  ADR 0049). `wasmkeep-aggregate/v1/` and `wasmkeep-shard/v1/` no longer
+  change with the SDK: a caller and a node built from different SDK
+  releases work together, and classes and callers can be rebuilt in any
+  order (a 0.15 node with a 0.16 caller, and the other way round, is
+  tested). A decoder now ignores bytes after the fields it knows, so a
+  later optional field needs no new prefix; a body cut short is still
+  refused. Tables stay at version 1.
+- **An aggregation add tries the next leaf once** when its leaf never ran
+  it: the leaf's queue was full (`callee overloaded`, or `429` from
+  another node) or its series were full (`503`). Any leaf is the right
+  leaf; a call that failed otherwise or timed out is still not retried.
 
 ### Fixed
 

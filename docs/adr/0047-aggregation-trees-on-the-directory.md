@@ -1,6 +1,8 @@
 # 0047. Aggregation trees on the shared directory
 
 - Status: proposed, preview in 0.11 (2026-11-30). **Not measured on three VPS.**
+  Its `v1` wire is settled in 0.16
+  ([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled)).
 - Milestone: `0.11.0`, "Aggregation trees on the shared directory", as a
   preview until the workload of [section 9](#9-the-workload-and-its-targets)
   is run.
@@ -511,8 +513,9 @@ with unsigned arithmetic in the SDK. The confirm wait doubles from twice
 the interval, capped at 60 s even when the interval itself exceeds 30 s.
 
 Requests use the root-relative path prefix `wasmkeep-aggregate/v1/`, framed
-with the SDK's `wire` module like the directory's. Both ends are built
-from one SDK version, as for `kv` (ADR 0015).
+with the SDK's `wire` module like the directory's. From 0.16 the prefix
+is frozen: a `v1` caller of any SDK and release reaches a `v1` node of any
+other ([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled)).
 
 **Shared test vectors**, in `crates/wasmkeep-sdk/src/aggregate/`, read
 by the Rust tests with `include_str!` and by the TypeScript tests from
@@ -524,6 +527,8 @@ the same path, as the directory's and the room's are:
 | `apply-vectors.txt` | `have`, `durable`, the `seq` list of a request, then the new `have`, which were applied, gaps | skip, apply, gap, the answer |
 | `flush-vectors.txt` | a node's state and the durable point's outcome, then what `on-alarm` does: seal or flush, send or not, deletes, the next alarm | section 4's steps, as a pure function with the clock given |
 | `shape-vectors.txt` | a leaf count, then the cuts in order, each leaf's address and parent; and `key`, `n`, then the leaf `Leaves(n)` picks | the widest-first cut, names, the fan-in, the route |
+| `wire-vectors.txt` | a message, its body in hex, then what a `v1` decoder reads from it, or `invalid` | the bytes of every request and answer, trailing bytes ignored, short bodies refused (from 0.16) |
+| `client-vectors.txt` | a call's outcome, then the client's error and whether an add tries the next leaf; a route and a point, then the next leaf | the client's errors, its one retry (from 0.16) |
 
 **The example**, `examples/ts-page-views`: the three classes, a front
 with root-relative routes `POST hit/<page>` (an `add` of `total` and `page:<page>` keyed by
@@ -693,9 +698,9 @@ T4.
    is slow, since a flush's length is the bucket's.
 8. **A leaf's mailbox during a slow flush.** Whether adds waiting
    through a flush of several seconds reach the queue's bound and fail
-   as `callee overloaded`, at what rate per leaf, and whether the
-   client should then try the next leaf (any leaf is the right one).
-   T1's 97 % is where it shows.
+   as `callee overloaded`, and at what rate per leaf: T1's 97 % is where
+   it shows. The client's answer is settled in 0.16: it tries the next
+   leaf once ([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled)).
 
 ## Implementation stages
 
@@ -712,3 +717,54 @@ TypeScript port's specification.
 - **A4. The example.**
 - **A5. The three VPS workload** (T0 to T4), in a run on three VPS.
   Without it the pattern ships as a preview.
+
+## Amendment of 2026-12-14: the v1 wire is settled
+
+From 0.16 the tree's wire is an interface between releases, not an
+internal of one SDK. No WIT change, host call, format row or gate; the
+tables stay at version 1 (`conformance/schema/patterns.json`).
+
+- **The prefix `wasmkeep-aggregate/v1/` is frozen** as the preview wrote
+  it. "Both ends are built from one SDK version" is withdrawn: a `v1`
+  caller of any SDK and release reaches a `v1` node of any other, and an
+  app rebuilds its `leaf` and `sum` classes and its callers in any order.
+  A tree built by the 0.11 to 0.15 SDKs is read as it is. A change of
+  bytes is a `v2` prefix beside `v1`, never an edit.
+- **Trailing bytes.** A `v1` decoder reads the fields it knows and
+  ignores every byte after them: at the end of a message, and at the end
+  of a nested body (a batch in an `apply`). Items past a list's count are
+  trailing bytes too. A body that ends inside a field it needs is
+  invalid. So a later optional field goes at the end of a message and
+  needs no `v2`. The SDKs before 0.16 refuse any byte after the fields:
+  a later field in an answer they read is written only to callers that
+  show they read it, or once those SDKs are no longer supported.
+- **The client's errors**, the same in Rust and TypeScript, for every
+  call:
+
+  | Outcome | Error |
+  |---|---|
+  | `200`, `204` | none |
+  | `400`, or an answer that does not decode | `Invalid` (`invalid`) |
+  | `403`: the caller is not a child of this tree | `Forbidden` (`forbidden`) |
+  | `409`: `setup` below the shape reached | `Conflict` (`conflict`) |
+  | `503`: the leaf's series are full | `Full` (`full`) |
+  | any other status; a failed or timed-out call | `Call` (`call`) |
+
+- **One retry, the one behaviour change.** An `add` or `add_durable`
+  whose leaf never ran it (the host's `callee overloaded`, `429` from a
+  leaf on another node, or the leaf's `503`) tries the next leaf once,
+  with the same body, and reports that attempt's outcome: any leaf is
+  the right leaf (section 6). The next leaf follows the first in the
+  order of points and wraps: `(i + 1) mod n` for `Leaves(n)`, the entry
+  at the first one's `hi` (or at 0) for `Snapshot` and `Directory`. A
+  tree of one leaf has none. A call that failed otherwise or timed out
+  may have been applied and is never retried.
+- **The specification** is the vector files of section 8, two of them
+  new: `wire-vectors.txt` (the bytes of each message as every `v1` SDK
+  writes them, the 0.15 SDKs included, and what a decoder reads) and
+  `client-vectors.txt` (the errors and the retry).
+  `conformance/patterns/README.md` lists them for other SDKs.
+- **Across releases**, `crates/wasmkeep-server/tests/aggregate.rs` runs
+  one node with a tree whose classes are built from the published 0.15.0
+  SDK and a caller built from this one, the other way round, and with
+  leaves of one release under a root of the other.

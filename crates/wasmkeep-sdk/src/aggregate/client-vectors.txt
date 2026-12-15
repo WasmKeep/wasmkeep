@@ -1,0 +1,50 @@
+# ADR 0047, the client's errors and its one retry: the specification for
+# every SDK's aggregation client.
+#
+# error|outcome|error kind|then
+# outcome: status:<the answer's status> (+unknown: with the host's header
+# `x-wasmkeep-outcome: unknown`), or call:<the host's call error>:
+# call:failed:<message>, call:timeout, call:invalid-address, call:reentrant,
+# call:too-large. The kinds are the errors of every call (add, add-durable,
+# setup, read, list, stats): ok, invalid, forbidden, conflict, full, call.
+# A reply that does not decode is invalid.
+# then: "next" when an add (or add-durable) tries the next leaf once, the
+# same body, and reports that second attempt's outcome; "-" otherwise. Only
+# outcomes in which the leaf never ran the add are retried: its queue was
+# full (the host's `callee overloaded`, or `429` from another node) or it
+# refused the add before writing it (`503`: the leaf's series are full, or
+# the host refused before the event ran). A `503` the host marks as of
+# unknown outcome, a call that failed otherwise or timed out may have been
+# applied, and is never retried: a retried add can count twice.
+error|status:200|ok|-
+error|status:204|ok|-
+error|status:400|invalid|-
+error|status:403|forbidden|-
+error|status:409|conflict|-
+error|status:503|full|next
+error|status:503+unknown|call|-
+error|status:429|call|next
+error|status:429+unknown|call|-
+error|status:500|call|-
+error|status:404|call|-
+error|call:failed:callee overloaded|call|next
+error|call:failed:callee unavailable|call|-
+error|call:timeout|call|-
+error|call:invalid-address|call|-
+error|call:reentrant|call|-
+error|call:too-large|call|-
+#
+# next|route|point hex|the leaf tried first|the next leaf, or "-": no retry
+# The next leaf follows the one tried first in the order of points,
+# wrapping after the last. leaves:<n> is the route Leaves(n); map:<entries>
+# is a map as the routes Snapshot and Directory see it, lo:leaf in lo order
+# (Directory looks up the entry's hi, or 0 after the last entry). A tree of
+# one leaf has no next leaf.
+next|leaves:4|0000000000000000|0|1
+next|leaves:4|ffffffffffffffff|3|0
+next|leaves:3|8000000000000000|1|2
+next|leaves:1|0123456789abcdef|0|-
+next|map:0000000000000000:0;4000000000000000:2;8000000000000000:1|0000000000000005|0|2
+next|map:0000000000000000:0;4000000000000000:2;8000000000000000:1|4000000000000000|2|1
+next|map:0000000000000000:0;4000000000000000:2;8000000000000000:1|ffffffffffffffff|1|0
+next|map:0000000000000000:0|0123456789abcdef|0|-

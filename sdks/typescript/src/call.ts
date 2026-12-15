@@ -7,6 +7,8 @@ import * as wkActors from "wasmkeep:actor/actors@0.2.0";
 export interface Reply {
   status: number;
   body: Uint8Array;
+  /** The answer's headers (the host's `x-wasmkeep-outcome` among them). */
+  headers?: [string, string][];
 }
 
 /** `{ reply }` once the callee answered, or `{ error }` (text) if the call
@@ -38,5 +40,5 @@ export function call(
         throw e;
     }
   }
-  return { reply: { status: r.status, body: r.body } };
+  return { reply: { status: r.status, body: r.body, headers: r.headers } };
 }
