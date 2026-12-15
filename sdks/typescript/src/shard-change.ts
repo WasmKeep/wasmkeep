@@ -2,7 +2,8 @@
 import { Reader, Writer } from './wire';
 import { point } from './directory-state';
 import { WALKED, PAGE_ROWS, U64_MAX, ShardError, corrupt, invalid, eq, sat, contains, nextAction, retry, newChange, decodeAsk, encodeAsk, decodePage, encodePage, decodeProgress, encodeProgress, encodeShardStatus, pageDecision, parseCursor, walkCursor, num, bytes, text, end, one, u64s, type ChangeRow, type Config, type Page, type Progress, type PageDecision, type Reply, type Row } from './shard-state';
-import { transaction, flush, releaseHeld, coalesce, loadChange, saveChange, deleteChange, meta, setEnded, outcome, setRange, namesOf, shardCaller, rangesIn, pt, optPt, int, blob, str, textReply, errorReply, callOrFail, type Db, type Env, type Store } from './shard-node';
+import { inspect } from './shard-restore';
+import { transaction, flush, heldIn, heldAnswer, HOLD_RECHECK_MS, releaseHeld, coalesce, loadChange, saveChange, deleteChange, meta, setEnded, outcome, setRange, namesOf, shardCaller, rangesIn, pt, optPt, int, blob, str, textReply, errorReply, callOrFail, type Db, type Env, type Store } from './shard-node';
 type Next = 'continue' | 'yield' | bigint;
 const succeeded = (r: ChangeRow) => { r.retryAt = 0n; r.backoff = 0n; };
 function failed(env: Env, r: ChangeRow, now: bigint): bigint { [r.retryAt, r.backoff] = retry(r, now); r.have = undefined; saveChange(env, r); return r.retryAt; }
@@ -11,6 +12,9 @@ const opOf = (r: ChangeRow): bigint => r.op ?? corrupt();
 const keeper = (e: Env): string => namesOf(e)[0].keeper();
 export function drive(env: Env, store: Store, config: Config): bigint | undefined {
     const now = env.nowMs();
+    // The hold (ADR 0049, section 9): no step of a change, nothing released.
+    if (heldIn(env))
+        return loadChange(env) ? sat(now + HOLD_RECHECK_MS) : undefined;
     if (!releaseHeld(env))
         return now + 50n;
     for (let i = 0; i < 32; i++) {
@@ -515,10 +519,13 @@ function targetDone(env: Env, caller: string, body: Uint8Array): Reply {
 }
 export function serveWith(env: Env, store: Store, config: Config, caller: string, op: string, body: Uint8Array): Reply | undefined {
     try {
+        if ((op === 'start' || op === 'cancel') && heldIn(env))
+            return heldAnswer();
         switch (op) {
             case 'start': return start(env, body);
             case 'cancel': return cancel(env, body);
             case 'status': return status(env, config);
+            case 'inspect': return inspect(env, store);
             case 'page': return page(env, store, caller, body);
             case 'progress': return targetProgress(env, caller, body);
             case 'open': return targetOpen(env, caller, body);

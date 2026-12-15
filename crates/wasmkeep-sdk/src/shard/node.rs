@@ -61,6 +61,12 @@ pub trait Env: Db {
     fn me(&self) -> Me;
     /// `POST /wasmkeep-shard/v1/<op>` to `class/name`.
     fn call(&mut self, to: &str, op: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>), String>;
+    /// The class's configuration value `name` (`env.get`), read for the
+    /// hold ([`HOLD_VAR`]). By default the host's, so a wrapper of [`Host`]
+    /// sees the hold without code of its own.
+    fn var(&mut self, name: &str) -> Option<String> {
+        crate::env::get(name)
+    }
 }
 /// The directory as the keeper uses it.
 pub trait Dir {
@@ -108,6 +114,50 @@ pub trait Store {
     /// version counter), and what the target does with it at the seal.
     fn seal_data(&self, db: &mut dyn Db) -> Result<Vec<u8>, Error>;
     fn apply_seal(&self, db: &mut dyn Db, data: &[u8]) -> Result<(), Error>;
+    /// The rows of `[lo, hi)` and their bytes, for `status` and `check`;
+    /// `None` (the default) if the store does not count them.
+    fn size(&self, db: &mut dyn Db, lo: u64, hi: Option<u64>) -> Result<Option<(u64, u64)>, Error> {
+        let _ = (db, lo, hi);
+        Ok(None)
+    }
+}
+
+/// The configuration value that holds maps after a restore (ADR 0049,
+/// section 9): map names separated by commas or spaces, or `*` for every
+/// map of the class. While it names a shard's map, the shard answers
+/// [`held_answer`] to requests for keys, to listings and to `start` and
+/// `cancel`, and its alarm takes no step of a change and deletes nothing;
+/// `status`, `inspect` (what `check` reads) and the calls of a change
+/// between shards are served. Set it in the deployed configuration of the
+/// shard class (`wasmkeep deploy --config`), so that every node holds the
+/// map, never in one node's `--env` file.
+pub const HOLD_VAR: &str = "WASMKEEP_SHARD_HOLD";
+/// How often a held shard's alarm looks again, so that a change resumes
+/// soon after the hold is lifted.
+pub const HOLD_RECHECK_MS: u64 = 10_000;
+/// Whether `value` (the hold's configuration value) names `map`.
+pub fn hold_names(value: &str, map: &str) -> bool {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .any(|m| m == "*" || m == map)
+}
+/// Whether this shard's map is held: [`HOLD_VAR`] names it. A keeper is
+/// never held.
+pub fn held_in(env: &mut impl Env) -> bool {
+    let me = env.me();
+    let Ok(Role::Shard { map, .. }) = Role::parse(&me.name) else {
+        return false;
+    };
+    env.var(HOLD_VAR).is_some_and(|v| hold_names(&v, &map))
+}
+/// The answer of a held shard: `503`, with a text body starting `held`.
+/// It is not a shard's tagged refusal, so a client of any version reports
+/// it as refused and never waits it out.
+pub fn held_answer() -> (u16, Vec<u8>) {
+    (
+        503,
+        b"held: the map is held for a check after a restore\n".to_vec(),
+    )
 }
 
 /// The live surroundings: the host's storage, alarm, clock, randomness and

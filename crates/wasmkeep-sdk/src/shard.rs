@@ -702,8 +702,9 @@ impl Admin {
         }
         ShardStatus::decode(&body)
     }
-    /// The keeper's view (the change in progress, the last 64 changes) and
-    /// the source's (its step, closed time, reopenings, `delta`, `stalled`).
+    /// The keeper's view (the change in progress, the last 64 changes), the
+    /// source's (its step, closed time, reopenings, `delta`, `stalled`), and
+    /// the rows and bytes of each shard the map names.
     #[cfg(feature = "actor")]
     pub fn status(&self) -> Result<Status, Error> {
         self.names.validate()?;
@@ -712,7 +713,109 @@ impl Admin {
             Some(g) => Some(self.shard_status(&g.source)?),
             None => None,
         };
-        Ok(Status { keeper, source })
+        let mut shards: Vec<ShardSize> = Vec::new();
+        for e in self.entries()?.entries {
+            if shards.iter().any(|s| s.shard == e.target) {
+                continue;
+            }
+            // A shard of an SDK before 0.16 has no `inspect`: no size.
+            let size = self.inspect(&e.target).ok().and_then(|v| v.size());
+            shards.push(ShardSize {
+                shard: e.target,
+                rows: size.map(|s| s.0),
+                bytes: size.map(|s| s.1),
+            });
+        }
+        Ok(Status {
+            keeper,
+            source,
+            shards,
+        })
+    }
+    #[cfg(feature = "actor")]
+    fn inspect(&self, shard: &str) -> Result<ShardView, Error> {
+        let (status, body) = self.call(shard, "inspect", vec![])?;
+        if status != 200 {
+            return Err(answer_error(status, &body));
+        }
+        ShardView::decode(&body)
+    }
+    /// After a restore (ADR 0049, section 9): reads shards `0` to `highest`
+    /// (the highest shard number the bucket holds, from a listing of the
+    /// shard class's actors: `wasmkeep actor list`), the keeper and the
+    /// directory, and reports each range served by two shards, by none, held
+    /// `incoming`, or held by a shard the directory does not name.
+    /// [`Report::clean`] is never true without `highest`, or with a shard,
+    /// the keeper or the directory silent. Reads only; a shard number above
+    /// the real highest is created as an empty actor.
+    #[cfg(feature = "actor")]
+    pub fn check(&self, highest: Option<u64>) -> Result<Report, Error> {
+        self.names.validate()?;
+        if highest.is_some_and(|h| h > MAX_CHECKED) {
+            return Err(Error::Invalid(format!(
+                "check visits at most {MAX_CHECKED} shards"
+            )));
+        }
+        let keeper = self.keeper_status().ok();
+        let map = self.entries().ok();
+        // Without the number, the shards the map names are read, and the
+        // report says the inventory is unknown.
+        let visit = highest.or_else(|| {
+            map.as_ref().and_then(|m| {
+                m.entries
+                    .iter()
+                    .filter_map(|e| self.names.shard_number(&e.target))
+                    .max()
+                    .filter(|n| *n <= MAX_CHECKED)
+            })
+        });
+        let mut shards = Vec::new();
+        for n in visit.map_or(0..0, |h| 0..h.saturating_add(1)) {
+            shards.push(self.inspect(&self.names.shard(n)).ok());
+        }
+        let lines = restore::analyze(&self.names, highest, &shards, keeper.as_ref(), map.as_ref());
+        Ok(Report {
+            highest,
+            lines,
+            shards,
+            keeper,
+            map,
+        })
+    }
+    /// Moves the boundary at the end of the entry at `lo` to `at`: a split
+    /// and a merge, one after the other (`lo < at`, and `at` at most the next
+    /// entry's end). Waits for each; returns once the entry at `lo` ends at
+    /// `at` and the entry after it starts there. Run again, it reads the map
+    /// and the keeper's last change and goes on ([`boundary_step`]);
+    /// [`Error::NotBuilt`] if it did not finish in this call's time.
+    #[cfg(feature = "actor")]
+    pub fn move_boundary(&self, lo: u64, at: u64) -> Result<(), Error> {
+        self.names.validate()?;
+        let deadline = crate::now_ms().saturating_add(SETUP_FOR_MS);
+        loop {
+            let k = self.keeper_status()?;
+            if let Some(g) = &k.current {
+                self.wait_until(g.op, deadline)?;
+            } else {
+                let map = self.entries()?;
+                let last = k
+                    .changes
+                    .iter()
+                    .max_by_key(|g| g.op)
+                    .map(|g| (g.source.as_str(), g.target.as_str()));
+                let op = match boundary_step(&map, last, lo, at)? {
+                    BoundaryStep::Done => return Ok(()),
+                    BoundaryStep::Split { lo, at } => self.split(lo, at)?,
+                    BoundaryStep::Merge { lo, keep } => self.merge(lo, keep)?,
+                };
+                self.wait_until(op, deadline)?;
+            }
+            if crate::now_ms() >= deadline {
+                return Err(Error::NotBuilt(
+                    "the boundary is still moving; run move_boundary again".into(),
+                ));
+            }
+        }
     }
     /// Cancels the change in progress, if the source has not seen its seal;
     /// `false` if there is none.
@@ -743,6 +846,8 @@ mod keeper;
 #[cfg(feature = "actor")]
 pub mod node;
 #[cfg(feature = "actor")]
+mod restore;
+#[cfg(feature = "actor")]
 pub use change::{
     Action, Ask, CLEAN_ROWS, ChangeRow, ChangeStatus, Kind, PAGE_BYTES, PAGE_ROWS, Page,
     PageDecision, Progress, ShardStatus, Side, Step, WALKED, next_action, page_decision, retry,
@@ -752,10 +857,15 @@ pub use change::{
 pub(crate) use keeper::PATTERN as KEEPER_PATTERN;
 #[cfg(feature = "actor")]
 pub use keeper::{Granted, KeeperStatus};
+#[cfg(feature = "actor")]
+pub use restore::{ChangeView, Line, RangeView, Report, ShardView, analyze};
 
 /// How long one `setup` call splits before it answers `NotBuilt`.
 #[cfg(feature = "actor")]
 const SETUP_FOR_MS: u64 = 20_000;
+/// The most shards [`Admin::check`] visits.
+#[cfg(feature = "actor")]
+const MAX_CHECKED: u64 = 65_535;
 /// What [`Admin::status`] reports.
 #[cfg(feature = "actor")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -763,6 +873,81 @@ pub struct Status {
     pub keeper: KeeperStatus,
     /// The source's status of the change in progress.
     pub source: Option<ShardStatus>,
+    /// Each shard the map names, in the map's order, with its rows and
+    /// their bytes (`None`: the shard did not answer, or its store does not
+    /// count).
+    pub shards: Vec<ShardSize>,
+}
+/// A shard's size, as [`Admin::status`] reports it.
+#[cfg(feature = "actor")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardSize {
+    pub shard: String,
+    pub rows: Option<u64>,
+    pub bytes: Option<u64>,
+}
+/// The next step of [`Admin::move_boundary`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundaryStep {
+    Done,
+    Split { lo: u64, at: u64 },
+    Merge { lo: u64, keep: directory::Keep },
+}
+/// The next step of moving the boundary at the end of the entry at `lo` to
+/// `at`, from the map and the keeper's last change (`last_source`,
+/// `last_target`: its source and target addresses). Moving it left is a
+/// split of the entry at `at`, then a merge of the new entry into its right
+/// neighbour; moving it right is a split of the next entry at `at`, then a
+/// merge of its lower part into the entry at `lo`. After the first half of
+/// a left move the map looks like a plain split; it is told apart by the
+/// keeper's last change (the entry at `lo`'s shard gave the entry at `at`
+/// its range) and by a right neighbour of the entry at `at`. So a
+/// `move_boundary` run just after a plain split by the same shard at the
+/// same point reads as its own first half and merges.
+pub fn boundary_step(
+    map: &Map,
+    last: Option<(&str, &str)>,
+    lo: u64,
+    at: u64,
+) -> Result<BoundaryStep, Error> {
+    let i = map
+        .entries
+        .iter()
+        .position(|e| e.lo == lo)
+        .ok_or_else(|| Error::Refused("the map has no entry at that lo".into()))?;
+    let e = &map.entries[i];
+    let Some(b) = e.hi else {
+        return Err(Error::Invalid(
+            "the last entry has no boundary after it".into(),
+        ));
+    };
+    let next = map.entries.get(i + 1).ok_or_else(invalid)?;
+    if at <= lo || next.hi.is_some_and(|h| at > h) {
+        return Err(Error::Invalid(
+            "at must lie above lo and at most at the next entry's end".into(),
+        ));
+    }
+    Ok(if at == b {
+        let pending = last.is_some_and(|(s, t)| s == e.target && t == next.target)
+            && map.entries.get(i + 2).is_some();
+        if pending {
+            BoundaryStep::Merge {
+                lo: at,
+                keep: directory::Keep::Right,
+            }
+        } else {
+            BoundaryStep::Done
+        }
+    } else if at < b {
+        BoundaryStep::Split { lo, at }
+    } else if next.hi == Some(at) {
+        BoundaryStep::Merge {
+            lo: b,
+            keep: directory::Keep::Left,
+        }
+    } else {
+        BoundaryStep::Split { lo: b, at }
+    })
 }
 #[cfg(feature = "actor")]
 fn pause(ms: u64) {

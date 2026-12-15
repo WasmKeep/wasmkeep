@@ -1,0 +1,69 @@
+# ADR 0049, section 9: `check`'s analysis, a pure function of what it read
+# from a map of the shard class `kv`, map `m` (shards kv/m.0, kv/m.1, ...).
+# highest|shards|map|keeper|clean|lines
+#
+# highest: the highest shard number the listing gave, "-" for none.
+# shards: what shards 0, 1, ... answered to `inspect`, separated by ";":
+#   "!" a shard that did not answer; "~" before a shard the hold does not
+#   name; then its ranges, "," separated, "lo-hi:state" in hex ("max" is
+#   2^64; state serving, held (serving, not yet in the bucket), closed,
+#   incoming or aside), "-" for none; then "/" and its change, if any:
+#   "src:op:step:lo-hi:peer" (a source's row) or
+#   "tgt:op:step:lo-hi:peer:sealed" (a target's), peer a shard number.
+# map: the directory's entries, "lo-hi:shard" "," separated, "!" if it did
+#   not answer.
+# keeper: "!" if it did not answer; else the grant in progress ("op:shard",
+#   "-" for none), "/", and the last op it ended.
+# clean: whether the report is clean. lines: the report's lines, ";"
+#   separated, in order: the inventory (no-number, no-map, no-keeper,
+#   silent, beyond); then by point, ranges served by two, by none, and by a
+#   shard the map does not name (merged over adjacent segments); then by
+#   shard, incoming and aside ranges; then a target's change no source
+#   names (orphan); the sources' changes (change: resumed after the hold;
+#   ungranted: the keeper does not hold its op); the keeper's grant with no
+#   source (grant); shards the hold does not name (not-held).
+#
+# a clean map of two entries
+1|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|clean|
+# no inventory: never clean, whatever was found
+-|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|unclean|no-number
+# a shard that did not answer, the directory, the keeper
+1|0-8000000000000000:serving;!|0-8000000000000000:0,8000000000000000-max:1|-/1|unclean|silent 1;none 8000000000000000-max
+1|0-8000000000000000:serving;8000000000000000-max:serving|!|-/1|unclean|no-map
+1|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|!|unclean|no-keeper
+# the map names a shard above the highest number given
+0|0-8000000000000000:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|unclean|beyond kv/m.1;none 8000000000000000-max
+# a target named by two entries is listed once
+0|4-8:serving|0-4:1,4-8:0,8-max:1|-/1|unclean|beyond kv/m.1;none 0-4;none 8-max
+# a restore that left both shards serving: the source from before its
+# fence, the target from after its activation
+1|0-max:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|unclean|two 8000000000000000-max 0,1;unnamed 0 8000000000000000-max kv/m.1
+# a held (reopened) range serves as soon as the bucket holds it
+1|0-max:serving;8000000000000000-max:held|0-8000000000000000:0,8000000000000000-max:1|-/1|unclean|two 8000000000000000-max 0,1;unnamed 0 8000000000000000-max kv/m.1
+# a range nobody serves: the target put back before it opened, the source
+# after its cleaning
+1|0-8000000000000000:serving;-|0-8000000000000000:0,8000000000000000-max:1|-/1|unclean|none 8000000000000000-max
+# the directory put back before the commit: shard 1 serves what the map
+# gives to shard 0
+1|0-8000000000000000:serving;8000000000000000-max:serving|0-max:0|-/1|unclean|unnamed 1 8000000000000000-max kv/m.0
+# an incoming range no change brings, sealed: the source finished and only
+# the target was put back
+1|0-8000000000000000:serving;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|-/3|unclean|none 8000000000000000-max;incoming 1 8000000000000000-max sealed=1;orphan 1 3
+# a change in progress, consistent on every side: resumed once the map is
+# not held
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:closed:8000000000000000-max:1;8000000000000000-max:incoming/tgt:4:incoming:8000000000000000-max:0:0|0-max:0|4:0/3|clean|change 0 4 closed
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:committed:8000000000000000-max:1;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|4:0/3|clean|change 0 4 committed
+# the source has ended its part and the keeper released the grant
+1|0-8000000000000000:serving/src:4:finishing:8000000000000000-max:1;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/4|clean|change 0 4 finishing
+# the keeper put back before it released or granted that op
+1|0-8000000000000000:serving/src:4:finishing:8000000000000000-max:1;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/3|unclean|ungranted 0 4
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;-|0-max:0|-/5|unclean|ungranted 0 6
+# the source put back before its grant: the keeper's grant has no source
+1|0-max:serving;-|0-max:0|5:0/4|unclean|grant 5 kv/m.0
+# a grant whose source is still asking (its op unknown to it, peer "-"):
+# resumed, and not yet a change
+1|0-max:serving/src:-:asked:8000000000000000-max:-;-|0-max:0|5:0/4|clean|
+# set aside by a repair: reported, and clean
+1|0-max:serving;8000000000000000-max:aside|0-max:0|-/1|clean|aside 1 8000000000000000-max
+# a shard the hold does not name: reported, and clean
+1|0-8000000000000000:serving;~8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|clean|not-held 1

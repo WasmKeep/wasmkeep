@@ -32,6 +32,16 @@ async fn start(data: &std::path::Path, guest: &[u8]) -> Server {
 /// The map's classes (the shards and keeper, the directory, the fixed-count
 /// store) from `nodes`, the driver that calls them from `driver`.
 async fn start_with(data: &std::path::Path, nodes: &[u8], driver: &[u8]) -> Server {
+    start_env(data, nodes, driver, None).await
+}
+/// [`start_with`], the shard class configured with `env` (`NAME=value`
+/// lines), as a deploy's configuration gives it.
+async fn start_env(
+    data: &std::path::Path,
+    nodes: &[u8],
+    driver: &[u8],
+    env: Option<&str>,
+) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 64,
         ..RuntimeConfig::default()
@@ -56,6 +66,11 @@ async fn start_with(data: &std::path::Path, nodes: &[u8], driver: &[u8]) -> Serv
         config
             .access
             .set(class, wasmkeep_server::access::Access::Internal);
+    }
+    if let Some(env) = env {
+        config
+            .env
+            .extend("kv", wasmkeep_server::env::parse(env).unwrap());
     }
     let service = ActorService::new(runtime, config, classes).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -149,6 +164,28 @@ async fn shards_serve_only_their_own_ranges_and_the_client_follows_the_map() {
     let server = start(data.path(), &guest).await;
     command(server.addr, "await-merged").await;
     command(server.addr, "setup-shape").await;
+    server.stop().await;
+}
+
+/// ADR 0049, section 9: after a restore that leaves two shards serving one
+/// range, the map held through the shard class's configuration
+/// (`WASMKEEP_SHARD_HOLD`): every shard answers `503 held` for keys and
+/// takes no change, `check` names the range, and `status` counts rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_map_refuses_keys_and_check_names_what_a_restore_doubled() {
+    let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), &guest).await;
+    command(server.addr, "restore-both").await;
+    server.stop().await;
+    let server = start_env(
+        data.path(),
+        &guest,
+        &guest,
+        Some("WASMKEEP_SHARD_HOLD=users,back"),
+    )
+    .await;
+    command(server.addr, "held-check").await;
     server.stop().await;
 }
 

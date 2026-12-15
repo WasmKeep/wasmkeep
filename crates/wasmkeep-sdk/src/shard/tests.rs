@@ -833,6 +833,46 @@ fn decoded(message: &str, body: &[u8]) -> Result<String, Error> {
                 .join(";");
             format!("change={change};outcomes={outcomes}")
         }
+        "inspect" => {
+            let v = ShardView::decode(body)?;
+            let n = |v: Option<u64>| v.map_or("-".into(), |v| v.to_string());
+            let ranges = v
+                .ranges
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}:{}:{}:{}:{}:{}",
+                        range(r.lo, r.hi),
+                        r.state.as_str(),
+                        u8::from(r.held),
+                        r.version,
+                        n(r.rows),
+                        n(r.bytes)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let change = v.change.as_ref().map_or("-".into(), |c| {
+                format!(
+                    "{},{},{},{},{},{},{},{}",
+                    if c.source { "source" } else { "target" },
+                    n(c.op),
+                    c.step,
+                    c.kind,
+                    range(c.lo, c.hi),
+                    c.peer,
+                    c.round,
+                    c.sealed
+                )
+            });
+            format!(
+                "held={};version={};seen={};ended={};ranges={ranges};change={change}",
+                u8::from(v.held),
+                v.version,
+                v.seen,
+                v.ended
+            )
+        }
         _ => panic!("unknown message {message}"),
     })
 }
@@ -910,6 +950,46 @@ fn first_bytes(message: &str) -> Vec<u8> {
             }
             .encode();
         }
+        "inspect" => {
+            return ShardView {
+                held: true,
+                version: 2,
+                seen: 4,
+                ended: 3,
+                ranges: vec![
+                    RangeView {
+                        lo: 0,
+                        hi: Some(1 << 63),
+                        state: State::Serving,
+                        held: false,
+                        version: 2,
+                        rows: Some(5),
+                        bytes: Some(120),
+                    },
+                    RangeView {
+                        lo: 1 << 63,
+                        hi: None,
+                        state: State::Closed,
+                        held: false,
+                        version: 2,
+                        rows: None,
+                        bytes: None,
+                    },
+                ],
+                change: Some(ChangeView {
+                    source: true,
+                    op: Some(4),
+                    step: "closed".into(),
+                    kind: "split".into(),
+                    lo: 1 << 63,
+                    hi: None,
+                    peer: "kv/users.1".into(),
+                    round: 1,
+                    sealed: 0,
+                }),
+            }
+            .encode();
+        }
         m => panic!("no first line for {m}"),
     }
     w.finish()
@@ -932,6 +1012,13 @@ fn wire_vectors() {
     assert_eq!(
         wire::hex(&refusal(Answer::Closed(50)).unwrap().1),
         "00000006636c6f7365640000000000000032"
+    );
+    // The hold's answer is the refusal:503 vector that is not a refusal.
+    let (status, body) = node::held_answer();
+    assert_eq!(status, 503);
+    assert!(
+        include_str!("wire-vectors.txt")
+            .contains(&format!("refusal:503|{}|none", wire::hex(&body)))
     );
 }
 #[test]
@@ -1068,5 +1155,265 @@ fn a_hint_outside_the_map_is_ignored() {
         assert_eq!(r.unwrap(), 7, "{hint}");
         assert_eq!(called, ["kv/users.7", "kv/users.0"], "{hint}");
         assert_eq!(io.lookups, 1, "{hint}");
+    }
+}
+
+// Section 9: the hold, `check`'s analysis, `move_boundary`'s steps.
+
+#[test]
+fn the_hold_names_maps_or_every_map() {
+    for (value, map, held) in [
+        ("users", "users", true),
+        ("users,people", "people", true),
+        ("users people", "people", true),
+        (" users , people ", "users", true),
+        ("*", "users", true),
+        ("user", "users", false),
+        ("users2", "users", false),
+        ("", "users", false),
+        ("users.0", "users", false),
+    ] {
+        assert_eq!(node::hold_names(value, map), held, "{value:?} {map}");
+    }
+}
+
+fn opt_hex(s: &str) -> Option<u64> {
+    (s != "max").then(|| hex_point(s))
+}
+fn span_of(s: &str) -> (u64, Option<u64>) {
+    let (lo, hi) = s.split_once('-').unwrap();
+    (hex_point(lo), opt_hex(hi))
+}
+fn shard_view(names: &Names, s: &str) -> Option<ShardView> {
+    if s == "!" {
+        return None;
+    }
+    let (held, s) = match s.strip_prefix('~') {
+        Some(rest) => (false, rest),
+        None => (true, s),
+    };
+    let (ranges, change) = match s.split_once('/') {
+        Some((r, c)) => (r, Some(c)),
+        None => (s, None),
+    };
+    let ranges = if ranges == "-" {
+        vec![]
+    } else {
+        ranges
+            .split(',')
+            .map(|r| {
+                let (span, state) = r.split_once(':').unwrap();
+                let (lo, hi) = span_of(span);
+                RangeView {
+                    lo,
+                    hi,
+                    state: State::parse(state).unwrap_or(State::Serving),
+                    held: state == "held",
+                    version: 1,
+                    rows: Some(0),
+                    bytes: Some(0),
+                }
+            })
+            .collect()
+    };
+    let change = change.map(|c| {
+        let p: Vec<_> = c.split(':').collect();
+        let (lo, hi) = span_of(p[3]);
+        ChangeView {
+            source: p[0] == "src",
+            op: p[1].parse().ok(),
+            step: p[2].into(),
+            kind: if p[0] == "src" {
+                "split".into()
+            } else {
+                String::new()
+            },
+            lo,
+            hi,
+            peer: p[4].parse().map_or(String::new(), |n| names.shard(n)),
+            round: 1,
+            sealed: p.get(5).map_or(0, |s| s.parse().unwrap()),
+        }
+    });
+    Some(ShardView {
+        held,
+        version: 1,
+        seen: 0,
+        ended: 0,
+        ranges,
+        change,
+    })
+}
+fn entries_of(names: &Names, spec: &str) -> Map {
+    Map {
+        version: 1,
+        entries: spec
+            .split(',')
+            .map(|e| {
+                let (span, n) = e.split_once(':').unwrap();
+                let (lo, hi) = span_of(span);
+                Entry {
+                    lo,
+                    hi,
+                    target: names.shard(n.parse().unwrap()),
+                    version: 1,
+                    meta: vec![],
+                }
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn report_vectors() {
+    let names = Names::new("kv", "m");
+    let mut seen = 0;
+    for line in lines(include_str!("report-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        assert_eq!(p.len(), 6, "{line}");
+        let highest = p[0].parse().ok();
+        let shards: Vec<_> = p[1].split(';').map(|s| shard_view(&names, s)).collect();
+        let map = (p[2] != "!").then(|| entries_of(&names, p[2]));
+        let keeper = (p[3] != "!").then(|| {
+            let (grant, ended) = p[3].split_once('/').unwrap();
+            KeeperStatus {
+                current: grant.split_once(':').map(|(op, n)| Granted {
+                    op: op.parse().unwrap(),
+                    source: names.shard(n.parse().unwrap()),
+                    target: String::new(),
+                    state: "granted".into(),
+                    begun: 0,
+                    ended: None,
+                }),
+                last_ended: ended.parse().unwrap(),
+                changes: vec![],
+            }
+        });
+        let found = analyze(&names, highest, &shards, keeper.as_ref(), map.as_ref());
+        let text: Vec<String> = found.iter().map(ToString::to_string).collect();
+        assert_eq!(text.join(";"), p[5], "{line}");
+        let report = Report {
+            highest,
+            lines: found,
+            shards,
+            keeper,
+            map,
+        };
+        assert_eq!(report.clean(), p[4] == "clean", "{line}");
+        seen += 1;
+    }
+    assert!(seen >= 20, "{seen}");
+}
+
+#[test]
+fn a_report_is_never_clean_without_its_number() {
+    let names = Names::new("kv", "m");
+    let view = shard_view(&names, "0-max:serving");
+    let map = one_entry(&names, 0, 1);
+    let keeper = KeeperStatus::default();
+    let lines = analyze(
+        &names,
+        None,
+        std::slice::from_ref(&view),
+        Some(&keeper),
+        Some(&map),
+    );
+    assert_eq!(lines, [Line::NoNumber]);
+    // Even with its lines dropped, a report without its number is unclean.
+    for highest in [None, Some(0)] {
+        let report = Report {
+            highest,
+            lines: vec![],
+            shards: vec![view.clone()],
+            keeper: Some(keeper.clone()),
+            map: Some(map.clone()),
+        };
+        assert_eq!(report.clean(), highest.is_some());
+    }
+}
+
+#[test]
+fn an_inspect_answer_round_trips_and_ignores_trailing_bytes() {
+    let names = Names::new("kv", "m");
+    let mut v = shard_view(
+        &names,
+        "0-8000000000000000:serving,8000000000000000-max:closed/src:4:closed:8000000000000000-max:1",
+    )
+    .unwrap();
+    v.ranges[0].rows = None;
+    v.ranges[1].bytes = Some(7);
+    v.seen = 4;
+    v.ended = 3;
+    let body = v.encode();
+    assert_eq!(ShardView::decode(&body).unwrap(), v);
+    let mut longer = body.clone();
+    longer.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 7]);
+    assert_eq!(ShardView::decode(&longer).unwrap(), v);
+    assert!(ShardView::decode(&body[..body.len() - 1]).is_err());
+    assert_eq!(v.size(), None);
+}
+
+#[test]
+fn a_boundary_moves_by_a_split_then_a_merge() {
+    use directory::Keep;
+    let names = Names::new("kv", "m");
+    let (a, b, c) = (names.shard(0), names.shard(1), names.shard(2));
+    let step = |spec: &str, last: Option<(&str, &str)>, lo: u64, at: u64| {
+        boundary_step(&entries_of(&names, spec), last, lo, at)
+    };
+    // Left: move the boundary at 8 to 4. Shard 0 gives [4,8) to a new
+    // shard, which then gives it to its right neighbour.
+    assert_eq!(
+        step("0-8:0,8-max:1", None, 0, 4),
+        Ok(BoundaryStep::Split { lo: 0, at: 4 })
+    );
+    assert_eq!(
+        step("0-4:0,4-8:2,8-max:1", Some((&a, &c)), 0, 4),
+        Ok(BoundaryStep::Merge {
+            lo: 4,
+            keep: Keep::Right
+        })
+    );
+    assert_eq!(
+        step("0-4:0,4-max:1", Some((&c, &b)), 0, 4),
+        Ok(BoundaryStep::Done)
+    );
+    assert_eq!(step("0-4:0,4-max:1", None, 0, 4), Ok(BoundaryStep::Done));
+    // Right: move it to c. Shard 1 gives [c,max) to a new shard, then
+    // gives [8,c) to its left neighbour.
+    assert_eq!(
+        step("0-8:0,8-max:1", None, 0, 0xc),
+        Ok(BoundaryStep::Split { lo: 8, at: 0xc })
+    );
+    assert_eq!(
+        step("0-8:0,8-c:1,c-max:2", Some((&b, &c)), 0, 0xc),
+        Ok(BoundaryStep::Merge {
+            lo: 8,
+            keep: Keep::Left
+        })
+    );
+    assert_eq!(
+        step("0-c:0,c-max:2", Some((&b, &a)), 0, 0xc),
+        Ok(BoundaryStep::Done)
+    );
+    // A split of the last entry is never the first half of a move: its
+    // new entry has no right neighbour.
+    assert_eq!(
+        step("0-8:0,8-max:2", Some((&a, &c)), 0, 8),
+        Ok(BoundaryStep::Done)
+    );
+    // Refused: no entry at lo; the last entry; at outside (lo, next end].
+    assert!(matches!(
+        step("0-8:0,8-c:1,c-max:2", None, 1, 4),
+        Err(Error::Refused(_))
+    ));
+    for (lo, at) in [(0xc, 0xd), (0, 0), (0, 0xd)] {
+        assert!(
+            matches!(
+                step("0-8:0,8-c:1,c-max:2", None, lo, at),
+                Err(Error::Invalid(_))
+            ),
+            "{lo} {at}"
+        );
     }
 }

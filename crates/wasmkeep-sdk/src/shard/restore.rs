@@ -1,0 +1,625 @@
+//! After a restore (ADR 0049, section 9): what a shard shows of itself
+//! (`inspect`), and `check`, which reads every shard of a map from `0` to
+//! the highest number the bucket holds, the keeper and the directory, and
+//! reports each range served by two shards, by none, held `incoming`, or
+//! held by a shard the directory does not name. The analysis is a pure
+//! function of what it read (`report-vectors.txt`), so that it is the same
+//! in every SDK.
+use super::*;
+
+/// The most ranges `inspect` lists; a shard holds far fewer.
+const MAX_RANGES: u64 = 4096;
+
+/// One of a shard's ranges, as `inspect` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeView {
+    pub lo: u64,
+    pub hi: Option<u64>,
+    pub state: State,
+    /// A reopened or cancelled range, serving once the bucket holds it.
+    pub held: bool,
+    pub version: u64,
+    /// The store's rows in the range and their bytes, if the store counts.
+    pub rows: Option<u64>,
+    pub bytes: Option<u64>,
+}
+/// A shard's change row, as `inspect` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeView {
+    /// The source's row (`false`: the target's).
+    pub source: bool,
+    pub op: Option<u64>,
+    pub step: String,
+    /// `split`, `merge`, `move` or empty (a target's row).
+    pub kind: String,
+    pub lo: u64,
+    pub hi: Option<u64>,
+    /// The other shard, `class/name`, or empty before the grant.
+    pub peer: String,
+    pub round: u64,
+    pub sealed: u64,
+}
+/// What a shard shows of itself: whether the hold names its map, its map
+/// version, the highest `op` it has seen and ended, its ranges and its
+/// change.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShardView {
+    pub held: bool,
+    pub version: u64,
+    pub seen: u64,
+    pub ended: u64,
+    pub ranges: Vec<RangeView>,
+    pub change: Option<ChangeView>,
+}
+fn put_hi(w: &mut Writer, hi: Option<u64>) {
+    w.u64(u64::from(hi.is_some())).u64(hi.unwrap_or(0));
+}
+fn get_hi(r: &mut Reader<'_>, lo: u64) -> Option<Option<u64>> {
+    match (r.u64()?, r.u64()?) {
+        (0, 0) => Some(None),
+        (1, hi) if hi > lo => Some(Some(hi)),
+        _ => None,
+    }
+}
+fn opt(v: Option<u64>) -> u64 {
+    v.map_or(0, |v| v.saturating_add(1))
+}
+fn text(r: &mut Reader<'_>) -> Option<String> {
+    String::from_utf8(r.bytes()?.to_vec()).ok()
+}
+impl ShardView {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(u64::from(self.held))
+            .u64(self.version)
+            .u64(self.seen)
+            .u64(self.ended)
+            .u64(self.ranges.len() as u64);
+        for r in &self.ranges {
+            w.u64(r.lo);
+            put_hi(&mut w, r.hi);
+            w.bytes(r.state.as_str().as_bytes())
+                .u64(u64::from(r.held))
+                .u64(r.version)
+                .u64(opt(r.rows))
+                .u64(opt(r.bytes));
+        }
+        match &self.change {
+            None => {
+                w.u64(0);
+            }
+            Some(c) => {
+                w.u64(1)
+                    .u64(u64::from(c.source))
+                    .u64(opt(c.op))
+                    .bytes(c.step.as_bytes())
+                    .bytes(c.kind.as_bytes())
+                    .u64(c.lo);
+                put_hi(&mut w, c.hi);
+                w.bytes(c.peer.as_bytes()).u64(c.round).u64(c.sealed);
+            }
+        }
+        w.finish()
+    }
+    /// Reads `inspect`'s answer; bytes after the fields are ignored.
+    pub fn decode(body: &[u8]) -> Result<Self, Error> {
+        Self::read(body).ok_or_else(invalid)
+    }
+    fn read(body: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(body);
+        let held = r.u64()? == 1;
+        let (version, seen, ended) = (r.u64()?, r.u64()?, r.u64()?);
+        let n = r.u64()?;
+        let mut ranges = Vec::new();
+        for _ in 0..n.min(MAX_RANGES) {
+            let lo = r.u64()?;
+            let hi = get_hi(&mut r, lo)?;
+            let state = State::parse(&text(&mut r)?)?;
+            ranges.push(RangeView {
+                lo,
+                hi,
+                state,
+                held: r.u64()? == 1,
+                version: r.u64()?,
+                rows: r.u64()?.checked_sub(1),
+                bytes: r.u64()?.checked_sub(1),
+            });
+        }
+        let change = match r.u64()? {
+            0 => None,
+            1 => {
+                let source = r.u64()? == 1;
+                let op = r.u64()?.checked_sub(1);
+                let step = text(&mut r)?;
+                let kind = text(&mut r)?;
+                let lo = r.u64()?;
+                let hi = get_hi(&mut r, lo)?;
+                Some(ChangeView {
+                    source,
+                    op,
+                    step,
+                    kind,
+                    lo,
+                    hi,
+                    peer: text(&mut r)?,
+                    round: r.u64()?,
+                    sealed: r.u64()?,
+                })
+            }
+            _ => return None,
+        };
+        Some(Self {
+            held,
+            version,
+            seen,
+            ended,
+            ranges,
+            change,
+        })
+    }
+    /// The store's rows and bytes over every range, if the store counts.
+    pub fn size(&self) -> Option<(u64, u64)> {
+        self.ranges.iter().try_fold((0u64, 0u64), |(n, b), r| {
+            Some((n.saturating_add(r.rows?), b.saturating_add(r.bytes?)))
+        })
+    }
+}
+
+/// One line of a [`Report`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Line {
+    /// No highest shard number was given: the inventory is unknown.
+    NoNumber,
+    /// The directory did not answer.
+    NoMap,
+    /// The keeper did not answer.
+    NoKeeper,
+    /// A shard in `0..=highest` did not answer.
+    Silent(u64),
+    /// The map names a target that is not a shard of `0..=highest`.
+    Beyond(String),
+    /// A range served by more than one shard.
+    Two {
+        lo: u64,
+        hi: Option<u64>,
+        shards: Vec<u64>,
+    },
+    /// A range served by no shard, and moved by no change in progress.
+    Unserved { lo: u64, hi: Option<u64> },
+    /// An `incoming` range that no change in progress is bringing.
+    Incoming {
+        shard: u64,
+        lo: u64,
+        hi: Option<u64>,
+        /// The round its last page sealed, 0: not sealed.
+        sealed: u64,
+        rows: Option<u64>,
+    },
+    /// A range a shard serves that the directory gives to another
+    /// (`named`: the target the map names, empty if none).
+    Unnamed {
+        shard: u64,
+        lo: u64,
+        hi: Option<u64>,
+        named: String,
+        rows: Option<u64>,
+    },
+    /// The keeper's grant in progress, whose source has no change with its
+    /// `op`.
+    Grant { op: u64, source: String },
+    /// A source's change whose `op` the keeper does not hold as its grant.
+    Ungranted { shard: u64, op: u64 },
+    /// A target's change that no source's change names.
+    Orphan { shard: u64, op: u64 },
+    /// A range set aside by a repair: kept, never served; for the operator
+    /// to export. Does not make the report unclean.
+    Aside {
+        shard: u64,
+        lo: u64,
+        hi: Option<u64>,
+        rows: Option<u64>,
+    },
+    /// A change in progress, resumed by its source's alarm once the map is
+    /// not held. Does not make the report unclean.
+    Change { shard: u64, op: u64, step: String },
+    /// A shard the hold does not name. Does not make the report unclean;
+    /// `repair` refuses to run.
+    NotHeld(u64),
+}
+impl Line {
+    /// Whether the line makes the report unclean.
+    pub fn blocks(&self) -> bool {
+        !matches!(
+            self,
+            Self::Aside { .. } | Self::Change { .. } | Self::NotHeld(_)
+        )
+    }
+}
+fn hex_point(p: u64) -> String {
+    format!("{p:x}")
+}
+fn span(lo: u64, hi: Option<u64>) -> String {
+    format!("{}-{}", hex_point(lo), hi.map_or("max".into(), hex_point))
+}
+impl std::fmt::Display for Line {
+    /// The line as `report-vectors.txt` writes it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoNumber => write!(f, "no-number"),
+            Self::NoMap => write!(f, "no-map"),
+            Self::NoKeeper => write!(f, "no-keeper"),
+            Self::Silent(n) => write!(f, "silent {n}"),
+            Self::Beyond(t) => write!(f, "beyond {t}"),
+            Self::Two { lo, hi, shards } => {
+                let s: Vec<String> = shards.iter().map(u64::to_string).collect();
+                write!(f, "two {} {}", span(*lo, *hi), s.join(","))
+            }
+            Self::Unserved { lo, hi } => write!(f, "none {}", span(*lo, *hi)),
+            Self::Incoming {
+                shard,
+                lo,
+                hi,
+                sealed,
+                ..
+            } => write!(f, "incoming {shard} {} sealed={sealed}", span(*lo, *hi)),
+            Self::Unnamed {
+                shard,
+                lo,
+                hi,
+                named,
+                ..
+            } => write!(
+                f,
+                "unnamed {shard} {} {}",
+                span(*lo, *hi),
+                if named.is_empty() { "-" } else { named }
+            ),
+            Self::Grant { op, source } => write!(f, "grant {op} {source}"),
+            Self::Ungranted { shard, op } => write!(f, "ungranted {shard} {op}"),
+            Self::Orphan { shard, op } => write!(f, "orphan {shard} {op}"),
+            Self::Aside { shard, lo, hi, .. } => write!(f, "aside {shard} {}", span(*lo, *hi)),
+            Self::Change { shard, op, step } => write!(f, "change {shard} {op} {step}"),
+            Self::NotHeld(n) => write!(f, "not-held {n}"),
+        }
+    }
+}
+
+/// What `check` found. Clean only when the highest shard number was given,
+/// every shard from `0` to it, the keeper and the directory answered, and
+/// no line makes it unclean: [`Report::clean`] is computed, never set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub highest: Option<u64>,
+    pub lines: Vec<Line>,
+    /// What was read: each shard of `0..=highest` (`None`: silent), the
+    /// keeper's status and the map.
+    pub shards: Vec<Option<ShardView>>,
+    pub keeper: Option<KeeperStatus>,
+    pub map: Option<Map>,
+}
+impl Report {
+    pub fn clean(&self) -> bool {
+        self.highest.is_some() && self.lines.iter().all(|l| !l.blocks())
+    }
+}
+
+/// The analysis of `check` (ADR 0049, section 9): a pure function of what
+/// it read. `shards[n]` is shard `n`'s view, `None` if it did not answer;
+/// `highest` is the number the listing gave (`None`: no inventory).
+pub fn analyze(
+    names: &Names,
+    highest: Option<u64>,
+    shards: &[Option<ShardView>],
+    keeper: Option<&KeeperStatus>,
+    map: Option<&Map>,
+) -> Vec<Line> {
+    let mut lines = Vec::new();
+    if highest.is_none() {
+        lines.push(Line::NoNumber);
+    }
+    if map.is_none() {
+        lines.push(Line::NoMap);
+    }
+    if keeper.is_none() {
+        lines.push(Line::NoKeeper);
+    }
+    let count = highest.map_or(shards.len() as u64, |h| h.saturating_add(1));
+    for n in 0..count {
+        if shards.get(n as usize).is_none_or(Option::is_none) {
+            lines.push(Line::Silent(n));
+        }
+    }
+    let seen = |n: u64| shards.get(n as usize).and_then(Option::as_ref);
+    let number = |t: &str| names.shard_number(t).filter(|n| *n < count);
+    if let Some(map) = map {
+        // Each target once, in the map's order.
+        let mut beyond: Vec<&str> = Vec::new();
+        for e in &map.entries {
+            if number(&e.target).is_none() && !beyond.contains(&e.target.as_str()) {
+                beyond.push(&e.target);
+            }
+        }
+        lines.extend(beyond.into_iter().map(|t| Line::Beyond(t.into())));
+    }
+    // Changes in progress: a source's row with its op and the range it
+    // moves, and the target it names.
+    let moving: Vec<(u64, &ChangeView)> = (0..count)
+        .filter_map(|n| Some((n, seen(n)?.change.as_ref()?)))
+        .filter(|(_, c)| c.source && c.step != "asked")
+        .collect();
+    let in_change = |p: u64| {
+        moving
+            .iter()
+            .any(|(_, c)| c.lo <= p && c.hi.is_none_or(|h| p < h))
+    };
+    // The elementary segments: every boundary any shard or the map holds.
+    let mut cuts = vec![0u64];
+    for n in 0..count {
+        for r in seen(n).map_or(&[][..], |v| &v.ranges) {
+            cuts.push(r.lo);
+            cuts.extend(r.hi);
+        }
+    }
+    for e in map.map_or(&[][..], |m| &m.entries) {
+        cuts.push(e.lo);
+        cuts.extend(e.hi);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let range_at = |n: u64, p: u64| {
+        seen(n).and_then(|v| {
+            v.ranges
+                .iter()
+                .find(|r| r.lo <= p && r.hi.is_none_or(|h| p < h))
+        })
+    };
+    let mut two: Vec<Line> = Vec::new();
+    let mut none: Vec<Line> = Vec::new();
+    let mut unnamed: Vec<Line> = Vec::new();
+    for (i, lo) in cuts.iter().copied().enumerate() {
+        let hi = cuts.get(i + 1).copied();
+        let serving: Vec<u64> = (0..count)
+            .filter(|n| range_at(*n, lo).is_some_and(|r| r.state == State::Serving))
+            .collect();
+        let named = map
+            .and_then(|m| m.lookup(lo))
+            .map(|e| e.target.clone())
+            .unwrap_or_default();
+        if serving.len() > 1 {
+            extend(
+                &mut two,
+                Line::Two {
+                    lo,
+                    hi,
+                    shards: serving.clone(),
+                },
+            );
+        } else if serving.is_empty() && !in_change(lo) {
+            extend(&mut none, Line::Unserved { lo, hi });
+        }
+        if map.is_some() {
+            for n in &serving {
+                if names.shard(*n) != named {
+                    let rows = range_at(*n, lo).and_then(|r| r.rows);
+                    extend(
+                        &mut unnamed,
+                        Line::Unnamed {
+                            shard: *n,
+                            lo,
+                            hi,
+                            named: named.clone(),
+                            rows,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    lines.extend(two);
+    lines.extend(none);
+    lines.extend(unnamed);
+    for n in 0..count {
+        let Some(v) = seen(n) else { continue };
+        for r in &v.ranges {
+            match r.state {
+                State::Incoming => {
+                    let me = names.shard(n);
+                    let target_op = v
+                        .change
+                        .as_ref()
+                        .filter(|c| !c.source && c.lo == r.lo && c.hi == r.hi)
+                        .and_then(|c| c.op);
+                    let brought = target_op.is_some_and(|op| {
+                        moving.iter().any(|(_, c)| c.op == Some(op) && c.peer == me)
+                    });
+                    if !brought {
+                        let sealed = v.change.as_ref().filter(|_| target_op.is_some());
+                        lines.push(Line::Incoming {
+                            shard: n,
+                            lo: r.lo,
+                            hi: r.hi,
+                            sealed: sealed.map_or(0, |c| c.sealed),
+                            rows: r.rows,
+                        });
+                    }
+                }
+                State::Aside => lines.push(Line::Aside {
+                    shard: n,
+                    lo: r.lo,
+                    hi: r.hi,
+                    rows: r.rows,
+                }),
+                State::Serving | State::Closed => {}
+            }
+        }
+    }
+    for n in 0..count {
+        let Some(c) = seen(n)
+            .and_then(|v| v.change.as_ref())
+            .filter(|c| !c.source)
+        else {
+            continue;
+        };
+        let me = names.shard(n);
+        let op = c.op.unwrap_or(0);
+        if !moving.iter().any(|(_, s)| s.op == c.op && s.peer == me) {
+            lines.push(Line::Orphan { shard: n, op });
+        }
+    }
+    let grant = keeper.and_then(|k| k.current.as_ref());
+    let last_ended = keeper.map_or(0, |k| k.last_ended);
+    for (n, c) in &moving {
+        let Some(op) = c.op else { continue };
+        // Ending: the keeper has released the grant, the source finishes.
+        let ending = matches!(c.step.as_str(), "finishing" | "cancelling") && op <= last_ended;
+        let granted = grant.is_some_and(|g| g.op == op && g.source == names.shard(*n));
+        if keeper.is_some() && !granted && !ending {
+            lines.push(Line::Ungranted { shard: *n, op });
+        } else {
+            lines.push(Line::Change {
+                shard: *n,
+                op,
+                step: c.step.clone(),
+            });
+        }
+    }
+    if let Some(g) = grant {
+        let source = names
+            .shard_number(&g.source)
+            .and_then(|n| seen(n).map(|v| (n, v)));
+        let held = source.is_some_and(|(_, v)| {
+            v.change
+                .as_ref()
+                .is_some_and(|c| c.source && c.op.is_none_or(|op| op == g.op))
+        });
+        // A silent source is reported as silent, not as an orphan.
+        let silent = names
+            .shard_number(&g.source)
+            .is_some_and(|n| n < count && seen(n).is_none());
+        if !held && !silent {
+            lines.push(Line::Grant {
+                op: g.op,
+                source: g.source.clone(),
+            });
+        }
+    }
+    for n in 0..count {
+        if seen(n).is_some_and(|v| !v.held) {
+            lines.push(Line::NotHeld(n));
+        }
+    }
+    lines
+}
+/// Adds a segment's line, merged into the last one when they are the same
+/// finding on adjacent segments.
+fn extend(lines: &mut Vec<Line>, line: Line) {
+    if let Some(last) = lines.last_mut() {
+        match (last, &line) {
+            (
+                Line::Two { hi, shards, .. },
+                Line::Two {
+                    lo,
+                    hi: h,
+                    shards: s,
+                    ..
+                },
+            ) if *hi == Some(*lo) && shards == s => {
+                *hi = *h;
+                return;
+            }
+            (Line::Unserved { hi, .. }, Line::Unserved { lo, hi: h }) if *hi == Some(*lo) => {
+                *hi = *h;
+                return;
+            }
+            (
+                Line::Unnamed {
+                    shard,
+                    hi,
+                    named,
+                    rows,
+                    ..
+                },
+                Line::Unnamed {
+                    shard: s,
+                    lo,
+                    hi: h,
+                    named: m,
+                    ..
+                },
+            ) if *hi == Some(*lo) && shard == s && named == m => {
+                *hi = *h;
+                // A range's count is the range's, not the segment's.
+                let _ = rows;
+                return;
+            }
+            _ => {}
+        }
+    }
+    lines.push(line);
+}
+
+#[cfg(feature = "actor")]
+pub(crate) use node_side::inspect;
+#[cfg(feature = "actor")]
+mod node_side {
+    use super::super::node::{Db, Env, Store, held_in, int, ranges_in, sql};
+    use super::*;
+
+    /// `inspect`: what `check` reads of a shard, served while the map is
+    /// held. Reads only.
+    pub(crate) fn inspect<E: Env, S: Store>(
+        env: &mut E,
+        store: &S,
+    ) -> Result<(u16, Vec<u8>), Error> {
+        let held = held_in(env);
+        let (ranges, version) = ranges_in(env)?;
+        let meta = env
+            .query(
+                "SELECT seen, ended FROM wasmkeep_shard_meta WHERE id = 1",
+                &[],
+            )
+            .map_err(sql)?;
+        let m = meta.first();
+        let (seen, ended) = (
+            int(m.and_then(|r| r.first())).unwrap_or(0),
+            int(m.and_then(|r| r.get(1))).unwrap_or(0),
+        );
+        let mut views = Vec::new();
+        for r in ranges {
+            let size = store.size(env as &mut dyn Db, r.lo, r.hi)?;
+            views.push(RangeView {
+                lo: r.lo,
+                hi: r.hi,
+                state: r.state,
+                held: r.held,
+                version: r.version,
+                rows: size.map(|s| s.0),
+                bytes: size.map(|s| s.1),
+            });
+        }
+        let change = super::super::change::load(env)?.map(|c| ChangeView {
+            source: c.side == super::super::change::Side::Source,
+            op: c.op,
+            step: c.step.as_str().into(),
+            kind: match c.kind {
+                None => String::new(),
+                Some(super::super::change::Kind::Split { .. }) => "split".into(),
+                Some(super::super::change::Kind::Merge { .. }) => "merge".into(),
+            },
+            lo: c.lo,
+            hi: c.hi,
+            peer: c.peer.unwrap_or_default(),
+            round: c.round,
+            sealed: c.sealed,
+        });
+        let view = ShardView {
+            held,
+            version,
+            seen,
+            ended,
+            ranges: views,
+            change,
+        };
+        Ok((200, view.encode()))
+    }
+}

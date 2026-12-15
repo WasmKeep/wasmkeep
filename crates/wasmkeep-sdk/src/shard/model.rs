@@ -178,6 +178,8 @@ pub(super) struct World {
     carry_late: Cell<bool>,
     /// Calls delivered, by `op` (and `drop more` for a drop with rows left).
     calls: RefCell<BTreeMap<String, u64>>,
+    /// The shard class's `WASMKEEP_SHARD_HOLD`, if set.
+    hold: RefCell<Option<String>>,
 }
 struct Ctx<'w> {
     w: &'w World,
@@ -219,6 +221,7 @@ impl World {
             calls: RefCell::new(BTreeMap::new()),
             dir_late: RefCell::new(Vec::new()),
             carry_late: Cell::new(false),
+            hold: RefCell::new(None),
         };
         for name in w.actors.keys() {
             let mut c = w.ctx(name, true);
@@ -477,6 +480,11 @@ impl Env for Ctx<'_> {
         } else {
             at
         };
+    }
+    fn var(&mut self, name: &str) -> Option<String> {
+        (name == node::HOLD_VAR)
+            .then(|| self.w.hold.borrow().clone())
+            .flatten()
     }
     fn me(&self) -> Me {
         let (class, name) = self.me.split_once('/').unwrap();
@@ -1937,3 +1945,6 @@ fn a_source_names_the_target_only_when_asked_and_only_past_the_commit() {
         mapped::key_request_with(&mut r.w.ctx(&shard(0), true), &moving, KeyOp::Get, true).unwrap();
     assert_eq!(parse_refusal(after.0, &after.1).map(|a| a.1), Some(None));
 }
+
+#[path = "model_restore.rs"]
+mod restores;

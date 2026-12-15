@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod actor_list;
 mod actor_read;
 mod actor_restore;
 mod actor_where;
@@ -810,6 +811,7 @@ fn main() -> anyhow::Result<()> {
         Command::Actor(ActorCommand::Delete(args)) => actor_delete(&args),
         Command::Actor(ActorCommand::Restore(args)) => actor_restore::run(&args),
         Command::Actor(ActorCommand::Where(args)) => actor_where::run(&args),
+        Command::Actor(ActorCommand::List(args)) => actor_list::run(&args),
         Command::Actor(ActorCommand::AcceptLoss(args)) => actor_accept_loss(&args),
         Command::App(AppCommand::Delete(args)) => app_delete::run(&args),
         Command::App(AppCommand::Format(args)) => app_format_cmd::run(&args),

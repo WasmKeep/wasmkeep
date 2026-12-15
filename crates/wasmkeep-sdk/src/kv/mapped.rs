@@ -188,6 +188,27 @@ impl Store for KvStore {
         .map_err(sql)
     }
 
+    fn size(
+        &self,
+        db: &mut dyn Db,
+        lo: u64,
+        hi: Option<u64>,
+    ) -> Result<Option<(u64, u64)>, crate::shard::Error> {
+        let rows = db
+            .query(
+                &format!(
+                    "SELECT count(*), coalesce(sum(length(key) + length(value)), 0) FROM {KV} WHERE point >= ?1 AND (?2 IS NULL OR point < ?2)"
+                ),
+                &[pt(lo), opt_pt(hi)],
+            )
+            .map_err(sql)?;
+        let r = rows.first();
+        Ok(Some((
+            int(r.and_then(|r| r.first())).unwrap_or(0),
+            int(r.and_then(|r| r.get(1))).unwrap_or(0),
+        )))
+    }
+
     fn seal_data(&self, db: &mut dyn Db) -> Result<Vec<u8>, crate::shard::Error> {
         let mut w = Writer::default();
         w.u64(seq(db)?);
@@ -384,6 +405,9 @@ pub mod mapped {
         hint: bool,
     ) -> Result<(u16, Vec<u8>), Error> {
         check_key(key)?;
+        if node::held_in(env) {
+            return Ok(node::held_answer());
+        }
         let point = directory::point(key);
         let answer = node::admit_in(env, point).map_err(store_error)?;
         if let Some(refusal) = node::refuse_in(env, answer, point, hint).map_err(store_error)? {
@@ -434,6 +458,9 @@ pub mod mapped {
         after: Option<&[u8]>,
         limit: u32,
     ) -> Result<(u16, Vec<u8>), Error> {
+        if node::held_in(env) {
+            return Ok(node::held_answer());
+        }
         let serving = node::serving_in(env).map_err(store_error)?;
         let now = env.now_ms();
         let (filter, mut params) = shard::in_ranges(&serving, 6);
@@ -495,6 +522,16 @@ pub mod mapped {
     /// The alarm: the change's due steps, then the expiry of the ranges
     /// this shard serves; the alarm is set once, to the earliest of both.
     pub fn on_alarm_with<E: Env>(env: &mut E, config: &Config) -> Result<(), Error> {
+        if node::held_in(env) {
+            // The hold (ADR 0049, section 9): no step, nothing deleted; the
+            // alarm looks again so that the shard resumes once it is lifted.
+            let next = node::on_alarm_with(env, &KvStore, config).map_err(store_error)?;
+            let now = env.now_ms();
+            env.set_alarm(Some(
+                next.unwrap_or(now.saturating_add(node::HOLD_RECHECK_MS)),
+            ));
+            return Ok(());
+        }
         let change = node::on_alarm_with(env, &KvStore, config).map_err(store_error);
         let serving = node::serving_in(env).map_err(store_error)?;
         let now = env.now_ms();

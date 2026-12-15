@@ -4,7 +4,7 @@ import { Reader, Writer, toBytes, MAX_KEY_LEN, header } from './wire';
 import { point } from './directory-state';
 import { PREFIX, HINT_HEADER, defaultConfig, parseRole, sat, num, bytes, end, corrupt, ShardError, type Config, type Row, type Bounds, type Reply } from './shard-state';
 import { host, hostDir } from './shard';
-import { initWith as shardInit, admitIn, refuseIn, servingIn, deltaNeeded, recordDelta, wakeIfLost, transaction, int, blob, pointOf, pt, optPt, textReply, errorReply, type Db, type Env, type Store, type Dir, type Value } from './shard-node';
+import { initWith as shardInit, heldIn, heldAnswer, HOLD_RECHECK_MS, admitIn, refuseIn, servingIn, deltaNeeded, recordDelta, wakeIfLost, transaction, int, blob, pointOf, pt, optPt, textReply, errorReply, type Db, type Env, type Store, type Dir, type Value } from './shard-node';
 import { drive, serveWith } from './shard-change';
 import { serveKeeperWith } from './shard-keeper';
 import { ensure, fromPlain } from './schema';
@@ -43,6 +43,10 @@ export const KvStore: Store = {
     },
     deleteRange(db, lo, hi, limit) { return db.exec(`DELETE FROM ${KV} WHERE key IN (SELECT key FROM ${KV} WHERE point >= ?1 AND (?2 IS NULL OR point < ?2) LIMIT ?3)`, [pt(lo), optPt(hi), BigInt(limit)]); },
     sealData(db) { return new Writer().u64(seq(db)).finish(); },
+    size(db, lo, hi) {
+        const r = db.query(`SELECT count(*), coalesce(sum(length(key) + length(value)), 0) FROM ${KV} WHERE point >= ?1 AND (?2 IS NULL OR point < ?2)`, [pt(lo), optPt(hi)])[0];
+        return [int(r?.[0]) ?? 0n, int(r?.[1]) ?? 0n];
+    },
     applySeal(db, data) { const theirs = num(new Reader(data)); db.exec('UPDATE wasmkeep_shard_kv_meta SET seq = max(seq, ?1) WHERE id = 1', [theirs]); },
 };
 /** Creates the shard module's tables and the store's, and writes the
@@ -106,6 +110,8 @@ export function keyRequest(env: Env, key: Uint8Array, op: KeyOp): Reply { return
 export function keyRequestWith(env: Env, key: Uint8Array, op: KeyOp, hint: boolean): Reply {
     if (key.length > MAX_KEY_LEN)
         return textReply(400, 'key too long');
+    if (heldIn(env))
+        return heldAnswer();
     const p = point(key), refused = refuseIn(env, admitIn(env, p), p, hint);
     if (refused)
         return refused;
@@ -141,6 +147,8 @@ export function inRanges(ranges: Bounds[], first: number): [
     return [clauses.length ? '(' + clauses.join(' OR ') + ')' : '0', params];
 }
 export function listRequest(env: Env, prefix: Uint8Array, after: Uint8Array | undefined, limit: number): Reply {
+    if (heldIn(env))
+        return heldAnswer();
     const serving = servingIn(env), [filter, more] = inRanges(serving, 6);
     const rows = env.query(`SELECT key FROM ${KV} WHERE key >= ?1 AND substr(key, 1, ?2) = ?1 AND (?3 IS NULL OR key > ?3) AND (expires_at IS NULL OR expires_at > ?4) AND ${filter} ORDER BY key LIMIT ?5`, [prefix, BigInt(prefix.length), after ?? null, env.nowMs(), BigInt(limit), ...more]);
     return { status: 200, body: encodeListing(serving, rows.map(r => blob(r[0]) ?? corrupt())) };
@@ -152,6 +160,13 @@ function purge(db: Db, ranges: Bounds[], now: bigint): bigint | undefined {
     return int(db.query(`SELECT MIN(expires_at) FROM ${KV} WHERE expires_at IS NOT NULL AND ${nextFilter}`, params)[0]?.[0]);
 }
 export function onAlarmWith(env: Env, config: Config): void {
+    if (heldIn(env)) {
+        // The hold (ADR 0049, section 9): no step, nothing deleted; the
+        // alarm looks again so that the shard resumes once it is lifted.
+        const next = drive(env, KvStore, config);
+        env.setAlarm(next ?? sat(env.nowMs() + HOLD_RECHECK_MS));
+        return;
+    }
     let next: bigint | undefined, failure: unknown;
     try {
         next = drive(env, KvStore, config);

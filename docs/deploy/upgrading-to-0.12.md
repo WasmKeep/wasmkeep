@@ -33,7 +33,7 @@ What 0.12.0 changes for an operator, in one list:
 - **Sharding in the Rust and TypeScript SDKs, as a preview**: a library
   for apps, with nothing for an operator to do, except that restoring an
   app with a sharded store is
-  [not supported yet](backup-and-restore.md#a-sharded-key-value-store-not-supported-yet).
+  [not supported yet](backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 - **Two old paths removed** ([below](#removed-in-012)).
 
 ## Before you start

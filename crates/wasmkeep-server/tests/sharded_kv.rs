@@ -44,15 +44,18 @@ async fn example_http_api_splits_and_merges() {
         .unwrap();
     let api = format!("http://{addr}/actor/app/main");
     for token in ["", "wrong"] {
-        assert_eq!(
-            c.post(format!("{api}/admin/setup"))
-                .bearer_auth(token)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            403
-        );
+        for op in ["setup", "check?highest=1"] {
+            assert_eq!(
+                c.post(format!("{api}/admin/{op}"))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                403,
+                "{op}"
+            );
+        }
     }
     for path in ["kv/users", "kv/users.0", "directory/shard:users"] {
         assert!(matches!(
@@ -147,6 +150,25 @@ async fn example_http_api_splits_and_merges() {
             assert_eq!(r.text().await.unwrap(), format!("value-{i}"));
         }
     }
+    // After the split and the merge back, both shards exist: `check` with
+    // their highest number is clean (not held, which it reports); without
+    // the number it never is.
+    let r = c
+        .post(format!("{api}/admin/check?highest=1"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.text().await.unwrap(), "not-held 0\nnot-held 1\nclean\n");
+    let r = c
+        .post(format!("{api}/admin/check"))
+        .bearer_auth("test-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    assert!(r.text().await.unwrap().ends_with("not clean\n"));
     let r = c
         .get(format!("{api}/kv?prefix=k1&after=k10"))
         .send()

@@ -504,18 +504,65 @@ without the flag fires them later. The drill
 (`scripts/drills/backup-restore.sh`) starts its throwaway restored node this
 way. An alarm a request on that node sets is also left pending.
 
-### A sharded key-value store: not supported yet
+### A sharded key-value store: hold, then `check`
 
-Restoring an app that holds a sharded key-value store (`kv::Client::on_map`,
-preview), or running `actor restore` on one of its shards, is **not
-supported yet**. A restore puts each actor back at its own moment, and a
-split or a merge that was under way can come back with two shards serving
-one range, or with a range's rows on a shard that no longer serves it
+A restore puts each actor back at its own moment. For a sharded map
+(`kv::Client::on_map`, preview) a split or a merge that was under way can
+come back with two shards serving one range, with a range nobody serves,
+or with a range's rows on a shard that no longer serves it
 ([ADR 0049, section 9](../adr/0049-sharding-on-the-directory.md#9-a-restore-to-an-earlier-point)).
-The tools that make it safe (holding the map, `Admin::check` with an
-inventory of the shards, `Admin::repair`) come in a later version. Until
-then, restore such an app only to a point where no change was in progress,
-which the keeper's `status` lists.
+The same holds for `actor restore` of one shard. Restoring to a point where
+no change was in progress avoids it: the keeper's `status` lists the begin
+and end times of its last 64 changes. Whatever the point, check the map
+before the app takes requests again:
+
+1. **Hold the map.** Deploy the shard class with the configuration value
+   `WASMKEEP_SHARD_HOLD` naming the map (map names separated by commas, or
+   `*` for every map of the class), in the deployed configuration
+   (`wasmkeep deploy --config kv=hold.env`), never in one node's `--env`
+   file: a node without it would serve. While it is set, every shard of
+   the map answers `503` with a body starting `held` to requests for keys
+   and listings (a client reports it as refused, and does not wait it
+   out), refuses `start` and `cancel`, and its alarm takes no step of a
+   change and deletes nothing. `status`, `check` and the calls of a change
+   between shards are still served.
+2. **Count the shards in the bucket.** The restored directory and keeper
+   can omit a shard that still serves, the bucket cannot:
+
+   ```bash
+   wasmkeep actor list acme/shop kv --map users --bucket s3://live/prod
+   # kv/users.0 ... then: highest: 7
+   ```
+
+   It reads the bucket's listing of the class's histories and nothing
+   else. A name it cannot read back (one shortened with a hash) is an
+   error, never skipped.
+3. **Run `Admin::check(Some(highest))`** from the app, behind its own
+   access rule (the example's `POST admin/check?highest=7`). It reads every
+   shard from `0` to that number, the keeper and the directory, and reports
+   each range served by two shards (`two`), by none (`none`), held
+   `incoming` with no change bringing it (`incoming`), or served by a shard
+   the directory does not name (`unnamed`); a keeper's grant whose source
+   has no change (`grant`), a change the keeper does not hold (`ungranted`),
+   a target's change no source names (`orphan`). It is never `clean`
+   without the number, or when a shard, the keeper or the directory does
+   not answer (`no-number`, `silent N`, `no-keeper`, `no-map`), or when the
+   map names a shard above the number (`beyond`). A change in progress that
+   every side agrees on (`change`) is resumed once the hold is lifted, and
+   does not make the report unclean; nor does a range set `aside`. A shard
+   number above the real highest is created as an empty actor by the
+   visit.
+4. **Deploy without the hold** once `check` is clean.
+
+While a report is not clean, do this by hand, then run `check` again:
+
+| Line | What to do |
+| --- | --- |
+| `two`, `unnamed` | Put back the shard the directory does not name (`wasmkeep actor restore`) to a point after its change ended, or restore the whole map to a point with no change in progress. Export its rows first (`wasmkeep actor export`) if both shards may have taken writes since: no rule can choose between them. |
+| `none`, `incoming` | Put back the shard the directory names to a point after the change that brought it the range ended. Never delete an `incoming` range: it can be the only copy left. |
+| `grant`, `ungranted`, `orphan` | Put back the keeper, or the shard named, to a point where it agrees with the other side (the keeper's `status` and the shards' `status` name the change). |
+| `silent`, `no-keeper`, `no-map` | Make the actor reachable, then check again. |
+| `beyond`, `no-number` | Give the highest number `wasmkeep actor list --map` prints. |
 
 ## Inspect one actor
 
