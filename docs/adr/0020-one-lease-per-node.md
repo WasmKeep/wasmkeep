@@ -3188,10 +3188,12 @@ node stops is still caught, by the listing or by the condition of the
 ### Why this hides no twin
 
 - A runtime whose lease task ended holds no lease: the task marks the
-  lease invalid on every way out before it says it ended, so no hold acts
-  and nothing is written under the id by that runtime. A twin's harm is
-  two writers acting on one id; a runtime that cannot act is not one of
-  them.
+  lease invalid on every way out before it says it ended, so it starts no
+  hold and renews no node lease. A write already under way (a release
+  holding its `Hold`) can still land after that, but it is conditional on
+  the record version it read, so it cannot overwrite a successor's
+  record. A twin's harm is two writers acting on one id with valid
+  leases; a runtime with none is not one of them.
 - The process that is still running under the id keeps its own check,
   which judges every other instance's body as before.
 
