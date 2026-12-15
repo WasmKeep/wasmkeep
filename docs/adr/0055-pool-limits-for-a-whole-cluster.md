@@ -94,7 +94,7 @@ pool-total = 40                 # connections for the whole cluster
   node, as today.
 - With a total, **`pool` is a ceiling per node**, no longer the size of
   each node's pool. When the file does not write it, the ceiling is the
-  node's `--max-connections-per-binding` (32 by default), which still
+  node's per-binding limit (a built-in 32, not a flag), which still
   applies in every case and still sizes the descriptor budget (ADR
   0037). `pool` above the total is refused.
 - **A node's bound** is its confirmed claim

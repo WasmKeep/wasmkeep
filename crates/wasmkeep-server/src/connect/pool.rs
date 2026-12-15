@@ -47,7 +47,17 @@
 //! which endpoint a connection goes to, and whether an idle one still
 //! serves a call, is the kind's to say ([`super::endpoints`]). Every
 //! connection, to whichever endpoint, is opened by [`open`] through the
-//! connection policy.
+//! connection policy. With the pool full, a call whose endpoint has no idle
+//! connection waits for one of its own in use ([`Busy`]) rather than close
+//! another endpoint's idle one, unless that one sat idle [`EVICT_IDLE`] or
+//! the call waited [`PATIENCE`] (#662); an endpoint with no connection at
+//! all gets one at once.
+//!
+//! When the app's connectors close ([`AppConnectors::close_all`]: its
+//! tombstone, the service stopping), the transactions across calls the
+//! pools lent end at once, rolled back, a statement running in one
+//! cancelled (#631). A half-open breaker's probe is not held back by the
+//! connect backoff (#637).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -80,6 +90,16 @@ pub(super) const REDIS_CLOSING: Duration = Duration::from_secs(2);
 pub(super) const MAX_WAIT: Duration = Duration::from_secs(1);
 /// An idle connection is closed after this long.
 pub(super) const IDLE_CLOSE: Duration = Duration::from_secs(60);
+/// How long an idle connection that serves other calls than this one (a
+/// cluster's other primaries) is kept for them while this call's own
+/// endpoint has a connection in use to wait for: past it, the full pool
+/// closes it to open one for this call (#662).
+const EVICT_IDLE: Duration = Duration::from_millis(250);
+/// How long a call waits for its own endpoint's connection in use, the
+/// pool full, while another endpoint's connection sits idle: past it, it
+/// closes that one for its own, so no call waits out [`MAX_WAIT`] beside
+/// an idle connection (#662).
+const PATIENCE: Duration = Duration::from_millis(500);
 /// The request cap: SQL and parameters (ADR 0032, section 8).
 pub(super) const MAX_REQUEST: usize = 4 * 1024 * 1024;
 /// Statements in a `batch`, at most.
@@ -97,6 +117,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// for it is 0 (ADR 0055, section 8): nothing was sent, so it is safe to
 /// try again.
 pub(crate) const NO_SHARE: &str = "no pool share";
+/// What a call answers while its binding's breaker is open
+/// ([`super::breaker`]): nothing was dialled or sent, so it is safe to try
+/// again; a text of its own, so a server that is down is told from a full
+/// pool (`pool busy`).
+pub(crate) const BREAKER_OPEN: &str = "breaker open";
 /// The `binding` label of a name the deployed version does not declare.
 pub(crate) const UNDECLARED: &str = "_undeclared";
 
@@ -194,6 +219,46 @@ pub(super) struct Conn {
     pub(super) link: Link,
     /// Bytes its server sent so far ([`Heard`]).
     pub(super) heard: Arc<AtomicU64>,
+    /// Counted among its pool's connections in use at its endpoint while
+    /// out of the idle list ([`Busy`]); `None` while idle.
+    pub(super) busy: Option<Busy>,
+}
+
+/// A pool's connections in use (or being opened) by endpoint: what a
+/// checkout asks before it closes another endpoint's idle connection for
+/// room (#662). Its lock is the innermost: taken under the pool's, never
+/// the other way.
+type BusyAt = Arc<Mutex<HashMap<Endpoint, usize>>>;
+
+/// One connection in use at `at`, or one being opened for it, counted in
+/// its pool's [`BusyAt`] until dropped. Built under the pool's lock by the
+/// checkout that hands the connection (or the slot) out, so no checkout
+/// sees a connection neither idle nor counted.
+pub(super) struct Busy {
+    of: BusyAt,
+    at: Endpoint,
+}
+
+impl Busy {
+    fn new(of: &BusyAt, at: Endpoint) -> Self {
+        *lock(of).entry(at.clone()).or_default() += 1;
+        Self {
+            of: Arc::clone(of),
+            at,
+        }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let mut of = lock(&self.of);
+        if let Some(n) = of.get_mut(&self.at) {
+            *n -= 1;
+            if *n == 0 {
+                of.remove(&self.at);
+            }
+        }
+    }
 }
 
 /// A kind's connection.
@@ -264,6 +329,9 @@ pub(crate) struct AppConnectors {
     /// Whether this node's lease is valid now, in a cluster: a checkout on
     /// a binding with a total verifies it first (ADR 0055, section 4).
     lease: Arc<std::sync::OnceLock<LeaseCheck>>,
+    /// Set once by [`Self::close_all`]: the transactions the pools lent
+    /// end at once ([`super::pg_tx`], #631).
+    closed: tokio::sync::watch::Sender<bool>,
 }
 
 /// Whether this node's lease is valid now.
@@ -327,7 +395,14 @@ impl AppConnectors {
             state: Mutex::default(),
             managed: AtomicBool::new(false),
             lease: Arc::default(),
+            closed: tokio::sync::watch::Sender::new(false),
         }
+    }
+
+    /// Whether [`Self::close_all`] ran, and its signal: a transaction
+    /// across calls ends on it ([`super::pg_tx`]).
+    pub(super) fn closing(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.closed.subscribe()
     }
 
     /// The app's metric labels.
@@ -543,8 +618,13 @@ impl AppConnectors {
         }
     }
 
-    /// Closes every pool (the app's tombstone, or the service stopping).
+    /// Closes every pool (the app's tombstone, or the service stopping):
+    /// their idle connections at once, the ones in use as their calls end,
+    /// and the transactions across calls they lent at once, each rolled
+    /// back and a statement running in one cancelled (ADR 0032, section 7;
+    /// #631).
     pub(crate) fn close_all(&self) {
+        self.closed.send_replace(true);
         let mut state = lock(&self.state);
         for (_, pool) in state.pools.drain() {
             pool.retire();
@@ -826,15 +906,15 @@ impl AppConnectors {
         let to_try = pool.endpoints.to_try(&pool.url, &work);
         let multi = connection.classes.len() > 1;
         let lease = pool
-            .checkout(class, multi, wait, &work, !to_try.is_empty())
+            .checkout(class, multi, wait, &work, to_try.first(), probe.is_some())
             .await;
         crate::metrics::connect_pool_wait(&self.app, binding, started.elapsed());
         let conn = match lease? {
             Lease::Idle(conn) => *conn,
-            Lease::New => {
+            Lease::New(mark) => {
                 // The connect owns the slot until it hands the connection
                 // over, as for a call ([`Self::piece`]).
-                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try);
+                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try, mark);
                 let opened = match waiting.rx.as_mut() {
                     Some(rx) => tokio::time::timeout_at(end, rx).await,
                     None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
@@ -916,7 +996,9 @@ impl AppConnectors {
             crate::metrics::connect_no_share(&self.app, binding);
             return Err(Failure::Unavailable(NO_SHARE.into()));
         }
-        let _probe = pool.admit()?;
+        let probe = pool.admit()?;
+        // The probe's connect is not held back by the backoff (#637).
+        let probing = probe.is_some();
         // The node's budget, from asking for a connection until the answer
         // is read.
         let Ok(_node) = Arc::clone(&self.policy.calls).try_acquire_owned() else {
@@ -946,7 +1028,7 @@ impl AppConnectors {
                     &connection,
                     class,
                     binding,
-                    (end, own, caps),
+                    (end, own, caps, probing),
                     std::time::Instant::now(),
                     w,
                 )
@@ -971,7 +1053,7 @@ impl AppConnectors {
                     &connection,
                     class,
                     binding,
-                    (end, own, caps),
+                    (end, own, caps, probing),
                     started,
                     work,
                 )
@@ -988,7 +1070,7 @@ impl AppConnectors {
             &connection,
             class,
             binding,
-            (end, own, caps),
+            (end, own, caps, probing),
             started,
             work,
         )
@@ -1010,7 +1092,7 @@ impl AppConnectors {
         connection: &Connection,
         class: &str,
         binding: &str,
-        (end, own, caps): (Instant, bool, (u64, u64)),
+        (end, own, caps, probe): (Instant, bool, (u64, u64), bool),
         started: std::time::Instant,
         work: Work,
     ) -> Result<Answer, Failure> {
@@ -1028,7 +1110,8 @@ impl AppConnectors {
                 multi,
                 end.min(now + MAX_WAIT),
                 &work,
-                !to_try.is_empty(),
+                to_try.first(),
+                probe,
             )
             .await;
         crate::metrics::connect_pool_wait(&self.app, binding, started.elapsed());
@@ -1039,20 +1122,21 @@ impl AppConnectors {
             conn: None,
             sent: false,
             committing: false,
+            executed: false,
             phase: redis::Phase::Idle,
             settled: false,
             finished: false,
         };
         match lease {
             Lease::Idle(conn) => call.conn = Some(*conn),
-            Lease::New => {
+            Lease::New(mark) => {
                 // The connect runs on its own, under its own connect timeout,
                 // and owns the slot until it hands the connection over: a
                 // call whose deadline comes first answers `unavailable`, and
                 // the connection, once open, goes idle for the next call. A
                 // deadline cut is never counted as a failed connect.
                 call.finished = true;
-                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try);
+                let (_task, mut waiting) = start_opening(&self.policy, &pool, class, to_try, mark);
                 let opened = match waiting.rx.as_mut() {
                     Some(rx) => tokio::time::timeout_at(end, rx).await,
                     None => return Err(Failure::Unavailable(CONNECT_FAILED.into())),
@@ -1084,9 +1168,15 @@ impl AppConnectors {
         }
         match ran {
             Err(_) => {
-                let sent = call.sent;
+                let (sent, committing) = (call.sent, call.committing);
                 call.abandon();
-                Err(if sent {
+                Err(if committing {
+                    // Its COMMIT may have left: the batch may be kept, as
+                    // when the answer is lost (#608).
+                    Failure::Unknown(
+                        "COMMIT got no answer in time: the batch may have been kept".into(),
+                    )
+                } else if sent {
                     Failure::Timeout
                 } else {
                     Failure::Unavailable("no connection in time".into())
@@ -1115,6 +1205,15 @@ impl AppConnectors {
                     || (matches!(e, ReadError::TooLarge) && matches!(work, Work::Command(_)));
                 call.abandon();
                 Err(redis_failure(&e, &work, phase))
+            }
+            // A MySQL connection that broke before a statement's execution
+            // left (at its prepare: a stale idle connection the server had
+            // closed): nothing of the call ran (#608).
+            Ok(Err(ReadError::Broken)) if kind == ConnectionKind::Mysql && !call.executed => {
+                call.abandon();
+                Err(Failure::Unavailable(
+                    "the connection broke before the statement ran".into(),
+                ))
             }
             Ok(Err(e)) => {
                 let committing = call.committing;
@@ -1166,11 +1265,12 @@ fn start_opening(
     pool: &Arc<Pool>,
     class: &str,
     to_try: Vec<Endpoint>,
+    mark: Option<Busy>,
 ) -> (tokio::task::JoinHandle<()>, Opening) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let (policy, task_pool) = (policy.clone(), Arc::clone(pool));
     let task = spawn_holding_slot(pool, class, move |slot| {
-        opening(policy, task_pool, to_try, slot, tx)
+        opening(policy, task_pool, to_try, slot, tx, mark)
     });
     let waiting = Opening {
         rx: Some(rx),
@@ -1211,10 +1311,15 @@ async fn opening(
     to_try: Vec<Endpoint>,
     mut slot: SlotGuard,
     tx: tokio::sync::oneshot::Sender<Result<Conn, Failure>>,
+    mark: Option<Busy>,
 ) {
     let class = slot.class.clone();
+    // Counted busy at the endpoint it is opened for until the connection
+    // is counted at its own.
+    let _mark = mark;
     match open(&policy, &pool, &to_try).await {
-        Ok(conn) => {
+        Ok(mut conn) => {
+            conn.busy = Some(Busy::new(&pool.busy_at, conn.at.clone()));
             pool.connected(&conn.at);
             slot.armed = false;
             if let Err(Ok(conn)) = tx.send(Ok(conn)) {
@@ -1402,6 +1507,7 @@ async fn open_one(
             at: at.clone(),
             link: Link::Mysql(Box::new(conn)),
             heard: Arc::clone(&heard),
+            busy: None,
         });
     }
     if url.kind == ConnectionKind::Nats {
@@ -1418,6 +1524,7 @@ async fn open_one(
             at: at.clone(),
             link: Link::Nats(conn),
             heard: Arc::clone(&heard),
+            busy: None,
         });
     }
     if url.kind == ConnectionKind::Redis {
@@ -1440,6 +1547,7 @@ async fn open_one(
             at: at.clone(),
             link: Link::Redis(conn),
             heard: Arc::clone(&heard),
+            busy: None,
         });
     }
     let route = Route { addr, tls };
@@ -1465,6 +1573,7 @@ async fn open_one(
         at: at.clone(),
         link: Link::Pg(conn),
         heard,
+        busy: None,
     })
 }
 
@@ -1766,6 +1875,9 @@ struct InFlight {
     sent: bool,
     /// A batch's `COMMIT` may have left.
     committing: bool,
+    /// A MySQL statement's execution may have left (its prepare alone
+    /// runs nothing).
+    executed: bool,
     /// How far a Redis `atomic` got.
     phase: redis::Phase,
     /// A Redis call that ended with nothing of it left running on the
@@ -1838,8 +1950,9 @@ impl InFlight {
                             params: s.params.clone(),
                             rows: matches!(call, mysql::Call::Query(_)),
                         };
-                        let (answer, reusable) =
-                            conn.run_one(&statement, caps, &mut self.sent).await?;
+                        let (answer, reusable) = conn
+                            .run_one(&statement, caps, &mut self.sent, &mut self.executed)
+                            .await?;
                         let answer = answer.map(|o| match o {
                             wasmkeep_wit::wasmkeep::connect::mysql::Outcome::Rows(r) => {
                                 Answer::Mysql(mysql::Answer::Rows(r))
@@ -1852,7 +1965,12 @@ impl InFlight {
                     }
                     mysql::Call::Batch(statements) => {
                         let (answer, reusable) = conn
-                            .run_batch(statements, caps, &mut self.sent, &mut self.committing)
+                            .run_batch(
+                                statements,
+                                caps,
+                                (&mut self.sent, &mut self.executed),
+                                &mut self.committing,
+                            )
                             .await?;
                         (
                             answer.map(|o| Answer::Mysql(mysql::Answer::Batch(o))),
@@ -1939,10 +2057,12 @@ impl Drop for InFlight {
     }
 }
 
-/// What a checkout hands out: an idle connection, or a slot to open one in.
+/// What a checkout hands out: an idle connection, or a slot to open one
+/// in, counted busy at the endpoint it is opened for first (if any) until
+/// the connection is handed over.
 enum Lease {
     Idle(Box<Conn>),
-    New,
+    New(Option<Busy>),
 }
 
 /// One binding's connections on this node, for one URL.
@@ -1975,6 +2095,8 @@ pub(super) struct Pool {
     lend_waiting: std::sync::atomic::AtomicUsize,
     /// The binding's breaker ([`super::breaker`]): a new pool, a new one.
     breaker: Breaker,
+    /// Its connections in use, and the connects in progress, by endpoint.
+    busy_at: BusyAt,
 }
 
 /// One binding's connections on this node across its pool generations
@@ -2077,6 +2199,7 @@ impl Pool {
             lendable: Arc::new(tokio::sync::Semaphore::new(size.saturating_sub(1).max(1))),
             lend_waiting: std::sync::atomic::AtomicUsize::new(0),
             breaker,
+            busy_at: BusyAt::default(),
         });
         // Idle connections close after a minute, so a quiet cluster holds
         // none.
@@ -2126,14 +2249,18 @@ impl Pool {
 
     /// Waits for a slot for `work` until `until`: an idle connection the
     /// kind says serves it, or room for a new one when the kind named
-    /// somewhere to open it (`can_open`).
+    /// somewhere to open it (`to`, the endpoint its connect tries first).
+    /// `probe`: the half-open breaker's one call, which the connect backoff
+    /// does not hold back (#637): the breaker already allows one attempt at
+    /// a time, and its pause is the wait.
     async fn checkout(
         &self,
         class: &str,
         multi: bool,
         until: Instant,
         work: &Work,
-        can_open: bool,
+        to: Option<&Endpoint>,
+        probe: bool,
     ) -> Result<Lease, Failure> {
         // Counted among the waiters from its first wait until it leaves,
         // however it leaves: a call dropped while it waits included.
@@ -2141,10 +2268,16 @@ impl Pool {
             pool: self,
             queued: false,
         };
+        // Past this, the call no longer waits for its own endpoint's
+        // connection while another's sits idle (#662).
+        let patient_until = Instant::now() + PATIENCE;
         loop {
             let notified = self.slots.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // When an idle connection kept for its own endpoint may be
+            // closed for room, if that is what this call waits for.
+            let mut wake: Option<Instant> = None;
             {
                 let mut state = lock(&self.state);
                 if self.retired.load(Ordering::SeqCst) {
@@ -2187,7 +2320,8 @@ impl Pool {
                                 self.gauge("idle", -1);
                             }
                             Fit::Use => {
-                                let conn = state.idle.remove(i);
+                                let mut conn = state.idle.remove(i);
+                                conn.busy = Some(Busy::new(&self.busy_at, conn.at.clone()));
                                 self.gauge("idle", -1);
                                 state.in_use += 1;
                                 slots.held(class);
@@ -2200,22 +2334,30 @@ impl Pool {
                     }
                     // Nowhere to open one: nothing is closed for room, and
                     // nothing is waited for.
-                    if !can_open {
+                    if to.is_none() {
                         drop(slots);
                         queue.leave(&mut state);
                         return Err(Failure::Unavailable(CONNECT_FAILED.into()));
                     }
-                    // Full, and what is idle serves other calls: the oldest
-                    // goes, so one bound holds every endpoint and none
-                    // starves another.
+                    // Full, and what is idle serves other calls: one goes,
+                    // so one bound holds every endpoint and none starves
+                    // another; but not while this call's endpoint has a
+                    // connection in use to wait for and the others' idle
+                    // ones still serve theirs (#662).
                     if slots.open >= cap && !state.idle.is_empty() {
-                        drop(state.idle.remove(0));
-                        slots.gone();
-                        self.gauge("idle", -1);
+                        match self.victim(&state.idle, to, patient_until) {
+                            Ok(i) => {
+                                drop(state.idle.remove(i));
+                                slots.gone();
+                                self.gauge("idle", -1);
+                            }
+                            Err(at) => wake = Some(at),
+                        }
                     }
                     if slots.open < cap {
                         let now = Instant::now();
-                        if state.backoff_until.is_some_and(|t| t > now) || state.attempting {
+                        let backoff = !probe && state.backoff_until.is_some_and(|t| t > now);
+                        if backoff || state.attempting {
                             drop(slots);
                             queue.leave(&mut state);
                             return Err(Failure::Unavailable(CONNECT_FAILED.into()));
@@ -2227,9 +2369,10 @@ impl Pool {
                         slots.open += 1;
                         slots.held(class);
                         drop(slots);
+                        let opening = to.map(|at| Busy::new(&self.busy_at, at.clone()));
                         queue.leave(&mut state);
                         self.gauge("in_use", 1);
-                        return Ok(Lease::New);
+                        return Ok(Lease::New(opening));
                     }
                 }
                 drop(slots);
@@ -2241,9 +2384,53 @@ impl Pool {
                     queue.queued = true;
                 }
             }
-            if tokio::time::timeout_at(until, notified).await.is_err() {
+            let waits_until = wake.map_or(until, |w| w.min(until));
+            if tokio::time::timeout_at(waits_until, notified)
+                .await
+                .is_err()
+                && waits_until >= until
+            {
                 return Err(Failure::Unavailable("pool busy".into()));
             }
+        }
+    }
+
+    /// Which idle connection a call for `to` closes to make room, the pool
+    /// full and none of them serving it: while `to` has a connection in use
+    /// or being opened and the call is not past `patient_until` ([`PATIENCE`]), only one
+    /// idle for at least [`EVICT_IDLE`] (else `Err` with when the call
+    /// looks again: the first one past it, or `patient_until`); of those,
+    /// the oldest whose endpoint keeps another connection, else the oldest.
+    /// Run under the pool's lock.
+    fn victim(
+        &self,
+        idle: &[Conn],
+        to: Option<&Endpoint>,
+        patient_until: Instant,
+    ) -> Result<usize, Instant> {
+        let busy = lock(&self.busy_at);
+        let waits = Instant::now() < patient_until && to.is_some_and(|at| busy.contains_key(at));
+        let held = |at: &Endpoint| {
+            busy.get(at).copied().unwrap_or(0) + idle.iter().filter(|c| &c.at == at).count()
+        };
+        let candidates: Vec<usize> = (0..idle.len())
+            .filter(|&i| !waits || idle[i].idle_since().elapsed() >= EVICT_IDLE)
+            .collect();
+        let oldest =
+            |among: &mut dyn Iterator<Item = usize>| among.min_by_key(|&i| idle[i].idle_since());
+        let spare = oldest(
+            &mut candidates
+                .iter()
+                .copied()
+                .filter(|&i| held(&idle[i].at) > 1),
+        );
+        match spare.or_else(|| oldest(&mut candidates.iter().copied())) {
+            Some(i) => Ok(i),
+            None => Err(idle
+                .iter()
+                .map(|c| c.idle_since() + EVICT_IDLE)
+                .min()
+                .map_or(patient_until, |at| at.min(patient_until))),
         }
     }
 
@@ -2258,6 +2445,7 @@ impl Pool {
         let over = slots.open > self.cap(&slots);
         match conn {
             Some(mut conn) if !self.retired.load(Ordering::SeqCst) && !over => {
+                conn.busy = None;
                 conn.set_idle_since(Instant::now());
                 state.idle.push(conn);
                 self.gauge("idle", 1);
@@ -2488,8 +2676,9 @@ impl Pool {
     }
 
     /// Whether a call starts, by the binding's breaker: refused while it
-    /// is open as the pool's busy signal; the half-open probe holds its
-    /// [`Probe`] until it ends.
+    /// is open, with a text of its own (`breaker open`, not the pool's
+    /// `pool busy`: #674); the half-open probe holds its [`Probe`] until it
+    /// ends.
     fn admit(self: &Arc<Self>) -> Result<Option<Probe>, Failure> {
         match self.breaker.admit(Instant::now()) {
             Admit::Call => Ok(None),
@@ -2497,7 +2686,7 @@ impl Pool {
                 pool: Arc::clone(self),
                 epoch,
             })),
-            Admit::Refused => Err(Failure::Unavailable("pool busy".into())),
+            Admit::Refused => Err(Failure::Unavailable(BREAKER_OPEN.into())),
         }
     }
 
@@ -2509,7 +2698,7 @@ impl Pool {
         {
             crate::metrics::connect_breaker_trip(&self.app, &self.binding);
             // The binding, never a part of the URL.
-            tracing::warn!(app = %self.app, binding = %self.binding, pause_secs = pause.as_secs(), "connection {}: its server did not answer; calls answer unavailable (pool busy) for {} s, then one goes through", self.binding, pause.as_secs());
+            tracing::warn!(app = %self.app, binding = %self.binding, pause_secs = pause.as_secs(), "connection {}: its server did not answer; calls answer unavailable (breaker open) for {} s, then one goes through", self.binding, pause.as_secs());
         }
     }
 
@@ -2683,13 +2872,18 @@ impl AppConnectors {
                 connection.classes.len() > 1,
                 Instant::now() + MAX_WAIT,
                 &any_query(),
-                true,
+                pool.url.hosts.first(),
+                false,
             )
             .await
             .unwrap();
-        assert!(matches!(lease, Lease::New));
+        assert!(matches!(lease, Lease::New(_)));
         let attempting_before = lock(&pool.state).attempting;
-        let (task, waiting) = start_opening(&self.policy, &pool, class, pool.url.hosts.clone());
+        let Lease::New(mark) = lease else {
+            unreachable!("asserted above")
+        };
+        let (task, waiting) =
+            start_opening(&self.policy, &pool, class, pool.url.hosts.clone(), mark);
         if let Some(reached) = reached {
             let until = Instant::now() + Duration::from_secs(10);
             while !reached() {
@@ -2715,11 +2909,12 @@ impl AppConnectors {
                 connection.classes.len() > 1,
                 Instant::now() + Duration::from_secs(1),
                 &any_query(),
-                true,
+                pool.url.hosts.first(),
+                false,
             ),
         )
         .await;
-        let next_checkout = matches!(next, Ok(Ok(Lease::New)));
+        let next_checkout = matches!(next, Ok(Ok(Lease::New(_))));
         if next_checkout {
             // Given back as an opening task would on a failure.
             drop(SlotGuard {
@@ -2763,11 +2958,12 @@ impl AppConnectors {
                 connection.classes.len() > 1,
                 Instant::now() + MAX_WAIT,
                 &any_query(),
-                true,
+                pool.url.hosts.first(),
+                false,
             )
             .await
             .unwrap();
-        assert!(matches!(lease, Lease::New));
+        assert!(matches!(lease, Lease::New(_)));
         let attempting_before = lock(&pool.state).attempting;
         let task = spawn_holding_slot(&pool, class, |slot| async move {
             let _slot = slot;
@@ -2782,6 +2978,17 @@ impl AppConnectors {
             attempting_after,
             self.counts(binding),
         )
+    }
+
+    /// Sets the connect backoff of this app's pool of `binding`, as failed
+    /// connects would: no attempt for `wait` from now.
+    pub(super) fn set_backoff(&self, binding: &str, wait: Duration) {
+        let state = lock(&self.state);
+        if let Some(pool) = state.pools.get(binding) {
+            let mut p = lock(&pool.state);
+            p.backoff = wait;
+            p.backoff_until = Some(Instant::now() + wait);
+        }
     }
 
     /// Connector sockets of the policy not in use.

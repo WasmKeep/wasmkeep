@@ -290,7 +290,11 @@ What the node holds to, whatever the code does:
 - **Rolled back** when the handle is dropped, and when the event ends or
   traps with it open. A handle kept past its event (in a global) answers
   `not-allowed`: no event ever sees another's transaction, and no other
-  actor or app can reach its connection.
+  actor or app can reach its connection. When the app's connections are
+  closed (the app is deleted, or the node stops), an open transaction is
+  rolled back at once, not at its timeout: a statement running in it is
+  cancelled and answers `unknown-outcome` (nothing of the transaction is
+  kept), and its handle answers `not-allowed` from then on.
 - **`commit` reports what happened**: ok only on the server's own
   `COMMIT`; a `sql` error (a deferred constraint, or a transaction a
   statement's error had aborted: the server rolls those back) means
@@ -356,7 +360,7 @@ run twice.**
 | --- | --- | --- |
 | `sql` (a SQLSTATE: `23505` is a unique violation) | The server answered an error; its transaction rolled back, nothing kept | After fixing the cause |
 | `not-allowed` | No such binding, the class is not listed, no URL, or a refused statement; nothing sent | No |
-| `unavailable` | No byte of the call can have reached the server: `pool busy`, `node busy`, `not held` (this node no longer holds the actor), or the connect failed | Yes, it cannot run twice |
+| `unavailable` | No byte of the call can have reached the server: `pool busy`, `breaker open`, `node busy`, `not held` (this node no longer holds the actor), or the connect failed | Yes, it cannot run twice |
 | `timeout` | The deadline passed after the call was sent: what it changes may have been kept, and may still be | Only if keyed |
 | `unknown-outcome` | The connection broke once a byte may have left: what it changes may have been kept | Only if keyed |
 | `too-large` | The request or the answer passed a limit. A request over a limit is not sent; after `batch`, nothing is kept; after `query` or `exec`, the statement ran and what it changed may have been kept | Only if keyed |
@@ -428,8 +432,9 @@ then sends `COMMIT`. An event stopped inside the batch (its wall time, a
 lost lease, a trap) and a node killed outright close the connection
 before `COMMIT`, and PostgreSQL rolls the transaction back; the node also
 sends a cancel. Only a `COMMIT` already sent can be kept, and then all of
-it: the caller that never saw the answer gets `unknown-outcome` (or the
-event never finished), and the keyed rerun lands once.
+it: the caller that never saw the answer, lost or not read before the
+call's timeout, gets `unknown-outcome` saying the batch may have been
+kept (or the event never finished), and the keyed rerun lands once.
 
 ### Reads
 
@@ -623,7 +628,7 @@ ALTER ROLE shop_orders SET idle_in_transaction_session_timeout = '31s';
 ## When the server is down
 
 Each binding has a circuit breaker on each node. After **5 failures in a
-row** to reach its server, the binding answers `unavailable("pool busy")`
+row** to reach its server, the binding answers `unavailable("breaker open")`
 at once, without dialling and without sending, for **1 s**; then one
 call goes through. If that call reaches the server, calls flow again; if
 not, the pause doubles (2 s, 4 s, ... up to **30 s**). So a server that
@@ -670,7 +675,7 @@ state and trips, and for [transactions](#transactions-across-calls)
 and `wasmkeep_connect_rollbacks_total{reason}` (`rollback`, `timeout`,
 `event_end`, `dropped`, `commit_refused` for a `COMMIT` that rolled back
 (refused, or after an earlier error), `broken` for a call on it that broke, timed out or passed a
-cap). An authentication failure is logged
+cap, `closed` for one open when the app's connections were closed). An authentication failure is logged
 once per change of cause, naming the binding and the cause, not the host.
 A trace's `connect` span carries the binding, the kind and the outcome,
 never SQL or a parameter.

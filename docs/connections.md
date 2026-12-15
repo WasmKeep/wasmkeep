@@ -121,7 +121,7 @@ A call goes through these steps in order. Nothing is sent before it holds
 a connection.
 
 1. **The binding's circuit breaker.** While the server has been failing,
-   the call answers `unavailable("pool busy")` at once: no connect, no
+   the call answers `unavailable("breaker open")` at once: no connect, no
    byte sent (see below).
 2. **The node's calls-in-flight budget.** At most 256 calls run at once
    across every binding of a node, divided equally between the apps of a
@@ -137,7 +137,8 @@ a connection.
 4. **A new connection that cannot be opened** answers `unavailable` with
    the fixed text "the connection could not be opened". After a failed
    connect the binding waits before the next attempt (100 ms, doubling up
-   to 10 s), and calls in between answer the same at once.
+   to 10 s), and calls in between answer the same at once. The breaker's
+   one call after its pause is not held back by that wait.
 
 What the guest receives is the `unavailable` variant of `connect-error`.
 Its definition in the connector interface is that no byte of the call can
@@ -150,7 +151,7 @@ model](connect-postgres.md#the-failure-model)).
 
 **When a server is down.** Each binding has a circuit breaker on each
 node. After 5 failures in a row to reach the server, the binding answers
-`unavailable("pool busy")` at once for 1 s, without dialling and without
+`unavailable("breaker open")` at once for 1 s, without dialling and without
 sending. Then one call goes through; if it reaches the server, calls flow
 again, and if not, the pause doubles (2 s, 4 s, up to 30 s). So a server
 that comes back is used again within 30 s, and a dead one costs a node one

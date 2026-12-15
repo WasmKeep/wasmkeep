@@ -93,6 +93,13 @@ The text under a version's heading is its GitHub release text
 
 ### Changed
 
+- **An open circuit breaker answers `unavailable("breaker open")`**
+  (#674), no longer `unavailable("pool busy")`, so a log tells a server
+  that is down from a pool that is full. Both are safe to retry; code
+  that matched the text `pool busy` to spot a down server matches
+  `breaker open` now. A half-open breaker's probe is no longer held back
+  by the connect backoff (#637): a server back up is tried once the
+  breaker's pause has passed, not up to 10 s later.
 - **Language support tiers and the WASI 0.3 column are published**
   (docs). The new [language support policy](docs/language-support.md)
   defines the tiers (Supported, Experimental, Partial / community,
@@ -131,6 +138,26 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **Redis cluster: a binding no longer reopens connections under steady
+  calls** (#662). With the pool full, a call to a primary whose
+  connection was in use closed another primary's idle connection to
+  open its own, so calls spread over every primary reopened connections
+  continuously (about 70 a second per node in a test cluster, with
+  nothing moving). Such a call now waits for its primary's connection,
+  and closes another primary's idle one only when its primary has none,
+  when that connection has been idle 250 ms, or after waiting 500 ms
+  itself. The bound per node is unchanged.
+- **Closing an app's connectors ends the transactions they lent** (#631).
+  When an app is deleted, or the node stops, a PostgreSQL transaction
+  across calls still open is rolled back at once (a statement running in
+  it cancelled, answering `unknown-outcome`) instead of running on to its
+  timeout; its handle answers `not-allowed`, and
+  `wasmkeep_connect_rollbacks_total{reason="closed"}` counts it.
+- **A batch whose `COMMIT` got no answer in time is `unknown-outcome`**
+  (#608), saying it may have been kept, as for a lost answer; it was
+  `timeout`. A MySQL connection that breaks at a statement's prepare (an
+  idle session the server had closed) now answers `unavailable`, safe to
+  retry, instead of `unknown-outcome`: nothing of the statement ran.
 - **NATS: a responder's own `503` is no longer `no-responders`** (#619).
   Only the server's own status (`NATS/1.0 503`, no description, no body,
   no header but `Nats-Subject`) reads as nobody listening, which both

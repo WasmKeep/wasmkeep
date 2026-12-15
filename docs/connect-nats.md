@@ -153,7 +153,7 @@ holds: **a message the app must not send twice needs a key.**
 | `no-responders` | Nobody listens: no subscriber for a request, no stream for a publish to a stream; nothing was kept. Read from the server's own `503` status (no description, no body, no header but `Nats-Subject`); a responder that answers a `503` itself, with a description or a header of its own, is `unknown-outcome` | Yes |
 | `jetstream` | The stream refused the message and did not keep it | After fixing the cause |
 | `not-allowed` | No such binding, another kind, the class is not listed, no URL, or a refused subject or header; nothing sent | No |
-| `unavailable` | Nothing was sent: `pool busy`, `node busy`, `not held`, the connect failed | Yes |
+| `unavailable` | Nothing was sent: `pool busy`, `breaker open`, `node busy`, `not held`, the connect failed | Yes |
 | `timeout` | The deadline passed after the message was sent: it may have been delivered, or kept by a stream | Only if keyed |
 | `unknown-outcome` | The connection broke once a byte may have left; a stream's answer could not be read, carried a status or passed the caps; or a request's reply carried a status: it may have been delivered or kept | Only if keyed |
 | `too-large` | The message passed a limit (not sent), or a request's reply passed the binding's caps (the request went) | A publish: no; a request: only if keyed |
@@ -217,7 +217,7 @@ The binding's circuit breaker works as
 [PostgreSQL's](connect-postgres.md#when-the-server-is-down): after 5
 failures in a row to reach the server (a failed connect, or a call sent
 that heard nothing back for a second before it timed out) it answers
-`unavailable("pool busy")` at once for 1 s, then lets one call through;
+`unavailable("breaker open")` at once for 1 s, then lets one call through;
 the pause doubles up to 30 s while that call fails, and any answer closes
 it. A new connection to another server of the list than the last is counted in `wasmkeep_connect_failovers_total{change="server"}`. Errors the server answers, refusals by the node and
 `unknown-outcome` never count.

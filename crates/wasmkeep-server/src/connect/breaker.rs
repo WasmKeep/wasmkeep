@@ -1,5 +1,5 @@
 //! A binding's circuit breaker: after [`TRIP_AFTER`] failures in a row to
-//! reach its server, a binding answers `unavailable("pool busy")` at once,
+//! reach its server, a binding answers `unavailable("breaker open")` at once,
 //! without dialling or sending, for a pause; then one call goes through
 //! (half-open), and its answer closes the breaker or opens it again for
 //! twice the pause, from [`FIRST_PAUSE`] up to [`MAX_PAUSE`].
@@ -15,6 +15,11 @@
 //! statement refused, a cap, the pool or the node busy) and a call cut
 //! after a byte left (`unknown-outcome`) count neither way, except that
 //! any answer from the server closes the breaker and clears the count.
+//!
+//! The half-open probe is not held back by the pool's connect backoff
+//! (100 ms doubling to 10 s after failed connects, #637): the breaker lets
+//! one call through at a time already, and its pause is the wait, so a
+//! server back up is tried when the pause says.
 //!
 //! The breaker belongs to its pool, and a pool to one URL and one manifest
 //! line: a URL changed (a rotation), or the binding's line, builds a new

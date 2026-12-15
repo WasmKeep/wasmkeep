@@ -64,6 +64,9 @@ enum Mode {
     /// Answers as `Answer`, but refuses a `COMMIT` (a deferred constraint,
     /// a serialization failure): the server rolled the transaction back.
     RefuseCommit,
+    /// Answers as `Answer`, but never answers a `COMMIT`, once read: the
+    /// server has it, the client hears nothing.
+    StallAtCommit,
 }
 
 #[derive(Default)]
@@ -132,6 +135,9 @@ fn server_on(listener: TcpListener, mode: Mode) -> Server {
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let s = Arc::clone(&s);
+            // As the node's own sockets: no delayed acknowledgement between a
+            // call's small writes.
+            let _ = socket.set_nodelay(true);
             tokio::spawn(async move {
                 session(socket, mode, &s).await;
             });
@@ -388,6 +394,11 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 if sql == "COMMIT" {
                     in_tx = false;
                     if mode == Mode::CutAtCommit {
+                        return Ok(());
+                    }
+                    if mode == Mode::StallAtCommit {
+                        let mut sink = [0u8; 256];
+                        while socket.read(&mut sink).await? > 0 {}
                         return Ok(());
                     }
                     if mode == Mode::RefuseCommit {
@@ -2719,6 +2730,13 @@ async fn my_read(io: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 }
 
 async fn mysql_server() -> MysqlServer {
+    mysql_server_cutting(None).await
+}
+
+/// [`mysql_server`], closing the session once it read a command whose
+/// first byte is `cut` (a stale connection the server already closed, as
+/// the next call finds it).
+async fn mysql_server_cutting(cut: Option<u8>) -> MysqlServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (kills, release) = (
@@ -2757,6 +2775,9 @@ async fn mysql_server() -> MysqlServer {
                     return;
                 }
                 while let Ok(command) = my_read(&mut io).await {
+                    if cut.is_some() && command.first().copied() == cut {
+                        return;
+                    }
                     match command.first() {
                         Some(0x03) if command[1..].starts_with(b"KILL QUERY") => {
                             while !r.load(Ordering::SeqCst) {
@@ -3331,7 +3352,7 @@ fn dead(port: u16) -> SocketAddr {
 }
 
 /// A binding whose server is down opens its breaker after failed
-/// connects, answers `unavailable("pool busy")` at once while open,
+/// connects, answers `unavailable("breaker open")` at once while open,
 /// dialling nothing, and closes again once the server is back on the same
 /// address: the probe after the pause reaches it.
 #[tokio::test]
@@ -3340,13 +3361,13 @@ async fn a_dead_postgres_opens_the_breaker_and_a_live_one_closes_it() {
     let at = dead(port);
     let c = sealed_connectors("breaker-pg", "postgres", opened(at), &plain_url(at));
     trip(&c, select).await;
-    // Open: refused at once, as the pool's busy signal.
+    // Open: refused at once, with the breaker's own text (#674).
     let started = std::time::Instant::now();
     let e = c
         .call("c", far(), "main", select(), None)
         .await
         .unwrap_err();
-    assert_eq!(e, Failure::Unavailable("pool busy".into()));
+    assert_eq!(e, Failure::Unavailable("breaker open".into()));
     assert!(started.elapsed() < Duration::from_millis(200));
     assert_eq!(
         series("wasmkeep_connect_breaker_state", "breaker-pg", "").as_deref(),
@@ -3428,7 +3449,7 @@ async fn a_dead_redis_opens_the_breaker_and_a_live_one_closes_it() {
     let c = sealed_connectors("breaker-redis", "redis", opened(at), &url);
     trip(&c, set).await;
     let e = c.call("c", far(), "main", set(), None).await.unwrap_err();
-    assert_eq!(e, Failure::Unavailable("pool busy".into()));
+    assert_eq!(e, Failure::Unavailable("breaker open".into()));
     redis_on(TcpListener::bind(at).await.unwrap());
     answers_again(&c, set, 15).await;
     assert_eq!(c.breaker("main"), Some(Phase::Closed));
@@ -3525,7 +3546,7 @@ async fn silent_timeouts_count_short_ones_and_server_errors_do_not() {
         c.call("c", far(), "main", select(), None)
             .await
             .unwrap_err(),
-        Failure::Unavailable("pool busy".into())
+        Failure::Unavailable("breaker open".into())
     );
 }
 
@@ -3580,7 +3601,7 @@ async fn begin_is_refused_while_the_breaker_is_open() {
         .await
         .err()
         .unwrap();
-    assert_eq!(e, Failure::Unavailable("pool busy".into()));
+    assert_eq!(e, Failure::Unavailable("breaker open".into()));
     let s = server_on(TcpListener::bind(at).await.unwrap(), Mode::Answer);
     answers_again(&c, select, 15).await;
     let tx = begin(&mut ev, Some(Arc::clone(&c)), "c", far(), "main", None)
@@ -3690,4 +3711,230 @@ async fn transactions_are_counted_lent_waited_for_and_rolled_back_by_reason() {
         .as_deref(),
         Some("3")
     );
+}
+
+/// #608, item 5: a batch whose `COMMIT` left and got no answer before
+/// the call's timeout may have been kept: `unknown-outcome` saying so, as
+/// a lost answer does, never a plain `timeout`.
+#[tokio::test]
+async fn a_commit_unanswered_in_time_is_an_unknown_outcome() {
+    let s = server(Mode::StallAtCommit).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let work = Work::Batch(vec![tx_insert(1)]);
+    let e = c
+        .call("c", far(), "main", work, Some(300))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, Failure::Unknown(m) if m.contains("COMMIT") && m.contains("may have been kept")),
+        "{e:?}"
+    );
+    // Before its COMMIT, a timeout is still a timeout.
+    let s = server(Mode::Stall).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let work = Work::Batch(vec![tx_insert(1)]);
+    assert_eq!(
+        c.call("c", far(), "main", work, Some(300))
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+}
+
+fn mysql_select() -> Work {
+    Work::Mysql(super::mysql::Call::Query(
+        wasmkeep_wit::wasmkeep::connect::mysql::Statement {
+            sql: "SELECT 1".into(),
+            params: Vec::new(),
+            rows: true,
+        },
+    ))
+}
+
+fn mysql_connectors(s: &MysqlServer) -> AppConnectors {
+    let url = format!(
+        "mysql://user:pw@{}:{}/db?ssl-mode=DISABLED",
+        s.addr.ip(),
+        s.addr.port()
+    );
+    let c = connectors_for(opened(s.addr), &url, 2);
+    let mut b = binding(2, &["c"]);
+    b.kind = "mysql".into();
+    c.set_bindings(BTreeMap::from([("main".to_owned(), b)]));
+    c
+}
+
+/// #608, item 1: a MySQL connection that breaks at `COM_STMT_PREPARE`
+/// (a stale idle connection the server closed) ran nothing of the
+/// statement: `unavailable`, safe to retry. One that breaks once the
+/// execution left stays `unknown-outcome`.
+#[tokio::test]
+async fn a_mysql_break_at_the_prepare_is_unavailable_and_after_the_execution_unknown() {
+    let s = mysql_server_cutting(Some(0x16)).await;
+    let c = mysql_connectors(&s);
+    let e = c
+        .call("c", far(), "main", mysql_select(), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(&e, Failure::Unavailable(_)), "{e:?}");
+    let s = mysql_server_cutting(Some(0x17)).await;
+    let c = mysql_connectors(&s);
+    let e = c
+        .call("c", far(), "main", mysql_select(), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(&e, Failure::Unknown(_)), "{e:?}");
+}
+
+/// #637: a half-open breaker's probe is not held back by the pool's
+/// connect backoff. One attempt at a time is the breaker's already; the
+/// probe after the pause reaches a server back up at once, whatever wait
+/// the failed connects built.
+#[tokio::test]
+async fn a_half_open_probe_does_not_wait_out_the_connect_backoff() {
+    let port = closed_port().await;
+    let at = dead(port);
+    let c = sealed_connectors("probe-backoff", "postgres", opened(at), &plain_url(at));
+    trip(&c, select).await;
+    // The failed connects' wait, at its longest.
+    c.set_backoff("main", Duration::from_secs(10));
+    let s = server_on(TcpListener::bind(at).await.unwrap(), Mode::Answer);
+    let waited = answers_again(&c, select, 15).await;
+    assert!(waited < Duration::from_secs(4), "{waited:?}");
+    assert_eq!(c.breaker("main"), Some(Phase::Closed));
+    assert!(s.seen.accepted.load(Ordering::SeqCst) >= 1);
+}
+
+/// #631: closing the app's pools (its tombstone) ends the transactions
+/// they lent: one idle between calls is rolled back at once, its handle
+/// answering `not-allowed`; a statement running in one is cut and
+/// cancelled. Neither waits for the transaction's timeout.
+#[tokio::test]
+async fn closing_the_pools_ends_the_transactions_they_lent() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, Some(10_000));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    c.close_all();
+    eventually("the lent connection closed", || c.held("main") == 0).await;
+    let e = tx.run(far(), tx_insert(2), None).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::NotAllowed(m) if m.contains("closed")),
+        "{e:?}"
+    );
+    assert!(!statements(&s).contains(&"COMMIT".to_owned()));
+    // A statement in flight: cut, the cancel sent.
+    let s = server(Mode::StallInTransaction).await;
+    let c = tx_connectors(&s, 2, Some(10_000));
+    let mut ev = EventTransactions::default();
+    let tx = Arc::new(begun(&mut ev, &c).await);
+    let started = std::time::Instant::now();
+    let running = {
+        let tx = Arc::clone(&tx);
+        tokio::spawn(async move { tx.run(far(), tx_insert(1), Some(8_000)).await })
+    };
+    eventually("the statement sent", || {
+        statements(&s).contains(&"INSERT INTO t VALUES (1)".to_owned())
+    })
+    .await;
+    c.close_all();
+    let e = running.await.unwrap().unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(4), "{e:?}");
+    assert!(
+        matches!(&e, Failure::Unknown(m) if m.contains("rolled back")),
+        "{e:?}"
+    );
+    eventually("cancelled", || s.seen.cancels.load(Ordering::SeqCst) == 1).await;
+    eventually("closed", || c.held("main") == 0).await;
+}
+
+/// #662: steady calls spread over several endpoints keep the binding's
+/// connections. A call whose endpoint has a connection in use waits for
+/// it rather than close another endpoint's idle one for a new connection,
+/// so the connections opened stay within the bound however long it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steady_calls_over_several_endpoints_keep_their_connections() {
+    let (a, b, d) = (
+        server(Mode::Answer).await,
+        server(Mode::Answer).await,
+        server(Mode::Answer).await,
+    );
+    let loopback = || ConnectPolicy::allowing(vec!["127.0.0.1/32".parse().unwrap()]);
+    let c = Arc::new(connectors_for(loopback(), &plain_url(a.addr), 4).steering(by_port));
+    let ports = [a.addr.port(), b.addr.port(), d.addr.port()];
+    // Warm: each endpoint has been reached once. (Twelve first calls at
+    // once may open all four for two endpoints, and the third then closes
+    // one for its own: an endpoint is never starved.)
+    for port in ports {
+        c.call("c", far(), "main", to(port), None).await.unwrap();
+    }
+    let calls: Vec<_> = (0..12)
+        .map(|i| {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move {
+                let mut ok = 0;
+                for j in 0..30 {
+                    let port = ports[(i + j) % 3];
+                    // A call that waited out its second answers `pool
+                    // busy`: twelve callers share four connections.
+                    match c.call("c", far(), "main", to(port), None).await {
+                        Ok(_) => ok += 1,
+                        Err(e) => assert_eq!(e, Failure::Unavailable("pool busy".into())),
+                    }
+                }
+                ok
+            })
+        })
+        .collect();
+    let mut ok = 0;
+    for call in calls {
+        ok += call.await.unwrap();
+    }
+    let opened: usize = [&a, &b, &d]
+        .iter()
+        .map(|s| s.seen.accepted.load(Ordering::SeqCst))
+        .sum();
+    // Three to warm up, and at most a pool's worth beyond them.
+    assert!(
+        opened <= 3 + 4,
+        "{opened} connections opened for 360 calls ({ok} answered)"
+    );
+    assert!(ok > 0);
+}
+
+/// #662: an endpoint whose idle connection sat unused gives way to a
+/// call whose own endpoint's connection is busy, so a load that moves
+/// to one endpoint is not left waiting on the others' idle connections.
+#[tokio::test]
+async fn an_idle_connection_left_unused_gives_way_to_a_busy_endpoint() {
+    let (a, b) = (server(Mode::Stall).await, server(Mode::Answer).await);
+    let loopback = || ConnectPolicy::allowing(vec!["127.0.0.1/32".parse().unwrap()]);
+    let c = Arc::new(connectors_for(loopback(), &plain_url(a.addr), 2).steering(by_port));
+    let (pa, pb) = (a.addr.port(), b.addr.port());
+    c.call("c", far(), "main", to(pb), None).await.unwrap();
+    let busy = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.call("c", far(), "main", to(pa), Some(3_000)).await })
+    };
+    eventually("a's first connection in use", || {
+        a.seen.accepted.load(Ordering::SeqCst) == 1 && c.counts("main") == Some((1, 1, 0))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // `b`'s connection has sat idle: closed for `a`'s second, whose call
+    // is sent (and times out on the stalled server) rather than waiting
+    // for `a`'s first.
+    assert_eq!(
+        c.call("c", far(), "main", to(pa), Some(500))
+            .await
+            .unwrap_err(),
+        Failure::Timeout
+    );
+    assert_eq!(a.seen.accepted.load(Ordering::SeqCst), 2);
+    eventually("b's connection closed", || {
+        b.seen.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(busy.await.unwrap().unwrap_err(), Failure::Timeout);
 }

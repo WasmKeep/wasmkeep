@@ -1129,13 +1129,11 @@ async fn a_redirect_to_a_node_not_allowed_is_refused_and_never_dialled() {
 /// a second with nothing moving. `hello` hashes to slot 866, `bar` to
 /// 5061, `foo` to 12182: one key per primary.
 ///
-/// Ignored until the pool's rule changes: the binding's one bound is
-/// shared by every primary, and a call to a primary with no idle
-/// connection of its own, the pool full, closes the oldest idle
-/// connection (another primary's) to open one (`connect/pool.rs`,
-/// `checkout`). Run it with `--run-ignored only`.
+/// The binding's one bound is shared by every primary: a call to a
+/// primary whose connection is in use waits for it, and closes another
+/// primary's idle connection to open its own only when its primary has
+/// none, or that idle one has sat unused (`connect/pool.rs`, `checkout`).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "#662: the pool's eviction across primaries reopens connections"]
 async fn a_static_cluster_under_steady_calls_keeps_its_connections() {
     let all = Arc::new(OnceLock::<[SocketAddr; 3]>::new());
     let mut nodes = Vec::new();
