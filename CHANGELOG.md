@@ -68,13 +68,10 @@ The text under a version's heading is its GitHub release text
   its restore, once the store answered under its id, with no 10 s wait.
   Each `peer-held` tenure costs one more record write, and acknowledges
   at the bucket until it lands (`wasmkeep_witness_rewrites_total{why="unnamed"}`
-  counts one per tenure). Known cost, to be lifted before this release
-  (#681): such a tenure can no longer write "no witness" later. With one
-  eligible peer (two nodes, or three with one away), the drain or
-  two-minute absence of that peer leaves the tenure `spent`, still naming
-  it. No acknowledged write is at risk. While the record names that node,
-  `cluster forget` refuses it, and after an unclean stop of the owner,
-  calls answer 503 until that store answers or the loss is accepted.
+  counts one per tenure). Such a tenure can still drop its witness for
+  "no witness" once when that node drains or stays away with no other to
+  name (#681): the record it acquired with does not count as its "no
+  witness", since no rewrite can repeat its bytes.
 - **The witness store's sweep no longer drops a tenure on an async
   worker** (#620, ADR 0046). Dropping a large tenure (a remove and a
   directory fsync per segment) ran under the store's lock on the async

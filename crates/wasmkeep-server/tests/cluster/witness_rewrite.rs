@@ -18,6 +18,8 @@
 //! - A tenure lost before its restore finished, the stores it could have
 //!   named replaced since (#579): its record names no witness until the
 //!   restore is verified, so the takeover serves, with no `accept-loss`.
+//! - The only peer drained (#681): the record a tenure acquired with does
+//!   not count as its "no witness", so it drops the draining witness.
 
 use super::*;
 
@@ -385,4 +387,59 @@ async fn a_tenure_lost_before_its_restore_leaves_no_tail() {
     );
     call.abort();
     drop((fresh_b, fresh_c));
+}
+
+/// #681: with one eligible peer, a tenure whose record was named after its
+/// restore drops that witness for "no witness" when it drains. `c` is
+/// stopped, so `a`'s only peer is `b`; `b` is asked to drain, and the
+/// holder writes its record again naming no witness, in the same tenure.
+/// (Before, the acquired record counted as the tenure's "no witness" and
+/// it stayed naming `b`, which `cluster forget` then refused to forget.)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_only_peer_draining_leaves_a_record_with_no_witness() {
+    if !over_tls() || !tends() {
+        return;
+    }
+    let mut t = trio().await;
+    t.stop("c").await;
+    // `a`'s view drops `c` within a heartbeat horizon.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (witness, _) = owned_by_a(&t).await;
+    assert_eq!(witness, "b", "c is stopped");
+    let before = record(&t.shared).await.unwrap();
+    drain(&t.shared, "b").await;
+    let started = std::time::Instant::now();
+    let after = loop {
+        let rec = record(&t.shared).await.unwrap();
+        if rec.witness().is_none() {
+            break rec;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "the record still names the draining node: {rec:?}"
+        );
+        // Writes go on, at the bucket once the level ended: the actor
+        // stays resident, its tenure the same.
+        let r = send(t.node("a").addr, "POST", PATH, "").await;
+        assert_eq!(
+            (r.status, r.node.as_deref()),
+            (200, Some("a")),
+            "{}",
+            r.body
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(
+        (after.holder.clone(), after.generation, after.tail()),
+        (before.holder.clone(), before.generation, None),
+        "the same tenure, its record naming nobody"
+    );
+    let page = metrics_page().await;
+    assert!(
+        value(
+            &page,
+            "wasmkeep_witness_rewrites_total{why=\"leaving\",to=\"none\",outcome=\"written\"}"
+        ) >= 1,
+        "{page}"
+    );
 }
