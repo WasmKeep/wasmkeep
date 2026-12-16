@@ -34,9 +34,29 @@ export default defineFront({ fetch(req) {
     }
     if (path === '/counts') {
       if (req.method !== 'GET') return { status: 405 };
-      const views = tree(), [total] = views.read(['total']), { entries, more } = views.list('page:', undefined, 100);
+      // `?after=<page>` pages through the series: up to 100 pages after that one.
+      const after = /[?&]after=([a-z0-9_-]{1,64})(&|$)/.exec(req.path)?.[1];
+      const views = tree(), [total, paid] = views.read(['total', 'paid']), { entries, more } = views.list('page:', after === undefined ? undefined : `page:${after}`, 100);
       // Counts are the root's, a few seconds late by design (`flushEveryMs` at each level).
-      return { headers: json, body: JSON.stringify({ total: Number(total?.count ?? 0n), more, pages: entries.map(([series, t]) => ({ page: series.slice('page:'.length), views: Number(t.count) })) }) };
+      return { headers: json, body: JSON.stringify({ total: Number(total?.count ?? 0n), paid: Number(paid?.count ?? 0n), more, pages: entries.map(([series, t]) => ({ page: series.slice('page:'.length), views: Number(t.count) })) }) };
+    }
+    const one = /^\/count\/([a-z0-9_-]{1,64})$/.exec(path);
+    if (one) {
+      if (req.method !== 'GET') return { status: 405 };
+      const [t] = tree().read([`page:${one[1]}`]);
+      return { headers: json, body: JSON.stringify({ page: one[1], views: Number(t?.count ?? 0n) }) };
+    }
+    if (path === '/stats') {
+      if (req.method !== 'GET') return { status: 405 };
+      // The root's own counters (`gaps` should stay 0), as numbers.
+      const stats = tree().stats();
+      return { headers: json, body: JSON.stringify(Object.fromEntries(Object.entries(stats).map(([k, v]) => [k, Number(v)]))) };
+    }
+    if (path === '/paid') {
+      if (req.method !== 'POST') return { status: 405 };
+      // A durable add: answered once the leaf has it in the bucket, so a node that dies after the answer loses nothing.
+      tree().addDurable(spread(req), [['paid', 1n]]);
+      return { status: 204 };
     }
     if (path === '/setup') {
       if (req.method !== 'POST') return { status: 405 };

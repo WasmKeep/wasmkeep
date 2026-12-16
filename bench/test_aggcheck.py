@@ -1,0 +1,163 @@
+#!/usr/bin/env python3
+"""Tests for bench/aggcheck.py, on synthetic logs and root answers, and once
+end to end against a fake front over HTTP."""
+
+import contextlib
+import http.server
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import aggcheck  # noqa: E402
+
+
+def add(page, outcome, t="add"):
+    return json.dumps({"t": t, "time": 1.0, "page": page, "outcome": outcome,
+                       "status": "204", "ms": 3.0, "target": "http://a"})
+
+
+RUN = [
+    json.dumps({"t": "start", "time": 0.0, "gen": "g0"}),
+    add("p0", "ack"), add("p0", "ack"), add("p1", "ack"),
+    add("p1", "unknown"),            # may or may not have counted
+    add("p2", "refused"),            # not counted
+    add("p2", "unsent"),             # not counted
+    add("paid", "ack", t="paid"), add("paid", "unknown", t="paid"),
+    json.dumps({"t": "skip", "time": 2.0, "kind": "add"}),
+    json.dumps({"t": "end", "time": 3.0}),
+]
+PROBE = [
+    json.dumps({"t": "start", "time": 0.0, "probe": True, "page": "probe"}),
+    json.dumps({"t": "base", "time": 0.1, "views": 0}),
+    json.dumps({"t": "visible", "time": 1.0, "n": 1, "ack_ms": 3.0, "visible_s": 2.5}),
+    json.dumps({"t": "visible", "time": 2.0, "n": 2, "ack_ms": 3.0, "visible_s": 3.5}),
+    json.dumps({"t": "end", "time": 3.0, "acked": 2}),
+]
+# What a good root shows: total = 3 acked + 2 probe adds (+ the unknown one, here counted).
+GOOD = {"total": 6, "paid": 1, "page:p0": 2, "page:p1": 2, "page:probe": 2}
+
+
+def logs(*contents):
+    paths = []
+    for lines in contents:
+        handle = tempfile.NamedTemporaryFile("w", suffix=".ndjson", delete=False, encoding="utf-8")
+        handle.write("\n".join(lines) + "\n")
+        handle.close()
+        paths.append(handle.name)
+    return paths
+
+
+class Judge(unittest.TestCase):
+    def setUp(self):
+        self.paths = logs(RUN, PROBE)
+        self.series, self.probes = aggcheck.read_logs(self.paths)
+
+    def tearDown(self):
+        for p in self.paths:
+            os.unlink(p)
+
+    def judge(self, counts, stats=None, lossy=False, visible=None):
+        return aggcheck.judge(self.series, counts, stats or {"gaps": 0}, self.probes, lossy, visible)
+
+    def test_reads_the_logs(self):
+        self.assertEqual(self.series["total"], {"ack": 5, "unknown": 1})
+        self.assertEqual(self.series["page:p1"], {"ack": 1, "unknown": 1})
+        self.assertEqual(self.series["page:p2"], {"ack": 0, "unknown": 0})
+        self.assertEqual(self.series["paid"], {"ack": 1, "unknown": 1})
+        self.assertEqual(self.series["page:probe"], {"ack": 2, "unknown": 0})
+
+    def test_a_good_root_passes(self):
+        report = self.judge(GOOD)
+        self.assertTrue(report["ok"], report["problems"])
+        self.assertEqual(report["visible"]["p99_s"], 3.5)
+        # The unknown add may also not have counted.
+        report = self.judge(dict(GOOD, total=5, **{"page:p1": 1}))
+        self.assertTrue(report["ok"], report["problems"])
+
+    def test_above_fails(self):
+        report = self.judge(dict(GOOD, **{"page:p0": 3}))
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["problems"][0].startswith("above: page:p0"))
+        report = self.judge(dict(GOOD, **{"page:p2": 1}))
+        self.assertIn("above: page:p2 1 > acknowledged 0 + unknown 0", report["problems"])
+
+    def test_short_fails_unless_lossy(self):
+        counts = dict(GOOD, total=4, **{"page:p0": 1})
+        self.assertFalse(self.judge(counts)["ok"])
+        report = self.judge(counts, lossy=True)
+        self.assertTrue(report["ok"], report["problems"])
+        self.assertEqual(report["short"], {"total": 1, "page:p0": 1})
+
+    def test_a_durable_add_is_never_lost(self):
+        report = self.judge(dict(GOOD, paid=0), lossy=True)
+        self.assertIn("durable_lost: paid 0 < acknowledged 1", report["problems"])
+
+    def test_gaps_and_visibility(self):
+        self.assertIn("gaps: the root's gaps is 2", self.judge(GOOD, {"gaps": 2})["problems"])
+        self.assertIn("visible_late: probe p99 3.5 s > 3.0 s", self.judge(GOOD, visible=3.0)["problems"])
+        self.assertTrue(self.judge(GOOD, visible=6.0)["ok"])
+
+
+class FakeFront(http.server.BaseHTTPRequestHandler):
+    counts = GOOD
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):  # noqa: N802
+        url = urllib.parse.urlparse(self.path)
+        if url.path == "/stats":
+            body = {"gaps": 0, "children": 1}
+        elif url.path == "/counts":
+            pages = sorted((k[5:], v) for k, v in self.counts.items() if k.startswith("page:"))
+            after = urllib.parse.parse_qs(url.query).get("after", [None])[0]
+            if after:
+                pages = [p for p in pages if p[0] > after]
+            # Two pages per answer, to exercise `after`.
+            body = {"total": self.counts["total"], "paid": self.counts["paid"], "more": len(pages) > 2,
+                    "pages": [{"page": p, "views": v} for p, v in pages[:2]]}
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class EndToEnd(unittest.TestCase):
+    def test_against_a_fake_front(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeFront)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        paths = logs(RUN, PROBE)
+        report_path = paths[0] + ".json"
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = aggcheck.main([f"--log={p}" for p in paths] + [
+                    "--target", f"http://127.0.0.1:{server.server_port}", "--wait", "0",
+                    "--visible-p99", "6", "--json", report_path])
+            self.assertEqual(code, 0, out.getvalue())
+            with open(report_path, encoding="utf-8") as handle:
+                report = json.load(handle)
+            self.assertEqual(report["counts"]["series"], 6)
+            self.assertEqual(report["counts"]["total_root"], 6)
+        finally:
+            server.shutdown()
+            for p in paths + [report_path]:
+                if os.path.exists(p):
+                    os.unlink(p)
+
+
+if __name__ == "__main__":
+    unittest.main()
