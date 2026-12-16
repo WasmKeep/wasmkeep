@@ -2491,6 +2491,12 @@ struct HangOneLeaseWrite {
     /// The next this-many releases of ownership records land, and answer
     /// an error.
     lose_owner_release_replies: std::sync::atomic::AtomicU32,
+    /// Reads of ownership records go through this many more times, then
+    /// the next `owner_reads_failed` fail.
+    owner_reads_passed: std::sync::atomic::AtomicU32,
+    /// Reads of ownership records that fail, once `owner_reads_passed`
+    /// ran out.
+    owner_reads_failed: std::sync::atomic::AtomicU32,
 }
 
 impl std::fmt::Display for HangOneLeaseWrite {
@@ -2614,6 +2620,22 @@ impl ObjectStore for HangOneLeaseWrite {
             .load(std::sync::atomic::Ordering::SeqCst);
         if slow > 0 && location.as_ref().starts_with("state/t/default/owners/") {
             tokio::time::sleep(Duration::from_millis(slow)).await;
+        }
+        let seq = std::sync::atomic::Ordering::SeqCst;
+        if location.as_ref().starts_with("state/t/default/owners/")
+            && self
+                .owner_reads_passed
+                .try_update(seq, seq, |n| n.checked_sub(1))
+                .is_err()
+            && self
+                .owner_reads_failed
+                .try_update(seq, seq, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "ownership record read failed".into(),
+            });
         }
         self.inner.get_opts(location, options).await
     }
@@ -3101,6 +3123,8 @@ async fn one_hung_lease_write_does_not_make_the_node_not_ready() {
         owner_writes: std::sync::atomic::AtomicU64::new(0),
         refuse_owner_releases: std::sync::atomic::AtomicBool::new(false),
         lose_owner_release_replies: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_passed: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     let mut config = ClusterConfig::new("a", "http://a", store);
@@ -3142,6 +3166,8 @@ async fn a_clean_stop_during_a_hung_lease_write_still_releases() {
         owner_writes: std::sync::atomic::AtomicU64::new(0),
         refuse_owner_releases: std::sync::atomic::AtomicBool::new(false),
         lose_owner_release_replies: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_passed: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
@@ -3186,6 +3212,8 @@ async fn a_clean_stop_retries_a_failed_released_write() {
         owner_writes: std::sync::atomic::AtomicU64::new(0),
         refuse_owner_releases: std::sync::atomic::AtomicBool::new(false),
         lose_owner_release_replies: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_passed: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
@@ -3231,6 +3259,8 @@ async fn a_released_write_that_landed_unanswered_is_not_retried_wrongly() {
         owner_writes: std::sync::atomic::AtomicU64::new(0),
         refuse_owner_releases: std::sync::atomic::AtomicBool::new(false),
         lose_owner_release_replies: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_passed: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
@@ -3429,6 +3459,8 @@ async fn a_hung_fence_does_not_hold_up_the_listing() {
         owner_writes: std::sync::atomic::AtomicU64::new(0),
         refuse_owner_releases: std::sync::atomic::AtomicBool::new(false),
         lose_owner_release_replies: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_passed: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     // As in the room test: a 3 h ttl, so the node never passes its start
@@ -3763,6 +3795,8 @@ async fn many_parked_releases_land_quickly() {
         owner_writes: std::sync::atomic::AtomicU64::new(0),
         refuse_owner_releases: std::sync::atomic::AtomicBool::new(false),
         lose_owner_release_replies: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_passed: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     let a = fast_node("a", &store);
@@ -3833,6 +3867,8 @@ async fn a_pass_over_a_refusing_bucket_stops_early() {
         owner_writes: std::sync::atomic::AtomicU64::new(0),
         refuse_owner_releases: std::sync::atomic::AtomicBool::new(false),
         lose_owner_release_replies: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_passed: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     let a = fast_node("a", &store);
@@ -4231,6 +4267,8 @@ async fn an_acquisition_whose_epoch_moved_writes_nothing() {
         owner_writes: std::sync::atomic::AtomicU64::new(0),
         refuse_owner_releases: std::sync::atomic::AtomicBool::new(false),
         lose_owner_release_replies: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_passed: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
@@ -4751,6 +4789,8 @@ fn quiet_gate() -> Arc<HangOneLeaseWrite> {
         owner_writes: std::sync::atomic::AtomicU64::new(0),
         refuse_owner_releases: std::sync::atomic::AtomicBool::new(false),
         lose_owner_release_replies: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_passed: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     })
 }
 
@@ -7859,6 +7899,8 @@ async fn pending_pass_release(name: &str) -> PassReleasePending {
         owner_writes: std::sync::atomic::AtomicU64::new(0),
         refuse_owner_releases: std::sync::atomic::AtomicBool::new(false),
         lose_owner_release_replies: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_passed: std::sync::atomic::AtomicU32::new(0),
+        owner_reads_failed: std::sync::atomic::AtomicU32::new(0),
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
     let a = fast_node("a", &store);
@@ -8494,4 +8536,169 @@ async fn a_witness_whose_process_stops_is_away_not_leaving() {
     me.control.write().unwrap().draining.insert("w".to_owned());
     assert_eq!(standing(Some(peer(serving, true, 1))), Standing::Leaving);
     assert_eq!(standing(Some(peer(draining, true, 1))), Standing::Leaving);
+}
+
+/// #718: a hold of `t/c/<name>` that uploaded (its acknowledged head its
+/// own), noted ended-shaped at that head as a delete notes it, an erase
+/// owed for it; then `record` is written over its record and the hold is
+/// dropped. Its release conflicts and comes back superseded, and is read
+/// back. The node, the record key and the hold's generation.
+async fn shaped_hold_released_over(
+    name: &str,
+    record: impl FnOnce(u64) -> wasmkeep_cluster::node_lease::OwnerRecord,
+) -> (Arc<Cluster>, String, u64) {
+    shaped_hold_released_over_in(&quiet_gate(), name, record).await
+}
+
+/// [`shaped_hold_released_over`] over `gate`.
+async fn shaped_hold_released_over_in(
+    gate: &Arc<HangOneLeaseWrite>,
+    name: &str,
+    record: impl FnOnce(u64) -> wasmkeep_cluster::node_lease::OwnerRecord,
+) -> (Arc<Cluster>, String, u64) {
+    use crate::replica::{Replica, SnapshotKind};
+    use wasmkeep_storage::{Storage, StorageConfig};
+    let store: Arc<dyn ObjectStore> = Arc::clone(gate) as Arc<dyn ObjectStore>;
+    let a = fast_node("a", &store);
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    let x = ActorAddress::new("t", "c", name).unwrap();
+    let key = a.owner_key(&x);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(
+        StorageConfig::new(dir.path()),
+        crate::state_dir(&StateRoot::new("", "t", "default")),
+    );
+    let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+    let generation = hold.generation().unwrap();
+    let mut replica = Replica::restore(
+        &a,
+        &x,
+        hold.view(),
+        generation,
+        storage.db_path("c", name),
+        1 << 30,
+    )
+    .await
+    .unwrap();
+    let mut db = storage.open("c", name).unwrap();
+    db.exec("CREATE TABLE t(v)", &[]).unwrap();
+    db.start_capture().unwrap();
+    let all = db.snapshot().unwrap();
+    replica
+        .ship_snapshot(&all, SnapshotKind::First)
+        .await
+        .unwrap();
+    let head = replica.verified_head();
+    drop((db, replica));
+    a.note_ended_shape(&key, generation, head);
+    a.idle_passes.owe_erase(
+        &key,
+        wasmkeep_cluster::replication::SegmentId {
+            generation,
+            txid: 1,
+        },
+    );
+    gate.inner
+        .put(
+            &StorePath::from(key.as_str()),
+            record(generation).encode().into(),
+        )
+        .await
+        .unwrap();
+    drop(hold);
+    assert!(a.releases_done(Duration::from_secs(10)).await);
+    (a, key, generation)
+}
+
+/// #718: the drop's release (`send_release`) of an ended-shaped hold
+/// conflicts with a release of the same record at its generation (the
+/// resolver of an unresolved acquire of this instance at that generation,
+/// or its own earlier try landed with its answer lost): the record read
+/// back names nobody at that generation, so it is handled as landed. Its
+/// ended entry is queued and its owed erase taken, as a release that
+/// landed would; its frozen head's local entry stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_read_back_at_its_generation_queues_its_entry() {
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    let (a, key, generation) = shaped_hold_released_over("read-back", |generation| OwnerRecord {
+        holder: None,
+        generation,
+        recorded: None,
+    })
+    .await;
+    let entry = format!("{generation:020}");
+    assert!(
+        a.queued_ended_entries().iter().any(|k| k.ends_with(&entry)),
+        "no entry at {generation}: {:?}",
+        a.queued_ended_entries()
+    );
+    assert!(!a.idle_passes.owes(&key), "the owed erase was not taken");
+    assert!(
+        a.idle_passes
+            .entries()
+            .iter()
+            .any(|e| e.key == key && e.generation == generation),
+        "no erase queued: {:?}",
+        a.idle_passes.entries()
+    );
+    assert!(a.pending.local_head(&key).is_some(), "the local head went");
+}
+
+/// #718: the same release superseded by another hold's record (released
+/// a generation up): not this release. No entry is queued, the owed erase
+/// stays, nothing is queued for the idle pass, and the local head stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_superseded_by_a_later_record_queues_nothing() {
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    let (a, key, _) = shaped_hold_released_over("superseded", |generation| OwnerRecord {
+        holder: None,
+        generation: generation + 1,
+        recorded: None,
+    })
+    .await;
+    assert!(
+        a.queued_ended_entries().is_empty(),
+        "{:?}",
+        a.queued_ended_entries()
+    );
+    assert!(a.idle_passes.owes(&key), "the owed erase was taken");
+    assert!(a.idle_passes.entries().iter().all(|e| e.key != key));
+    assert!(a.pending.local_head(&key).is_some(), "the local head went");
+}
+
+/// #718: the read back of a superseded release gets no answer: the
+/// release stays pending, and the pending pass sends it and reads again;
+/// that read answers, so its entry is queued and its erase taken. Before,
+/// a read with no answer gave it up as superseded.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_back_with_no_answer_is_read_again_by_the_pending_pass() {
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    let gate = quiet_gate();
+    let (a, key, generation) = shaped_hold_released_over_in(&gate, "unread", |generation| {
+        // From the release on: the conflict's own read goes through,
+        // the read back fails once.
+        let seq = std::sync::atomic::Ordering::SeqCst;
+        gate.owner_reads_passed.store(1, seq);
+        gate.owner_reads_failed.store(1, seq);
+        OwnerRecord {
+            holder: None,
+            generation,
+            recorded: None,
+        }
+    })
+    .await;
+    assert_eq!(
+        gate.owner_reads_failed
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no read failed"
+    );
+    let entry = format!("{generation:020}");
+    assert!(
+        a.queued_ended_entries().iter().any(|k| k.ends_with(&entry)),
+        "no entry at {generation}: {:?}",
+        a.queued_ended_entries()
+    );
+    assert!(!a.idle_passes.owes(&key), "the owed erase was not taken");
 }

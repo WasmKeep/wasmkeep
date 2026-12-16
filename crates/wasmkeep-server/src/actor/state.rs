@@ -1812,7 +1812,7 @@ impl ActorState {
     /// ADR 0054, section 3: the release of this hold, if nothing is
     /// acknowledged after the delete's reset at `head`, writes the actor's
     /// ended entry.
-    fn note_ended_shape_at(&self, head: wasmkeep_cluster::replication::SegmentId) {
+    pub(super) fn note_ended_shape_at(&self, head: wasmkeep_cluster::replication::SegmentId) {
         if let (Some(cluster), Some(generation)) = (&self.cluster, self.hold_generation()) {
             cluster.note_ended_shape(
                 &cluster.owner_key(&self.address),

@@ -19,8 +19,11 @@
 //!   generation now and then, and release. A hold that wrote then clears
 //!   the entries at or below its generation, as the server's release of a
 //!   hold that wrote over an ended actor does (amendment 16); one that did
-//!   not writes the entry of its generation. Both race the removals' and
-//!   the finishers' deletes of entries.
+//!   not writes the entry of its generation, once its release landed. A
+//!   release that comes back superseded is read back (`released_at`): only
+//!   a record naming nobody at its generation is its own, landed with its
+//!   answer lost (#718), and no acquisition above it may have landed
+//!   before the read. Both race the removals' and the finishers' deletes of entries.
 //! - Two **finishers** (`f1`, `f2`) finish a stale mark they find, as the
 //!   removal pass does; `f2` is paused now and then between its read of
 //!   the mark and its claim.
@@ -327,6 +330,9 @@ struct Outcome {
     local_checked: u64,
     /// Clears of the ended entries sent by acquirers that wrote.
     cleared: u64,
+    /// Releases that came back superseded and were read back as landed,
+    /// their answer lost (#718).
+    read_back: u64,
     /// The holds of `a`, `b` and `l` in their tenure: from the acquisition
     /// until their release is sent. Another acquisition then means their
     /// record was deleted or written over under them.
@@ -418,15 +424,51 @@ async fn finish<C: Clock>(
     .await
 }
 
-/// Releases `hold`, again while it has no answer (a release that landed
-/// with its answer lost is then superseded by itself).
-async fn release<C: Clock>(owners: &Owners<Client, C>, hold: &Hold) {
+/// Releases `hold`, again while it has no answer, and tells whether it
+/// landed. A release that landed with its answer lost is then superseded
+/// by itself: as the server does (#718), the record is read back once,
+/// and only one naming nobody at the hold's generation is that release.
+/// Read back so, no acquisition above that generation may have landed
+/// before the read was sent (the record's generation never goes down):
+/// checked. One that lands while the read is on its way may be recorded
+/// first; the read still proves the release landed.
+async fn release<C: Clock>(
+    owners: &Owners<Client, C>,
+    hold: &Hold,
+    who: &str,
+    out: &Mutex<Outcome>,
+) -> bool {
     for _ in 0..20 {
         match owners.release(hold).await {
-            Released::Released | Released::Superseded => return,
+            Released::Released => return true,
+            Released::Superseded => {
+                // Acquisitions that landed before the read is sent: the
+                // read cannot find the record below any of them.
+                let above = out
+                    .lock()
+                    .unwrap()
+                    .acquired
+                    .iter()
+                    .find(|(_, g)| *g > hold.generation)
+                    .cloned();
+                let Ok(Some(_)) = owners.released_at(RECORD, hold.generation).await else {
+                    return false;
+                };
+                let mut out = out.lock().unwrap();
+                out.read_back += 1;
+                if let Some((by, g)) = above {
+                    let violation = format!(
+                        "{who}'s release at {} read back as landed after {by} acquired {g}",
+                        hold.generation
+                    );
+                    out.violations.push(violation);
+                }
+                return true;
+            }
             Released::Pending | Released::Unchanged => sleep(Duration::from_millis(300)).await,
         }
     }
+    false
 }
 
 #[allow(clippy::too_many_lines)]
@@ -824,7 +866,7 @@ async fn acquirer(
         }
         sleep(Duration::from_millis(rng.below(400))).await;
         out.lock().unwrap().releases(who);
-        release(&owners, &hold).await;
+        let landed = release(&owners, &hold, who, &out).await;
         if wrote {
             // ADR 0054, amendment 16: a hold that wrote over an ended
             // actor clears its entries at or below its generation after its
@@ -835,8 +877,10 @@ async fn acquirer(
                 .await;
             client.removing.store(u64::MAX, Ordering::SeqCst);
             out.lock().unwrap().cleared += 1;
-        } else {
-            // The entry the release of an ended-shaped actor writes.
+        } else if landed {
+            // The entry the release of an ended-shaped actor writes, once
+            // it landed (or was read back so): never for a release
+            // another write superseded.
             let _ = client
                 .ep
                 .put(&format!("{ENDED}{:020}", hold.generation), Vec::new())
@@ -929,7 +973,7 @@ async fn local(seed: u64, skew: i64, env: SimEnv, variant: Variant, out: Arc<Mut
             }
         }
         out.lock().unwrap().releases("l");
-        release(&owners, &hold).await;
+        release(&owners, &hold, "l", &out).await;
         // Its file is set aside or replaced by now: once is the case.
         return;
     }
@@ -958,6 +1002,7 @@ fn removals_never_reuse_a_generation_or_lose_a_hold() {
         total.deaths += o.deaths;
         total.local_checked += o.local_checked;
         total.cleared += o.cleared;
+        total.read_back += o.read_back;
     }
     eprintln!("totals: {total:?}");
     if only_seed().is_none() {
@@ -984,6 +1029,10 @@ fn removals_never_reuse_a_generation_or_lose_a_hold() {
             "l never woke the removed actor: {total:?}"
         );
         assert!(total.cleared > 0, "no acquirer cleared entries: {total:?}");
+        assert!(
+            total.read_back > 0,
+            "no release was read back after its answer was lost: {total:?}"
+        );
     }
 }
 
