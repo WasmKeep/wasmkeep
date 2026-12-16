@@ -1343,6 +1343,9 @@ struct Flaky {
     /// Writes of this key fail while set (`nodes/a`: this node cannot
     /// fence a).
     fail_puts_of: Arc<std::sync::Mutex<Option<String>>>,
+    /// The next this-many writes of keys under this prefix fail, not
+    /// applied.
+    fail_puts_under: Arc<std::sync::Mutex<Option<(String, u32)>>>,
     /// The next this-many snapshot (`/snapshot/`) uploads never answer and
     /// are not applied.
     hang_snapshot_puts: Arc<std::sync::atomic::AtomicU32>,
@@ -1413,6 +1416,7 @@ impl Flaky {
             history_deletes_hung: Arc::default(),
             fail_released: Arc::default(),
             fail_puts_of: Arc::default(),
+            fail_puts_under: Arc::default(),
             hang_snapshot_puts: Arc::default(),
             fail_snapshot_puts: Arc::default(),
             late_snapshot_puts: Arc::default(),
@@ -1613,6 +1617,16 @@ impl ObjectStore for Flaky {
             return Err(object_store::Error::Generic {
                 store: "flaky",
                 source: "release refused".into(),
+            });
+        }
+        if let Some((prefix, left)) = self.fail_puts_under.lock().unwrap().as_mut()
+            && *left > 0
+            && location.as_ref().starts_with(prefix.as_str())
+        {
+            *left -= 1;
+            return Err(object_store::Error::Generic {
+                store: "flaky",
+                source: "write refused".into(),
             });
         }
         if self.fail_puts_of.lock().unwrap().as_deref() == Some(location.as_ref()) {

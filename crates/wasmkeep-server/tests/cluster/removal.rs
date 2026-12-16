@@ -653,6 +653,51 @@ async fn lost_release_answer(slow: bool) {
     .await;
 }
 
+/// #718: the write of a delete's entry fails, twice. It is put back on
+/// the queue and written on a later round, and the removal pass removes
+/// the actor by it, in a class without an idle limit. Before, a failed
+/// write was dropped, and the actor kept its record for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_whose_write_failed_is_written_again() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&store),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let shared: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let data = tempfile::tempdir().unwrap();
+    let a = removing("a", data.path(), &shared, |config| {
+        config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(3);
+    })
+    .await;
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/v/unwritten/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let ended = format!("{}/", test_key(Family::Ended, "v/unwritten"));
+    *flaky.fail_puts_under.lock().unwrap() = Some((ended, 2));
+    let r = send(a.addr, "POST", "/actor/v/unwritten/delete-durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "deleted"), "{}", r.body);
+    within("the entry written", Duration::from_secs(20), async || {
+        !entries(&store, "v", "unwritten").await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        flaky.fail_puts_under.lock().unwrap().as_ref().map(|f| f.1),
+        Some(0),
+        "no write of the entry failed"
+    );
+    let history = format!("{}/", test_key(Family::History, "v/unwritten"));
+    within(
+        "the actor removed by the pass",
+        Duration::from_secs(40),
+        async || {
+            owners_key(&store, "v", "unwritten").await.is_none()
+                && keys_under(&store, &history).await.is_empty()
+        },
+    )
+    .await;
+}
+
 /// The generations of `class/name`'s entries in the ended index.
 async fn entries(store: &Arc<dyn ObjectStore>, class: &str, name: &str) -> Vec<u64> {
     let folder = format!(

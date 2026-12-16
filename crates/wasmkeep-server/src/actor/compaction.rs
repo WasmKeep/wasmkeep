@@ -443,6 +443,15 @@ impl Queue {
             .remove(key);
     }
 
+    /// Whether an erase is owed for `key` (tests).
+    #[cfg(test)]
+    pub(crate) fn owes(&self, key: &str) -> bool {
+        self.owed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(key)
+    }
+
     /// How many entries wait (tests).
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {

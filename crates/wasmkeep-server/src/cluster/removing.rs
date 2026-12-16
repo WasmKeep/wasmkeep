@@ -27,6 +27,10 @@ const ENDED_PAGES: usize = 30;
 /// How often the queued entries are written.
 const ENTRIES_EVERY: Duration = Duration::from_secs(1);
 
+/// Writes of one entry that may fail before it is dropped (#718): at
+/// least a minute of rounds.
+const ENTRY_TRIES: u32 = 60;
+
 /// What this node keeps for the removal of ended actors' records.
 #[derive(Debug, Default)]
 pub(crate) struct Removals {
@@ -43,10 +47,16 @@ pub(crate) struct Removals {
     /// Holds a removal judged not ended (by record key, their generation):
     /// their release writes no entry, whatever its shape.
     judged: Mutex<HashMap<String, u64>>,
-    /// Entries to write, after their release landed: each key and its
-    /// body (empty, or the actor's name for a record segment shortened
-    /// with a hash, #610).
-    queued: Mutex<Vec<(String, Vec<u8>)>>,
+    /// Entries to write, after their release landed: each key, its body
+    /// (empty, or the actor's name for a record segment shortened with a
+    /// hash, #610) and the writes of it that failed so far.
+    queued: Mutex<Vec<(String, Vec<u8>, u32)>>,
+    /// Every entry queued (tests).
+    #[cfg(test)]
+    queued_log: Mutex<Vec<String>>,
+    /// Superseded releases whose read back got no answer: by record key,
+    /// the hold's generation and how many in a row (#718).
+    read_backs: Mutex<HashMap<String, (u64, u32)>>,
     /// The names of the actors this node acquired whose record segment is
     /// shortened with a hash: a listing cannot tell them back, so their
     /// entries carry them (#610). Taken by the release of the hold that
@@ -598,8 +608,55 @@ impl Cluster {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if queued.len() < ENTRIES_MAX {
-            queued.push((key, body));
+            #[cfg(test)]
+            self.removals
+                .queued_log
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(key.clone());
+            queued.push((key, body, 0));
+        } else {
+            tracing::warn!(key = %crate::logging::text(&key), "an ended entry was dropped: the queue is full; the actor is found by its expiry or the backfill");
         }
+    }
+
+    /// Every entry this node queued (tests).
+    #[cfg(test)]
+    pub(crate) fn queued_ended_entries(&self) -> Vec<String> {
+        self.removals
+            .queued_log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// The read back of a superseded release of the hold of `key` at
+    /// `generation` got no answer: how many in a row now.
+    pub(crate) fn read_back_unanswered(&self, key: &str, generation: u64) -> u32 {
+        let mut read_backs = self
+            .removals
+            .read_backs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if read_backs.len() >= ENTRIES_MAX && !read_backs.contains_key(key) {
+            read_backs.clear();
+        }
+        let tries = read_backs.entry(key.to_owned()).or_insert((generation, 0));
+        if tries.0 != generation {
+            *tries = (generation, 0);
+        }
+        tries.1 = tries.1.saturating_add(1);
+        tries.1
+    }
+
+    /// The read back of a superseded release of `key` answered, or was
+    /// given up.
+    pub(crate) fn read_back_done(&self, key: &str) {
+        self.removals
+            .read_backs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key);
     }
 
     /// The class and the record segment of an ownership record's key.
@@ -621,10 +678,15 @@ impl Cluster {
     }
 
     /// Writes the queued entries, then the queued clears, once the gate
-    /// reads open; a closed gate drops both (nothing gated is written
-    /// before the finalize, and no entry exists before it). Entries first:
+    /// reads open; a gate read closed drops both (nothing gated is written
+    /// before the finalize, and no entry exists before it), and one not
+    /// read (no answer) puts both back for the next round. Entries first:
     /// one this node queued for an earlier hold of an actor is then
-    /// cleared by a later hold's clear queued here meanwhile.
+    /// cleared by a later hold's clear queued here meanwhile. An entry
+    /// whose write fails is put back, unless a clear of this round covers
+    /// it, up to [`ENTRY_TRIES`] writes; dropped, it is logged (#718:
+    /// idle expiry skips a deleted actor it kept, so only the backfill
+    /// would find it then).
     async fn write_entries(&self) {
         use wasmkeep_cluster::control::Keys as _;
         let queued = std::mem::take(
@@ -641,21 +703,52 @@ impl Cluster {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()),
         );
-        if (queued.is_empty() && clears.is_empty()) || !self.records_removed_gate(false).await {
+        if queued.is_empty() && clears.is_empty() {
             return;
         }
-        for (key, body) in queued {
+        if !self.records_removed_gate(false).await {
+            // Read closed (within its TTL): dropped. Not read: kept.
+            let read = self
+                .removals
+                .gate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some_and(|(at, open)| !open && at.elapsed() < GATE_TTL);
+            if !read {
+                self.put_back(queued, clears);
+            }
+            return;
+        }
+        let mut again = Vec::new();
+        for (key, body, failed) in queued {
             let written = tokio::time::timeout(self.lease_attempt, async {
                 if body.is_empty() {
                     self.control_keys.put_empty(&key).await
                 } else {
-                    self.control_keys.put_body(&key, body).await
+                    self.control_keys.put_body(&key, body.clone()).await
                 }
             })
             .await;
-            if !matches!(written, Ok(Ok(()))) {
-                tracing::debug!(key = %crate::logging::text(&key), "writing an ended entry failed; the actor is found by its expiry or the backfill");
+            if matches!(written, Ok(Ok(()))) {
+                continue;
             }
+            let failed = failed.saturating_add(1);
+            let cleared = clears.iter().any(|(folder, generation)| {
+                key.strip_prefix(folder.as_str())
+                    .and_then(|g| g.parse::<u64>().ok())
+                    .is_some_and(|g| g <= *generation)
+            });
+            if cleared {
+                continue;
+            }
+            if failed < ENTRY_TRIES {
+                again.push((key, body, failed));
+            } else {
+                tracing::warn!(key = %crate::logging::text(&key), tries = failed, "writing an ended entry failed; dropped, the actor is found by the backfill (or a later expiry visit)");
+            }
+        }
+        if !again.is_empty() {
+            self.put_back(again, Vec::new());
         }
         for (folder, generation) in clears {
             let cleared = tokio::time::timeout(
@@ -672,6 +765,35 @@ impl Cluster {
                 tracing::debug!(folder = %crate::logging::text(&folder), "clearing the entries of an actor written again timed out; the removal pass judges it");
             }
         }
+    }
+}
+
+impl Cluster {
+    /// Puts entries and clears not written back at the head of their
+    /// queues, in order, within the bound; past it, logged and dropped.
+    fn put_back(&self, entries: Vec<(String, Vec<u8>, u32)>, clears: Vec<(String, u64)>) {
+        let mut queued = self
+            .removals
+            .queued
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let room = ENTRIES_MAX.saturating_sub(queued.len());
+        let dropped = entries.len().saturating_sub(room);
+        queued.splice(0..0, entries.into_iter().take(room));
+        drop(queued);
+        if dropped > 0 {
+            tracing::warn!(
+                dropped,
+                "ended entries not written were dropped: the queue is full; their actors are found by the backfill"
+            );
+        }
+        let mut queued = self
+            .removals
+            .clears
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let room = ENTRIES_MAX.saturating_sub(queued.len());
+        queued.splice(0..0, clears.into_iter().take(room));
     }
 }
 

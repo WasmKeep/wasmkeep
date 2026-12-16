@@ -845,7 +845,7 @@ What the build found, and what it changed in the record above.
     2026-12-16). Some deleted actors kept their record and their two
     objects for good, in a class with an idle limit until the collector
     restarted, and in a class without one for ever. They never had an
-    entry for their last hold, for two reasons, both fixed here.
+    entry for their last hold, for the reasons below, fixed here.
     - *The entry was never written.* A release is tried for a second in
       the foreground. A try cut off at that bound can still land, its
       answer lost, and the next try (in the foreground or in the
@@ -853,8 +853,8 @@ What the build found, and what it changed in the record above.
       Only a release that landed wrote the entry (section 3) and owed the
       delete's second erase (#472), so a delete's release ending this way
       did neither, and nothing was logged. Now a release that comes back
-      `Superseded` reads the record back once (`Owners::released_at`,
-      bounded by the release's attempt). A record naming nobody at the
+      `Superseded` reads the record back (`Owners::released_at`, bounded
+      by the release's attempt). A record naming nobody at the
       hold's generation is that release: within one incarnation of the
       app only this instance writes that state, since another node's
       acquisition writes a higher generation and a removal writes its
@@ -866,13 +866,28 @@ What the build found, and what it changed in the record above.
       release: the resolver of an unresolved acquire of this instance at
       that generation also writes that state, with the head the
       acquisition recorded, not the one the hold froze. An app recreated
-      within the read's bound restarts its generations; what follows is
-      then only a hint, which the removal judges again under its own hold,
-      and the idle pass checks the app's incarnation before it deletes.
-      Anything else (another hold's record, a mark, no record, or no
-      answer) is superseded, as before. The cost is one GET per
-      superseded release (after a lapse, one per actor taken over). Each
-      release read back as landed is logged at INFO.
+      while the release is pending (which may be long on a slow bucket)
+      restarts its generations; what follows is then only a hint, which
+      the removal judges again under its own hold, and the idle pass
+      checks the app's incarnation before it deletes. Another hold's
+      record, a mark or no record is superseded, as before. A read with
+      no answer keeps the release pending, and the pending pass sends it
+      and reads again, up to 10 passes in a row, then gives it up as
+      superseded (logged at INFO). The cost is one GET per superseded
+      release (after a lapse, one per actor taken over). Each release
+      read back as landed is logged at INFO.
+      **Left:** a release whose answer was lost, after which another node
+      acquires and releases the actor without writing before the read
+      back: the record is at a higher generation, so the read cannot tell
+      that release landed, and no entry is written. Only the fallback
+      below (in a class with an idle limit) or the backfill heals it.
+    - *The entry was written and lost.* A queued entry whose write failed
+      was dropped at debug level, as were the queue's entries when the
+      gate read got no answer. Now a failed write is put back on the
+      queue, up to 60 rounds (a minute or more), unless a clear queued
+      after it covers it; a gate read with no answer keeps the queue; a
+      dropped entry is logged at WARN. A gate read closed still drops
+      them (no entry before the finalize).
     - *The fallback gave up.* Idle expiry visiting such an actor found it
       deleted and compact, but younger than `ended_record_age` (every
       release rewrites the record, which restarts its age). It kept the
@@ -882,7 +897,10 @@ What the build found, and what it changed in the record above.
       (as a delete does), so the release of its hold, a restore that
       writes nothing, writes the entry at that hold's generation. The
       removal pass then removes the actor once its record is old enough,
-      whatever became of the delete's own entry. This is logged at INFO.
+      if the delete's own entry was never written or was lost. This entry
+      is written as any other (retried as above): if its write is given
+      up, later visits still skip the actor until the collector restarts,
+      and the backfill finds it. This is logged at INFO.
     Neither loses data: no acknowledged write is lost and no generation
     is reused; each affected actor kept one record, two small objects
     and no entry. On a cluster that has such actors already,
