@@ -956,14 +956,11 @@ impl<S> Drop for Waiting<S> {
         if let Some(pool) = &self.pool {
             pool.wait_ended();
         }
-        // One fewer ahead of the callers behind it: a free slot it held
-        // back from them (admitted elsewhere, or gone) may now be theirs.
-        let free = self
-            .inner
-            .config
-            .max_resident
-            .saturating_sub(self.inner.tasks.load(std::sync::atomic::Ordering::SeqCst));
-        if others && free > 0 {
+        // One fewer ahead of the callers behind it. A free slot it held
+        // back from them may now be theirs; or it took that slot, and a
+        // caller it held back (without asking for a slot, since one was
+        // free) must now ask for one.
+        if others {
             self.inner.capacity_changed.notify_waiters();
         }
     }
