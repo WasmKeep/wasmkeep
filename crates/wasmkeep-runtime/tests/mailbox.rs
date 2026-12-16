@@ -1138,6 +1138,71 @@ async fn a_waiting_admission_evicts_one_actor_however_often_it_is_woken() {
     assert!(mailboxes.drained(Duration::from_secs(2)).await);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_freed_slot_goes_to_the_longest_waiting_admission() {
+    // One slot, held by an idle actor whose resources take a while to
+    // close. A new name waits for it, then another: when the slot comes
+    // back it goes to the one that has waited longer, every time. A due
+    // alarm waits as a request does; with new names arriving all the time,
+    // a slot that went to the newest waiter left it losing wait after wait
+    // (#714).
+    for round in 0..40 {
+        let gate = DropGate::new();
+        let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (g, d) = (Arc::clone(&gate.0), Arc::clone(&dropped));
+        let mailboxes = Mailboxes::new(
+            MailboxConfig {
+                max_resident: 1,
+                ..MailboxConfig::default()
+            },
+            move |address: ActorAddress| {
+                let state = Recorded {
+                    name: address.name().to_owned(),
+                    dropped: Arc::clone(&d),
+                    gate: (address.name() == "held").then(|| Arc::clone(&g)),
+                };
+                async move { Ok::<_, BoxError>(state) }
+            },
+        );
+        mailboxes
+            .submit(&addr("held"), |_| Box::pin(async {}))
+            .await
+            .unwrap();
+        let admitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wait = |name: &'static str| {
+            let admitted = Arc::clone(&admitted);
+            tokio::spawn(
+                mailboxes.submit_wait(&addr(name), Duration::from_secs(5), move |_| {
+                    admitted.lock().unwrap().push(name);
+                    Box::pin(async {})
+                }),
+            )
+        };
+        let older = wait("older");
+        // `held` was asked to go and is closing (held).
+        let started = std::time::Instant::now();
+        while !dropped.lock().unwrap().contains(&"held".to_owned()) {
+            assert!(started.elapsed() < Duration::from_secs(5), "never evicted");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let tries = mailboxes.tries();
+        let newer = wait("newer");
+        while mailboxes.tries() == tries {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        gate.release();
+        older.await.unwrap().unwrap();
+        newer.await.unwrap().unwrap();
+        assert_eq!(
+            *admitted.lock().unwrap(),
+            ["older", "newer"],
+            "round {round}: the slot went to the newer waiter"
+        );
+        mailboxes.close();
+        assert!(mailboxes.drained(Duration::from_secs(2)).await);
+    }
+}
+
 #[tokio::test]
 async fn factory_panics_fail_only_the_current_event() {
     for during_poll in [false, true] {
