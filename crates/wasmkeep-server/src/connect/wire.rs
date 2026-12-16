@@ -1088,6 +1088,10 @@ pub(super) async fn cancel(route: &Route, key: (i32, i32)) -> bool {
     let Ok(tcp) = route.addr.dial().await else {
         return false;
     };
+    // Armed for the whole cancellation (#627): every write (the TLS hello,
+    // the cancel key) checks the address again, so a revocation while the
+    // server's SSL answer is on its way stops it.
+    let (tcp, _) = super::policy::Gated::new(tcp, &route.addr);
     let Ok(mut io) = secure(tcp, route.tls.as_ref()).await else {
         return false;
     };
@@ -1154,6 +1158,39 @@ mod tests {
         assert!(cancel(&route_to(&open, addr), (1, 2)).await);
         let got = server.await.unwrap();
         assert_eq!(&got[..4], &16u32.to_be_bytes());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_revoked_while_its_ssl_request_waits_sends_nothing_more() {
+        // #627: the cancel's connection opened and asked for TLS; the
+        // binding's list changed while the server's answer was on its way.
+        // An `S` then triggers no TLS hello, and the cancel key never
+        // leaves.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let policy = super::super::ConnectPolicy::allowing(vec!["127.0.0.0/8".parse().unwrap()])
+            .scoped("main", &[]);
+        let route = Route {
+            addr: Checked::under(&policy, addr, false),
+            tls: Some((
+                policy.tls_config().unwrap(),
+                rustls::pki_types::ServerName::try_from("localhost".to_owned()).unwrap(),
+            )),
+        };
+        let cancelling = tokio::spawn(async move { cancel(&route, (1, 2)).await });
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut ssl_request = [0u8; 8];
+        s.read_exact(&mut ssl_request).await.unwrap();
+        policy.revoke();
+        s.write_all(b"S").await.unwrap();
+        let mut got = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            s.read_to_end(&mut got),
+        )
+        .await;
+        assert!(got.is_empty(), "{} bytes after the revocation", got.len());
+        assert!(!cancelling.await.unwrap());
     }
 
     fn msg(tag: u8, body: &[u8]) -> Vec<u8> {
