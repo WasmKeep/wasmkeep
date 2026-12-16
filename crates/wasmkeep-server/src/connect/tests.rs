@@ -3993,6 +3993,42 @@ async fn closing_the_pools_ends_the_transactions_they_lent() {
     eventually("closed", || c.held("main") == 0).await;
 }
 
+/// #627: a connect under way when a deploy changes the binding's list
+/// stops at its next check: the socket that opens after is closed unused,
+/// and the server never gets the startup message (the user, the login).
+#[tokio::test]
+async fn a_connect_under_way_when_the_list_changes_sends_no_credentials() {
+    let stuck = super::policy::stall::stalled().await;
+    let elsewhere = server(Mode::Answer).await;
+    let c = Arc::new(AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opening(&[stuck.addr, elsewhere.addr]),
+        BTreeMap::from([("main".to_owned(), plain_url(stuck.addr))]),
+    ));
+    let with = |at: SocketAddr| {
+        BTreeMap::from([(
+            "main".to_owned(),
+            Connection {
+                allow_connection: vec![only(at)],
+                ..binding(2, &["c"])
+            },
+        )])
+    };
+    c.set_bindings(with(stuck.addr));
+    let calling = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    c.set_bindings(with(elsewhere.addr));
+    let reads = stuck.release(Duration::from_millis(2_500)).await;
+    assert!(
+        reads.iter().all(Vec::is_empty),
+        "a byte reached the server the new list leaves out: {reads:?}"
+    );
+    assert!(calling.await.unwrap().is_err());
+}
+
 /// #627: a deploy that changes a binding's `allow-connection` revokes its
 /// old pool at once. A transaction it lent, idle between calls, ends:
 /// its connection closed (which rolls it back on the server) without

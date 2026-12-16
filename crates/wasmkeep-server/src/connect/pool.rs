@@ -70,7 +70,7 @@ use wasmkeep_wit::wasmkeep::connect::redis::Reply;
 
 use super::breaker::{Admit, Breaker, Change, Heard, Phase, SILENCE};
 use super::endpoints::{self, Endpoints, Fit, Keys};
-use super::policy::{ConnectFailure, ConnectPolicy};
+use super::policy::{ConnectFailure, ConnectPolicy, Gated};
 use super::wire::{self, ReadError, Route, Startup};
 use super::{CONNECT_FAILED, Failure, mysql, nats, redis, sql};
 use crate::apps::Connection;
@@ -1607,10 +1607,37 @@ async fn open_one(
     at: &Endpoint,
     deadline: Instant,
 ) -> Result<Conn, ConnectFailure> {
-    let (url, keys) = (&pool.url, &pool.keys);
+    let url = &pool.url;
     let (tcp, addr) = policy
         .connect(&at.host, at.port, url.plain, deadline)
         .await?;
+    // Until the connection has authenticated, each write checks the
+    // address again (#627): a revocation since the socket opened stops
+    // the TLS hello, the startup message, the login, `AUTH` or `CONNECT`.
+    let (tcp, armed) = Gated::new(tcp, &addr);
+    let checked = addr.clone();
+    let conn = open_session(policy, pool, at, deadline, tcp, addr).await;
+    match conn {
+        Ok(conn) => {
+            armed.store(false, Ordering::SeqCst);
+            Ok(conn)
+        }
+        Err(_) if !checked.permitted() => Err(ConnectFailure::Refused),
+        Err(why) => Err(why),
+    }
+}
+
+/// [`open_one`]'s session on a socket the policy opened: TLS and the
+/// kind's handshake.
+async fn open_session(
+    policy: &ConnectPolicy,
+    pool: &Pool,
+    at: &Endpoint,
+    deadline: Instant,
+    tcp: Gated<tokio::net::TcpStream>,
+    addr: super::policy::Checked,
+) -> Result<Conn, ConnectFailure> {
+    let (url, keys) = (&pool.url, &pool.keys);
     let (tcp, heard) = Heard::new(tcp);
     let tls = if url.plain {
         None

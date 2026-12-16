@@ -1413,6 +1413,9 @@ pub(in crate::connect) async fn kill(route: &Route, thread: u32) -> bool {
     let Ok(tcp) = route.addr.dial().await else {
         return false;
     };
+    // Every write checks the address again (#627): a revocation since the
+    // socket opened stops the login, which carries the password.
+    let (tcp, _) = super::super::policy::Gated::new(tcp, &route.addr);
     let Ok(mut conn) = Conn::login(Box::new(tcp), route.clone(), Startup::default()).await else {
         return false;
     };
@@ -1466,6 +1469,31 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_kill_session_revoked_before_its_login_sends_none() {
+        // #627: `KILL QUERY`'s session opened, then the binding's list
+        // changed before the server's greeting came: the login (with the
+        // binding's password) is never written.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let policy = crate::connect::ConnectPolicy::allowing(vec!["127.0.0.0/8".parse().unwrap()])
+            .scoped("main", &[]);
+        let mut r = route(false);
+        r.addr = Checked::under(&policy, addr, true);
+        let killing = tokio::spawn(async move { kill(&r, 7).await });
+        let (mut server, _) = l.accept().await.unwrap();
+        policy.revoke();
+        write_packet(&mut server, 0, &greeting(CACHING_SHA2, false)).await;
+        let mut got = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            server.read_to_end(&mut got),
+        )
+        .await;
+        assert!(got.is_empty(), "the login was written: {} bytes", got.len());
+        assert!(!killing.await.unwrap());
     }
 
     fn route(tls: bool) -> Route {

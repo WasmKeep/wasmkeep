@@ -540,6 +540,78 @@ async fn a_sentinel_outside_the_bindings_allow_connection_is_never_asked() {
     assert_eq!(s1.accepted(), 0, "a sentinel outside the binding was asked");
 }
 
+/// A loopback listener with a full accept queue: a connect to it waits
+/// (its SYN dropped, retried a second later) until the queue is emptied.
+async fn stalled() -> (SocketAddr, TcpListener, Vec<TcpStream>) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut fillers = Vec::new();
+    for _ in 0..16 {
+        match tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => fillers.push(s),
+            _ => break,
+        }
+    }
+    (addr, listener, fillers)
+}
+
+/// #627: a sentinel whose connect was under way when the binding's list
+/// changed to leave it out never gets the URL's credentials: the socket
+/// that opens after is closed unused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sentinel_connect_under_way_when_the_list_changes_sends_no_auth() {
+    let primary = scripted(server("master", "+OK\r\n")).await;
+    let (stuck, listener, fillers) = stalled().await;
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_scoped(
+        dir.path(),
+        &[(
+            "one",
+            format!("redis://:pw@{stuck}"),
+            sentinel_mode("mymaster"),
+        )],
+        &allow(&[stuck, primary.addr]),
+        &[stuck, primary.addr],
+    )
+    .await;
+    let calling = {
+        let probe = Node {
+            addr: node.addr,
+            _service: node._service.clone(),
+        };
+        tokio::spawn(async move { post(&probe, "x", "command?b=one", "GET\nk").await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut narrowed = connection(sentinel_mode("mymaster"));
+    narrowed.allow_connection = vec![
+        format!("[{}/32]:{}", primary.addr.ip(), primary.addr.port())
+            .parse()
+            .unwrap(),
+    ];
+    node._service
+        .apply_connections(std::collections::BTreeMap::from([(
+            "one".to_owned(),
+            narrowed,
+        )]));
+    drop(fillers);
+    let until = tokio::time::Instant::now() + Duration::from_millis(2_500);
+    let mut got = Vec::new();
+    while let Ok(Ok((mut s, _))) = tokio::time::timeout_at(until, listener.accept()).await {
+        let mut buf = [0u8; 1024];
+        if let Ok(Ok(n)) = tokio::time::timeout_at(until, s.read(&mut buf)).await {
+            got.extend_from_slice(&buf[..n]);
+        }
+    }
+    assert!(
+        got.is_empty(),
+        "the sentinel got {:?}",
+        String::from_utf8_lossy(&got)
+    );
+    let _ = calling.await;
+}
+
 /// #627: a deploy that narrows a binding revokes what its old pool holds.
 /// A background question to the sentinels already under way when the new
 /// list applies (the first sentinel silent, so it moves on to the next)

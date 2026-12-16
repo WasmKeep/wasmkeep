@@ -48,7 +48,7 @@ use wasmkeep_wit::wasmkeep::connect::redis::Node;
 
 use super::super::Failure;
 use super::super::endpoints::{Endpoints, Fit};
-use super::super::policy::{Admission, ConnectFailure, ConnectPolicy};
+use super::super::policy::{Admission, ConnectFailure, ConnectPolicy, Gated};
 use super::super::pool::{Answer, Conn, Link, Work};
 use super::Startup;
 use crate::secrets::{ConnectionUrl, Endpoint};
@@ -283,7 +283,9 @@ impl Primary {
                 .connect(&sentinel.host, sentinel.port, url.plain, until)
                 .await
             {
-                Ok((tcp, _)) => tcp,
+                // Every write to it checks the address again (#627): a
+                // revocation since the socket opened stops `AUTH`.
+                Ok((tcp, checked)) => Gated::new(tcp, &checked).0,
                 Err(ConnectFailure::OutsideBinding) => {
                     sentinels_outside += 1;
                     continue;
@@ -321,7 +323,7 @@ impl Primary {
         policy: &ConnectPolicy,
         url: &ConnectionUrl,
         sentinel: &Endpoint,
-        tcp: tokio::net::TcpStream,
+        tcp: Gated<tokio::net::TcpStream>,
         until: Instant,
     ) -> Option<Endpoint> {
         let tls = if url.plain {

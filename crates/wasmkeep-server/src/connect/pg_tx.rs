@@ -359,13 +359,16 @@ impl TxHandle {
         let narrowed = shared.narrowed.clone();
         let ran = match lent.wire() {
             Some(conn) => {
+                // Closed or revoked first (#627): a statement not yet
+                // written is not written.
                 tokio::select! {
+                    biased;
+                    () = closed(closing) => Err(Ended::Closed),
+                    () = closed(narrowed) => Err(Ended::Narrowed),
                     ran = tokio::time::timeout_at(
                         end,
                         conn.run_in_transaction(&statement, shared.caps, &mut sent),
                     ) => Ok(ran),
-                    () = closed(closing) => Err(Ended::Closed),
-                    () = closed(narrowed) => Err(Ended::Narrowed),
                 }
             }
             None => Ok(Ok(Err(ReadError::Protocol))),

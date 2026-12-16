@@ -1407,30 +1407,33 @@ of a `MOVED` or `ASK`, every host of a multi-host PostgreSQL or MySQL
 URL, and the second connection of a PostgreSQL cancel or a MySQL `KILL
 QUERY`, which is dialled through the policy it was checked under. NATS
 servers named in `INFO` were never followed and still are not. A name is
-resolved as before, and only its addresses inside both are kept. Since
-the check is on the address before the socket opens, a server outside
-the list never receives a byte: no TLS handshake, no `AUTH`, no
-`CONNECT`, no startup message. A deploy that changes the list builds a
-new pool, so no connection, known primary or checked cluster node of the
-old list is reused.
+resolved as before, and only its addresses inside both are kept. A
+deploy that changes the list builds a new pool, so no connection, known
+primary or checked cluster node of the old list is reused.
 
-**A change of the list applies at once.** A followed version's bindings
-are swapped in under the class lock, with its classes and its sequence,
-after the last step that may fail: no request of the new version runs
-with the bindings (and the wider list) of the one before. The old pool is
-revoked when the version applies, not at its next call, and so are
-earlier pools of the binding (a rotated URL) that still hold something:
-their policy, and every clone of it, opens no socket any more (a connect
-under way, a Sentinel question in the background, a cancel's or `KILL
-QUERY`'s second connection), and a transaction across calls they lent
-ends at once. Its connection is closed without a `ROLLBACK` or a cancel,
-since those would be bytes to a server the new list may leave out; the
-server rolls back when it sees the close. Its handle answers
-`not-allowed`, a statement running in it `unknown-outcome`, counted as
-`closed` in `wasmkeep_connect_rollbacks_total`. Any change of the list
-does this, a wider one included; other changes of a binding keep the
-lazier rule of section 7 (and a binding that leaves the version keeps
-the "pool follow-ups" rule: a lent transaction runs to its end). The list applies to whichever URL the binding has
+**What the list guarantees.** A server outside a binding's list never
+receives a byte from that binding: the address is checked before the
+socket opens.
+
+**What a change of the list guarantees.** A followed version's bindings
+are swapped in with the version, under the class lock. From then on,
+under the old list: no new connection is opened, and the URL's
+credentials are sent to no server (no `AUTH`, startup message, login or
+`CONNECT`). A connect or handshake under way stops at its next check,
+which is made before each address is dialled, when the socket opens,
+and before the credentials are written; a socket that opened meanwhile
+is closed unused. Idle connections close at once. A call already
+running on a connection that had authenticated before the change may
+finish, within its call timeout; its connection is then closed, never
+reused. A transaction open across calls is ended: no further statement
+is sent on it, and its connection is closed without `ROLLBACK` or a
+cancel (the server rolls back; the handle answers `not-allowed`, counted
+`closed`). A statement or `COMMIT` already being sent when the version
+applies may reach the server and complete. Narrowing is therefore not an
+emergency cut of traffic under way: to stop a server receiving anything
+at once, close it off at the network or at the server.
+
+The list applies to whichever URL the binding has
 (the sealed secret, a node's own `--connection` value, a `[dev]
 connections` file), and is distinct from the node file's per-app
 `allow-connection`, which widens a node's policy for an app; the

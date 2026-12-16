@@ -177,8 +177,109 @@ impl Checked {
         let stream = TcpStream::connect(self.addr)
             .await
             .map_err(|_| ConnectFailure::Failed)?;
+        // Revoked while the socket opened (#627): closed unused.
+        if !self.permitted() {
+            return Err(ConnectFailure::Refused);
+        }
         let _ = stream.set_nodelay(true);
         Ok(stream)
+    }
+
+    /// Whether the policy still permits this address: the check made
+    /// again right before credentials are written on a socket opened to
+    /// it ([`Gated`]).
+    pub(crate) fn permitted(&self) -> bool {
+        self.policy.permits(self.addr, self.plain)
+    }
+}
+
+/// A socket whose writes are refused while armed once its [`Checked`]
+/// address is no longer permitted (#627): what a connection's handshake
+/// runs on, so a revocation between the socket opening and the
+/// credentials (a TLS hello, a startup message, a login, `AUTH`,
+/// `CONNECT`) stops the write. Disarmed once the connection has
+/// authenticated: a call already running on it may finish.
+pub(crate) struct Gated<S> {
+    inner: S,
+    checked: Checked,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<S> Gated<S> {
+    /// `inner` gated on `checked`, armed; the flag disarms it.
+    pub(crate) fn new(inner: S, checked: &Checked) -> (Self, Arc<std::sync::atomic::AtomicBool>) {
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        (
+            Self {
+                inner,
+                checked: checked.clone(),
+                armed: Arc::clone(&armed),
+            },
+            armed,
+        )
+    }
+
+    fn refused(&self) -> bool {
+        self.armed.load(std::sync::atomic::Ordering::SeqCst) && !self.checked.permitted()
+    }
+}
+
+fn revoked_write() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "the binding's allow-connection changed: nothing more is written",
+    )
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Gated<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Gated<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.refused() {
+            return std::task::Poll::Ready(Err(revoked_write()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.refused() {
+            return std::task::Poll::Ready(Err(revoked_write()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -528,10 +629,18 @@ impl ConnectPolicy {
             let left = u32::try_from(allowed.len() - i).unwrap_or(u32::MAX);
             let until = now + (deadline - now) / left;
             // The check is on this address, and this address is what the
-            // socket connects to: nothing resolves the name again.
-            debug_assert!(self.permits(addr, plain));
+            // socket connects to: nothing resolves the name again. Made
+            // again for each address, in every build: a revocation (#627)
+            // while an earlier one was tried stops here.
+            if !self.permits(addr, plain) {
+                return Err(ConnectFailure::Refused);
+            }
             match tokio::time::timeout_at(until, TcpStream::connect(addr)).await {
                 Ok(Ok(stream)) => {
+                    // Revoked while the socket opened: closed unused.
+                    if !self.permits(addr, plain) {
+                        return Err(ConnectFailure::Refused);
+                    }
                     let _ = stream.set_nodelay(true);
                     let checked = Checked {
                         addr,
@@ -634,11 +743,144 @@ pub(crate) enum Admission {
     OutsideBinding,
 }
 
+/// A listener whose accept queue is full, so a connect to it stays under
+/// way (its SYN dropped, retried a second later) until [`Stalled::release`]
+/// empties the queue: what lets a test revoke a policy while a connect is
+/// in flight (#627).
+#[cfg(test)]
+pub(crate) mod stall {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    pub(crate) struct Stalled {
+        pub(crate) addr: SocketAddr,
+        listener: TcpListener,
+        _fillers: Vec<TcpStream>,
+    }
+
+    /// A loopback listener with a full accept queue.
+    pub(crate) async fn stalled() -> Stalled {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut fillers = Vec::new();
+        for _ in 0..16 {
+            match tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => fillers.push(s),
+                // The queue is full: this connect would wait.
+                _ => break,
+            }
+        }
+        Stalled {
+            addr,
+            listener,
+            _fillers: fillers,
+        }
+    }
+
+    impl Stalled {
+        /// Empties the queue and takes every connection that arrives for
+        /// `for_`: the bytes each one sent, at most 4 KiB, read until it
+        /// closes or for `for_`. The fillers send nothing.
+        pub(crate) async fn release(self, for_: Duration) -> Vec<Vec<u8>> {
+            let until = tokio::time::Instant::now() + for_;
+            let mut reads = Vec::new();
+            while let Ok(Ok((mut s, _))) =
+                tokio::time::timeout_at(until, self.listener.accept()).await
+            {
+                reads.push(tokio::spawn(async move {
+                    let mut got = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while let Ok(Ok(n)) = tokio::time::timeout_at(until, s.read(&mut buf)).await {
+                        if n == 0 || got.len() > 4096 {
+                            break;
+                        }
+                        got.extend_from_slice(&buf[..n]);
+                    }
+                    got
+                }));
+            }
+            let mut out = Vec::new();
+            for r in reads {
+                out.push(r.await.unwrap());
+            }
+            out
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_revocation_during_a_connect_stops_at_the_next_address() {
+        // #627: the first address does not answer; the policy is revoked
+        // while its connect waits. The second address is checked again
+        // before it is dialled, and never is (in release builds too).
+        let stuck = stall::stalled().await;
+        let (next, next_addr) = listener().await;
+        let both = [stuck.addr, next_addr];
+        let policy = ConnectPolicy::allowing(vec!["127.0.0.0/8".parse().unwrap()])
+            .resolving_with(move |_, _| Ok(both.to_vec()))
+            .scoped("main", &[]);
+        let dialling = {
+            let policy = policy.clone();
+            tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(1_200);
+                policy.connect("db", 0, true, deadline).await.map(|_| ())
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        policy.revoke();
+        assert_eq!(dialling.await.unwrap(), Err(ConnectFailure::Refused));
+        assert!(!accepted(&next).await, "the next address was dialled");
+        drop(stuck);
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_opens_after_a_revocation_is_closed_unused() {
+        // #627: the connect was under way when the policy was revoked; the
+        // socket that opens after is dropped, for a connect and for a
+        // checked address dialled again (a cancel, a `KILL QUERY`).
+        for through_checked in [false, true] {
+            let stuck = stall::stalled().await;
+            let policy =
+                ConnectPolicy::allowing(vec!["127.0.0.0/8".parse().unwrap()]).scoped("main", &[]);
+            let addr = stuck.addr;
+            let dialling = {
+                let policy = policy.clone();
+                tokio::spawn(async move {
+                    if through_checked {
+                        Checked::under(&policy, addr, true).dial().await.map(|_| ())
+                    } else {
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+                        policy
+                            .connect("127.0.0.1", addr.port(), true, deadline)
+                            .await
+                            .map(|_| ())
+                    }
+                })
+            };
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            policy.revoke();
+            let reads = stuck.release(Duration::from_millis(2_500)).await;
+            assert_eq!(
+                dialling.await.unwrap(),
+                Err(ConnectFailure::Refused),
+                "checked: {through_checked}"
+            );
+            assert!(reads.iter().all(Vec::is_empty), "{reads:?}");
+        }
+    }
 
     /// A loopback listener: private, so reachable only through an
     /// `--allow-connection` range.
