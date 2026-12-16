@@ -288,19 +288,65 @@ async fn a_due_alarm_is_delivered_while_new_names_keep_the_node_at_capacity() {
             })
         })
         .collect();
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // A due alarm waits for a slot like a request (250 ms), behind the
+    // callers already waiting, then retries with a backoff whose ceiling
+    // starts at 100 ms and doubles to 5 s (docs/concepts.md,
+    // docs/monitoring.md). Its turn comes within a wait or two; on a slow
+    // runner the 250 ms may still run out, so the traffic runs until the
+    // alarm has run (read in process, not by a request that would make the
+    // actor resident), or for 20 s after it is due: nine tries even at the
+    // top of every backoff range. Before #714, the newest waiter took each
+    // freed slot, and the alarm could lose wait after wait.
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500 + 20_000);
+    while alarm_runs_ok() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // Read while the traffic still runs: a retry that lands after it
+    // stops would find a free slot. The counters are this test's alone
+    // because nextest runs each test in its own process.
+    let (runs, retries) = (alarm_runs_ok(), alarm_admission_retries());
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     for t in traffic {
         t.await.unwrap();
     }
+    assert_eq!(
+        runs, 1,
+        "the alarm did not run within 20 s of being due \
+         ({retries} admission retries)"
+    );
+    // Served in turn, a due alarm was not refused once in 136 deliveries
+    // like this one (one to eight cores, a real disk); when the newest
+    // waiter took each slot, about half its tries were refused, up to 16
+    // in a row.
+    assert!(retries <= 3, "the alarm was refused {retries} times");
     // `/fired` counts successful on-alarm runs, read before anything this
     // request does could arm the alarm again.
-    let r = request(addr, "GET", "timer/fired").await;
-    assert_eq!(
-        (r.status, r.body.trim()),
-        (200, "1"),
-        "the alarm did not run within 3.5 s of being due"
-    );
+    assert_eq!(value(addr, "GET", "timer/fired").await, 1);
+}
+
+/// The successful `on-alarm` runs on this process's metrics page (nextest
+/// runs each test alone). Read in process: a request to the actor would
+/// make it resident, and a delivery to a resident actor needs no slot.
+fn alarm_runs_ok() -> u64 {
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    page.lines()
+        .filter(|l| {
+            l.starts_with("wasmkeep_events_total{")
+                && l.contains("kind=\"alarm\"")
+                && l.contains("outcome=\"ok\"")
+        })
+        .map(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+        .sum()
+}
+
+/// `wasmkeep_alarm_admission_retries_total` on this process's metrics page.
+fn alarm_admission_retries() -> u64 {
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    page.lines()
+        .find_map(|l| l.strip_prefix("wasmkeep_alarm_admission_retries_total "))
+        .unwrap_or_else(|| panic!("no alarm admission retries in:\n{page}"))
+        .parse()
+        .unwrap()
 }
 
 /// The status a WebSocket upgrade to `counter/<name>` gets.

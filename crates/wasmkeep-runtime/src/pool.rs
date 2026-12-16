@@ -26,7 +26,14 @@ pub(crate) trait Member: Send + Sync {
     fn waiting(&self) -> usize;
     /// Wakes its waiters: a slot came back to the pool.
     fn wake(&self);
+    /// Whether it is under its own cap: a slot of the pool could be its.
+    fn has_room(&self) -> bool;
 }
+
+/// Callers refused a slot and still waiting for one, by ticket (oldest
+/// first), each with its mailbox set: the set's own, or its pool's, shared
+/// by every member (#714).
+pub(crate) type WaitQueue = Mutex<std::collections::BTreeMap<u64, Weak<dyn Member>>>;
 
 /// A member, and its floor if it set one.
 type Joined = (Weak<dyn Member>, Option<usize>);
@@ -37,6 +44,9 @@ pub struct ResidentPool {
     pub(crate) used: Arc<AtomicUsize>,
     /// Callers waiting for a slot, in every member.
     waiting: AtomicUsize,
+    /// Those refused a slot, in every member: a freed slot of the pool goes
+    /// to the one that has waited longest.
+    pub(crate) queue: WaitQueue,
     members: Mutex<Vec<Joined>>,
 }
 
@@ -56,6 +66,7 @@ impl ResidentPool {
             limit,
             used: Arc::new(AtomicUsize::new(0)),
             waiting: AtomicUsize::new(0),
+            queue: Mutex::new(std::collections::BTreeMap::new()),
             members: Mutex::new(Vec::new()),
         })
     }

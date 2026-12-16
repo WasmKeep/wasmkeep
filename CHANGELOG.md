@@ -154,6 +154,16 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **At capacity, a freed slot goes to the caller that has waited longest**
+  (#714). Callers waiting for a slot (requests, actor calls, due alarms)
+  were woken together, and the newest of them usually took it. With new
+  names arriving all the time, one that missed its first chance kept
+  losing until its 250 ms ran out: a due alarm was refused wait after
+  wait, and its backoff put it seconds to tens of seconds late (16 waits
+  in a row, about 40 s, on a two-slot node with six request streams and a
+  real disk). Waiters now take free slots in the order they started
+  waiting. In that test, alarm and request refusals fell from about 50%
+  and 20% of tries to under 1%.
 - **Redis cluster: a binding no longer reopens connections under steady
   calls** (#662). With the pool full, a call to a primary whose
   connection was in use closed another primary's idle connection to
