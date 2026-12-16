@@ -251,3 +251,85 @@ async fn each_app_reads_its_own_share_of_the_pool() {
         }
     );
 }
+
+/// A state whose drop waits for its gate, if it has one: a slot whose
+/// resources take a while to close.
+struct Gated {
+    gate: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    entered: Arc<AtomicUsize>,
+}
+
+impl Drop for Gated {
+    fn drop(&mut self) {
+        if let Some(gate) = &self.gate {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let (lock, wake) = &**gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = wake.wait(open).unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_freed_pool_slot_goes_to_the_longest_waiting_admission_of_any_app() {
+    // A pool of one, held by app A's `held`, slow to close. App B's
+    // `older` waits and has it evicted; then A's `newer` waits. When the
+    // slot comes back it goes to `older`, though `newer`'s own app has
+    // room (#714).
+    for round in 0..40 {
+        let pool = ResidentPool::new(1);
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let app = |gated: bool| {
+            let (gate, entered) = (Arc::clone(&gate), Arc::clone(&entered));
+            let m = Mailboxes::new(MailboxConfig::default(), move |address: ActorAddress| {
+                let state = Gated {
+                    gate: (gated && address.name() == "held").then(|| Arc::clone(&gate)),
+                    entered: Arc::clone(&entered),
+                };
+                async move { Ok::<_, BoxError>(state) }
+            });
+            m.join_pool(&pool, None);
+            m
+        };
+        let (a, b) = (app(true), app(false));
+        a.submit(&addr("held"), |_| Box::pin(async {}))
+            .await
+            .unwrap();
+        let admitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wait = |m: &Mailboxes<Gated>, name: &'static str| {
+            let admitted = Arc::clone(&admitted);
+            tokio::spawn(
+                m.submit_wait(&addr(name), Duration::from_secs(5), move |_| {
+                    admitted.lock().unwrap().push(name);
+                    Box::pin(async {})
+                }),
+            )
+        };
+        let older = wait(&b, "older");
+        let started = std::time::Instant::now();
+        while entered.load(Ordering::SeqCst) == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "never evicted");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let tries = a.tries();
+        let newer = wait(&a, "newer");
+        while a.tries() == tries {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        {
+            let (lock, wake) = &*gate;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        older.await.unwrap().unwrap();
+        newer.await.unwrap().unwrap();
+        assert_eq!(
+            *admitted.lock().unwrap(),
+            ["older", "newer"],
+            "round {round}: the pool slot went to the newer waiter"
+        );
+    }
+}

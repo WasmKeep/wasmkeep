@@ -206,10 +206,10 @@ struct Inner<S> {
     /// `submit_wait` callers currently waiting for a slot: how many slots
     /// evictions should be freeing.
     waiting: std::sync::atomic::AtomicUsize,
-    /// The tickets of those callers, oldest first: a slot that comes back
-    /// goes to the caller that has waited longest (#714).
-    queue: Mutex<std::collections::BTreeSet<u64>>,
-    next_ticket: std::sync::atomic::AtomicU64,
+    /// Those refused a slot, by ticket: a slot that comes back goes to the
+    /// caller that has waited longest (#714). Its pool's queue instead, if
+    /// it joined one.
+    queue: crate::pool::WaitQueue,
     /// The pool its residents are drawn from too, if it joined one.
     pool: std::sync::OnceLock<Arc<crate::ResidentPool>>,
     /// Tries to queue a job (for tests: a waiter must not spin).
@@ -289,8 +289,7 @@ impl<S: Send + 'static> Mailboxes<S> {
                 capacity_changed,
                 residency_released,
                 waiting: std::sync::atomic::AtomicUsize::new(0),
-                queue: Mutex::new(std::collections::BTreeSet::new()),
-                next_ticket: std::sync::atomic::AtomicU64::new(0),
+                queue: Mutex::new(std::collections::BTreeMap::new()),
                 pool: std::sync::OnceLock::new(),
                 tries: std::sync::atomic::AtomicUsize::new(0),
             }),
@@ -525,6 +524,11 @@ impl<S: Send + 'static> Mailboxes<S> {
             mailboxes.enqueue(address, job, ticket)
         };
         let first = enqueue(self, &address, job);
+        // Queued behind the callers already refused only once refused
+        // itself: a job for a resident actor never touches the queue.
+        if let (Err((MailboxError::Capacity(_), _)), Some(waiting)) = (&first, demand.as_mut()) {
+            waiting.queue_up();
+        }
         async move {
             let mut attempt = first;
             loop {
@@ -547,6 +551,11 @@ impl<S: Send + 'static> Mailboxes<S> {
                         );
                         changed.as_mut().enable();
                         attempt = enqueue(&mailboxes, &address, job);
+                        if let (Err((MailboxError::Capacity(_), _)), Some(waiting)) =
+                            (&attempt, demand.as_mut())
+                        {
+                            waiting.queue_up();
+                        }
                     }
                     Err((error, _)) => return Err(error),
                 }
@@ -556,7 +565,7 @@ impl<S: Send + 'static> Mailboxes<S> {
     }
 
     /// `ticket`: the caller is a `submit_wait` already counted in
-    /// `waiting`, with this ticket in `queue`.
+    /// `waiting`, with this ticket (in `queue` once it was refused).
     fn enqueue(
         &self,
         address: &ActorAddress,
@@ -592,13 +601,27 @@ impl<S: Send + 'static> Mailboxes<S> {
         // the time) kept losing until its wait ran out (#714). With no slot
         // free, the usual path below asks for one.
         if let Some(ticket) = ticket {
-            let ahead = lock_queue(&self.inner).range(..ticket).count();
-            let free = self
+            let own = self
                 .inner
                 .config
                 .max_resident
                 .saturating_sub(self.inner.tasks.load(std::sync::atomic::Ordering::SeqCst));
-            if ahead > 0 && free > 0 && free <= ahead {
+            // In a pool, its free slots too: a set under its own cap may
+            // have none (#714).
+            let free = match self.inner.pool.get() {
+                Some(pool) => own.min(pool.limit().saturating_sub(pool.used())),
+                None => own,
+            };
+            // Those ahead that could take one: of this set, or of another
+            // member under its own cap.
+            if free > 0
+                && lock_queue(&self.inner)
+                    .range(..ticket)
+                    .filter(|(_, member)| member.upgrade().is_some_and(|m| m.has_room()))
+                    .take(free)
+                    .count()
+                    == free
+            {
                 return Err((MailboxError::Capacity(address.clone()), job));
             }
         }
@@ -913,24 +936,26 @@ impl Default for Activity {
     }
 }
 
+/// Orders the callers waiting for a slot, across the sets of a pool too.
+static NEXT_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// One `submit_wait` caller waiting for a slot, for as long as it lives:
-/// counted in its set, and in its pool (the one it counted in, if any),
-/// and queued in its set by `ticket`.
-struct Waiting<S> {
+/// counted in its set, and in its pool (the one it counted in, if any).
+/// Its `ticket` is drawn when it arrives, and queued (in its pool's queue,
+/// if any, else its set's) once it is refused.
+struct Waiting<S: Send + 'static> {
     inner: Arc<Inner<S>>,
     pool: Option<Arc<crate::ResidentPool>>,
     ticket: u64,
+    queued: bool,
 }
 
-impl<S> Waiting<S> {
+impl<S: Send + 'static> Waiting<S> {
     fn new(inner: Arc<Inner<S>>) -> Self {
         inner
             .waiting
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let ticket = inner
-            .next_ticket
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        lock_queue(&inner).insert(ticket);
+        let ticket = NEXT_TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let pool = inner.pool.get().cloned();
         if let Some(pool) = &pool {
             pool.wait_started();
@@ -939,17 +964,37 @@ impl<S> Waiting<S> {
             inner,
             pool,
             ticket,
+            queued: false,
         }
+    }
+
+    /// Refused a slot: queued, so that callers who came later wait behind
+    /// it.
+    fn queue_up(&mut self) {
+        if !self.queued {
+            let member: Arc<dyn crate::pool::Member> = Arc::clone(&self.inner) as _;
+            self.queue()
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(self.ticket, Arc::downgrade(&member));
+            self.queued = true;
+        }
+    }
+
+    fn queue(&self) -> &crate::pool::WaitQueue {
+        self.pool
+            .as_ref()
+            .map_or(&self.inner.queue, |pool| &pool.queue)
     }
 }
 
-impl<S> Drop for Waiting<S> {
+impl<S: Send + 'static> Drop for Waiting<S> {
     fn drop(&mut self) {
         self.inner
             .waiting
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        let others = {
-            let mut queue = lock_queue(&self.inner);
+        let others = self.queued && {
+            let mut queue = self.queue().lock().unwrap_or_else(|p| p.into_inner());
             queue.remove(&self.ticket);
             !queue.is_empty()
         };
@@ -959,9 +1004,13 @@ impl<S> Drop for Waiting<S> {
         // One fewer ahead of the callers behind it. A free slot it held
         // back from them may now be theirs; or it took that slot, and a
         // caller it held back (without asking for a slot, since one was
-        // free) must now ask for one.
+        // free) must now ask for one. In a pool, they may be another
+        // member's.
         if others {
-            self.inner.capacity_changed.notify_waiters();
+            match &self.pool {
+                Some(pool) => pool.released(),
+                None => self.inner.capacity_changed.notify_waiters(),
+            }
         }
     }
 }
@@ -1027,6 +1076,10 @@ impl<S: Send + 'static> crate::pool::Member for Inner<S> {
     fn wake(&self) {
         self.capacity_changed.notify_waiters();
     }
+
+    fn has_room(&self) -> bool {
+        self.tasks.load(std::sync::atomic::Ordering::SeqCst) < self.config.max_resident
+    }
 }
 
 /// Asks the least recently active idle actor to hibernate (one busy with
@@ -1060,8 +1113,19 @@ fn clock_ms() -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX - 1)
 }
 
-fn lock_queue<S>(inner: &Inner<S>) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<u64>> {
-    inner.queue.lock().unwrap_or_else(|p| p.into_inner())
+/// The queue of `inner`'s refused callers: its pool's, if it joined one.
+fn lock_queue<S>(
+    inner: &Inner<S>,
+) -> std::sync::MutexGuard<
+    '_,
+    std::collections::BTreeMap<u64, std::sync::Weak<dyn crate::pool::Member>>,
+> {
+    inner
+        .pool
+        .get()
+        .map_or(&inner.queue, |pool| &pool.queue)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
 }
 
 fn lock<S>(inner: &Inner<S>) -> std::sync::MutexGuard<'_, Registry<S>> {
