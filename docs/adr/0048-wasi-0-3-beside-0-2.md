@@ -315,6 +315,42 @@ the instance pool is enough. The server's `a_0_3_actor_holds_one_fiber_stack`
 and the runtime's `a_stackful_async_lift_is_refused_on_an_opted_in_engine`
 hold it.
 
+### Re-check for 0.16.0 (2026-12-16), on Wasmtime 51.0.1
+
+0.16.0 keeps the 50.0.4 pin. Wasmtime 51.0.1 was measured against it and
+held for 0.17, which moves to 52. The 0.3 conditions were read again on
+51.0.1 all the same:
+
+| Condition | Wasmtime 51.0.1 |
+|---|---|
+| 1. The `p3` header is gone | No |
+| 2. The counter serves 1 to 100 | Yes |
+
+Condition 1 still fails: `src/p3/mod.rs` of `wasmtime-wasi` and of
+`wasmtime-wasi-http` 51.0.1 still open with "experimental, unstable and
+incomplete", "not ready for production use", and "bug and security fixes
+limited to wasip3 will not be given patch releases". Condition 2 passes:
+the server's `a_0_3_counter_serves_beside_a_0_2_one_one_event_at_a_time`
+answers 1 to 100 on 51.0.1, and the other `wasi3` tests pass. The world
+stays experimental, behind the opt-in, in 0.16, and nothing a 0.3 actor
+does changes.
+
+Section 4's precondition (asking a store whether guest work is pending)
+is read again, and is unchanged from 50.0.4:
+
+- **No supported query.** `Store::assert_concurrent_state_empty` and
+  `concurrent_state_table_size` are still `#[doc(hidden)]`, "only
+  intended for use in Wasmtime's own testing". `pending_is_empty` sits
+  on a type of a crate-private module, out of the public API.
+- **`task_exit`** is still mentioned only in `bindgen!`'s documentation;
+  the 51.0.1 macro crates do not implement it.
+- **`task-group-hook`** (`TaskGroupHook::handle_finish`,
+  `Store::task_group_hook`) is public, behind its own cargo feature, and
+  its source is the same in 50.0.4 and 51.0.1, including the note that a
+  future `thread.set-task` intrinsic will change what a group covers. It
+  stays the candidate route (#615); taking it is a change of its own, so
+  0.16 still discards a 0.3 instance after every event.
+
 ## Toolchains
 
 Which toolchains build a 0.3 component today. The probe is a world with

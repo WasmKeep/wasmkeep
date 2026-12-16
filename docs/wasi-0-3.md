@@ -152,7 +152,14 @@ notes list touch paths of the asynchronous support:
 end) and
 [GHSA-5m8g-xhq4-4h93](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-5m8g-xhq4-4h93)
 (unbounded host memory from empty writes to `AsyncWriteStream`, a WASI 0.2
-path). Both are fixed in 50.0.2, so the pinned version carries both fixes.
+path). Both are fixed in 50.0.2.
+Of the December 2026 advisories,
+[GHSA-hp5q-cm98-8mcj](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-hp5q-cm98-8mcj)
+(a 0.3 response body shorter than its `content-length` can end without
+an error) is fixed in 50.0.4, and the two others on these paths
+([GHSA-jhrw-5vg6-wjrr](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-jhrw-5vg6-wjrr),
+[GHSA-52vg-7v39-w5jm](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-52vg-7v39-w5jm))
+affect 51.0.0 only. The pinned version carries every fix.
 
 ## If an advisory lands that the pinned Wasmtime does not fix
 
