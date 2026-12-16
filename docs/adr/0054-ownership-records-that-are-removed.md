@@ -855,12 +855,20 @@ What the build found, and what it changed in the record above.
       did neither, and nothing was logged. Now a release that comes back
       `Superseded` reads the record back once (`Owners::released_at`,
       bounded by the release's attempt). A record naming nobody at the
-      hold's generation is that release: only this instance writes that
-      state, since another node's acquisition writes a higher generation
-      and a removal writes its mark. It is then handled as a release that
-      landed, on the version read: the entry, the second erase and an idle
-      pass's continuation (ADR 0042, which already read back for that
-      continuation alone) all follow, and the release answers `Released`.
+      hold's generation is that release: within one incarnation of the
+      app only this instance writes that state, since another node's
+      acquisition writes a higher generation and a removal writes its
+      mark. It is then handled as a release that landed, on the version
+      read: the entry, the second erase and an idle pass's continuation
+      (ADR 0042, which already read back for that continuation alone) all
+      follow, and the release answers `Released`. Only the frozen head's
+      local evidence (ADR 0035, section 2) is kept, as for a superseded
+      release: the resolver of an unresolved acquire of this instance at
+      that generation also writes that state, with the head the
+      acquisition recorded, not the one the hold froze. An app recreated
+      within the read's bound restarts its generations; what follows is
+      then only a hint, which the removal judges again under its own hold,
+      and the idle pass checks the app's incarnation before it deletes.
       Anything else (another hold's record, a mark, no record, or no
       answer) is superseded, as before. The cost is one GET per
       superseded release (after a lapse, one per actor taken over). Each

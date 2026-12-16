@@ -118,9 +118,9 @@ those records and counts them as "named by a hash".
 
 ## Deleted actors that kept their record
 
-On 0.15, a few deleted actors (a fraction of a percent of deletes, more
-on a slow bucket) never got their `ended/` entry, so their record and
-their two history objects were never removed: in a class with
+On 0.15, a few deleted actors (a fraction of a percent of deletes)
+never got their `ended/` entry, so their record and their two history
+objects were never removed: in a class with
 `expire-after-idle`, until the collecting node restarted; in a class
 without one, for good (#718). No data is lost and no generation is
 reused; each such actor only costs a record and two small objects. 0.16
@@ -136,7 +136,8 @@ wasmkeep cluster records backfill --bucket s3://my-bucket --app acme/shop --yes
 ```
 
 It writes an entry only for a record not written for a day (its
-`--age-secs`), so run it a day after the upgrade. In a class with an
+`--age-secs`): run it again later for actors deleted shortly before the
+upgrade. In a class with an
 idle limit, the next idle-expiry visit by a 0.16 node writes the entry
 too.
 

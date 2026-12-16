@@ -1735,13 +1735,18 @@ impl Cluster {
     /// `bound`). Naming nobody at the hold's generation, it is this
     /// release, landed with its answer lost: a try cut off at its bound
     /// that landed, then a try sent again that conflicted with it (ADR
-    /// 0054, amendment 24; #718). Only this instance writes
-    /// that state ([`wasmkeep_cluster::node_lease::Owners::released_at`]):
-    /// another node's acquisition writes a higher generation, and a
-    /// removal its mark. It is then handled as a release that landed, on
-    /// the version read: the frozen head's entry ends, an ended-shaped
-    /// actor's entry is queued, a delete's second erase is owed, and an
-    /// idle pass's continuation armed for the hold is queued. Anything
+    /// 0054, amendment 24; #718). Within one incarnation of the app only
+    /// this instance writes that state
+    /// ([`wasmkeep_cluster::node_lease::Owners::released_at`]): another
+    /// node's acquisition writes a higher generation, and a removal its
+    /// mark. (An app deleted and recreated within the read's bound starts
+    /// again at low generations: what this handling queues is a hint, an
+    /// entry the removal judges again under its own hold, and a pass that
+    /// checks the app's incarnation before it deletes anything.) It is then handled as a release that landed, on the
+    /// version read: an ended-shaped actor's entry is queued, a delete's
+    /// second erase is owed, and an idle pass's continuation armed for the
+    /// hold is queued; only the frozen head's local entry stays
+    /// ([`Self::landed`]). Anything
     /// else (another record, a mark, none, or no answer) is superseded,
     /// as before: the hold's kept name goes (#702), and a continuation
     /// armed for it is cleared. Whether the release landed.
@@ -1767,14 +1772,23 @@ impl Cluster {
 
     /// [`Self::release_landed`]; `read_back`: its version was read back
     /// after the release came back `Superseded`
-    /// ([`Self::superseded_release`]).
+    /// ([`Self::superseded_release`]). Then the frozen head's local entry
+    /// stays, as for a superseded release (ADR 0035, section 2): the
+    /// record read back names nobody at the hold's generation, but the
+    /// resolver of an unresolved acquire of this instance at that
+    /// generation may have written it, with the head that acquisition
+    /// recorded rather than the one this hold froze. What follows needs
+    /// only "released at this generation"; the local floor needs the
+    /// head, so it is kept.
     fn landed(
         &self,
         hold: &Hold,
         written: Option<wasmkeep_cluster::lease::Version>,
         read_back: bool,
     ) {
-        self.pending.release_landed(hold);
+        if !read_back {
+            self.pending.release_landed(hold);
+        }
         self.ended_after_release(hold);
         self.expired_deleted.released(hold, written.as_ref());
         self.expired_alarmed.released(hold, written.as_ref());

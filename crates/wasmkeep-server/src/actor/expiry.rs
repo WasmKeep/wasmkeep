@@ -279,9 +279,8 @@ impl ActorState {
                     // ADR 0054, section 5: a deleted actor whose record
                     // is older than `ended_record_age` is removed here,
                     // under this hold, instead of released.
-                    if cluster.records_removed_gate(false).await
-                        && let Ok(Ok(history)) = self.judge_ended(&cluster, modified_ms).await
-                    {
+                    let gate = cluster.records_removed_gate(false).await;
+                    if gate && let Ok(Ok(history)) = self.judge_ended(&cluster, modified_ms).await {
                         return match self.remove_under_hold(&cluster, history, "expiry").await {
                             super::removal::Removal::Removed => Expired::Removed,
                             super::removal::Removal::Changed => Expired::Changed,
@@ -290,15 +289,17 @@ impl ActorState {
                             super::removal::Removal::NotEnded(_) => Expired::Kept("deleted"),
                         };
                     }
-                    // Kept (young, or not judged): the release of this
-                    // hold, a restore of the delete's own database that
-                    // writes nothing, writes the actor's entry at this
-                    // generation (ADR 0054, amendment 24).
+                    // Kept (young, or not removable now), the gate open:
+                    // the release of this hold, a restore of the delete's
+                    // own database that writes nothing, writes the actor's
+                    // entry at this generation (ADR 0054, amendment 24).
                     // Whatever became of the delete's own entry (#718),
-                    // the removal pass finds the actor by this one;
-                    // later visits skip the version this release writes.
-                    self.note_ended_shape_at(head);
-                    tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), generation, "idle expiry: a deleted actor kept, not removed now (its record young, or not judged); the release of its hold writes its ended entry");
+                    // the removal pass finds the actor by this one; later
+                    // visits skip the version this release writes.
+                    if gate {
+                        self.note_ended_shape_at(head);
+                        tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), generation, "idle expiry: a deleted actor kept, not removed now (its record young); the release of its hold writes its ended entry");
+                    }
                     cluster.expired_deleted.expect(key, generation);
                     return Expired::Kept("deleted");
                 }
