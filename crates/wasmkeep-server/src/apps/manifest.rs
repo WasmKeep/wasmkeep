@@ -477,10 +477,58 @@ pub struct Connection {
     /// the line's last token, `pool-total=<n>`, only when set
     /// (`upgrade::CONNECTION_TOTAL`).
     pub pool_total: Option<u32>,
+    /// `allow-connection` (from 0.16, #627): the only addresses the
+    /// binding may connect to, checked as well as the node's policy,
+    /// never instead (its URL's hosts, its sentinels and the primary they
+    /// name, a cluster's nodes). Empty: the node's policy alone. In name
+    /// order, each once, at most [`MAX_ALLOW_CONNECTION`], each in its one
+    /// spelling ([`AllowConnection::is_canonical`]). Written as
+    /// `allow-connection=<a>,<b>` before `pool-total`, only when set
+    /// (`upgrade::CONNECTION_ALLOW`).
+    pub allow_connection: Vec<AllowConnection>,
 }
 
 /// The largest `pool-total` a binding may state (ADR 0055, section 1).
 pub const MAX_POOL_TOTAL: u32 = wasmkeep_cluster::pool_total::MAX_TOTAL;
+
+/// The most entries a binding's `allow-connection` may list.
+pub const MAX_ALLOW_CONNECTION: usize = 16;
+
+pub use crate::connect::AllowConnection;
+
+/// Reads a binding's `allow-connection` as a manifest line writes it
+/// (`10.0.0.0/24,[10.0.0.5/32]:6379`): `None` unless every entry parses,
+/// is in its one spelling, and they are in name order, each once, 1 to
+/// [`MAX_ALLOW_CONNECTION`] of them.
+#[must_use]
+pub fn allow_connection_from_text(text: &str) -> Option<Vec<AllowConnection>> {
+    let mut out = Vec::new();
+    let mut last: Option<&str> = None;
+    for entry in text.split(',') {
+        if last.is_some_and(|l| l >= entry) {
+            return None;
+        }
+        last = Some(entry);
+        let parsed: AllowConnection = entry.parse().ok()?;
+        if !parsed.is_canonical(entry) {
+            return None;
+        }
+        out.push(parsed);
+    }
+    (1..=MAX_ALLOW_CONNECTION)
+        .contains(&out.len())
+        .then_some(out)
+}
+
+/// A binding's `allow-connection` as a manifest line writes it: each
+/// entry's one spelling, in name order, each once.
+#[must_use]
+pub fn allow_connection_text(allow: &[AllowConnection]) -> String {
+    let mut entries: Vec<String> = allow.iter().map(ToString::to_string).collect();
+    entries.sort();
+    entries.dedup();
+    entries.join(",")
+}
 
 /// How a Redis binding reaches its servers (`mode` on a binding; ADR
 /// 0032, section 4).
@@ -659,6 +707,29 @@ impl Connection {
                  `.`, `_` or `-`"
             ));
         }
+        if self.allow_connection.len() > MAX_ALLOW_CONNECTION {
+            return Err(format!(
+                "connection {binding}: allow-connection lists at most {MAX_ALLOW_CONNECTION} \
+                 entries"
+            ));
+        }
+        let mut last: Option<String> = None;
+        for entry in &self.allow_connection {
+            let text = entry.to_string();
+            if !entry.is_canonical(&text) {
+                return Err(format!(
+                    "connection {binding}: allow-connection {text}: an address is set past the \
+                     prefix; write the range's first address"
+                ));
+            }
+            if last.as_ref().is_some_and(|l| *l >= text) {
+                return Err(format!(
+                    "connection {binding}: allow-connection lists its entries in name order, \
+                     each once"
+                ));
+            }
+            last = Some(text);
+        }
         if let Some(total) = self.pool_total {
             if !(1..=MAX_POOL_TOTAL).contains(&total) {
                 return Err(format!(
@@ -715,6 +786,10 @@ impl Connection {
                 keys.push_str(master);
             }
         }
+        if !self.allow_connection.is_empty() {
+            keys.push_str(" allow-connection=");
+            keys.push_str(&allow_connection_text(&self.allow_connection));
+        }
         if let Some(total) = self.pool_total {
             keys.push_str(" pool-total=");
             keys.push_str(&total.to_string());
@@ -735,6 +810,14 @@ impl Connection {
     #[must_use]
     pub fn has_total(&self) -> bool {
         self.pool_total.is_some()
+    }
+
+    /// Whether the line carries `allow-connection` (0.16, #627): a node
+    /// before 0.16 refuses such a line, and with it the whole manifest
+    /// (`upgrade::CONNECTION_ALLOW`).
+    #[must_use]
+    pub fn has_allow_connection(&self) -> bool {
+        !self.allow_connection.is_empty()
     }
 
     /// Whether the line carries a key of 0.15 (`read-only`, `pooler`,
@@ -829,6 +912,15 @@ impl Connection {
             }
             None => None,
         };
+        // Fail closed: an entry that does not read, or is not in its one
+        // spelling and order, refuses the line (and the manifest).
+        let allow_connection = match next.and_then(|t| t.strip_prefix("allow-connection=")) {
+            Some(list) => {
+                next = parts.next();
+                allow_connection_from_text(list)?
+            }
+            None => Vec::new(),
+        };
         let pool_total = match next.and_then(|t| t.strip_prefix("pool-total=")) {
             Some(total) => {
                 next = parts.next();
@@ -860,6 +952,7 @@ impl Connection {
             mode,
             transaction_timeout_ms,
             pool_total,
+            allow_connection,
         };
         connection.check(binding).ok()?;
         Some((binding.to_owned(), connection))

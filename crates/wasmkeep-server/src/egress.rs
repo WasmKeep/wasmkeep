@@ -102,6 +102,23 @@ impl IpRange {
         self.contains(ip)
     }
 
+    /// Whether no bit of the address is set past the prefix
+    /// (`10.0.0.0/24`, not `10.0.0.5/24`): the one spelling of a range.
+    pub(crate) fn is_network(&self) -> bool {
+        match self.addr {
+            IpAddr::V4(net) => {
+                let bits = u32::from(self.prefix.min(32));
+                let host = if bits >= 32 { 0 } else { u32::MAX >> bits };
+                u32::from(net) & host == 0
+            }
+            IpAddr::V6(net) => {
+                let bits = u32::from(self.prefix.min(128));
+                let host = if bits >= 128 { 0 } else { u128::MAX >> bits };
+                u128::from(net) & host == 0
+            }
+        }
+    }
+
     fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, normalize(ip)) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {

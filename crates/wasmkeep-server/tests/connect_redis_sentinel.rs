@@ -58,6 +58,7 @@ fn connection(mode: Option<RedisMode>) -> Connection {
         mode,
         transaction_timeout_ms: None,
         pool_total: None,
+        allow_connection: Vec::new(),
     }
 }
 
@@ -71,6 +72,17 @@ async fn start(
     data: &Path,
     bindings: &[(&str, String, Option<RedisMode>)],
     allow: &[String],
+) -> Node {
+    start_scoped(data, bindings, allow, &[]).await
+}
+
+/// [`start`], every binding narrowed to `scope` (its `allow-connection`,
+/// #627) when it is not empty.
+async fn start_scoped(
+    data: &Path,
+    bindings: &[(&str, String, Option<RedisMode>)],
+    allow: &[String],
+    scope: &[SocketAddr],
 ) -> Node {
     capture_logs();
     let wasm = guests::build_guest("tests/guests/redis-actor", "redis_actor");
@@ -93,9 +105,22 @@ async fn start(
         .iter()
         .map(|(n, u, _)| ((*n).to_owned(), u.clone()))
         .collect();
+    let mut scope: Vec<AllowConnection> = scope
+        .iter()
+        .map(|a| format!("[{}/32]:{}", a.ip(), a.port()).parse().unwrap())
+        .collect();
+    scope.sort_by_key(ToString::to_string);
     config.connections = bindings
         .iter()
-        .map(|(n, _, m)| ((*n).to_owned(), connection(m.clone())))
+        .map(|(n, _, m)| {
+            (
+                (*n).to_owned(),
+                Connection {
+                    allow_connection: scope.clone(),
+                    ..connection(m.clone())
+                },
+            )
+        })
         .collect();
     let service = ActorService::new(runtime, config, vec![("rd".into(), component, wasm)]).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -396,6 +421,246 @@ async fn a_sentinel_naming_a_primary_outside_the_policy_is_refused_and_never_dia
     assert!(
         !logged.contains(&hidden(outside.addr)) && !logged.contains(&hidden(inside.addr)),
         "a primary's port was logged"
+    );
+}
+
+/// #627: the node's policy admits every server here, but the binding's own
+/// `allow-connection` leaves out the primary `s1` names. That primary is
+/// never dialled, so it never receives the binding's password, and the
+/// call answers `not-allowed` naming the binding and the key, never the
+/// address. A sentinel naming one inside the set is followed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_primary_outside_the_bindings_allow_connection_never_gets_its_credentials() {
+    let outside = scripted(server("master", "+OK\r\n")).await;
+    let inside = scripted(server("master", "+OK\r\n")).await;
+    let s1 = scripted(sentinel_naming(outside.addr)).await;
+    let s2 = scripted(sentinel_naming(inside.addr)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_scoped(
+        dir.path(),
+        &[
+            (
+                "one",
+                format!("redis://:pw@{}", s1.addr),
+                sentinel_mode("mymaster"),
+            ),
+            (
+                "two",
+                format!("redis://:pw@{},{}", s1.addr, s2.addr),
+                sentinel_mode("mymaster"),
+            ),
+        ],
+        // The node opens all four.
+        &allow(&[s1.addr, s2.addr, inside.addr, outside.addr]),
+        // The bindings, all but `outside`.
+        &[s1.addr, s2.addr, inside.addr],
+    )
+    .await;
+
+    for route in ["command?b=one", "pipeline?b=one", "atomic?b=one"] {
+        let e = post(&node, "x", route, "GET\nk").await;
+        assert!(
+            e.contains("NotAllowed")
+                && e.contains("connection one")
+                && e.contains("allow-connection"),
+            "{route}: {e}"
+        );
+        assert!(!e.contains(&hidden(outside.addr)), "{e}");
+    }
+    assert_eq!(
+        outside.accepted(),
+        0,
+        "the primary outside the binding was dialled"
+    );
+    assert!(!outside.saw("AUTH"));
+
+    let ok = post(&node, "x", "command?b=two", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    assert_eq!(
+        outside.accepted(),
+        0,
+        "the primary outside the binding was dialled"
+    );
+    let logged = String::from_utf8_lossy(&logs().lock().unwrap()).into_owned();
+    assert!(
+        !logged.contains(&hidden(outside.addr)),
+        "a primary's port was logged"
+    );
+}
+
+/// #627: a sentinel gets the URL's credentials too, so one outside the
+/// binding's own `allow-connection` is never asked, even though the
+/// node's policy admits it. With no other sentinel the call answers
+/// `not-allowed` naming the binding and the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sentinel_outside_the_bindings_allow_connection_is_never_asked() {
+    let primary = scripted(server("master", "+OK\r\n")).await;
+    let s1 = scripted(sentinel_naming(primary.addr)).await;
+    let s2 = scripted(sentinel_naming(primary.addr)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_scoped(
+        dir.path(),
+        &[
+            (
+                "one",
+                format!("redis://:pw@{}", s1.addr),
+                sentinel_mode("mymaster"),
+            ),
+            (
+                "two",
+                format!("redis://:pw@{},{}", s1.addr, s2.addr),
+                sentinel_mode("mymaster"),
+            ),
+        ],
+        &allow(&[s1.addr, s2.addr, primary.addr]),
+        &[s2.addr, primary.addr],
+    )
+    .await;
+
+    let e = post(&node, "x", "command?b=one", "GET\nk").await;
+    assert!(
+        e.contains("NotAllowed") && e.contains("connection one") && e.contains("allow-connection"),
+        "{e}"
+    );
+    assert!(!e.contains(&hidden(s1.addr)), "{e}");
+    let ok = post(&node, "x", "command?b=two", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    assert_eq!(s1.accepted(), 0, "a sentinel outside the binding was asked");
+
+    // The sentinel inside the list stops answering: that is no answer,
+    // not a refusal, and the primary it named stands through the
+    // background questions.
+    s2.set(|_| "-ERR busy\r\n".into());
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    let ok = post(&node, "x", "command?b=two", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ok = post(&node, "x", "command?b=two", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    assert_eq!(s1.accepted(), 0, "a sentinel outside the binding was asked");
+}
+
+/// A loopback listener with a full accept queue: a connect to it waits
+/// (its SYN dropped, retried a second later) until the queue is emptied.
+async fn stalled() -> (SocketAddr, TcpListener, Vec<TcpStream>) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut fillers = Vec::new();
+    for _ in 0..16 {
+        match tokio::time::timeout(Duration::from_millis(300), TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => fillers.push(s),
+            _ => break,
+        }
+    }
+    (addr, listener, fillers)
+}
+
+/// #627: a sentinel whose connect was under way when the binding's list
+/// changed to leave it out never gets the URL's credentials: the socket
+/// that opens after is closed unused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sentinel_connect_under_way_when_the_list_changes_sends_no_auth() {
+    let primary = scripted(server("master", "+OK\r\n")).await;
+    let (stuck, listener, fillers) = stalled().await;
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_scoped(
+        dir.path(),
+        &[(
+            "one",
+            format!("redis://:pw@{stuck}"),
+            sentinel_mode("mymaster"),
+        )],
+        &allow(&[stuck, primary.addr]),
+        &[stuck, primary.addr],
+    )
+    .await;
+    let calling = {
+        let probe = Node {
+            addr: node.addr,
+            _service: node._service.clone(),
+        };
+        tokio::spawn(async move { post(&probe, "x", "command?b=one", "GET\nk").await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut narrowed = connection(sentinel_mode("mymaster"));
+    narrowed.allow_connection = vec![
+        format!("[{}/32]:{}", primary.addr.ip(), primary.addr.port())
+            .parse()
+            .unwrap(),
+    ];
+    node._service
+        .apply_connections(std::collections::BTreeMap::from([(
+            "one".to_owned(),
+            narrowed,
+        )]));
+    drop(fillers);
+    let until = tokio::time::Instant::now() + Duration::from_millis(2_500);
+    let mut got = Vec::new();
+    while let Ok(Ok((mut s, _))) = tokio::time::timeout_at(until, listener.accept()).await {
+        let mut buf = [0u8; 1024];
+        if let Ok(Ok(n)) = tokio::time::timeout_at(until, s.read(&mut buf)).await {
+            got.extend_from_slice(&buf[..n]);
+        }
+    }
+    assert!(
+        got.is_empty(),
+        "the sentinel got {:?}",
+        String::from_utf8_lossy(&got)
+    );
+    let _ = calling.await;
+}
+
+/// #627: a deploy that narrows a binding revokes what its old pool holds.
+/// A background question to the sentinels already under way when the new
+/// list applies (the first sentinel silent, so it moves on to the next)
+/// never dials a sentinel the new list leaves out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sentinel_question_under_way_stops_at_a_narrowed_list() {
+    let primary = scripted(server("master", "+OK\r\n")).await;
+    let s1 = scripted(sentinel_naming(primary.addr)).await;
+    let s2 = scripted(sentinel_naming(primary.addr)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let bindings = [(
+        "one",
+        format!("redis://:pw@{},{}", s1.addr, s2.addr),
+        sentinel_mode("mymaster"),
+    )];
+    let node = start_scoped(
+        dir.path(),
+        &bindings,
+        &allow(&[s1.addr, s2.addr, primary.addr]),
+        &[s1.addr, s2.addr, primary.addr],
+    )
+    .await;
+    let ok = post(&node, "x", "command?b=one", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    assert_eq!(s2.accepted(), 0, "s1 answered first");
+    // `s1` goes silent; past the refresh period a call starts a question
+    // in the background, which waits on `s1` before it tries `s2`.
+    s1.set(|_| String::new());
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    let ok = post(&node, "x", "command?b=one", "GET\nk").await;
+    assert_eq!(ok, format!("Bulk({:?})", b"v".to_vec()));
+    // The list narrows to the primary alone: neither sentinel may be
+    // dialled any more.
+    let mut narrowed = connection(sentinel_mode("mymaster"));
+    narrowed.allow_connection = vec![
+        format!("[{}/32]:{}", primary.addr.ip(), primary.addr.port())
+            .parse()
+            .unwrap(),
+    ];
+    node._service
+        .apply_connections(std::collections::BTreeMap::from([(
+            "one".to_owned(),
+            narrowed,
+        )]));
+    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    assert_eq!(
+        s2.accepted(),
+        0,
+        "the old pool's question dialled a sentinel the new list leaves out"
     );
 }
 

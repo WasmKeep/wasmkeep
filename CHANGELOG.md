@@ -28,6 +28,20 @@ The text under a version's heading is its GitHub release text
   `wasmkeep_connect_no_share_total`. A deploy with `pool-total` needs
   every node of the app on 0.16 and the upgrade finalized
   ([upgrading to 0.16](docs/deploy/upgrading-to-0.16.md#pool-limits-for-a-whole-cluster-pool-total)).
+- **A binding can narrow where its credentials go: `allow-connection`**
+  (#627; ADR 0032, amendment of 2026-12-15). A binding may list the
+  addresses and ranges it may connect to, in the forms of the node's
+  `--allow-connection`. An address is reached only when the node's policy
+  and the binding's list both admit it, for every socket the binding
+  opens: its URL's hosts, Redis Sentinels and the primary they name, a
+  Redis cluster's nodes and redirects, multi-host PostgreSQL and MySQL
+  URLs, and cancels. A server outside the list is refused before
+  anything is sent to it, so a misconfigured or compromised Sentinel or
+  cluster can no longer hand the binding's password to another server of
+  the node's ranges. The call answers `not-allowed` naming the binding
+  and `allow-connection`. A deploy with it needs every node of the app on
+  0.16 and the upgrade finalized
+  ([connections](docs/connections.md#where-a-bindings-credentials-may-go-allow-connection)).
 
 - **The scaling patterns' wire is specified by its vectors** (ADR 0047,
   ADR 0049). `conformance/patterns/README.md` lists the vector files that

@@ -51,11 +51,16 @@ pub(super) struct Keys {
     /// `mode = "sentinel"` (Redis): the name of the primary the URL's
     /// sentinels are asked for.
     pub(super) master: Option<Arc<str>>,
+    /// `allow-connection` (#627): the pool dials under it, so a deploy
+    /// that changes it builds a new pool (its idle connections, a known
+    /// primary and a cluster's checked nodes are not carried over).
+    pub(super) allow_connection: String,
 }
 
 impl Keys {
     pub(super) fn of(connection: &Connection) -> Self {
         Self {
+            allow_connection: crate::apps::allow_connection_text(&connection.allow_connection),
             read_only: connection.read_only,
             pooler: connection.pooler == Some(Pooler::Transaction),
             cluster: connection.mode == Some(RedisMode::Cluster),

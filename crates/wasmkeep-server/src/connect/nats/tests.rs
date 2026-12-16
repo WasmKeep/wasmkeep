@@ -669,6 +669,7 @@ fn binding() -> Connection {
         mode: None,
         transaction_timeout_ms: None,
         pool_total: None,
+        allow_connection: Vec::new(),
         max_bytes: 4096,
         classes: ["c".to_owned()].into(),
     }
@@ -1041,6 +1042,62 @@ async fn tls_starts_after_info_and_is_verified() {
     )
     .unwrap();
     assert_eq!(connect["tls_required"], true);
+}
+
+/// #627: the node's policy admits both servers of the URL, the binding's
+/// own `allow-connection` only the second. The first never receives a
+/// connection, so never the credentials; a binding whose URL names it
+/// alone answers `not-allowed` naming the binding and the key.
+#[tokio::test]
+async fn a_server_outside_the_bindings_allow_connection_never_gets_its_credentials() {
+    let outside = server(Mode::Answer).await;
+    let inside = server(Mode::Answer).await;
+    let scope: crate::apps::AllowConnection = format!("[127.0.0.1/32]:{}", inside.addr.port())
+        .parse()
+        .unwrap();
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        ConnectPolicy::allowing(vec!["127.0.0.0/8".parse().unwrap()]),
+        BTreeMap::from([
+            (
+                "main".to_owned(),
+                format!("nats://u:pw@{},{}", outside.addr, inside.addr),
+            ),
+            ("far".to_owned(), format!("nats://u:pw@{}", outside.addr)),
+        ]),
+    );
+    let scoped = Connection {
+        allow_connection: vec![scope],
+        ..binding()
+    };
+    c.set_bindings(BTreeMap::from([
+        ("main".to_owned(), scoped.clone()),
+        ("far".to_owned(), scoped),
+    ]));
+    run(&c, publish("orders", false)).await.unwrap();
+    assert!(!inside.seen.lock().unwrap().is_empty());
+    // Twice: the second inside the connect backoff answers the same.
+    for _ in 0..2 {
+        let far = tokio::time::Instant::now() + Duration::from_secs(10);
+        let e = c
+            .call(
+                "c",
+                far,
+                "far",
+                Work::Nats(publish("orders", false)),
+                Some(2_000),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, Failure::NotAllowed(t) if t.contains("connection far") && t.contains("allow-connection")),
+            "{e:?}"
+        );
+    }
+    assert!(
+        outside.seen.lock().unwrap().is_empty(),
+        "a server outside the binding was sent something"
+    );
 }
 
 #[tokio::test]

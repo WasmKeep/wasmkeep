@@ -456,6 +456,22 @@ impl AppRef {
                     |e| DeployError::Refused(format!("{app}: connection {binding}: {e}")),
                 )?;
             }
+            // A connection line with `allow-connection` (0.16, #627): a
+            // node of 0.15 reads it as no connection line and refuses the
+            // manifest whole.
+            if let Some((binding, _)) = manifest
+                .connections
+                .iter()
+                .find(|(_, c)| c.has_allow_connection())
+            {
+                upgrade::connection_allow(true, readers.floor().clone(), readers.live()).map_err(
+                    |e| {
+                        DeployError::Refused(format!(
+                            "{app}: connection {binding} (allow-connection): {e}"
+                        ))
+                    },
+                )?;
+            }
             // ADR 0055, section 8: a total below what the live nodes need
             // leaves the last of them with no share. Refused on the day of
             // the deploy; a node added later gets no share, and the status

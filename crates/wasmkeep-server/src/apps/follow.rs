@@ -266,6 +266,10 @@ impl AppRef {
                 &placing,
                 front.as_ref(),
                 &limits,
+                // Swapped in with the classes and the sequence (#627): no
+                // request of this version runs with the bindings of the
+                // one before.
+                Some(connections),
             )
             .map_err(|(name, e)| {
                 if name == FRONT {
@@ -274,7 +278,6 @@ impl AppRef {
                     DeployError::Invalid(name, e.to_string())
                 }
             })?;
-        service.apply_connections(connections);
         service.set_expiry(&expire);
         tracing::info!(version = %current.version, seq = current.seq, "now running the deployed version");
         Ok(true)

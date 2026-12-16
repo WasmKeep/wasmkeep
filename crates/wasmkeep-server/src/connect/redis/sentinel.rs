@@ -48,7 +48,7 @@ use wasmkeep_wit::wasmkeep::connect::redis::Node;
 
 use super::super::Failure;
 use super::super::endpoints::{Endpoints, Fit};
-use super::super::policy::ConnectPolicy;
+use super::super::policy::{Admission, ConnectFailure, ConnectPolicy, Gated};
 use super::super::pool::{Answer, Conn, Link, Work};
 use super::Startup;
 use crate::secrets::{ConnectionUrl, Endpoint};
@@ -99,8 +99,10 @@ struct State {
     asked: Option<Instant>,
     /// A call met trouble since: asked again before the next call.
     suspect: bool,
-    /// The last question found only primaries outside the policy.
-    outside: bool,
+    /// The last question found only primaries outside the policy (or
+    /// could reach no sentinel inside the binding's own set), and which
+    /// rule refused.
+    outside: Option<Outside>,
     /// A background question is running.
     refreshing: bool,
 }
@@ -121,13 +123,27 @@ impl std::fmt::Debug for Primary {
     }
 }
 
+/// Which rule kept the binding from a primary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outside {
+    /// The node's policy refused every primary named.
+    Node,
+    /// The binding's own `allow-connection` refused a primary named
+    /// (#627).
+    Binding,
+    /// The binding's own `allow-connection` refused the sentinels: none
+    /// was asked, and no other answered (#627).
+    Sentinels,
+}
+
 /// What asking the sentinels gave.
 #[derive(Debug, PartialEq)]
 enum Asked {
     /// A primary the policy admits.
     Primary(Endpoint),
-    /// Only primaries outside the policy.
-    Outside,
+    /// Only primaries outside the policy, or only sentinels outside the
+    /// binding's own set.
+    Outside(Outside),
     /// No sentinel answered with a primary.
     Nothing,
     /// The node had no socket to ask with.
@@ -155,12 +171,20 @@ impl Primary {
         lock(&self.state).at.clone()
     }
 
-    /// What a call answers from what is known now.
-    fn answer(state: &State) -> Result<(), Failure> {
+    /// What a call answers from what is known now. `binding` names the
+    /// binding whose own `allow-connection` narrows its policy, if any.
+    fn answer(state: &State, binding: Option<&str>) -> Result<(), Failure> {
+        let binding = binding.unwrap_or_default();
         match (&state.at, state.outside) {
             (Some(_), _) => Ok(()),
-            (None, true) => Err(Failure::NotAllowed(OUTSIDE.into())),
-            (None, false) => Err(Failure::Unavailable(NO_PRIMARY.into())),
+            (None, Some(Outside::Node)) => Err(Failure::NotAllowed(OUTSIDE.into())),
+            (None, Some(Outside::Binding)) => Err(Failure::NotAllowed(
+                super::super::pool::outside_binding(binding, "a sentinel named a primary"),
+            )),
+            (None, Some(Outside::Sentinels)) => Err(Failure::NotAllowed(
+                super::super::pool::outside_binding(binding, "its URL names sentinels"),
+            )),
+            (None, None) => Err(Failure::Unavailable(NO_PRIMARY.into())),
         }
     }
 
@@ -169,13 +193,13 @@ impl Primary {
         match asked {
             Asked::Primary(p) => {
                 state.at = Some(p);
-                state.outside = false;
+                state.outside = None;
                 state.suspect = false;
             }
-            Asked::Outside => {
+            Asked::Outside(why) => {
                 // Never followed: what was known before is dropped too.
                 state.at = None;
-                state.outside = true;
+                state.outside = Some(why);
                 state.suspect = false;
             }
             // Nothing said: what was known stands, and is asked about
@@ -212,7 +236,7 @@ impl Primary {
             let fresh = state.asked.is_some_and(|t| t >= now);
             let recent = state.asked.is_some_and(|t| now - t < RETRY);
             if fresh || recent {
-                return Self::answer(&state);
+                return Self::answer(&state, ask.policy.scope_binding());
             }
         }
         let asked = self.ask(ask.policy, ask.url, ask.end).await;
@@ -221,7 +245,7 @@ impl Primary {
         if busy {
             return Err(Failure::Unavailable("node busy".into()));
         }
-        Self::answer(&lock(&self.state))
+        Self::answer(&lock(&self.state), ask.policy.scope_binding())
     }
 
     /// Asks the sentinels in the background, under its own deadline.
@@ -244,7 +268,8 @@ impl Primary {
         let Ok(_socket) = Arc::clone(&policy.sockets).try_acquire_owned() else {
             return Asked::Busy;
         };
-        let mut outside = false;
+        let mut outside: Option<Outside> = None;
+        let mut sentinels_outside = 0usize;
         for (i, sentinel) in self.sentinels.iter().enumerate() {
             let now = Instant::now();
             if now >= end {
@@ -252,37 +277,55 @@ impl Primary {
             }
             let left = u32::try_from(self.sentinels.len() - i).unwrap_or(u32::MAX);
             let until = now + (end - now) / left;
-            let Some(at) = self.ask_one(policy, url, sentinel, until).await else {
+            // A sentinel gets the URL's credentials too: dialled under
+            // the binding's own set as well (#627), never asked outside it.
+            let tcp = match policy
+                .connect(&sentinel.host, sentinel.port, url.plain, until)
+                .await
+            {
+                // Every write to it checks the address again (#627): a
+                // revocation since the socket opened stops `AUTH`.
+                Ok((tcp, checked)) => Gated::new(tcp, &checked).0,
+                Err(ConnectFailure::OutsideBinding) => {
+                    sentinels_outside += 1;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let Some(at) = self.ask_one(policy, url, sentinel, tcp, until).await else {
                 continue;
             };
             // Checked before anything is sent to it, never followed
-            // outside the policy.
-            if policy.admits(&at.host, at.port, url.plain, end).await {
-                return Asked::Primary(at);
+            // outside the policy (the binding's own set included).
+            match policy.admission(&at.host, at.port, url.plain, end).await {
+                Admission::Admitted => return Asked::Primary(at),
+                Admission::OutsideBinding => outside = Some(Outside::Binding),
+                Admission::Outside => {
+                    outside.get_or_insert(Outside::Node);
+                }
             }
-            outside = true;
         }
-        if outside {
-            Asked::Outside
-        } else {
-            Asked::Nothing
+        match outside {
+            Some(why) => Asked::Outside(why),
+            None if sentinels_outside > 0 && sentinels_outside == self.sentinels.len() => {
+                Asked::Outside(Outside::Sentinels)
+            }
+            None => Asked::Nothing,
         }
     }
 
-    /// One sentinel's answer: the primary it names, or `None` (it did not
-    /// open, refused the credentials, does not know the name, or answered
-    /// something else). Its connection is closed after the answer.
+    /// One sentinel's answer on `tcp`, a connection the policy opened to
+    /// it: the primary it names, or `None` (TLS or the credentials
+    /// refused, it does not know the name, or it answered something
+    /// else). Its connection is closed after the answer.
     async fn ask_one(
         &self,
         policy: &ConnectPolicy,
         url: &ConnectionUrl,
         sentinel: &Endpoint,
+        tcp: Gated<tokio::net::TcpStream>,
         until: Instant,
     ) -> Option<Endpoint> {
-        let (tcp, _) = policy
-            .connect(&sentinel.host, sentinel.port, url.plain, until)
-            .await
-            .ok()?;
         let tls = if url.plain {
             None
         } else {
@@ -546,12 +589,12 @@ mod tests {
         let p = Primary::new(vec![at("s1")], Arc::from("m"));
         let t = Instant::now();
         assert!(matches!(
-            Primary::answer(&lock(&p.state)),
+            Primary::answer(&lock(&p.state), None),
             Err(Failure::Unavailable(_))
         ));
         p.record(Asked::Primary(at("a")), t);
         assert_eq!(p.current(), Some(at("a")));
-        assert_eq!(Primary::answer(&lock(&p.state)), Ok(()));
+        assert_eq!(Primary::answer(&lock(&p.state), None), Ok(()));
         // No sentinel answered: what was known stands.
         p.suspect();
         p.record(Asked::Nothing, t);
@@ -559,10 +602,10 @@ mod tests {
         assert!(lock(&p.state).suspect);
         // Only an address outside the policy: dropped, and the calls are
         // refused, the old primary included.
-        p.record(Asked::Outside, t);
+        p.record(Asked::Outside(Outside::Node), t);
         assert_eq!(p.current(), None);
         assert!(matches!(
-            Primary::answer(&lock(&p.state)),
+            Primary::answer(&lock(&p.state), None),
             Err(Failure::NotAllowed(e)) if e == OUTSIDE
         ));
         p.record(Asked::Primary(at("b")), t);

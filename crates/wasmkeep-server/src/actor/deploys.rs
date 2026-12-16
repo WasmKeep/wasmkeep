@@ -170,6 +170,7 @@ impl ActorService {
             &wasmkeep_cluster::placement::Asked::default(),
             front,
             limits,
+            None,
         )
     }
 
@@ -190,6 +191,7 @@ impl ActorService {
         placing: &wasmkeep_cluster::placement::Asked,
         front: Option<&crate::front::DeployedFront>,
         limits: &crate::apps::limits::Policies,
+        connections: Option<std::collections::BTreeMap<String, crate::apps::Connection>>,
     ) -> Result<(), (String, Error)> {
         crate::apps::limits::validate(limits)
             .map_err(|e| (FRONT_CLASS.to_owned(), Error::NotAFront(e)))?;
@@ -265,6 +267,13 @@ impl ActorService {
         );
         *self.inner.assets.write().unwrap_or_else(|p| p.into_inner()) = assets.clone();
         assets.prefetch();
+        // The version's bindings, after the last step that may fail and
+        // under the class lock (#627): an event that takes the new classes
+        // (or reads the new sequence) finds them in place, never the
+        // bindings, and the wider list, of the version before.
+        if let Some(connections) = connections {
+            self.inner.connectors.set_bindings(connections);
+        }
         *map = built;
         self.inner
             .rate_limiter
@@ -289,6 +298,17 @@ impl ActorService {
             .deploy_seq
             .store(seq, std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+
+    /// The deploy sequence and binding `main`'s `allow-connection`, read
+    /// together under the class lock an event takes (tests).
+    #[cfg(test)]
+    pub(crate) fn version_and_bindings(&self) -> (u64, Option<String>) {
+        let _classes = read_lock(&self.inner.classes);
+        (
+            self.deploy_seq(),
+            self.inner.connectors.allow_connection_of("main"),
+        )
     }
 
     pub(crate) fn asset_snapshot<B>(
@@ -768,6 +788,97 @@ impl ActorService {
 }
 
 #[cfg(test)]
+mod binding_swap_tests {
+    use super::*;
+
+    /// One binding, `main`, its list naming `port` alone: each version a
+    /// list of its own.
+    fn bindings(port: u16) -> std::collections::BTreeMap<String, crate::apps::Connection> {
+        let connection = crate::apps::Connection {
+            kind: "postgres".into(),
+            pool: 2,
+            max_rows: 10,
+            max_bytes: 4096,
+            classes: std::collections::BTreeSet::from(["c".to_owned()]),
+            read_only: false,
+            pooler: None,
+            mode: None,
+            transaction_timeout_ms: None,
+            pool_total: None,
+            allow_connection: vec![format!("[10.0.0.1/32]:{port}").parse().unwrap()],
+        };
+        std::collections::BTreeMap::from([("main".to_owned(), connection)])
+    }
+
+    /// #627: a followed version's bindings are swapped in with it: a
+    /// request that sees the new version (its sequence, under the class
+    /// lock an event takes) never sees the bindings of the version
+    /// before, whose list may be wider.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_version_is_never_seen_with_the_bindings_of_the_one_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let service =
+            ActorService::new(crate::test_runtime(), ActorConfig::new(dir.path()), vec![]).unwrap();
+        // The bindings are swapped while the class lock is held for the
+        // swap: no event can take the new classes (or read the new
+        // sequence) between the two.
+        let swaps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        {
+            let (inner, swaps) = (Arc::downgrade(&service.inner), Arc::clone(&swaps));
+            *service.inner.connectors.on_bindings.lock().unwrap() = Some(Arc::new(move || {
+                let inner = inner.upgrade().unwrap();
+                assert!(
+                    inner.classes.try_read().is_err(),
+                    "the bindings were swapped outside the version's swap"
+                );
+                swaps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }));
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (service, stop) = (service.clone(), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let mut seen = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let (seq, list) = service.version_and_bindings();
+                    // Version `seq` carries the list naming port `seq`.
+                    if seq > 0 {
+                        assert_eq!(
+                            list,
+                            Some(format!("[10.0.0.1/32]:{seq}")),
+                            "version {seq} seen with another version's bindings"
+                        );
+                        seen += 1;
+                    }
+                }
+                seen
+            })
+        };
+        for seq in 1..=200u64 {
+            service
+                .apply_deployed_assets(
+                    None,
+                    seq,
+                    &[],
+                    &Default::default(),
+                    &Default::default(),
+                    &Default::default(),
+                    &Default::default(),
+                    &Default::default(),
+                    &Default::default(),
+                    None,
+                    &Default::default(),
+                    Some(bindings(u16::try_from(seq).unwrap())),
+                )
+                .unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        watcher.join().unwrap();
+        assert_eq!(swaps.load(std::sync::atomic::Ordering::SeqCst), 200);
+    }
+}
+
+#[cfg(test)]
 mod rate_review_tests {
     use super::*;
     #[tokio::test]
@@ -809,6 +920,7 @@ mod rate_review_tests {
                 &Default::default(),
                 None,
                 &Default::default(),
+                None,
             )
             .unwrap();
         assert!(Arc::ptr_eq(&captured, &service.asset_snapshot(&mut req)));

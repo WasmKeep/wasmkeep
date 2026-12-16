@@ -100,6 +100,7 @@ fn connection(pool: u32, max_rows: u64, max_bytes: u64) -> Connection {
         mode: None,
         transaction_timeout_ms: None,
         pool_total: None,
+        allow_connection: Vec::new(),
         max_bytes,
         classes: BTreeSet::from(["rd".to_owned()]),
     }
@@ -970,6 +971,7 @@ async fn example_scenario(addr: SocketAddr, wasm: Vec<u8>) -> String {
             mode: None,
             transaction_timeout_ms: None,
             pool_total: None,
+            allow_connection: Vec::new(),
             max_bytes: 1 << 20,
             classes: BTreeSet::from(["visits".to_owned()]),
         },

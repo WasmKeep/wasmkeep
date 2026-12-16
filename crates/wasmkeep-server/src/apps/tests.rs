@@ -1087,6 +1087,7 @@ fn connection(kind: &str, classes: &[&str]) -> Connection {
         mode: None,
         transaction_timeout_ms: None,
         pool_total: None,
+        allow_connection: Vec::new(),
         max_bytes: MAX_BYTES,
         classes: classes.iter().map(|c| (*c).to_owned()).collect(),
     }
@@ -2066,6 +2067,146 @@ async fn a_pool_total_is_gated_on_the_floor_at_0_16() {
     );
     let e = app.check_readers(&small).await.unwrap_err().to_string();
     assert!(e.contains("below 1 x the 3 live nodes"), "{e}");
+}
+
+/// #627: `allow-connection=<a>,<b>` comes after the mode and before
+/// `pool-total`, only when set, each entry in its one spelling, in name
+/// order, each once; a line without it keeps its bytes. Anything else
+/// refuses the line, and with it the manifest (fail closed). A node of
+/// 0.15 knows no such token and refuses the manifest whole, which is why
+/// a version with one is gated (`upgrade::CONNECTION_ALLOW`).
+#[test]
+fn a_connection_line_with_allow_connection_an_older_reader_does_not_know_is_refused() {
+    let head = "wasmkeep-manifest 10\nclass chat 11\n";
+    let plain = format!("{head}connection main postgres 5 10000 8388608 chat\n");
+    let parsed = Manifest::parse(&plain).unwrap();
+    assert!(!parsed.connections["main"].has_allow_connection());
+    assert_eq!(parsed.format(), plain);
+    for (line, entries) in [
+        (
+            "connection main postgres 5 10000 8388608 chat allow-connection=10.0.0.0/24",
+            vec!["10.0.0.0/24"],
+        ),
+        (
+            "connection cache redis 4 10000 8388608 chat mode=sentinel master=m \
+             allow-connection=10.0.0.0/24,[10.0.1.5/32]:6379 pool-total=8",
+            vec!["10.0.0.0/24", "[10.0.1.5/32]:6379"],
+        ),
+        (
+            "connection main postgres 5 10000 8388608 chat read-only \
+             allow-connection=[fd00::/8]:5432",
+            vec!["[fd00::/8]:5432"],
+        ),
+    ] {
+        let text = format!("{head}{line}\n");
+        let parsed = Manifest::parse(&text).unwrap_or_else(|| panic!("{line}"));
+        let c = parsed.connections.values().next().unwrap();
+        assert!(c.has_allow_connection(), "{line}");
+        let shown: Vec<String> = c.allow_connection.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, entries, "{line}");
+        assert_eq!(parsed.format(), text, "{line}");
+    }
+    let seventeen: Vec<String> = (0..17).map(|i| format!("10.0.{i}.0/24")).collect();
+    let mut seventeen_sorted = seventeen.clone();
+    seventeen_sorted.sort();
+    let too_many = format!(
+        "connection main postgres 5 10000 8388608 chat allow-connection={}",
+        seventeen_sorted.join(",")
+    );
+    for bad in [
+        // Not in its one spelling: no prefix, an address past the prefix,
+        // a port outside brackets, a name, a zero port.
+        "connection main postgres 5 10000 8388608 chat allow-connection=10.0.0.5",
+        "connection main postgres 5 10000 8388608 chat allow-connection=10.0.0.5/24",
+        "connection main postgres 5 10000 8388608 chat allow-connection=10.0.0.5/32:5432",
+        "connection main postgres 5 10000 8388608 chat allow-connection=10.0.0.5:5432",
+        "connection main postgres 5 10000 8388608 chat allow-connection=db.internal",
+        "connection main postgres 5 10000 8388608 chat allow-connection=[10.0.0.5/32]:0",
+        // Out of order, twice, empty, an empty entry.
+        "connection main postgres 5 10000 8388608 chat allow-connection=10.1.0.0/16,10.0.0.0/16",
+        "connection main postgres 5 10000 8388608 chat allow-connection=10.0.0.0/16,10.0.0.0/16",
+        "connection main postgres 5 10000 8388608 chat allow-connection=",
+        "connection main postgres 5 10000 8388608 chat allow-connection=10.0.0.0/16,",
+        // After `pool-total`, before the mode, twice.
+        "connection main postgres 5 10000 8388608 chat pool-total=8 allow-connection=10.0.0.0/8",
+        "connection cache redis 4 10000 8388608 chat allow-connection=10.0.0.0/8 mode=cluster",
+        "connection main postgres 5 10000 8388608 chat allow-connection=10.0.0.0/8 \
+         allow-connection=10.0.0.0/8",
+        too_many.as_str(),
+    ] {
+        assert_eq!(Manifest::parse(&format!("{head}{bad}\n")), None, "{bad}");
+    }
+    // Sixteen is the most.
+    let sixteen = format!(
+        "{head}connection main postgres 5 10000 8388608 chat allow-connection={}\n",
+        seventeen_sorted[..16].join(",")
+    );
+    assert_eq!(Manifest::parse(&sixteen).unwrap().format(), sixteen);
+}
+
+/// #627: a version with `allow-connection` is refused beside a node of
+/// 0.15 (which refuses the manifest whole) and before the finalize at
+/// 0.16, naming the binding and the key; the same binding without it is
+/// not held back.
+#[tokio::test]
+async fn allow_connection_is_gated_on_the_floor_at_0_16() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let (fifteen, sixteen) = (
+        Minor {
+            major: 0,
+            minor: 15,
+        },
+        Minor {
+            major: 0,
+            minor: 16,
+        },
+    );
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let floor_at = |m: Minor| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .put(
+                    &"formats/default/shop/floor".into(),
+                    floor::encode(m).into(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    floor_at(fifteen).await;
+    let words = "take front handoff ends flush rate_limits assets blobs apart recorded-head \
+                 connect connect-redis";
+    heartbeat_of(&store, "old", "0.15.1", words).await;
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
+        .as_version(sixteen)
+        .with_connections_built(true);
+    let mut plain = two_classes();
+    plain
+        .connections
+        .insert("main".into(), connection("postgres", &["counter"]));
+    app.check_readers(&plain).await.unwrap();
+    let mut m = two_classes();
+    m.connections.insert(
+        "main".into(),
+        Connection {
+            allow_connection: vec!["10.0.0.0/24".parse().unwrap()],
+            ..connection("postgres", &["counter"])
+        },
+    );
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(
+        e.contains("connection main (allow-connection)")
+            && e.contains("old (0.15.1)")
+            && e.contains("connection allow"),
+        "{e}"
+    );
+    // Every node of 0.16, the floor still 0.15: the finalize is named.
+    heartbeat_of(&store, "old", "0.16.0", words).await;
+    let e = app.check_readers(&m).await.unwrap_err().to_string();
+    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
+    floor_at(sixteen).await;
+    app.check_readers(&m).await.unwrap();
 }
 
 /// A real component importing `wasmkeep:connect/redis` is read as such.

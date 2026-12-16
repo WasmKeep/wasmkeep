@@ -77,6 +77,7 @@ fn connection(mode: Option<RedisMode>) -> Connection {
         mode,
         transaction_timeout_ms: None,
         pool_total: None,
+        allow_connection: Vec::new(),
     }
 }
 
@@ -101,7 +102,29 @@ async fn start_with(
     allow: &[&str],
     pool_total: Option<u32>,
 ) -> Node {
+    start_full(data, bindings, allow, pool_total, &[]).await
+}
+
+/// [`start`], each binding narrowed to `scope`, its own
+/// `allow-connection` (#627), in its one spelling and order.
+async fn start_scoped(
+    data: &Path,
+    bindings: &[(&str, String, Option<RedisMode>)],
+    allow: &[&str],
+    scope: &[&str],
+) -> Node {
+    start_full(data, bindings, allow, None, scope).await
+}
+
+async fn start_full(
+    data: &Path,
+    bindings: &[(&str, String, Option<RedisMode>)],
+    allow: &[&str],
+    pool_total: Option<u32>,
+    scope: &[&str],
+) -> Node {
     capture_logs();
+    let scope: Vec<AllowConnection> = scope.iter().map(|a| a.parse().unwrap()).collect();
     let wasm = guests::build_guest("tests/guests/redis-actor", "redis_actor");
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 64,
@@ -129,6 +152,7 @@ async fn start_with(
                 (*n).to_owned(),
                 Connection {
                     pool_total,
+                    allow_connection: scope.clone(),
                     ..connection(m.clone())
                 },
             )
@@ -1121,6 +1145,76 @@ async fn a_redirect_to_a_node_not_allowed_is_refused_and_never_dialled() {
         !logged.contains(&hidden(b)) && !logged.contains(&hidden(c)),
         "a node's port was logged"
     );
+}
+
+/// #627: the node opens the whole loopback range, but the binding's own
+/// `allow-connection` names node `a` alone. Node `b`, which the cluster
+/// lists in `CLUSTER SHARDS` and names in a `MOVED`, is never dialled, so
+/// it never receives the binding's password, and the calls answer
+/// `not-allowed` naming the binding and the key, never the address. A
+/// binding whose URL names `b` itself is refused the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_outside_the_bindings_allow_connection_never_gets_its_credentials() {
+    let (b, b_accepted) = scripted(|_| "+OK\r\n".into()).await;
+    let a_addr = Arc::new(OnceLock::<SocketAddr>::new());
+    let seen_a = Arc::clone(&a_addr);
+    let (a, _) = scripted(move |cmd| {
+        let a = *seen_a.get().unwrap();
+        let upper: Vec<String> = cmd.iter().map(|w| w.to_ascii_uppercase()).collect();
+        match upper
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
+            ["PING"] => "+PONG\r\n".into(),
+            ["CLUSTER", "SHARDS"] => shards(&[(0, 8191, a), (8192, 16383, b)]),
+            ["GET", _] => format!("-MOVED 5061 127.0.0.1:{}\r\n", b.port()),
+            _ => "+OK\r\n".into(),
+        }
+    })
+    .await;
+    a_addr.set(a).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let node = start_scoped(
+        dir.path(),
+        &[
+            (
+                "cache",
+                format!("redis://:pw@{a}"),
+                Some(RedisMode::Cluster),
+            ),
+            ("far", format!("redis://:pw@{b}"), Some(RedisMode::Cluster)),
+        ],
+        &["127.0.0.0/8"],
+        &[&format!("[127.0.0.1/32]:{}", a.port())],
+    )
+    .await;
+
+    // `a` moves the slot to `b`: refused by the binding's set.
+    let moved = post(&node, "x", "command?b=cache", "GET\nbar").await;
+    // A slot `b` holds from the start: refused before any dial.
+    let listed = post(&node, "x", "command?b=cache", "GET\nfoo").await;
+    let piped = post(&node, "x", "pipeline?b=cache", "GET\nfoo\n;;\nGET\nbar").await;
+    for answer in [&moved, &listed, &piped] {
+        assert!(
+            answer.contains("NotAllowed")
+                && answer.contains("connection cache")
+                && answer.contains("allow-connection"),
+            "{answer}"
+        );
+        assert!(!answer.contains(&hidden(b)), "{answer}");
+    }
+    // A seed outside the set: never dialled either.
+    let far = post(&node, "x", "command?b=far", "GET\nfoo").await;
+    assert!(
+        far.contains("NotAllowed")
+            && far.contains("connection far")
+            && far.contains("allow-connection"),
+        "{far}"
+    );
+    assert!(!far.contains(&hidden(b)), "{far}");
+    assert_eq!(b_accepted.load(Ordering::SeqCst), 0, "b was dialled");
 }
 
 /// #662: a cluster binding over three primaries, with a static map and

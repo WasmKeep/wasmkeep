@@ -462,6 +462,7 @@ fn binding(pool: u32, classes: &[&str]) -> Connection {
         mode: None,
         transaction_timeout_ms: None,
         pool_total: None,
+        allow_connection: Vec::new(),
         max_bytes: 4096,
         classes: classes
             .iter()
@@ -2292,6 +2293,121 @@ async fn a_url_the_node_cannot_read_fails_only_its_bindings_calls() {
     assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
 }
 
+// A binding's own `allow-connection` (#627).
+
+/// `addr` alone, as a binding's `allow-connection` entry.
+fn only(addr: SocketAddr) -> AllowConnection {
+    format!("[{}/32]:{}", addr.ip(), addr.port())
+        .parse()
+        .unwrap()
+}
+
+/// #627: the node's policy admits both hosts of the URL, the binding's own
+/// `allow-connection` only the second. The first is never dialled, so it
+/// never receives the password; the calls go to the second. A URL that
+/// names only a host outside the set answers `not-allowed` naming the
+/// binding and the key, never the address, and opens nothing.
+#[tokio::test]
+async fn a_host_outside_the_bindings_allow_connection_never_gets_its_password() {
+    let outside = server(Mode::Answer).await;
+    let inside = server(Mode::Answer).await;
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opening(&[outside.addr, inside.addr]),
+        BTreeMap::from([
+            ("main".to_owned(), url_of(&[outside.addr, inside.addr])),
+            ("far".to_owned(), url_of(&[outside.addr])),
+        ]),
+    );
+    let scoped = Connection {
+        allow_connection: vec![only(inside.addr)],
+        ..binding(2, &["c"])
+    };
+    c.set_bindings(BTreeMap::from([
+        ("main".to_owned(), scoped.clone()),
+        ("far".to_owned(), scoped),
+    ]));
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(inside.seen.accepted.load(Ordering::SeqCst), 1);
+    let e = c.call("c", far(), "far", select(), None).await.unwrap_err();
+    let Failure::NotAllowed(text) = &e else {
+        panic!("{e:?}")
+    };
+    assert!(
+        text.contains("connection far") && text.contains("allow-connection"),
+        "{text}"
+    );
+    assert!(!text.contains(&outside.addr.port().to_string()), "{text}");
+    // The next call, inside the connect backoff, answers the same.
+    let again = c.call("c", far(), "far", select(), None).await.unwrap_err();
+    assert_eq!(again, e);
+    assert_eq!(outside.seen.accepted.load(Ordering::SeqCst), 0);
+    assert_eq!(outside.seen.passwords.load(Ordering::SeqCst), 0);
+}
+
+/// #627: a host outside the binding's `allow-connection` beside one inside
+/// it that is down is an outage, not a refusal: the call answers
+/// `unavailable` as any failed connect does.
+#[tokio::test]
+async fn a_host_outside_the_list_beside_one_that_is_down_is_an_outage() {
+    let outside = server(Mode::Answer).await;
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let down = closed.local_addr().unwrap();
+    drop(closed);
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opening(&[outside.addr, down]),
+        BTreeMap::from([("main".to_owned(), url_of(&[outside.addr, down]))]),
+    );
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        Connection {
+            allow_connection: vec![only(down)],
+            ..binding(2, &["c"])
+        },
+    )]));
+    assert_eq!(
+        c.call("c", far(), "main", select(), None)
+            .await
+            .unwrap_err(),
+        Failure::Unavailable(CONNECT_FAILED.into())
+    );
+    assert_eq!(outside.seen.accepted.load(Ordering::SeqCst), 0);
+}
+
+/// #627: a deploy that narrows a binding builds a new pool under the new
+/// set: its idle connection to a server now outside the set is closed,
+/// never reused, and the next call goes only where the set allows.
+#[tokio::test]
+async fn a_deploy_that_narrows_a_binding_closes_its_connections_outside_the_set() {
+    let first = server(Mode::Answer).await;
+    let second = server(Mode::Answer).await;
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opening(&[first.addr, second.addr]),
+        BTreeMap::from([("main".to_owned(), url_of(&[first.addr, second.addr]))]),
+    );
+    c.set_bindings(BTreeMap::from([("main".to_owned(), binding(2, &["c"]))]));
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(first.seen.accepted.load(Ordering::SeqCst), 1);
+    c.set_bindings(BTreeMap::from([(
+        "main".to_owned(),
+        Connection {
+            allow_connection: vec![only(second.addr)],
+            ..binding(2, &["c"])
+        },
+    )]));
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(second.seen.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(first.seen.accepted.load(Ordering::SeqCst), 1);
+    eventually("the connection outside the set closed", || {
+        first.seen.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(c.call("c", far(), "main", select(), None).await.is_ok());
+    assert_eq!(first.seen.accepted.load(Ordering::SeqCst), 1);
+}
+
 // PostgreSQL failover, `read-only` and `pooler` (0.15).
 
 fn url_of(servers: &[SocketAddr]) -> String {
@@ -3875,6 +3991,110 @@ async fn closing_the_pools_ends_the_transactions_they_lent() {
     );
     eventually("cancelled", || s.seen.cancels.load(Ordering::SeqCst) == 1).await;
     eventually("closed", || c.held("main") == 0).await;
+}
+
+/// #627: a connect under way when a deploy changes the binding's list
+/// stops at its next check: the socket that opens after is closed unused,
+/// and the server never gets the startup message (the user, the login).
+#[tokio::test]
+async fn a_connect_under_way_when_the_list_changes_sends_no_credentials() {
+    let stuck = super::policy::stall::stalled().await;
+    let elsewhere = server(Mode::Answer).await;
+    let c = Arc::new(AppConnectors::new(
+        crate::metrics::app_labels("t", "a"),
+        opening(&[stuck.addr, elsewhere.addr]),
+        BTreeMap::from([("main".to_owned(), plain_url(stuck.addr))]),
+    ));
+    let with = |at: SocketAddr| {
+        BTreeMap::from([(
+            "main".to_owned(),
+            Connection {
+                allow_connection: vec![only(at)],
+                ..binding(2, &["c"])
+            },
+        )])
+    };
+    c.set_bindings(with(stuck.addr));
+    let calling = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.call("c", far(), "main", select(), None).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    c.set_bindings(with(elsewhere.addr));
+    let reads = stuck.release(Duration::from_millis(2_500)).await;
+    assert!(
+        reads.iter().all(Vec::is_empty),
+        "a byte reached the server the new list leaves out: {reads:?}"
+    );
+    assert!(calling.await.unwrap().is_err());
+}
+
+/// #627: a deploy that changes a binding's `allow-connection` revokes its
+/// old pool at once. A transaction it lent, idle between calls, ends:
+/// its connection closed (which rolls it back on the server) without
+/// another byte to a server the new list leaves out, its handle
+/// answering `not-allowed`. One with a statement running is cut, its
+/// call answering `unknown-outcome`, and no cancel is dialled to that
+/// server.
+#[tokio::test]
+async fn narrowing_a_binding_ends_the_transactions_its_old_pool_lent() {
+    let elsewhere = server(Mode::Answer).await;
+    let narrowed = || {
+        let mut b = binding(2, &["c"]);
+        b.transaction_timeout_ms = Some(10_000);
+        b.allow_connection = vec![only(elsewhere.addr)];
+        BTreeMap::from([("main".to_owned(), b)])
+    };
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, Some(10_000));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    c.set_bindings(narrowed());
+    let heard = s.seen.messages.load(Ordering::SeqCst);
+    eventually("the lent connection closed", || {
+        s.seen.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let e = tx.run(far(), tx_insert(2), None).await.unwrap_err();
+    assert!(
+        matches!(&e, Failure::NotAllowed(m) if m.contains("allow-connection")),
+        "{e:?}"
+    );
+    assert_eq!(
+        s.seen.messages.load(Ordering::SeqCst),
+        heard,
+        "a byte reached the server after the list left it out"
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
+    assert!(!statements(&s).contains(&"COMMIT".to_owned()));
+
+    // A statement in flight: cut, and no cancel to the server left out.
+    let s = server(Mode::StallInTransaction).await;
+    let c = tx_connectors(&s, 2, Some(10_000));
+    let mut ev = EventTransactions::default();
+    let tx = Arc::new(begun(&mut ev, &c).await);
+    let started = std::time::Instant::now();
+    let running = {
+        let tx = Arc::clone(&tx);
+        tokio::spawn(async move { tx.run(far(), tx_insert(1), Some(8_000)).await })
+    };
+    eventually("the statement sent", || {
+        statements(&s).contains(&"INSERT INTO t VALUES (1)".to_owned())
+    })
+    .await;
+    c.set_bindings(narrowed());
+    let e = running.await.unwrap().unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(4), "{e:?}");
+    assert!(matches!(&e, Failure::Unknown(_)), "{e:?}");
+    eventually("closed", || s.seen.closed.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        s.seen.cancels.load(Ordering::SeqCst),
+        0,
+        "a cancel was dialled"
+    );
+    assert_eq!(s.seen.accepted.load(Ordering::SeqCst), 1);
 }
 
 /// #662: steady calls spread over several endpoints keep the binding's

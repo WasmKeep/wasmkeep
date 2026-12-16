@@ -2425,6 +2425,45 @@ fn a_pool_total_needs_the_floor_at_0_16_and_every_node_keeping_claims() {
     );
 }
 
+/// #627: a binding with `allow-connection` needs the floor at 0.16 and
+/// every live node at 0.16 announcing `connect`; a node of 0.15 is named
+/// before the floor; a version without one is never asked.
+#[test]
+fn allow_connection_needs_the_floor_at_0_16() {
+    let words = "take front ends flush rate_limits assets apart connect";
+    let new = node("new", "0.16.0", "live", words);
+    let old = node("old", "0.15.1", "live", words);
+    let quiet = node(
+        "quiet",
+        "0.16.0",
+        "live",
+        "take front ends flush rate_limits assets apart",
+    );
+    assert_eq!(connection_allow(true, Ok(Some(v(0, 16))), [&new]), Ok(()));
+    let e = connection_allow(true, Ok(Some(v(0, 15))), [&new]).unwrap_err();
+    assert!(matches!(e, Blocked::Floor { .. }), "{e}");
+    assert!(e.to_string().contains("connection allow"), "{e}");
+    for floor in [v(0, 15), v(0, 16)] {
+        let e = connection_allow(true, Ok(Some(floor)), [&new, &old]).unwrap_err();
+        assert!(matches!(e, Blocked::OlderNodes { .. }), "{e}");
+        assert!(e.to_string().contains("old (0.15.1)"), "{e}");
+    }
+    assert!(matches!(
+        connection_allow(true, Ok(Some(v(0, 16))), [&new, &quiet]),
+        Err(Blocked::Nodes {
+            word: "connect",
+            ..
+        })
+    ));
+    for floor in [Ok(Some(v(0, 15))), Err(Unknown { len: 3 })] {
+        assert_eq!(connection_allow(false, floor, [&old]), Ok(()));
+    }
+    assert_eq!(
+        format("connection allow").map(|r| r.since),
+        Some(CONNECTION_ALLOW_SINCE)
+    );
+}
+
 /// ADR 0032, section 4: a MySQL connection, or a component importing
 /// `wasmkeep:connect/mysql`, needs the floor at 0.15 and every live node
 /// at 0.15 announcing `connect-mysql`; a node of 0.14 (which refuses the

@@ -270,7 +270,9 @@ its addresses inside an `--allow-connection` range (or public, over
 TLS). A node outside it answers `not-allowed` and is never dialled; the
 connect then checks the address it dials again, as for every connection.
 Open the cluster's whole subnet, or each node, with `--allow-connection`.
-A redirect to a node the cluster's own answer did not list is not
+A binding's own
+[`allow-connection`](connections.md#where-a-bindings-credentials-may-go-allow-connection)
+(0.16) narrows that check for its nodes too. A redirect to a node the cluster's own answer did not list is not
 followed. Over `rediss://` the nodes' TLS ports are used and each
 certificate is verified against the name the cluster gives for that
 node: have the nodes announce names their certificates carry
@@ -366,6 +368,11 @@ the primary: the node sends the URL's credentials to the server they
 name once the connection policy admits it (and, over TLS, once its
 certificate matches), so keep the sentinels as trusted as the servers,
 and the `--allow-connection` ranges as narrow as the servers' subnet.
+From 0.16 a binding can be narrower than the node: with
+[`allow-connection`](connections.md#where-a-bindings-credentials-may-go-allow-connection)
+listing its sentinels and servers, a primary a sentinel names outside
+the list is never dialled, and the call answers `not-allowed` naming the
+binding and the key.
 
 ## The failure model
 
