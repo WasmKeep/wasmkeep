@@ -290,6 +290,15 @@ impl ActorState {
                             super::removal::Removal::NotEnded(_) => Expired::Kept("deleted"),
                         };
                     }
+                    // Kept (young, or not judged): the release of this
+                    // hold, a restore of the delete's own database that
+                    // writes nothing, writes the actor's entry at this
+                    // generation (ADR 0054, amendment 24).
+                    // Whatever became of the delete's own entry (#718),
+                    // the removal pass finds the actor by this one;
+                    // later visits skip the version this release writes.
+                    self.note_ended_shape_at(head);
+                    tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), generation, "idle expiry: a deleted actor kept, not removed now (its record young, or not judged); the release of its hold writes its ended entry");
                     cluster.expired_deleted.expect(key, generation);
                     return Expired::Kept("deleted");
                 }

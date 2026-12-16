@@ -154,6 +154,20 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **A deleted actor whose `ended/` entry was never written is removed**
+  (#718). A release tried for a second can land with its answer lost;
+  the next try then conflicts with it and comes back superseded, and a
+  delete's release ending that way wrote no entry and skipped the
+  delete's second erase. Its record and two objects stayed: in a class
+  with an idle limit until the collector restarted (idle expiry kept the
+  actor as deleted while its record was young, then skipped it), and in
+  a class without one for good. A release that comes back superseded now
+  reads the record back, and one that landed is handled as landed, entry
+  and second erase included; idle expiry that keeps a young deleted actor
+  has its hold's release write the entry, whatever became of the
+  delete's own. Both are logged at INFO. Actors left by 0.15 in a class
+  without an idle limit need `wasmkeep cluster records backfill` once
+  (ADR 0054, amendment 24; see the upgrading notes).
 - **At capacity, a freed slot goes to the caller that has waited longest**
   (#714). Callers waiting for a slot (requests, actor calls, due alarms)
   were woken together, and the newest of them usually took it. With new

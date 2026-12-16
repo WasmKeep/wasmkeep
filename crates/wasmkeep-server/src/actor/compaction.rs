@@ -79,11 +79,11 @@
 //! counted then (`continued`). A release that comes back `Superseded`, in
 //! the pass or in the background, reads the record back once: naming
 //! nobody at the hold's generation, it is that release, landed with its
-//! answer lost, and the chain continues on the version read
-//! ([`Cluster::idle_release_superseded`]). Any other record, a read with
-//! no answer, a lapse of this node's lease, or any acquisition of the
-//! actor here clears it (`stopped`), so no armed entry outlives the
-//! record its release would have written.
+//! answer lost, handled as a release that landed, and the chain continues
+//! on the version read ([`Cluster::superseded_release`]). Any other
+//! record, a read with no answer, a lapse of this node's lease, or any
+//! acquisition of the actor here clears it (`stopped`), so no armed entry
+//! outlives the record its release would have written.
 //!
 //! For a first pass the entry is only a hint of when to try: what it
 //! deletes rests on the record and the listing it reads itself. A
@@ -557,7 +557,8 @@ impl Queue {
     }
 
     /// Whether a continuation is armed for the hold of `key` at
-    /// `generation`.
+    /// `generation` (tests).
+    #[cfg(test)]
     pub(crate) fn armed_for(&self, key: &str, generation: u64) -> bool {
         matches!(
             self.continuing().get(key),
@@ -693,22 +694,40 @@ impl Cluster {
     /// A release of `hold` landed with `written` its answer's version.
     /// With idle compaction on, a hold that wrote is remembered for its
     /// idle pass; one that did not write makes this node forget any entry
-    /// of the actor (the version it remembered is gone). A release whose
-    /// answer was lost (it comes back `Superseded`) never reaches here:
-    /// that actor is not queued. A pass's own release (it wrote nothing)
-    /// queues the continuation that pass armed, if any, whether the
-    /// release landed in the pass or later in the background; one that
-    /// cannot (no version, compaction off, the app refused) clears it.
-    pub(crate) fn note_idle_release(&self, hold: &Hold, written: Option<Version>) {
+    /// of the actor (the version it remembered is gone). A pass's own
+    /// release (it wrote nothing) queues the continuation that pass armed,
+    /// if any, whether the release landed in the pass or later in the
+    /// background; one that cannot (no version, compaction off, the app
+    /// refused) clears it.
+    ///
+    /// `read_back`: the release came back `Superseded` and the record read
+    /// back afterwards proved it landed, its answer lost (#718,
+    /// [`Cluster::superseded_release`]). Then the actor's entry is
+    /// forgotten only while this hold's continuation is still armed, under
+    /// the same lock: an acquisition here since (a writer's entry queued
+    /// after it) cleared it, and that entry stays.
+    pub(crate) fn note_idle_release(&self, hold: &Hold, written: Option<Version>, read_back: bool) {
         let erase = self.idle_passes.take_owed(hold);
         let Some(version) = written else {
             self.idle_passes.end_armed(&hold.key, Some(hold.generation));
             return;
         };
         if !wrote(hold) {
-            self.idle_passes.remove(&hold.key);
+            if !read_back {
+                self.idle_passes.remove(&hold.key);
+            }
             if self.idle_compaction && self.app_refusal().is_none() {
-                self.idle_passes.continue_from(hold, version, now_ms());
+                if read_back {
+                    self.idle_passes.continue_at(
+                        &hold.key,
+                        hold.generation,
+                        version,
+                        now_ms(),
+                        true,
+                    );
+                } else {
+                    self.idle_passes.continue_from(hold, version, now_ms());
+                }
             } else {
                 self.idle_passes.end_armed(&hold.key, Some(hold.generation));
             }
@@ -752,38 +771,6 @@ impl Cluster {
             erase,
             again_ms,
         });
-    }
-
-    /// A release of the hold of `key` at `generation` came back
-    /// `Superseded` (in the pass, or retried in the background) while an
-    /// idle pass's continuation is armed for that hold: the record is read
-    /// back once. Naming nobody at `generation`, it is that release, landed
-    /// with its answer lost (ADR 0042, "As built: a release retried in the
-    /// background"): the continuation is queued on the version read, as a
-    /// release that landed would have. Anything else, or no answer, clears
-    /// it. Nothing armed for that hold: nothing read.
-    pub(crate) async fn idle_release_superseded(&self, key: &str, generation: u64) {
-        if !self.idle_passes.armed_for(key, generation) {
-            return;
-        }
-        let read =
-            tokio::time::timeout(self.lease_attempt, self.owners.released_at(key, generation))
-                .await;
-        match read {
-            Ok(Ok(Some(version))) if self.idle_compaction && self.app_refusal().is_none() => {
-                tracing::debug!(key = %crate::logging::text(key), generation, "idle pass: its release landed with its answer lost; continued on the record read back");
-                // As `note_idle_release` for a release that did not write,
-                // the actor's entry forgotten only while this hold's
-                // continuation is still armed, under the same lock: an
-                // acquisition here since (a writer's entry queued after
-                // it) cleared it, and that entry stays.
-                self.idle_passes
-                    .continue_at(key, generation, version, now_ms(), true);
-            }
-            _ => {
-                self.idle_passes.end_armed(key, Some(generation));
-            }
-        }
     }
 
     /// Whether the app is neither deleted nor restoring, from its markers
@@ -1106,10 +1093,10 @@ impl ActorState {
         let returned = hold.release().await;
         let key = cluster.owner_key(&self.address);
         // Superseded in the pass: a try cut off at its bound may have
-        // landed, its answer lost, and a later try conflicted with it.
-        if let (LeaseReturn::Superseded, Some(generation)) = (returned, armed) {
-            cluster.idle_release_superseded(&key, generation).await;
-        }
+        // landed, its answer lost, and a later try conflicted with it. The
+        // release read the record back: landed, it came back `Released`
+        // with the continuation queued on the version read; otherwise the
+        // continuation is already cleared (`Cluster::superseded_release`).
         // Left to the background: the continuation stays armed for that
         // release to queue when it lands with its version, which counts
         // the pass then (unless it already landed, or was cleared).

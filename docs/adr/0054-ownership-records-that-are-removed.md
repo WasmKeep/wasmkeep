@@ -841,3 +841,42 @@ What the build found, and what it changed in the record above.
     the record's key and `ETag`, keyed at random per process; and a full
     page of a listing none of whose objects gives a key is an error, not
     the folder's end (it cannot happen under the prefix today).
+24. **An ended actor whose entry was never written is removed** (#718;
+    2026-12-16). Some deleted actors kept their record and their two
+    objects for good, in a class with an idle limit until the collector
+    restarted, and in a class without one for ever. They never had an
+    entry for their last hold, for two reasons, both fixed here.
+    - *The entry was never written.* A release is tried for a second in
+      the foreground. A try cut off at that bound can still land, its
+      answer lost, and the next try (in the foreground or in the
+      background) then conflicts with it and comes back `Superseded`.
+      Only a release that landed wrote the entry (section 3) and owed the
+      delete's second erase (#472), so a delete's release ending this way
+      did neither, and nothing was logged. Now a release that comes back
+      `Superseded` reads the record back once (`Owners::released_at`,
+      bounded by the release's attempt). A record naming nobody at the
+      hold's generation is that release: only this instance writes that
+      state, since another node's acquisition writes a higher generation
+      and a removal writes its mark. It is then handled as a release that
+      landed, on the version read: the entry, the second erase and an idle
+      pass's continuation (ADR 0042, which already read back for that
+      continuation alone) all follow, and the release answers `Released`.
+      Anything else (another hold's record, a mark, no record, or no
+      answer) is superseded, as before. The cost is one GET per
+      superseded release (after a lapse, one per actor taken over). Each
+      release read back as landed is logged at INFO.
+    - *The fallback gave up.* Idle expiry visiting such an actor found it
+      deleted and compact, but younger than `ended_record_age` (every
+      release rewrites the record, which restarts its age). It kept the
+      actor and remembered the version its release wrote, so every later
+      pass skipped it, and only a restart of the collector let it look
+      again. Now that visit also notes the actor ended-shaped at its head
+      (as a delete does), so the release of its hold, a restore that
+      writes nothing, writes the entry at that hold's generation. The
+      removal pass then removes the actor once its record is old enough,
+      whatever became of the delete's own entry. This is logged at INFO.
+    Neither loses data: no acknowledged write is lost and no generation
+    is reused; each affected actor kept one record, two small objects
+    and no entry. On a cluster that has such actors already,
+    `wasmkeep cluster records backfill` writes their entries; in a class
+    with an idle limit, the next visit of a 0.16 collector does too.

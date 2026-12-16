@@ -492,6 +492,167 @@ async fn idle_expiry_removes_a_deleted_actor_it_visits() {
     assert!(generation_floor(&store).await > 0);
 }
 
+/// #718: a deleted actor whose entry is missing (here deleted once; a
+/// release whose answer was lost never wrote it), first visited by idle
+/// expiry while its record is younger than `ended_record_age`. The visit
+/// keeps it as deleted, and the release of its hold writes the entry at
+/// that hold's generation, so the removal pass removes the actor once its
+/// record is old enough. Without that entry the actor was kept for good:
+/// every later visit skips the version that release wrote.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_young_deleted_actor_whose_entry_is_missing_gets_one_from_its_expiry_visit() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = removing("a", data.path(), &store, |config| {
+        config
+            .expire_after_idle
+            .insert("v".into(), Duration::from_secs(1));
+        // Young at the expiry's visit, a second after the delete.
+        config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(6);
+    })
+    .await;
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/v/missing/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    request_delete_of(&store, "v", "missing").await;
+    within("the delete's entry", Duration::from_secs(20), async || {
+        !entries(&store, "v", "missing").await.is_empty()
+    })
+    .await;
+    // Its entry lost, once: idle expiry visits it next.
+    let deleted = entries(&store, "v", "missing").await;
+    let ended = format!("{}/", test_key(Family::Ended, "v/missing"));
+    for key in keys_under(&store, &ended).await {
+        store.delete(&key.as_str().into()).await.unwrap();
+    }
+    assert!(entries(&store, "v", "missing").await.is_empty());
+    // The visit's release writes the entry again, above the delete's.
+    within(
+        "an entry above the delete's",
+        Duration::from_secs(20),
+        async || {
+            entries(&store, "v", "missing")
+                .await
+                .iter()
+                .any(|g| deleted.iter().all(|d| g > d))
+        },
+    )
+    .await;
+    let history = format!("{}/", test_key(Family::History, "v/missing"));
+    within(
+        "v/missing removed by the pass",
+        Duration::from_secs(40),
+        async || {
+            owners_key(&store, "v", "missing").await.is_none()
+                && keys_under(&store, &history).await.is_empty()
+        },
+    )
+    .await;
+}
+
+/// #718: a delete's release that lands with its answer lost (an error at
+/// once, or an answer after the sender's one-second try) is sent again,
+/// conflicts with itself and comes back superseded. The record read back
+/// names nobody at the delete's generation: that release landed, so it
+/// writes the entry at that generation and owes the delete's second erase,
+/// as any release that landed does. In a class with no idle limit nothing
+/// else writes the entry; the removal pass then removes the actor by it.
+/// Before, neither the entry nor the second erase was ever done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_whose_release_answer_was_lost_writes_its_entry_and_is_removed() {
+    lost_release_answer(false).await;
+    lost_release_answer(true).await;
+}
+
+/// [`a_delete_whose_release_answer_was_lost_writes_its_entry_and_is_removed`]:
+/// the delete's release answers an error at once, or (`slow`) 1.5 s late.
+async fn lost_release_answer(slow: bool) {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&store),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let shared: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let data = tempfile::tempdir().unwrap();
+    let a = removing("a", data.path(), &shared, |config| {
+        let cluster = config.cluster.as_mut().unwrap();
+        // The second erase a few seconds after the release, the removal
+        // later still.
+        cluster.late_landing = Duration::from_secs(3);
+        cluster.ended_record_age = Duration::from_secs(6);
+    })
+    .await;
+    settle().await;
+    let name = if slow { "slow" } else { "lost" };
+    let r = send(a.addr, "POST", &format!("/actor/v/{name}/durable"), "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let replies = if slow {
+        &flaky.slow_owner_release_replies
+    } else {
+        &flaky.lost_owner_release_replies
+    };
+    replies.store(1, Ordering::SeqCst);
+    let r = send(
+        a.addr,
+        "POST",
+        &format!("/actor/v/{name}/delete-durable"),
+        "",
+    )
+    .await;
+    assert_eq!((r.status, r.body.trim()), (200, "deleted"), "{}", r.body);
+    // The delete's release landed, its answer lost.
+    let mut generation = 0;
+    within(
+        "the delete's release",
+        Duration::from_secs(10),
+        async || {
+            if replies.load(Ordering::SeqCst) != 0 {
+                return false;
+            }
+            match owners_key(&store, "v", name).await {
+                Some(OwnerObject::Record(r)) if r.holder.is_none() => {
+                    generation = r.generation;
+                    true
+                }
+                _ => false,
+            }
+        },
+    )
+    .await;
+    within(
+        "the entry at the delete's generation",
+        Duration::from_secs(10),
+        async || entries(&store, "v", name).await == [generation],
+    )
+    .await;
+    // Its second erase is owed, and runs: its pass acquires the record.
+    let key = format!("/v/{name}");
+    assert!(
+        a.service
+            .idle_passes_queued()
+            .iter()
+            .any(|(k, g)| k.ends_with(&key) && *g == generation),
+        "no second erase owed: {:?}",
+        a.service.idle_passes_queued()
+    );
+    within("the second erase", Duration::from_secs(15), async || {
+        matches!(owners_key(&store, "v", name).await,
+            Some(OwnerObject::Record(r)) if r.generation > generation)
+    })
+    .await;
+    let history = format!("{}/", test_key(Family::History, &format!("v/{name}")));
+    within(
+        "the actor removed by the pass",
+        Duration::from_secs(40),
+        async || {
+            owners_key(&store, "v", name).await.is_none()
+                && keys_under(&store, &history).await.is_empty()
+                && entries(&store, "v", name).await.is_empty()
+        },
+    )
+    .await;
+}
+
 /// The generations of `class/name`'s entries in the ended index.
 async fn entries(store: &Arc<dyn ObjectStore>, class: &str, name: &str) -> Vec<u64> {
     let folder = format!(

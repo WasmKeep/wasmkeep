@@ -1098,7 +1098,18 @@ impl LeaseHold {
                     cluster.release_landed(&hold, written);
                     return LeaseReturn::Released;
                 }
-                Released::Superseded => return LeaseReturn::Superseded,
+                // A try cut off at its bound may have landed, its answer
+                // lost, and this one conflicted with it (#718).
+                Released::Superseded => {
+                    let bound = cluster.release_attempt();
+                    if cluster.superseded_release(&hold, bound).await {
+                        if invalid {
+                            cluster.released_after_lapse(&hold.key);
+                        }
+                        return LeaseReturn::Released;
+                    }
+                    return LeaseReturn::Superseded;
+                }
                 Released::Pending | Released::Unchanged
                     if tokio::time::Instant::now() >= deadline =>
                 {
@@ -1706,22 +1717,68 @@ impl Cluster {
         if sent == Released::Released {
             self.release_landed(hold, written);
         }
-        // Another hold's record now: this one's long name goes (#702).
-        if sent == Released::Superseded {
-            self.forget_acquired_name(&hold.key, hold.generation);
+        // Read back: this release, landed with its answer lost (#718), or
+        // another hold's record now, and this one's long name goes (#702).
+        if sent == Released::Superseded
+            && self.superseded_release(hold, self.release_attempt()).await
+        {
+            if invalid {
+                self.released_after_lapse(&hold.key);
+            }
+            return Released::Released;
         }
         sent
+    }
+
+    /// A release of `hold` came back `Superseded`: the record no longer
+    /// is the version the hold knew. It is read back once (within
+    /// `bound`). Naming nobody at the hold's generation, it is this
+    /// release, landed with its answer lost: a try cut off at its bound
+    /// that landed, then a try sent again that conflicted with it (ADR
+    /// 0054, amendment 24; #718). Only this instance writes
+    /// that state ([`wasmkeep_cluster::node_lease::Owners::released_at`]):
+    /// another node's acquisition writes a higher generation, and a
+    /// removal its mark. It is then handled as a release that landed, on
+    /// the version read: the frozen head's entry ends, an ended-shaped
+    /// actor's entry is queued, a delete's second erase is owed, and an
+    /// idle pass's continuation armed for the hold is queued. Anything
+    /// else (another record, a mark, none, or no answer) is superseded,
+    /// as before: the hold's kept name goes (#702), and a continuation
+    /// armed for it is cleared. Whether the release landed.
+    async fn superseded_release(&self, hold: &Hold, bound: Duration) -> bool {
+        let read =
+            tokio::time::timeout(bound, self.owners.released_at(&hold.key, hold.generation)).await;
+        if let Ok(Ok(Some(version))) = read {
+            tracing::info!(key = %crate::logging::text(&hold.key), generation = hold.generation, "a release came back superseded, and the record read back shows it landed with its answer lost: handled as released");
+            self.landed(hold, Some(version), true);
+            return true;
+        }
+        self.forget_acquired_name(&hold.key, hold.generation);
+        self.idle_passes.end_armed(&hold.key, Some(hold.generation));
+        false
     }
 
     /// A release of `hold` landed, `written` the version its answer gave:
     /// its frozen head's entry ends, and a hold that wrote is remembered
     /// for its idle pass (ADR 0042, section 3).
     fn release_landed(&self, hold: &Hold, written: Option<wasmkeep_cluster::lease::Version>) {
+        self.landed(hold, written, false);
+    }
+
+    /// [`Self::release_landed`]; `read_back`: its version was read back
+    /// after the release came back `Superseded`
+    /// ([`Self::superseded_release`]).
+    fn landed(
+        &self,
+        hold: &Hold,
+        written: Option<wasmkeep_cluster::lease::Version>,
+        read_back: bool,
+    ) {
         self.pending.release_landed(hold);
         self.ended_after_release(hold);
         self.expired_deleted.released(hold, written.as_ref());
         self.expired_alarmed.released(hold, written.as_ref());
-        self.note_idle_release(hold, written);
+        self.note_idle_release(hold, written, read_back);
     }
 
     /// A release that landed while this node's lease was not valid:
@@ -2043,7 +2100,8 @@ impl Cluster {
                 let retried = match entry {
                     // As `holds::retry` does, keeping apart a release that
                     // landed (its frozen head's entry ends) from one
-                    // superseded (it stays, ADR 0035 section 2).
+                    // superseded (it stays, ADR 0035 section 2); a
+                    // superseded one is read back first (#718).
                     PendingEntry::Release(hold) => {
                         self.after_rewrite(&hold).await;
                         let (sent, written) = tokio::time::timeout(
@@ -2058,13 +2116,14 @@ impl Cluster {
                                 Retried::Ended
                             }
                             // Not this hold's record any more, unless it
-                            // is this release, landed with its answer lost:
-                            // a continuation an idle pass armed for it is
-                            // queued on the record read back, or cleared
-                            // (ADR 0042).
+                            // is this release, landed with its answer lost
+                            // (a try cut off at its bound, sent again):
+                            // read back, it is handled as landed on the
+                            // version read; otherwise a continuation an
+                            // idle pass armed for it is cleared (ADR 0042,
+                            // ADR 0054 amendment 24).
                             Released::Superseded => {
-                                self.idle_release_superseded(&hold.key, hold.generation)
-                                    .await;
+                                self.superseded_release(&hold, self.lease_attempt).await;
                                 Retried::Ended
                             }
                             Released::Pending | Released::Unchanged => {
