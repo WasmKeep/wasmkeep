@@ -163,7 +163,7 @@ The text under a version's heading is its GitHub release text
   Rust and TypeScript SDKs, so a batch holds about `flushEveryMs` of
   adds; with nothing new the confirm wait still backs off. The wire, the
   vectors and the seal (1,024 series) are unchanged. Trees stay a
-  preview: on TypeScript nodes a root apply fits about 150 new series
+  preview: on TypeScript nodes a root apply fits about 150 series
   within the default CPU budget, a limit stated in the SDK's README.
 - **A deleted actor whose `ended/` entry was never written is removed**
   (#718). A release tried for a second can land with its answer lost;
