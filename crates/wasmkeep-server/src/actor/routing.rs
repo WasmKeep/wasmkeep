@@ -714,13 +714,15 @@ pub(crate) fn is_wasmkeep_header(name: &str) -> bool {
 
 /// The names in the `x-wasmkeep-` range that guests send each other on
 /// `actors.call`: the SDKs' key-value and queue protocol, in every SDK
-/// since 0.1.0 (ADR 0023, a note under "Header hygiene"). The host gives
-/// them no meaning. Exact names: any other name in the range is dropped.
-const SDK_HEADERS: [&str; 4] = [
+/// since 0.1.0, and the sharded map's hint request, in the SDKs since 0.16
+/// (ADR 0023, the notes under "Header hygiene"). The host gives them no
+/// meaning. Exact names: any other name in the range is dropped.
+const SDK_HEADERS: [&str; 5] = [
     "x-wasmkeep-kv-expect",
     "x-wasmkeep-kv-ttl-ms",
     "x-wasmkeep-kv-durable",
     "x-wasmkeep-queue-delay-ms",
+    "x-wasmkeep-shard-hint",
 ];
 
 /// The prefix of every header the host sets or reads itself.

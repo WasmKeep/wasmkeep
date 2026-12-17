@@ -1146,6 +1146,14 @@ unchanged.
   around a commit the keeper and the map can each be on either side of
   it. In Rust, TypeScript, Go and Python; no new route, so callers and
   shards of any 0.16 release mix.
+- **The hint reaches the shard** (#738). The host dropped every name of
+  its `x-wasmkeep-` range from a call between actors but the four
+  key-value and queue names, `x-wasmkeep-shard-hint` included, so through
+  a node no 0.16 shard saw the request and none ever named the target.
+  The host now keeps that name too (ADR 0023, the note of 2026-12-17). A
+  test on a node holds a source in its last step and checks that a request
+  with the header gets `409 moved` naming the target, one without it does
+  not, and a client holding the old map is served by the target.
 - **Which shard answered, and under which version.** A cell's checker
   must see that no key was answered by two shards under one map version,
   nor under a lower version after a higher one, so every answer the app

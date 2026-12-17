@@ -911,9 +911,110 @@ fn blocked(path: &str) -> bool {
     let protocol = ["page", "progress", "open", "drop", "done"]
         .iter()
         .any(|op| path == format!("/wasmkeep-shard/v1/{op}"));
-    protocol
-        && storage::query("SELECT 1 FROM sqlite_master WHERE name = 'test_block'", &[])
-            .is_ok_and(|r| !r.values.is_empty())
+    let table = |name: &str| {
+        storage::query(
+            "SELECT 1 FROM sqlite_master WHERE name = ?1",
+            &params![name],
+        )
+        .is_ok_and(|r| !r.values.is_empty())
+    };
+    (protocol && table("test_block"))
+        || (path == "/wasmkeep-shard/v1/done" && table("test_block_done"))
+}
+
+/// ADR 0049, the hint in `409 moved`, through a node: a source whose
+/// change is at its last step (`finishing`, held there by a target that
+/// does not answer `done`) answers a request that carries
+/// `x-wasmkeep-shard-hint` for the range it gave away with `409 moved`
+/// naming the target, and a client holding the old map goes there once
+/// and is served, without reading the map. Without the header the shard
+/// names no target.
+fn hint_through_node() -> Result<(), String> {
+    let admin = Admin::new("kv", "hinted");
+    expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
+    let old = Map {
+        version: 1,
+        entries: vec![Entry {
+            lo: 0,
+            hi: None,
+            target: "kv/hinted.0".into(),
+            version: 1,
+            meta: vec![],
+        }],
+    };
+    let hi = key(true, 0);
+    Client::on_map("kv", "hinted").put(&hi, b"v").map_err(err)?;
+    expect(call("kv/hinted.1", "POST", "/test/block-done")?.status, 200)?;
+    admin.split(0, HALF).map_err(err)?;
+    let mut step = None;
+    for _ in 0..500 {
+        step = admin
+            .source()
+            .map_err(err)?
+            .source
+            .and_then(|s| s.change)
+            .map(|c| c.step);
+        if step.as_deref() == Some("finishing") {
+            break;
+        }
+        wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(20_000_000).block();
+    }
+    expect(step.as_deref(), Some("finishing"))?;
+    let hex: String = hi.bytes().map(|b| format!("{b:02x}")).collect();
+    let ask = |hint: bool| -> Result<(u16, Vec<u8>), String> {
+        let r = actors::call(
+            "kv/hinted.0",
+            &actors::Request {
+                method: "GET".into(),
+                path: format!("/wasmkeep-shard/v1/kv/k/{hex}"),
+                headers: if hint {
+                    vec![(shard::HINT_HEADER.into(), "1".into())]
+                } else {
+                    vec![]
+                },
+                body: vec![],
+            },
+        )
+        .map_err(err)?;
+        Ok((r.status, r.body))
+    };
+    // `moved` with the version, then the hint only when asked for.
+    let moved = |b: &[u8]| -> Option<Option<String>> {
+        let len = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        if b.get(4..4 + len)? != b"moved" {
+            return None;
+        }
+        let rest = b.get(12 + len..)?;
+        if rest.is_empty() {
+            return Some(None);
+        }
+        let n = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        Some(String::from_utf8(rest.get(4..4 + n)?.to_vec()).ok())
+    };
+    let (status, body) = ask(false)?;
+    expect((status, moved(&body)), (409, Some(None::<String>)))?;
+    let (status, body) = ask(true)?;
+    expect(
+        (status, moved(&body)),
+        (409, Some(Some("kv/hinted.1".to_owned()))),
+    )?;
+    // A client holding the old map follows the hint once.
+    let stale = Client::on_map("kv", "hinted").route(Route::Snapshot(old));
+    expect(
+        stale.get(&hi).map_err(err)?.map(|e| e.value),
+        Some(b"v".to_vec()),
+    )?;
+    expect(
+        stale.last_answered().map(|a| a.shard),
+        Some("kv/hinted.1".to_owned()),
+    )?;
+    // The source's next retry of `done` ends the change (after this event:
+    // its retries back off for seconds).
+    expect(
+        call("kv/hinted.1", "POST", "/test/unblock-done")?.status,
+        200,
+    )?;
+    Ok(())
 }
 
 impl http::Guest for Guest {
@@ -938,6 +1039,17 @@ impl http::Guest for Guest {
                 .map(drop)
                 .map_err(err),
                 None if rest.starts_with("slow/") => set_slow(&rest[5..]),
+                None if rest == "block-done" => storage::exec_durable(
+                    "CREATE TABLE IF NOT EXISTS test_block_done (id INTEGER PRIMARY KEY)",
+                    &[],
+                )
+                .map(drop)
+                .map_err(err),
+                None if rest == "unblock-done" => {
+                    storage::exec_durable("DROP TABLE IF EXISTS test_block_done", &[])
+                        .map(drop)
+                        .map_err(err)
+                }
                 None if rest == "unblock" => {
                     storage::exec_durable("DROP TABLE IF EXISTS test_block", &[])
                         .map(drop)
@@ -971,6 +1083,7 @@ impl http::Guest for Guest {
                 "after-repair" => after_repair(),
                 "kept-during-copy" => kept_during_copy(),
                 "answered-during-split" => answered_during_split(),
+                "hint-through-node" => hint_through_node(),
                 _ => Err("unknown command".into()),
             },
             _ => Err("not found".into()),

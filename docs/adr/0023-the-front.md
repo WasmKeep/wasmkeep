@@ -198,6 +198,15 @@ front's paths (see "The WebSocket hand-off").
     no meaning) and drops every other name in the range. Moving them out
     of the range is an SDK protocol change for a later release, after
     which the exception goes. The front's own edges strip the whole range.
+  - Note (2026-12-17, 0.16.1): a fifth name, `x-wasmkeep-shard-hint`,
+    with which a sharded map's caller asks a shard to name, in a
+    `409 moved`, the shard the range went to (ADR 0049, the `v1` wire).
+    The 0.16 SDKs send it, but the host dropped it on `actors.call`, so
+    through a node no shard ever saw it and the hint was never sent
+    (#738). It joins the four: kept on a call between actors, stripped
+    from a client's request at the front like the rest of the range. An
+    actor's answer to a call still carries no name of the range; no SDK
+    needs one there.
 - **Responses from the front**: the host removes every `x-wasmkeep-`
   header from the front's response before the client gets it. This
   reserves the range for the host's own answers, including the 0.4.1

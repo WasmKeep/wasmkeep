@@ -225,6 +225,19 @@ async fn every_answer_names_its_shard_and_map_version_through_a_split() {
     server.stop().await;
 }
 
+/// The hint in `409 moved` (ADR 0049, the v1 wire) through a real node:
+/// the request header `x-wasmkeep-shard-hint` reaches the shard (ADR 0023,
+/// the SDK names), which names the target of the range it gave away, and a
+/// client holding the old map goes there once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hint_asked_through_a_node_names_the_target_and_is_followed() {
+    let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), &guest).await;
+    command(server.addr, "hint-through-node").await;
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_shard_handlers_refuse_a_bad_ttl_and_clamp_the_largest() {
     let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
