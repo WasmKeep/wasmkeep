@@ -56,6 +56,10 @@ for d, n in re.findall(r"build_guest\(\s*\"([^\"]+)\",\s*\"([^\"]+)\"", sys.stdi
   } | sort -u
 )
 
+# One component per name: two guests under one name would overwrite each other.
+dupes=$(awk '{print $2}' <<<"$pairs" | sort | uniq -d)
+[ -z "$dupes" ] || { echo "guests with the same name: $dupes" >&2; exit 1; }
+
 if [ $# -gt 0 ]; then
   for want in "$@"; do
     awk -v n="$want" '$2 == n { found = 1 } END { exit !found }' <<<"$pairs" \
@@ -63,10 +67,6 @@ if [ $# -gt 0 ]; then
   done
   pairs=$(awk 'NR == FNR { want[$1] = 1; next } $2 in want' <(printf '%s\n' "$@") <(printf '%s\n' "$pairs"))
 fi
-
-# One component per name: two guests under one name would overwrite each other.
-dupes=$(awk '{print $2}' <<<"$pairs" | sort | uniq -d)
-[ -z "$dupes" ] || { echo "guests with the same name: $dupes" >&2; exit 1; }
 
 count=0
 start=$SECONDS

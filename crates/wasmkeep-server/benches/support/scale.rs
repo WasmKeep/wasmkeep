@@ -38,6 +38,12 @@ fn component_cache_dir() -> &'static std::path::Path {
         let bench = std::env::current_exe()
             .ok()
             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            // Cargo names the binary `<bench>-<hash>`: one directory per
+            // bench, whatever the build.
+            .map(|s| {
+                s.rsplit_once('-')
+                    .map_or(s.clone(), |(name, _)| name.to_owned())
+            })
             .unwrap_or_else(|| "scale".into());
         let dir = tmp.join("bench-components").join(bench);
         match std::fs::remove_dir_all(&dir) {
