@@ -93,6 +93,13 @@ REVIEWED_PATHS = {
         "/actor/app/", "/actor/app/w0/kv/k1", "/admin/status",
         "/actor/app/status/admin/status",
     },
+    # The page-views front's routes, in aggload and its checker's test.
+    "bench/aggload/src/main.rs": {"/paid", "/count/{page}", "/hit/", "/hit/{page}"},
+    "bench/aggload/README.md": {"/count/{page}", "/counts", "/counts?after={page}", "/hit/{page}", "/paid", "/stats"},
+    "bench/aggcheck.py": {"/counts", "/stats"},
+    "bench/test_aggcheck.py": {"/stats", "/counts"},
+    "examples/ts-page-views/README.md": {"/count/{page}", "/counts", "/paid", "/stats"},
+    "examples/ts-page-views/src/front.ts": {"/^/count/", "/counts", "/paid", "/stats"},
     "bench/celld/cluster.js": {"/ledger/", "/ledger/{name}"},
     "bench/workerd/config.capnp": {"/workerd/workerd.capnp"},
     "bench/workerd/counter.js": {"/counter/", "/counter/{name}"},

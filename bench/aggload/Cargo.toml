@@ -1,0 +1,25 @@
+[package]
+name = "wasmkeep-aggload"
+description = "Load generator for the page-views aggregation tree (examples/ts-page-views): open-loop adds with each outcome logged, and a probe of how late an add reaches the root."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "aggload"
+path = "src/main.rs"
+
+[dependencies]
+# All already workspace dependencies. Plain HTTP/1.1 over a TCP socket, one
+# connection per request, so a node that dies costs one request and nothing
+# else; serde_json writes the log lines.
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
+clap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
