@@ -2,6 +2,7 @@
 //! isolates tests by process. The finite bucket must contain all samples.
 use wasmkeep_server::metrics::{Gauges, render};
 
+#[allow(dead_code)] // Not every test binary including this file uses it.
 pub(crate) fn assert_ceiling(ceiling: u64) {
     assert_eq!(
         wasmkeep_runtime::cpu_budget_exceeded_total(),
