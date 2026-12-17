@@ -790,4 +790,10 @@ a minute instead of one every `flush_every`
 - **The confirm wait is unchanged** for a node that gets no new event:
   an unconfirmed outbox with nothing pending is still retried at 4 s
   doubling to 60 s.
+- **A failing `on-alarm`** (replication stopped) is retried by the host,
+  1 s doubling to 5 min, and `get-alarm` answers the next attempt
+  (ADR 0009). An add pulls that attempt in too, so a leaf that keeps
+  taking adds while replication is stopped tries its durable point
+  about every `flush_every`. That costs one `storage.flush` per try and
+  loses nothing.
 - No change to the wire, the vectors or the seal (1,024 series).
