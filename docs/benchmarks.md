@@ -1964,6 +1964,14 @@ The benchmark harnesses leave their inherited limits unchanged. On Unix,
 `wasmkeep serve` separately attempts to raise its own soft limit within the
 inherited hard limit, then sizes its connection and resident-actor caps from
 the effective limit. This does not replace the harness preflight.
+`compare`'s `startup_to_first_response` runs from starting the server to
+its first answer to a request, asked every millisecond, with an empty
+component cache, so it includes compiling the component. The harness
+reads the server's binary once before starting it, so the row does not
+depend on whether the binary is in the page cache. Before #725 it asked
+every 50 ms and did not read the binary first: those rows read about
+51 ms for a server ready in about 26 ms, and about 103 ms when the binary
+was read from disk (a fresh copy, or one an earlier bench evicted).
 Choose `TMPDIR` deliberately:
 RAM-backed storage and disk have very different creation and write costs.
 Record the filesystem type with results, using relative paths or placeholders
