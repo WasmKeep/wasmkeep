@@ -763,7 +763,10 @@ socket waiters, and a request with more of them ahead than slots freed in
 
 **Decision: two wait classes, and a share.** A caller waits in one of
 two classes: *prompt* (every 250 ms caller above, and any caller that
-does not say otherwise) or *patient* (socket opens and messages). Within
+does not say otherwise) or *patient* (socket opens and messages, and
+socket close callbacks, which wait up to the wall time too and retry
+until delivered: in 250 ms prompt waits, a mass disconnect would put
+every close ahead of the requests). Within
 a class the order stays first come, first served, across the apps of a
 pool. A freed slot goes to the oldest prompt caller, except that after
 three prompt callers in a row, while a patient caller waits, it goes to
