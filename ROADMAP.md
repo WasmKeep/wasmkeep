@@ -11,7 +11,7 @@ side projects and staging.
 
 ## Now
 
-`0.16.0`: **the scaling patterns out of preview.** Aggregation trees
+`0.16.0`: **the scaling patterns settled and checked.** Aggregation trees
 ([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)) and
 sharded maps ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md))
 get a settled interface, callers in more languages, and a way to check
@@ -33,15 +33,24 @@ its [upgrading page](docs/deploy/upgrading-to-0.16.md).
 4. **Pool limits for a whole cluster**: one bound on a binding's
    connections across all nodes, not per node
    ([ADR 0055](docs/adr/0055-pool-limits-for-a-whole-cluster.md)).
-5. **Wasmtime 51**, measured against 0.15, with the WASI 0.3 follow-ups
-   it allows.
+5. **Wasmtime stays 50.0.4**. 51.0.1 was measured against 0.15 and
+   held: one restore row was 1.2 % slower with no cause found, and 51
+   brings nothing 0.16 needs. 0.17 moves to Wasmtime 52. The WASI 0.3
+   re-check on 51.0.1 is in
+   [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md).
 6. **A large room under node kills**, shown to hold, and the fixes it
    called for.
 7. **Follow-ups** to witness stores, the removal of ended actors'
    records, expiry and the connectors.
-8. **Out of preview**: each pattern loses the word "preview" once its
-   own tests pass on three servers, and its measured scale on three
-   small nodes is stated.
+8. **Both patterns keep "preview" in 0.16.** Sharded maps: their tests
+   pass on three servers (splits and merges under kills lost and doubled
+   nothing), but the latency target (p99 at or below 500 ms) was not met
+   on a bucket whose own durable write is 0.42 s at p99
+   ([#727](https://github.com/WasmKeep/wasmkeep/issues/727)).
+   Aggregation trees: on TypeScript nodes a root stops applying past
+   about 150 new series per apply under the default 50 ms CPU budget
+   ([#728](https://github.com/WasmKeep/wasmkeep/issues/728)); a fix that
+   guarantees progress is planned for 0.16.1.
 
 0.16 measures for regressions only; targets, comparisons and speed
 work are 0.17's.

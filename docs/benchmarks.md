@@ -1912,6 +1912,37 @@ request:
   load, 10,000 clients.
 
 
+## Sharded maps and aggregation trees, 0.16.0
+
+The acceptance runs of 0.16 on three small VPS (2 vCPU) and one
+S3-compatible bucket, with Wasmtime 50.0.4. 0.16 measured for
+regressions only: none was found on the workstation suite. The bucket's
+own durable write is 0.42 s at p99. Both patterns keep "preview"
+([roadmap](../ROADMAP.md#now)).
+
+| Run | Result |
+|---|---|
+| Sharded map, 16 shards (M1) | 100 % answered up to 48 ops/s (half reads, half durable writes), p50 60-116 ms; 99.4 % at 114 ops/s and 98.0 % at 135 ops/s (p99 3.95-4.38 s); 84.3 % at 192 ops/s |
+| One shard (M0) | No valid baseline: the generators fired in phase into one shard's mailbox. No ratio is stated |
+| Split and merge of a 101 MiB shard under load (M3) | Every check passed: no key lost or doubled, every durable write readable. Split 304 s, merge 113 s, no operator |
+| Splits and merges, source killed at three points each (M4s) | 126,413 acknowledged writes, 0 lost or doubled. Each change completed in 141-321 s, no operator |
+| Aggregation tree, 5 node kills (T3s) | Durable totals at or above the acknowledged adds. Plain adds short by about 32, against a bound of 1,143 |
+| Aggregation tree knees (T0, T1) | Not stated |
+
+### How to read it
+
+- **No step of the sharded-map ramp had p99 at or below 500 ms.** The
+  lowest was 842 ms at 12 ops/s. The knee is a lower bound: the
+  harness's app actors served one request at a time.
+- **During a split's copy, the source shard's whole range was slow**
+  while the other shards kept answering reads: 95 % answered, p50 173 ms
+  against 148 ms before. The load generator's retries lengthened the
+  split ([#727](https://github.com/WasmKeep/wasmkeep/issues/727)).
+- **The aggregation-tree knees are not stated.** The TypeScript root's
+  CPU budget broke both runs, and T1's root stopped applying from 480
+  adds/s
+  ([#728](https://github.com/WasmKeep/wasmkeep/issues/728)).
+
 ## Local room-memory recovery
 
 A baseline diagnostic at `7b0b544` (0.7.0) on Linux/glibc attributed retained room
