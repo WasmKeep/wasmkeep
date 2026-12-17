@@ -2850,7 +2850,7 @@ async fn a_doubt_about_a_home_ends_when_it_restarts_as_another_instance() {
 
     // The same instance: the socket through c wakes the edge there.
     nodes[0].service.hold_takes_for_tests(true);
-    request_move_of(&store, "edge", &control, "a").await;
+    let control_move = request_move_of(&store, "edge", &control, "a").await;
     assert!(
         wait_until(
             || nodes[0].service.takes_held_for_tests() >= 1,
@@ -2879,6 +2879,27 @@ async fn a_doubt_about_a_home_ends_when_it_restarts_as_another_instance() {
     );
     drop(socket);
     nodes[0].service.hold_takes_for_tests(false);
+    // b's move of the control edge ends (c holds it) before a drains.
+    // Otherwise a draining a refuses the held take, b keeps the request,
+    // and c, the control edge's holder, acts on it once a restarted: its
+    // take lands in the gap below in place of b's (issue #742).
+    {
+        use object_store::ObjectStoreExt as _;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while store.head(&control_move).await.is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "b's move of the control edge never ended: on {:?}",
+                holder(&store, "edge", &control).await
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    assert_eq!(
+        holder(&store, "edge", &control).await.as_deref(),
+        Some("c"),
+        "the control edge left c"
+    );
 
     // a restarts: another instance, which c reads serving with its load.
     drain(&store, "a").await;
