@@ -747,3 +747,50 @@ What stays:
 - The heartbeat formats from before node leases (`wasmkeep-node 1` and
   `2`) and their start guard, which ADR 0043 also lists as removable, are
   not removed by this change.
+
+## Amendment (2026-12-17): who gets a freed slot
+
+Section 8 says a wake-up waits when no idle resident can be evicted; it
+did not say which waiter a slot that comes back goes to. Since `0.16.0`
+(#714) it goes to the caller that has waited longest, across the apps of
+the pool, by one ticket counter. That put callers with very different
+waits in one line: a WebSocket open or message waking an actor waits up
+to the event wall time (30 s by default), while a request, an actor call,
+a due alarm, an upgrade, a restore, a delete or a sweep waits 250 ms.
+Under a storm of socket wakes on a full node, the head of the line was
+socket waiters, and a request with more of them ahead than slots freed in
+250 ms always ran out of time (#716).
+
+**Decision: two wait classes, and a share.** A caller waits in one of
+two classes: *prompt* (every 250 ms caller above, and any caller that
+does not say otherwise) or *patient* (socket opens and messages). Within
+a class the order stays first come, first served, across the apps of a
+pool. A freed slot goes to the oldest prompt caller, except that after
+three prompt callers in a row, while a patient caller waits, it goes to
+the oldest patient one: patient callers get at least one slot in four.
+A class with no caller able to take the slot (none waiting, or each
+one's app at its own cap) gives its turn to the other.
+
+- **Why not an order by deadline.** Serving the soonest deadline first
+  would let a 1 s caller pass a 5 s one that came before it within the
+  prompt class, breaking the order #714 fixed, and would admit a socket
+  waiter only near the end of its wall, so its bound depends on timing.
+  A share bounds it in freed slots.
+- **Why not a shorter socket wait.** A socket message that cannot get a
+  slot within its wait closes the socket with 1013; shortening that wait
+  turns a storm into closed sockets instead of late messages.
+- **Bounds.** A prompt caller has ahead of it the prompt callers older
+  than it, plus one patient caller per three prompt grants at most. A
+  patient caller has ahead of it the patient callers older than it, and
+  at most three prompt grants for each of them and for itself. Every
+  woken caller computes the order from the shared queue and looks at no
+  more callers than there are free slots, plus those it skips because
+  their app is at its cap.
+- **What stays.** A job for a resident actor never looks at the queue.
+  Eviction for demand (one idle resident per waiter not already covered
+  by slots on their way back) is unchanged. The share is a constant of
+  the runtime (`PATIENT_SHARE`), not a setting.
+- **A slot freed between the check and the take** is checked again once
+  taken: a caller that took it while others were ahead of it gives it
+  back, and the return wakes them. Before, a new caller could take it
+  ahead of older ones of its own class.

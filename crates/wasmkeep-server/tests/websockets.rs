@@ -522,3 +522,66 @@ async fn a_silent_client_is_pinged() {
         "first frame: {frame:?}"
     );
 }
+
+/// At capacity, socket wakes (opens and messages, which wait up to the wall
+/// time) and requests (which wait 250 ms) want the same slots. Behind one
+/// queue, a storm of socket wakes kept requests waiting behind them until
+/// their 250 ms ran out (#716): requests go first now, and the sockets
+/// still get a slot in four.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_are_admitted_through_a_storm_of_socket_wakes() {
+    const SOCKETS: usize = 192;
+    let (addr, _dir, _service) = start_with_limits(2, 256).await;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let echoed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sockets: Vec<_> = (0..SOCKETS)
+        .map(|i| {
+            let (stop, echoed) = (std::sync::Arc::clone(&stop), std::sync::Arc::clone(&echoed));
+            tokio::spawn(async move {
+                let Ok((mut ws, _)) =
+                    tokio_tungstenite::connect_async(format!("ws://{addr}/actor/t/sock-{i}")).await
+                else {
+                    return;
+                };
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    if ws.send(Message::text("wake")).await.is_err() {
+                        return;
+                    }
+                    match tokio::time::timeout(Duration::from_secs(40), ws.next()).await {
+                        Ok(Some(Ok(Message::Text(_)))) => {
+                            echoed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        _ => return,
+                    }
+                }
+            })
+        })
+        .collect();
+    // The storm is on: most sockets wait for a slot.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (mut served, mut refused) = (0_usize, 0_usize);
+    let until = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut i = 0;
+    while tokio::time::Instant::now() < until {
+        let response = post(addr, &format!("/actor/t/cold-{i}/fired")).await;
+        i += 1;
+        if response.starts_with("HTTP/1.1 200") {
+            served += 1;
+        } else {
+            assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+            refused += 1;
+        }
+    }
+    let echoed_during = echoed.load(std::sync::atomic::Ordering::SeqCst);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    for socket in sockets {
+        socket.abort();
+    }
+    eprintln!("requests served {served}, refused {refused}; socket echoes {echoed_during}");
+    assert!(
+        refused * 10 <= served + refused,
+        "{refused} of {} requests refused behind the socket wakes",
+        served + refused
+    );
+    assert!(echoed_during > 0, "no socket was served");
+}

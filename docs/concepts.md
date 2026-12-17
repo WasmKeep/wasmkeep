@@ -173,7 +173,10 @@ WebSocket open, message or close, an alarm, or a call from another actor.
   the owner (learned in the last second, or read from the actor's ownership
   record); if the record cannot be read in time, the request goes through local
   admission like any other. Callers waiting for capacity get slots in the
-  order they started waiting. A due alarm waits for capacity like a
+  order they started waiting, with one exception: a WebSocket open or
+  message waking an actor (which may wait much longer, below) gives way to
+  requests, calls and alarms, but gets at least one freed slot in four
+  while both wait. A due alarm waits for capacity like a
   request, then retries with backoff and jitter. Each request that waits
   evicts at most one idle actor, however often it is woken.
 - A WebSocket message waking an evicted actor waits for capacity up to the
