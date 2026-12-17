@@ -143,7 +143,8 @@ between half and all of a ceiling that starts at 100 ms and reaches 5 s.
 The retry counter below makes sustained admission pressure observable.
 WebSocket messages retain their frame while waiting up to the event wall
 limit; close callbacks remain pending through capacity or queue pressure.
-Waiting socket opens and messages give way to requests, calls and alarms
+Waiting socket opens, messages and close callbacks give way to requests,
+calls and alarms
 (which wait 250 ms), and get at least one freed slot in four while both
 wait, so requests do not queue behind a storm of socket wakes until their
 250 ms runs out.
