@@ -140,28 +140,40 @@ impl Cluster {
     /// node's data) keeps adopting its local databases. `Err`: no answer,
     /// or a floor this node refuses; nothing is adopted or set aside.
     pub(crate) async fn removals_floor(&self) -> Result<bool, String> {
-        self.reclaim_floor().await.map(|floor| floor.is_some())
+        Ok(self
+            .floors(false)
+            .await?
+            .is_some_and(|(removals, _)| removals))
     }
 
-    /// [`Self::removals_floor`], with the generation floor read: `Some`
-    /// of it when a removal may have run (the upgrade floor at 0.15 or
-    /// later and the generation floor above 0), so a removed actor's local
-    /// files on this node may be reclaimed at or below it (ADR 0054,
-    /// amendment 25).
-    pub(crate) async fn reclaim_floor(&self) -> Result<Option<u64>, String> {
-        if !self
+    /// [`Self::removals_floor`], and the generation floor read now (ADR
+    /// 0054, amendment 25): whether a removal may have run (the upgrade
+    /// floor at 0.15 or later and the generation floor above 0), and that
+    /// floor, read whatever the upgrade floor, as the reclaim of removed
+    /// actors' local files keeps it.
+    pub(crate) async fn reclaim_floor(&self) -> Result<(bool, u64), String> {
+        Ok(self.floors(true).await?.unwrap_or((false, 0)))
+    }
+
+    /// The two floors: `None` below the upgrade floor of 0.15 unless
+    /// `always` (the generation floor then not read).
+    async fn floors(&self, always: bool) -> Result<Option<(bool, u64)>, String> {
+        let mut at_since = self
             .removals
             .floor_read
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if !at_since {
             match self.read_floor().await {
                 FloorRead::Allowed(floor) => {
-                    if wasmkeep_cluster::app_format::floor::in_force(floor) < removal::SINCE {
+                    at_since =
+                        wasmkeep_cluster::app_format::floor::in_force(floor) >= removal::SINCE;
+                    if at_since {
+                        self.removals
+                            .floor_read
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    } else if !always {
                         return Ok(None);
                     }
-                    self.removals
-                        .floor_read
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
                 }
                 FloorRead::Refused(why) | FloorRead::NoAnswer(why) => return Err(why),
             }
@@ -175,7 +187,10 @@ impl Cluster {
         .map_err(|_| "reading the generation floor: no answer".to_owned())?
         .map_err(|e| e.to_string())?;
         let generation = read.0.generation;
-        Ok((!removal::adopts_local(true, generation)).then_some(generation))
+        Ok(Some((
+            !removal::adopts_local(at_since, generation),
+            generation,
+        )))
     }
 
     /// Where a removal of `address` reads and writes.

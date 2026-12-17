@@ -488,6 +488,7 @@ impl ActorService {
                 Arc::downgrade(&service.inner),
                 Arc::clone(&cluster),
                 storage.clone(),
+                config.blob_epoch.clone(),
             ));
             // Idle passes (ADR 0042, section 3), on the node that released
             // each actor, while this runtime's epoch is the app's.

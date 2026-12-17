@@ -144,6 +144,15 @@ async fn trio_withholding(withheld: Option<&str>) -> Trio {
 /// [`trio_withholding`], each node's witness store swept at `sweep_age`
 /// (if given) instead of a day.
 async fn trio_configured(withheld: Option<&str>, sweep_age: Option<Duration>) -> Trio {
+    trio_adjusted(withheld, sweep_age, |_| {}).await
+}
+
+/// [`trio_configured`], `adjust` applied last to each node's configuration.
+async fn trio_adjusted(
+    withheld: Option<&str>,
+    sweep_age: Option<Duration>,
+    adjust: fn(&mut ActorConfig),
+) -> Trio {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep_server=info")
         .with_writer(|| Logs)
@@ -185,6 +194,7 @@ async fn trio_configured(withheld: Option<&str>, sweep_age: Option<Duration>) ->
                 if let Some(age) = sweep_age {
                     cluster.witness_sweep_age = age;
                 }
+                adjust(config);
             },
         )
         .await;
@@ -888,4 +898,57 @@ async fn a_tombstone_drops_what_the_witness_holds() {
         return;
     }
     fence_or_tombstone(true).await;
+}
+
+/// #719 (ADR 0054, amendment 25): writes acknowledged on the witness alone
+/// (the uploads held) are in the holder's local file, whose sidecar is at
+/// the witness's answer, before the bucket has them. With the app's
+/// generation floor far above that position and the reclaim passing every
+/// 300 ms, the holder's file is kept (its record names the holder and the
+/// witness), and every acknowledged write is served once the uploads go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_held_backlog_is_not_reclaimed() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio_adjusted(None, None, |config| {
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.expiry_every = Duration::from_millis(300);
+        cluster.ended_record_age = Duration::from_secs(1);
+    })
+    .await;
+    owned_by_a(&t).await;
+    backlog_on_a(&t, 3).await;
+    // The generation floor far above the backlog's position.
+    use object_store::ObjectStoreExt as _;
+    let root = StateRoot::new("", "default", "default");
+    let floor = wasmkeep_cluster::generation_floor::GenerationFloor {
+        generation: 1_000,
+        markers: wasmkeep_cluster::generation_floor::Markers::Kept,
+    };
+    t.shared
+        .put(
+            &StorePath::from(format!(
+                "{}{}",
+                root.prefix(),
+                wasmkeep_cluster::generation_floor::key(&root)
+            )),
+            floor.encode().into(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let db = t._dirs[0].path().join(test_dir("t")).join("x.db");
+    assert!(
+        db.exists(),
+        "the holder's file with the backlog was removed"
+    );
+    assert!(
+        record(&t.shared)
+            .await
+            .is_some_and(|r| r.witness().is_some())
+    );
+    t.flaky[0].hold_wal_puts.send_replace(false);
+    let r = send(t.node("a").addr, "GET", PATH, "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "3"), "{}", r.body);
 }
