@@ -9,6 +9,13 @@ The text under a version's heading is its GitHub release text
 
 ## 0.16.0 (unreleased)
 
+Aggregation trees keep "preview": on TypeScript nodes a root stops
+applying past about 150 new series per apply under the default 50 ms CPU
+budget (#728), and a fix that guarantees progress is planned for 0.16.1.
+Sharded maps keep "preview": their tests pass on three servers, but the
+latency target (p99 at or below 500 ms) was not met on a bucket whose own
+durable write is 0.42 s at p99 (#727). Wasmtime stays 50.0.4.
+
 ### Added
 
 - **A pool limit for the whole cluster: `pool-total`** (ADR 0055). A
