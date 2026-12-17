@@ -8,6 +8,8 @@ use tokio::{
 };
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
 use wasmkeep_server::{ActorConfig, ActorService};
+#[path = "support/fuel.rs"]
+mod fuel;
 #[path = "support/guests.rs"]
 mod guests;
 struct Server {
@@ -430,4 +432,182 @@ async fn a_tree_of_one_release_serves_a_caller_of_another() {
         assert_eq!(stats.split(',').nth(3), Some("0"), "{which}: no gaps");
         server.stop().await;
     }
+}
+
+// ------------------------------------------------- QuickJS nodes, real budget
+//
+// #728: the TypeScript nodes of examples/ts-page-views (QuickJS) under the
+// default 50 ms CPU budget. The budget is guest CPU time, which depends on
+// the machine's speed, so each test also bounds the fuel of every event of
+// a class: fuel is counted, not timed. The ceilings are histogram bounds
+// (support/fuel.rs). Needs the example built (`npm run build` in
+// examples/ts-page-views); skipped otherwise, or failed with
+// `WASMKEEP_REQUIRE_LANGS=1` (CI).
+
+/// A prebuilt component of examples/ts-page-views, or `None` to skip.
+fn page_views(file: &str) -> Option<Vec<u8>> {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/ts-page-views")
+        .join(file);
+    match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(_) if std::env::var_os("WASMKEEP_REQUIRE_LANGS").is_none() => {
+            eprintln!("{} not built; skipping (see its README)", path.display());
+            None
+        }
+        Err(e) => panic!("{}: {e}", path.display()),
+    }
+}
+/// The leaf, sum and directory components of the example.
+fn typescript_nodes() -> Option<[Vec<u8>; 3]> {
+    assert_eq!(
+        RuntimeConfig::default().cpu_budget,
+        Duration::from_millis(50),
+        "these tests hold the default budget"
+    );
+    Some([
+        page_views("leaf.wasm")?,
+        page_views("sum.wasm")?,
+        page_views("directory.wasm")?,
+    ])
+}
+/// `class`'s `kind` events so far: (count, fuel, seconds).
+fn spent(class: &str, kind: &str) -> (u64, u64, f64) {
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    let labels = format!("class=\"{class}\",kind=\"{kind}\"");
+    let sum = |name: &str| -> f64 {
+        page.lines()
+            .filter(|l| l.starts_with(&format!("{name}{{")) && l.contains(&labels))
+            .map(|l| l.rsplit_once(' ').unwrap().1.parse::<f64>().unwrap())
+            .sum()
+    };
+    (
+        sum("wasmkeep_event_fuel_count") as u64,
+        sum("wasmkeep_event_fuel_sum") as u64,
+        sum("wasmkeep_event_duration_seconds_sum"),
+    )
+}
+/// The worst case a root applies in one event from a 0.16.1 sender: one
+/// batch of the most series a node seals (64), every series new and of
+/// about 110 bytes.
+const SEAL_CAP: u64 = 64;
+/// The fuel ceiling of one event of a TypeScript node, a histogram bound.
+const NODE_FUEL: u64 = 100_000_000;
+
+/// The cost of one apply at the TypeScript root by the number of new
+/// series in its batch (#728 measured 18 ms at 39 series, 31 ms at 70,
+/// 45 ms at 143). Prints; asserts nothing but the answers. Run by hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement: run by hand with --run-ignored"]
+async fn typescript_root_apply_by_batch_size() {
+    let Some([_, sum, directory]) = typescript_nodes() else {
+        return;
+    };
+    let rust = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start_classes(data.path(), [&rust, &sum, &directory, &rust], 16 << 20).await;
+    let mut seq = 0;
+    for n in [1, 16, 32, 39, 64, 70, 100, 143] {
+        let mut runs = Vec::new();
+        for _ in 0..3 {
+            seq += 1;
+            let before = spent("sum", "fetch");
+            assert_eq!(
+                command(server.addr, &format!("calib/{n}/{seq}")).await,
+                "200"
+            );
+            let after = spent("sum", "fetch");
+            assert_eq!(after.0 - before.0, 1, "one apply");
+            runs.push((after.1 - before.1, (after.2 - before.2) * 1000.0));
+        }
+        let fuel = runs.iter().map(|r| r.0).min().unwrap();
+        let ms = runs.iter().map(|r| r.1).fold(f64::MAX, f64::min);
+        eprintln!("root apply of {n:3} new series: {fuel:>11} fuel, {ms:6.2} ms (least of 3)");
+    }
+    server.stop().await;
+}
+
+/// The worst apply a 0.16.1 sender makes of a TypeScript root (64 new long
+/// series) stays within `NODE_FUEL`, ten times over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typescript_root_applies_a_capped_batch_within_budget() {
+    let Some([_, sum, directory]) = typescript_nodes() else {
+        return;
+    };
+    let rust = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start_classes(data.path(), [&rust, &sum, &directory, &rust], 16 << 20).await;
+    for seq in 1..=10 {
+        assert_eq!(
+            command(server.addr, &format!("calib/{SEAL_CAP}/{seq}")).await,
+            "200"
+        );
+    }
+    server.stop().await;
+    assert_eq!(
+        wasmkeep_runtime::cpu_budget_exceeded_total(),
+        0,
+        "CPU budget trap"
+    );
+    fuel::assert_class_ceiling("sum", "fetch", NODE_FUEL);
+}
+
+/// #728's latch: a TypeScript leaf holds 1,000 series while its root
+/// cannot be reached, then the root comes back. Every series reaches the
+/// root, no event traps on the 50 ms budget, and no event of the leaf or
+/// the root goes above `NODE_FUEL`. In 0.16.0 the leaf sealed up to 1,024
+/// series into one batch, the root's apply of it trapped, and the whole
+/// outbox was sent again, for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typescript_tree_drains_a_backlog_at_default_budget() {
+    let Some([leaf, sum, directory]) = typescript_nodes() else {
+        return;
+    };
+    let rust = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    // The root held: the sum class runs the directory's code, which refuses
+    // every apply. The leaf keeps what it is given, sealed or pending.
+    let held: [&[u8]; 4] = [&leaf, &directory, &directory, &rust];
+    let server = start_classes(data.path(), held, 16 << 20).await;
+    assert_eq!(command(server.addr, "spread/tree/1000/8").await, "ok");
+    // A few of the leaf's flushes (every 2 s) fail meanwhile.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    server.stop().await;
+    let server = start_classes(data.path(), [&leaf, &sum, &directory, &rust], 16 << 20).await;
+    until(server.addr, "spread-check/tree/1000", "1000,1000").await;
+    server.stop().await;
+    assert_eq!(
+        wasmkeep_runtime::cpu_budget_exceeded_total(),
+        0,
+        "CPU budget trap"
+    );
+    fuel::assert_class_ceiling("sum", "fetch", NODE_FUEL);
+    fuel::assert_class_ceiling("leaf", "fetch", NODE_FUEL);
+    fuel::assert_class_ceiling("leaf", "alarm", NODE_FUEL);
+}
+
+/// A TypeScript leaf with 1,500 series pending (its root unreachable):
+/// each add stays within `NODE_FUEL`, because it reads and writes only its
+/// own series. In 0.16.0 an add loaded and copied all of pending and the
+/// outbox (about 96 M fuel at 1,000 pending), and the leaf wedged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typescript_leaf_adds_stay_small_with_1500_pending() {
+    let Some([leaf, _, directory]) = typescript_nodes() else {
+        return;
+    };
+    let rust = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    let held: [&[u8]; 4] = [&leaf, &directory, &directory, &rust];
+    let server = start_classes(data.path(), held, 16 << 20).await;
+    assert_eq!(command(server.addr, "spread/tree/1500/4").await, "ok");
+    // And the leaf's own flushes, against the refusing root.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    server.stop().await;
+    assert_eq!(
+        wasmkeep_runtime::cpu_budget_exceeded_total(),
+        0,
+        "CPU budget trap"
+    );
+    fuel::assert_class_ceiling("leaf", "fetch", NODE_FUEL);
+    fuel::assert_class_ceiling("leaf", "alarm", NODE_FUEL);
 }
