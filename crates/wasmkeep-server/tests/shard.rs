@@ -194,6 +194,23 @@ async fn a_held_map_refuses_keys_and_check_names_what_a_restore_doubled_and_repa
     server.stop().await;
 }
 
+/// ADR 0049, section 6: a source copying a range page by page, each page
+/// slow at the target, still answers the range it keeps between two pages;
+/// the change ends with every write where the map says, and `summary`
+/// (keeper and directory only) follows it without asking a shard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_range_a_source_keeps_answers_while_it_copies_the_other() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("wasmkeep_server=warn,wasmkeep_runtime=warn")
+        .with_test_writer()
+        .try_init();
+    let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), &guest).await;
+    command(server.addr, "kept-during-copy").await;
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_shard_handlers_refuse_a_bad_ttl_and_clamp_the_largest() {
     let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");

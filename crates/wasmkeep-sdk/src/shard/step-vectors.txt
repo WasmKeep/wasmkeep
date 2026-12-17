@@ -44,3 +44,20 @@ closed,1,1,0,start,0,-,1000,0,0|6000|0,0|walk
 closed,1,1,9,walked,0,90,1000,0,0|6000|0,0|last
 closed,1,1,9,walked,1,90,1000,0,0|1100|0,0|last
 closed,1,1,-,walked,0,90,1000,0,0|99999|0,0|progress
+# section 6, the copy's pace: after a page of `copying` the source keeps the
+# time of the next one in retry_at, and every wake before it waits (a
+# cancel's flag too: `cancel` itself acts at once, the alarm waits)
+copying,1,0,4,walk,0,-,-,0,700|500|0,1|wait 700
+copying,1,0,9,walked,0,90,-,0,700|500|0,0|wait 700
+copying,1,0,4,walk,1,-,-,0,700|500|0,1|wait 700
+copying,1,0,4,walk,0,-,-,0,700|700|0,1|walk
+copying,1,0,9,walked,0,90,-,0,700|700|1,0|fence
+# gap|started,ended|next: the event that sent a page of `copying` began at
+# started and sent it by ended; the next page waits three times that, at
+# least 10 ms and at most 5000 ms (a clock that went back counts as 0)
+gap|100,300|900
+gap|100,100|110
+gap|100,103|113
+gap|100,104|116
+gap|0,4000|9000
+gap|500,400|410

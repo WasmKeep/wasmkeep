@@ -270,6 +270,46 @@ def span(s):
 
 
 class Shard(unittest.TestCase):
+    def test_summary_asks_no_shard_and_status_is_summary_source_and_sizes(self):
+        keeper = (
+            Writer().u64(1).u64(7).bytes(b"kv/users.0").bytes(b"kv/users.1").bytes(b"granted").u64(100).u64(0)
+            .u64(6).u64(0).finish()
+        )
+        view = (
+            Writer().u64(0).u64(2).u64(7).u64(6).u64(1)
+            .u64(0).u64(0).u64(0).bytes(b"serving").u64(0).u64(2).u64(4).u64(31)
+            .u64(0).finish()
+        )
+
+        def answer(address, request, _n):
+            op = request.path[len(shard.PREFIX):]
+            if (address, op) == ("kv/users", "status"):
+                return Response(200, keeper)
+            if (address, op) == ("kv/users.0", "inspect"):
+                return Response(200, view)
+            if (address, op) == ("kv/users.1", "inspect"):
+                return Response(404, b"not a shard path\n")
+            if op == "status":
+                return Response(200, Writer().u64(0).u64(0).finish())
+            raise AssertionError((address, op))
+
+        calls = host(answer)
+        fio = FakeIo()
+        admin = shard.Admin("kv", "users", io=fio.io())
+        s = admin.summary()
+        self.assertEqual(s.keeper.current.op, 7)
+        self.assertEqual(len(s.map.entries), 2)
+        self.assertEqual([c[0] for c in calls], ["kv/users"])
+        self.assertEqual(fio.lookups, 1)
+        del calls[:]
+        sizes = admin.sizes()
+        self.assertEqual([(z.rows, z.bytes) for z in sizes], [(3, 30), (None, None)])
+        del calls[:]
+        st = admin.status()
+        self.assertEqual(st.shards, sizes)
+        self.assertIsNotNone(st.source)
+        self.assertEqual([c[0] for c in calls], ["kv/users", "kv/users.0", "kv/users.0", "kv/users.1"])
+
     def test_shape_vectors(self):
         routes = shapes = 0
         for line in vectors("shard/shape-vectors.txt"):

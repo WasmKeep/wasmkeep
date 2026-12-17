@@ -878,6 +878,15 @@ class Status:
     shards: List[ShardSize]
 
 
+@dataclass
+class Summary:
+    """What the keeper and the directory hold: the change in progress, the
+    last 64 changes, and the published map."""
+
+    keeper: KeeperStatus
+    map: directory.Map
+
+
 class Admin:
     """The operator's and the app's calls on a map. Expose them only behind
     the application's access rule."""
@@ -909,14 +918,24 @@ class Admin:
     def _inspect(self, address: str) -> ShardView:
         return decode_shard_view(self._call(address, "inspect"))
 
-    def status(self) -> Status:
-        """The keeper's view, the source's, and each shard's rows and bytes
-        (in the map's order)."""
+    def summary(self) -> Summary:
+        """The keeper's status and the map: two calls, neither to a shard, so
+        it stays cheap to poll while the shards are loaded or one of them is
+        copying a range. `status` adds the source's view and every shard's
+        size."""
         self.names.validate()
-        keeper = self._keeper_status()
-        source = self._shard_status(keeper.current.source) if keeper.current else None
+        return Summary(self._keeper_status(), self.entries())
+
+    def sizes(self) -> List[ShardSize]:
+        """Each shard's rows and bytes (in the map's order): one call per
+        shard, each of which counts its rows (a scan of its store). For an
+        operator, not for a poller under load."""
+        self.names.validate()
+        return self._sizes_of(self.entries())
+
+    def _sizes_of(self, m: directory.Map) -> List[ShardSize]:
         shards: List[ShardSize] = []
-        for e in self.entries().entries:
+        for e in m.entries:
             if any(s.shard == e.target for s in shards):
                 continue
             # A shard of an SDK before 0.16 has no inspect: no size.
@@ -925,7 +944,17 @@ class Admin:
             except ShardError:
                 size = None
             shards.append(ShardSize(e.target, size[0] if size else None, size[1] if size else None))
-        return Status(keeper, source, shards)
+        return shards
+
+    def status(self) -> Status:
+        """The keeper's view, the source's, and each shard's rows and bytes
+        (in the map's order): `summary`, a call to the source, and `sizes`.
+        Every shard is asked, so a poller under load should call
+        `summary`."""
+        self.names.validate()
+        keeper = self._keeper_status()
+        source = self._shard_status(keeper.current.source) if keeper.current else None
+        return Status(keeper, source, self._sizes_of(self.entries()))
 
     def check(self, highest: Optional[int] = None) -> Report:
         """After a restore (ADR 0049, section 9): reads shards 0 to `highest`

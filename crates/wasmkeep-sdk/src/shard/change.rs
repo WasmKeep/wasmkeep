@@ -27,6 +27,15 @@ pub const PAGE_ROWS: usize = 4096;
 pub const PAGE_BYTES: usize = 1 << 20;
 /// Rows the source deletes per alarm once the target has opened.
 pub const CLEAN_ROWS: u64 = 4096;
+/// After a page sent while the moving range still serves (`copying`), the
+/// source waits this many times what the page took before it sends the
+/// next (ADR 0049, section 6): the copy takes at most a quarter of the
+/// source's time, and the requests queued for the ranges it keeps run
+/// between two pages.
+pub const PAGE_GAP_FACTOR: u64 = 3;
+/// The shortest and the longest wait between two pages of `copying`.
+pub const PAGE_GAP_MIN_MS: u64 = 10;
+pub const PAGE_GAP_MAX_MS: u64 = 5_000;
 /// The cursor of a finished walk; pages of `delta` start and end there.
 pub const WALKED: &[u8] = &[2];
 const OUTCOMES: u64 = 16;
@@ -275,6 +284,19 @@ pub fn retry(row: &ChangeRow, now: u64) -> (u64, u64) {
         row.backoff.saturating_mul(2).min(max)
     };
     (now.saturating_add(backoff), backoff)
+}
+/// The earliest time of the next page after a page of `copying` whose
+/// event began at `started` and sent it by `ended`: [`PAGE_GAP_FACTOR`]
+/// times that, within [`PAGE_GAP_MIN_MS`] and [`PAGE_GAP_MAX_MS`]. The
+/// source keeps it in its row's `retry_at`, so that any earlier wake (the
+/// store's expiry, a request finding no alarm, a restart) waits too.
+pub fn page_gap(started: u64, ended: u64) -> u64 {
+    let spent = ended.saturating_sub(started);
+    ended.saturating_add(
+        spent
+            .saturating_mul(PAGE_GAP_FACTOR)
+            .clamp(PAGE_GAP_MIN_MS, PAGE_GAP_MAX_MS),
+    )
 }
 /// What a target does with a page (ADR 0049, section 5): `seq <= have` is
 /// skipped; `seq = have + 1` from the expected cursor is applied; anything
@@ -777,6 +799,17 @@ enum Next {
     Yield,
     Later(u64),
 }
+/// After a page: in `copying` the next one waits for [`page_gap`], so that
+/// the source serves the ranges it keeps in between. The closed window
+/// (a walk again after a reset, the last page) never waits: its budget
+/// runs. Only the time of the next step changes, never which step it is.
+fn pace(env: &mut impl Env, row: &mut ChangeRow, now: u64) -> Next {
+    if row.step != Step::Copying {
+        return Next::Yield;
+    }
+    row.retry_at = page_gap(now, env.now_ms());
+    Next::Later(row.retry_at)
+}
 fn failed(db: &mut dyn Db, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
     let (at, backoff) = retry(row, now);
     row.retry_at = at;
@@ -1056,8 +1089,9 @@ fn walk<E: Env, S: Store>(
         row.started = now;
     }
     succeeded(row);
+    let next = pace(env, row, now);
     save(env, row)?;
-    Ok(Next::Yield)
+    Ok(next)
 }
 /// A page of `delta`: each key with its current row or its absence. The
 /// flag says whether it took every key.
@@ -1135,8 +1169,9 @@ fn send_delta<E: Env>(
         return sealed(env, row, now);
     }
     succeeded(row);
+    let next = pace(env, row, now);
     save(env, row)?;
-    Ok(Next::Yield)
+    Ok(next)
 }
 /// P4: the fence. Refused from the commit on; from the flush on a restarted
 /// source refuses it too.

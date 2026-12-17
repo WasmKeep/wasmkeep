@@ -49,6 +49,11 @@ for (const [i, line] of vectors('page').entries())
     });
 for (const [i, line] of vectors('step').entries())
     test(`shared shard step vector ${i + 1}`, () => {
+        if (line.startsWith('gap|')) {
+            const [, times, next] = line.split('|'), [started, ended] = times.split(',');
+            assert.equal(s.pageGap(BigInt(started), BigInt(ended)), BigInt(next));
+            return;
+        }
         const [spec, now, facts, want] = line.split('|'), [step, round, sealed, have, c, cancel, walked, closedAt, fenceAfter, retryAt] = spec.split(',');
         const r = s.newChange('source', step as s.Step, 0n, undefined, 0n), optional = (n: string) => n === '-' ? undefined : BigInt(n);
         Object.assign(r, { round: BigInt(round), sealed: BigInt(sealed), have: optional(have), cursor: cursor(c), cancel: cancel === '1', walked: optional(walked), closedAt: optional(closedAt), fenceAfter: BigInt(fenceAfter), retryAt: BigInt(retryAt) });

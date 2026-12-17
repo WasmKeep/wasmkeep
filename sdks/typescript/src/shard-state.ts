@@ -296,6 +296,18 @@ export function retry(r: ChangeRow, now: bigint): [
     const b = r.backoff === 0n ? (inside ? 250n : 1000n) : r.backoff * 2n < max ? r.backoff * 2n : max;
     return [sat(now + b), b];
 }
+/** After a page sent while the moving range still serves (`copying`), the
+ * source waits this many times what the page took before it sends the next
+ * (ADR 0049, section 6): the copy takes at most a quarter of the source's
+ * time, and the requests queued for the ranges it keeps run between pages. */
+export const PAGE_GAP_FACTOR = 3n, PAGE_GAP_MIN_MS = 10n, PAGE_GAP_MAX_MS = 5000n;
+/** The earliest time of the next page after a page of `copying` whose event
+ * began at `started` and sent it by `ended`, kept in the row's `retryAt` so
+ * that any earlier wake waits too. */
+export function pageGap(started: bigint, ended: bigint): bigint {
+    const spent = ended > started ? ended - started : 0n, gap = spent * PAGE_GAP_FACTOR;
+    return sat(ended + (gap < PAGE_GAP_MIN_MS ? PAGE_GAP_MIN_MS : gap > PAGE_GAP_MAX_MS ? PAGE_GAP_MAX_MS : gap));
+}
 export type PageDecision = 'apply' | 'skip' | 'refuse';
 export function pageDecision(have: bigint, cursor: Uint8Array, open: boolean, seq: bigint, after: Uint8Array): PageDecision {
     return seq <= have ? 'skip' : !open && seq === have + 1n && eq(after, cursor) ? 'apply' : 'refuse';

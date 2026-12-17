@@ -680,6 +680,137 @@ fn after_repair() -> Result<(), String> {
     Ok(())
 }
 
+/// What one page takes at the target in [`kept_during_copy`]: a slow peer
+/// or bucket, so that each page holds the source's event that long.
+const SLOW_PAGE_MS: u64 = 200;
+fn mono_ms() -> u64 {
+    wasmkeep_sdk::wasi::clocks::monotonic_clock::now() / 1_000_000
+}
+/// ADR 0049, section 6: while the source copies a range page by page, the
+/// range it keeps answers. Each page takes [`SLOW_PAGE_MS`] at the target;
+/// at least 90 % of a steady client's writes and reads of the kept range
+/// during the change are answered in under half of that (with the next
+/// page due at once, most wait for one), and the change ends with every
+/// write where the map says. The progress is read with `summary`, which
+/// asks no shard.
+fn kept_during_copy() -> Result<(), String> {
+    let admin = Admin::new("kv", "kept");
+    expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
+    let c = Client::on_map("kv", "kept").route(Route::Shape(1));
+    let (mut moving, mut kept) = (Vec::new(), Vec::new());
+    for i in 0.. {
+        let k = format!("m{i}");
+        if directory::point(k.as_bytes()) >= HALF {
+            if moving.len() < 64 {
+                moving.push(k);
+            }
+        } else if kept.len() < 10 {
+            kept.push(k);
+        }
+        if moving.len() == 64 && kept.len() == 10 {
+            break;
+        }
+    }
+    let mut acked = std::collections::BTreeMap::new();
+    for k in moving.iter().chain(&kept) {
+        c.put(k, b"0").map_err(err)?;
+        acked.insert(k.clone(), "0".to_owned());
+    }
+    expect(
+        call("kv/kept.1", "POST", &format!("/test/slow/{SLOW_PAGE_MS}"))?.status,
+        200,
+    )?;
+    let op = admin.split(0, HALF).map_err(err)?;
+    let (mut fast, mut total, mut slowest) = (0u64, 0u64, 0u64);
+    for round in 1.. {
+        for k in &kept {
+            // Writes and reads in turn, one request every 20 ms or so (the
+            // driver's whole loop is one event, inside its CPU budget).
+            // With the next page due at once, each found a page ahead of it.
+            let t = mono_ms();
+            if total % 2 == 0 {
+                let value = format!("{round}");
+                c.put(k, &value).map_err(err)?;
+                acked.insert(k.clone(), value);
+            } else {
+                expect(
+                    c.get(k).map_err(err)?.map(|e| e.value),
+                    acked.get(k).map(|v| v.clone().into_bytes()),
+                )?;
+            }
+            let took = mono_ms().saturating_sub(t);
+            total += 1;
+            fast += u64::from(took < SLOW_PAGE_MS / 2);
+            slowest = slowest.max(took);
+            wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(20_000_000).block();
+        }
+        if admin.summary().map_err(err)?.keeper.current.is_none() {
+            break;
+        }
+        if round > 300 {
+            return Err("the split did not end".into());
+        }
+    }
+    expect(call("kv/kept.1", "POST", "/test/slow/0")?.status, 200)?;
+    let summary = admin.summary().map_err(err)?;
+    expect(summary.keeper.last_ended, op)?;
+    expect(summary.map.entries.len(), 2)?;
+    // At least 8 pages of 8 rows, each held at the target.
+    if total < 10 || fast * 10 < total * 9 {
+        return Err(format!(
+            "{fast} of {total} requests to the kept range answered in under {} ms during the copy (slowest {slowest} ms)",
+            SLOW_PAGE_MS / 2
+        ));
+    }
+    for route in [Route::Shape(2), Route::Directory] {
+        let c = Client::on_map("kv", "kept").route(route);
+        for (k, v) in &acked {
+            expect(
+                c.get(k).map_err(err)?.map(|e| e.value),
+                Some(v.clone().into_bytes()),
+            )?;
+        }
+        expect(c.list("m", None, 1000).map_err(err)?.len(), acked.len())?;
+    }
+    // `sizes` counts what each shard holds; `status` is the two calls and
+    // the sizes.
+    let sizes = admin.sizes().map_err(err)?;
+    expect(
+        sizes.iter().map(|s| s.rows).collect::<Vec<_>>(),
+        vec![Some(10), Some(64)],
+    )?;
+    let status = admin.status().map_err(err)?;
+    expect(status.shards, sizes)?;
+    expect(status.keeper, summary.keeper)?;
+    Ok(())
+}
+/// The test's page delay, on the target: `test_slow`'s value, if set.
+fn slow_down(path: &str) {
+    if path != "/wasmkeep-shard/v1/page" {
+        return;
+    }
+    let ms = storage::query("SELECT ms FROM test_slow", &[])
+        .ok()
+        .and_then(|r| r.values.first()?.first()?.as_i64())
+        .unwrap_or(0);
+    if ms > 0 {
+        wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ms as u64 * 1_000_000)
+            .block();
+    }
+}
+fn set_slow(ms: &str) -> Result<(), String> {
+    let ms: i64 = ms.parse().map_err(err)?;
+    storage::exec_durable(
+        "CREATE TABLE IF NOT EXISTS test_slow (ms INTEGER NOT NULL)",
+        &[],
+    )
+    .map_err(err)?;
+    storage::exec_durable("DELETE FROM test_slow", &[]).map_err(err)?;
+    storage::exec_durable("INSERT INTO test_slow (ms) VALUES (?1)", &params![ms])
+        .map(drop)
+        .map_err(err)
+}
+
 /// A change's calls to a blocked shard: answered `503`, as a node that does
 /// not answer.
 fn blocked(path: &str) -> bool {
@@ -712,6 +843,7 @@ impl http::Guest for Guest {
                 )
                 .map(drop)
                 .map_err(err),
+                None if rest.starts_with("slow/") => set_slow(&rest[5..]),
                 None if rest == "unblock" => {
                     storage::exec_durable("DROP TABLE IF EXISTS test_block", &[])
                         .map(drop)
@@ -722,7 +854,10 @@ impl http::Guest for Guest {
             ("kv", None) if blocked(&path) => {
                 return http::respond(o, 503, "text/plain", b"blocked by the test");
             }
-            ("kv", None) => return kv::mapped::handle(r, o),
+            ("kv", None) => {
+                slow_down(&path);
+                return kv::mapped::handle(r, o);
+            }
             ("directory", _) => return directory::handler::handle(r, o),
             ("driver", Some(cmd)) => match cmd {
                 "born" => born(),
@@ -740,6 +875,7 @@ impl http::Guest for Guest {
                 "held-check" => held_check(),
                 "held-repair" => held_repair(),
                 "after-repair" => after_repair(),
+                "kept-during-copy" => kept_during_copy(),
                 _ => Err("unknown command".into()),
             },
             _ => Err("not found".into()),

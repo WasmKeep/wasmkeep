@@ -111,8 +111,72 @@ type Status struct {
 	Shards []ShardSize
 }
 
+// Summary is what the keeper and the directory hold: the change in
+// progress, the last 64 changes, and the published map.
+type Summary struct {
+	Keeper KeeperStatus
+	Map    directory.Map
+}
+
+// Summary reads the keeper and the directory: two calls, neither to a
+// shard, so it stays cheap to poll while the shards are loaded or one of
+// them is copying a range. Status adds the source's view and every shard's
+// size.
+func (a *Admin) Summary() (Summary, error) {
+	if err := a.names.Validate(); err != nil {
+		return Summary{}, err
+	}
+	k, err := a.keeperStatus()
+	if err != nil {
+		return Summary{}, err
+	}
+	m, err := a.Entries()
+	if err != nil {
+		return Summary{}, err
+	}
+	return Summary{Keeper: k, Map: m}, nil
+}
+
+// Sizes reads the rows and bytes of each shard the map names (in the map's
+// order): one call per shard, each of which counts its rows (a scan of its
+// store). For an operator, not for a poller under load.
+func (a *Admin) Sizes() ([]ShardSize, error) {
+	if err := a.names.Validate(); err != nil {
+		return nil, err
+	}
+	m, err := a.Entries()
+	if err != nil {
+		return nil, err
+	}
+	return a.sizesOf(m)
+}
+
+func (a *Admin) sizesOf(m directory.Map) ([]ShardSize, error) {
+	var shards []ShardSize
+	seen := map[string]bool{}
+	for _, e := range m.Entries {
+		if seen[e.Target] {
+			continue
+		}
+		seen[e.Target] = true
+		size := ShardSize{Shard: e.Target}
+		// A shard of an SDK before 0.16 has no inspect: no size.
+		if v, err := a.inspect(e.Target); err == nil {
+			if rows, b, ok := v.Size(); ok {
+				size.Rows, size.Bytes = &rows, &b
+			}
+		} else if !isShardError(err) {
+			return nil, err
+		}
+		shards = append(shards, size)
+	}
+	return shards, nil
+}
+
 // Status reads the keeper, the source of the change in progress, and each
-// shard the map names (in the map's order).
+// shard the map names (in the map's order): Summary, a call to the source,
+// and Sizes. Every shard is asked, so a poller under load should call
+// Summary.
 func (a *Admin) Status() (Status, error) {
 	if err := a.names.Validate(); err != nil {
 		return Status{}, err
@@ -133,22 +197,8 @@ func (a *Admin) Status() (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	seen := map[string]bool{}
-	for _, e := range m.Entries {
-		if seen[e.Target] {
-			continue
-		}
-		seen[e.Target] = true
-		size := ShardSize{Shard: e.Target}
-		// A shard of an SDK before 0.16 has no inspect: no size.
-		if v, err := a.inspect(e.Target); err == nil {
-			if rows, b, ok := v.Size(); ok {
-				size.Rows, size.Bytes = &rows, &b
-			}
-		} else if !isShardError(err) {
-			return Status{}, err
-		}
-		s.Shards = append(s.Shards, size)
+	if s.Shards, err = a.sizesOf(m); err != nil {
+		return Status{}, err
 	}
 	return s, nil
 }
