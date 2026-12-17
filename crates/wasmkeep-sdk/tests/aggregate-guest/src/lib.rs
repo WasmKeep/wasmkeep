@@ -394,6 +394,30 @@ fn drive(cmd: &str) -> Result<Option<String>, String> {
             }
             "ok".into()
         }
+        // ADR 0047, section 9's shape: `n` adds, each `total` and one of
+        // `pages` pages (which sort before `total`), through `Leaves(1)`;
+        // 25 adds an alarm.
+        "pages" => {
+            let n: usize = p[2].parse().map_err(err)?;
+            let pages: usize = p[3].parse().map_err(err)?;
+            let mut i: usize = get("progress")?.parse().unwrap_or(0);
+            let c = client(tree, 1);
+            for _ in 0..25 {
+                if i >= n {
+                    break;
+                }
+                let page = format!("page:{:04}", i % pages);
+                c.add(format!("k{i}").as_bytes(), &[("total", 1), (&page, 1)])
+                    .map_err(err)?;
+                i += 1;
+            }
+            put("progress", &i.to_string())?;
+            if i < n {
+                alarms::set_alarm(wasmkeep_sdk::now_ms());
+                return Ok(None);
+            }
+            "ok".into()
+        }
         // `n` distinct long series, `per` to an add, through `Leaves(1)`; 25
         // adds an alarm.
         "spread" => {

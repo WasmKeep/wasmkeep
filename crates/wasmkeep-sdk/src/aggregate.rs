@@ -18,15 +18,17 @@ const MAX_SERIES: usize = 16_384;
 #[cfg(any(feature = "actor", test))]
 const BATCH_SIZE: usize = 1024;
 /// The most series a node seals into one batch (#728): one batch is what a
-/// parent applies in one event.
+/// parent applies in one event. A 0.16.1 QuickJS root applies 128 new
+/// series in about 32 M fuel; the seal's own cost bounds it at the child.
 #[cfg(any(feature = "actor", test))]
-const SEAL_SIZE: usize = 64;
+const SEAL_SIZE: usize = 128;
 #[cfg(any(feature = "actor", test))]
 const OUTBOX_SIZE: usize = 4;
-/// Batches one alarm seals at most: on QuickJS a seal of 256 series came
-/// close to half the 50 ms budget (#728); the same in every SDK.
+/// Batches one alarm seals at most: on QuickJS a seal costs about 0.45 M
+/// fuel a series (#728); the same in every SDK. An alarm whose answers
+/// freed room in the outbox seals again at once.
 #[cfg(any(feature = "actor", test))]
-const SEALS_PER_ALARM: usize = 2;
+const SEALS_PER_ALARM: usize = 1;
 /// Apply calls one alarm makes at most: one per batch, and one to learn
 /// what the parent holds.
 #[cfg(any(feature = "actor", test))]
@@ -215,19 +217,23 @@ impl Stats {
 /// A sender's progress, kept after the stats in the meta row's blob (a
 /// reader of 0.16.0 stops at the stats): its apply calls that failed in a
 /// row, when the parent last confirmed a batch of it (or its first batch
-/// was sealed), and when it last logged that it is stalled. Times in ms; 0
-/// is never.
+/// was sealed), and when it last logged that it is stalled (times in ms; 0
+/// is never); and the last series it sealed, where the next seal starts.
 #[cfg(any(feature = "actor", test))]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Progress {
     pub failed_sends: u64,
     pub progress_at: u64,
     pub warned_at: u64,
+    pub cursor: String,
 }
 #[cfg(any(feature = "actor", test))]
 fn encode_meta(s: &Stats, p: &Progress) -> Vec<u8> {
     let mut w = Writer::default();
-    w.u64(p.failed_sends).u64(p.progress_at).u64(p.warned_at);
+    w.u64(p.failed_sends)
+        .u64(p.progress_at)
+        .u64(p.warned_at)
+        .bytes(p.cursor.as_bytes());
     let mut out = s.encode();
     out.extend(w.finish());
     out
@@ -238,10 +244,16 @@ fn decode_meta(body: &[u8]) -> Result<(Stats, Progress), Error> {
     // Absent in a row 0.16.0 wrote.
     let mut r = Reader::new(body.get(80..).unwrap_or_default());
     let mut next = || r.u64().unwrap_or(0);
+    let (failed_sends, progress_at, warned_at) = (next(), next(), next());
+    let cursor = r
+        .bytes()
+        .and_then(|b| String::from_utf8(b.to_vec()).ok())
+        .unwrap_or_default();
     let progress = Progress {
-        failed_sends: next(),
-        progress_at: next(),
-        warned_at: next(),
+        failed_sends,
+        progress_at,
+        warned_at,
+        cursor,
     };
     Ok((stats, progress))
 }
@@ -780,12 +792,23 @@ mod core {
             if self.next_seq >= i64::MAX as u64 {
                 return Err(Error::Full);
             }
-            let rows: BTreeMap<_, _> = self
+            // The next names after the cursor, wrapping to the first: from
+            // the first name each time, the same names were sealed every
+            // cycle and a name late in byte order waited for the adds to
+            // stop (#728). The batch itself is in byte order.
+            use std::ops::Bound::{Excluded, Included, Unbounded};
+            let cursor = self.progress.cursor.as_str();
+            let order: Vec<(String, Total)> = self
                 .pending
-                .iter()
+                .range::<str, _>((Excluded(cursor), Unbounded))
+                .chain(self.pending.range::<str, _>((Unbounded, Included(cursor))))
                 .take(SEAL_SIZE)
                 .map(|(s, t)| (s.clone(), *t))
                 .collect();
+            if let Some((last, _)) = order.last() {
+                self.progress.cursor = last.clone();
+            }
+            let rows: BTreeMap<_, _> = order.into_iter().collect();
             self.outbox.insert(self.next_seq, encode_batch(&rows));
             self.next_seq += 1;
             for s in rows.keys() {
@@ -1007,11 +1030,16 @@ mod core {
         now: u64,
         failed: bool,
         sealed: bool,
+        freed: bool,
     ) -> Option<u64> {
-        // A seal that left rows behind seals again at once, while the outbox
-        // has room; a full one waits for its parent's confirmation.
+        // Rows pending and room in the outbox, after a seal or an answer
+        // that made room (`freed`): seal again at once. A full outbox waits
+        // for its parent's confirmation (#728).
         let delay = if state.stats.reached < state.stats.wanted
-            || (sealed && !state.pending.is_empty() && state.outbox.len() < OUTBOX_SIZE)
+            || ((sealed || freed)
+                && !failed
+                && !state.pending.is_empty()
+                && state.outbox.len() < OUTBOX_SIZE)
         {
             0
         } else if !state.pending.is_empty() || failed {
@@ -1229,14 +1257,24 @@ pub mod node {
             Pending::None => BTreeMap::new(),
             Pending::Named(names) => keyed("pending", names)?,
             Pending::Seal => {
-                let room = OUTBOX_SIZE
+                // The next names after the cursor, wrapping to the first.
+                let want = OUTBOX_SIZE
                     .saturating_sub(s.outbox.len())
                     .min(SEALS_PER_ALARM)
-                    * SEAL_SIZE;
-                row_totals(storage::query(
-                    "SELECT series,count,sum FROM wasmkeep_aggregate_pending ORDER BY series LIMIT ?1",
-                    &params![room as i64 + 1],
-                )?)?
+                    * SEAL_SIZE
+                    + 1;
+                let cursor = s.progress.cursor.clone();
+                let mut rows = row_totals(storage::query(
+                    "SELECT series,count,sum FROM wasmkeep_aggregate_pending WHERE series>?1 ORDER BY series LIMIT ?2",
+                    &params![cursor.clone(), want as i64],
+                )?)?;
+                if rows.len() < want {
+                    rows.extend(row_totals(storage::query(
+                        "SELECT series,count,sum FROM wasmkeep_aggregate_pending WHERE series<=?1 ORDER BY series LIMIT ?2",
+                        &params![cursor, (want - rows.len()) as i64],
+                    )?)?);
+                }
+                rows
             }
         };
         Ok(s)
@@ -1607,8 +1645,11 @@ pub mod node {
         let before = load(Pending::Seal, true, true)?;
         let mut s = before.clone();
         let plan = flush_plan(&s, parent.is_some(), Durable::Ready, crate::now_ms());
-        if plan.seal && s.outbox.is_empty() {
-            // The wait for a confirmation starts with the first batch.
+        if (plan.seal && s.outbox.is_empty())
+            || (!s.outbox.is_empty() && s.progress.progress_at == 0)
+        {
+            // The wait for a confirmation starts with the first batch, or
+            // now for batches a 0.16.0 node left (it kept no time).
             s.progress.progress_at = crate::now_ms();
         }
         // Up to two batches of at most 64 series under one durable point (#728).
@@ -1643,6 +1684,7 @@ pub mod node {
         if role == Role::Root {
             failed = shape(c, &tree, &mut s).is_err();
         }
+        let waiting = s.outbox.len();
         if let Some(parent) = &parent {
             if plan.send {
                 // One new batch per apply call, oldest first, so one apply
@@ -1665,7 +1707,8 @@ pub mod node {
             }
             warn_if_stalled(c, parent, &mut s, crate::now_ms());
         }
-        if let Some(at) = next_alarm(&mut s, c, crate::now_ms(), failed, sealed) {
+        let freed = s.outbox.len() < waiting;
+        if let Some(at) = next_alarm(&mut s, c, crate::now_ms(), failed, sealed, freed) {
             alarms::set_alarm(at);
         }
         persist(&before_send, &s, false)?;

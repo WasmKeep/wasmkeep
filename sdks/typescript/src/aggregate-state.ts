@@ -8,13 +8,14 @@ export const MAX_SERIES = 16_384;
 /** The most series a decoder accepts in one batch (the wire's bound). */
 export const BATCH_SIZE = 1024;
 /** The most series a node seals into one batch (#728): one batch is what a
- * parent applies in one event, and a QuickJS root applies 64 new series in
- * about a third of its 50 ms budget even before 0.16.1. */
-export const SEAL_SIZE = 64;
+ * parent applies in one event. A 0.16.1 QuickJS root applies 128 new
+ * series in about 32 M fuel; the seal's own cost bounds it at the child. */
+export const SEAL_SIZE = 128;
 export const OUTBOX_SIZE = 4;
-/** Batches one alarm seals at most: on QuickJS a seal of 256 series came
- * close to half the 50 ms budget (#728). */
-export const SEALS_PER_ALARM = 2;
+/** Batches one alarm seals at most: on QuickJS a seal costs about 0.45 M
+ * fuel a series (#728). An alarm whose answers freed room in the outbox
+ * seals again at once. */
+export const SEALS_PER_ALARM = 1;
 /** Apply calls one alarm makes at most: one per batch, and one to learn
  * what the parent holds. */
 export const MAX_CALLS = OUTBOX_SIZE + 1;
@@ -176,19 +177,20 @@ export function decodeStats(body: Uint8Array): Stats {
 /** A sender's progress, kept after the stats in the meta row's blob (a
  * reader of 0.16.0 stops at the stats): its apply calls that failed in a
  * row, when the parent last confirmed a batch of it (or its outbox was
- * empty), and when it last logged that it is stalled. Times in ms; 0 is
- * never. */
+ * empty), and when it last logged that it is stalled (times in ms; 0 is
+ * never); and the last series it sealed, where the next seal starts. */
 export interface Progress {
     failedSends: number;
     progressAt: number;
     warnedAt: number;
+    cursor: string;
 }
-export const newProgress = (): Progress => ({ failedSends: 0, progressAt: 0, warnedAt: 0 });
+export const newProgress = (): Progress => ({ failedSends: 0, progressAt: 0, warnedAt: 0, cursor: "" });
 export function encodeMeta(s: Stats, p: Progress): Uint8Array {
     const w = new Writer();
     for (const f of STAT_FIELDS)
         w.u64(s[f]);
-    return w.u64(p.failedSends).u64(p.progressAt).u64(p.warnedAt).finish();
+    return w.u64(p.failedSends).u64(p.progressAt).u64(p.warnedAt).bytes(toBytes(p.cursor)).finish();
 }
 export function decodeMeta(body: Uint8Array): { stats: Stats; progress: Progress } {
     const r = new Reader(body), stats = newStats();
@@ -196,7 +198,13 @@ export function decodeMeta(body: Uint8Array): { stats: Stats; progress: Progress
         stats[f] = number(r);
     // Absent in a row 0.16.0 wrote.
     const [failedSends, progressAt, warnedAt] = [r.u64(), r.u64(), r.u64()].map(v => Number(v ?? 0n));
-    return { stats, progress: { failedSends, progressAt, warnedAt } };
+    const b = r.bytes();
+    let cursor = "";
+    try {
+        cursor = b === undefined ? "" : utf8Text(b);
+    }
+    catch { /* Start from the first series. */ }
+    return { stats, progress: { failedSends, progressAt, warnedAt, cursor } };
 }
 const sat = (a: bigint, b: bigint): bigint => (a + b > U64_MAX ? U64_MAX : a + b);
 
@@ -442,19 +450,30 @@ export function add(s: State, amounts: ReadonlyArray<readonly [string, bigint]>,
         s.pending.set(k, t);
     s.stats.saturations = stats.saturations;
 }
-/** Turns up to `SEAL_SIZE` pending series (the first in byte order) into
- * the next batch. A node loads only the series it can seal, and one more
- * to know some are left (#728). */
-export function seal(s: State): boolean {
-    return sealFrom(s, sortedKeys(s.pending), 0) > 0;
+/** Pending's names in the order the seals take them: from the first above
+ * the cursor (the last name sealed), in byte order, wrapping to the first.
+ * So every series is sealed in its turn, whatever its name: from the first
+ * name each time, the same names were sealed every cycle and a name late
+ * in byte order waited for the adds to stop (#728). */
+export function sealOrder(s: State): string[] {
+    const keys = sortedKeys(s.pending), c = s.progress.cursor;
+    const i = c === "" ? 0 : keys.findIndex(k => compareUtf8(k, c) > 0);
+    return i <= 0 ? keys : [...keys.slice(i), ...keys.slice(0, i)];
 }
-/** `seal` of `keys` (pending's, in byte order) from `at`; how many it took. */
-function sealFrom(s: State, keys: string[], at: number): number {
-    if (at >= keys.length || s.outbox.size >= OUTBOX_SIZE)
+/** Turns up to `SEAL_SIZE` pending series, the next in `sealOrder`, into
+ * the next batch (in byte order, as the wire requires). A node loads only
+ * the series it can seal, and one more to know some are left (#728). */
+export function seal(s: State): boolean {
+    return sealFrom(s, sealOrder(s), 0) > 0;
+}
+/** `seal` of `order` from `at`; how many it took. */
+function sealFrom(s: State, order: string[], at: number): number {
+    if (at >= order.length || s.outbox.size >= OUTBOX_SIZE)
         return 0;
     if (s.nextSeq >= I64_MAX)
         throw new AggregateError("full");
-    const taken = keys.slice(at, at + SEAL_SIZE), w = new Writer().u64(taken.length);
+    const next = order.slice(at, at + SEAL_SIZE), taken = [...next].sort(compareUtf8), w = new Writer().u64(taken.length);
+    s.progress.cursor = next[next.length - 1];
     for (const k of taken) {
         w.bytes(toBytes(k));
         putTotal(w, s.pending.get(k)!);
@@ -468,9 +487,9 @@ function sealFrom(s: State, keys: string[], at: number): number {
 /** Seals up to `SEALS_PER_ALARM` batches, while the outbox has room and
  * something is pending, under one durable point; how many batches. */
 export function sealAll(s: State): number {
-    const keys = sortedKeys(s.pending);
+    const order = sealOrder(s);
     let n = 0;
-    for (let at = 0, took; n < SEALS_PER_ALARM && (took = sealFrom(s, keys, at)) > 0; at += took)
+    for (let at = 0, took; n < SEALS_PER_ALARM && (took = sealFrom(s, order, at)) > 0; at += took)
         n++;
     return n;
 }
@@ -618,11 +637,12 @@ export function armAt(existing: bigint | null | undefined, now: number, c: Confi
     return existing == null || existing > BigInt(at) ? at : undefined;
 }
 /** The next alarm (ms), or undefined for none. */
-export function nextAlarm(s: State, c: Config, now: number, failed: boolean, sealed: boolean): number | undefined {
+export function nextAlarm(s: State, c: Config, now: number, failed: boolean, sealed: boolean, freed = false): number | undefined {
     let delay: number;
-    // A seal that left rows behind seals again at once, while the outbox
-    // has room; a full one waits for its parent's confirmation.
-    if (s.stats.reached < s.stats.wanted || (sealed && s.pending.size > 0 && s.outbox.size < OUTBOX_SIZE))
+    // Rows pending and room in the outbox, after a seal or an answer that
+    // made room (`freed`): seal again at once. A full outbox waits for its
+    // parent's confirmation (#728).
+    if (s.stats.reached < s.stats.wanted || ((sealed || freed) && !failed && s.pending.size > 0 && s.outbox.size < OUTBOX_SIZE))
         delay = 0;
     else if (s.pending.size > 0 || failed)
         delay = c.flushEveryMs;

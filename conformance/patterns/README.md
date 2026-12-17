@@ -6,6 +6,12 @@ speak a wire of their own between actors, under the path prefixes
 `wasmkeep-aggregate/v1/` and `wasmkeep-shard/v1/`. From 0.16 both are
 frozen: a `v1` caller of any SDK and release reaches a `v1` node of any
 other. A change of bytes is a `v2` prefix beside `v1`, never an edit.
+That holds for the wire's files (each `wire-vectors.txt` and
+`client-vectors.txt`). The files marked "nodes only" below state what a
+node decides (what it applies, where a seal cuts, when its next alarm is,
+which calls it makes); their lines may change in a release,
+with a dated amendment of the ADR saying which and why (0.16.1: ADR 0047's
+second amendment of 2026-12-17).
 
 The vector files below are the specification. The Rust SDK reads them with
 `include_str!` and the TypeScript SDK from the same paths; an SDK that

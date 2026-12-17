@@ -58,7 +58,37 @@ fn batch_vectors() {
             .map(|i| (format!("s{i:04}"), Total { count: 1, sum: 1 }))
             .collect()
     };
-    assert_eq!(SEAL_SIZE, 64);
+    assert_eq!(SEAL_SIZE, 128);
+    // A seal starts after the last name sealed, wraps to the first, and
+    // writes its batch in byte order.
+    let mut wrap = State {
+        pending: rows(130),
+        ..State::default()
+    };
+    wrap.progress.cursor = "s0128".into();
+    wrap.seal().unwrap();
+    let mut want: Vec<String> = rows(127).into_keys().collect();
+    want.push("s0129".into());
+    assert_eq!(
+        decode_batch(&wrap.outbox[&1])
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>(),
+        want
+    );
+    assert_eq!(wrap.progress.cursor, "s0126");
+    assert_eq!(
+        wrap.pending.keys().cloned().collect::<Vec<_>>(),
+        ["s0127", "s0128"]
+    );
+    wrap.seal().unwrap();
+    assert_eq!(
+        decode_batch(&wrap.outbox[&2])
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>(),
+        ["s0127", "s0128"]
+    );
     assert_eq!(
         decode_batch(&encode_batch(&rows(BATCH_SIZE)))
             .unwrap()
@@ -211,7 +241,14 @@ fn flush_vectors() {
                 );
                 deleted = (old - s.outbox.len()) as u64;
             }
-            next_alarm(&mut s, &Config::new(), 1000, p[2] == "failed", plan.seal)
+            next_alarm(
+                &mut s,
+                &Config::new(),
+                1000,
+                p[2] == "failed",
+                plan.seal,
+                deleted > 0,
+            )
         } else {
             plan.retry
         };
@@ -452,10 +489,11 @@ fn a_sender_is_stalled_after_five_failed_sends_or_ten_flushes() {
         failed_sends: 3,
         progress_at: 1234,
         warned_at: 5678,
+        cursor: "page:\u{e9}".into(),
     };
     assert_eq!(
         decode_meta(&encode_meta(&s.stats, &p)).unwrap(),
-        (s.stats.clone(), p)
+        (s.stats.clone(), p.clone())
     );
     assert_eq!(
         decode_meta(&s.stats.encode()).unwrap(),
@@ -519,29 +557,47 @@ fn confirm_backoff_and_failed_send() {
     let mut s = State::default();
     s.outbox.insert(1, batch(1));
     for wait in [4000, 8000, 16000, 32000, 60000, 60000] {
-        assert_eq!(next_alarm(&mut s, &c, 10, false, false), Some(10 + wait));
+        assert_eq!(
+            next_alarm(&mut s, &c, 10, false, false, false),
+            Some(10 + wait)
+        );
     }
-    assert_eq!(next_alarm(&mut s, &c, 10, true, false), Some(2010));
+    assert_eq!(next_alarm(&mut s, &c, 10, true, false, false), Some(2010));
     assert_eq!(s.confirm_wait, 0);
     let ack = |have, durable| Ack { have, durable };
     s.acknowledge(ack(1, 0), 10);
     assert_eq!(s.outbox.len(), 1);
     s.acknowledge(ack(1, 1), 10);
-    assert_eq!(next_alarm(&mut s, &c, 10, false, false), None);
+    assert_eq!(next_alarm(&mut s, &c, 10, false, false, false), None);
     // An answer that confirms a batch starts the wait over, and so does a
     // new batch (#728): under steady adds the outbox is never empty, and
     // the wait climbed to 60 s.
     s.outbox.insert(2, batch(1));
     s.outbox.insert(3, batch(1));
     for wait in [4000, 8000, 16000] {
-        assert_eq!(next_alarm(&mut s, &c, 10, false, false), Some(10 + wait));
+        assert_eq!(
+            next_alarm(&mut s, &c, 10, false, false, false),
+            Some(10 + wait)
+        );
     }
     s.acknowledge(ack(3, 1), 10);
-    assert_eq!(next_alarm(&mut s, &c, 10, false, false), Some(10 + 32000));
+    assert_eq!(
+        next_alarm(&mut s, &c, 10, false, false, false),
+        Some(10 + 32000)
+    );
     s.acknowledge(ack(3, 2), 10);
-    assert_eq!(next_alarm(&mut s, &c, 10, false, false), Some(10 + 4000));
-    assert_eq!(next_alarm(&mut s, &c, 10, false, false), Some(10 + 8000));
-    assert_eq!(next_alarm(&mut s, &c, 10, false, true), Some(10 + 4000));
+    assert_eq!(
+        next_alarm(&mut s, &c, 10, false, false, false),
+        Some(10 + 4000)
+    );
+    assert_eq!(
+        next_alarm(&mut s, &c, 10, false, false, false),
+        Some(10 + 8000)
+    );
+    assert_eq!(
+        next_alarm(&mut s, &c, 10, false, true, false),
+        Some(10 + 4000)
+    );
 }
 #[test]
 fn an_add_pulls_a_later_alarm_in() {
@@ -579,6 +635,7 @@ impl Tree {
         let plan = flush_plan(&self.leaf, true, Durable::Ready, now);
         let sealed = plan.seal && self.leaf.seal_all().unwrap() > 0;
         self.leaf.confirm_children();
+        let waiting = self.leaf.outbox.len();
         if plan.send {
             let (root, root_alarm, c) = (&mut self.root, &mut self.root_alarm, &self.c);
             self.leaf.send_batches(
@@ -590,12 +647,13 @@ impl Tree {
                 now,
             );
         }
-        self.leaf_alarm = next_alarm(&mut self.leaf, &self.c, now, false, sealed);
+        let freed = self.leaf.outbox.len() < waiting;
+        self.leaf_alarm = next_alarm(&mut self.leaf, &self.c, now, false, sealed, freed);
     }
     fn fire_root(&mut self, now: u64) {
         self.root_alarm = None;
         self.root.confirm_children();
-        self.root_alarm = next_alarm(&mut self.root, &self.c, now, false, false);
+        self.root_alarm = next_alarm(&mut self.root, &self.c, now, false, false, false);
     }
     fn due(&mut self, now: u64) {
         let due = |a: Option<u64>| a.is_some_and(|at| at <= now);

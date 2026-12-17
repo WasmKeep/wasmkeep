@@ -26,7 +26,7 @@ const batch = (count: bigint) => encodeBatch(new Map([["total", { count, sum: co
 const config = makeConfig();
 const NONE = "18446744073709551615";
 
-test("batch vectors: merge, saturation, byte order, the 64 cut, the bytes", () => {
+test("batch vectors: merge, saturation, byte order, the 128 cut, the bytes", () => {
     const lines = vectors("batch-vectors.txt");
     assert.equal(lines.length, 7);
     for (const line of lines) {
@@ -52,7 +52,19 @@ test("batch vectors: merge, saturation, byte order, the 64 cut, the bytes", () =
     // The cut is the sender's: a decoder still takes the 1,024 series a
     // 0.16.0 node seals, and no more.
     const rows = (n: number) => new Map(Array.from({ length: n }, (_, i) => [`s${String(i).padStart(4, "0")}`, { count: 1n, sum: 1n }] as const));
-    assert.equal(SEAL_SIZE, 64);
+    assert.equal(SEAL_SIZE, 128);
+    // A seal starts after the last name sealed, wraps to the first, and
+    // writes its batch in byte order.
+    const wrap = newState();
+    for (const [k, t] of rows(130))
+        wrap.pending.set(k, t);
+    wrap.progress.cursor = "s0128";
+    seal(wrap);
+    assert.deepEqual([...decodeBatch(wrap.outbox.get(1n)!).keys()], [...rows(127).keys(), "s0129"]);
+    assert.equal(wrap.progress.cursor, "s0126");
+    assert.deepEqual([...wrap.pending.keys()], ["s0127", "s0128"]);
+    seal(wrap);
+    assert.deepEqual([...decodeBatch(wrap.outbox.get(2n)!).keys()], ["s0127", "s0128"]);
     // The seal orders series by their UTF-8 bytes without encoding them:
     // the basic plane above the surrogates, and the planes above it.
     const names = ["a", "b", "ab", "é", "߿", "ࠀ", "퟿", "", "￿", "\u{10000}", "\u{1f600}", "\u{10ffff}", "z\u{1f600}", "z￿"];
@@ -127,7 +139,7 @@ test("flush vectors: the durable point, the send, the deletes, the next alarm", 
                 acknowledge(s, { have: a[1] + 1n, durable: BigInt(p[2]) });
                 deleted = old - s.outbox.size;
             }
-            next = nextAlarm(s, config, 1000, p[2] === "failed", plan.seal);
+            next = nextAlarm(s, config, 1000, p[2] === "failed", plan.seal, deleted > 0);
         }
         else
             next = plan.retry;
@@ -305,7 +317,7 @@ test("a sender is stalled after five failed sends or ten flushes without a confi
     assert.equal(s.progress.failedSends, 0);
     // The progress rides after the stats in the meta row; a row 0.16.0
     // wrote (the stats alone) reads as no progress yet.
-    const p = { failedSends: 3, progressAt: 1234, warnedAt: 5678 };
+    const p = { failedSends: 3, progressAt: 1234, warnedAt: 5678, cursor: "page:\u00e9" };
     assert.deepEqual(decodeMeta(encodeMeta(s.stats, p)), { stats: s.stats, progress: p });
     assert.deepEqual(decodeMeta(encodeStats(s.stats)), { stats: s.stats, progress: newProgress() });
     assert.deepEqual(decodeStats(encodeMeta(s.stats, p)), s.stats);

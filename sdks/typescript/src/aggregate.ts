@@ -102,8 +102,12 @@ function load(parts: Parts): State {
         for (const row of rows("SELECT child,have,durable FROM wasmkeep_aggregate_children"))
             s.children.set(value(row.child, "text").val, { have: u64(row.have), durable: u64(row.durable) });
     if (parts.pending === "seal") {
-        const room = Math.max(Math.min(OUTBOX_SIZE - s.outbox.size, SEALS_PER_ALARM), 0) * SEAL_SIZE;
-        s.pending = totalsOf("SELECT series,count,sum FROM wasmkeep_aggregate_pending ORDER BY series LIMIT ?1", [integer(BigInt(room + 1))]);
+        // The next names after the cursor, wrapping to the first (`sealOrder`).
+        const want = Math.max(Math.min(OUTBOX_SIZE - s.outbox.size, SEALS_PER_ALARM), 0) * SEAL_SIZE + 1, cursor = string(s.progress.cursor);
+        s.pending = totalsOf("SELECT series,count,sum FROM wasmkeep_aggregate_pending WHERE series>?1 ORDER BY series LIMIT ?2", [cursor, integer(BigInt(want))]);
+        if (s.pending.size < want)
+            for (const [k, t] of totalsOf("SELECT series,count,sum FROM wasmkeep_aggregate_pending WHERE series<=?1 ORDER BY series LIMIT ?2", [cursor, integer(BigInt(want - s.pending.size))]))
+                s.pending.set(k, t);
     }
     else if (parts.pending)
         s.pending = keyed("pending", parts.pending);
@@ -364,8 +368,9 @@ export function alarm(c: Config, afterDurable?: () => void): void {
     const parent = parentOf(c, tree, role);
     const before = load({ pending: "seal", outbox: true, children: true }), s = cloneState(before);
     let plan = flushPlan(s, parent !== undefined, "ready", Date.now());
-    if (plan.seal && s.outbox.size === 0)
-        // The wait for a confirmation starts with the first batch.
+    if ((plan.seal && s.outbox.size === 0) || (s.outbox.size > 0 && s.progress.progressAt === 0))
+        // The wait for a confirmation starts with the first batch, or now
+        // for batches a 0.16.0 node left (it kept no time).
         s.progress.progressAt = Date.now();
     // Up to two batches of at most 64 series under one durable point (#728).
     const sealed = plan.seal ? sealAll(s) > 0 : false;
@@ -402,11 +407,12 @@ export function alarm(c: Config, afterDurable?: () => void): void {
             failed = true;
         }
     }
+    const waiting = s.outbox.size;
     if (plan.send && parent !== undefined)
         failed = send(parent, s) || failed;
     if (parent !== undefined)
         warnIfStalled(c, parent, s, Date.now());
-    const at = nextAlarm(s, c, Date.now(), failed, sealed);
+    const at = nextAlarm(s, c, Date.now(), failed, sealed, s.outbox.size < waiting);
     if (at !== undefined)
         alarms.setAlarm(BigInt(at));
     persist(beforeSend, s, false);

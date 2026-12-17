@@ -411,6 +411,7 @@ async fn a_tree_of_one_release_serves_a_caller_of_another() {
         ("new nodes, 0.15.0 caller", [new, new, new, old]),
         ("0.15.0 leaves, new root", [old, new, new, new]),
         ("new leaves, 0.15.0 root", [new, old, old, old]),
+        ("new leaves and caller, 0.15.0 root", [new, old, old, new]),
     ] {
         let data = tempfile::tempdir().unwrap();
         let server = start_classes(data.path(), classes, 16 * 1024 * 1024).await;
@@ -428,6 +429,12 @@ async fn a_tree_of_one_release_serves_a_caller_of_another() {
         until(addr, "read/tree", "1000,1000,1,250").await;
         assert_eq!(command(addr, "routes/tree").await, "ok", "{which}");
         until(addr, "read/tree", "1003,1003,1,250").await;
+        if std::ptr::eq(classes[3], new) {
+            // More series than one batch holds: a new leaf's later calls
+            // carry the batches before the new one, which the root skips.
+            assert_eq!(command(addr, "spread/tree/600/8").await, "ok", "{which}");
+            until(addr, "spread-check/tree/600", "600,600").await;
+        }
         let stats = command(addr, "stats/tree").await;
         assert_eq!(stats.split(',').nth(3), Some("0"), "{which}: no gaps");
         server.stop().await;
@@ -507,9 +514,9 @@ fn print_fuel(class: &str, kind: &str) {
     );
 }
 /// The worst case a root applies in one event from a 0.16.1 sender: one
-/// batch of the most series a node seals (64), every series new and of
+/// batch of the most series a node seals (128), every series new and of
 /// about 110 bytes.
-const SEAL_CAP: u64 = 64;
+const SEAL_CAP: u64 = 128;
 /// The fuel ceiling of one event of a TypeScript node, a histogram bound.
 const NODE_FUEL: u64 = 100_000_000;
 
@@ -532,7 +539,7 @@ async fn typescript_root_apply_by_batch_size() {
     // (series a batch, batches held before the new one): the last are
     // what a 0.16.1 sender's later calls of one alarm carry.
     let sizes = [1, 16, 32, 39, 64, 70, 100, 143].map(|n| (n, 0));
-    for (n, held) in sizes.into_iter().chain([(64, 1), (64, 2), (64, 3)]) {
+    for (n, held) in sizes.into_iter().chain([(128, 0), (128, 1), (128, 3)]) {
         let mut runs = Vec::new();
         for _ in 0..3 {
             seq += 1;
@@ -552,7 +559,7 @@ async fn typescript_root_apply_by_batch_size() {
     server.stop().await;
 }
 
-/// The worst apply a 0.16.1 sender makes of a TypeScript root (64 new long
+/// The worst apply a 0.16.1 sender makes of a TypeScript root (128 new long
 /// series) stays within `NODE_FUEL`, ten times over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typescript_root_applies_a_capped_batch_within_budget() {
@@ -647,6 +654,46 @@ async fn typescript_leaf_adds_stay_small_with_1500_pending() {
         0,
         "CPU budget trap"
     );
+    fuel::assert_class_ceiling("leaf", "fetch", NODE_FUEL);
+    fuel::assert_class_ceiling("leaf", "alarm", NODE_FUEL);
+}
+
+/// ADR 0047, section 9's shape on QuickJS nodes: 3,000 adds, each `total`
+/// and one of 1,000 pages, which sort before `total`. `total` reaches the
+/// root soon after the last add: with a seal that took the first names
+/// in byte order, it came after every page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typescript_tree_ships_total_beside_many_pages() {
+    let Some([leaf, sum, directory]) = typescript_nodes() else {
+        return;
+    };
+    let rust = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start_classes(data.path(), [&leaf, &sum, &directory, &rust], 16 << 20).await;
+    assert_eq!(command(server.addr, "pages/tree/3000/1000").await, "ok");
+    let stop = tokio::time::Instant::now();
+    loop {
+        let got = command(server.addr, "read/tree").await;
+        if got == "3000,3000,0,0" {
+            break;
+        }
+        assert!(
+            stop.elapsed() < Duration::from_secs(12),
+            "total at the root is {got} 12 s after the last add"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!("total complete {:?} after the last add", stop.elapsed());
+    server.stop().await;
+    for (class, kind) in [("sum", "fetch"), ("leaf", "fetch"), ("leaf", "alarm")] {
+        print_fuel(class, kind);
+    }
+    assert_eq!(
+        wasmkeep_runtime::cpu_budget_exceeded_total(),
+        0,
+        "CPU budget trap"
+    );
+    fuel::assert_class_ceiling("sum", "fetch", NODE_FUEL);
     fuel::assert_class_ceiling("leaf", "fetch", NODE_FUEL);
     fuel::assert_class_ceiling("leaf", "alarm", NODE_FUEL);
 }
