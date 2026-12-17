@@ -162,6 +162,7 @@ fn wasmkeep(label: &str, wasm: &Path) -> Server {
     let dir = TempDir::new(label);
     let addr = free_addr();
     let bin = env_path("WASMKEEP_BIN", "target/release/wasmkeep");
+    read_once(&bin);
     let mut command = Command::new(&bin);
     command
         .args(["serve", "--actor"])
@@ -212,6 +213,7 @@ fn workerd() -> Server {
         PathBuf::from,
     );
     let bin = std::fs::canonicalize(&bin).unwrap_or(bin);
+    read_once(&bin);
     let child = Command::new(&bin)
         .args(["serve", "config.capnp", "--experimental"])
         .current_dir(&dir.0)
@@ -508,6 +510,22 @@ fn row(target: &str, bench: &str, value: u128, unit: &str) {
     println!("{group}/{target}/{bench},{value},{unit}");
 }
 
+/// Reads a server's binary once before it starts, so that
+/// `startup_to_first_response` does not depend on whether the binary is in
+/// the page cache. A copy made just before (a reflink on a copy-on-write
+/// file system shares the blocks but not the cached pages) or one evicted
+/// by an earlier bench otherwise adds its read from disk: about 30 ms for
+/// the 72 MB `wasmkeep` binary on a compressed btrfs (#725). celld needs
+/// none: `celld deploy` runs the same binary just before.
+fn read_once(bin: &Path) {
+    let _ = std::fs::read(bin);
+}
+
+/// How often `wait_ready` asks. A coarser step rounds the startup up to it:
+/// at 50 ms, a server ready in 26 ms read 51 ms and one ready in 55 ms read
+/// 103 ms (#725).
+const READY_POLL: Duration = Duration::from_millis(1);
+
 fn wait_ready(server: &Server) -> Duration {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(300) {
@@ -516,7 +534,7 @@ fn wait_ready(server: &Server) -> Duration {
         {
             return started.elapsed();
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(READY_POLL);
     }
     panic!("server did not become ready");
 }
