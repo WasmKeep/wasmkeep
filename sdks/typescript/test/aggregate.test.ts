@@ -7,7 +7,7 @@ import { install as host, setSelf } from "./host-stub";
 import * as sqlite from "./directory-storage-stub";
 import * as alarmStub from "./room-alarms-stub";
 import {
-    newState, cloneState, merge, seal, add, apply, confirmChildren, acknowledge, flushPlan, nextAlarm, split, encodeBatch, decodeBatch, encodeApply, decodeApply,
+    newState, cloneState, merge, seal, add, apply, confirmChildren, acknowledge, flushPlan, nextAlarm, armAt, split, encodeBatch, decodeBatch, encodeApply, decodeApply,
     decodeAck, parseRole, parentOf, accepts, leafFor, makeConfig, AggregateError, MAX_SERIES, decodeAdd, decodeSetup, decodeRead, decodeList, decodeReadReply, decodeListReply,
     outcome, encodeStats, decodeStats, putTotal, signedBits, type Ack, type State, type Total, type Durable,
 } from "../src/aggregate-state";
@@ -454,6 +454,53 @@ test("an interrupted seal is sent again with the same bytes, and counted once", 
     const meta = sql("leaf/tree.0", "SELECT next_seq FROM wasmkeep_aggregate_meta");
     assert.equal((meta[0][0] as { val: bigint }).val, 2n);
     assert.equal(views.stats().gaps, 0n);
+});
+
+test("steady adds flush every flushEveryMs, not on the confirm wait (#728)", () => {
+    const realNow = Date.now;
+    let clock = 1_000_000;
+    Date.now = () => clock;
+    try {
+        reset();
+        const views = new aggregate.Client("tree", { route: { leaves: 1 } });
+        views.setup(1);
+        drain("sum/tree");
+        const nodes = ["leaf/tree.0", "sum/tree"];
+        const due = () => { for (const n of nodes) while (hasAlarm(n) && alarmOf.get(n)! <= BigInt(clock)) fire(n); };
+        const start = clock;
+        let adds = 0n;
+        // An alarm due at T runs before an add arriving at T.
+        for (; clock < start + 60_000; clock += 100) {
+            due();
+            if ((clock - start) % 500 === 0) {
+                views.add(`k${adds}`, [["total", 1n]]);
+                adds++;
+            }
+        }
+        const applied = views.stats().batchesApplied;
+        assert.equal(applied >= 25n, true, `${applied} batches applied at the root in 60 s`);
+        // Adds stop: the rest arrives, and the confirm wait still backs off.
+        for (let i = 0; i < 400 && nodes.some(hasAlarm); i++) {
+            clock = Math.max(clock, ...nodes.filter(hasAlarm).map(n => Number(alarmOf.get(n)!)));
+            due();
+        }
+        assert.equal(nodes.some(hasAlarm), false);
+        assert.deepEqual(views.read(["total"])[0], { count: adds, sum: adds });
+        assert.equal(views.stats().gaps, 0n);
+        assert.deepEqual(sql("leaf/tree.0", "SELECT series FROM wasmkeep_aggregate_pending"), []);
+        assert.deepEqual(sql("leaf/tree.0", "SELECT seq FROM wasmkeep_aggregate_outbox"), []);
+    }
+    finally {
+        Date.now = realNow;
+    }
+});
+
+test("an add pulls a later alarm in and never pushes an earlier one out", () => {
+    assert.equal(armAt(undefined, 10, config), 2010);
+    assert.equal(armAt(null, 10, config), 2010);
+    assert.equal(armAt(60_000n, 10, config), 2010);
+    assert.equal(armAt(2010n, 10, config), undefined);
+    assert.equal(armAt(500n, 10, config), undefined);
 });
 
 test("the client checks its input and its routes", () => {

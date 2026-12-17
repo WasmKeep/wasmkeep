@@ -21,7 +21,7 @@ import { DirectoryError } from "./directory-state";
 import { Reader, Writer, header, toBytes } from "./wire";
 import {
     PREFIX, AggregateError, invalid, makeConfig, parseRole, parentOf, accepts, newState, cloneState, add, seal, apply, confirmChildren, acknowledge,
-    statsOf, flushPlan, nextAlarm, split, encodeApply, decodeApply, decodeAck, decodeBatch, encodeStats, decodeStats, decodeAdd, decodeSetup, decodeRead, decodeList,
+    statsOf, flushPlan, nextAlarm, armAt, split, encodeApply, decodeApply, decodeAck, decodeBatch, encodeStats, decodeStats, decodeAdd, decodeSetup, decodeRead, decodeList,
     putTotal, leafAddress, directoryAddress, type Config, type ConfigOptions, type State, type Total, type Role, type Durable,
 } from "./aggregate-state";
 export { Client, type Route, type ClientOptions, type Page } from "./aggregate-client";
@@ -149,8 +149,9 @@ function persist(before: State, after: State, durable: boolean): void {
     });
 }
 function arm(c: Config): void {
-    if (sql(() => alarms.getAlarm()) == null)
-        alarms.setAlarm(BigInt(Date.now() + c.flushEveryMs));
+    const at = armAt(sql(() => alarms.getAlarm()), Date.now(), c);
+    if (at !== undefined)
+        alarms.setAlarm(BigInt(at));
 }
 
 function serve(c: Config, role: Role, tree: string, tenant: string, caller: string, op: string, body: Uint8Array): { status: number; body: Uint8Array } {

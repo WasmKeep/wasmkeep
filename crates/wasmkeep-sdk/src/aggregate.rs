@@ -795,6 +795,13 @@ mod core {
             stopped: outcome == Durable::Stopped,
         }
     }
+    /// The alarm an `add` or `apply` sets, or `None` to leave `existing` as
+    /// it is: the flush interval from now, pulling a later alarm (a confirm
+    /// wait) in, never pushing an earlier one out (#728).
+    pub(super) fn arm_at(existing: Option<u64>, now: u64, c: &Config) -> Option<u64> {
+        let at = now.saturating_add(c.flush_every_ms);
+        existing.is_none_or(|e| e > at).then_some(at)
+    }
     pub(super) fn next_alarm(
         state: &mut State,
         c: &Config,
@@ -1097,8 +1104,8 @@ pub mod node {
         result
     }
     fn arm(c: &Config) {
-        if alarms::get_alarm().is_none() {
-            alarms::set_alarm(crate::now_ms().saturating_add(c.flush_every_ms));
+        if let Some(at) = arm_at(alarms::get_alarm(), crate::now_ms(), c) {
+            alarms::set_alarm(at);
         }
     }
     fn serve(

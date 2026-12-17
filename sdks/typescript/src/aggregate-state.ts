@@ -433,6 +433,13 @@ export function flushPlan(s: State, parent: boolean, outcome: Durable, now: numb
         stopped: outcome === "stopped",
     };
 }
+/** The alarm an add or apply sets (ms), or undefined to leave `existing` as it
+ * is: the flush interval from now, pulling a later alarm (a confirm wait) in,
+ * never pushing an earlier one out (#728). */
+export function armAt(existing: bigint | null | undefined, now: number, c: Config): number | undefined {
+    const at = now + c.flushEveryMs;
+    return existing == null || existing > BigInt(at) ? at : undefined;
+}
 /** The next alarm (ms), or undefined for none. */
 export function nextAlarm(s: State, c: Config, now: number, failed: boolean, sealed: boolean): number | undefined {
     let delay: number;
