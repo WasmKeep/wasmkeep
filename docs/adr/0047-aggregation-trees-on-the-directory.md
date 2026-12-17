@@ -303,7 +303,9 @@ waits are its own and not the host's retry schedule.
 So a busy leaf pays **one index PUT and one index DELETE per
 `flush_every`** (up to two of each since 0.16, to be measured in
 0.16.1's T1: see the
-[amendment of 2026-12-17](#amendment-of-2026-12-17-an-add-pulls-the-flush-in))
+[amendment of 2026-12-17](#amendment-of-2026-12-17-an-add-pulls-the-flush-in);
+a leaf with a backlog pays more from 0.16.1, see the
+[second amendment of 2026-12-17](#second-amendment-of-2026-12-17-a-tree-always-makes-progress))
 on top of its segments, which it uploads at about one
 per round trip whatever the tree does.
 
@@ -814,9 +816,11 @@ a minute instead of one every `flush_every`
   (the confirm wait at the end of `on-alarm`, then the add's pull-in),
   and the alarm index publishes on every change of time. So a busy leaf
   may pay up to 2 index PUTs and 2 DELETEs per `flush_every`, not the 1
-  and 1 of section 4's table; to be measured in 0.16.1's T1.
+  and 1 of section 4's table; to be measured in 0.16.1's T1. A leaf with
+  a backlog pays more from 0.16.1 ([second amendment of 2026-12-17](#second-amendment-of-2026-12-17-a-tree-always-makes-progress)).
 - **A busy leaf now does one durable seal every `flush_every`** (2 s)
-  instead of about one a minute: the design's intent, and about 30
+  instead of about one a minute (with a backlog, up to four or five from
+  0.16.1: [second amendment of 2026-12-17](#second-amendment-of-2026-12-17-a-tree-always-makes-progress)): the design's intent, and about 30
   times what 0.15 did. So an add's p99 behind a flush, and open
   question 8 (adds queued behind a flush reaching `callee overloaded`),
   are now exercised.
@@ -922,7 +926,20 @@ a second. With more distinct series pending than one cycle moves, the
 cursor takes each in turn: a series waits at most as many cycles as
 there are 512s in the series pending, and none waits for the adds to
 stop. `pending` holds each series once, whatever its rate, up to the
-16,384 bound and `full`.
+16,384 bound and `full`. So section 9's visibility within 6 s holds for
+up to about 512 series pending on a leaf per confirmation cycle; with
+1,001 hot series on one leaf, as in section 9's page views on few
+leaves, one rotation takes 4 to 8 s. 0.16.1's T1 reports each leaf's
+pending series beside the visibility it measures.
+
+**What a backlog costs a leaf.** With one seal an alarm and the alarm set
+to now while rows are pending and the outbox has room, a leaf with a
+backlog runs up to four or five alarms per confirmation cycle, not one
+per `flush_every`. Each is a durable seal and a change of the alarm's
+time, so each can cost an index PUT and an index DELETE (section 4's
+table and the first amendment of 2026-12-17 count one or two of each per
+`flush_every`). A leaf whose series fit one batch is unchanged. 0.16.1's
+T1 reports the seals and index requests per leaf under its load.
 
 **Reads.** A root's `read` decodes and loads every name it is asked:
 on QuickJS 100 names of about 110 bytes cost about 45 M fuel, and 1,000
@@ -952,9 +969,13 @@ rising together are a sum node trapping on its budget.
 - 0.16.1 leaves under a 0.16.0 TypeScript root: a batch of 128 new
   series costs it 368 M fuel (29 ms on the workstation, 41 to 55 ms on
   the issue's machine), and the repeats of a later call more (546 M,
-  41.5 ms, with one held). Such a root can stop applying, as in 0.16.0,
-  until its class is rebuilt; nothing is lost. So **rebuild the sum class
-  first**, or both together. A Rust root takes either.
+  41.5 ms, with one held). Such a root can stop applying until its class
+  is rebuilt, and nothing is lost meanwhile. It is never worse than
+  before the upgrade: a tree all on 0.16.0 at the same load already
+  latches (a 0.16.0 leaf seals up to 1,024 series and sends its whole
+  outbox; every 0.16.1 call is a part of that, in batches of at most
+  128). So **rebuild the sum class first**, or both together. A Rust root
+  takes either.
 - The meta row of a 0.16.1 node is longer than a 0.15 SDK reads (its
   stats decoder refuses trailing bytes; 0.16.0's ignores them). Once
   0.16.1 has run, the leaf and sum classes roll back to 0.16.0 only.

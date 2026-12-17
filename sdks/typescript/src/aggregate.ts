@@ -372,7 +372,7 @@ export function alarm(c: Config, afterDurable?: () => void): void {
         // The wait for a confirmation starts with the first batch, or now
         // for batches a 0.16.0 node left (it kept no time).
         s.progress.progressAt = Date.now();
-    // Up to two batches of at most 64 series under one durable point (#728).
+    // One batch of at most 128 series under one durable point (#728).
     const sealed = plan.seal ? sealAll(s) > 0 : false;
     let failure: unknown, outcome: Durable = "ready";
     try {

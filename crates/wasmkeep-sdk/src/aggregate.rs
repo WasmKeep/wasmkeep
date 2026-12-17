@@ -19,12 +19,12 @@ const MAX_SERIES: usize = 16_384;
 const BATCH_SIZE: usize = 1024;
 /// The most series a node seals into one batch (#728): one batch is what a
 /// parent applies in one event. A 0.16.1 QuickJS root applies 128 new
-/// series in about 32 M fuel; the seal's own cost bounds it at the child.
+/// series in about 34 M fuel; the seal's own cost bounds it at the child.
 #[cfg(any(feature = "actor", test))]
 const SEAL_SIZE: usize = 128;
 #[cfg(any(feature = "actor", test))]
 const OUTBOX_SIZE: usize = 4;
-/// Batches one alarm seals at most: on QuickJS a seal costs about 0.45 M
+/// Batches one alarm seals at most: on QuickJS a seal costs about 0.5 M
 /// fuel a series (#728); the same in every SDK. An alarm whose answers
 /// freed room in the outbox seals again at once.
 #[cfg(any(feature = "actor", test))]
@@ -1652,7 +1652,7 @@ pub mod node {
             // now for batches a 0.16.0 node left (it kept no time).
             s.progress.progress_at = crate::now_ms();
         }
-        // Up to two batches of at most 64 series under one durable point (#728).
+        // One batch of at most 128 series under one durable point (#728).
         let sealed = if plan.seal { s.seal_all()? > 0 } else { false };
         let point = if sealed {
             persist(&before, &s, true)

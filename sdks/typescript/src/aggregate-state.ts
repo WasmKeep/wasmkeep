@@ -9,10 +9,10 @@ export const MAX_SERIES = 16_384;
 export const BATCH_SIZE = 1024;
 /** The most series a node seals into one batch (#728): one batch is what a
  * parent applies in one event. A 0.16.1 QuickJS root applies 128 new
- * series in about 32 M fuel; the seal's own cost bounds it at the child. */
+ * series in about 34 M fuel; the seal's own cost bounds it at the child. */
 export const SEAL_SIZE = 128;
 export const OUTBOX_SIZE = 4;
-/** Batches one alarm seals at most: on QuickJS a seal costs about 0.45 M
+/** Batches one alarm seals at most: on QuickJS a seal costs about 0.5 M
  * fuel a series (#728). An alarm whose answers freed room in the outbox
  * seals again at once. */
 export const SEALS_PER_ALARM = 1;

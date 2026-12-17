@@ -30,10 +30,12 @@ turn, and sends one new batch per call; the wire does not change.
 
 - **Rebuild the `sum` class first**, then the `leaf` class (or both
   together). A 0.16.0 TypeScript root applies a 0.16.1 leaf's batch of
-  128 new series in about 30 ms on a fast machine, and the batches a later
-  call repeats cost it more: on a slower machine it passes its CPU budget
-  and stops applying, as in 0.16.0, until the `sum` class is rebuilt.
-  Nothing is lost meanwhile; the node logs CPU-budget traps
+  128 new series in about 30 ms on a fast machine and 41 to 55 ms on a
+  slower one, and the batches a later call repeats cost it more: it can
+  pass its CPU budget and stop applying until the `sum` class is
+  rebuilt. That is never worse than before the upgrade (a tree all on
+  0.16.0 at the same load already stops, #728), and it ends once the
+  `sum` class is rebuilt. Nothing is lost meanwhile; the node logs CPU-budget traps
   (`wasmkeep_cpu_budget_exceeded_total`) and each leaf logs, once a
   minute, that its parent has stopped confirming. A Rust root takes
   either.
