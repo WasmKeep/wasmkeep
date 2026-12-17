@@ -82,7 +82,9 @@ tokio-tungstenite = { workspace = true, features = ["connect"] }
 futures-util.workspace = true
 wasmkeep-storage = { workspace = true, features = ["fault-injection"] }
 # Deterministic asset marker renewal and cancellation tests, without wall-clock waits.
-tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "test-util"] }
+# `signal`: the restart bench removes its data directory on SIGINT and SIGTERM
+# (already in the tree through the CLI's tokio).
+tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "test-util", "signal"] }
 wat.workspace = true
 criterion.workspace = true
 tempfile.workspace = true
