@@ -94,7 +94,7 @@ REVIEWED_PATHS = {
         "/actor/app/status/admin/status", "/metrics",
     },
     # The page-views front's routes, in aggload and its checker's test.
-    "bench/aggload/src/main.rs": {"/paid", "/count/{page}", "/hit/", "/hit/{page}"},
+    "bench/aggload/src/main.rs": {"/paid", "/count/{page}", "/hit/", "/hit/{page}", "/metrics"},
     "bench/aggload/README.md": {"/count/{page}", "/counts", "/counts?after={page}", "/hit/{page}", "/paid", "/stats"},
     "bench/aggcheck.py": {"/counts", "/stats"},
     "bench/test_aggcheck.py": {"/stats", "/counts"},

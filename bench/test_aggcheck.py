@@ -103,6 +103,32 @@ class Judge(unittest.TestCase):
         self.assertIn("visible_late: probe p99 3.5 s > 3.0 s", self.judge(GOOD, visible=3.0)["problems"])
         self.assertTrue(self.judge(GOOD, visible=6.0)["ok"])
 
+    def test_a_series_no_log_names_fails_and_is_listed(self):
+        # A probe of another run, on a page of its own, adding to this app.
+        report = self.judge(dict(GOOD, total=8, **{"page:probe-t1": 2}))
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["unlogged"], ["page:probe-t1"])
+        self.assertIn("above: page:probe-t1 2 > acknowledged 0 + unknown 0", report["problems"])
+        self.assertEqual(self.judge(GOOD)["unlogged"], [])
+
+    def test_probe_adds_under_a_middle(self):
+        probe = PROBE[:2] + [
+            json.dumps({"t": "visible", "time": 1.0, "n": 1, "leaf": 70, "ack_ms": 3.0,
+                        "visible_s": 4.0}),
+            json.dumps({"t": "visible", "time": 2.0, "n": 2, "leaf": 3, "ack_ms": 3.0,
+                        "visible_s": 1.0}),
+        ]
+        paths = logs(RUN, probe)
+        try:
+            series, probes = aggcheck.read_logs(paths)
+        finally:
+            for p in paths:
+                os.unlink(p)
+        report = aggcheck.judge(series, GOOD, {"gaps": 0}, probes, False, None)
+        self.assertEqual(report["visible"]["under_middle_n"], 1)
+        self.assertEqual(report["visible"]["under_middle_p99_s"], 4.0)
+        self.assertEqual(report["visible"]["n"], 2)
+
 
 class FakeFront(http.server.BaseHTTPRequestHandler):
     counts = GOOD
@@ -152,7 +178,52 @@ class EndToEnd(unittest.TestCase):
                 report = json.load(handle)
             self.assertEqual(report["counts"]["series"], 6)
             self.assertEqual(report["counts"]["total_root"], 6)
+            self.assertLess(report["settled_s"], 1.0)
+            self.assertEqual(report["reads"], 1)
         finally:
+            server.shutdown()
+            for p in paths + [report_path]:
+                if os.path.exists(p):
+                    os.unlink(p)
+
+    def test_settle_reads_again_until_the_root_caught_up(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeFront)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        paths = logs(RUN, PROBE)
+        behind = dict(GOOD, total=2, **{"page:p0": 0})
+        FakeFront.counts = behind
+        # The root catches up after the first read.
+        timer = threading.Timer(0.3, lambda: setattr(FakeFront, "counts", GOOD))
+        timer.start()
+        report_path = paths[0] + ".json"
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = aggcheck.main([f"--log={p}" for p in paths] + [
+                    "--target", f"http://127.0.0.1:{server.server_port}", "--wait", "0",
+                    "--settle", "5", "--every", "0.2", "--json", report_path])
+            self.assertEqual(code, 0)
+            with open(report_path, encoding="utf-8") as handle:
+                report = json.load(handle)
+            self.assertGreaterEqual(report["reads"], 2)
+            self.assertGreater(report["settled_s"], 0.0)
+            # Never caught up: fails once --settle has passed.
+            FakeFront.counts = behind
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = aggcheck.main([f"--log={p}" for p in paths] + [
+                    "--target", f"http://127.0.0.1:{server.server_port}", "--wait", "0",
+                    "--settle", "0.5", "--every", "0.2", "--json", report_path])
+            self.assertEqual(code, 1)
+            with open(report_path, encoding="utf-8") as handle:
+                self.assertIsNone(json.load(handle)["settled_s"])
+        finally:
+            timer.cancel()
+            server.shutdown()
+            server.server_close()
+            for p in paths + [report_path]:
+                if os.path.exists(p):
+                    os.unlink(p)
+            FakeFront.counts = GOOD
             server.shutdown()
             for p in paths + [report_path]:
                 if os.path.exists(p):

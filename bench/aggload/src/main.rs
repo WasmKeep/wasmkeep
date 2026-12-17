@@ -4,7 +4,8 @@
 //! ```text
 //! aggload run   --target http://HOST:PORT [--target ...] --rate ADDS_PER_S
 //!               --duration SECS --log FILE [--pages N] [--skew S] [--paid-rate R] [...]
-//! aggload probe --target http://HOST:PORT --log FILE [--page NAME] [--count N] [...]
+//! aggload probe --target http://HOST:PORT --log FILE --page NAME [--count N]
+//!               [--leaves N --min-leaf M] [--deadline-secs S] [--stop-on-stdin-eof] [...]
 //! ```
 //!
 //! `run` sends `POST /hit/<page>` at `--rate` a second, open loop (an add
@@ -20,8 +21,15 @@
 //! {"t":"start", "time", settings...}
 //! {"t":"add"|"paid", "time", "page", "outcome", "status", "ms", "target"}
 //! {"t":"skip", "time", "kind"}         not sent: --max-in-flight reached
+//! {"t":"scrape", "time", "at", "url", "file" | "reason"}
 //! {"t":"end", "time", counts...}
 //! ```
+//!
+//! Adds are due every `1 / --rate` seconds, shifted by `--phase` (a
+//! fraction of that interval, or `random`), so generators at the same rate
+//! interleave instead of sending together. `--scrape URL` reads a node's
+//! metrics page at the start and the end of the run into `LOG.start-I.prom`
+//! and `LOG.end-I.prom` (`bench/metrics_delta.py` compares them).
 //!
 //! `outcome` is `ack` (the front answered 204), `refused` (a 4xx: not
 //! counted), `unknown` (a 5xx, a timeout or a connection lost after the
@@ -29,12 +37,21 @@
 //! connection or the write failed: not counted).
 //!
 //! `probe` measures how late an add is visible at the root: it adds one to a
-//! page of its own (`--page`), waits for the answer, then reads
-//! `GET /count/<page>` every `--poll-ms` until the root shows it, and logs
-//! `{"t":"visible", "n", "ack_ms", "visible_s"}` (seconds from the answer to
-//! the first read that shows it) or `{"t":"not-visible", ...}` after
-//! `--give-up-secs`; an add without an answer is logged `probe-err` and not
-//! waited for. `bench/aggcheck.py` reads both kinds of log.
+//! page of its own (`--page`: name it after the cell, so a probe left over
+//! from another run cannot add to this one's series), waits for the answer,
+//! then reads `GET /count/<page>` every `--poll-ms` until the root shows it,
+//! and logs `{"t":"visible", "n", "leaf", "ack_ms", "visible_s"}` (seconds
+//! from the answer to the first read that shows it) or
+//! `{"t":"not-visible", ...}` after `--give-up-secs` (10); an add without an
+//! answer is logged `probe-err` and not waited for. With `--leaves N
+//! --min-leaf M` each add's key is one that the tree's `Leaves(N)` route
+//! sends to a leaf numbered `M` or above (64 and above: a leaf under a
+//! middle). Every line is written as it happens. The probe stops, with an
+//! `end` line, after `--deadline-secs`, when its standard input closes
+//! (`--stop-on-stdin-eof`: the ssh session that started it ended), and,
+//! on Linux with `--die-with-parent`, when the process that started it
+//! exits. `bench/aggcheck.py` reads both
+//! kinds of log.
 
 // A benchmark harness: a broken setup should stop the run loudly.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -100,6 +117,16 @@ struct RunArgs {
     /// This generator's id (in the log's start line; seeds the draws).
     #[arg(long = "gen", default_value = "g0")]
     generator: String,
+    /// This generator's phase, as a fraction of one interval (`1 / --rate`):
+    /// `0` to `1`, or `random`. Give generator `g` of `G` at the same rate
+    /// `g / G`.
+    #[arg(long, default_value = "0")]
+    phase: String,
+    /// A node's metrics page (`http://HOST:PORT/metrics`), read at the start
+    /// and the end into `LOG.start-I.prom` and `LOG.end-I.prom`; repeat for
+    /// each node.
+    #[arg(long)]
+    scrape: Vec<String>,
     /// The log file (NDJSON); it must not exist.
     #[arg(long)]
     log: PathBuf,
@@ -113,8 +140,9 @@ struct ProbeArgs {
     /// The front's path prefix (empty: the front's root).
     #[arg(long, default_value = "")]
     path: String,
-    /// The probe's own page (no other generator may add to it).
-    #[arg(long, default_value = "probe")]
+    /// The probe's own page (no other generator may add to it): name it
+    /// after the cell, `probe-t2s` for example.
+    #[arg(long)]
     page: String,
     /// Adds to make, one at a time.
     #[arg(long, default_value_t = 60)]
@@ -126,11 +154,33 @@ struct ProbeArgs {
     #[arg(long, default_value_t = 100)]
     poll_ms: u64,
     /// Seconds after which an add not yet visible is logged `not-visible`.
-    #[arg(long, default_value_t = 60)]
+    #[arg(long, default_value_t = 10)]
     give_up_secs: u64,
     /// Milliseconds to wait for one answer.
     #[arg(long, default_value_t = 5000)]
     timeout_ms: u64,
+    /// The front's `LEAVES`: with `--min-leaf`, each add's key is chosen so
+    /// that the tree's route sends it to a leaf numbered `--min-leaf` or
+    /// above.
+    #[arg(long)]
+    leaves: Option<u64>,
+    /// The lowest leaf an add may land on (with `--leaves`): 64 or above
+    /// is a leaf under a middle.
+    #[arg(long, default_value_t = 0)]
+    min_leaf: u64,
+    /// Seconds after which the probe stops, whatever it was doing (default:
+    /// what `--count` adds can take, plus a minute).
+    #[arg(long)]
+    deadline_secs: Option<u64>,
+    /// Stop when standard input closes (start it with the ssh session's
+    /// input, so the probe ends with the session).
+    #[arg(long)]
+    stop_on_stdin_eof: bool,
+    /// Stop (SIGTERM) when the process that started the probe exits, on
+    /// Linux: run it in the foreground of the cell's ssh session or script.
+    /// Not with `nohup ... &`, whose shell exits at once.
+    #[arg(long)]
+    die_with_parent: bool,
     /// The log file (NDJSON); it must not exist.
     #[arg(long)]
     log: PathBuf,
@@ -251,17 +301,18 @@ impl Log {
             .create_new(true)
             .open(path)
             .unwrap_or_else(|e| panic!("cannot create {}: {e}", path.display()));
-        Self(Arc::new(Mutex::new(Box::new(std::io::BufWriter::new(
-            file,
-        )))))
+        Self(Arc::new(Mutex::new(Box::new(file))))
     }
-    /// Writes `value`; `time` is set to now unless it is there already.
+    /// Writes `value` as one whole line, at once (a killed generator or
+    /// probe leaves every line it logged); `time` is set to now unless it
+    /// is there already.
     fn line(&self, mut value: Value) {
         if value.get("time").is_none() {
             value["time"] = json!((now() * 1e6).round() / 1e6);
         }
         let mut out = self.0.lock().unwrap();
-        writeln!(out, "{value}").unwrap();
+        out.write_all(format!("{value}\n").as_bytes()).unwrap();
+        out.flush().unwrap();
     }
     fn flush(&self) {
         self.0.lock().unwrap().flush().unwrap();
@@ -301,6 +352,95 @@ fn zipf_cdf(n: usize, skew: f64) -> Vec<f64> {
     cumulative.into_iter().map(|w| w * acc.recip()).collect()
 }
 
+/// The phase, a fraction of one interval in `[0, 1)`.
+fn phase_of(text: &str, rng: &mut Rng) -> Result<f64, String> {
+    if text == "random" {
+        return Ok(rng.unit());
+    }
+    match text.parse::<f64>() {
+        Ok(p) if (0.0..1.0).contains(&p) => Ok(p),
+        _ => Err(format!(
+            "--phase must be a fraction in [0, 1) or `random`, not {text}"
+        )),
+    }
+}
+
+/// The directory's point of a key: FNV-1a, then fmix64. The same function
+/// as `wasmkeep_sdk::directory::point` and the TypeScript SDK's `point`
+/// (the test reads the SDK's shape vectors).
+fn point(key: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for b in key {
+        h = (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^ (h >> 33)
+}
+
+/// The leaf the route `Leaves(n)` picks for `key`: `(point * n) >> 64`.
+fn leaf_for(key: &[u8], n: u64) -> u64 {
+    #[allow(clippy::cast_possible_truncation)]
+    let leaf = ((u128::from(point(key)) * u128::from(n)) >> 64) as u64;
+    leaf
+}
+
+/// The probe's key for add `n`: `probe-N`, or with `leaves`, the first
+/// `probe-N-K` the route sends to a leaf at or above `min_leaf`.
+fn probe_key(n: u64, leaves: Option<u64>, min_leaf: u64) -> (String, Option<u64>) {
+    let Some(leaves) = leaves else {
+        return (format!("probe-{n}"), None);
+    };
+    assert!(min_leaf < leaves, "--min-leaf must be below --leaves");
+    (0u64..)
+        .map(|k| format!("probe-{n}-{k}"))
+        .map(|key| {
+            let leaf = leaf_for(key.as_bytes(), leaves);
+            (key, Some(leaf))
+        })
+        .find(|(_, leaf)| leaf.is_some_and(|l| l >= min_leaf))
+        .unwrap()
+}
+
+/// `http://HOST:PORT` and the path after it (`/` when there is none).
+fn split_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("http://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut path = path.to_owned();
+    path.insert(0, '/');
+    Some((format!("http://{host}"), path))
+}
+
+/// Reads each metrics page into `LOG.AT-I.prom` and logs where it went.
+async fn scrape(urls: &[String], log_path: &std::path::Path, at: &str, log: &Log) {
+    for (i, url) in urls.iter().enumerate() {
+        let Some((target, path)) = split_url(url) else {
+            log.line(
+                json!({"t": "scrape", "at": at, "url": url, "reason": "not http://HOST:PORT/PATH"}),
+            );
+            continue;
+        };
+        match request(&target, "GET", &path, "", Duration::from_secs(10)).await {
+            Ok((200, body)) => {
+                let mut file = log_path.as_os_str().to_owned();
+                file.push(format!(".{at}-{i}.prom"));
+                let file = PathBuf::from(file);
+                std::fs::write(&file, body.as_bytes())
+                    .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+                log.line(json!({"t": "scrape", "at": at, "url": url, "file": file}));
+            }
+            Ok((status, _)) => {
+                log.line(json!({"t": "scrape", "at": at, "url": url, "reason": format!("http-{status}")}));
+            }
+            Err(Failure::Unsent(reason) | Failure::Lost(reason)) => {
+                log.line(json!({"t": "scrape", "at": at, "url": url, "reason": reason}));
+            }
+        }
+    }
+}
+
 fn draw(cdf: &[f64], u: f64) -> usize {
     cdf.partition_point(|w| *w < u).min(cdf.len() - 1)
 }
@@ -330,16 +470,18 @@ async fn run(args: RunArgs) {
         valid_page(&format!("{}{}", args.page_prefix, args.pages - 1)),
         "--page-prefix makes invalid page names"
     );
+    let mut rng = Rng::new(&args.generator);
+    let phase = phase_of(&args.phase, &mut rng).unwrap_or_else(|e| panic!("{e}"));
     let log = Log::create(&args.log);
     log.line(json!({
         "t": "start", "gen": args.generator, "targets": args.targets, "path": args.path,
         "rate": args.rate, "duration": args.duration, "pages": args.pages,
         "page_prefix": args.page_prefix, "skew": args.skew, "paid_rate": args.paid_rate,
-        "max_in_flight": args.max_in_flight, "timeout_ms": args.timeout_ms,
+        "max_in_flight": args.max_in_flight, "timeout_ms": args.timeout_ms, "phase": phase,
     }));
+    scrape(&args.scrape, &args.log, "start", &log).await;
     let counts = Arc::new(Counts::default());
     let cdf = zipf_cdf(args.pages, args.skew);
-    let mut rng = Rng::new(&args.generator);
     let timeout = Duration::from_millis(args.timeout_ms);
     let path = args.path.trim_end_matches('/').to_string();
     let begin = Instant::now();
@@ -348,8 +490,13 @@ async fn run(args: RunArgs) {
     let mut tasks = tokio::task::JoinSet::new();
     while Instant::now() < end {
         let elapsed = begin.elapsed().as_secs_f64();
-        let due_plain = (elapsed * args.rate) as u64;
-        let due_paid = (elapsed * args.paid_rate) as u64;
+        // The phase shifts both schedules by a fraction of an interval.
+        let due_plain = (elapsed * args.rate + phase) as u64;
+        let due_paid = if args.paid_rate > 0.0 {
+            (elapsed * args.paid_rate + phase) as u64
+        } else {
+            0
+        };
         while plain < due_plain || paid < due_paid {
             let kind = if plain < due_plain { "add" } else { "paid" };
             if kind == "add" {
@@ -401,6 +548,8 @@ async fn run(args: RunArgs) {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     while tasks.join_next().await.is_some() {}
+    let seconds = begin.elapsed().as_secs_f64();
+    scrape(&args.scrape, &args.log, "end", &log).await;
     let summary = json!({
         "t": "end",
         "sent": counts.sent.load(Ordering::Relaxed),
@@ -409,7 +558,7 @@ async fn run(args: RunArgs) {
         "refused": counts.refused.load(Ordering::Relaxed),
         "unsent": counts.unsent.load(Ordering::Relaxed),
         "skipped": counts.skipped.load(Ordering::Relaxed),
-        "seconds": begin.elapsed().as_secs_f64(),
+        "seconds": seconds,
     });
     log.line(summary.clone());
     log.flush();
@@ -424,13 +573,70 @@ fn views_of(body: &str) -> Option<u64> {
         .as_u64()
 }
 
+/// Why a probe stopped before its last add.
+async fn stop_signal(deadline: Instant, stdin_eof: bool) -> &'static str {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    if stdin_eof {
+        // A thread of its own: reading standard input blocks.
+        std::thread::spawn(move || {
+            let mut sink = [0u8; 1024];
+            let mut stdin = std::io::stdin();
+            while std::io::Read::read(&mut stdin, &mut sink).is_ok_and(|n| n > 0) {}
+            let _ = tx.send(());
+        });
+    } else {
+        std::mem::forget(tx);
+    }
+    tokio::select! {
+        () = tokio::time::sleep_until(deadline.into()) => "deadline",
+        Ok(()) = rx => "stdin-closed",
+    }
+}
+
+/// On Linux, the probe is sent SIGTERM when the process that started it
+/// exits (the shell of an ssh session that ended).
+fn die_with_parent() {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{Signal, getppid, set_parent_process_death_signal};
+        let _ = set_parent_process_death_signal(Some(Signal::TERM));
+        // The parent may have exited before the call: then init adopted us.
+        if getppid().is_none_or(rustix::process::Pid::is_init) {
+            std::process::exit(0);
+        }
+    }
+}
+
 async fn probe(args: ProbeArgs) {
     assert!(valid_page(&args.page), "--page must be a valid page name");
+    if args.die_with_parent {
+        die_with_parent();
+    }
     let log = Log::create(&args.log);
+    // What the adds can take, plus a minute, unless given.
+    let per_add = args.every_ms.max(1) + args.timeout_ms + args.give_up_secs * 1000;
+    let deadline_secs = args
+        .deadline_secs
+        .unwrap_or(args.count.saturating_mul(per_add) / 1000 + 60);
     log.line(json!({
         "t": "start", "probe": true, "target": args.target, "page": args.page,
         "count": args.count, "every_ms": args.every_ms, "poll_ms": args.poll_ms,
+        "give_up_secs": args.give_up_secs, "leaves": args.leaves, "min_leaf": args.min_leaf,
+        "deadline_secs": deadline_secs,
     }));
+    let deadline = Instant::now() + Duration::from_secs(deadline_secs);
+    let acked = Arc::new(AtomicU64::new(0));
+    let work = probe_adds(&args, &log, acked.clone());
+    tokio::select! {
+        () = work => log.line(json!({"t": "end", "acked": acked.load(Ordering::Relaxed)})),
+        why = stop_signal(deadline, args.stop_on_stdin_eof) => {
+            log.line(json!({"t": "end", "acked": acked.load(Ordering::Relaxed), "stopped": why}));
+        }
+    }
+    log.flush();
+}
+
+async fn probe_adds(args: &ProbeArgs, log: &Log, acked: Arc<AtomicU64>) {
     let timeout = Duration::from_millis(args.timeout_ms);
     let path = args.path.trim_end_matches('/').to_string();
     let read_url = format!("{path}/count/{}", args.page);
@@ -449,10 +655,9 @@ async fn probe(args: ProbeArgs) {
     }
     let base = base.unwrap();
     log.line(json!({"t": "base", "views": base}));
-    let mut acked = 0u64;
     for n in 1..=args.count {
         let started = Instant::now();
-        let key = format!("probe-{n}");
+        let (key, leaf) = probe_key(n, args.leaves, args.min_leaf);
         let start = now();
         let r = request(
             &args.target,
@@ -464,15 +669,13 @@ async fn probe(args: ProbeArgs) {
         .await;
         let ack_ms = (started.elapsed().as_secs_f64() * 1e6).round() / 1e3;
         let (out, status) = outcome(&r);
-        if out != "ack" {
-            log.line(json!({"t": "probe-err", "time": start, "n": n, "outcome": out, "status": status, "ms": ack_ms}));
-        } else {
-            acked += 1;
+        if out == "ack" {
+            let total = acked.fetch_add(1, Ordering::Relaxed) + 1;
             let acked_at = Instant::now();
             let give_up = acked_at + Duration::from_secs(args.give_up_secs);
             let mut seen = None;
             while Instant::now() < give_up {
-                if read().await.is_some_and(|v| v >= base + acked) {
+                if read().await.is_some_and(|v| v >= base + total) {
                     seen = Some(acked_at.elapsed().as_secs_f64());
                     break;
                 }
@@ -480,19 +683,19 @@ async fn probe(args: ProbeArgs) {
             }
             match seen {
                 Some(s) => log.line(json!({
-                    "t": "visible", "time": start, "n": n, "ack_ms": ack_ms,
+                    "t": "visible", "time": start, "n": n, "leaf": leaf, "ack_ms": ack_ms,
                     "visible_s": (s * 1e3).round() / 1e3,
                 })),
-                None => {
-                    log.line(json!({"t": "not-visible", "time": start, "n": n, "ack_ms": ack_ms}))
-                }
+                None => log.line(
+                    json!({"t": "not-visible", "time": start, "n": n, "leaf": leaf, "ack_ms": ack_ms}),
+                ),
             }
+        } else {
+            log.line(json!({"t": "probe-err", "time": start, "n": n, "leaf": leaf, "outcome": out, "status": status, "ms": ack_ms}));
         }
         let wait = Duration::from_millis(args.every_ms).saturating_sub(started.elapsed());
         tokio::time::sleep(wait).await;
     }
-    log.line(json!({"t": "end", "acked": acked}));
-    log.flush();
 }
 
 fn main() {
@@ -563,5 +766,112 @@ mod tests {
         assert!(valid_page("p999"));
         assert!(!valid_page("P1"));
         assert!(!valid_page(""));
+    }
+
+    /// The route lines of the SDK's shape vectors (`route|KEY HEX|N|LEAF`):
+    /// the probe picks leaves as the tree's route does.
+    #[test]
+    fn picks_the_leaf_the_sdk_routes_to() {
+        let path = ["..", "..", "crates", "wasmkeep-sdk", "src", "aggregate"]
+            .iter()
+            .fold(PathBuf::from(env!("CARGO_MANIFEST_DIR")), |p, s| p.join(s))
+            .join("shape-vectors.txt");
+        let vectors = std::fs::read_to_string(&path).unwrap();
+        let mut checked = 0;
+        for line in vectors.lines().filter(|l| l.starts_with("route|")) {
+            let f: Vec<&str> = line.split('|').collect();
+            let key: Vec<u8> = (0..f[1].len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&f[1][i..i + 2], 16).unwrap())
+                .collect();
+            let n: u64 = f[2].parse().unwrap();
+            assert_eq!(leaf_for(&key, n), f[3].parse::<u64>().unwrap(), "{line}");
+            checked += 1;
+        }
+        assert!(checked >= 10, "only {checked} route vectors");
+    }
+
+    #[test]
+    fn a_probe_key_lands_under_a_middle() {
+        assert_eq!(probe_key(3, None, 0), ("probe-3".into(), None));
+        for n in 1..200 {
+            let (key, leaf) = probe_key(n, Some(256), 64);
+            let leaf = leaf.unwrap();
+            assert!((64..256).contains(&leaf), "{key} -> {leaf}");
+            assert_eq!(leaf_for(key.as_bytes(), 256), leaf);
+        }
+    }
+
+    #[test]
+    fn reads_the_phase_and_metrics_urls() {
+        let mut rng = Rng::new("t");
+        assert!(phase_of("0", &mut rng).unwrap().abs() < f64::EPSILON);
+        assert!((phase_of("0.25", &mut rng).unwrap() - 0.25).abs() < f64::EPSILON);
+        assert!(phase_of("1", &mut rng).is_err());
+        assert!((0.0..1.0).contains(&phase_of("random", &mut rng).unwrap()));
+        assert_eq!(
+            split_url("http://n1:9200/metrics"),
+            Some(("http://n1:9200".into(), "/metrics".into()))
+        );
+        assert_eq!(split_url("n1:9200"), None);
+    }
+
+    /// The probe's lines are on disk as they are logged, not at its end
+    /// (a probe killed with its cell left an empty log).
+    #[test]
+    fn every_line_is_on_disk_at_once() {
+        let path = std::env::temp_dir().join(format!(
+            "aggload-test-{}-{}.ndjson",
+            std::process::id(),
+            now().to_bits()
+        ));
+        let log = Log::create(&path);
+        log.line(json!({"t": "visible", "n": 1}));
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            text.ends_with("}\n") && text.contains("\"visible\""),
+            "{text}"
+        );
+        drop(log);
+    }
+
+    #[tokio::test]
+    async fn a_probe_stops_at_its_deadline() {
+        // No node listens there: the probe waits for its base read until
+        // the deadline stops it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let path = std::env::temp_dir().join(format!(
+            "aggload-probe-{}-{}.ndjson",
+            std::process::id(),
+            now().to_bits()
+        ));
+        let cli = Cli::parse_from([
+            "aggload",
+            "probe",
+            "--target",
+            &target,
+            "--page",
+            "probe-test",
+            "--poll-ms",
+            "20",
+            "--deadline-secs",
+            "1",
+            "--log",
+            path.to_str().unwrap(),
+        ]);
+        let Command::Probe(args) = cli.command else {
+            panic!("not probe")
+        };
+        let started = Instant::now();
+        probe(args).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(last["t"], "end");
+        assert_eq!(last["stopped"], "deadline");
     }
 }
