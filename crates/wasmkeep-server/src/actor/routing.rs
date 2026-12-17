@@ -392,7 +392,7 @@ impl ServiceInner {
                 && let Some(cluster) = &self.cluster
             {
                 return match cluster.call(&owner, &target, &waiting, req).await {
-                    Ok(response) => collect_response(response, budget, head).await,
+                    Ok(response) => collect_hop_response(response, budget, head).await,
                     Err(error) => {
                         self.forget_owner(&target);
                         Err(CallError::Failed(error))
@@ -438,7 +438,9 @@ impl ServiceInner {
                         match &self.cluster {
                             Some(cluster) => {
                                 match cluster.call(&owner, &target, &waiting, req).await {
-                                    Ok(response) => collect_response(response, budget, head).await,
+                                    Ok(response) => {
+                                        collect_hop_response(response, budget, head).await
+                                    }
                                     Err(e) => {
                                         self.forget_owner(&target);
                                         Err(CallError::Failed(e))
@@ -469,13 +471,13 @@ impl ServiceInner {
                                     (apart, req) = (false, copy);
                                     continue;
                                 }
-                                collect_response(response, budget, head).await
+                                collect_hop_response(response, budget, head).await
                             }
                             Ok(response) => {
                                 if peer_failed(&response) {
                                     cluster.suspect(&peer);
                                 }
-                                collect_response(response, budget, head).await
+                                collect_hop_response(response, budget, head).await
                             }
                             Err(e) => {
                                 cluster.suspect(&peer);
@@ -551,7 +553,7 @@ impl ServiceInner {
                 {
                     self.remember_owner(target, &node);
                 }
-                Ok(collect_response(response, budget, head).await)
+                Ok(collect_hop_response(response, budget, head).await)
             }
             Hop::Refused | Hop::Unsent | Hop::Apart => {
                 // A refusal because the receiver holds the actor's
@@ -724,6 +726,30 @@ const SDK_HEADERS: [&str; 4] = [
 /// The prefix of every header the host sets or reads itself.
 const WASMKEEP_PREFIX: &str = "x-wasmkeep-";
 
+/// [`collect_response`] for an answer that came over a hop. The host's
+/// `x-wasmkeep-outcome: unknown` on an answer no guest made (no
+/// `x-wasmkeep-node`) reaches the calling guest (ADR 0023): the request may
+/// have run, and an SDK must not send it again. A guest's answer over a hop
+/// always names its node, so a callee cannot pass one on.
+pub(super) async fn collect_hop_response(
+    response: Response<HyperOutgoingBody>,
+    budget: &BodyBudget,
+    head: bool,
+) -> Result<CallResponse, CallError> {
+    let headers = response.headers();
+    let unknown = !headers.contains_key(SERVED_BY)
+        && headers
+            .get(crate::cluster::OUTCOME)
+            .is_some_and(|v| v.as_bytes() == b"unknown");
+    let mut collected = collect_response(response, budget, head).await?;
+    if unknown {
+        collected
+            .headers
+            .push((crate::cluster::OUTCOME.to_owned(), "unknown".to_owned()));
+    }
+    Ok(collected)
+}
+
 /// Reads a call's answer into memory, its bytes taken from `budget`.
 /// `head`: the call was a HEAD, whose answer has no body.
 pub(super) async fn collect_response(
@@ -774,7 +800,8 @@ pub(super) async fn collect_response(
     let body = bytes;
     // The host's range never reaches the calling guest (ADR 0023): not
     // the node that served a hop (`x-wasmkeep-node`), nor any name the
-    // callee set. No SDK reads one from an answer. Nor does the hop's
+    // callee set. The one exception, a hop's unknown outcome, is added
+    // back by `collect_hop_response` (SDKs read it). Nor does the hop's
     // framing: the body is whole here (its `content-length` stays true),
     // and a guest passing the answer on could not set `transfer-encoding`
     // or `connection` itself.
@@ -933,5 +960,75 @@ mod peer_answer_tests {
         assert!(!not_run_by_peer(&late) && peer_failed(&late));
         let ok = answer(StatusCode::OK, &[("x-wasmkeep-node", "b")]);
         assert!(!not_run_by_peer(&ok) && !peer_failed(&ok));
+    }
+
+    fn hop_answer(
+        status: StatusCode,
+        headers: &[(&'static str, &'static str)],
+    ) -> Response<HyperOutgoingBody> {
+        let mut r = text_response(status, "");
+        for (k, v) in headers {
+            r.headers_mut()
+                .insert(*k, hyper::header::HeaderValue::from_static(v));
+        }
+        r
+    }
+
+    fn has_unknown(response: &CallResponse) -> bool {
+        response
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-wasmkeep-outcome" && v == "unknown")
+    }
+
+    /// ADR 0023, amendment of 2026-12-17: a hop's answer the host made to
+    /// say the request may have run (a receiver whose caller's pin lapsed
+    /// while it ran) keeps that outcome for the calling guest, so that an
+    /// SDK does not send it again. A guest's answer, which always names
+    /// its node, never passes one on.
+    #[tokio::test]
+    async fn a_hops_unknown_outcome_reaches_the_caller() {
+        let budget = BodyBudget::one();
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let unknown = &[("x-wasmkeep-outcome", "unknown")];
+        let host = collect_hop_response(hop_answer(unavailable, unknown), &budget, false)
+            .await
+            .unwrap();
+        assert_eq!(host.status, 503);
+        assert!(has_unknown(&host));
+        let guest = collect_hop_response(
+            hop_answer(
+                unavailable,
+                &[("x-wasmkeep-outcome", "unknown"), ("x-wasmkeep-node", "b")],
+            ),
+            &budget,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!has_unknown(&guest));
+        assert!(
+            guest
+                .headers
+                .iter()
+                .all(|(k, _)| !k.starts_with("x-wasmkeep-"))
+        );
+        let ok = collect_hop_response(
+            hop_answer(StatusCode::OK, &[("x-wasmkeep-node", "b")]),
+            &budget,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            ok.headers
+                .iter()
+                .all(|(k, _)| !k.starts_with("x-wasmkeep-"))
+        );
+        // A local callee's answer: whatever it set, dropped.
+        let local = collect_response(hop_answer(unavailable, unknown), &budget, false)
+            .await
+            .unwrap();
+        assert!(!has_unknown(&local));
     }
 }

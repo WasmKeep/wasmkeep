@@ -216,6 +216,15 @@ front's paths (see "The WebSocket hand-off").
     the hop's framing headers, as the body is whole): no SDK reads a name
     of the range from an answer. The front's own outbound HTTP is the
     guest's, as an actor's.
+  - Note (2026-12-17): one host-set name now reaches the calling guest:
+    `x-wasmkeep-outcome: unknown` on an answer that came over a hop
+    without `x-wasmkeep-node`. A receiver sets it on its `503` when the
+    caller's pin lapsed while the request ran: the request may have run.
+    Dropped, the guest saw a plain `503`, and the 0.16 aggregation clients
+    in every SDK took it as "never ran" and sent the add to the next leaf,
+    which counted it twice. A guest's answer over a hop always carries
+    `x-wasmkeep-node`, so a remote callee cannot pass the name on, and a
+    local callee's is still dropped; a forged one could only stop a retry.
 - **Requests to actors from outside**: an unsigned request to
   `/actor/...` (a client's, or one a node forwarded) loses the whole
   range too, but the forwarded mark the host reads to forward a request
