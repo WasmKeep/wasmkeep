@@ -526,30 +526,34 @@ async fn a_silent_client_is_pinged() {
 /// At capacity, socket wakes (opens and messages, which wait up to the wall
 /// time) and requests (which wait 250 ms) want the same slots. Behind one
 /// queue, a storm of socket wakes kept requests waiting behind them until
-/// their 250 ms ran out (#716): requests go first now, and the sockets
-/// still get a slot in four.
+/// their 250 ms ran out (#716): requests go first now. The sockets must
+/// still be served while requests keep the slots busy: they get a slot in
+/// four.
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_are_admitted_through_a_storm_of_socket_wakes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     const SOCKETS: usize = 192;
+    const STREAMS: usize = 8;
     let (addr, _dir, _service) = start_with_limits(2, 256).await;
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let echoed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let echoed = Arc::new(AtomicUsize::new(0));
     let sockets: Vec<_> = (0..SOCKETS)
         .map(|i| {
-            let (stop, echoed) = (std::sync::Arc::clone(&stop), std::sync::Arc::clone(&echoed));
+            let (stop, echoed) = (Arc::clone(&stop), Arc::clone(&echoed));
             tokio::spawn(async move {
                 let Ok((mut ws, _)) =
                     tokio_tungstenite::connect_async(format!("ws://{addr}/actor/t/sock-{i}")).await
                 else {
                     return;
                 };
-                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                while !stop.load(Ordering::SeqCst) {
                     if ws.send(Message::text("wake")).await.is_err() {
                         return;
                     }
                     match tokio::time::timeout(Duration::from_secs(40), ws.next()).await {
                         Ok(Some(Ok(Message::Text(_)))) => {
-                            echoed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            echoed.fetch_add(1, Ordering::SeqCst);
                         }
                         _ => return,
                     }
@@ -557,31 +561,65 @@ async fn requests_are_admitted_through_a_storm_of_socket_wakes() {
             })
         })
         .collect();
-    // The storm is on: most sockets wait for a slot.
+    // The storm is on: most sockets wait for a slot. Then requests to new
+    // names, several at a time, so some always wait for a slot too.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let (mut served, mut refused) = (0_usize, 0_usize);
+    let echoed_before = echoed.load(Ordering::SeqCst);
+    let (served, refused) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let until = tokio::time::Instant::now() + Duration::from_secs(3);
-    let mut i = 0;
-    while tokio::time::Instant::now() < until {
-        let response = post(addr, &format!("/actor/t/cold-{i}/fired")).await;
-        i += 1;
-        if response.starts_with("HTTP/1.1 200") {
-            served += 1;
-        } else {
-            assert!(response.starts_with("HTTP/1.1 503"), "{response}");
-            refused += 1;
-        }
+    let streams: Vec<_> = (0..STREAMS)
+        .map(|t| {
+            let (served, refused) = (Arc::clone(&served), Arc::clone(&refused));
+            tokio::spawn(async move {
+                let mut i = 0;
+                while tokio::time::Instant::now() < until {
+                    let response = post(addr, &format!("/actor/t/cold-{t}-{i}/fired")).await;
+                    i += 1;
+                    if response.starts_with("HTTP/1.1 200") {
+                        served.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+                        refused.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            })
+        })
+        .collect();
+    for stream in streams {
+        stream.await.unwrap();
     }
-    let echoed_during = echoed.load(std::sync::atomic::Ordering::SeqCst);
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let echoes = echoed.load(Ordering::SeqCst) - echoed_before;
+    let running = sockets.iter().filter(|s| !s.is_finished()).count();
+    stop.store(true, Ordering::SeqCst);
     for socket in sockets {
         socket.abort();
     }
-    eprintln!("requests served {served}, refused {refused}; socket echoes {echoed_during}");
-    assert!(
-        refused * 10 <= served + refused,
-        "{refused} of {} requests refused behind the socket wakes",
-        served + refused
+    let (served, refused) = (
+        served.load(Ordering::SeqCst),
+        refused.load(Ordering::SeqCst),
     );
-    assert!(echoed_during > 0, "no socket was served");
+    // The mixed load's figures, for the record.
+    eprintln!(
+        "in 3 s: requests served {served}, refused {refused}; socket echoes {echoes}; \
+         sockets still open {running}/{SOCKETS}"
+    );
+    // Requests take three slots in four while sockets wait too. Without
+    // the classes they waited behind the socket wakes: about 136 served
+    // beside 4,200 echoes (and with one request at a time, most of them
+    // refused).
+    assert!(
+        served >= 40 && served >= echoes && refused * 2 <= served + refused,
+        "{served} requests served ({refused} refused) beside {echoes} socket echoes"
+    );
+    // Sockets get a slot in four while requests wait too (about 750
+    // echoes to 1,850 requests here); with requests strictly first, 3
+    // echoes got through.
+    assert!(
+        echoes * 10 >= served,
+        "{echoes} socket echoes beside {served} requests"
+    );
+    assert!(
+        running * 4 >= SOCKETS * 3,
+        "only {running} of {SOCKETS} sockets still open"
+    );
 }
