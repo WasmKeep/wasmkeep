@@ -49,6 +49,7 @@ read it (as the hint is), or once those SDKs are no longer supported.
 | [`aggregate/batch-vectors.txt`](../../crates/wasmkeep-sdk/src/aggregate/batch-vectors.txt) | adds, then the sealed batch (nodes only) |
 | [`aggregate/apply-vectors.txt`](../../crates/wasmkeep-sdk/src/aggregate/apply-vectors.txt) | a parent's `apply` decision (nodes only) |
 | [`aggregate/flush-vectors.txt`](../../crates/wasmkeep-sdk/src/aggregate/flush-vectors.txt) | a node's alarm (nodes only) |
+| [`aggregate/send-vectors.txt`](../../crates/wasmkeep-sdk/src/aggregate/send-vectors.txt) | a node's apply calls in one alarm (nodes only, from 0.16.1) |
 | [`aggregate/shape-vectors.txt`](../../crates/wasmkeep-sdk/src/aggregate/shape-vectors.txt) | the tree's shape and the leaf `Leaves(n)` picks |
 | [`shard/wire-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/wire-vectors.txt) | a refusal, an answer of the mapped store, an admin call or answer, its body, what a decoder reads from it |
 | [`shard/client-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/client-vectors.txt) | an admin answer and its error; a key request's answer and what the client does; a hint and whether it is followed |

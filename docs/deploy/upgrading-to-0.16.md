@@ -22,6 +22,18 @@ they are; their tables do not change.
 Once the callers are on 0.16, an add whose leaf is busy or full is tried
 once on the next leaf.
 
+**From 0.16.1, aggregation trees always make progress**
+([#728](https://github.com/WasmKeep/wasmkeep/issues/728), ADR 0047's
+[second amendment of 2026-12-17](../adr/0047-aggregation-trees-on-the-directory.md#second-amendment-of-2026-12-17-a-tree-always-makes-progress)).
+A 0.16.1 node seals at most 64 series into a batch and sends one new
+batch per call; the wire does not change. Rebuild the `sum` class first,
+then the `leaf` class (or both together): a 0.16.0 root pays for the
+batches a 0.16.1 leaf repeats in each call, and on TypeScript that can
+pass its CPU budget. Batches a 0.16.0 leaf sealed (up to 1,024 series)
+stay as they are: a tree that had already stopped applying drains with
+the nodes' `--cpu-budget-ms` (node-wide) raised to about 1,000 until it
+has caught up.
+
 ## After a restore: `check`
 
 An app with a sharded map (`kv::Client::on_map`) can now be restored. After

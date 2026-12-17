@@ -522,26 +522,32 @@ async fn typescript_root_apply_by_batch_size() {
     let Some([_, sum, directory]) = typescript_nodes() else {
         return;
     };
+    // Another release's root, to measure it (a path to its sum.wasm).
+    let sum =
+        std::env::var_os("WASMKEEP_AGGREGATE_SUM_WASM").map_or(sum, |p| std::fs::read(p).unwrap());
     let rust = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
     let data = tempfile::tempdir().unwrap();
     let server = start_classes(data.path(), [&rust, &sum, &directory, &rust], 16 << 20).await;
     let mut seq = 0;
-    for n in [1, 16, 32, 39, 64, 70, 100, 143] {
+    // (series a batch, batches held before the new one): the last are
+    // what a 0.16.1 sender's later calls of one alarm carry.
+    let sizes = [1, 16, 32, 39, 64, 70, 100, 143].map(|n| (n, 0));
+    for (n, held) in sizes.into_iter().chain([(64, 1), (64, 2), (64, 3)]) {
         let mut runs = Vec::new();
         for _ in 0..3 {
             seq += 1;
             let before = spent("sum", "fetch");
-            assert_eq!(
-                command(server.addr, &format!("calib/{n}/{seq}")).await,
-                "200"
-            );
+            let cmd = format!("calib/{n}/{seq}/{held}");
+            assert_eq!(command(server.addr, &cmd).await, "200");
             let after = spent("sum", "fetch");
             assert_eq!(after.0 - before.0, 1, "one apply");
             runs.push((after.1 - before.1, (after.2 - before.2) * 1000.0));
         }
         let fuel = runs.iter().map(|r| r.0).min().unwrap();
         let ms = runs.iter().map(|r| r.1).fold(f64::MAX, f64::min);
-        eprintln!("root apply of {n:3} new series: {fuel:>11} fuel, {ms:6.2} ms (least of 3)");
+        eprintln!(
+            "root apply of {n:3} new series after {held} held: {fuel:>11} fuel, {ms:6.2} ms (least of 3)"
+        );
     }
     server.stop().await;
 }

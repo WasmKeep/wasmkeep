@@ -5,6 +5,9 @@
   ([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled)).
   An add pulls a leaf's flush in from 0.16
   ([amendment of 2026-12-17](#amendment-of-2026-12-17-an-add-pulls-the-flush-in)).
+  A tree always makes progress from 0.16.1: a batch holds at most 64
+  series, and a child sends one new batch per call
+  ([second amendment of 2026-12-17](#second-amendment-of-2026-12-17-a-tree-always-makes-progress)).
 - Milestone: `0.11.0`, "Aggregation trees on the shared directory", as a
   preview until the workload of [section 9](#9-the-workload-and-its-targets)
   is run.
@@ -162,7 +165,8 @@ CREATE TABLE totals   (series TEXT PRIMARY KEY, count INTEGER NOT NULL, sum INTE
 transaction inserts `outbox(seq = next_seq, body)`, deletes the rows it
 took and adds one to `next_seq`, and **commits with `exec-durable`**.
 The body is the series in byte order with their two numbers, framed
-with the SDK's `wire` module. A batch holds at most 1,024 series and is
+with the SDK's `wire` module. A batch holds at most 1,024 series (a
+0.16.1 node seals at most 64, [second amendment of 2026-12-17](#second-amendment-of-2026-12-17-a-tree-always-makes-progress)) and is
 never changed once sealed: a batch sent twice is the same bytes.
 
 **A batch is sent only after a durable point of the same event
@@ -274,7 +278,8 @@ has no alarm. An idle tree costs no request.
    the alarm, 1 s doubling to 5 min, ADR 0009).
 2. `UPDATE children SET durable = have ...` (a middle, the root).
 3. The root: one step of its shape, if any is left (section 6).
-4. With a parent and a non-empty outbox: one `apply`. On `200`, delete
+4. With a parent and a non-empty outbox: one `apply` (from 0.16.1, one
+   call per new batch, [second amendment of 2026-12-17](#second-amendment-of-2026-12-17-a-tree-always-makes-progress)). On `200`, delete
    the batches at or below `durable`. On a failure, a `timeout` or a
    `503`, nothing.
 5. Set the next alarm by the rules above: now if a seal left rows
@@ -529,9 +534,10 @@ the same path, as the directory's and the room's are:
 
 | File | A line is | Checks |
 |---|---|---|
-| `batch-vectors.txt` | a list of adds, then the sealed body in hex | merge, saturation, byte order of series, the 1,024 cut, the bytes |
+| `batch-vectors.txt` | a list of adds, then the sealed body in hex | merge, saturation, byte order of series, the cut (64 series from 0.16.1), the bytes |
 | `apply-vectors.txt` | `have`, `durable`, the `seq` list of a request, then the new `have`, which were applied, gaps | skip, apply, gap, the answer |
 | `flush-vectors.txt` | a node's state and the durable point's outcome, then what `on-alarm` does: seal or flush, send or not, deletes, the next alarm | section 4's steps, as a pure function with the clock given |
+| `send-vectors.txt` | an outbox, the parent's `have` and `durable`, the call that fails, then each call's sequences, what is left, the parent's `have` | one new batch per call, oldest first (from 0.16.1) |
 | `shape-vectors.txt` | a leaf count, then the cuts in order, each leaf's address and parent; and `key`, `n`, then the leaf `Leaves(n)` picks | the widest-first cut, names, the fan-in, the route |
 | `wire-vectors.txt` | a message, its body in hex, then what a `v1` decoder reads from it, or `invalid` | the bytes of every request and answer, trailing bytes ignored, short bodies refused (from 0.16) |
 | `client-vectors.txt` | a call's outcome, then the client's error and whether an add tries the next leaf; a route and a point, then the next leaf | the client's errors, its one retry (from 0.16) |
@@ -815,3 +821,120 @@ a minute instead of one every `flush_every`
   question 8 (adds queued behind a flush reaching `callee overloaded`),
   are now exercised.
 - No change to the wire, the vectors or the seal (1,024 series).
+
+## Second amendment of 2026-12-17: a tree always makes progress
+
+In 0.16.0 a tree of TypeScript nodes could stop applying for good
+([#728](https://github.com/WasmKeep/wasmkeep/issues/728)). The root's
+apply cost about 8 ms plus 0.26 ms a series on QuickJS, so its 50 ms
+budget held about 150 new series, while a leaf sealed up to 1,024 into
+one batch. An `apply` carried the whole outbox and was applied all or
+nothing: a trap rolled it back, the child sent the same bytes again, and
+the root trapped again, for ever. A leaf with about 1,000 series pending
+trapped too, because every add loaded and copied all of `pending` and the
+outbox. Nothing was lost: the adds stayed in the leaves. All the changes
+below are the sender's or the node's own; **the wire, its vectors and
+the root's answers do not change**, and a 0.16.1 root still applies what
+a 0.16.0 child sends.
+
+**The seal (section 3).** A batch holds at most **64 series**, the first
+in byte order; the rest stay pending for the next. One `on-alarm` seals
+at most **two** batches, under one durable point (a seal of 256 series
+took close to half the budget on QuickJS). A decoder still accepts 1,024
+series: that bound is the wire's, 64 is what a 0.16.1 node writes. In
+`batch-vectors.txt` the `cut:` lines (the sealer's choice, not the wire)
+now cut at 64.
+
+**The send (section 4, step 4).** A child sends **one new batch per
+`apply` call**, oldest first, at most five calls an alarm, and stops at
+the first call that fails, times out or answers anything but `200`, so a
+later batch never reaches the parent before an earlier one. The first
+call of an alarm carries the oldest batch alone; each next call carries
+the outbox up to the first batch above the `have` the parent last
+answered. The batches before it are repeats the parent skips, and they
+are there on purpose: a parent whose node died between two calls comes
+back at its durable state, without the applies it answered for, and a
+call carrying the new batch alone would be applied over the gap and the
+lost batches skipped as repeats for ever. With them, it applies them
+again, in order. `send-vectors.txt` gives the calls for an outbox and a
+parent's answers.
+
+**The receiver (section 3, step 3).** A batch at or below `have` is
+skipped without being decoded (0.16.0 decoded every batch of a request,
+skipped ones included, up to four times). A batch above it is decoded
+once; a malformed one refuses the request whole, as before. One UTF-8
+decoder serves every string, and the rows an apply writes or deletes go
+in statements of up to 64 rows.
+
+**The confirm wait (section 4).** It starts over at twice `flush_every`
+when an answer confirms a batch (the child deletes one) or the alarm
+sealed a new one; it backs off to 60 s only for an outbox that does not
+change. Under steady adds the outbox always held the newest batch, so the
+wait climbed to 60 s, and the last batch after the adds stopped waited
+that long to be confirmed; now about 4 s. Two lines of
+`flush-vectors.txt` change for this (a confirmed answer: 9 s becomes
+5 s; a seal that fills the outbox no longer sets the alarm to now) and
+one is added.
+
+**A node reads what it uses.** An add reads the rows of its own series
+and counts `pending` only when it adds a new series (the bound of 16,384
+stays exact). A seal reads the first 129 rows in byte order (`ORDER BY
+series LIMIT`). A middle's apply reads the series of the batches it
+applies. A sealed batch's row is written once and never compared again.
+
+**Measured** (QuickJS, `examples/ts-page-views` built with each SDK, the
+same workstation, fuel as Wasmtime counts it, milliseconds as the node's
+event histogram reports them):
+
+| Event | 0.16.0 | 0.16.1 |
+|---|---|---|
+| Root, one batch of 64 new series of about 110 bytes | 185 M fuel, 15.4 ms | 18 M fuel, 2.6 ms |
+| Root, one batch of 143 new series | 410 M fuel, 32.5 ms | 38 M fuel, 4.5 ms |
+| Root, 64 new after 3 batches it holds | (not sent) | 18 M fuel, 2.7 ms |
+| Leaf add, 1,500 series pending | traps on the budget | at most 10 M fuel |
+| Leaf alarm sealing 128 series | (sealed up to 1,024) | about 58 M fuel, 10 ms |
+
+The issue's machine ran the same 0.16.0 applies 1.4 to 1.9 times slower
+(18 ms at 39 series, 45 ms at 143). The tests below hold every event of
+the leaf and the root at or below 100 M fuel.
+
+**What a child moves.** At most four batches of 64 series wait for the
+parent's confirmation, which comes on the parent's alarm, `flush_every`
+after the apply. So a child moves about 256 series per confirmation
+cycle, about 64 to 128 series a second at the default 2 s. A child with
+more distinct hot series than that sends each series less often (its
+sums arrive later); its `pending` holds each series once, whatever its
+rate, up to the 16,384 bound and `full`.
+
+**A tree that has stopped applying.** A trap rolls the parent's event
+back, so the parent cannot count its own failures: the evidence is the
+child's. A child (leaf or middle) logs, at most once a minute, that its
+parent has confirmed none of its batches for 10 flush intervals, or
+that five sends failed in a row, with the batches waiting. It keeps
+these counts in its meta row after the stats (a 0.16.0 reader stops at
+the stats). The `stats` answer does not change: its ten fields are the
+frozen wire. On the node, `wasmkeep_cpu_budget_exceeded_total` and
+`wasmkeep_events_total{class="sum",kind="request",outcome="failed"}`
+rising together are a sum node trapping on its budget.
+
+**Across versions.** The cap is the sender's.
+
+- A 0.16.1 root under 0.16.0 leaves applies their batches of up to
+  1,024 series at about a tenth of 0.16.0's cost a series, so far more
+  fit the budget, but a batch a 0.16.0 node sealed is never cut again
+  (its sequence is what makes the apply exactly once). A tree already
+  stuck drains with `--cpu-budget-ms` raised once, as in 0.16.0.
+- 0.16.1 leaves under a 0.16.0 root: the repeats cost a 0.16.0 root
+  their decoding (64 new series after 3 held: 451 M fuel, 32.6 ms on the
+  workstation, which the issue's machine would not fit). So **rebuild
+  the sum class first**, or both together.
+
+**Tests.** `crates/wasmkeep-server/tests/aggregate.rs` runs the QuickJS
+nodes under the default 50 ms budget:
+`typescript_tree_drains_a_backlog_at_default_budget` (a leaf holds 1,000
+series while its root is unreachable, then every series reaches the
+root, with no trap and no event above 100 M fuel; 0.16.0 never applied
+one), `typescript_leaf_adds_stay_small_with_1500_pending` and
+`typescript_root_applies_a_capped_batch_within_budget`. The model tests
+of both SDKs send through the same loop as the node, and one loses a
+parent's applies between two calls of one alarm.

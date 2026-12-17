@@ -135,24 +135,28 @@ impl Actor for Guest {
             return Ok(());
         }
         if a.class == "leaf" && a.name == "calib.0" {
-            // One apply of one batch of `n` new long series at `seq`, to
-            // measure a root's apply by its size (the fuel tests).
+            // One apply of batches of `n` long series, the last new at
+            // `seq`, after it the `held` before it (repeats when the root
+            // has them): a root's apply by its size (the fuel tests).
             let cmd = get("cmd")?;
-            let Some((n, seq)) = cmd.split_once('-') else {
+            let p: Vec<u64> = cmd.split('-').filter_map(|s| s.parse().ok()).collect();
+            let &[n, seq, held] = p.as_slice() else {
                 return Ok(());
             };
-            let (n, seq): (usize, u64) = (n.parse().map_err(err)?, seq.parse().map_err(err)?);
-            let mut batch = Vec::new();
-            u64bytes(&mut batch, n as u64);
-            for i in 0..n {
-                bytes(&mut batch, long_series(&format!("c{seq:03}"), i).as_bytes());
-                u64bytes(&mut batch, 1);
-                u64bytes(&mut batch, 1);
-            }
+            let first = seq.saturating_sub(held).max(1);
             let mut body = Vec::new();
-            u64bytes(&mut body, 1);
-            u64bytes(&mut body, seq);
-            bytes(&mut body, &batch);
+            u64bytes(&mut body, seq - first + 1);
+            for s in first..=seq {
+                let mut batch = Vec::new();
+                u64bytes(&mut batch, n);
+                for i in 0..n as usize {
+                    bytes(&mut batch, long_series(&format!("c{s:03}"), i).as_bytes());
+                    u64bytes(&mut batch, 1);
+                    u64bytes(&mut batch, 1);
+                }
+                u64bytes(&mut body, s);
+                bytes(&mut body, &batch);
+            }
             let response = actors::call(
                 "sum/calib",
                 &actors::Request {
@@ -435,7 +439,7 @@ fn drive(cmd: &str) -> Result<Option<String>, String> {
         "calib" => {
             let path = if get("progress")? == "0" {
                 put("progress", "1")?;
-                format!("/test/cmd/{}-{}", p[1], p[2])
+                format!("/test/cmd/{}-{}-{}", p[1], p[2], p.get(3).unwrap_or(&"0"))
             } else {
                 "/test/result".into()
             };
