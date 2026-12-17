@@ -138,8 +138,10 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   copy so that their requests run. `admin.cancel()` is accepted only
   before the change's seal.
 - **Status**: `admin.summary()` reads the keeper and the map and asks no
-  shard, so poll it; `admin.sizes()` counts each shard's rows (a scan per
-  shard); `admin.status()` is both, with the source's view of the change.
+  shard, so poll it; `admin.source()` adds the source's view of the change
+  (its step, pages, `delta`), one call to the source; `admin.sizes()`
+  counts each shard's rows (a scan per shard); `admin.status()` is
+  `source()` and the sizes.
 - **Lists** cover each serving range once, but are not a snapshot across
   shards.
 - **TypeScript** has the same store and client: `kv.defineMapped()` for
@@ -399,7 +401,7 @@ views.add(client_ip, [("total", 1)])
 
 The calls, routes and errors are Rust's (`KvError` "closed" after
 `retry_for_ms`, 10 s by default; `shard.Shape`, `Snapshot` and
-`Directory`; `move_boundary`, `summary`, `sizes`, `status`, `cancel`, `repair`), and only a shard's
+`Directory`; `move_boundary`, `summary`, `source`, `sizes`, `status`, `cancel`, `repair`), and only a shard's
 refusal is retried: a failed call is never sent again. An add the leaf
 never ran (its queue full, or `503` without the host's
 `x-wasmkeep-outcome: unknown`) goes to the next leaf once; one that may

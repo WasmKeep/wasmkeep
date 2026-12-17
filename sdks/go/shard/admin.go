@@ -118,10 +118,19 @@ type Summary struct {
 	Map    directory.Map
 }
 
+// SourceSummary is Summary and the source's view of the change in
+// progress.
+type SourceSummary struct {
+	Keeper KeeperStatus
+	Map    directory.Map
+	Source *ShardStatus
+}
+
 // Summary reads the keeper and the directory: two calls, neither to a
 // shard, so it stays cheap to poll while the shards are loaded or one of
-// them is copying a range. Status adds the source's view and every shard's
-// size.
+// them is copying a range. The two are read one after the other, so around
+// a commit they can each be on either side of it. Source adds the source's
+// view, Status that and every shard's size.
 func (a *Admin) Summary() (Summary, error) {
 	if err := a.names.Validate(); err != nil {
 		return Summary{}, err
@@ -135,6 +144,31 @@ func (a *Admin) Summary() (Summary, error) {
 		return Summary{}, err
 	}
 	return Summary{Keeper: k, Map: m}, nil
+}
+
+// Source reads Summary and the source's view of the change in progress:
+// one call more, to the source, which answers between two events of the
+// change (so it can wait for one page). No size is counted.
+func (a *Admin) Source() (SourceSummary, error) {
+	if err := a.names.Validate(); err != nil {
+		return SourceSummary{}, err
+	}
+	k, err := a.keeperStatus()
+	if err != nil {
+		return SourceSummary{}, err
+	}
+	s := SourceSummary{Keeper: k}
+	if k.Current != nil {
+		src, err := a.shardStatus(k.Current.Source)
+		if err != nil {
+			return SourceSummary{}, err
+		}
+		s.Source = &src
+	}
+	if s.Map, err = a.Entries(); err != nil {
+		return SourceSummary{}, err
+	}
+	return s, nil
 }
 
 // Sizes reads the rows and bytes of each shard the map names (in the map's
@@ -174,33 +208,18 @@ func (a *Admin) sizesOf(m directory.Map) ([]ShardSize, error) {
 }
 
 // Status reads the keeper, the source of the change in progress, and each
-// shard the map names (in the map's order): Summary, a call to the source,
-// and Sizes. Every shard is asked, so a poller under load should call
-// Summary.
+// shard the map names (in the map's order): Source and Sizes. Every shard
+// is asked, so a poller under load should call Summary or Source.
 func (a *Admin) Status() (Status, error) {
-	if err := a.names.Validate(); err != nil {
-		return Status{}, err
-	}
-	k, err := a.keeperStatus()
+	src, err := a.Source()
 	if err != nil {
 		return Status{}, err
 	}
-	s := Status{Keeper: k}
-	if k.Current != nil {
-		src, err := a.shardStatus(k.Current.Source)
-		if err != nil {
-			return Status{}, err
-		}
-		s.Source = &src
-	}
-	m, err := a.Entries()
+	shards, err := a.sizesOf(src.Map)
 	if err != nil {
 		return Status{}, err
 	}
-	if s.Shards, err = a.sizesOf(m); err != nil {
-		return Status{}, err
-	}
-	return s, nil
+	return Status{Keeper: src.Keeper, Source: src.Source, Shards: shards}, nil
 }
 
 func isShardError(err error) bool {

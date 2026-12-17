@@ -16,7 +16,10 @@ pub struct Config {
     /// After this long past the end of the walk, `status` says `stalled`.
     pub stall_after_ms: u64,
     /// After this long past the end of the walk, the source cancels by
-    /// itself; 0 is never.
+    /// itself; 0 is never. While the walk runs it counts from the last
+    /// page, and the next page waits up to [`change::PAGE_GAP_FACTOR`]
+    /// times the page's event (at most 5 s): a value at or below about
+    /// four times a page's event cancels every walk.
     pub give_up_after_ms: u64,
     /// A page's bounds: rows and bytes (one larger row travels alone).
     pub page_rows: usize,

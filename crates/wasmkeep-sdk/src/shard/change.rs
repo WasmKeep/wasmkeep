@@ -27,14 +27,16 @@ pub const PAGE_ROWS: usize = 4096;
 pub const PAGE_BYTES: usize = 1 << 20;
 /// Rows the source deletes per alarm once the target has opened.
 pub const CLEAN_ROWS: u64 = 4096;
-/// After a page sent while the moving range still serves (`copying`), the
-/// source waits this many times what the page took before it sends the
-/// next (ADR 0049, section 6): the copy takes at most a quarter of the
+/// After a page of the walk, or a page of `delta` that took every key,
+/// sent while the moving range still serves (`copying`), the source waits
+/// this many times what the page's event took before it sends the next
+/// (ADR 0049, section 6): those pages take at most a quarter of the
 /// source's time, and the requests queued for the ranges it keeps run
-/// between two pages.
+/// between two of them. A `delta` that does not fit one page is sent
+/// without the wait, so that the change can still fence under writes.
 pub const PAGE_GAP_FACTOR: u64 = 3;
-/// The shortest and the longest wait between two pages of `copying`.
-pub const PAGE_GAP_MIN_MS: u64 = 10;
+/// The shortest and the longest wait between two paced pages.
+pub const PAGE_GAP_MIN_MS: u64 = 1;
 pub const PAGE_GAP_MAX_MS: u64 = 5_000;
 /// The cursor of a finished walk; pages of `delta` start and end there.
 pub const WALKED: &[u8] = &[2];
@@ -285,11 +287,14 @@ pub fn retry(row: &ChangeRow, now: u64) -> (u64, u64) {
     };
     (now.saturating_add(backoff), backoff)
 }
-/// The earliest time of the next page after a page of `copying` whose
-/// event began at `started` and sent it by `ended`: [`PAGE_GAP_FACTOR`]
-/// times that, within [`PAGE_GAP_MIN_MS`] and [`PAGE_GAP_MAX_MS`]. The
-/// source keeps it in its row's `retry_at`, so that any earlier wake (the
-/// store's expiry, a request finding no alarm, a restart) waits too.
+/// The earliest time of the next page after a paced page of `copying`
+/// whose event began at `started` and sent it by `ended` (the flush before
+/// the page included): [`PAGE_GAP_FACTOR`] times that, within
+/// [`PAGE_GAP_MIN_MS`] and [`PAGE_GAP_MAX_MS`]. The source keeps it in its
+/// row's `retry_at`, so that an earlier wake of the same instance (the
+/// store's expiry, a request finding no alarm) waits too. A source taken
+/// over usually pages at once: the row saved after a page is in the bucket
+/// only once something flushed it.
 pub fn page_gap(started: u64, ended: u64) -> u64 {
     let spent = ended.saturating_sub(started);
     ended.saturating_add(
@@ -772,8 +777,8 @@ pub(crate) fn drive<E: Env, S: Store>(
             Action::Progress => progress(env, &mut row, now),
             Action::Walk => walk(env, store, config, &mut row, now),
             Action::Delta => {
-                let (rows, absent, keys, _) = page.unwrap_or_default();
-                send_delta(env, &mut row, rows, absent, keys, 0, Vec::new(), now)
+                let (rows, absent, keys, all) = page.unwrap_or_default();
+                send_delta(env, &mut row, rows, absent, keys, 0, Vec::new(), all, now)
             }
             Action::Fence => fence(env, &mut row, now),
             Action::Last => last(env, store, config, &mut row, now),
@@ -800,11 +805,14 @@ enum Next {
     Later(u64),
 }
 /// After a page: in `copying` the next one waits for [`page_gap`], so that
-/// the source serves the ranges it keeps in between. The closed window
-/// (a walk again after a reset, the last page) never waits: its budget
-/// runs. Only the time of the next step changes, never which step it is.
-fn pace(env: &mut impl Env, row: &mut ChangeRow, now: u64) -> Next {
-    if row.step != Step::Copying {
+/// the source serves the ranges it keeps in between, unless `paced` is
+/// false (a `delta` that did not fit one page catches up at once). The
+/// closed window (a walk again after a reset, the last page) never waits:
+/// its budget runs. Nor does a held shard (a repair's move): it serves no
+/// key, so there is nothing to yield to. Only the time of the next step
+/// changes, never which step it is.
+fn pace(env: &mut impl Env, row: &mut ChangeRow, now: u64, paced: bool) -> Next {
+    if !paced || row.step != Step::Copying || super::node::held_in(env) {
         return Next::Yield;
     }
     row.retry_at = page_gap(now, env.now_ms());
@@ -1089,7 +1097,7 @@ fn walk<E: Env, S: Store>(
         row.started = now;
     }
     succeeded(row);
-    let next = pace(env, row, now);
+    let next = pace(env, row, now, true);
     save(env, row)?;
     Ok(next)
 }
@@ -1122,6 +1130,8 @@ fn delta_page(db: &mut dyn Db, store: &impl Store, config: &Config) -> Result<De
     }
     Ok((rows, absent, taken, true))
 }
+/// `all`: the page took every key of `delta` (it is paced; one that did
+/// not catches up at once).
 #[allow(clippy::too_many_arguments, reason = "one page's parts")]
 fn send_delta<E: Env>(
     env: &mut E,
@@ -1131,6 +1141,7 @@ fn send_delta<E: Env>(
     keys: Vec<Vec<u8>>,
     last: u64,
     seal: Vec<u8>,
+    all: bool,
     now: u64,
 ) -> Result<Next, Error> {
     if !flush(env)? {
@@ -1169,7 +1180,7 @@ fn send_delta<E: Env>(
         return sealed(env, row, now);
     }
     succeeded(row);
-    let next = pace(env, row, now);
+    let next = pace(env, row, now, all);
     save(env, row)?;
     Ok(next)
 }
@@ -1205,7 +1216,7 @@ fn last<E: Env, S: Store>(
     } else {
         (0, Vec::new())
     };
-    send_delta(env, row, rows, absent, keys, round, seal, now)
+    send_delta(env, row, rows, absent, keys, round, seal, all, now)
 }
 /// Reopens before the seal, when the budget ran out: one transaction records
 /// the range serving but held, the next round and the step `copying`; the

@@ -194,6 +194,10 @@ export type Route = {
 export interface Config {
     closeBudgetMs: bigint;
     stallAfterMs: bigint;
+    /** After this long past the end of the walk (while it runs, past its last
+     * page) the source cancels; 0 is never. The next page waits up to three
+     * times the page's event (at most 5 s): a value at or below about four
+     * times a page's event cancels every walk. */
     giveUpAfterMs: bigint;
     pageRows: number;
     pageBytes: number;
@@ -296,14 +300,17 @@ export function retry(r: ChangeRow, now: bigint): [
     const b = r.backoff === 0n ? (inside ? 250n : 1000n) : r.backoff * 2n < max ? r.backoff * 2n : max;
     return [sat(now + b), b];
 }
-/** After a page sent while the moving range still serves (`copying`), the
- * source waits this many times what the page took before it sends the next
- * (ADR 0049, section 6): the copy takes at most a quarter of the source's
- * time, and the requests queued for the ranges it keeps run between pages. */
-export const PAGE_GAP_FACTOR = 3n, PAGE_GAP_MIN_MS = 10n, PAGE_GAP_MAX_MS = 5000n;
-/** The earliest time of the next page after a page of `copying` whose event
- * began at `started` and sent it by `ended`, kept in the row's `retryAt` so
- * that any earlier wake waits too. */
+/** After a page of the walk, or a page of `delta` that took every key, sent
+ * while the moving range still serves (`copying`), the source waits this
+ * many times what the page's event took before it sends the next (ADR 0049,
+ * section 6): those pages take at most a quarter of the source's time, and
+ * the requests queued for the ranges it keeps run between two of them. A
+ * `delta` that does not fit one page is sent without the wait. */
+export const PAGE_GAP_FACTOR = 3n, PAGE_GAP_MIN_MS = 1n, PAGE_GAP_MAX_MS = 5000n;
+/** The earliest time of the next page after a paced page of `copying` whose
+ * event began at `started` and sent it by `ended` (the flush before the
+ * page included), kept in the row's `retryAt` so that an earlier wake of the
+ * same instance waits too. */
 export function pageGap(started: bigint, ended: bigint): bigint {
     const spent = ended > started ? ended - started : 0n, gap = spent * PAGE_GAP_FACTOR;
     return sat(ended + (gap < PAGE_GAP_MIN_MS ? PAGE_GAP_MIN_MS : gap > PAGE_GAP_MAX_MS ? PAGE_GAP_MAX_MS : gap));

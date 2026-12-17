@@ -713,14 +713,34 @@ impl Admin {
     /// What the keeper and the directory hold: the change in progress and
     /// the last 64 changes, and the published map. Two calls, neither to a
     /// shard, so it stays cheap to poll while the shards are loaded or one
-    /// of them is copying a range. [`Admin::status`] adds the source's view
-    /// and every shard's size.
+    /// of them is copying a range. The two are read one after the other,
+    /// so around a commit the keeper and the map can each be on either side
+    /// of it. [`Admin::source`] adds the source's view of the change,
+    /// [`Admin::status`] that and every shard's size.
     #[cfg(feature = "actor")]
     pub fn summary(&self) -> Result<Summary, Error> {
         self.names.validate()?;
         Ok(Summary {
             keeper: self.keeper_status()?,
             map: self.entries()?,
+        })
+    }
+    /// [`Admin::summary`] and the source's view of the change in progress
+    /// (its step, closed time, reopenings, `delta`, `stalled`, pages): one
+    /// call more, to the source, which answers between two events of the
+    /// change (so it can wait for one page). No size is counted.
+    #[cfg(feature = "actor")]
+    pub fn source(&self) -> Result<SourceSummary, Error> {
+        self.names.validate()?;
+        let keeper = self.keeper_status()?;
+        let source = match &keeper.current {
+            Some(g) => Some(self.shard_status(&g.source)?),
+            None => None,
+        };
+        Ok(SourceSummary {
+            keeper,
+            map: self.entries()?,
+            source,
         })
     }
     /// The rows and bytes of each shard the map names, in the map's order:
@@ -750,22 +770,16 @@ impl Admin {
     }
     /// The keeper's view (the change in progress, the last 64 changes), the
     /// source's (its step, closed time, reopenings, `delta`, `stalled`), and
-    /// the rows and bytes of each shard the map names: [`Admin::summary`],
-    /// a call to the source, and [`Admin::sizes`]. Every shard is asked, so
-    /// a poller under load should call [`Admin::summary`].
+    /// the rows and bytes of each shard the map names: [`Admin::source`]
+    /// and [`Admin::sizes`]. Every shard is asked, so a poller under load
+    /// should call [`Admin::summary`] or [`Admin::source`].
     #[cfg(feature = "actor")]
     pub fn status(&self) -> Result<Status, Error> {
-        self.names.validate()?;
-        let keeper = self.keeper_status()?;
-        let source = match &keeper.current {
-            Some(g) => Some(self.shard_status(&g.source)?),
-            None => None,
-        };
-        let shards = self.sizes_of(&self.entries()?);
+        let s = self.source()?;
         Ok(Status {
-            keeper,
-            source,
-            shards,
+            keeper: s.keeper,
+            source: s.source,
+            shards: self.sizes_of(&s.map),
         })
     }
     #[cfg(feature = "actor")]
@@ -989,6 +1003,16 @@ pub struct Summary {
     pub keeper: KeeperStatus,
     /// The published map.
     pub map: Map,
+}
+/// What [`Admin::source`] reports.
+#[cfg(feature = "actor")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSummary {
+    pub keeper: KeeperStatus,
+    /// The published map.
+    pub map: Map,
+    /// The source's status of the change in progress.
+    pub source: Option<ShardStatus>,
 }
 /// A shard's size, as [`Admin::sizes`] and [`Admin::status`] report it.
 #[cfg(feature = "actor")]

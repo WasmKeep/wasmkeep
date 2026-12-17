@@ -1216,6 +1216,71 @@ fn a_copying_source_waits_between_pages_and_serves_what_it_keeps() {
     }
 }
 
+/// Section 6, the pace and `delta`: once the walk has ended, writes to the
+/// moving range arrive faster than one page per gap drains them. A `delta`
+/// that does not fit one page is sent without the gap, so it catches up and
+/// the change fences; paced, it would never fit and the change would give
+/// up after copying for nothing.
+#[test]
+fn a_delta_that_does_not_fit_a_page_catches_up_unpaced() {
+    let mut r = Run::new(6, small());
+    let source = split_half(&mut r);
+    let walked = |r: &Run| {
+        r.w.change_row(&source)
+            .is_some_and(|c| c.step == Step::Copying && c.cursor == WALKED && c.have.is_some())
+    };
+    for _ in 0..2_000 {
+        if walked(&r) {
+            break;
+        }
+        let (t, name) = r.w.next_alarm().unwrap();
+        r.w.now.set(r.w.now.get().max(t));
+        r.w.fire(&name);
+    }
+    assert!(walked(&r), "the walk did not end");
+    // Eight fresh keys of the moving range per millisecond (at most 20 per
+    // step), from here on: a page carries three.
+    let (mut last, mut fresh) = (r.w.now.get(), 0u64);
+    let mut fenced = false;
+    for _ in 0..150 {
+        if r.w
+            .change_row(&source)
+            .is_none_or(|c| c.step != Step::Copying)
+        {
+            fenced = true;
+            break;
+        }
+        let (t, name) = r.w.next_alarm().unwrap();
+        let now = r.w.now.get().max(t);
+        r.w.now.set(now);
+        for _ in 0..((now - last) * 8).min(20) {
+            let key = loop {
+                fresh += 1;
+                let k = format!("hot{fresh}").into_bytes();
+                if directory::point(&k) >= HALF {
+                    break k;
+                }
+            };
+            let put = KeyOp::Put {
+                value: b"x".to_vec(),
+                options: PutOptions::default(),
+            };
+            let a = r.w.client(&source, &key, put).unwrap();
+            assert_eq!(a.0, 200, "{}", String::from_utf8_lossy(&a.1));
+        }
+        last = now;
+        r.w.fire(&name);
+    }
+    assert!(
+        fenced,
+        "never fenced: {:?}, delta {:?}",
+        r.w.change_row(&source),
+        r.w.ctx(&source, true)
+            .query("SELECT count(*) FROM wasmkeep_shard_delta", &[])
+    );
+    r.finish("a delta that caught up");
+}
+
 #[test]
 fn setup_shape_is_reached_through_splits() {
     let mut r = Run::new(2, small());

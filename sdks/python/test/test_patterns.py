@@ -302,6 +302,11 @@ class Shard(unittest.TestCase):
         self.assertEqual([c[0] for c in calls], ["kv/users"])
         self.assertEqual(fio.lookups, 1)
         del calls[:]
+        src = admin.source()
+        self.assertIsNotNone(src.source)
+        self.assertEqual(len(src.map.entries), 2)
+        self.assertEqual([c[0] for c in calls], ["kv/users", "kv/users.0"])
+        del calls[:]
         sizes = admin.sizes()
         self.assertEqual([(z.rows, z.bytes) for z in sizes], [(3, 30), (None, None)])
         del calls[:]

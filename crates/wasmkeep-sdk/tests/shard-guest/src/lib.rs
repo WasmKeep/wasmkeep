@@ -687,12 +687,14 @@ fn mono_ms() -> u64 {
     wasmkeep_sdk::wasi::clocks::monotonic_clock::now() / 1_000_000
 }
 /// ADR 0049, section 6: while the source copies a range page by page, the
-/// range it keeps answers. Each page takes [`SLOW_PAGE_MS`] at the target;
-/// at least 90 % of a steady client's writes and reads of the kept range
-/// during the change are answered in under half of that (with the next
-/// page due at once, most wait for one), and the change ends with every
-/// write where the map says. The progress is read with `summary`, which
-/// asks no shard.
+/// range it keeps answers. Each page takes [`SLOW_PAGE_MS`] at the target,
+/// and the copy takes at least eight of them. A steady client's writes and
+/// reads of the kept range during the change wait for a page about once
+/// per page event (at most those nine plus four take half a page or more),
+/// and at least three of them are answered per page event: with the next
+/// page due at once, nearly every request waited for a page. The change ends with every
+/// write where the map says. The progress is read with `source`, which
+/// counts no size.
 fn kept_during_copy() -> Result<(), String> {
     let admin = Admin::new("kv", "kept");
     expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
@@ -720,8 +722,9 @@ fn kept_during_copy() -> Result<(), String> {
         call("kv/kept.1", "POST", &format!("/test/slow/{SLOW_PAGE_MS}"))?.status,
         200,
     )?;
+    let began = mono_ms();
     let op = admin.split(0, HALF).map_err(err)?;
-    let (mut fast, mut total, mut slowest) = (0u64, 0u64, 0u64);
+    let (mut fast, mut total, mut slowest, mut pages) = (0u64, 0u64, 0u64, 0u64);
     for round in 1.. {
         for k in &kept {
             // Writes and reads in turn, one request every 20 ms or so (the
@@ -744,21 +747,32 @@ fn kept_during_copy() -> Result<(), String> {
             slowest = slowest.max(took);
             wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(20_000_000).block();
         }
-        if admin.summary().map_err(err)?.keeper.current.is_none() {
+        let s = admin.source().map_err(err)?;
+        if s.keeper.current.is_none() {
             break;
         }
+        let seen = s.source.and_then(|s| s.change).map_or(0, |c| c.pages);
+        pages = pages.max(seen);
         if round > 300 {
             return Err("the split did not end".into());
         }
     }
+    let took = mono_ms().saturating_sub(began);
     expect(call("kv/kept.1", "POST", "/test/slow/0")?.status, 200)?;
     let summary = admin.summary().map_err(err)?;
     expect(summary.keeper.last_ended, op)?;
     expect(summary.map.entries.len(), 2)?;
-    // At least 8 pages of 8 rows, each held at the target.
-    if total < 10 || fast * 10 < total * 9 {
+    // 64 rows in pages of 8, each held at the target: the copy ran (the
+    // walk's eight pages, then the last one; `pages` is the count the
+    // source showed while copying, 0 if no poll fell in the copy).
+    const PAGE_EVENTS: u64 = 9;
+    if took < 8 * SLOW_PAGE_MS {
+        return Err(format!("the copy took {took} ms ({pages} pages seen)"));
+    }
+    let slow = total - fast;
+    if slow > PAGE_EVENTS + 4 || total < 3 * PAGE_EVENTS {
         return Err(format!(
-            "{fast} of {total} requests to the kept range answered in under {} ms during the copy (slowest {slowest} ms)",
+            "{slow} of {total} requests to the kept range took {} ms or more during a copy of {took} ms ({pages} pages seen, slowest {slowest} ms)",
             SLOW_PAGE_MS / 2
         ));
     }

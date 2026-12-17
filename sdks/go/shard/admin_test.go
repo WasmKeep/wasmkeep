@@ -64,6 +64,14 @@ func TestSummaryAsksNoShardAndStatusIsSummarySourceAndSizes(t *testing.T) {
 		t.Fatalf("summary called %v", *calls)
 	}
 	*calls = nil
+	src, err := a.Source()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.Source == nil || len(src.Map.Entries) != 2 || len(*calls) != 3 || (*calls)[1] != "kv/m.0 status" {
+		t.Fatalf("source %+v called %v", src, *calls)
+	}
+	*calls = nil
 	sizes, err := a.Sizes()
 	if err != nil {
 		t.Fatal(err)

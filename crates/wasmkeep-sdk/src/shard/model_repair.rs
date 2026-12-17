@@ -120,6 +120,8 @@ struct Io<'w> {
     /// The points two shards served after the restore: a repair never adds
     /// one.
     baseline: BTreeSet<u64>,
+    /// Alarms of a held move's source in `copying`, checked unpaced.
+    moved_pages: usize,
 }
 impl Io<'_> {
     fn never_more(&self, context: &str) {
@@ -172,6 +174,16 @@ impl RepairIo for Io<'_> {
         self.w.now.set(self.w.now.get().max(t) + 3);
         self.w.fire(&name);
         self.never_more(&format!("after {name}'s alarm, repairing"));
+        // A held shard serves no key: a move's pages never wait for the
+        // copy's pace (a retry after a failure, with its backoff, may).
+        if let Some(c) = self.w.change_row(&name)
+            && c.kind == Some(Kind::Move)
+            && c.step == Step::Copying
+            && c.backoff == 0
+        {
+            assert_eq!(c.retry_at, 0, "a held move was paced: {c:?}");
+            self.moved_pages += 1;
+        }
         self.waits < 20_000
     }
 }
@@ -184,6 +196,7 @@ fn repair_held(w: &World, _c: &Clients) -> (Report, Vec<String>) {
     let mut io = Io {
         w,
         waits: 0,
+        moved_pages: 0,
         steps: Vec::new(),
         baseline: doubled(w),
     };
@@ -208,6 +221,10 @@ fn repair_held(w: &World, _c: &Clients) -> (Report, Vec<String>) {
     };
     if report.clean() {
         assert!(doubled(w).is_empty(), "clean, yet served by two");
+    }
+    if io.moved_pages > 0 {
+        io.steps
+            .push(format!("held move alarms unpaced: {}", io.moved_pages));
     }
     let after = w.rows();
     let gone: Vec<_> = before.difference(&after).collect();
@@ -400,6 +417,12 @@ fn a_range_the_map_gives_another_moves_there() {
     let st = ShardStatus::decode(&w.deliver(DRIVER, &shard(0), "status", &[]).unwrap().1).unwrap();
     assert!(report.clean(), "{:?} after {steps:?}; {st:?}", report.lines);
     assert!(steps.iter().any(|s| s.starts_with("move 0 ")), "{steps:?}");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.starts_with("held move alarms unpaced")),
+        "{steps:?}"
+    );
     // The rows of the upper half are on shard 1 now, served there.
     let rows1 = w
         .ctx(&shard(1), true)

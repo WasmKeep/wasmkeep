@@ -68,6 +68,8 @@ test('mapped client and admin through HTTP wire: setup, routes, split/merge, CAS
         const summary = admin.summary(), sizes = admin.sizes();
         assert.deepEqual(summary.keeper, admin.status().keeper);
         assert.deepEqual(summary.map, admin.entries());
+        const source = admin.source();
+        assert.deepEqual([source.keeper, source.map, source.source], [summary.keeper, summary.map, undefined]);
         assert.deepEqual(sizes.map(z => z.shard), summary.map.entries.map(e => e.target));
         assert(sizes.every(z => z.rows !== undefined) && sizes.reduce((n, z) => n + z.rows!, 0n) >= 20n);
         assert.deepEqual(admin.status().shards, sizes);
