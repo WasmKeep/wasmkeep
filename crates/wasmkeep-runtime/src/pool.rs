@@ -65,6 +65,9 @@ pub(crate) struct Waiters {
     prompt: BTreeMap<u64, Weak<dyn Member>>,
     patient: BTreeMap<u64, Weak<dyn Member>>,
     /// Slots taken by prompt callers in a row while patient ones waited.
+    /// It may stay above zero after the last patient caller leaves (out of
+    /// time) and before the next prompt one takes a slot: a patient caller
+    /// that comes then may take the next slot a little early. Harmless.
     streak: usize,
 }
 
@@ -104,7 +107,10 @@ impl Waiters {
     /// takes the next; a class with nobody left gives its turn to the
     /// other. Every caller woken computes the same order from the same
     /// queue, so no dispatcher is needed. Looks at `free` callers at most,
-    /// plus those it skips.
+    /// plus those it skips: callers whose set is at its own cap, under
+    /// this queue's lock (a pool's, for every member). Those are bounded by
+    /// the callers waiting, not by `free`; a follow-up may stop at a set
+    /// already seen at its cap.
     pub(crate) fn ahead(
         &self,
         class: WaitClass,

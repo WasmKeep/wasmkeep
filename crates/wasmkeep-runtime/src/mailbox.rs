@@ -43,6 +43,9 @@ type Job<S> = Box<dyn for<'a> FnOnce(Result<&'a mut S, MailboxError>) -> BoxFutu
 /// The step before a drop: asked of the state, awaited before it is dropped.
 type Step<S> = dyn for<'a> Fn(&'a mut S, DropCause) -> BoxFuture<'a, StepOutcome> + Send + Sync;
 
+/// A test hook, run before a waiting admission takes a slot.
+type BeforeTake = dyn Fn(&ActorAddress) + Send + Sync;
+
 /// Why an actor's state is about to be dropped: what the step before the
 /// drop is told (ADR 0034, section 6). It picks its own deadline for an
 /// idle or evicted actor; a stop gives the stop's.
@@ -215,6 +218,9 @@ struct Inner<S> {
     pool: std::sync::OnceLock<Arc<crate::ResidentPool>>,
     /// Tries to queue a job (for tests: a waiter must not spin).
     tries: std::sync::atomic::AtomicUsize,
+    /// Run between the order check and taking a slot (for tests: a slot
+    /// that comes back in between).
+    before_take: std::sync::OnceLock<Box<BeforeTake>>,
 }
 
 impl<S: Send + 'static> Mailboxes<S> {
@@ -293,6 +299,7 @@ impl<S: Send + 'static> Mailboxes<S> {
                 queue: Mutex::new(crate::pool::Waiters::default()),
                 pool: std::sync::OnceLock::new(),
                 tries: std::sync::atomic::AtomicUsize::new(0),
+                before_take: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -382,6 +389,13 @@ impl<S: Send + 'static> Mailboxes<S> {
             queued?;
             answer.await.map_err(|_| MailboxError::Gone(address))?
         }
+    }
+
+    /// Installs, once, a hook run with the registry locked between a
+    /// waiting admission's order check and its taking a slot, for tests.
+    #[doc(hidden)]
+    pub fn before_take(&self, hook: impl Fn(&ActorAddress) + Send + Sync + 'static) {
+        let _ = self.inner.before_take.set(Box::new(hook));
     }
 
     /// How many times a job was offered to the registry, for tests.
@@ -603,8 +617,9 @@ impl<S: Send + 'static> Mailboxes<S> {
     }
 
     /// `ticket`: the caller is a `submit_wait` already counted in
-    /// `waiting`, with this ticket and class (in `queue` once it was
-    /// refused).
+    /// `waiting`, with this ticket and class. Refused a slot, it is in
+    /// `queue` when this returns: put there under the lock that refused
+    /// it, if one did, so no caller behind it ever finds it missing.
     fn enqueue(
         &self,
         address: &ActorAddress,
@@ -646,9 +661,16 @@ impl<S: Send + 'static> Mailboxes<S> {
             let free = self.free();
             // Those ahead that could take one: of this set, or of another
             // member under its own cap.
-            if free > 0 && lock_queue(&self.inner).ahead(class, ticket, free, None) {
-                return Err((MailboxError::Capacity(address.clone()), job));
+            if free > 0 {
+                let mut queue = lock_queue(&self.inner);
+                if queue.ahead(class, ticket, free, None) {
+                    self.queue_in(&mut queue, ticket, class);
+                    return Err((MailboxError::Capacity(address.clone()), job));
+                }
             }
+        }
+        if let Some(hook) = self.inner.before_take.get() {
+            hook(address);
         }
         let pool = self.inner.pool.get().map(|p| {
             let back = Arc::clone(p);
@@ -669,6 +691,9 @@ impl<S: Send + 'static> Mailboxes<S> {
                     < self.inner.config.max_resident
             {
                 drop(actors);
+                if let Some((ticket, class)) = ticket {
+                    self.queue_in(&mut lock_queue(&self.inner), ticket, class);
+                }
                 pool.make_room(Arc::as_ptr(&self.inner).cast::<()>(), usize::from(!counted));
                 return Err((MailboxError::Capacity(address.clone()), job));
             }
@@ -692,18 +717,31 @@ impl<S: Send + 'static> Mailboxes<S> {
             if returning < demand {
                 evict_one(&actors);
             }
+            if let Some((ticket, class)) = ticket {
+                self.queue_in(&mut lock_queue(&self.inner), ticket, class);
+            }
             return Err((MailboxError::Capacity(address.clone()), job));
         };
         // Took a slot. One may have come back between the check above and
         // here (none was free then): the slot is this caller's only if it
         // still has fewer ahead of it than slots free, counting its own;
-        // else it goes back, and its return wakes those ahead. Then the
+        // else it goes back, and its return wakes those ahead. A caller
+        // on its first try enters the queue under the same lock, so the
+        // callers behind it find it there when they are woken. Then the
         // caller leaves the queue and the classes' turn moves on, before
         // anyone woken looks at the queue again.
+        //
+        // In a pool, `free` is the smaller of this set's free slots and the
+        // pool's, as in the check above: with this set at its own cap and
+        // other slots free in the pool, a waiter of another set counts as
+        // ahead though a pool slot is free for it. The caller then gives
+        // back a slot it could have kept: one wake of every waiter, and it
+        // tries again; no slot is lost.
         if let Some((ticket, class)) = ticket {
             let mut queue = lock_queue(&self.inner);
             let set = Arc::as_ptr(&self.inner).cast::<()>();
             if queue.ahead(class, ticket, self.free() + 1, Some(set)) {
+                self.queue_in(&mut queue, ticket, class);
                 drop(queue);
                 drop(actors);
                 drop(residency);
@@ -725,6 +763,12 @@ impl<S: Send + 'static> Mailboxes<S> {
         drop(actors);
         task.spawn();
         sent
+    }
+
+    /// Puts the refused caller with `ticket` in `queue` (again, if it was).
+    fn queue_in(&self, queue: &mut crate::pool::Waiters, ticket: u64, class: WaitClass) {
+        let member: Arc<dyn crate::pool::Member> = Arc::clone(&self.inner) as _;
+        queue.insert(class, ticket, Arc::downgrade(&member));
     }
 
     /// Slots free now: of this set's cap, and in a pool, of the pool's
@@ -1026,17 +1070,11 @@ impl<S: Send + 'static> Waiting<S> {
         }
     }
 
-    /// Refused a slot: queued, so that callers who came later wait behind
-    /// it.
+    /// Refused a slot: queued (by `enqueue`, under the lock that refused
+    /// it), so that callers who came later wait behind it; it leaves the
+    /// queue when this drops.
     fn queue_up(&mut self) {
-        if !self.queued {
-            let member: Arc<dyn crate::pool::Member> = Arc::clone(&self.inner) as _;
-            self.queue()
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(self.class, self.ticket, Arc::downgrade(&member));
-            self.queued = true;
-        }
+        self.queued = true;
     }
 
     fn queue(&self) -> &crate::pool::WaitQueue {

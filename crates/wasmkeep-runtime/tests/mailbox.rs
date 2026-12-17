@@ -1346,6 +1346,73 @@ async fn held_closing(dropped: &std::sync::Mutex<Vec<String>>) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slot_freed_between_the_check_and_the_take_goes_to_the_older_waiter() {
+    // One slot, held by a resource `a` left behind (its residency). `older`
+    // waits for it. Then `newer` arrives: its order check finds no slot
+    // free, and a hook frees the slot right after, before `newer` takes
+    // one. The slot is `older`'s: `newer` gives it back and waits behind
+    // it (#716; before, `newer` kept it).
+    for round in 0..20 {
+        let worker: Arc<std::sync::Mutex<Option<Residency>>> = Arc::default();
+        let detached = Arc::clone(&worker);
+        let mailboxes = Mailboxes::new_with_residency(
+            MailboxConfig {
+                max_resident: 1,
+                ..MailboxConfig::default()
+            },
+            move |address: ActorAddress, residency| {
+                if address.name() == "a" {
+                    *detached.lock().unwrap() = Some(residency);
+                }
+                async { Ok::<_, BoxError>(()) }
+            },
+        );
+        mailboxes
+            .submit(&addr("a"), |_| Box::pin(async {}))
+            .await
+            .unwrap();
+        let admitted: Names = Arc::default();
+        let wait = |name: &'static str| {
+            let admitted = Arc::clone(&admitted);
+            tokio::spawn(
+                mailboxes.submit_wait(&addr(name), Duration::from_secs(5), move |_| {
+                    admitted.lock().unwrap().push(name.to_owned());
+                    Box::pin(async {})
+                }),
+            )
+        };
+        // Refused on its first try (and queued), it has `a` evicted; `a`'s
+        // residency keeps the slot.
+        let older = wait("older");
+        let started = std::time::Instant::now();
+        while mailboxes.resident() != 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "never evicted");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let freed = Arc::clone(&worker);
+        mailboxes.before_take(move |address| {
+            if address.name() == "newer" {
+                drop(freed.lock().unwrap().take());
+            }
+        });
+        let newer = wait("newer");
+        older.await.unwrap().unwrap();
+        newer.await.unwrap().unwrap();
+        assert!(
+            worker.lock().unwrap().is_none(),
+            "round {round}: never freed"
+        );
+        assert_eq!(
+            *admitted.lock().unwrap(),
+            ["older", "newer"],
+            "round {round}: the slot freed before the take went to the newer waiter"
+        );
+        mailboxes.close();
+        assert!(mailboxes.drained(Duration::from_secs(2)).await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_prompt_waiter_goes_ahead_of_patient_waiters_queued_before_it() {
     // One slot, held by `held`, slow to close. Six patient waiters (socket
     // wakes, which may wait up to an event's wall time) queue for it, then
