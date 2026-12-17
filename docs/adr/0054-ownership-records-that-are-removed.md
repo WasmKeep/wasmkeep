@@ -950,9 +950,12 @@ What the build found, and what it changed in the record above.
       nothing, so no acquisition, restore, delete or move of *X* on this
       node runs beside it: *X* is not resident, held, parked or open
       here and has no socket; its record is still absent; its history
-      lists empty; its sidecar is read again (still at or below *F*); and
-      no copy set aside by a restore (`.replaced`, `.replaced.<n>`)
-      is there, since such a copy may hold data the bucket never had.
+      lists empty; the database is the exact copy its sidecar records,
+      still at or below *F* (no WAL pending and the recorded checksum,
+      `wasmkeep_storage::local_is_at`: a file changed since holds writes
+      never uploaded); and no copy set aside by a restore (`.replaced`,
+      `.replaced.<n>`) is there, since such a copy may hold data the
+      bucket never had.
       Then every file of the set goes (`ActorFiles::delete`, the
       database last), and the mailbox is hibernated.
 
@@ -971,6 +974,12 @@ What the build found, and what it changed in the record above.
     again inside it, and the sidecar check rejects a file a newer
     incarnation wrote (above *F*). Another node seeding *X* again
     between the reads leaves this node's file stale, not needed.
+
+    A whole-app restore in place leaves an actor created after the backup
+    with no record and no history. The restore stops the app's nodes,
+    and each removes its whole app folder before it serves the restored
+    app (`AppRef::prepare_local`, `tests/cluster/restore.rs`), so the
+    sweep never meets a file from before the restore.
 
     **Bounded.** A pass every expiry period (10 minutes) on every node
     of a cluster, once the floors hold. It walks the app folder's
@@ -992,7 +1001,8 @@ What the build found, and what it changed in the record above.
     sweep reads what `0.15` writes. A `0.16.1` node beside older ones
     reclaims its own copies; theirs stay as before.
 
-    **Left:** a copy whose sidecar was lost, a copy set aside by a
+    **Left:** a copy whose sidecar was lost, a copy changed since its
+    sidecar (a WAL pending or another checksum), a copy set aside by a
     restore, and an actor whose name is shortened with a hash keep their
     files, as before; an operator may remove them. Files of a class no
     longer deployed are kept too (the job runs in the class's mailbox).

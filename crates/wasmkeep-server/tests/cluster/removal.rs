@@ -1102,6 +1102,8 @@ async fn a_live_actors_stale_copy_on_another_node_is_kept() {
         async || !keeps_files_of(db.path(), "gone"),
     )
     .await;
+    // A few passes more, over `t/live`'s copy too.
+    tokio::time::sleep(PASS * 5).await;
     assert!(
         generation_floor(&store).await > b_generation,
         "the floor never rose above b's copy of t/live"

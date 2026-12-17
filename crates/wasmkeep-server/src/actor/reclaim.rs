@@ -16,26 +16,28 @@
 //! memory, at most [`FILES_PER_PASS`] a pass. A database is a candidate
 //! only if its name can be told back (not shortened with a hash), its
 //! class is served, it is unmodified for `ended_record_age` and the skew
-//! bound, and its sidecar parses with a generation at or below the floor
-//! read for the pass. Then one HEAD of its ownership record: only one
-//! absent goes on, to a job.
+//! bound, its sidecar parses with a generation at or below the floor read
+//! for the pass, and no copy set aside is beside it. Then one HEAD of its
+//! ownership record: only one absent goes on, to a job.
 //!
 //! **The job** ([`ActorState::reclaim_local`]), in the actor's mailbox, so
 //! no acquisition, restore or delete on this node runs beside it; it
 //! acquires nothing. Kept if the actor is resident, held, parked, has a
 //! socket, or its database is open. Otherwise the record is read again
-//! (still absent), the history listed (empty), the sidecar read again (at
-//! or below the floor) and the copies a restore set aside looked for
-//! (none): then every file of the set goes.
+//! (still absent), the history listed (empty), the file checked to be the
+//! exact copy its sidecar records, at or below the floor (no WAL pending,
+//! the checksum: `wasmkeep_storage::local_is_at`), and the copies a
+//! restore set aside looked for (none): then every file of the set goes.
 //!
 //! Why that is safe: a local file is reused only at the exact head of the
 //! bucket's history (`wasmkeep_storage::local_is_at`), and with no record
 //! and no history there is no head; a later incarnation is seeded above
 //! the floor, so never at the old file's generation; and over an empty
 //! history a restore at these floors would set the file aside, never adopt
-//! it. A file without a sidecar (never replicated, or its sidecar lost)
-//! and copies set aside may be data the bucket never had: kept, as a
-//! restore keeps them.
+//! it. A file without a sidecar (never replicated, or its sidecar lost),
+//! one changed since its sidecar (a WAL pending, another checksum: writes
+//! never uploaded) and copies set aside may be data the bucket never had:
+//! kept, as a restore keeps them.
 //!
 //! [ADR 0054]: ../../../../docs/adr/0054-ownership-records-that-are-removed.md
 
@@ -107,14 +109,20 @@ impl ActorState {
     }
 }
 
-/// Removes the set of files of the database at `path` if its sidecar is
-/// at or below `floor` and no copy was set aside: what it removed.
+/// Removes the set of files of the database at `path` if it is an exact
+/// copy of what the bucket once had (its sidecar parses, at or below
+/// `floor`, no WAL pending, the checksum its sidecar records) and no copy
+/// was set aside: what it removed. Anything else may hold writes the
+/// bucket never had, and is kept, as a restore keeps it.
 fn remove_set(path: &std::path::Path, floor: u64) -> Result<Reclaimed, String> {
     use wasmkeep_storage::files::{ActorFiles, DELETE_ORDER, sidecar};
     let files = ActorFiles::new(path);
-    match sidecar::read(&files) {
-        Some(at) if at.generation <= floor => {}
+    let at = match sidecar::read(&files) {
+        Some(at) if at.generation <= floor => at,
         _ => return Ok(Reclaimed::Kept("sidecar")),
+    };
+    if wasmkeep_storage::local_is_at(path, at.generation, at.txid).is_none() {
+        return Ok(Reclaimed::Kept("changed"));
     }
     if !files.copies().map_err(|e| e.to_string())?.is_empty() {
         return Ok(Reclaimed::Kept("copies"));
@@ -262,7 +270,11 @@ fn candidates(
             if !old_enough {
                 continue;
             }
-            if !sidecar::read(&ActorFiles::new(&db)).is_some_and(|at| at.generation <= floor) {
+            let files = ActorFiles::new(&db);
+            // Kept for good by the job: no HEAD, no job.
+            if !sidecar::read(&files).is_some_and(|at| at.generation <= floor)
+                || files.copies().map_or(true, |c| !c.is_empty())
+            {
                 continue;
             }
             found.push(Candidate {
@@ -318,5 +330,99 @@ async fn examine(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, c: &Candidat
     }
     if outcome != Reclaimed::Kept("active") {
         inner.mailboxes.hibernate(&address);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmkeep_storage::files::{ActorFiles, sidecar};
+
+    /// A database of actor `c/a` with one row, closed (no WAL), its
+    /// sidecar at `generation` with its checksum (or `checksum`).
+    fn replicated(dir: &tempfile::TempDir, generation: u64, checksum: Option<u64>) -> ActorFiles {
+        let storage = wasmkeep_storage::Storage::new(
+            wasmkeep_storage::StorageConfig::new(dir.path()),
+            wasmkeep_storage::StateDir {
+                dir: "actors/t".into(),
+                scratch: ".deleting".into(),
+                tenant: "t".into(),
+            },
+        );
+        let path = {
+            let mut db = storage.open("c", "a").unwrap();
+            db.exec("CREATE TABLE t (x)", &[]).unwrap();
+            db.exec("INSERT INTO t VALUES ('kept')", &[]).unwrap();
+            db.path().to_owned()
+        };
+        let files = ActorFiles::new(&path);
+        assert!(!files.with("-wal").exists(), "checkpointed at close");
+        let sum = wasmkeep_storage::wal::WalCapture::start(&path, 4096)
+            .unwrap()
+            .checksum()
+            .value();
+        sidecar::write(
+            &files,
+            sidecar::Sidecar {
+                generation,
+                txid: 7,
+                checksum: checksum.unwrap_or(sum),
+            },
+            false,
+        )
+        .unwrap();
+        files
+    }
+
+    /// Whether any file is left in the database's folder.
+    fn any_file(files: &ActorFiles) -> bool {
+        let dir = files.db().parent().unwrap();
+        std::fs::read_dir(dir).unwrap().next().is_some()
+    }
+
+    #[test]
+    fn an_exact_copy_at_or_below_the_floor_is_removed_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = replicated(&dir, 2, None);
+        assert!(matches!(
+            remove_set(files.db(), 2),
+            Ok(Reclaimed::Removed(n)) if n > 0
+        ));
+        assert!(!any_file(&files), "files left");
+    }
+
+    #[test]
+    fn a_copy_with_writes_the_bucket_never_had_is_kept() {
+        // A WAL left beside it: commits after its sidecar's position.
+        let dir = tempfile::tempdir().unwrap();
+        let files = replicated(&dir, 2, None);
+        std::fs::write(files.with("-wal"), b"not uploaded").unwrap();
+        assert_eq!(remove_set(files.db(), 5), Ok(Reclaimed::Kept("changed")));
+        assert!(files.db().exists() && files.with("-wal").exists());
+        // Changed since its sidecar was written: another checksum.
+        let dir = tempfile::tempdir().unwrap();
+        let files = replicated(&dir, 2, Some(1));
+        assert_eq!(remove_set(files.db(), 5), Ok(Reclaimed::Kept("changed")));
+        assert!(files.db().exists());
+    }
+
+    #[test]
+    fn a_copy_without_a_sidecar_above_the_floor_or_beside_a_copy_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = replicated(&dir, 2, None);
+        std::fs::remove_file(files.with(".replica")).unwrap();
+        assert_eq!(remove_set(files.db(), 5), Ok(Reclaimed::Kept("sidecar")));
+        assert!(files.db().exists());
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = replicated(&dir, 6, None);
+        assert_eq!(remove_set(files.db(), 5), Ok(Reclaimed::Kept("sidecar")));
+        assert!(files.db().exists());
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = replicated(&dir, 2, None);
+        std::fs::write(files.with(".replaced"), b"an older copy").unwrap();
+        assert_eq!(remove_set(files.db(), 5), Ok(Reclaimed::Kept("copies")));
+        assert!(files.db().exists() && files.with(".replaced").exists());
     }
 }
