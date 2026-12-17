@@ -61,7 +61,10 @@ durable write is 0.42 s at p99 (#727). Wasmtime stays 50.0.4.
   names checks its own rows. A 0.16 shard names the target only from its
   own change row, which in practice is the change's last step, so it is
   rarely sent yet; the field is settled so that a later shard can send it
-  more often without a new prefix.
+  more often without a new prefix. Through a node the request header does
+  not reach the shard yet (the host drops it with the rest of its
+  reserved range, #738), so a 0.16.0 shard never names a target outside
+  tests; 0.16.1 lets it through.
 - **A sharded map can be checked after a restore** (ADR 0049, section 9).
   `WASMKEEP_SHARD_HOLD` in the shard class's deployed configuration holds
   the maps it names: their shards answer `503 held` to keys and listings
