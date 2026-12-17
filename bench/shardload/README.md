@@ -13,22 +13,54 @@ every node.
 - `bench/shardcheck.py` lists the store and reads every key through each
   node, and compares them with the logs. `bench/test_shardcheck.py` is its
   unit test.
+- `bench/shardwindow.py` reads the poller's log: each change's steps and its
+  closed window.
+- `bench/metrics_delta.py` compares the nodes' metrics pages read at the
+  start and the end of a run (`--scrape`).
 
 ## The writer
 
 `shardload run --keys N --rate R --duration S` writes keys `PREFIX0` to
-`PREFIX(N-1)` (`--key-prefix`, `key-` by default), one write in flight per
-key and `R` writes a second over all keys, for `S` seconds. Write `n` of a
-key carries the value `GEN-KEY-n` (`--gen`, `g0` by default), so every value
-is unique and a key's values are ordered. Key `i` goes through the app actor
-`writer(i % A)` (`--actors A`, `--actor-prefix`), starts on target `i` and
-moves to the next target with each write.
+`PREFIX(N-1)` (`--key-prefix`, `key-` by default), one operation in flight
+per key and `R` operations a second over all keys, for `S` seconds. Write
+`n` of a key carries the value `GEN-KEY-n` (`--gen`, `g0` by default),
+padded with `.` to `--value-bytes` bytes, so every value is unique and a
+key's values are ordered. With `--reads`, every second operation of a key
+is a `GET` of it instead (logged `read`, never retried), so half the
+operations are reads. Key `i` goes through the app actor `writer(i % A)`
+(`--actors A`, `--actor-prefix`), starts on target `i` and moves to the next
+target with each operation.
 
-A failed attempt (connection error, timeout, `5xx`) is sent again with the
-**same value**, to the next target, after `--retry-ms`, until it is
-acknowledged or `--give-up-secs` have passed. Any other answer is not
+An app actor runs one request at a time, so with few of them one slow write
+holds every later request of the keys behind it, and the run measures the
+generator's queue rather than the store. `--actors-per-rate X` sets
+`A = ceil(X * R)`; 4 to 8 keeps each actor's queue short at the knee.
+
+Keys start `1/R` seconds apart, so one generator spreads its operations over
+the interval. Several generators at the same rate would still send
+together: give generator `g` of `G` the phase `--phase g/G` (a fraction of
+`1/R`), or `--phase random`.
+
+A failed attempt (connection error, `5xx`, no answer) is sent again with the
+**same value**, to the next target, until it is acknowledged, `--max-attempts`
+(12) have failed or `--give-up-secs` (120) have passed. The wait before a
+retry doubles from `--retry-ms` (250) up to `--retry-max-ms` (8000), each
+drawn between half and all of it, so writers refused together do not come
+back together. An attempt not answered within `--timeout-ms` is logged
+`timeout` and **then waited for** (up to the give-up time): no other attempt
+of that write starts while the first may still be applied, and its late
+answer counts (`"late": true` on the `ack`). Any other answer is not
 retried. Give each generator writing the same store its own `--gen` **and**
 its own `--key-prefix`: the checker orders a key's writes by their number.
+
+The generator raises its open-file limit to the hard limit (one connection
+per request in flight; the `start` line says what it got). `--scrape URL`
+(repeatable: each node's `http://HOST:9200/metrics`) reads the page at the
+start and at the end of the run into `LOG.start-I.prom` and
+`LOG.end-I.prom`, beside the log; `python3 bench/metrics_delta.py --log LOG`
+then gives what each node counted during the run: a direct durable write's
+time (`wasmkeep_durable_write_seconds`), the mailbox wait by class, events by
+class and outcome, and bucket requests.
 
 The log (`--log`, which must not exist) has one JSON object per line, times
 in Unix seconds:
@@ -37,20 +69,28 @@ in Unix seconds:
 | --- | --- |
 | `start` | the settings |
 | `sent` | `key`, `n`, `value`: a write's first attempt |
-| `ack` | `key`, `n`, `value`, `version` (the PUT's answer), `target`, `attempts` |
-| `err` | `key`, `n`, `value`, `target`, `reason`: `http-503`, `connect:…`, `timeout`, `refused-STATUS` (not retried) or `gave-up` (the write ends unacknowledged) |
-| `end` | counts: `sent`, `acked`, `errors`, `gave_up`, `refused` |
+| `ack` | `key`, `n`, `value`, `version` (the PUT's answer), `target`, `attempts`, `ms` (since `sent`), `late` (the answer of an attempt logged `timeout`), `shard` and `map` (below) |
+| `err` | `key`, `n`, `value`, `target`, `ms`, `reason`: `http-503`, `connect:…`, `timeout`, `late-…` (the attempt waited for after its timeout failed), `refused-STATUS` (not retried) or `gave-up` (the write ends unacknowledged) |
+| `read` | `key`, `status` (or why there was none), `ms`, `target`, `shard`, `map` |
+| `scrape` | `at` (`start`, `end`), `url`, `file` (or `reason`) |
+| `end` | counts: `sent`, `acked`, `late`, `errors`, `timeouts`, `gave_up`, `refused`, `reads`, `read_ok` |
+
+`shard` and `map` are the answer's `x-shard` and `x-shard-map` headers: the
+shard that answered and the map version it answered under, when the app
+sends them. The checker fails when two shards answered one key under one
+map version.
 
 ## The poller
 
 `shardload status --target … --out FILE` asks `GET PATH/status/admin/status`
 every `--interval-ms` (200 by default), going on to the next target when one
 does not answer, and writes a line each time the answer changes, plus one
-for each failed poll:
+for each failed poll. When no node answers a poll, the wait before the next
+doubles, up to 5 s, so the poller does not add to the load of slow nodes:
 
 | `t` | Fields |
 | --- | --- |
-| `status` | `raw`, `step` (the source's step; `unknown` once the source has finished and before the keeper has ended the change; `idle`), `op`, `source`, `shard` (the target), `last_ended`, `target` (the node asked) |
+| `status` | `raw`, `step` (the source's step; `unknown` once the source has finished and before the keeper has ended the change; `idle`), `op`, `source`, `shard` (the target), `last_ended`, `target` (the node asked), and any other `NAME=VALUE` of the answer (`pages`, `closed_ms`, `reopenings`, `delta`) |
 | `poll-err` | `target`, `reason` |
 
 The token is read from `--token-file` (the example's env file, or the token
@@ -75,7 +115,9 @@ logs name. It fails when a node lists a key twice, lists a key never sent
 or leaves out an acknowledged one; when two nodes' listings or two nodes'
 values differ; when an acknowledged key reads `404`, cannot be read, or
 holds a value never sent for it or older than its last acknowledged write;
-and when a key's acknowledged versions do not grow. A key never
+when a key's acknowledged versions do not grow; and when two shards
+answered one key under one map version (the `shard` and `map` fields; the
+report's `two_shards_checked` is false when no line had them). A key never
 acknowledged may be absent or hold any value sent for it. Reads failing
 with a `5xx` or no answer are retried for `--give-up` seconds.
 
@@ -87,6 +129,21 @@ with the reasons of those attempts. Its `reasons` say what it measured:
 refusals of a closed range (`http-503`) are the closed window as the
 writers saw it; connection errors and timeouts are a node down. `--json FILE` writes the whole
 report. Exit status 0 when it passes, 1 when it fails, 2 when it cannot run.
+
+## The closed window
+
+```sh
+python3 bench/shardwindow.py --status status.ndjson --interval-ms 200
+```
+
+prints, for each change in the poller's log, its steps (when each was first
+seen and how long until the next) and its closed window: from the first
+poll showing the source `closed`, `sealed` or `committed` (its range refused
+`503 closed`) to the first poll showing a later step or `idle`, each end
+known to one poll interval. The source's own `closed_ms` and `reopenings`
+are reported when the status answer carries them. Poll at 200 ms only a
+status call that asks no shard: a poller of a call that reads every shard
+times out under load.
 
 ## A dry run on one node
 

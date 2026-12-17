@@ -18,7 +18,14 @@ target. It fails when:
     last acknowledged one (stale: an acknowledged write lost);
   * a key reads differently through two nodes;
   * a key's acknowledged versions do not grow with its writes (ADR 0049,
-    section 8: a version is never reused across a move).
+    section 8: a version is never reused across a move);
+  * two shards answered for one key under one map version (two_shards):
+    read from the `shard` and `map` fields shardload logs on `ack` and
+    `read` lines when the app names, in its `x-shard` and `x-shard-map`
+    headers, the shard that answered and the map version it answered
+    under. Lines without them are not judged; the report's
+    `shard_answers` says how many were, so a check that saw none says so
+    (`two_shards_checked` false) instead of passing silently.
 
 A key never acknowledged may be absent or hold any value sent for it. Each
 key must be written by one generator (`--gen`); writes of a key are ordered
@@ -50,6 +57,7 @@ MUST_BE_ZERO = (
     "differ",
     "version_regressions",
     "two_generators",
+    "two_shards",
 )
 
 
@@ -101,10 +109,35 @@ def read_logs(paths):
     return keys, prefixes
 
 
-def judge(keys, listings, values):
+def read_shard_answers(paths):
+    """Returns {(key, map version): {shard: count}} from the `ack` and
+    `read` lines that carry both `shard` and `map`."""
+    answers = {}
+    for path in paths:
+        with open(path, encoding="utf-8") as handle:
+            for number, line in enumerate(handle, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError as error:
+                    raise Bad(f"{path}:{number}: not JSON: {error}") from None
+                if event.get("t") not in ("ack", "read"):
+                    continue
+                shard, version = event.get("shard"), event.get("map")
+                if shard is None or version is None:
+                    continue
+                by = answers.setdefault((event["key"], version), {})
+                by[shard] = by.get(shard, 0) + 1
+    return answers
+
+
+def judge(keys, listings, values, shard_answers=None):
     """Judges what the nodes answered. `listings` maps a target to its list
     of keys (in the order listed); `values` maps a target to {key: (status,
-    body)}, status None when the key could not be read. Returns the report."""
+    body)}, status None when the key could not be read; `shard_answers` is
+    `read_shard_answers`'s. Returns the report."""
     counts = {name: 0 for name in MUST_BE_ZERO}
     counts.update(acked_keys=0, unacked_keys=0, unacked_present=0, writes=0, acked=0)
     problems = []
@@ -113,6 +146,12 @@ def judge(keys, listings, values):
         counts[kind] += 1
         if len(problems) < 200:
             problems.append(f"{kind}: {text}")
+
+    shard_answers = shard_answers or {}
+    counts["shard_answers"] = sum(sum(by.values()) for by in shard_answers.values())
+    for (key, version), by in sorted(shard_answers.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        if len(by) > 1:
+            bad("two_shards", f"{key} under map {version} answered by {sorted(by.items())}")
 
     acked = {}
     for key, record in sorted(keys.items()):
@@ -205,6 +244,7 @@ def judge(keys, listings, values):
     ok = all(counts[name] == 0 for name in MUST_BE_ZERO)
     return {
         "ok": ok,
+        "two_shards_checked": counts["shard_answers"] > 0,
         "counts": counts,
         "longest_refusal": longest,
         "targets": sorted(values),
@@ -266,6 +306,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         keys, prefixes = read_logs(args.log)
+        shard_answers = read_shard_answers(args.log)
         prefix = args.prefix
         if prefix is None:
             if len(prefixes) != 1:
@@ -285,13 +326,14 @@ def main(argv=None):
     except Bad as error:
         print(f"shardcheck: {error}", file=sys.stderr)
         return 2
-    report = judge(keys, listings, values)
+    report = judge(keys, listings, values, shard_answers)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2)
     for problem in report["problems"]:
         print(problem)
-    print(json.dumps({k: report[k] for k in ("ok", "counts", "longest_refusal")}))
+    print(json.dumps({k: report[k] for k in
+                      ("ok", "two_shards_checked", "counts", "longest_refusal")}))
     return 0 if report["ok"] else 1
 
 

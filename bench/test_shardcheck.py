@@ -140,6 +140,61 @@ class ShardCheck(unittest.TestCase):
                                       "n": 3, "value": "g1-key-0-3"})]
         self.assertEqual(judge(log)["counts"]["two_generators"], 1)
 
+    def test_two_shards_answering_one_key_under_one_map_fail(self):
+        log = list(GOOD_LOG)
+        log[2] = line("ack", 1.1, "key-0", 1, version=1, shard="users.0", map=3)
+        log[6] = line("ack", 3.0, "key-0", 2, version=2, shard="users.1", map=3)
+        keys, _ = keys_of(log)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "run.ndjson")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(log) + "\n")
+                # A read through yet another shard, under the same map.
+                handle.write(json.dumps({"t": "read", "time": 3.5, "key": "key-0",
+                                         "status": "200", "shard": "users.2",
+                                         "map": 3}) + "\n")
+            shards = shardcheck.read_shard_answers([path])
+        self.assertEqual(shards[("key-0", 3)], {"users.0": 1, "users.1": 1, "users.2": 1})
+        report = shardcheck.judge(keys, {n: list(GOOD_LISTING) for n in NODES},
+                                  answers(GOOD_VALUES), shards)
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["two_shards_checked"])
+        self.assertEqual(report["counts"]["two_shards"], 1)
+        self.assertEqual(report["counts"]["shard_answers"], 3)
+
+    def test_a_key_moving_between_map_versions_passes(self):
+        log = list(GOOD_LOG)
+        log[2] = line("ack", 1.1, "key-0", 1, version=1, shard="users.0", map=3)
+        log[6] = line("ack", 3.0, "key-0", 2, version=2, shard="users.1", map=4)
+        keys, _ = keys_of(log)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "run.ndjson")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(log) + "\n")
+            shards = shardcheck.read_shard_answers([path])
+        report = shardcheck.judge(keys, {n: list(GOOD_LISTING) for n in NODES},
+                                  answers(GOOD_VALUES), shards)
+        self.assertTrue(report["ok"], report["problems"])
+        self.assertTrue(report["two_shards_checked"])
+
+    def test_without_shard_fields_the_check_says_it_did_not_run(self):
+        report = judge()
+        self.assertTrue(report["ok"])
+        self.assertFalse(report["two_shards_checked"])
+        self.assertEqual(report["counts"]["shard_answers"], 0)
+
+    def test_new_fields_and_read_lines_are_read(self):
+        log = GOOD_LOG + [
+            json.dumps({"t": "read", "time": 4.0, "key": "key-9", "status": "404",
+                        "ms": 3.2, "target": "http://a"}),
+            json.dumps({"t": "scrape", "time": 4.1, "at": "end", "url": "http://a/metrics",
+                        "file": "x.prom"}),
+        ]
+        log[6] = line("ack", 3.0, "key-0", 2, version=2, ms=2000.0, late=True)
+        keys, _ = keys_of(log)
+        self.assertNotIn("key-9", keys)
+        self.assertTrue(judge(log)["ok"])
+
     def test_an_ack_never_sent_is_refused(self):
         with self.assertRaises(shardcheck.Bad):
             keys_of([START, line("ack", 1.0, "key-0", 1, version=1)])

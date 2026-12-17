@@ -91,7 +91,7 @@ REVIEWED_PATHS = {
     # The sharded key-value example's routes, in shardload's own tests.
     "bench/shardload/src/main.rs": {
         "/actor/app/", "/actor/app/w0/kv/k1", "/admin/status",
-        "/actor/app/status/admin/status",
+        "/actor/app/status/admin/status", "/metrics",
     },
     # The page-views front's routes, in aggload and its checker's test.
     "bench/aggload/src/main.rs": {"/paid", "/count/{page}", "/hit/", "/hit/{page}"},
