@@ -419,7 +419,9 @@ fn drive(cmd: &str) -> Result<Option<String>, String> {
             let n: usize = p[2].parse().map_err(err)?;
             let names: Vec<String> = (0..n).map(|j| long_series("s", j)).collect();
             let (mut present, mut counted) = (0u64, 0u64);
-            for chunk in names.chunks(1024) {
+            // A read of 100 names at a time: one of 1,024 long names costs a
+            // QuickJS root several times an apply of 64.
+            for chunk in names.chunks(100) {
                 let asked: Vec<&str> = chunk.iter().map(String::as_str).collect();
                 for t in c.read(&asked).map_err(err)?.into_iter().flatten() {
                     present += 1;

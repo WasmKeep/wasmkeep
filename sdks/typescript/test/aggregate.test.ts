@@ -9,13 +9,14 @@ import * as alarmStub from "./room-alarms-stub";
 import {
     newState, cloneState, merge, seal, add, apply, confirmChildren, acknowledge, flushPlan, nextAlarm, armAt, split, encodeBatch, decodeBatch, encodeApply, decodeApply,
     decodeAck, parseRole, parentOf, accepts, leafFor, makeConfig, AggregateError, MAX_SERIES, decodeAdd, decodeSetup, decodeRead, decodeList, decodeReadReply, decodeListReply,
-    outcome, encodeStats, decodeStats, putTotal, signedBits, type Ack, type State, type Total, type Durable,
+    outcome, encodeStats, decodeStats, putTotal, signedBits, sortedKeys, SEAL_SIZE, SEALS_PER_ALARM, BATCH_SIZE, OUTBOX_SIZE, sealAll, sendBatches, encodeMeta, decodeMeta, stalled, newProgress,
+    type Ack, type State, type Total, type Durable,
 } from "../src/aggregate-state";
 import { create, change, point, type Map as DirMap } from "../src/directory-state";
 import { define, alarm as runAlarm } from "../src/aggregate";
 import * as aggregate from "../src/aggregate";
 import { define as defineDirectory } from "../src/directory";
-import { Writer, hex, toBytes } from "../src/wire";
+import { Writer, hex, toBytes, compareBytes } from "../src/wire";
 import type { ActorDefinition, ActorRequest } from "../src/index";
 
 const vectors = (name: string) => readFileSync(`../../crates/wasmkeep-sdk/src/aggregate/${name}`, "utf8").split("\n").filter(l => l !== "" && !l.startsWith("#"));
@@ -25,9 +26,9 @@ const batch = (count: bigint) => encodeBatch(new Map([["total", { count, sum: co
 const config = makeConfig();
 const NONE = "18446744073709551615";
 
-test("batch vectors: merge, saturation, byte order, the 1,024 cut, the bytes", () => {
+test("batch vectors: merge, saturation, byte order, the 64 cut, the bytes", () => {
     const lines = vectors("batch-vectors.txt");
-    assert.equal(lines.length, 5);
+    assert.equal(lines.length, 7);
     for (const line of lines) {
         const p = line.split("|"), s = newState();
         if (p[0].startsWith("cut:"))
@@ -48,6 +49,36 @@ test("batch vectors: merge, saturation, byte order, the 1,024 cut, the bytes", (
         assert.equal(s.stats.saturations, BigInt(p[3]));
         assert.equal(hex(encodeBatch(decodeBatch(body))), hex(body));
     }
+    // The cut is the sender's: a decoder still takes the 1,024 series a
+    // 0.16.0 node seals, and no more.
+    const rows = (n: number) => new Map(Array.from({ length: n }, (_, i) => [`s${String(i).padStart(4, "0")}`, { count: 1n, sum: 1n }] as const));
+    assert.equal(SEAL_SIZE, 64);
+    // The seal orders series by their UTF-8 bytes without encoding them:
+    // the basic plane above the surrogates, and the planes above it.
+    const names = ["a", "b", "ab", "é", "߿", "ࠀ", "퟿", "", "￿", "\u{10000}", "\u{1f600}", "\u{10ffff}", "z\u{1f600}", "z￿"];
+    const byBytes = [...names].sort((x, y) => compareBytes(toBytes(x), toBytes(y)));
+    assert.deepEqual(sortedKeys(new Map(names.map(n => [n, 0]))), byBytes);
+    assert.equal(decodeBatch(encodeBatch(rows(BATCH_SIZE))).size, BATCH_SIZE);
+    assert.throws(() => decodeBatch(encodeBatch(rows(BATCH_SIZE + 1))), AggregateError);
+});
+
+test("send vectors: one new batch per call, oldest first, stop at a failure", () => {
+    const lines = vectors("send-vectors.txt");
+    assert.equal(lines.length, 8);
+    for (const line of lines) {
+        const p = line.split("|"), [have, durable] = nums(p[1]), fails = Number(p[2]);
+        const s = newState(), parent = newState();
+        for (const seq of nums(p[0]))
+            s.outbox.set(seq, batch(1n));
+        parent.children.set("child", { have, durable });
+        let n = 0;
+        const { calls, failed } = sendBatches(s, batches => (++n === fails ? undefined : apply(parent, "child", batches, true)));
+        assert.equal(failed, fails > 0, line);
+        assert.equal(calls.map(c => c.join(",")).join(";") || "-", p[3], line);
+        assert.equal([...s.outbox.keys()].join(",") || "-", p[4], line);
+        assert.equal(parent.children.get("child")!.have, BigInt(p[5]), line);
+        assert.equal(parent.stats.gaps, 0n, line);
+    }
 });
 
 test("apply vectors: skip, apply, gap, the answer", () => {
@@ -64,7 +95,7 @@ test("apply vectors: skip, apply, gap, the answer", () => {
 
 test("flush vectors: the durable point, the send, the deletes, the next alarm", () => {
     const lines = vectors("flush-vectors.txt");
-    assert.equal(lines.length, 15);
+    assert.equal(lines.length, 16);
     for (const line of lines) {
         const p = line.split("|"), a = nums(p[0]), s = newState();
         for (let i = 0n; i < a[0]; i++)
@@ -84,8 +115,9 @@ test("flush vectors: the durable point, the send, the deletes, the next alarm", 
         // COMMIT and replication are independent: exec-durable may commit
         // locally and then report uploading.
         const durableSnapshot = cloneState(s);
+        let sealedNow = 0;
         if (plan.seal && p[4] === "1")
-            seal(s);
+            sealedNow = sealAll(s);
         const committed = cloneState(s);
         let deleted = 0, next: number | undefined;
         if (outcome === "ready") {
@@ -100,21 +132,22 @@ test("flush vectors: the durable point, the send, the deletes, the next alarm", 
         else
             next = plan.retry;
         if (outcome !== "ready" && p[4] === "1" && plan.seal) {
-            assert.equal(s.nextSeq, a[1] + 2n, line);
+            assert.equal(s.nextSeq, a[1] + 1n + BigInt(sealedNow), line);
+            assert.equal(sealedNow, Math.min(Math.ceil(Number(a[0]) / SEAL_SIZE), OUTBOX_SIZE - Number(a[1]), SEALS_PER_ALARM), line);
             assert.equal(s.outbox.has(a[1] + 1n), true);
             assert.equal(plan.send, false);
             // A retry can seal another batch, never rewrite one or reuse its sequence.
             const retry = flushPlan(s, parent, "uploading", 1050);
             assert.equal(retry.send, false);
             if (retry.seal)
-                seal(s);
+                sealAll(s);
             for (const [seq, body] of committed.outbox)
                 assert.equal(hex(s.outbox.get(seq)!), hex(body));
             if (committed.pending.size === 0)
                 assert.equal(s.nextSeq, committed.nextSeq);
             // Losing the locally committed seal is safe: nothing was sent.
             const restored = cloneState(durableSnapshot);
-            seal(restored);
+            sealAll(restored);
             assert.equal(restored.nextSeq, committed.nextSeq);
             assert.deepEqual([...restored.outbox.keys()], [...committed.outbox.keys()]);
             assert.equal(flushPlan(restored, parent, "ready", 1100).send, true);
@@ -165,6 +198,23 @@ test("bounds, refusals that change nothing, roles and malformed wire", () => {
     for (let i = 0; i < 4; i++)
         assert.equal(seal(s), true);
     assert.equal(seal(s), false);
+    // A node loads only the series an add or an apply touches: `others`
+    // counts the rest, and the bound stays exact.
+    const part = newState();
+    assert.throws(() => add(part, [["new", 1n]], MAX_SERIES), e => e instanceof AggregateError && e.kind === "full");
+    assert.deepEqual(part, newState());
+    add(part, [["new", 1n], ["new", 2n]], MAX_SERIES - 1);
+    add(part, [["new", 1n]], MAX_SERIES - 1);
+    assert.deepEqual(part.pending.get("new"), { count: 3n, sum: 4n });
+    assert.throws(() => apply(newState(), "child", new Map([[1n, batch(1n)]]), false, MAX_SERIES), e => e instanceof AggregateError && e.kind === "full");
+    apply(newState(), "child", new Map([[1n, batch(1n)]]), false, MAX_SERIES - 1);
+    // A batch the node holds is skipped without being decoded; one it does
+    // not is decoded, and refused if malformed.
+    const held = newState();
+    apply(held, "child", new Map([[1n, batch(1n)]]), true);
+    apply(held, "child", new Map([[1n, new Uint8Array([1])], [2n, batch(1n)]]), true);
+    assert.equal(held.totals.get("total")!.count, 2n);
+    assert.throws(() => apply(held, "child", new Map([[3n, new Uint8Array([1])]]), true));
     for (const name of ["", "a\n", "a".repeat(129)])
         assert.throws(() => add(newState(), [[name, 1n]]));
     assert.throws(() => add(newState(), [["a", 1n << 63n]]));
@@ -208,6 +258,57 @@ test("the confirm wait doubles to 60 s and a failed send resets it", () => {
     assert.equal(s.outbox.size, 1);
     acknowledge(s, { have: 1n, durable: 1n });
     assert.equal(nextAlarm(s, config, 10, false, false), undefined);
+    // An answer that confirms a batch starts the wait over (#728): under
+    // steady adds the outbox is never empty, and the wait climbed to 60 s.
+    s.outbox.set(2n, batch(1n)).set(3n, batch(1n));
+    for (const wait of [4000, 8000, 16000])
+        assert.equal(nextAlarm(s, config, 10, false, false), 10 + wait);
+    acknowledge(s, { have: 3n, durable: 1n });
+    assert.equal(nextAlarm(s, config, 10, false, false), 10 + 32000);
+    acknowledge(s, { have: 3n, durable: 2n });
+    assert.equal(nextAlarm(s, config, 10, false, false), 10 + 4000);
+});
+
+test("a parent that loses applies between two calls of one alarm gets them again", () => {
+    // After the first call the parent's node dies and comes back at its
+    // durable state; the next call carries the first batch again.
+    const child = newState(), durable = newState();
+    for (let seq = 1n; seq <= 3n; seq++)
+        child.outbox.set(seq, batch(1n));
+    let parent = cloneState(durable), call = 0;
+    const { calls, failed } = sendBatches(child, batches => {
+        if (++call === 2)
+            parent = cloneState(durable);
+        return apply(parent, "child", batches, true);
+    });
+    assert.equal(failed, false);
+    assert.deepEqual(calls, [[1n], [1n, 2n], [1n, 2n, 3n]]);
+    assert.equal(parent.totals.get("total")!.count, 3n);
+    assert.equal(parent.stats.gaps, 0n);
+});
+
+test("a sender is stalled after five failed sends or ten flushes without a confirmation", () => {
+    const s = newState();
+    assert.equal(stalled(s, config, 1_000_000), false);
+    s.outbox.set(1n, batch(1n));
+    s.progress.progressAt = 1_000_000;
+    assert.equal(stalled(s, config, 1_000_000 + 19_999), false);
+    assert.equal(stalled(s, config, 1_000_000 + 20_000), true);
+    s.progress.progressAt = 1_000_000;
+    let n = 0;
+    for (; n < 5; n++) {
+        assert.equal(stalled(s, config, 1_000_001), false);
+        sendBatches(s, () => undefined);
+    }
+    assert.equal(stalled(s, config, 1_000_001), true);
+    sendBatches(s, () => ({ have: 1n, durable: 0n }));
+    assert.equal(s.progress.failedSends, 0);
+    // The progress rides after the stats in the meta row; a row 0.16.0
+    // wrote (the stats alone) reads as no progress yet.
+    const p = { failedSends: 3, progressAt: 1234, warnedAt: 5678 };
+    assert.deepEqual(decodeMeta(encodeMeta(s.stats, p)), { stats: s.stats, progress: p });
+    assert.deepEqual(decodeMeta(encodeStats(s.stats)), { stats: s.stats, progress: newProgress() });
+    assert.deepEqual(decodeStats(encodeMeta(s.stats, p)), s.stats);
 });
 
 // A durable snapshot includes every write up to the durable point, among
@@ -218,14 +319,16 @@ const makeDurable = (n: Model) => { n.durable = cloneState(n.live); n.durableKep
 function modelAlarm(nodes: Model[], i: number, deliver: boolean, answer: boolean) {
     const parent = [4, 3, 3, 4, undefined][i];
     if (parent !== undefined)
-        seal(nodes[i].live);
+        sealAll(nodes[i].live);
     makeDurable(nodes[i]);
     confirmChildren(nodes[i].live);
-    if (parent !== undefined && deliver && nodes[i].live.outbox.size > 0) {
-        const ack = apply(nodes[parent].live, `child${i}`, new Map(nodes[i].live.outbox), parent === 4);
-        if (answer)
-            acknowledge(nodes[i].live, ack);
-    }
+    // The node's own sends: a lost answer is a failed call, after the
+    // parent applied it; the sender stops there.
+    if (parent !== undefined && deliver)
+        sendBatches(nodes[i].live, batches => {
+            const ack = apply(nodes[parent].live, `child${i}`, batches, parent === 4);
+            return answer ? ack : undefined;
+        });
 }
 test("random adds, alarms, lost answers, repeats and rollbacks never overcount", () => {
     for (const rollback of [false, true])
@@ -479,7 +582,13 @@ test("steady adds flush every flushEveryMs, not on the confirm wait (#728)", () 
         }
         const applied = views.stats().batchesApplied;
         assert.equal(applied >= 25n, true, `${applied} batches applied at the root in 60 s`);
-        // Adds stop: the rest arrives, and the confirm wait still backs off.
+        // Adds stop: the last batch is confirmed after a flush and one
+        // confirm wait from its start (4 s), not one climbed to 60 s.
+        const stop = clock, left = () => sql("leaf/tree.0", "SELECT seq FROM wasmkeep_aggregate_outbox UNION ALL SELECT series FROM wasmkeep_aggregate_pending").length;
+        for (; left() > 0 && clock < stop + 120_000; clock += 100)
+            due();
+        assert.equal(clock - stop <= 6_000, true, `the leaf's last batch was confirmed ${clock - stop} ms after the last add`);
+        // The rest arrives, and the confirm wait still backs off.
         for (let i = 0; i < 400 && nodes.some(hasAlarm); i++) {
             clock = Math.max(clock, ...nodes.filter(hasAlarm).map(n => Number(alarmOf.get(n)!)));
             due();

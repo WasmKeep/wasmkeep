@@ -487,6 +487,25 @@ fn spent(class: &str, kind: &str) -> (u64, u64, f64) {
         sum("wasmkeep_event_duration_seconds_sum"),
     )
 }
+/// Prints how `class`'s `kind` events spread over the fuel buckets.
+fn print_fuel(class: &str, kind: &str) {
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    let labels = format!("class=\"{class}\",kind=\"{kind}\"");
+    let spread: Vec<String> = page
+        .lines()
+        .filter(|l| l.starts_with("wasmkeep_event_fuel_bucket{") && l.contains(&labels))
+        .filter_map(|l| {
+            let le = l.split("le=\"").nth(1)?.split('"').next()?;
+            Some(format!("<={le}:{}", l.rsplit_once(' ')?.1))
+        })
+        .collect();
+    let (n, fuel, seconds) = spent(class, kind);
+    eprintln!(
+        "fuel of {class} {kind}: {n} events, {fuel} fuel, {:.1} ms in all; {}",
+        seconds * 1000.0,
+        spread.join(" ")
+    );
+}
 /// The worst case a root applies in one event from a 0.16.1 sender: one
 /// batch of the most series a node seals (64), every series new and of
 /// about 110 bytes.
@@ -573,9 +592,20 @@ async fn typescript_tree_drains_a_backlog_at_default_budget() {
     // A few of the leaf's flushes (every 2 s) fail meanwhile.
     tokio::time::sleep(Duration::from_secs(5)).await;
     server.stop().await;
+    for (class, kind) in [("sum", "fetch"), ("leaf", "fetch"), ("leaf", "alarm")] {
+        print_fuel(class, kind);
+    }
     let server = start_classes(data.path(), [&leaf, &sum, &directory, &rust], 16 << 20).await;
     until(server.addr, "spread-check/tree/1000", "1000,1000").await;
     server.stop().await;
+    for (class, kind) in [
+        ("sum", "fetch"),
+        ("sum", "alarm"),
+        ("leaf", "fetch"),
+        ("leaf", "alarm"),
+    ] {
+        print_fuel(class, kind);
+    }
     assert_eq!(
         wasmkeep_runtime::cpu_budget_exceeded_total(),
         0,
@@ -603,6 +633,9 @@ async fn typescript_leaf_adds_stay_small_with_1500_pending() {
     // And the leaf's own flushes, against the refusing root.
     tokio::time::sleep(Duration::from_secs(5)).await;
     server.stop().await;
+    for (class, kind) in [("leaf", "fetch"), ("leaf", "alarm")] {
+        print_fuel(class, kind);
+    }
     assert_eq!(
         wasmkeep_runtime::cpu_budget_exceeded_total(),
         0,

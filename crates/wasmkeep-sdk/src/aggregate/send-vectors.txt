@@ -1,0 +1,15 @@
+# One alarm's sends (#728): one new batch per apply call, oldest first.
+# The first call carries the oldest batch alone; each next call the outbox
+# up to the first batch above the `have` the parent last answered (the
+# ones before it are repeats the parent skips). The sender stops at the
+# first call that fails, and after each answer deletes the batches at or
+# below its `durable`.
+# outbox seqs | the parent's have,durable for this child | the call that fails (0: none) | each call's seqs, ';' between calls | outbox left | the parent's have
+1,2,3|0,0|0|1;1,2;1,2,3|1,2,3|3
+2,3|2,1|0|2;2,3|2,3|3
+2,3,4|3,2|0|2;3,4|3,4|4
+1,2,3|0,0|2|1;1,2|1,2,3|1
+1,2|5,0|0|1|1,2|5
+1,2,3,4|0,0|0|1;1,2;1,2,3;1,2,3,4|1,2,3,4|4
+3,4|2,2|1|3|3,4|2
+-|0,0|0|-|-|0
