@@ -161,6 +161,17 @@ durable write is 0.42 s at p99 (#727). Wasmtime stays 50.0.4.
 
 ### Fixed
 
+- **An aggregation leaf under steady adds flushes every `flushEveryMs`
+  again, not about once a minute** (#728, ADR 0047, amendment of
+  2026-12-17). After a seal and a send the leaf's alarm waited for the
+  confirm wait (4 s doubling to 60 s), and adds did not pull it in, so
+  each batch held up to a minute of adds. An add (or an apply at a
+  middle) now pulls a later alarm in to `now + flushEveryMs`, in the
+  Rust and TypeScript SDKs, so a batch holds about `flushEveryMs` of
+  adds; with nothing new the confirm wait still backs off. The wire, the
+  vectors and the seal (1,024 series) are unchanged. Trees stay a
+  preview: on TypeScript nodes a root apply fits about 150 series
+  within the default CPU budget, a limit stated in the SDK's README.
 - **A deleted actor whose `ended/` entry was never written is removed**
   (#718). A release tried for a second can land with its answer lost;
   the next try then conflicts with it and comes back superseded, and a

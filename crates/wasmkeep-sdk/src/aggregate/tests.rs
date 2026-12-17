@@ -353,6 +353,111 @@ fn confirm_backoff_and_failed_send() {
     });
     assert_eq!(next_alarm(&mut s, &c, 10, false, false), None);
 }
+#[test]
+fn an_add_pulls_a_later_alarm_in() {
+    let c = Config::new();
+    assert_eq!(arm_at(None, 10, &c), Some(2010));
+    assert_eq!(arm_at(Some(60_000), 10, &c), Some(2010));
+    assert_eq!(arm_at(Some(2010), 10, &c), None);
+    assert_eq!(arm_at(Some(500), 10, &c), None);
+}
+/// The node's events and alarm steps (`node::alarm`) over a leaf and its
+/// root, on a fake clock; an alarm is cleared before it fires.
+struct Tree {
+    c: Config,
+    leaf: State,
+    root: State,
+    leaf_alarm: Option<u64>,
+    root_alarm: Option<u64>,
+}
+impl Tree {
+    fn arm(alarm: &mut Option<u64>, now: u64, c: &Config) {
+        if let Some(at) = arm_at(*alarm, now, c) {
+            *alarm = Some(at);
+        }
+    }
+    fn add(&mut self, now: u64) {
+        self.leaf.add(&[("total".into(), 1)]).unwrap();
+        Self::arm(&mut self.leaf_alarm, now, &self.c);
+    }
+    fn fire_leaf(&mut self, now: u64) {
+        self.leaf_alarm = None;
+        let plan = flush_plan(&self.leaf, true, Durable::Ready, now);
+        let sealed = plan.seal && self.leaf.seal().unwrap();
+        self.leaf.confirm_children();
+        if plan.send {
+            let ack = self
+                .root
+                .apply("leaf", &self.leaf.outbox.clone(), true)
+                .unwrap();
+            Self::arm(&mut self.root_alarm, now, &self.c);
+            self.leaf.acknowledge(ack);
+        }
+        self.leaf_alarm = next_alarm(&mut self.leaf, &self.c, now, false, sealed);
+    }
+    fn fire_root(&mut self, now: u64) {
+        self.root_alarm = None;
+        self.root.confirm_children();
+        self.root_alarm = next_alarm(&mut self.root, &self.c, now, false, false);
+    }
+    fn due(&mut self, now: u64) {
+        let due = |a: Option<u64>| a.is_some_and(|at| at <= now);
+        while due(self.leaf_alarm) || due(self.root_alarm) {
+            if due(self.leaf_alarm) {
+                self.fire_leaf(now);
+            }
+            if due(self.root_alarm) {
+                self.fire_root(now);
+            }
+        }
+    }
+}
+#[test]
+fn steady_adds_flush_every_flush_interval() {
+    // #728: after a seal and send, the confirm wait (4 s doubling to 60 s)
+    // must not hold back a leaf that keeps taking adds.
+    let mut t = Tree {
+        c: Config::new(),
+        leaf: State::default(),
+        root: State::default(),
+        leaf_alarm: None,
+        root_alarm: None,
+    };
+    let start = 1_000_000;
+    let (mut now, mut adds) = (start, 0);
+    // An alarm due at T runs before an add arriving at T.
+    while now < start + 60_000 {
+        t.due(now);
+        if (now - start) % 500 == 0 {
+            t.add(now);
+            adds += 1;
+        }
+        now += 100;
+    }
+    let applied = t.root.stats.batches_applied;
+    assert!(
+        applied >= 25,
+        "{applied} batches applied at the root in 60 s"
+    );
+    // Adds stop: the rest arrives, and the confirm wait still backs off.
+    for _ in 0..400 {
+        let Some(next) = t.leaf_alarm.into_iter().chain(t.root_alarm).min() else {
+            break;
+        };
+        now = now.max(next);
+        t.due(now);
+    }
+    assert_eq!((t.leaf_alarm, t.root_alarm), (None, None));
+    assert_eq!(
+        t.root.totals["total"],
+        Total {
+            count: adds,
+            sum: adds as i64
+        }
+    );
+    assert_eq!(t.root.stats.gaps, 0);
+    assert!(t.leaf.pending.is_empty() && t.leaf.outbox.is_empty());
+}
 
 // A durable snapshot includes ALL writes up to the durable point, including
 // applies which a middle just sealed. Rollbacks discard only later writes.

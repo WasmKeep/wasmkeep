@@ -3,6 +3,8 @@
 - Status: proposed, preview in 0.11 (2026-11-30). **Not measured on three VPS.**
   Its `v1` wire is settled in 0.16
   ([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled)).
+  An add pulls a leaf's flush in from 0.16
+  ([amendment of 2026-12-17](#amendment-of-2026-12-17-an-add-pulls-the-flush-in)).
 - Milestone: `0.11.0`, "Aggregation trees on the shared directory", as a
   preview until the workload of [section 9](#9-the-workload-and-its-targets)
   is run.
@@ -249,8 +251,9 @@ that applies at the speed of a plain write.
 **One alarm, three uses.** A node sets its alarm:
 
 - to `now + flush_every` when an `add` or an `apply` finds none pending
-  (`alarms.get-alarm` is none). An event that finds one pending does
-  not touch it;
+  (`alarms.get-alarm` is none), or one later than that: an event pulls a
+  later alarm in to the flush interval and never pushes an earlier one
+  out ([amendment of 2026-12-17](#amendment-of-2026-12-17-an-add-pulls-the-flush-in));
 - to `now + confirm wait` at the end of an `on-alarm` that leaves
   batches unconfirmed and nothing pending (the wait starts at twice
   `flush_every` and doubles to 60 s);
@@ -293,7 +296,10 @@ waits are its own and not the host's retry schedule.
 | The `apply` and the deletes after it | none: one event on the parent, one plain write on each side |
 
 So a busy leaf pays **one index PUT and one index DELETE per
-`flush_every`** on top of its segments, which it uploads at about one
+`flush_every`** (up to two of each since 0.16, to be measured in
+0.16.1's T1: see the
+[amendment of 2026-12-17](#amendment-of-2026-12-17-an-add-pulls-the-flush-in))
+on top of its segments, which it uploads at about one
 per round trip whatever the tree does.
 
 **In time.** The seal waits for one upload when the uploader is idle,
@@ -768,3 +774,44 @@ tables stay at version 1 (`conformance/schema/patterns.json`).
   one node with a tree whose classes are built from the published 0.15.0
   SDK and a caller built from this one, the other way round, and with
   leaves of one release under a root of the other.
+
+## Amendment of 2026-12-17: an add pulls the flush in
+
+Section 4 said an event that finds an alarm pending does not touch it.
+Under steady adds that held a leaf's flush to the confirm wait: after a
+seal and a send, nothing is pending and the batch is unconfirmed, so
+`on-alarm` sets `now + confirm wait` (4, 8, 16, 32 s, then 60 s), and
+the adds that arrive meanwhile wait for it. A leaf sent about one batch
+a minute instead of one every `flush_every`
+([#728](https://github.com/WasmKeep/wasmkeep/issues/728)).
+
+- **An `add` or an `apply` sets the alarm to `now + flush_every`** when
+  none is pending or the pending one is later. It never moves an
+  earlier alarm later. So the next flush comes `flush_every` after the
+  first add that follows a flush, and a batch holds about `flush_every`
+  of a leaf's adds.
+- **The confirm wait is unchanged** for a node that gets no new event:
+  an unconfirmed outbox with nothing pending is still retried at 4 s
+  doubling to 60 s.
+- **A failing `on-alarm` while adds still succeed.** With replication
+  stopped an add fails at its first `storage.query`, before it sets any
+  alarm, so that case is unchanged. The reachable case is an `on-alarm`
+  that fails while adds succeed: a CPU-budget trap or a wall-time cut on
+  a leaf or middle with a large pending set, or a load or seal error.
+  The host retries it at 1 s doubling to 5 min (ADR 0009, section 3),
+  but the add's `set-alarm` also resets the host's failure count. So the
+  retries go 1 s, 2 s, then about 2 s with the count reset, repeating:
+  one try about every 1.7 s for as long as adds arrive, instead of
+  backing off to 5 min (about 3 % of a core per stuck node). It
+  recovers within 2 s once `--cpu-budget-ms` is raised.
+- **Bucket requests.** The committed alarm now changes twice per cycle
+  (the confirm wait at the end of `on-alarm`, then the add's pull-in),
+  and the alarm index publishes on every change of time. So a busy leaf
+  may pay up to 2 index PUTs and 2 DELETEs per `flush_every`, not the 1
+  and 1 of section 4's table; to be measured in 0.16.1's T1.
+- **A busy leaf now does one durable seal every `flush_every`** (2 s)
+  instead of about one a minute: the design's intent, and about 30
+  times what 0.15 did. So an add's p99 behind a flush, and open
+  question 8 (adds queued behind a flush reaching `callee overloaded`),
+  are now exercised.
+- No change to the wire, the vectors or the seal (1,024 series).

@@ -694,6 +694,11 @@ with its leaf's node, like any batched write; a sealed batch is applied once.
 A retried add can count twice. The Rust SDK speaks the same wire and passes the
 same vectors. `examples/ts-page-views` in the repository runs it.
 
+On TypeScript nodes a root apply fits about 150 series and a leaf about
+1,000 pending series within the default 50 ms CPU budget; past that the tree
+stops applying (nothing is lost). A node's `--cpu-budget-ms` raised to about
+1,000 drains it. A fix that guarantees progress is planned (#728).
+
 ### Room core (ADR 0040, R2)
 
 `broadcast.define({ confirm: false })` defines an internal room actor.
