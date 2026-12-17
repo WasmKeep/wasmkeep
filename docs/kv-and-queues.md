@@ -142,6 +142,11 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   (its step, pages, `delta`), one call to the source; `admin.sizes()`
   counts each shard's rows (a scan per shard); `admin.status()` is
   `source()` and the sizes.
+- **Which shard answered**: after a key request, `client.last_answered()`
+  names the shard that served it and the map version of the range it
+  served from (the shard's `wasmkeep-shard-version` header; none from a
+  shard before 0.16.1), for a log that checks no key was served by two
+  shards under one version.
 - **Lists** cover each serving range once, but are not a snapshot across
   shards.
 - **TypeScript** has the same store and client: `kv.defineMapped()` for

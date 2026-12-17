@@ -137,6 +137,15 @@ export function rangesIn(db: Db): [
     return [rs, int(db.query('SELECT version FROM wasmkeep_shard_meta WHERE id = 1')[0]?.[0]) ?? corrupt()];
 }
 export function admitIn(db: Db, point: bigint) { const [rs, v] = rangesIn(db); return check(rs, v, point); }
+/** The map version of the range that serves `point` now (sent as
+ * `VERSION_HEADER`), or `undefined` when this shard does not serve it (a
+ * refusal, or the hold). */
+export function servedVersionIn(env: Env, point: bigint): bigint | undefined {
+    if (heldIn(env))
+        return undefined;
+    const [rs, v] = rangesIn(env);
+    return check(rs, v, point).kind === 'serve' ? rs.find(r => r.lo <= point && (r.hi === undefined || point < r.hi))?.version : undefined;
+}
 /** The refusal for an answer, for a request that asked for the hint
  * (`HINT_HEADER`) or not: a `409 moved` then names the shard the range went
  * to when this shard's own rows know it (its change as the source, past the

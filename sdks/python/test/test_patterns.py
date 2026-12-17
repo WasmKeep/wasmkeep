@@ -592,6 +592,22 @@ class FakeIo:
 
 
 class MappedKv(unittest.TestCase):
+    def test_last_answered_names_the_shard_and_its_version(self):
+        # A refusal first (moved, with the hint), then the shard that served
+        # it, with its version header; a shard before 0.16.1 sends none.
+        for header, want in (([("wasmkeep-shard-version", "7")], 7), ([], None)):
+
+            def answer(a, r, n, header=header):
+                if n == 1:
+                    return Response(409, moved(9, "kv/users.3"))
+                return Response(200, Writer().u64(1).finish(), header)
+
+            host(answer)
+            c = kv.MapClient("kv", "users", route=shard.Shape(2), io=FakeIo().io())
+            self.assertIsNone(c.last_answered())
+            c.put("user:42", "v")
+            self.assertEqual(c.last_answered(), kv.Answered("kv/users.3", want))
+
     def test_client_vectors_key_requests(self):
         seen = 0
         for line in vectors("shard/client-vectors.txt"):

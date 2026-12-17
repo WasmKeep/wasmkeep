@@ -5,7 +5,7 @@
 //! `fixed` class serves the fixed-count shard, for the TTL checks of both
 //! shard handlers.
 use wasmkeep_sdk::directory::{self, Entry, Map};
-use wasmkeep_sdk::kv::{self, Client, Error, PutOptions, Route};
+use wasmkeep_sdk::kv::{self, Answered, Client, Error, PutOptions, Route};
 use wasmkeep_sdk::shard::{self, Admin};
 use wasmkeep_sdk::{Actor, actors, http, params, storage};
 
@@ -798,6 +798,86 @@ fn kept_during_copy() -> Result<(), String> {
     expect(status.keeper, summary.keeper)?;
     Ok(())
 }
+/// The map client names the shard that answered and the map version that
+/// shard served the key under (`MapClient::last_answered`, the shard's
+/// `wasmkeep-shard-version`). During a split under writes and reads every
+/// answer names a shard and a version; a key is never answered under a
+/// lower version after a higher one, nor by two shards under one version.
+/// After the change, the moving key is answered by the new shard under the
+/// new map version, the kept key by the old shard under it too.
+fn answered_during_split() -> Result<(), String> {
+    let admin = Admin::new("kv", "named");
+    expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
+    let c = Client::on_map("kv", "named").route(Route::Shape(1));
+    for i in 0..48 {
+        c.put(format!("n{i}"), b"0").map_err(err)?;
+    }
+    let (lo, hi) = (key(false, 0), key(true, 0));
+    let mut last: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut by: std::collections::BTreeMap<(String, u64), String> = Default::default();
+    let mut record = |k: &str, c: &kv::MapClient| -> Result<Answered, String> {
+        let a = c
+            .last_answered()
+            .ok_or_else(|| format!("{k}: no shard named"))?;
+        let v = a
+            .version
+            .ok_or_else(|| format!("{k}: {} named no version", a.shard))?;
+        if last.get(k).is_some_and(|prev| v < *prev) {
+            return Err(format!("{k}: answered under {v} after {:?}", last.get(k)));
+        }
+        last.insert(k.to_owned(), v);
+        match by.get(&(k.to_owned(), v)) {
+            Some(other) if *other != a.shard => {
+                return Err(format!(
+                    "{k}: {other} and {} both answered under {v}",
+                    a.shard
+                ));
+            }
+            _ => {
+                by.insert((k.to_owned(), v), a.shard.clone());
+            }
+        }
+        Ok(a)
+    };
+    for k in [&lo, &hi] {
+        c.put(k, b"0").map_err(err)?;
+        let a = record(k, &c)?;
+        expect(a.shard.as_str(), "kv/named.0")?;
+    }
+    let op = admin.split(0, HALF).map_err(err)?;
+    let mut answers = 0;
+    for round in 1.. {
+        for k in [&lo, &hi] {
+            c.put(k, format!("{round}")).map_err(err)?;
+            record(k, &c)?;
+            expect(
+                c.get(k).map_err(err)?.map(|e| e.value),
+                Some(format!("{round}").into_bytes()),
+            )?;
+            record(k, &c)?;
+            answers += 2;
+        }
+        if admin.summary().map_err(err)?.keeper.current.is_none() {
+            break;
+        }
+        if round > 3000 {
+            return Err("the split did not end".into());
+        }
+    }
+    let map = admin.entries().map_err(err)?;
+    expect(admin.summary().map_err(err)?.keeper.last_ended, op)?;
+    // After the fence and the commit: the moving key on the new shard, the
+    // kept one on the old, both under the new map version.
+    for (k, shard) in [(&hi, "kv/named.1"), (&lo, "kv/named.0")] {
+        expect(c.get(k).map_err(err)?.is_some(), true)?;
+        let a = record(k, &c)?;
+        expect((a.shard.as_str(), a.version), (shard, Some(map.version)))?;
+    }
+    if answers < 4 {
+        return Err(format!("only {answers} answers during the split"));
+    }
+    Ok(())
+}
 /// The test's page delay, on the target: `test_slow`'s value, if set.
 fn slow_down(path: &str) {
     if path != "/wasmkeep-shard/v1/page" {
@@ -890,6 +970,7 @@ impl http::Guest for Guest {
                 "held-repair" => held_repair(),
                 "after-repair" => after_repair(),
                 "kept-during-copy" => kept_during_copy(),
+                "answered-during-split" => answered_during_split(),
                 _ => Err("unknown command".into()),
             },
             _ => Err("not found".into()),

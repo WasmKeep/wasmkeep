@@ -7,7 +7,7 @@ import { handleWith } from '../src/kv-mapped';
 import { Client, KvError } from '../src/kv';
 import { Admin } from '../src/shard-client';
 import { PREFIX, decodePage, ShardError } from '../src/shard-state';
-import { encodeMap, lookup, writeEntry } from '../src/directory-state';
+import { encodeMap, lookup, point, writeEntry } from '../src/directory-state';
 import { Reader, Writer, hex, toBytes } from '../src/wire';
 import type { ActorRequest } from '../src/request';
 function connect(w: World): () => void {
@@ -24,7 +24,7 @@ function connect(w: World): () => void {
         const r: ActorRequest = { method: req.method, path: req.path, headers: { ...Object.fromEntries(req.headers), 'x-wasmkeep-caller': 't/driver/main' }, bytes: () => req.body, text: () => '', json: <T>() => ({}) as T };
         const response = handleWith(env, w.dir(env), r, w.config);
         assert(typeof response === 'object' && !(response instanceof Uint8Array));
-        return { status: response.status ?? 200, body: typeof response.body === 'string' ? toBytes(response.body) : response.body ?? new Uint8Array(), headers: [] };
+        return { status: response.status ?? 200, body: typeof response.body === 'string' ? toBytes(response.body) : response.body ?? new Uint8Array(), headers: Object.entries((response.headers ?? {}) as Record<string, string>) };
     });
     return () => { Date.now = now; w.close(); };
 }
@@ -38,7 +38,16 @@ test('mapped client and admin through HTTP wire: setup, routes, split/merge, CAS
             stale.put('w' + i, 'v' + i);
         const op = admin.split(0n, HALF);
         assert(op > 0n);
+        // Before the split ends every answer names shard 0 at the map's
+        // first version; after it, a key of the upper half is answered by
+        // the new shard under the new version (the shard's own header).
+        const before = stale.lastAnswered();
         w.finish();
+        assert.equal(before?.shard, 'kv/m.0');
+        const upper = Array.from({ length: 20 }, (_, i) => 'w' + i).find(k => point(toBytes(k)) >= HALF)!;
+        stale.get(upper);
+        assert.deepEqual(stale.lastAnswered(), { shard: lookup(w.directory.map, point(toBytes(upper))).target, version: w.directory.map.version });
+        assert(stale.lastAnswered()?.shard !== 'kv/m.0');
         for (const route of [{ kind: 'shape', count: 1 }, { kind: 'shape', count: 8 }, { kind: 'snapshot', map: old }, { kind: 'directory' }] as const) {
             const c = Client.onMap('kv', 'm').route(route);
             for (let i = 0; i < 20; i++)

@@ -182,6 +182,11 @@ func TestRefusalLoop(t *testing.T) {
 	if calls[1] != "kv/users.7" || calls[2] == "kv/users.7" || fio.lookups != 1 {
 		t.Fatalf("%v lookups %d", calls, fio.lookups)
 	}
+	// The shard that served it, the last one called; no version without
+	// the answer's headers.
+	if a := c.LastAnswered(); a == nil || a.Shard != calls[2] || a.Version != nil {
+		t.Fatalf("%+v after %v", a, calls)
+	}
 
 	// Closed for the whole retry time: [Closed], each wait capped.
 	fio = &fakeIo{m: twoShards()}
@@ -192,6 +197,9 @@ func TestRefusalLoop(t *testing.T) {
 	}).RetryFor(1000).WithIo(fio.io())
 	if _, err := c.Get("a"); !errors.Is(err, ErrClosed) {
 		t.Fatal(err)
+	}
+	if c.LastAnswered() != nil {
+		t.Fatal("refused for the whole retry time, yet answered")
 	}
 	if fio.now != 1000 || n < 3 {
 		t.Fatalf("now %d calls %d slept %v", fio.now, n, fio.slept)

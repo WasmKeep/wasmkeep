@@ -2,9 +2,9 @@
 import type { ActorDefinition, ActorRequest, ActorResponse } from './index';
 import { Reader, Writer, toBytes, MAX_KEY_LEN, header } from './wire';
 import { point } from './directory-state';
-import { PREFIX, HINT_HEADER, defaultConfig, parseRole, sat, num, bytes, end, corrupt, ShardError, type Config, type Row, type Bounds, type Reply } from './shard-state';
+import { PREFIX, HINT_HEADER, VERSION_HEADER, parseRefusal, defaultConfig, parseRole, sat, num, bytes, end, corrupt, ShardError, type Config, type Row, type Bounds, type Reply } from './shard-state';
 import { host, hostDir } from './shard';
-import { initWith as shardInit, heldIn, heldAnswer, HOLD_RECHECK_MS, admitIn, refuseIn, servingIn, deltaNeeded, recordDelta, wakeIfLost, transaction, int, blob, pointOf, pt, optPt, textReply, errorReply, type Db, type Env, type Store, type Dir, type Value } from './shard-node';
+import { initWith as shardInit, heldIn, heldAnswer, HOLD_RECHECK_MS, admitIn, servedVersionIn, refuseIn, servingIn, deltaNeeded, recordDelta, wakeIfLost, transaction, int, blob, pointOf, pt, optPt, textReply, errorReply, type Db, type Env, type Store, type Dir, type Value } from './shard-node';
 import { drive, serveWith } from './shard-change';
 import { serveKeeperWith } from './shard-keeper';
 import { ensure, fromPlain } from './schema';
@@ -265,7 +265,22 @@ function requestWith(env: Env, dir: Dir, req: ActorRequest, config: Config, allo
 }
 export function handleWith(env: Env, dir: Dir, req: ActorRequest, config: Config = defaultConfig, allow: (caller: string) => boolean = () => true): ActorResponse {
     const reply = requestWith(env, dir, req, config, allow);
-    return { ...reply, headers: { 'content-type': reply.status === 200 ? 'application/octet-stream' : 'text/plain' } };
+    const headers: Record<string, string> = { 'content-type': reply.status === 200 ? 'application/octet-stream' : 'text/plain' };
+    // A key request this shard served: the version of the range that served
+    // it, read in the same event as the check (never on a refusal).
+    const caller = header(req.headers, 'x-wasmkeep-caller');
+    const key = req.path.startsWith(PREFIX + 'kv/k/') && caller && allow(caller) ? unhex(req.path.slice(PREFIX.length + 5).split('?')[0]) : undefined;
+    if (key && !parseRefusal(reply.status, reply.body)) {
+        try {
+            const v = servedVersionIn(env, point(key));
+            if (v !== undefined)
+                headers[VERSION_HEADER] = v.toString();
+        }
+        catch {
+            // No version: the answer stands.
+        }
+    }
+    return { ...reply, headers };
 }
 export interface MappedOptions {
     config?: Partial<Config>;

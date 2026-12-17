@@ -18,11 +18,12 @@ store.compare_and_set("user:42", version, "Ada L.")  # KvError kind "conflict" i
 """
 
 import time
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from . import shard
 from .directory import point
-from ._call import CallFailed, call
+from ._call import CallFailed, call, call_with_headers
 from .wire import (
     MAX_KEY_LEN,
     READ_CACHE_BYTES,
@@ -51,6 +52,7 @@ __all__ = [
     "MAX_KEY_LEN",
     "READ_CACHE_BYTES",
     "READ_CACHE_ENTRIES",
+    "Answered",
     "Client",
     "Entry",
     "Expect",
@@ -357,6 +359,16 @@ def _convert(e: shard.ShardError) -> KvError:
     return KvError("call", str(e))
 
 
+@dataclass
+class Answered:
+    """Which shard answered a `MapClient`'s last key request (`class/name`,
+    the one called last), and the map version of the range that served it,
+    as the shard's own rows hold it (None from a shard before 0.16.1)."""
+
+    shard: str
+    version: Optional[int]
+
+
 class MapClient:
     """The key-value API on a sharded map (ADR 0049): keys spread over the
     shards of a map that `shard.Admin` splits and merges while the app
@@ -389,6 +401,14 @@ class MapClient:
         self.route = route if route is not None else shard.Directory()
         self.retry_for_ms = check_u64(retry_for_ms, "retry_for_ms")
         self._io = io
+        self._answered: Optional[Answered] = None
+
+    def last_answered(self) -> Optional[Answered]:
+        """Which shard answered the last key request (`get`, a write or a
+        delete), and under which map version: None if it got no shard's
+        answer (a refusal for the whole retry time, a failed call). Set on a
+        conflict too, which is that shard's answer."""
+        return self._answered
 
     def _io_now(self) -> "shard.Io":
         return self._io or shard.live_io(self.names)
@@ -402,14 +422,18 @@ class MapClient:
 
         def attempt(target: str):
             try:
-                status, reply = call(target, method, path, headers, body)
+                status, answer_headers, reply = call_with_headers(target, method, path, headers, body)
             except CallFailed as e:
                 # The request may have run: never sent again.
                 raise KvError("call", str(e)) from None
             refusal = shard.parse_refusal(status, reply)
             if refusal is not None:
                 return refusal
+            v = next((value for name, value in answer_headers if name.lower() == shard.VERSION_HEADER), None)
+            self._answered = Answered(target, int(v) if v is not None and v.isascii() and v.isdigit() else None)
             return shard.Served(served(status, reply))
+
+        self._answered = None
 
         try:
             return shard.routed(self.names, self.route, point(k), self.retry_for_ms, self._io_now(), attempt)

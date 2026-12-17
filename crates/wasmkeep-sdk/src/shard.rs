@@ -64,6 +64,14 @@ const CLOSED: &[u8] = b"closed";
 /// never writes the hint: a caller of an SDK before 0.16 reads any byte
 /// after the version as a malformed refusal.
 pub const HINT_HEADER: &str = "x-wasmkeep-shard-hint";
+/// The response header with which a shard names, on every key request it
+/// served (never on a refusal), the map version of the range that served
+/// it: the version of that range's last change, read from the shard's own
+/// rows in the same event. A response header, not a byte of the `v1` body,
+/// so a caller of any release ignores it; a shard before 0.16.1 sends none.
+/// Outside the `x-wasmkeep-` range, which the host keeps for itself and
+/// drops from an actor's answer to a call.
+pub const VERSION_HEADER: &str = "wasmkeep-shard-version";
 
 /// Errors of the shard module, its client and its admin calls.
 #[derive(Debug, Clone, PartialEq, Eq)]

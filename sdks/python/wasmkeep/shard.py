@@ -29,6 +29,7 @@ from .wire import U64_MAX, Reader, Writer, check_u64, lossy
 
 __all__ = [
     "HINT_HEADER",
+    "VERSION_HEADER",
     "MAX_CHECKED",
     "MAX_SHAPE",
     "RETRY_FOR_MS",
@@ -54,6 +55,11 @@ __all__ = [
 
 PREFIX = "/wasmkeep-shard/v1/"
 HINT_HEADER = "x-wasmkeep-shard-hint"
+VERSION_HEADER = "wasmkeep-shard-version"
+"""The response header with which a shard names, on every key request it
+served (never on a refusal), the map version of the range that served it. A
+response header: a caller of any release ignores it; a shard before 0.16.1
+sends none."""
 """The request header with which a caller asks a shard to name, in a `409
 moved`, the shard the range went to. Without it a shard never writes the
 hint (a caller of an SDK before 0.16 reads any byte after the version as a

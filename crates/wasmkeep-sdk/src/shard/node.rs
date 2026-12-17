@@ -458,6 +458,19 @@ pub fn ranges_in(db: &mut dyn Db) -> Result<(Vec<Range>, u64), Error> {
     let version = int(meta.first().and_then(|r| r.first())).ok_or_else(corrupt)?;
     Ok((ranges, version))
 }
+/// The map version of the range that serves `point` now (sent as
+/// [`VERSION_HEADER`]), or `None` when this shard does not serve it (a
+/// refusal, or the hold).
+pub fn served_version_in(env: &mut impl Env, point: u64) -> Result<Option<u64>, Error> {
+    if held_in(env) {
+        return Ok(None);
+    }
+    let (ranges, version) = ranges_in(env)?;
+    Ok(match check(&ranges, version, point) {
+        Answer::Serve => ranges.iter().find(|r| r.contains(point)).map(|r| r.version),
+        _ => None,
+    })
+}
 /// [`ranges_in`] on the host.
 pub fn ranges() -> Result<(Vec<Range>, u64), Error> {
     ranges_in(&mut Host)

@@ -64,6 +64,12 @@ export interface Reply {
  * never writes the hint: a caller of an SDK before 0.16 reads any byte after
  * the version as a malformed refusal. */
 export const HINT_HEADER = 'x-wasmkeep-shard-hint';
+/** The response header with which a shard names, on every key request it
+ * served (never on a refusal), the map version of the range that served it,
+ * from its own rows in the same event. A response header, not a byte of the
+ * `v1` body: a caller of any release ignores it; a shard before 0.16.1 sends
+ * none. Outside the host's `x-wasmkeep-` range, which a call's answer drops. */
+export const VERSION_HEADER = 'wasmkeep-shard-version';
 /** The refusal a shard sends for an answer other than `serve`; a `moved`
  * names `hint`, the shard the range went to, when given. */
 export function refusal(a: Answer, hint?: string): Reply | undefined {

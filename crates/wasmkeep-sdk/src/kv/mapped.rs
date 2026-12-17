@@ -578,48 +578,83 @@ pub mod mapped {
         allow: impl Fn(&str) -> bool,
         config: &Config,
     ) {
-        let (status, body) = match wire::caller(&request) {
+        let (status, body, version) = match wire::caller(&request) {
             Some(caller) if !caller.is_empty() && allow(&caller) => {
                 serve(&request, &caller, config)
             }
-            _ => (403, b"only other actors may use this shard\n".to_vec()),
+            _ => (
+                403,
+                b"only other actors may use this shard\n".to_vec(),
+                None,
+            ),
         };
         let content_type = if status == 200 {
             "application/octet-stream"
         } else {
             "text/plain"
         };
-        http::respond(out, status, content_type, &body);
+        let mut headers = vec![("content-type".to_owned(), content_type.to_owned())];
+        if let Some(v) = version {
+            headers.push((crate::shard::VERSION_HEADER.to_owned(), v.to_string()));
+        }
+        http::respond_with(
+            out,
+            &crate::actors::Response {
+                status,
+                headers,
+                body,
+            },
+        );
     }
 
-    fn serve(request: &IncomingRequest, caller: &str, config: &Config) -> (u16, Vec<u8>) {
+    /// The answer, and for a key request this shard served, the version of
+    /// the range that served it ([`crate::shard::VERSION_HEADER`]).
+    fn serve(
+        request: &IncomingRequest,
+        caller: &str,
+        config: &Config,
+    ) -> (u16, Vec<u8>, Option<u64>) {
         let path = request.path_with_query().unwrap_or_default();
         let Some(rest) = path.strip_prefix(crate::shard::PREFIX) else {
-            return (404, b"not a shard path\n".to_vec());
+            return (404, b"not a shard path\n".to_vec(), None);
         };
         let me = crate::actors::self_address();
         match crate::shard::Role::parse(&me.name) {
             Ok(crate::shard::Role::Keeper { .. }) => {
                 if !matches!(request.method(), Method::Post) {
-                    return (405, b"use POST\n".to_vec());
+                    return (405, b"use POST\n".to_vec(), None);
                 }
                 let Some(body) = http::read_body(request, 64 * 1024) else {
-                    return (413, b"body too large\n".to_vec());
+                    return (413, b"body too large\n".to_vec(), None);
                 };
-                node::serve_keeper(caller, rest, &body)
-                    .unwrap_or_else(|| (404, b"not a keeper call\n".to_vec()))
+                let (status, body) = node::serve_keeper(caller, rest, &body)
+                    .unwrap_or_else(|| (404, b"not a keeper call\n".to_vec()));
+                (status, body, None)
             }
             Ok(crate::shard::Role::Shard { .. }) => {
                 let result = serve_shard(request, rest, caller, config);
+                // Read in the same event as the check: no change of the
+                // rows comes between.
+                let version = rest
+                    .strip_prefix("kv/k/")
+                    .and_then(|hex| wire::unhex(hex.split('?').next().unwrap_or_default()))
+                    .and_then(|key| {
+                        node::served_version_in(&mut Host, directory::point(&key))
+                            .ok()
+                            .flatten()
+                    });
                 let _ = node::wake_if_lost(&mut Host);
-                match result {
+                let (status, body) = match result {
                     Ok(r) => r,
                     Err(Error::Conflict) => (409, b"conflict\n".to_vec()),
                     Err(Error::KeyTooLong) => (400, b"key too long\n".to_vec()),
                     Err(e) => (500, format!("{e}\n").into_bytes()),
-                }
+                };
+                // Never on a refusal (a shard's own `409`/`503`).
+                let version = version.filter(|_| parse_refusal(status, &body).is_none());
+                (status, body, version)
             }
-            Err(_) => (404, b"not an actor of a map\n".to_vec()),
+            Err(_) => (404, b"not an actor of a map\n".to_vec(), None),
         }
     }
 

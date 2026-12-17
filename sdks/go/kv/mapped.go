@@ -32,6 +32,30 @@ type MapClient struct {
 	route   shard.Route
 	retryMs uint64
 	io      *shard.Io
+	// answered is the shard that served the last key request.
+	answered *Answered
+}
+
+// Answered is which shard answered a [MapClient]'s last key request
+// ([MapClient.LastAnswered]): the one called last (`class/name`). Version is
+// the map version of the range that served it, which a shard of 0.16.1 sends
+// in a response header; a [call.Caller] returns no headers, so it is nil
+// here.
+type Answered struct {
+	Shard   string
+	Version *uint64
+}
+
+// LastAnswered is the shard that answered the last key request (Get, a
+// write or a delete): nil if it got no shard's answer (a refusal for the
+// whole retry time, a failed call). Set on a conflict too, which is that
+// shard's answer.
+func (c *MapClient) LastAnswered() *Answered {
+	if c.answered == nil {
+		return nil
+	}
+	a := *c.answered
+	return &a
 }
 
 // NewMapped reaches map (`a-z`, `0-9`, `_`, `-`, at most 48) of the shard
@@ -88,6 +112,7 @@ func (c *MapClient) send(key, method string, headers [][2]string, body []byte, s
 	// This client reads the hint of a `409 moved` (ADR 0049).
 	headers = append(headers, [2]string{shard.HintHeader, "1"})
 	path := shard.Prefix + "kv/k/" + wire.Hex([]byte(key))
+	c.answered = nil
 	err := shard.Routed(c.names, &c.route, directory.Point(key), c.retryMs, c.liveIo(), func(target string) (bool, shard.Refusal, error) {
 		status, reply, err := c.call(target, method, path, headers, body)
 		if err != nil {
@@ -97,6 +122,7 @@ func (c *MapClient) send(key, method string, headers [][2]string, body []byte, s
 		if a, ok := shard.ParseRefusal(status, reply); ok {
 			return false, a, nil
 		}
+		c.answered = &Answered{Shard: target}
 		return true, shard.Refusal{}, served(status, reply)
 	})
 	return convert(err)

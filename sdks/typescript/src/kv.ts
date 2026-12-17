@@ -22,7 +22,7 @@
 
 import { call } from "./call";
 import { MapClient } from "./kv-map-client";
-export { MapClient, type MapEntry, type MapExpect, type MapPutOptions } from "./kv-map-client";
+export { MapClient, type Answered, type MapEntry, type MapExpect, type MapPutOptions } from "./kv-map-client";
 export { READ_CACHE_BYTES, READ_CACHE_ENTRIES } from "./wire";
 export { defineMapped, mapped, KvStore, MAX_MAPPED_VALUE, type MappedOptions, type KeyOp } from "./kv-mapped";
 import {

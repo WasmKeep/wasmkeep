@@ -1146,6 +1146,23 @@ unchanged.
   around a commit the keeper and the map can each be on either side of
   it. In Rust, TypeScript, Go and Python; no new route, so callers and
   shards of any 0.16 release mix.
+- **Which shard answered, and under which version.** A cell's checker
+  must see that no key was answered by two shards under one map version,
+  nor under a lower version after a higher one, so every answer the app
+  passes on names both. A shard adds to every key request it served (never
+  to a refusal) the response header `wasmkeep-shard-version`: the version
+  of the range that served it, read from its own rows in the same event as
+  the check. A source serves the moving range under the old version until
+  the fence; the target serves it under the change's version from its
+  `open`, and the source raises its own ranges to that version when it
+  cleans; so a key's versions only rise, and one version has one server. It
+  is a header, not a byte of the `v1` body, so callers of every release
+  ignore it, and it lies outside the `x-wasmkeep-` range, which the host
+  drops from an answer to a call. The map client keeps the last answer's
+  shard (the one it called) and version: `MapClient::last_answered` in
+  Rust, `lastAnswered()` in TypeScript, `last_answered()` in Python;
+  `LastAnswered()` in Go names the shard only, since a Go `call.Caller`
+  returns no headers. A shard before 0.16.1 sends no version.
 - **Section 11's bound.** Every write of a strict shard is a durable
   write to the bucket, so a durable `put`'s p99 through the shard cannot
   be lower than the bucket's own, and a request may also wait behind the

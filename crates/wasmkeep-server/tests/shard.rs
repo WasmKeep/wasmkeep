@@ -211,6 +211,20 @@ async fn the_range_a_source_keeps_answers_while_it_copies_the_other() {
     server.stop().await;
 }
 
+/// Every answer of the map client names the shard that served it and the
+/// map version it served under, during a split under writes and reads;
+/// after the change the moving key is served by the new shard under the new
+/// version. What a log checks: no key served by two shards under one
+/// version, nor under a lower version after a higher one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_answer_names_its_shard_and_map_version_through_a_split() {
+    let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), &guest).await;
+    command(server.addr, "answered-during-split").await;
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_shard_handlers_refuse_a_bad_ttl_and_clamp_the_largest() {
     let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
