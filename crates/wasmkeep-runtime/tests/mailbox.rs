@@ -1276,16 +1276,13 @@ async fn a_waiter_held_back_for_an_older_one_still_asks_for_a_slot() {
     assert!(mailboxes.drained(Duration::from_secs(2)).await);
 }
 
+/// Names, in the order something happened to them.
+type Names = Arc<std::sync::Mutex<Vec<String>>>;
+
 /// Mailboxes of one slot whose `held` actor is resident and slow to close
 /// (its drop waits for `gate`): the mailboxes, the names dropped and the
 /// names admitted, in order.
-fn one_slot_held(
-    gate: &DropGate,
-) -> (
-    Mailboxes<Recorded>,
-    Arc<std::sync::Mutex<Vec<String>>>,
-    Arc<std::sync::Mutex<Vec<String>>>,
-) {
+fn one_slot_held(gate: &DropGate) -> (Mailboxes<Recorded>, Names, Names) {
     let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (g, d) = (Arc::clone(&gate.0), Arc::clone(&dropped));
     let mailboxes = Mailboxes::new(
@@ -1309,7 +1306,8 @@ fn one_slot_held(
     )
 }
 
-/// A waiting admission of `class` for `name` that records its admission.
+/// A waiting admission of `class` for `name` that records its admission
+/// and keeps the actor busy for 2 ms.
 fn wait_as(
     mailboxes: &Mailboxes<Recorded>,
     admitted: &Arc<std::sync::Mutex<Vec<String>>>,
@@ -1322,7 +1320,8 @@ fn wait_as(
     tokio::spawn(
         mailboxes.submit_wait_as(&addr(name), limit, class, move |_| {
             admitted.lock().unwrap().push(recorded);
-            Box::pin(async {})
+            // Busy a little, so arrivals every millisecond outpace the slot.
+            Box::pin(tokio::time::sleep(Duration::from_millis(2)))
         }),
     )
 }

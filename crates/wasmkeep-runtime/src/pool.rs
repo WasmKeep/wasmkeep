@@ -8,6 +8,7 @@
 //! only when neither exists. An actor of any member going idle wakes the
 //! waiters of every member while any wait: it may be the one to evict.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -52,10 +53,116 @@ pub enum WaitClass {
 /// to a [`WaitClass::Patient`] one.
 pub const PATIENT_SHARE: usize = 4;
 
-/// Callers refused a slot and still waiting for one, by ticket (oldest
-/// first), each with its mailbox set: the set's own, or its pool's, shared
-/// by every member (#714).
-pub(crate) type WaitQueue = Mutex<std::collections::BTreeMap<u64, Weak<dyn Member>>>;
+/// Callers refused a slot and still waiting for one: the set's own, or its
+/// pool's, shared by every member (#714).
+pub(crate) type WaitQueue = Mutex<Waiters>;
+
+/// Callers refused a slot, per class, by ticket (oldest first), each with
+/// its mailbox set; and how the last slots were shared between the
+/// classes.
+#[derive(Default)]
+pub(crate) struct Waiters {
+    prompt: BTreeMap<u64, Weak<dyn Member>>,
+    patient: BTreeMap<u64, Weak<dyn Member>>,
+    /// Slots taken by prompt callers in a row while patient ones waited.
+    streak: usize,
+}
+
+impl Waiters {
+    fn class(&self, class: WaitClass) -> &BTreeMap<u64, Weak<dyn Member>> {
+        match class {
+            WaitClass::Prompt => &self.prompt,
+            WaitClass::Patient => &self.patient,
+        }
+    }
+
+    pub(crate) fn insert(&mut self, class: WaitClass, ticket: u64, member: Weak<dyn Member>) {
+        match class {
+            WaitClass::Prompt => self.prompt.insert(ticket, member),
+            WaitClass::Patient => self.patient.insert(ticket, member),
+        };
+    }
+
+    pub(crate) fn remove(&mut self, class: WaitClass, ticket: u64) {
+        match class {
+            WaitClass::Prompt => self.prompt.remove(&ticket),
+            WaitClass::Patient => self.patient.remove(&ticket),
+        };
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.prompt.is_empty() && self.patient.is_empty()
+    }
+
+    /// Whether `free` slots all go to callers ahead of the caller of
+    /// `class` with `ticket` (queued or not), skipping those whose set is
+    /// at its own cap. `holding`: the caller's set (by its address) if the
+    /// caller holds one of the `free` slots, so its set has room for one
+    /// of them whatever its count says. The slots are handed out in turn as [`Self::took`]
+    /// records them: to the oldest prompt caller, except that after
+    /// `PATIENT_SHARE - 1` prompt ones in a row the oldest patient caller
+    /// takes the next; a class with nobody left gives its turn to the
+    /// other. Every caller woken computes the same order from the same
+    /// queue, so no dispatcher is needed. Looks at `free` callers at most,
+    /// plus those it skips.
+    pub(crate) fn ahead(
+        &self,
+        class: WaitClass,
+        ticket: u64,
+        free: usize,
+        holding: Option<*const ()>,
+    ) -> bool {
+        let room = |member: &Weak<dyn Member>| {
+            member.upgrade().is_some_and(|m| {
+                m.has_room()
+                    || holding.is_some_and(|set| std::ptr::eq(Arc::as_ptr(&m).cast::<()>(), set))
+            })
+        };
+        let other_class = match class {
+            WaitClass::Prompt => WaitClass::Patient,
+            WaitClass::Patient => WaitClass::Prompt,
+        };
+        let mut own = self
+            .class(class)
+            .range(..ticket)
+            .filter(|(_, member)| room(member));
+        let mut other = self
+            .class(other_class)
+            .values()
+            .filter(|member| room(member))
+            .peekable();
+        let mut streak = self.streak;
+        for _ in 0..free {
+            let patient_turn = streak + 1 >= PATIENT_SHARE;
+            let taker = if (patient_turn == (class == WaitClass::Patient)) || other.peek().is_none()
+            {
+                // This class's turn: the next caller ahead, or this one.
+                if own.next().is_none() {
+                    return false;
+                }
+                class
+            } else {
+                other.next();
+                other_class
+            };
+            streak = match taker {
+                WaitClass::Prompt => streak.saturating_add(1),
+                WaitClass::Patient => 0,
+            };
+        }
+        true
+    }
+
+    /// The caller of `class` with `ticket` took a slot: it leaves the
+    /// queue, and the share between the classes moves on.
+    pub(crate) fn took(&mut self, class: WaitClass, ticket: u64) {
+        self.remove(class, ticket);
+        self.streak = match class {
+            WaitClass::Prompt if !self.patient.is_empty() => self.streak.saturating_add(1),
+            _ => 0,
+        };
+    }
+}
 
 /// A member, and its floor if it set one.
 type Joined = (Weak<dyn Member>, Option<usize>);
@@ -67,7 +174,7 @@ pub struct ResidentPool {
     /// Callers waiting for a slot, in every member.
     waiting: AtomicUsize,
     /// Those refused a slot, in every member: a freed slot of the pool goes
-    /// to the one that has waited longest.
+    /// to the one that has waited longest, of the class whose turn it is.
     pub(crate) queue: WaitQueue,
     members: Mutex<Vec<Joined>>,
 }
@@ -88,7 +195,7 @@ impl ResidentPool {
             limit,
             used: Arc::new(AtomicUsize::new(0)),
             waiting: AtomicUsize::new(0),
-            queue: Mutex::new(std::collections::BTreeMap::new()),
+            queue: Mutex::new(Waiters::default()),
             members: Mutex::new(Vec::new()),
         })
     }
