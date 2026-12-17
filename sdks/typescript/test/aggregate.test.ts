@@ -604,6 +604,47 @@ test("steady adds flush every flushEveryMs, not on the confirm wait (#728)", () 
     }
 });
 
+test("every series ships under steady adds to more series than a cycle moves (ADR 0047, section 9)", () => {
+    // The page views' shape: each add is `total` and one of 1,000 pages;
+    // `total` sorts after every `page:` name. A seal that always took the
+    // first names in byte order sealed the same pages every cycle, and
+    // `total` reached the root only after the adds stopped.
+    const realNow = Date.now;
+    let clock = 1_000_000;
+    Date.now = () => clock;
+    try {
+        reset();
+        const views = new aggregate.Client("tree", { route: { leaves: 1 } });
+        views.setup(1);
+        drain("sum/tree");
+        const nodes = ["leaf/tree.0", "sum/tree"];
+        const due = () => { for (const n of nodes) while (hasAlarm(n) && alarmOf.get(n)! <= BigInt(clock)) fire(n); };
+        const start = clock;
+        let adds = 0, at20 = 0;
+        for (; clock < start + 30_000; clock += 100) {
+            due();
+            for (let i = 0; i < 10; i++, adds++)
+                views.add(`k${adds}`, [["total", 1n], [`page:${String(adds % 1000).padStart(4, "0")}`, 1n]]);
+            if (clock - start === 20_000)
+                at20 = adds;
+        }
+        // Under load, `total` has reached the root, and not long ago.
+        const total = Number(views.read(["total"])[0]?.count ?? 0n);
+        assert.equal(total >= at20, true, `the root's total is ${total} 10 s after ${at20} adds`);
+        // After the stop every series is there within 10 s.
+        const stop = clock;
+        for (; Number(views.read(["total"])[0]?.count ?? 0n) < adds && clock < stop + 60_000; clock += 100)
+            due();
+        assert.equal(clock - stop <= 10_000, true, `the total reached the root ${clock - stop} ms after the stop`);
+        const pages = views.list("page:", undefined, 1000).entries;
+        assert.equal(pages.length, 1000);
+        assert.equal(pages.reduce((n, [, t]) => n + t.count, 0n), BigInt(adds));
+    }
+    finally {
+        Date.now = realNow;
+    }
+});
+
 test("an add pulls a later alarm in and never pushes an earlier one out", () => {
     assert.equal(armAt(undefined, 10, config), 2010);
     assert.equal(armAt(null, 10, config), 2010);

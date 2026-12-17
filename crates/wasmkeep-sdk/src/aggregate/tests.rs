@@ -567,7 +567,11 @@ impl Tree {
         }
     }
     fn add(&mut self, now: u64) {
-        self.leaf.add(&[("total".into(), 1)]).unwrap();
+        self.add_series(now, &["total"]);
+    }
+    fn add_series(&mut self, now: u64, series: &[&str]) {
+        let amounts: Vec<_> = series.iter().map(|s| ((*s).to_owned(), 1)).collect();
+        self.leaf.add(&amounts).unwrap();
         Self::arm(&mut self.leaf_alarm, now, &self.c);
     }
     fn fire_leaf(&mut self, now: u64) {
@@ -604,6 +608,58 @@ impl Tree {
             }
         }
     }
+}
+#[test]
+fn every_series_ships_under_steady_adds_to_many_series() {
+    // ADR 0047, section 9's shape: each add is `total` and one of 1,000
+    // pages; `total` sorts after every `page:` name. A seal that always
+    // took the first names in byte order sealed the same pages every
+    // cycle, and `total` reached the root only after the adds stopped.
+    let mut t = Tree {
+        c: Config::new(),
+        leaf: State::default(),
+        root: State::default(),
+        leaf_alarm: None,
+        root_alarm: None,
+    };
+    let start = 1_000_000;
+    let (mut now, mut adds, mut at20) = (start, 0u64, 0);
+    while now < start + 30_000 {
+        t.due(now);
+        for _ in 0..10 {
+            let page = format!("page:{:04}", adds % 1000);
+            t.add_series(now, &["total", &page]);
+            adds += 1;
+        }
+        if now - start == 20_000 {
+            at20 = adds;
+        }
+        now += 100;
+    }
+    let total = |t: &Tree| t.root.totals.get("total").map_or(0, |x| x.count);
+    assert!(
+        total(&t) >= at20,
+        "the root's total is {} 10 s after {at20} adds",
+        total(&t)
+    );
+    let stop = now;
+    while total(&t) < adds && now < stop + 60_000 {
+        t.due(now);
+        now += 100;
+    }
+    assert!(
+        now - stop <= 10_000,
+        "the total reached the root {} ms after the stop",
+        now - stop
+    );
+    let pages: Vec<_> = t
+        .root
+        .totals
+        .iter()
+        .filter(|(k, _)| k.starts_with("page:"))
+        .collect();
+    assert_eq!(pages.len(), 1000);
+    assert_eq!(pages.iter().map(|(_, t)| t.count).sum::<u64>(), adds);
 }
 #[test]
 fn steady_adds_flush_every_flush_interval() {
