@@ -19,13 +19,19 @@ target. It fails when:
   * a key reads differently through two nodes;
   * a key's acknowledged versions do not grow with its writes (ADR 0049,
     section 8: a version is never reused across a move);
-  * two shards answered for one key under one map version (two_shards):
-    read from the `shard` and `map` fields shardload logs on `ack` and
-    `read` lines when the app names, in its `x-shard` and `x-shard-map`
-    headers, the shard that answered and the map version it answered
-    under. Lines without them are not judged; the report's
-    `shard_answers` says how many were, so a check that saw none says so
-    (`two_shards_checked` false) instead of passing silently.
+  * two shards answered for one key under one map version (two_shards),
+    or a key was answered under a lower map version after it had been
+    answered under a higher one (shard_regressions: an old owner still
+    serving after the move). Read from the `shard` and `map` fields
+    shardload logs on `ack` and `read` lines when the app names, in its
+    `x-shard` and `x-shard-map` headers, the shard that answered and the
+    map version under which that shard served the key (its own, not the
+    caller's snapshot). A key's operations come from one generator, one at
+    a time, so its lines are in order. Lines without the fields are not
+    judged; the report's `shard_answers` says how many were, and
+    `two_shards_checked` is false when there were none. With
+    `--require-shards` that fails the check, so a gate cannot pass
+    without it.
 
 A key never acknowledged may be absent or hold any value sent for it. Each
 key must be written by one generator (`--gen`); writes of a key are ordered
@@ -58,6 +64,8 @@ MUST_BE_ZERO = (
     "version_regressions",
     "two_generators",
     "two_shards",
+    "shard_regressions",
+    "shards_not_checked",
 )
 
 
@@ -110,8 +118,8 @@ def read_logs(paths):
 
 
 def read_shard_answers(paths):
-    """Returns {(key, map version): {shard: count}} from the `ack` and
-    `read` lines that carry both `shard` and `map`."""
+    """Returns {key: [(time, map version, shard), ...]} in log order, from
+    the `ack` and `read` lines that carry both `shard` and `map`."""
     answers = {}
     for path in paths:
         with open(path, encoding="utf-8") as handle:
@@ -128,12 +136,12 @@ def read_shard_answers(paths):
                 shard, version = event.get("shard"), event.get("map")
                 if shard is None or version is None:
                     continue
-                by = answers.setdefault((event["key"], version), {})
-                by[shard] = by.get(shard, 0) + 1
+                answers.setdefault(event["key"], []).append(
+                    (event.get("time", 0.0), version, shard))
     return answers
 
 
-def judge(keys, listings, values, shard_answers=None):
+def judge(keys, listings, values, shard_answers=None, require_shards=False):
     """Judges what the nodes answered. `listings` maps a target to its list
     of keys (in the order listed); `values` maps a target to {key: (status,
     body)}, status None when the key could not be read; `shard_answers` is
@@ -148,10 +156,24 @@ def judge(keys, listings, values, shard_answers=None):
             problems.append(f"{kind}: {text}")
 
     shard_answers = shard_answers or {}
-    counts["shard_answers"] = sum(sum(by.values()) for by in shard_answers.values())
-    for (key, version), by in sorted(shard_answers.items(), key=lambda kv: (kv[0][0], kv[0][1])):
-        if len(by) > 1:
-            bad("two_shards", f"{key} under map {version} answered by {sorted(by.items())}")
+    counts["shard_answers"] = sum(len(seen) for seen in shard_answers.values())
+    if require_shards and not counts["shard_answers"]:
+        bad("shards_not_checked", "no ack or read line names the shard that answered")
+    for key, seen in sorted(shard_answers.items()):
+        by_version = {}
+        for _, version, shard in seen:
+            by_version.setdefault(version, set()).add(shard)
+        for version, shards in sorted(by_version.items()):
+            if len(shards) > 1:
+                bad("two_shards", f"{key} under map {version} answered by {sorted(shards)}")
+        highest = None
+        for at, version, shard in seen:
+            if highest is not None and version < highest[0]:
+                bad("shard_regressions",
+                    f"{key} answered by {shard} under map {version} at {at}, "
+                    f"after {highest[1]} under map {highest[0]}")
+            if highest is None or version > highest[0]:
+                highest = (version, shard)
 
     acked = {}
     for key, record in sorted(keys.items()):
@@ -302,6 +324,8 @@ def main(argv=None):
     parser.add_argument("--parallel", type=int, default=8)
     parser.add_argument("--page", type=int, default=1000,
                         help="the most keys one listing answers (the app's 1,000)")
+    parser.add_argument("--require-shards", action="store_true",
+                        help="fail when no line names the shard that answered")
     parser.add_argument("--json", help="write the report here too")
     args = parser.parse_args(argv)
     try:
@@ -326,7 +350,7 @@ def main(argv=None):
     except Bad as error:
         print(f"shardcheck: {error}", file=sys.stderr)
         return 2
-    report = judge(keys, listings, values, shard_answers)
+    report = judge(keys, listings, values, shard_answers, args.require_shards)
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2)

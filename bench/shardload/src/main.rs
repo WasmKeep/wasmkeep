@@ -120,7 +120,9 @@ struct RunArgs {
     /// App actors per operation a second (`ceil(X * --rate)`, at least
     /// one), instead of `--actors`: an app actor runs one request at a time,
     /// so a slow write holds every later request of its keys. 4 to 8 keeps
-    /// an actor's queue short at the knee.
+    /// an actor's queue short at the knee. The actors are then this
+    /// generator's own, named `ACTOR_PREFIX GEN - i` (`writerg0-3`), so
+    /// generators do not share them.
     #[arg(long)]
     actors_per_rate: Option<f64>,
     /// Prefix of the app actor names.
@@ -494,7 +496,7 @@ struct Counts {
 #[allow(clippy::too_many_lines)]
 async fn key_writer(
     args: Arc<RunArgs>,
-    actors: usize,
+    (actor_prefix, actors): (Arc<str>, usize),
     log: Log,
     counts: Arc<Counts>,
     index: usize,
@@ -503,7 +505,7 @@ async fn key_writer(
 ) {
     let common = &args.common;
     let key = format!("{}{index}", args.key_prefix);
-    let actor = format!("{}{}", args.actor_prefix, index % actors);
+    let actor = format!("{actor_prefix}{}", index % actors);
     let path = actor_path(&common.path, &actor, &format!("kv/{key}"));
     let interval = Duration::from_secs_f64(args.keys as f64 / args.rate);
     let timeout = Duration::from_millis(common.timeout_ms);
@@ -635,6 +637,11 @@ async fn run(args: RunArgs) {
         args.keys > 0 && actors > 0,
         "--keys and --actors must be positive"
     );
+    let actor_prefix: Arc<str> = if args.actors_per_rate.is_some() {
+        format!("{}{}-", args.actor_prefix, args.generator).into()
+    } else {
+        args.actor_prefix.as_str().into()
+    };
     let seed = args
         .generator
         .bytes()
@@ -650,7 +657,7 @@ async fn run(args: RunArgs) {
         "keys": args.keys,
         "key_prefix": args.key_prefix,
         "actors": actors,
-        "actor_prefix": args.actor_prefix,
+        "actor_prefix": &*actor_prefix,
         "rate": args.rate,
         "phase": phase,
         "duration": args.duration,
@@ -675,7 +682,7 @@ async fn run(args: RunArgs) {
         let start = begin + Duration::from_secs_f64((index as f64 + phase) / args.rate);
         tasks.push(tokio::spawn(key_writer(
             args.clone(),
-            actors,
+            (actor_prefix.clone(), actors),
             log.clone(),
             counts.clone(),
             index,

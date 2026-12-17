@@ -154,7 +154,7 @@ class ShardCheck(unittest.TestCase):
                                          "status": "200", "shard": "users.2",
                                          "map": 3}) + "\n")
             shards = shardcheck.read_shard_answers([path])
-        self.assertEqual(shards[("key-0", 3)], {"users.0": 1, "users.1": 1, "users.2": 1})
+        self.assertEqual([a[2] for a in shards["key-0"]], ["users.0", "users.1", "users.2"])
         report = shardcheck.judge(keys, {n: list(GOOD_LISTING) for n in NODES},
                                   answers(GOOD_VALUES), shards)
         self.assertFalse(report["ok"])
@@ -182,6 +182,25 @@ class ShardCheck(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertFalse(report["two_shards_checked"])
         self.assertEqual(report["counts"]["shard_answers"], 0)
+        keys, _ = keys_of(GOOD_LOG)
+        report = shardcheck.judge(keys, {n: list(GOOD_LISTING) for n in NODES},
+                                  answers(GOOD_VALUES), {}, require_shards=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["counts"]["shards_not_checked"], 1)
+
+    def test_an_old_owner_answering_after_the_move_fails(self):
+        keys, _ = keys_of(GOOD_LOG)
+        shards = {"key-0": [(1.0, 3, "users.0"), (2.0, 4, "users.1"), (3.0, 3, "users.0")]}
+        report = shardcheck.judge(keys, {n: list(GOOD_LISTING) for n in NODES},
+                                  answers(GOOD_VALUES), shards)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["counts"]["shard_regressions"], 1)
+        self.assertEqual(report["counts"]["two_shards"], 0)
+        # Moving forward only, a shard per version: passes.
+        shards = {"key-0": [(1.0, 3, "users.0"), (2.0, 4, "users.1"), (3.0, 4, "users.1")]}
+        report = shardcheck.judge(keys, {n: list(GOOD_LISTING) for n in NODES},
+                                  answers(GOOD_VALUES), shards, require_shards=True)
+        self.assertTrue(report["ok"], report["problems"])
 
     def test_new_fields_and_read_lines_are_read(self):
         log = GOOD_LOG + [

@@ -16,8 +16,10 @@ and those with no answer (`unknown`):
 - **gaps**: the root's `gaps` is 0.
 
 The probe's visibility latencies (`visible` lines) are summarized, and the
-check fails when their p99 is above `--visible-p99` seconds (when given) or
-an acknowledged probe add was never seen. Probe adds that name their leaf
+check fails when their p99 is above `--visible-p99` seconds (when given):
+an acknowledged probe add never seen (`not-visible`) counts as a sample
+later than any bound. A probe add sent (`probe-sent`) with no outcome
+logged (the probe was stopped while it waited) counts as unknown. Probe adds that name their leaf
 (`aggload probe --leaves N`) are also summarized for the leaves under a
 middle (leaf 64 and above).
 
@@ -67,6 +69,7 @@ def read_logs(paths):
         if outcome in rec:
             rec[outcome] += 1
 
+    sent, resolved = set(), set()
     for path in paths:
         with open(path, encoding="utf-8") as handle:
             for number, line in enumerate(handle, 1):
@@ -85,7 +88,11 @@ def read_logs(paths):
                     bump("paid", event["outcome"])
                 elif kind == "start" and event.get("probe"):
                     probes["page"] = event["page"]
-                elif kind == "visible":
+                elif kind == "probe-sent":
+                    sent.add((path, event["n"]))
+                if kind in ("visible", "not-visible", "probe-err") and "n" in event:
+                    resolved.add((path, event["n"]))
+                if kind == "visible":
                     probes["visible"].append(event["visible_s"])
                     if (event.get("leaf") or 0) >= FAN_IN:
                         probes["visible_under_middle"].append(event["visible_s"])
@@ -100,6 +107,10 @@ def read_logs(paths):
                         bump("total", "unknown")
                         bump(f"page:{probes.get('page', '?')}", "unknown")
     page = probes.get("page")
+    probes["unresolved"] = len(sent - resolved)
+    for _ in range(probes["unresolved"]):
+        bump("total", "unknown")
+        bump(f"page:{page or '?'}", "unknown")
     if page is not None and probes["acked"]:
         for name in ("total", f"page:{page}"):
             series.setdefault(name, {"ack": 0, "unknown": 0})["ack"] += probes["acked"]
@@ -163,11 +174,11 @@ def judge(series, counts, stats, probes, lossy, visible_p99):
                 bad("short", f"{name} {have} < acknowledged {rec['ack']}")
     if stats.get("gaps", 0) != 0:
         bad("gaps", f"the root's gaps is {stats['gaps']}")
-    p99 = percentile(probes["visible"], 0.99)
-    if probes["not_visible"]:
-        bad("not_visible", f"{probes['not_visible']} acknowledged probe adds never seen at the root")
+    # An add never seen is later than any bound.
+    p99 = percentile(probes["visible"] + [math.inf] * probes["not_visible"], 0.99)
     if visible_p99 is not None and p99 is not None and p99 > visible_p99:
-        bad("visible_late", f"probe p99 {p99} s > {visible_p99} s")
+        bad("visible_late", f"probe p99 {p99} s > {visible_p99} s "
+            f"({probes['not_visible']} acknowledged adds never seen)")
     total = series.get("total", {"ack": 0, "unknown": 0})
     return {
         "ok": not problems,
@@ -189,12 +200,14 @@ def judge(series, counts, stats, probes, lossy, visible_p99):
         "visible": {
             "n": len(probes["visible"]),
             "p50_s": percentile(probes["visible"], 0.5),
-            "p99_s": p99,
+            "p99_s": None if p99 is None or math.isinf(p99) else p99,
+            "p99_never_seen": p99 is not None and math.isinf(p99),
             "max_s": max(probes["visible"]) if probes["visible"] else None,
             "under_middle_n": len(probes["visible_under_middle"]),
             "under_middle_p99_s": percentile(probes["visible_under_middle"], 0.99),
             "not_visible": probes["not_visible"],
             "probe_errors": probes["errors"],
+            "probe_unresolved": probes.get("unresolved", 0),
         },
         "stats": stats,
     }

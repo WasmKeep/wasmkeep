@@ -16,10 +16,16 @@ interval; that resolution is in the report. When the status answer carries
 the source's own `closed_ms` (the time a window that was reopened stayed
 closed, ADR 0049) and `reopenings`, their last values are reported too.
 Failed polls (`poll-err`) inside a change are counted: a window measured
-across them is less precise.
+across them is less precise; the summary counts them all.
 
-Prints one JSON line per change, then a summary line. Exit status 0, or 2
-when a log cannot be read. `bench/test_shardwindow.py` is its test.
+A change can start and end between two polls (on an idle node it takes a
+fraction of a second, and a status call that reads every shard can take
+longer than that): then only `last_ended` moves. Such changes are counted
+in `not_seen`, never passed over. With `--require-window`, the exit status
+is 1 when a change was not seen, or ended without a measured window.
+
+Prints one JSON line per change, then a summary line. Exit status 0 (or 1,
+above), or 2 when a log cannot be read. `bench/test_shardwindow.py` is its test.
 Standard library only.
 """
 
@@ -52,7 +58,15 @@ def read_lines(paths):
 
 def changes(lines, interval_ms):
     """Returns one record per change seen, in order."""
+    return analyze(lines, interval_ms)["changes"]
+
+
+def analyze(lines, interval_ms):
+    """Returns {"changes": one record per change seen, "not_seen": changes
+    that ended between two polls, "poll_errors": failed polls}."""
     out, current = [], None
+    not_seen, poll_errors = [], 0
+    last_idle = None  # (time, last_ended, changes closed by then)
 
     def close(at):
         nonlocal current
@@ -75,6 +89,7 @@ def changes(lines, interval_ms):
     for line in lines:
         kind = line.get("t")
         if kind == "poll-err":
+            poll_errors += 1
             if current is not None:
                 current["poll_errors"] += 1
             continue
@@ -83,6 +98,14 @@ def changes(lines, interval_ms):
         at, step, op = line["time"], line.get("step"), line.get("op")
         if step == "idle":
             close(at)
+            ended = line.get("last_ended")
+            if ended is not None:
+                if last_idle is not None:
+                    missed = ended - last_idle[1] - (len(out) - last_idle[2])
+                    if missed > 0:
+                        not_seen.append({"after": last_idle[0], "before": at,
+                                         "count": missed, "last_ended": ended})
+                last_idle = (at, ended, len(out))
             continue
         if current is not None and op is not None and current["op"] != op:
             close(at)
@@ -109,7 +132,7 @@ def changes(lines, interval_ms):
             if name in line:
                 current[name] = line[name]
     close(None)
-    return out
+    return {"changes": out, "not_seen": not_seen, "poll_errors": poll_errors}
 
 
 def main(argv=None):
@@ -117,13 +140,16 @@ def main(argv=None):
     parser.add_argument("--status", action="append", required=True)
     parser.add_argument("--interval-ms", type=int, default=200,
                         help="the poller's --interval-ms (the resolution)")
+    parser.add_argument("--require-window", action="store_true",
+                        help="exit 1 when a change was not seen or has no window")
     parser.add_argument("--json", help="write the report here too")
     args = parser.parse_args(argv)
     try:
-        found = changes(read_lines(args.status), args.interval_ms)
+        report = analyze(read_lines(args.status), args.interval_ms)
     except (Bad, OSError) as error:
         print(f"shardwindow: {error}", file=sys.stderr)
         return 2
+    found = report["changes"]
     for change in found:
         print(json.dumps(change))
     windows = [c["closed_window_s"] for c in found if c["closed_window_s"] is not None]
@@ -131,12 +157,19 @@ def main(argv=None):
         "changes": len(found),
         "ended": sum(1 for c in found if c["ended_at"] is not None),
         "closed_window_max_s": max(windows) if windows else None,
+        "without_window": sum(1 for c in found
+                              if c["ended_at"] is not None and c["closed_window_s"] is None),
+        "not_seen": sum(n["count"] for n in report["not_seen"]),
+        "poll_errors": report["poll_errors"],
         "resolution_ms": args.interval_ms,
     }
     print(json.dumps(summary))
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
-            json.dump({"changes": found, "summary": summary}, handle, indent=2)
+            json.dump({"changes": found, "not_seen": report["not_seen"],
+                       "summary": summary}, handle, indent=2)
+    if args.require_window and (summary["not_seen"] or summary["without_window"]):
+        return 1
     return 0
 
 

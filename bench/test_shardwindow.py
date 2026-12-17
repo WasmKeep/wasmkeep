@@ -76,6 +76,28 @@ class Changes(unittest.TestCase):
         # The window ends when the next change is seen.
         self.assertEqual(found[0]["closed_window_s"], 1.0)
 
+    def test_a_change_between_two_polls_is_counted(self):
+        lines = [status(1.0, "idle", last_ended=3),
+                 {"t": "poll-err", "time": 1.5, "target": "http://n1", "reason": "timeout"},
+                 status(2.0, "idle", last_ended=4),
+                 status(3.0, "copying", 5), status(4.0, "idle", last_ended=5)]
+        report = shardwindow.analyze(lines, 50)
+        self.assertEqual(len(report["changes"]), 1)
+        self.assertEqual(report["not_seen"],
+                         [{"after": 1.0, "before": 2.0, "count": 1, "last_ended": 4}])
+        self.assertEqual(report["poll_errors"], 1)
+
+    def test_require_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "status.ndjson")
+            with open(path, "w", encoding="utf-8") as handle:
+                for line in (status(1.0, "idle", last_ended=3),
+                             status(2.0, "idle", last_ended=4)):
+                    handle.write(json.dumps(line) + "\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(shardwindow.main(["--status", path]), 0)
+                self.assertEqual(shardwindow.main(["--status", path, "--require-window"]), 1)
+
     def test_no_window_seen(self):
         lines = [status(1.0, "copying", 1), status(2.0, "cleaning", 1),
                  status(3.0, "idle")]

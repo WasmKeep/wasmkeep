@@ -43,7 +43,8 @@
 //! and logs `{"t":"visible", "n", "leaf", "ack_ms", "visible_s"}` (seconds
 //! from the answer to the first read that shows it) or
 //! `{"t":"not-visible", ...}` after `--give-up-secs` (10); an add without an
-//! answer is logged `probe-err` and not waited for. With `--leaves N
+//! answer is logged `probe-err` and not waited for; each add is preceded by
+//! a `probe-sent` line, so an add the probe was stopped in counts as unknown. With `--leaves N
 //! --min-leaf M` each add's key is one that the tree's `Leaves(N)` route
 //! sends to a leaf numbered `M` or above (64 and above: a leaf under a
 //! middle). Every line is written as it happens. The probe stops, with an
@@ -659,6 +660,9 @@ async fn probe_adds(args: &ProbeArgs, log: &Log, acked: Arc<AtomicU64>) {
         let started = Instant::now();
         let (key, leaf) = probe_key(n, args.leaves, args.min_leaf);
         let start = now();
+        // Before the add: a probe stopped while it waits for the answer
+        // leaves this line, and the checker counts the add as unknown.
+        log.line(json!({"t": "probe-sent", "time": start, "n": n, "leaf": leaf}));
         let r = request(
             &args.target,
             "POST",

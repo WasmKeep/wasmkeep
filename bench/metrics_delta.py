@@ -20,6 +20,8 @@ and its p50, p90 and p99 as the upper bound of the bucket each falls in
 (`"+Inf"` beyond the last). A series that went down (the node restarted
 during the step) is reported with `"reset": true` and its after value, as
 the step's figure is then unknown.
+The percentiles are bucket bounds (as coarse as the buckets: 0.25 s, 1 s,
+5 s for some families): diagnostic, too coarse to set a bound's number.
 
 Prints one JSON object (per pair with `--log`). Exit status 0, or 2 when a
 file cannot be read. `bench/test_metrics_delta.py` is its test. Standard

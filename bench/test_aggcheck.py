@@ -100,8 +100,33 @@ class Judge(unittest.TestCase):
 
     def test_gaps_and_visibility(self):
         self.assertIn("gaps: the root's gaps is 2", self.judge(GOOD, {"gaps": 2})["problems"])
-        self.assertIn("visible_late: probe p99 3.5 s > 3.0 s", self.judge(GOOD, visible=3.0)["problems"])
+        self.assertIn("visible_late: probe p99 3.5 s > 3.0 s (0 acknowledged adds never seen)",
+                      self.judge(GOOD, visible=3.0)["problems"])
         self.assertTrue(self.judge(GOOD, visible=6.0)["ok"])
+
+    def test_a_probe_add_never_seen_and_one_cut_short(self):
+        probe = PROBE[:-1] + [
+            json.dumps({"t": "probe-sent", "time": 2.4, "n": 3}),
+            json.dumps({"t": "not-visible", "time": 2.4, "n": 3, "ack_ms": 3.0}),
+            json.dumps({"t": "probe-sent", "time": 2.6, "n": 4}),  # stopped here
+        ]
+        paths = logs(RUN, probe)
+        try:
+            series, probes = aggcheck.read_logs(paths)
+        finally:
+            for p in paths:
+                os.unlink(p)
+        self.assertEqual(probes["unresolved"], 1)
+        # The add the probe was stopped in may count: unknown.
+        self.assertEqual(series["page:probe"], {"ack": 3, "unknown": 1})
+        counts = dict(GOOD, total=8, **{"page:probe": 4})
+        report = aggcheck.judge(series, counts, {"gaps": 0}, probes, False, None)
+        self.assertTrue(report["ok"], report["problems"])
+        self.assertTrue(report["visible"]["p99_never_seen"])
+        self.assertIsNone(report["visible"]["p99_s"])
+        report = aggcheck.judge(series, counts, {"gaps": 0}, probes, False, 10.0)
+        self.assertIn("visible_late: probe p99 inf s > 10.0 s (1 acknowledged adds never seen)",
+                      report["problems"])
 
     def test_a_series_no_log_names_fails_and_is_listed(self):
         # A probe of another run, on a page of its own, adding to this app.

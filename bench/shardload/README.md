@@ -34,22 +34,28 @@ target with each operation.
 An app actor runs one request at a time, so with few of them one slow write
 holds every later request of the keys behind it, and the run measures the
 generator's queue rather than the store. `--actors-per-rate X` sets
-`A = ceil(X * R)`; 4 to 8 keeps each actor's queue short at the knee.
+`A = ceil(X * R)`; 4 to 8 keeps each actor's queue short at the knee. The
+actors are then the generator's own (`writerg0-0`, `writerg0-1`, … for
+`--gen g0`), so generators do not share them. Keep `X` the same over a
+ladder's steps: a step that reaches new actors starts them cold.
 
 Keys start `1/R` seconds apart, so one generator spreads its operations over
 the interval. Several generators at the same rate would still send
-together: give generator `g` of `G` the phase `--phase g/G` (a fraction of
-`1/R`), or `--phase random`.
+together: give generator `g` of `G` the phase `g/G` written as a decimal
+(`--phase 0`, `--phase 0.333`, `--phase 0.667` for three), or
+`--phase random`.
 
 A failed attempt (connection error, `5xx`, no answer) is sent again with the
 **same value**, to the next target, until it is acknowledged, `--max-attempts`
-(12) have failed or `--give-up-secs` (120) have passed. The wait before a
+(12) have failed (with the default waits, after about 30 to 55 s of
+refusals) or `--give-up-secs` (120) have passed. The wait before a
 retry doubles from `--retry-ms` (250) up to `--retry-max-ms` (8000), each
 drawn between half and all of it, so writers refused together do not come
 back together. An attempt not answered within `--timeout-ms` is logged
 `timeout` and **then waited for** (up to the give-up time): no other attempt
 of that write starts while the first may still be applied, and its late
-answer counts (`"late": true` on the `ack`). Any other answer is not
+answer counts (`"late": true` on the `ack`; for a knee, a late answer
+was not answered in time). Any other answer is not
 retried. Give each generator writing the same store its own `--gen` **and**
 its own `--key-prefix`: the checker orders a key's writes by their number.
 
@@ -60,7 +66,9 @@ start and at the end of the run into `LOG.start-I.prom` and
 `LOG.end-I.prom`, beside the log; `python3 bench/metrics_delta.py --log LOG`
 then gives what each node counted during the run: a direct durable write's
 time (`wasmkeep_durable_write_seconds`), the mailbox wait by class, events by
-class and outcome, and bucket requests.
+class and outcome, and bucket requests. Its percentiles are the bounds of
+the histogram's buckets (0.25 s, 1 s, 5 s, …): they say where time went,
+and are too coarse to set a bound's number.
 
 The log (`--log`, which must not exist) has one JSON object per line, times
 in Unix seconds:
@@ -76,9 +84,12 @@ in Unix seconds:
 | `end` | counts: `sent`, `acked`, `late`, `errors`, `timeouts`, `gave_up`, `refused`, `reads`, `read_ok` |
 
 `shard` and `map` are the answer's `x-shard` and `x-shard-map` headers: the
-shard that answered and the map version it answered under, when the app
-sends them. The checker fails when two shards answered one key under one
-map version.
+shard that answered and the map version under which that shard served the
+key (the shard's own, not the caller's snapshot), when the app sends them.
+The checker fails when two shards answered one key under one map version,
+or when a key was answered under a lower version after a higher one. The
+example does not send them yet: they need the SDK's map client to say
+which shard answered.
 
 ## The poller
 
@@ -116,8 +127,10 @@ or leaves out an acknowledged one; when two nodes' listings or two nodes'
 values differ; when an acknowledged key reads `404`, cannot be read, or
 holds a value never sent for it or older than its last acknowledged write;
 when a key's acknowledged versions do not grow; and when two shards
-answered one key under one map version (the `shard` and `map` fields; the
-report's `two_shards_checked` is false when no line had them). A key never
+answered one key under one map version, or a key was answered under a
+lower map version after a higher one (the `shard` and `map` fields). The
+report's `two_shards_checked` is false when no line had them;
+`--require-shards` then fails the check. A key never
 acknowledged may be absent or hold any value sent for it. Reads failing
 with a `5xx` or no answer are retried for `--give-up` seconds.
 
@@ -141,9 +154,14 @@ seen and how long until the next) and its closed window: from the first
 poll showing the source `closed`, `sealed` or `committed` (its range refused
 `503 closed`) to the first poll showing a later step or `idle`, each end
 known to one poll interval. The source's own `closed_ms` and `reopenings`
-are reported when the status answer carries them. Poll at 200 ms only a
-status call that asks no shard: a poller of a call that reads every shard
-times out under load.
+are reported when the status answer carries them. A change that started
+and ended between two polls only moves `last_ended`: it is counted in
+`not_seen`, and `--require-window` exits 1 when a change was not seen or
+ended without a measured window. Poll at 200 ms only a status call that
+asks no shard: a poller of a call that reads every shard times out under
+load, and on one idle node that call took about 300 ms a poll during a
+copy, longer than the window itself. The example's `admin/status` still
+reads every shard until the SDK's cheap call is in.
 
 ## A dry run on one node
 
