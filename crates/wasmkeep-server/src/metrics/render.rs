@@ -779,6 +779,18 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
     );
     counter(
         &mut out,
+        "wasmkeep_local_reclaimed_total",
+        "Removed actors whose local files this node reclaimed: actors it held before another node removed them (ADR 0054).",
+        m.local_reclaimed.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "wasmkeep_local_reclaimed_bytes_total",
+        "Bytes of the local files of removed actors this node reclaimed.",
+        m.local_reclaimed_bytes.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
         "wasmkeep_websocket_sweep_reads_total",
         "Ownership records the WebSocket owner sweep read.",
         m.websocket_sweep_reads.load(Ordering::Relaxed),

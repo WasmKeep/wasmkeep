@@ -91,6 +91,8 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_expiry_due` | gauge | none | Ownership records past their class's idle limit, with no alarm entry in the part of the index read and none armed on this node, in the windows the last idle-expiry pass of this node listed (at most ten pages of each class, from where the pass before stopped); 0 while the node does not collect. |
 | `wasmkeep_expiry_kept_total` | counter | `reason` (`changed`, `alarm`, `socket`, `active`, `deleted`, `failed`) | Idle-expiry candidates kept. |
 | `wasmkeep_records_removed_total` | counter | `by` (`pass`, `expiry`, `finisher`) | Ownership records of ended actors removed with their last history (ADR 0054). |
+| `wasmkeep_local_reclaimed_total` | counter | none | Removed actors whose local files this node reclaimed (ADR 0054, amendment 25). |
+| `wasmkeep_local_reclaimed_bytes_total` | counter | none | Bytes those reclaimed files held. |
 
 ## Cluster, leases and failover
 

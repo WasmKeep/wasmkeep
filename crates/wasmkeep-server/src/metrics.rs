@@ -726,6 +726,10 @@ pub(crate) struct Metrics {
     /// Records of ended actors removed (ADR 0054), by `by`: the removal
     /// `pass`, idle `expiry` inline, or a `finisher` of a stale mark.
     pub(crate) records_removed: Family<AtomicU64>,
+    /// Removed actors whose local files this node reclaimed (ADR 0054,
+    /// amendment 25), and the bytes those files held.
+    pub(crate) local_reclaimed: AtomicU64,
+    pub(crate) local_reclaimed_bytes: AtomicU64,
     /// Ownership records the WebSocket owner sweep read.
     pub(crate) websocket_sweep_reads: AtomicU64,
     /// Ownership records the WebSocket owner sweep could not decode and
@@ -1198,6 +1202,15 @@ pub(crate) fn expiry_kept(reason: &str) {
 /// ([`RECORDS_REMOVED_BY`]).
 pub(crate) fn record_removed(by: &str) {
     inc(&METRICS.records_removed.get(&[("by", by)]));
+}
+
+/// Counts a removed actor whose local files this node reclaimed, and the
+/// `bytes` they held (ADR 0054, amendment 25).
+pub(crate) fn local_reclaimed(bytes: u64) {
+    inc(&METRICS.local_reclaimed);
+    METRICS
+        .local_reclaimed_bytes
+        .fetch_add(bytes, Ordering::Relaxed);
 }
 
 /// Counts an actor delete that failed to be recorded, by `how`.

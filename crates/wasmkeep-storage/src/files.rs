@@ -37,7 +37,8 @@ pub const RESTORE: &str = ".restore";
 /// left without its database into a new one), the sidecar before the file
 /// it vouches for, and the database last: once it is gone the whole set
 /// is. A delete cut short (a crash, an error) leaves the files it had not
-/// reached; they stay until the same actor is deleted again on this node.
+/// reached; they stay until the same actor is deleted again on this node,
+/// or reclaimed once it is removed (ADR 0054, amendment 25).
 /// No suffix ends in `.db`, so no file of the set is another actor's
 /// database.
 pub const DELETE_ORDER: [&str; 9] = [

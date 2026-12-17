@@ -62,6 +62,7 @@ mod load;
 mod memory;
 mod moving;
 mod rebalancing;
+mod reclaim;
 mod removal;
 mod requests;
 mod restores;

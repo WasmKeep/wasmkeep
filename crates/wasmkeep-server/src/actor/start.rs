@@ -482,6 +482,13 @@ impl ActorService {
                 Arc::downgrade(&service.inner),
                 Arc::clone(&cluster),
             ));
+            // The reclaim of removed actors' local files (ADR 0054,
+            // amendment 25), on every node.
+            tokio::spawn(reclaim::reclaim_loop(
+                Arc::downgrade(&service.inner),
+                Arc::clone(&cluster),
+                storage.clone(),
+            ));
             // Idle passes (ADR 0042, section 3), on the node that released
             // each actor, while this runtime's epoch is the app's.
             tokio::spawn(compaction::compaction_loop(

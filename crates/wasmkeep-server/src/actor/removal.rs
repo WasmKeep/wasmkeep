@@ -14,7 +14,8 @@
 //! `wasmkeep_cluster::removal::remove`: the generation floor, the mark,
 //! the history, the mark's delete, the entries. A removal stopped before
 //! its mark releases the hold; one stopped after it leaves the mark for a
-//! finisher. The node's local files of the actor go, as after a delete.
+//! finisher. The node's local files of the actor go, as after a delete;
+//! other nodes' copies go by their own sweep (`reclaim.rs`, amendment 25).
 //! Idle expiry runs the same steps inline, under the hold its job already
 //! has, when it finds a deleted actor whose record is old enough
 //! ([`ActorState::remove_under_hold`]).
