@@ -164,6 +164,16 @@ durable write is 0.42 s at p99 (#727). Wasmtime stays 50.0.4.
 
 ### Fixed
 
+- **A call whose answer says its outcome is unknown no longer counts an
+  aggregation add twice** (ADR 0023, amendment of 2026-12-17). When the
+  calling node's pin lapsed while a call ran on another node, that node
+  answered `503` with `x-wasmkeep-outcome: unknown` (the call may have
+  run), but `actors.call` dropped every `x-wasmkeep-` header of an
+  answer, that one included. The calling guest saw a plain `503`, and the
+  aggregation clients (Rust, TypeScript, Go, Python) sent the add to the
+  next leaf as one that never ran, so it counted twice. A hop's answer
+  the host made now keeps `x-wasmkeep-outcome: unknown` for the calling
+  guest; a guest's answer still passes no name of the range on.
 - **An aggregation leaf under steady adds flushes every `flushEveryMs`
   again, not about once a minute** (#728, ADR 0047, amendment of
   2026-12-17). After a seal and a send the leaf's alarm waited for the
