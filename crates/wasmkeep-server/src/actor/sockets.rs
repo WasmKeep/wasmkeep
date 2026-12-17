@@ -2,6 +2,7 @@
 //! runs one connection.
 
 use super::*;
+use wasmkeep_runtime::WaitClass;
 
 impl ActorState {
     /// `on-websocket-open`: whether to keep connection `conn`.
@@ -435,10 +436,15 @@ impl ServiceInner {
         let context = crate::traces::current();
         let result = self
             .mailboxes
-            .submit_wait_timed(&address, self.wall, move |s: &mut ActorState, waited| {
-                s.record_mailbox_wait(waited);
-                Box::pin(crate::traces::scope(context, s.ws_open(id, path, opener)))
-            })
+            .submit_wait_timed_as(
+                &address,
+                self.wall,
+                WaitClass::Patient,
+                move |s: &mut ActorState, waited| {
+                    s.record_mailbox_wait(waited);
+                    Box::pin(crate::traces::scope(context, s.ws_open(id, path, opener)))
+                },
+            )
             .await;
         let by_guest = matches!(result, Ok(Ok(Err(_))));
         // Only the guest's own reason reaches the client; host failures
@@ -641,10 +647,15 @@ impl ServiceInner {
             // One event per message, in order; waiting on it is the backpressure.
             let delivered = self
                 .mailboxes
-                .submit_wait_timed(&address, self.wall, move |s: &mut ActorState, waited| {
-                    s.record_mailbox_wait(waited);
-                    Box::pin(s.ws_message(id, msg))
-                })
+                .submit_wait_timed_as(
+                    &address,
+                    self.wall,
+                    WaitClass::Patient,
+                    move |s: &mut ActorState, waited| {
+                        s.record_mailbox_wait(waited);
+                        Box::pin(s.ws_message(id, msg))
+                    },
+                )
                 .await;
             if let Err(error) = delivered {
                 code = if matches!(error, MailboxError::Capacity(_)) {
@@ -803,7 +814,7 @@ impl ServiceInner {
                         };
                         let delivered = self
                             .mailboxes
-                            .submit_wait_timed(&address, self.wall, move |s: &mut ActorState, waited| {
+                            .submit_wait_timed_as(&address, self.wall, WaitClass::Patient, move |s: &mut ActorState, waited| {
                                 s.record_mailbox_wait(waited);
                                 Box::pin(s.ws_message(id, msg))
                             })

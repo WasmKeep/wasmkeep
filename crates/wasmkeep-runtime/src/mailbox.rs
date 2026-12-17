@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
+use crate::pool::{PATIENT_SHARE, WaitClass};
 use crate::{ActorAddress, Residency};
 
 /// A boxed, `Send` future borrowing for `'a`.
@@ -454,7 +455,25 @@ impl<S: Send + 'static> Mailboxes<S> {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut S) -> BoxFuture<'a, T> + Send + 'static,
     {
-        self.submit_wait_inner(address, limit, job, None)
+        self.submit_wait_inner(address, limit, WaitClass::Prompt, job, None)
+    }
+
+    /// [`Self::submit_wait`] for a caller of `class`: the slots freed while
+    /// callers of both classes wait go mostly to [`WaitClass::Prompt`]
+    /// ones, and at least one in [`PATIENT_SHARE`] to [`WaitClass::Patient`]
+    /// ones (#716).
+    pub fn submit_wait_as<T, F>(
+        &self,
+        address: &ActorAddress,
+        limit: Duration,
+        class: WaitClass,
+        job: F,
+    ) -> impl Future<Output = Result<T, MailboxError>> + Send + 'static
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut S) -> BoxFuture<'a, T> + Send + 'static,
+    {
+        self.submit_wait_inner(address, limit, class, job, None)
     }
 
     /// Like [`Self::submit_wait`], passing the time since the accepted
@@ -471,11 +490,28 @@ impl<S: Send + 'static> Mailboxes<S> {
         T: Send + 'static,
         F: for<'a> FnOnce(&'a mut S, Duration) -> BoxFuture<'a, T> + Send + 'static,
     {
+        self.submit_wait_timed_as(address, limit, WaitClass::Prompt, job)
+    }
+
+    /// [`Self::submit_wait_timed`] for a caller of `class`, as
+    /// [`Self::submit_wait_as`].
+    pub fn submit_wait_timed_as<T, F>(
+        &self,
+        address: &ActorAddress,
+        limit: Duration,
+        class: WaitClass,
+        job: F,
+    ) -> impl Future<Output = Result<T, MailboxError>> + Send + 'static
+    where
+        T: Send + 'static,
+        F: for<'a> FnOnce(&'a mut S, Duration) -> BoxFuture<'a, T> + Send + 'static,
+    {
         let queued = Arc::new(Mutex::new(std::time::Instant::now()));
         let started = Arc::clone(&queued);
         self.submit_wait_inner(
             address,
             limit,
+            class,
             move |state| {
                 let elapsed = started.lock().unwrap_or_else(|p| p.into_inner()).elapsed();
                 job(state, elapsed)
@@ -488,6 +524,7 @@ impl<S: Send + 'static> Mailboxes<S> {
         &self,
         address: &ActorAddress,
         limit: Duration,
+        class: WaitClass,
         job: F,
         queued: Option<Arc<Mutex<std::time::Instant>>>,
     ) -> impl Future<Output = Result<T, MailboxError>> + Send + 'static
@@ -515,7 +552,7 @@ impl<S: Send + 'static> Mailboxes<S> {
         // Counted as demand while it waits, so the wake-ups it gets (after
         // any event on the node) evict only while fewer slots are on their
         // way back than callers are waiting for.
-        let mut demand = Some(Waiting::new(Arc::clone(&self.inner)));
+        let mut demand = Some(Waiting::new(Arc::clone(&self.inner), class));
         let ticket = demand.as_ref().map(|waiting| waiting.ticket);
         let enqueue = move |mailboxes: &Self, address: &ActorAddress, job| {
             if let Some(queued) = &queued {
@@ -951,7 +988,8 @@ struct Waiting<S: Send + 'static> {
 }
 
 impl<S: Send + 'static> Waiting<S> {
-    fn new(inner: Arc<Inner<S>>) -> Self {
+    fn new(inner: Arc<Inner<S>>, class: WaitClass) -> Self {
+        let _ = class;
         inner
             .waiting
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

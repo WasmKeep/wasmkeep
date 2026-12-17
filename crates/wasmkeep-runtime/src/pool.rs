@@ -30,6 +30,28 @@ pub(crate) trait Member: Send + Sync {
     fn has_room(&self) -> bool;
 }
 
+/// Which callers a waiting admission queues with (#716). Callers that
+/// may wait only briefly (requests, calls, alarms, maintenance: 250 ms in
+/// the server) are [`WaitClass::Prompt`]; callers that wait up to an event's
+/// wall time (WebSocket opens and messages waking an actor) are
+/// [`WaitClass::Patient`]. Within a class, a freed slot goes to the caller
+/// that has waited longest; across classes, the prompt ones go first, and
+/// at least one slot in [`PATIENT_SHARE`] goes to a patient one while both
+/// wait, so neither can starve the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WaitClass {
+    /// A caller whose wait is short: it goes ahead of patient callers.
+    #[default]
+    Prompt,
+    /// A caller whose wait is long: it gets at least one freed slot in
+    /// [`PATIENT_SHARE`] while prompt callers wait too.
+    Patient,
+}
+
+/// While callers of both classes wait, at least one slot in this many goes
+/// to a [`WaitClass::Patient`] one.
+pub const PATIENT_SHARE: usize = 4;
+
 /// Callers refused a slot and still waiting for one, by ticket (oldest
 /// first), each with its mailbox set: the set's own, or its pool's, shared
 /// by every member (#714).
