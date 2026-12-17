@@ -960,7 +960,10 @@ What the build found, and what it changed in the record above.
       is ever reclaimed: such copies stay as before, until a wake sets
       them aside.
     - The marker is checked at the sweep's first pass, at the node's
-      start, before the node writes a sidecar there.
+      start, before the node writes a sidecar there, and at every pass
+      after. Below the upgrade floor of `0.15` (no removal runs) the
+      sweep reads and writes nothing: neither the object nor the marker,
+      nor the generation floor.
     - Copies written before a node first ran `0.16.1` are not reclaimed
       either, since nothing tells which root they belong to. An operator
       may remove them.

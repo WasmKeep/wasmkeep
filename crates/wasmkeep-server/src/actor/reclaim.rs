@@ -363,7 +363,8 @@ pub(super) async fn reclaim_loop(
     let dir = storage.config().data_dir.join(&storage.state().dir);
     // The root, read once (the process serves one); the first pass at
     // once, so the marker is written (or kept) before this node writes any
-    // sidecar under this root.
+    // sidecar under this root, once the app is at the upgrade floor of
+    // 0.15.
     let mut root: Option<String> = None;
     let mut first = true;
     loop {
@@ -377,6 +378,11 @@ pub(super) async fn reclaim_loop(
         if inner.mailboxes.is_closed() {
             return;
         }
+        // Below the upgrade floor of 0.15 no removal runs: nothing is read
+        // nor written for the reclaim.
+        let Ok(Some((removals, floor))) = cluster.reclaim_floor().await else {
+            continue;
+        };
         let root = match &root {
             Some(root) => root.clone(),
             None => match root_name(&cluster).await {
@@ -386,9 +392,6 @@ pub(super) async fn reclaim_loop(
                     continue;
                 }
             },
-        };
-        let Ok((removals, floor)) = cluster.reclaim_floor().await else {
-            continue;
         };
         let since = {
             let dir = dir.clone();

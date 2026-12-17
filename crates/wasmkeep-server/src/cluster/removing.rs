@@ -140,24 +140,21 @@ impl Cluster {
     /// node's data) keeps adopting its local databases. `Err`: no answer,
     /// or a floor this node refuses; nothing is adopted or set aside.
     pub(crate) async fn removals_floor(&self) -> Result<bool, String> {
-        Ok(self
-            .floors(false)
-            .await?
-            .is_some_and(|(removals, _)| removals))
+        Ok(self.floors().await?.is_some_and(|(removals, _)| removals))
     }
 
     /// [`Self::removals_floor`], and the generation floor read now (ADR
-    /// 0054, amendment 25): whether a removal may have run (the upgrade
-    /// floor at 0.15 or later and the generation floor above 0), and that
-    /// floor, read whatever the upgrade floor, as the reclaim of removed
-    /// actors' local files keeps it.
-    pub(crate) async fn reclaim_floor(&self) -> Result<(bool, u64), String> {
-        Ok(self.floors(true).await?.unwrap_or((false, 0)))
+    /// 0054, amendment 25): `None` below the upgrade floor of 0.15 (the
+    /// generation floor then not read); otherwise whether a removal may
+    /// have run (the generation floor above 0), and that floor, which the
+    /// reclaim of removed actors' local files keeps.
+    pub(crate) async fn reclaim_floor(&self) -> Result<Option<(bool, u64)>, String> {
+        self.floors().await
     }
 
-    /// The two floors: `None` below the upgrade floor of 0.15 unless
-    /// `always` (the generation floor then not read).
-    async fn floors(&self, always: bool) -> Result<Option<(bool, u64)>, String> {
+    /// The two floors: `None` below the upgrade floor of 0.15 (the
+    /// generation floor then not read).
+    async fn floors(&self) -> Result<Option<(bool, u64)>, String> {
         let mut at_since = self
             .removals
             .floor_read
@@ -171,7 +168,7 @@ impl Cluster {
                         self.removals
                             .floor_read
                             .store(true, std::sync::atomic::Ordering::SeqCst);
-                    } else if !always {
+                    } else {
                         return Ok(None);
                     }
                 }
