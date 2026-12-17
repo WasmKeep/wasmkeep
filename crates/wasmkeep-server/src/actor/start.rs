@@ -483,7 +483,17 @@ impl ActorService {
                 Arc::clone(&cluster),
             ));
             // The reclaim of removed actors' local files (ADR 0054,
-            // amendment 25), on every node.
+            // amendment 25), on every node. A marker of another place goes
+            // before the node serves (local only: one small read, a remove
+            // and a directory fsync at most, as the data directory's own
+            // marker is checked at start).
+            {
+                let dir = storage.config().data_dir.join(&storage.state().dir);
+                let place = reclaim::place_of(&cluster);
+                if let Err(e) = reclaim::forget_marker(&dir, Some(&place)) {
+                    tracing::warn!(error = %e, "reclaim: the marker of the bucket root could not be checked");
+                }
+            }
             tokio::spawn(reclaim::reclaim_loop(
                 Arc::downgrade(&service.inner),
                 Arc::clone(&cluster),

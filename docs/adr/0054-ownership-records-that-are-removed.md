@@ -945,31 +945,54 @@ What the build found, and what it changed in the record above.
 
     So the root is named and bound locally:
     - The app's control folder gets one new object,
-      `apps/<tenant>/<app>/reclaim-root`. The first `0.16.1` node that
-      finds it absent writes it once (create-only) with a random id:
-      `wasmkeep-reclaim-root 1`, a newline, the id, a newline.
-    - The node names its root as the store, the prefix, the app and that
-      id. It keeps a marker `.reclaim` in its folder of databases, written
-      through a temporary file and fsynced. The marker holds that name,
-      the time the node started to reclaim for it, and the highest
-      generation floor the node has read there.
+      `apps/<tenant>/<app>/reclaim-root`. A `0.16.1` node that finds it
+      absent writes it (create-only) with a random id:
+      `wasmkeep-reclaim-root 1`, a newline, the id, a newline. It is
+      reset, and so written again with another id, by an app delete and
+      by a restore's abort or undo. A bucket cloned outside WasmKeep
+      carries the same id: there only the rule on a floor gone down
+      (below) protects.
+    - The node names its root as its place (the store, the prefix, the
+      app: known without a request) and that id. It keeps a marker
+      `.reclaim` in its folder of databases, written through a temporary
+      file and fsynced. The marker holds that name, a time, and the
+      highest generation floor the node has read there.
     - A copy is reclaimed only if its sidecar was written after the
       marker's time, that is, by this node replicating to this root.
-    - A node given another root, or a root whose generation floor went
-      down (a rollback), writes the marker again. No copy written before
-      is ever reclaimed: such copies stay as before, until a wake sets
-      them aside.
-    - The marker is checked at the sweep's first pass, at the node's
-      start, before the node writes a sidecar there, and at every pass
-      after. Below the upgrade floor of `0.15` (no removal runs) the
-      sweep reads and writes nothing: neither the object nor the marker,
-      nor the generation floor.
+    - A node whose marker names another root, or a root whose generation
+      floor went down (a rollback), writes the marker again, its time
+      after every file in the folder then (the later of now and the
+      newest file's time, plus a millisecond, so a clock stepped back
+      cannot date an older file after it). No copy written before is
+      ever reclaimed: such copies stay as before, until a wake sets them
+      aside.
+    - A marker must never outlive a stay on another root: back on the
+      first root, the sidecars written meanwhile would be newer than its
+      time. So, with no request:
+      - at the node's start, before it serves, and at every pass, a
+        marker whose place is not this node's is removed;
+      - a pass that finds the app below the upgrade floor of `0.15` (no
+        removal runs there) removes the marker, and reads and writes
+        nothing else for the reclaim: neither the object nor the
+        generation floor.
+      What is left: a node given another root at the same place (the
+      same store, prefix and app, as a bucket replaced under the same
+      name) that leaves it before a pass there removed or rewrote the
+      marker (none confirmed the root, or the node stopped before its
+      first pass read the upgrade floor). Its sidecars written there are
+      dated after the old marker's time.
+    - The marker is written at the first pass that confirms the root,
+      which runs at the node's start, beside its first events: a sidecar
+      written before that pass is older than the marker's time, and kept.
     - Copies written before a node first ran `0.16.1` are not reclaimed
       either, since nothing tells which root they belong to. An operator
       may remove them.
 
-    **The pass.** It runs every expiry period (10 minutes) on every node,
-    but only while all of the following hold:
+    **The pass.** It runs every expiry period (10 minutes) on every node.
+    The node lease and the app's markers are checked before the root's id
+    is read or written, so a fenced node, or an app deleted or restoring,
+    never creates it. A pass goes on to the files only while all of the
+    following hold:
     - the node lease is valid;
     - the app is neither deleted nor restoring, and still at this
       runtime's epoch (its `recreated` and `restored` markers, read as the
@@ -1089,8 +1112,11 @@ What the build found, and what it changed in the record above.
     - `a_removed_actors_files_on_a_node_that_held_it_before_are_reclaimed`
       (with the counter);
     - `a_live_actors_stale_copy_on_another_node_is_kept`;
-    - `a_copy_with_a_history_or_writes_never_uploaded_is_kept`;
-    - `a_copy_written_to_another_bucket_root_is_kept`.
+    - `a_copy_with_a_history_or_writes_never_uploaded_is_kept` (a
+      history, a record, a write never uploaded);
+    - `a_copy_written_to_another_bucket_root_is_kept`;
+    - `a_copy_written_on_a_root_below_0_15_is_kept_back_on_the_first`;
+    - `a_copy_written_on_a_root_never_confirmed_is_kept_back_on_the_first`.
 
     In `witness_takeover.rs`: `a_peer_held_backlog_is_not_reclaimed`.
     `actor/reclaim.rs` has the unit tests.

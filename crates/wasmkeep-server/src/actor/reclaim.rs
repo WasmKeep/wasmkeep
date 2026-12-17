@@ -10,14 +10,17 @@
 //! **This bucket root only.** A sidecar records a position, not the bucket
 //! it is a position of, and the app folder is the same whatever bucket or
 //! prefix the node is given. So the folder keeps a marker, [`MARKER`]: the
-//! root this node sweeps for (the store, the prefix, the app), the time it
-//! started to, and the highest generation floor it read there. A copy is
-//! reclaimed only if its sidecar was written after that time: by this
-//! node, replicating to this root. A node given another root, or a root
-//! whose generation floor went down (a bucket rolled back outside `backup
-//! restore`), starts the marker again, so no copy written before is ever
-//! reclaimed: copies from another root stay, as before, until a wake sets
-//! them aside.
+//! root this node sweeps for (its place, [`place_of`], and the root's id,
+//! [`ROOT_ID`]), a time, and the highest generation floor it read there. A
+//! copy is reclaimed only if its sidecar was written after that time: by
+//! this node, replicating to this root. A node given another root, or a
+//! root whose generation floor went down (a bucket rolled back outside
+//! `backup restore`), writes the marker again, dated after every file in
+//! the folder, so no copy written before is ever reclaimed. A marker never
+//! outlives a stay elsewhere: one of another place is removed at the
+//! node's start and at every pass, and one is removed at every pass that
+//! finds the app below the upgrade floor of 0.15 ([`forget_marker`]), all
+//! with no request.
 //!
 //! **The pass** ([`reclaim_loop`]), every expiry period (or
 //! `ended_record_age`, if shorter, as in tests), on every node, while its
@@ -285,14 +288,69 @@ pub(crate) fn marker_since(dir: &Path, root: &str, floor: u64) -> std::io::Resul
             if let Some(m) = &other {
                 tracing::info!(was = %m.root, floor_was = m.max_floor, floor, "reclaim: another bucket root, or its generation floor went down; local copies written before are kept");
             }
+            // After every file there now, whatever the clock did: a step
+            // back would date a file written before as after.
+            let since_ms = now_ms().max(newest_ms(dir).unwrap_or(0)) + 1;
             write(&Marker {
-                since_ms: now_ms(),
+                since_ms,
                 max_floor: floor,
                 root: root.to_owned(),
             })?;
             Ok(None)
         }
     }
+}
+
+/// Removes the marker in `dir` unless it names a root at `place` (`None`:
+/// in any case), so that a marker of a root this node left never stays
+/// while the node writes sidecars elsewhere: back on that root, those
+/// sidecars would be newer than its time. Local only. Removed or kept,
+/// whether it was there.
+pub(crate) fn forget_marker(dir: &Path, place: Option<&str>) -> std::io::Result<bool> {
+    let path = dir.join(MARKER);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => None,
+    };
+    let same = place.is_some_and(|place| {
+        text.as_deref()
+            .and_then(Marker::decode)
+            .and_then(|m| m.root.rsplit_once(' ').map(|(at, _)| at == place))
+            .unwrap_or(false)
+    });
+    if same {
+        return Ok(false);
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    std::fs::File::open(dir).and_then(|d| d.sync_all())?;
+    tracing::info!(dir = %dir.display(), "reclaim: the marker of a bucket root this node is not at was removed; local copies written before are kept");
+    Ok(true)
+}
+
+/// The newest modification time (ms since the epoch) of a file in the
+/// class folders under `dir`, if any.
+fn newest_ms(dir: &Path) -> Option<u64> {
+    let ms = |m: std::fs::Metadata| {
+        m.modified()
+            .ok()?
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    };
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|class| std::fs::read_dir(class.path()).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|f| f.metadata().ok().and_then(ms))
+        .max()
 }
 
 /// One file of the listing: a database, or a sidecar left alone.
@@ -378,11 +436,36 @@ pub(super) async fn reclaim_loop(
         if inner.mailboxes.is_closed() {
             return;
         }
-        // Below the upgrade floor of 0.15 no removal runs: nothing is read
-        // nor written for the reclaim.
-        let Ok(Some((removals, floor))) = cluster.reclaim_floor().await else {
-            continue;
+        // A marker of another place goes first, with no request.
+        let place = place_of(&cluster);
+        let forgot = {
+            let (dir, place) = (dir.clone(), place.clone());
+            tokio::task::spawn_blocking(move || forget_marker(&dir, Some(&place))).await
         };
+        if !matches!(forgot, Ok(Ok(_))) {
+            continue;
+        }
+        // Below the upgrade floor of 0.15 no removal runs: the marker goes
+        // (this node may write sidecars here that a marker of another
+        // root would date after its time), and nothing is read nor written
+        // in the bucket for the reclaim.
+        let (removals, floor) = match cluster.reclaim_floor().await {
+            Ok(Some(floors)) => floors,
+            Ok(None) => {
+                let dir = dir.clone();
+                let _ = tokio::task::spawn_blocking(move || forget_marker(&dir, None)).await;
+                continue;
+            }
+            Err(_) => continue,
+        };
+        // A fenced node, or an app deleted, restoring or of another epoch,
+        // reads and writes nothing more (no root id is created).
+        if cluster.app_refusal().is_some() || !cluster.node_lease_valid() {
+            continue;
+        }
+        if cluster.app_epoch_is(&epoch).await.is_err() {
+            continue;
+        }
         let root = match &root {
             Some(root) => root.clone(),
             None => match root_name(&cluster).await {
@@ -406,10 +489,7 @@ pub(super) async fn reclaim_loop(
             }
             Err(_) => continue,
         };
-        if !removals || cluster.app_refusal().is_some() || !cluster.node_lease_valid() {
-            continue;
-        }
-        if cluster.app_epoch_is(&epoch).await.is_err() {
+        if !removals {
             continue;
         }
         let bounds = Bounds { floor, since_ms };
@@ -418,8 +498,10 @@ pub(super) async fn reclaim_loop(
 }
 
 /// The object naming the bucket root, under the app's folder of control
-/// objects: written once, with a random id, by the first node that finds
-/// it absent.
+/// objects: written, create-only and with a random id, by a node that
+/// finds it absent; reset by an app delete and by a restore's abort or
+/// undo. A bucket cloned outside WasmKeep carries the same id: there only
+/// a floor gone down tells the marker is another root's.
 pub(crate) const ROOT_ID: &str = "reclaim-root";
 
 /// Its body's first line.
@@ -485,13 +567,21 @@ async fn root_name(cluster: &Cluster) -> Result<String, String> {
             }
         }
     };
-    Ok(format!(
-        "{} {}{}/{} {id}",
+    Ok(format!("{} {id}", place_of(cluster)))
+}
+
+/// Where this node is configured to replicate the app: the store, the
+/// prefix, the app. A root's name is this, a space, and its id; this part
+/// is known without a request.
+pub(crate) fn place_of(cluster: &Cluster) -> String {
+    let root = cluster.state_root();
+    format!(
+        "{} {}{}/{}",
         cluster.store,
         root.prefix(),
         root.tenant(),
         root.app()
-    ))
+    )
 }
 
 /// One pass: at most [`FILES_PER_PASS`] entries of the listing from where
@@ -847,6 +937,37 @@ mod tests {
         std::fs::remove_file(files.db()).unwrap();
         assert!(matches!(remove_set(files.db(), at(5)), Ok(Reclaimed::Removed(n)) if n > 0));
         assert!(!any_file(&files), "files left");
+    }
+
+    #[test]
+    fn a_marker_written_again_dates_after_every_file_and_goes_off_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // A file dated an hour ahead (a clock stepped back since).
+        std::fs::create_dir_all(d.join("c")).unwrap();
+        let ahead = std::time::SystemTime::now() + Duration::from_secs(3_600);
+        std::fs::File::create(d.join("c/a.db.replica"))
+            .unwrap()
+            .set_modified(ahead)
+            .unwrap();
+        assert_eq!(marker_since(d, "s p/a id1", 4).unwrap(), None);
+        let since = marker_since(d, "s p/a id1", 4).unwrap().unwrap();
+        let ahead_ms = u64::try_from(
+            ahead
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        assert!(since > ahead_ms, "{since} <= {ahead_ms}");
+        // Kept at its place, removed at another, or with none.
+        assert!(!forget_marker(d, Some("s p/a")).unwrap());
+        assert!(d.join(MARKER).exists());
+        assert!(forget_marker(d, Some("s q/a")).unwrap());
+        assert!(!d.join(MARKER).exists());
+        assert_eq!(marker_since(d, "s p/a id1", 4).unwrap(), None);
+        assert!(forget_marker(d, None).unwrap());
+        assert!(!forget_marker(d, None).unwrap());
     }
 
     #[test]
