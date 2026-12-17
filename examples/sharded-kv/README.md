@@ -93,7 +93,9 @@ refusals for 500 ms, then returns `503`. A failed call can have applied, so
 retry PUT with the same value and inspect status before retrying an operator
 command whose answer was lost.
 
-The app uses `Route::Shape(1)`, deliberately stale after splitting. A refusal
+The app uses `Route::Shape(n)`, deliberately stale after splitting, with `n`
+from `SHARDS` in the app's environment (1 when unset): `admin/setup` makes
+that many shards, and the route assumes them. A refusal
 makes the SDK read the map and retry. `Route::Directory` is also available,
 but puts every request through one directory actor. PUT is durable by default;
 this example does not use local-only writes. Lists cover serving ranges once,
