@@ -1023,3 +1023,487 @@ async fn an_entry_for_an_actor_the_bucket_never_had_stays_without_creating_it() 
     );
     drop(a);
 }
+
+/// PUTs and DELETEs a node sends its bucket, by kind of key.
+#[derive(Debug, Default)]
+struct Writes {
+    /// Alarm index entries (`alarms/`).
+    entry_puts: std::sync::atomic::AtomicU32,
+    entry_deletes: std::sync::atomic::AtomicU32,
+    /// History segments (`/wal/`).
+    segment_puts: std::sync::atomic::AtomicU32,
+}
+
+impl Writes {
+    fn now(&self) -> (u32, u32, u32) {
+        (
+            self.segment_puts.load(Ordering::SeqCst),
+            self.entry_puts.load(Ordering::SeqCst),
+            self.entry_deletes.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// A bucket that counts the writes [`Writes`] names and passes every
+/// request on.
+#[derive(Debug)]
+struct CountsWrites {
+    inner: Arc<dyn ObjectStore>,
+    writes: Arc<Writes>,
+}
+
+impl CountsWrites {
+    fn put(&self, key: &str) {
+        if key.contains("/alarms/") {
+            self.writes.entry_puts.fetch_add(1, Ordering::SeqCst);
+        } else if key.contains("/wal/") {
+            self.writes.segment_puts.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl std::fmt::Display for CountsWrites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountsWrites({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for CountsWrites {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.put(location.as_ref());
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.put(location.as_ref());
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        use futures_util::StreamExt as _;
+        let writes = Arc::clone(&self.writes);
+        let counted = locations
+            .map(move |location| {
+                if let Ok(path) = &location
+                    && path.as_ref().contains("/alarms/")
+                {
+                    writes.entry_deletes.fetch_add(1, Ordering::SeqCst);
+                }
+                location
+            })
+            .boxed();
+        self.inner.delete_stream(counted)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+        offset: &object_store::path::Path,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.put(to.as_ref());
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// An actor that re-arms a little later at every event, as a room's round
+/// does (ADR 0009, amendment of 2026-12-18), strict or batched. Returns
+/// (events, segment PUTs, entry PUTs, entry DELETEs) counted after the
+/// first event, which writes the entry.
+async fn rearming_every_event(batched: bool) -> (u32, u32, u32, u32) {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writes = Arc::new(Writes::default());
+    let counted: Arc<dyn ObjectStore> = Arc::new(CountsWrites {
+        inner: Arc::clone(&shared),
+        writes: Arc::clone(&writes),
+    });
+    let data = tempfile::tempdir().unwrap();
+    // A sweep period of 10 s and an overdue age above it (a lease of 10 s
+    // plus grace), as at the defaults: an entry may be kept for 10 s.
+    let a = node_configured(
+        "a",
+        data.path(),
+        &counted,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |c| {
+            if batched {
+                c.batched.insert("t".into());
+            }
+            let cluster = c.cluster.as_mut().unwrap();
+            cluster.lease = LeaseConfig::new(10_000, 200, 200, 100).unwrap();
+            cluster.alarm_sweep = Duration::from_secs(10);
+        },
+    )
+    .await;
+    settle().await;
+    let name = if batched { "round-batched" } else { "round" };
+    let path = format!("/actor/t/{name}/alarm?in=60000");
+    let r = send(a.addr, "POST", &path, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // The first event's uploads (a batched one's after its answer).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = writes.now();
+    // Then rounds, each re-arming 60 s from now: a little later each time.
+    let events = 20;
+    let started = std::time::Instant::now();
+    for _ in 0..events {
+        let r = send(a.addr, "POST", &path, "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        // A segment per round, as a room's rounds apart.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the rounds took longer than the sweep period: {:?}",
+        started.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = writes.now();
+    assert_eq!(
+        index_entries_for(&shared, name).await.len(),
+        1,
+        "one entry lists the alarm"
+    );
+    drop(a);
+    (
+        events,
+        after.0 - before.0,
+        after.1 - before.1,
+        after.2 - before.2,
+    )
+}
+
+/// An actor whose every event moves its alarm a little later, as a room
+/// that re-arms at each round: its index entry, written at the first
+/// event, is kept while the alarm stays within the sweep period of it, so
+/// each round uploads its segment and nothing else. Before the rule (ADR
+/// 0009, amendment of 2026-12-18) each round also put a new entry and
+/// deleted the one it replaced: two PUTs and a DELETE per segment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_that_rearms_a_little_later_keeps_its_entry() {
+    let mut runs = Vec::new();
+    for batched in [false, true] {
+        let (events, segments, entry_puts, entry_deletes) = rearming_every_event(batched).await;
+        eprintln!(
+            "re-arming at every event ({}): {events} events, {segments} segment PUTs, \
+             {entry_puts} entry PUTs, {entry_deletes} entry DELETEs",
+            if batched { "batched" } else { "strict" }
+        );
+        runs.push((events, segments, entry_puts, entry_deletes));
+    }
+    for (events, segments, entry_puts, entry_deletes) in runs {
+        assert!(
+            segments >= events / 2,
+            "most rounds upload a segment: {segments} for {events} events"
+        );
+        assert_eq!(
+            (entry_puts, entry_deletes),
+            (0, 0),
+            "the entry was rewritten while the alarm moved later within the sweep period \
+             ({segments} segment PUTs)"
+        );
+    }
+}
+
+/// The due time of an index entry, from its full key
+/// (`…/alarms/<at, 15 digits>/…`).
+fn entry_due(key: &str) -> u128 {
+    let (_, rest) = key.split_once("/alarms/").unwrap();
+    rest.split('/').next().unwrap().parse().unwrap()
+}
+
+/// The due times of `t/<name>`'s index entries, sorted.
+async fn entry_dues(store: &Arc<dyn ObjectStore>, name: &str) -> Vec<u128> {
+    let mut dues: Vec<u128> = index_entries_for(store, name)
+        .await
+        .iter()
+        .map(|k| entry_due(k))
+        .collect();
+    dues.sort_unstable();
+    dues
+}
+
+/// Polls until `t/<name>`'s index entries are due at `want`, for at most
+/// 3 s (index updates follow the response, like replication).
+async fn wait_dues(store: &Arc<dyn ObjectStore>, name: &str, want: &[u128]) {
+    let started = std::time::Instant::now();
+    loop {
+        let dues = entry_dues(store, name).await;
+        if dues == want {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "entries due at {dues:?}, expected {want:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A sweep period of 1 s with the tests' 1.2 s overdue age: a window of
+/// 1 s (ADR 0009, amendment of 2026-12-18).
+fn one_second_window(c: &mut ActorConfig) {
+    c.cluster.as_mut().unwrap().alarm_sweep = Duration::from_secs(1);
+}
+
+/// An alarm moved a little later keeps its earlier entry (ADR 0009,
+/// amendment of 2026-12-18); when its owner is then cut off, the other
+/// node's sweep finds that entry, delivers the alarm once (due by then),
+/// and no entry is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_earlier_entry_still_brings_the_alarm_to_another_node() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let down = Arc::new(AtomicBool::new(false));
+    let seen_by_a: Arc<dyn ObjectStore> =
+        Arc::new(Flaky::new(Arc::clone(&shared), Arc::clone(&down)));
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let idle = Duration::from_secs(30);
+    let wall = Duration::from_secs(30);
+    let a = node_configured(
+        "a",
+        da.path(),
+        &seen_by_a,
+        idle,
+        &["t"],
+        test_actor_wasm(),
+        wall,
+        "",
+        one_second_window,
+    )
+    .await;
+    let b = node_configured(
+        "b",
+        db.path(),
+        &shared,
+        idle,
+        &["t"],
+        test_actor_wasm(),
+        wall,
+        "",
+        one_second_window,
+    )
+    .await;
+    settle().await;
+
+    let name = "kept";
+    let first = epoch_ms() + 1_500;
+    let second = first + 300;
+    for at in [first, second] {
+        let r = send(
+            a.addr,
+            "POST",
+            &format!("/actor/t/{name}/alarm?at={at}"),
+            "",
+        )
+        .await;
+        assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    }
+    // Moved 300 ms later, within the 1 s window: the first entry stays.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(entry_dues(&shared, name).await, vec![first]);
+    down.store(true, Ordering::SeqCst);
+
+    // a is gone: b's sweep lists the entry once it is overdue (1.2 s after
+    // its time), when the alarm, 300 ms after it, is due. It runs once and
+    // the entry goes.
+    wait_delivered(&shared, &[name]).await;
+    let r = send(b.addr, "GET", &format!("/actor/t/{name}/fired"), "").await;
+    assert_eq!(r.node.as_deref(), Some("b"), "b took the actor over");
+    assert_eq!(
+        (r.status, r.body.trim()),
+        (200, "1"),
+        "the alarm fired once on b"
+    );
+    wait_unindexed(&shared, name, Duration::from_secs(5)).await;
+    drop(a);
+}
+
+/// The window's edge on the real code: with a window of 1 s, an alarm
+/// moved 999 ms later than its entry keeps it, also through mid-event
+/// uploads (`exec-durable`, `storage.flush`) that leave it alone; moved
+/// 1,000 ms later it gets a new entry, and moved earlier always does.
+/// Strict and batched (each upload path of `host.rs`).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_keeps_its_entry_up_to_the_window_and_not_at_it() {
+    for batched in [false, true] {
+        window_edge(batched).await;
+    }
+}
+
+async fn window_edge(batched: bool) {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let a = node_configured(
+        "a",
+        data.path(),
+        &shared,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |c| {
+            one_second_window(c);
+            if batched {
+                c.batched.insert("t".into());
+            }
+        },
+    )
+    .await;
+    settle().await;
+    let name = if batched { "edge-batched" } else { "edge" };
+    let post = |path: String| async move {
+        let r = send(a.addr, "POST", &format!("/actor/t/{name}{path}"), "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        r.body
+    };
+    // Far out, so nothing fires during the test.
+    let e = epoch_ms() + 600_000;
+    post(format!("/alarm?at={e}")).await;
+    wait_dues(&shared, name, &[e]).await;
+    post(format!("/alarm?at={}", e + 999)).await;
+    // Mid-event uploads that leave the alarm alone keep the entry too.
+    post("/durable".into()).await;
+    let flushed = post("/flush?n=1".into()).await;
+    assert!(flushed.starts_with("ok"), "{flushed}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        entry_dues(&shared, name).await,
+        vec![e],
+        "kept at 999 ms (batched: {batched})"
+    );
+    post(format!("/alarm?at={}", e + 1_000)).await;
+    wait_dues(&shared, name, &[e + 1_000]).await;
+    post(format!("/alarm?at={}", e + 999)).await;
+    wait_dues(&shared, name, &[e + 999]).await;
+    drop(a);
+}
+
+/// The early delivery on one node (ADR 0009, amendment of 2026-12-18): the
+/// timer hands a delivery for the entry's time to the mailbox while an
+/// event, still running, moves the alarm a little later (kept entry). The
+/// delivery then finds the alarm not due, runs nothing, and writes the
+/// entry at the alarm's own time; the alarm fires once, at that time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_that_finds_a_kept_entry_early_writes_the_true_one() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    // A lease of 3 s and a sweep period of 3 s: a window of 3 s.
+    let a = node_configured(
+        "a",
+        data.path(),
+        &shared,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |c| {
+            let cluster = c.cluster.as_mut().unwrap();
+            cluster.lease = LeaseConfig::new(3_000, 200, 200, 100).unwrap();
+            cluster.alarm_sweep = Duration::from_secs(3);
+        },
+    )
+    .await;
+    settle().await;
+    let name = "early";
+    let e = epoch_ms() + 1_500;
+    let r = send(a.addr, "POST", &format!("/actor/t/{name}/alarm?at={e}"), "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    wait_dues(&shared, name, &[e]).await;
+    // 700 ms before it is due, an event sets the alarm 2 s later and stays
+    // in the guest for 1.2 s: the timer's delivery for `e` waits behind it.
+    tokio::time::sleep(Duration::from_millis(
+        u64::try_from((e - 700).saturating_sub(epoch_ms())).unwrap(),
+    ))
+    .await;
+    let later = 2_000 + u64::try_from(e - epoch_ms()).unwrap_or(0);
+    let r = send(
+        a.addr,
+        "POST",
+        &format!("/actor/t/{name}/flush?alarm={later}&sleep=1200"),
+        "",
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.starts_with("ok"), "{}", r.body);
+    // The delivery came early, ran nothing, and put the true entry; the
+    // kept one is gone.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let committed: u128 = send(a.addr, "GET", &format!("/actor/t/{name}/alarm"), "")
+        .await
+        .body
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(committed > e + 1_500, "the alarm moved: {committed}");
+    assert!(
+        epoch_ms() < committed,
+        "the check came after the alarm was due"
+    );
+    assert_eq!(entry_dues(&shared, name).await, vec![committed]);
+    let r = send(a.addr, "GET", &format!("/actor/t/{name}/fired"), "").await;
+    assert_eq!(r.body.trim(), "0", "the early delivery ran the handler");
+    // At its own time it fires once, and its entry goes.
+    tokio::time::sleep(Duration::from_millis(
+        u64::try_from(committed.saturating_sub(epoch_ms())).unwrap() + 500,
+    ))
+    .await;
+    let r = send(a.addr, "GET", &format!("/actor/t/{name}/fired"), "").await;
+    assert_eq!(r.body.trim(), "1", "the alarm fired once at its time");
+    wait_unindexed(&shared, name, Duration::from_secs(5)).await;
+    drop(a);
+}

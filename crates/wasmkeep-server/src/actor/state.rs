@@ -2322,8 +2322,10 @@ impl ActorState {
         }
         // The new entry before the event is replicated, the old one removed
         // after: a crash in between leaves an extra entry, never a missing one.
+        // An alarm moved a little later keeps its earlier entry (ADR 0009,
+        // amendment of 2026-12-18).
         let published = match indexed {
-            Some(at) => self.publish_alarm(at).await,
+            Some(at) => self.publish_alarm(at, self.alarm_keep_window()).await,
             // Not known: the index may not match what is replicated.
             None => self.index_missed("the committed alarm is unreadable").await,
         };

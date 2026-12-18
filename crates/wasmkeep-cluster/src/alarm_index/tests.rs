@@ -268,6 +268,127 @@ fn only_a_change_or_a_legacy_entry_needs_publishing() {
 }
 
 #[test]
+fn a_later_alarm_within_the_window_keeps_its_earlier_entry() {
+    let indexed = owned(1_000, 1, "a");
+    let window = 10_000;
+    assert!(keeps_entry(&indexed, 1_000, window), "the same time");
+    assert!(keeps_entry(&indexed, 1_001, window));
+    assert!(keeps_entry(&indexed, 10_999, window), "just inside");
+    assert!(
+        !keeps_entry(&indexed, 11_000, window),
+        "a window later: a new entry"
+    );
+    assert!(
+        !keeps_entry(&indexed, 999, window),
+        "an entry later than its alarm is never kept"
+    );
+    assert!(!keeps_entry(&indexed, 0, window));
+    assert!(
+        !keeps_entry(&Entry::legacy(1_000), 1_001, window),
+        "a legacy entry is migrated"
+    );
+    assert!(
+        !keeps_entry(&indexed, 1_001, 0),
+        "no window: every new time is a new entry"
+    );
+    assert!(!keeps_entry(&owned(u64::MAX, 1, "a"), 0, u64::MAX));
+    assert!(keeps_entry(&owned(0, 1, "a"), u64::MAX - 1, u64::MAX));
+}
+
+#[test]
+fn publishing_within_the_window_writes_only_what_the_rule_cannot_keep() {
+    let indexed = owned(1_000, 1, "a");
+    let window = 10_000;
+    assert!(!needs_publish_within(Some(&indexed), Some(5_000), window));
+    assert!(needs_publish_within(Some(&indexed), Some(500), window));
+    assert!(needs_publish_within(Some(&indexed), Some(11_000), window));
+    assert!(
+        needs_publish_within(Some(&indexed), None, window),
+        "cleared"
+    );
+    assert!(needs_publish_within(None, Some(5_000), window));
+    assert!(!needs_publish_within(None, None, window));
+    assert!(needs_publish_within(
+        Some(&Entry::legacy(1_000)),
+        Some(1_000),
+        window
+    ));
+    // A window of 0 is `needs_publish`.
+    for (entry, at) in [
+        (Some(&indexed), Some(1_000)),
+        (Some(&indexed), Some(1_001)),
+        (Some(&indexed), Some(999)),
+        (Some(&indexed), None),
+        (None, Some(1)),
+        (None, None),
+    ] {
+        assert_eq!(needs_publish_within(entry, at, 0), needs_publish(entry, at));
+    }
+}
+
+#[test]
+fn the_window_is_the_sweep_period_at_most_the_overdue_age() {
+    assert_eq!(keep_window_ms(10_000, 15_000), 10_000);
+    assert_eq!(keep_window_ms(10_000, 1_200), 1_200);
+    assert_eq!(keep_window_ms(0, 1_200), 0);
+}
+
+/// A delivery at a kept entry's own time finds the alarm a little later
+/// (not at its hint), so it clears stale entries at that time; the kept
+/// entry is the one the state names, and stays (R2). That is the state a
+/// delivery's rewrite with no window leaves when its PUT fails.
+#[test]
+fn a_stale_hint_at_a_kept_entrys_time_leaves_the_entry() {
+    let window = keep_window_ms(10_000, 15_000);
+    let kept = owned(1_000, 3, "c1");
+    let at = 1_000 + window - 1;
+    assert!(keeps_entry(&kept, at, window));
+    let older = owned(1_000, 2, "b2");
+    let listed = [kept.clone(), older.clone()];
+    assert_eq!(
+        entries_to_clear(kept.at, &listed, Some(&kept), 3),
+        [older, Entry::legacy(kept.at)],
+        "the kept entry is cleared at its own time"
+    );
+}
+
+/// Over a grid of sweep periods, overdue ages, entry and alarm times: an
+/// entry the rule keeps is listed by a sweep (due at least the overdue age
+/// ago, on the same clock) only once its alarm is due. So, without clock
+/// skew, a sweep never delivers a kept entry early.
+#[test]
+fn a_kept_entry_is_never_listed_before_its_alarm_is_due() {
+    let mut checked = 0u64;
+    for sweep in [0, 1, 50, 200, 1_000, 10_000, 60_000] {
+        for overdue in [0, 1, 199, 1_200, 15_000, 30_000] {
+            let window = keep_window_ms(sweep, overdue);
+            for e in [0, 1, 1_000, 999_999] {
+                let entry = owned(e, 1, "a");
+                for delta in [
+                    0, 1, 2, 199, 200, 1_199, 1_200, 9_999, 10_000, 14_999, 59_999,
+                ] {
+                    let at = e + delta;
+                    if !keeps_entry(&entry, at, window) {
+                        continue;
+                    }
+                    // The earliest time a sweep lists the entry.
+                    let listed = e + overdue;
+                    for now in [listed, listed + 1, listed + 10_000] {
+                        assert!(
+                            at <= now,
+                            "sweep {sweep}, overdue {overdue}: entry {e} kept for alarm {at}, \
+                             listed at {now} before the alarm is due"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 100, "the grid kept too few entries ({checked})");
+}
+
+#[test]
 fn the_generation_limits_what_may_be_deleted() {
     assert!(may_delete(&owned(1, 4, "a"), 5));
     assert!(may_delete(&owned(1, 5, "a"), 5));

@@ -245,7 +245,11 @@ impl ActorHost {
         // under its lock), and record that with the same upload.
         let mut retired = None;
         if let Some((cluster, address)) = self.alarm_index.clone()
-            && alarm_index::needs_publish(indexed.as_ref(), alarm)
+            && alarm_index::needs_publish_within(
+                indexed.as_ref(),
+                alarm,
+                super::alarm_delivery::keep_window(&cluster),
+            )
         {
             let generation = replica.generation();
             let entry = match alarm {
@@ -347,7 +351,11 @@ impl ActorHost {
         // this replica's generation, and the upload records that.
         let mut retired = None;
         if let Some((cluster, address)) = self.alarm_index.clone()
-            && alarm_index::needs_publish(indexed.as_ref(), alarm)
+            && alarm_index::needs_publish_within(
+                indexed.as_ref(),
+                alarm,
+                super::alarm_delivery::keep_window(&cluster),
+            )
         {
             let generation = replica.generation();
             let entry = match alarm {
@@ -413,7 +421,11 @@ impl ActorHost {
             .map_err(|e| uploads::FlushError::Stopped(format!("{e:#}")).to_sql())?;
         let (alarm, indexed) = read.map_err(from_db_error)?;
         if let Some((cluster, _)) = self.alarm_index.clone()
-            && alarm_index::needs_publish(indexed.as_ref(), alarm)
+            && alarm_index::needs_publish_within(
+                indexed.as_ref(),
+                alarm,
+                super::alarm_delivery::keep_window(&cluster),
+            )
         {
             let generation = slot.lock().await.generation();
             let entry = match alarm {

@@ -19,7 +19,10 @@
 //! The invariant, checked every 50 ms of the run and after every late
 //! request has landed: if the durable state holds an alarm, the index entry
 //! it names exists (at any moment the owner could die, and only that entry
-//! lets another node fire the alarm). Some node incarnations join with an
+//! lets another node fire the alarm), and is due no later than the alarm
+//! (since ADR 0009's amendment of 2026-12-18, an alarm moved later by less
+//! than the window keeps its earlier entry; one later than the alarm would
+//! be delivered late). Some node incarnations join with an
 //! alarm in their own data (single-node use): the first owner that finds
 //! nothing in the bucket uploads it, listed first. Five unsafe variants
 //! (the same key reused for a time, as before the fix; no generation check;
@@ -61,9 +64,13 @@ const STATE: &str = "state/t/c/a/";
 const INDEX: &str = "alarms/t/";
 const CLASS: &str = "c";
 const NAME: &str = "a";
-/// The due times alarms move between: two, so an alarm often returns to a
-/// time it just left (and a key, or a stale time, is met again).
-const TIMES: [u64; 2] = [1_000, 2_000];
+/// The due times alarms move between: few, so an alarm often returns to a
+/// time it just left (and a key, or a stale time, is met again). Three, a
+/// step apart: with the window of 1.5 s (`SAFE`), a move one step later
+/// keeps the entry and a move two steps later does not.
+const TIMES: [u64; 3] = [1_000, 2_000, 3_000];
+/// How many due times there are, for the workload's draws.
+const TIME_COUNT: u64 = TIMES.len() as u64;
 const EPOCH_MS: u64 = 1_000_000;
 /// How long the lease client waits for the bucket.
 const WAIT: Duration = Duration::from_secs(3);
@@ -104,6 +111,17 @@ struct Rules {
     cut_at_first_upload: bool,
     restores: bool,
     restore_entry_after_upload: bool,
+    /// ADR 0009, amendment of 2026-12-18: an alarm moved later by less
+    /// than this (ms; the server's sweep period, at most the overdue age)
+    /// keeps its earlier entry, and a delivery at the time of an entry
+    /// kept earlier than the alarm writes the true one. 0: every new time
+    /// is a new entry, as before.
+    keep_window: u64,
+    /// The unsafe variant of that rule: an entry is kept when the alarm
+    /// moves by less than the window either way, so also when it moves
+    /// earlier (the entry is then later than its alarm, which a sweep
+    /// would deliver late).
+    keep_later: bool,
 }
 
 const SAFE: Rules = Rules {
@@ -115,6 +133,10 @@ const SAFE: Rules = Rules {
     cut_at_first_upload: false,
     restores: false,
     restore_entry_after_upload: false,
+    // Between one step of the due times and two: a move one step later
+    // keeps the entry, two steps later does not.
+    keep_window: 1_500,
+    keep_later: false,
 };
 
 /// The actor's durable state: its committed alarm and the entry it names.
@@ -200,6 +222,11 @@ struct Counts {
     /// Clears refused because the bucket had nothing and this owner had
     /// uploaded nothing (`refuse_clearing_when_empty`).
     refused: u64,
+    /// Alarms moved later that kept their earlier entry (no PUT, no DELETE).
+    kept: u64,
+    /// Deliveries at the time of an entry kept earlier than the alarm,
+    /// which wrote the true entry.
+    early: u64,
 }
 
 thread_local! {
@@ -396,12 +423,47 @@ impl Node<'_> {
         true
     }
 
+    /// Whether the alarm `at` keeps `indexed`, under a window of `window`.
+    fn keeps(&self, indexed: Option<&Entry>, at: Option<u64>, window: u64) -> bool {
+        let (Some(indexed), Some(at)) = (indexed, at) else {
+            return false;
+        };
+        if self.rules.keep_later {
+            return !indexed.is_legacy() && indexed.at.abs_diff(at) < window;
+        }
+        alarm_index::keeps_entry(indexed, at, window)
+    }
+
     /// An event that sets (or clears) the alarm, as `finish` does: a new
     /// entry before the state is written, the replaced one removed after.
+    /// An alarm moved a little later keeps its entry (the rule's window).
     async fn set_alarm(&mut self, o: &mut Owner, at: Option<u64>) -> bool {
+        self.publish(o, at, self.rules.keep_window).await
+    }
+
+    /// [`Self::set_alarm`] with the window given: 0 after a delivery that
+    /// found the alarm not due, as the server's `index_and_replicate`.
+    async fn publish(&mut self, o: &mut Owner, at: Option<u64>, window: u64) -> bool {
         let previous = o.state.indexed.clone();
-        if !alarm_index::needs_publish(previous.as_ref(), at) {
-            return true;
+        let keep = self.keeps(previous.as_ref(), at, window);
+        if keep || !alarm_index::needs_publish(previous.as_ref(), at) {
+            if o.state.alarm == at {
+                return true;
+            }
+            // The alarm moves, its entry stays: the event is written, and
+            // nothing in the index.
+            if keep && previous.as_ref().is_some_and(|p| Some(p.at) != at) {
+                count(|c| c.kept += 1);
+            }
+            return self
+                .write(
+                    o,
+                    State {
+                        alarm: at,
+                        indexed: previous,
+                    },
+                )
+                .await;
         }
         let generation = o.held.generation;
         let entry = match at {
@@ -483,6 +545,24 @@ impl Node<'_> {
         if o.state.alarm == Some(hint) || !self.valid(o) {
             return true;
         }
+        // A delivery that finds the alarm not due (half of them here; the
+        // model has no clock) writes the true entry, as the server's
+        // `index_and_replicate` does with no window, whatever its hint; an
+        // entry kept earlier is then named by nothing, and cleared below
+        // when the hint is its time. A delivery that finds the alarm due
+        // runs the handler instead, which writes no entry of its own here
+        // (the workload's next event moves the alarm).
+        let due = self.rng.chance(50);
+        if self.rules.keep_window > 0
+            && !due
+            && let (Some(at), Some(indexed)) = (o.state.alarm, o.state.indexed.clone())
+            && indexed.at != at
+        {
+            if !self.publish(o, Some(at), 0).await {
+                return false;
+            }
+            count(|c| c.early += 1);
+        }
         // Found nothing in the bucket, uploaded nothing since: a joining
         // node's first upload may still land and name these entries, and
         // fencing would create the actor. The server leaves them.
@@ -562,13 +642,13 @@ impl Node<'_> {
             } else {
                 match self.rng.below(10) {
                     0..=4 => {
-                        let at = TIMES[usize::try_from(self.rng.below(2)).unwrap()];
+                        let at = TIMES[usize::try_from(self.rng.below(TIME_COUNT)).unwrap()];
                         self.set_alarm(&mut o, Some(at)).await
                     }
                     5..=6 => self.set_alarm(&mut o, None).await,
                     _ => {
                         cleared = true;
-                        let hint = TIMES[usize::try_from(self.rng.below(2)).unwrap()];
+                        let hint = TIMES[usize::try_from(self.rng.below(TIME_COUNT)).unwrap()];
                         self.clear_stale(&mut o, hint).await
                     }
                 }
@@ -731,7 +811,7 @@ fn simulate(seed: u64, rules: Rules, duration: Duration) -> (Store, Counts, Opti
         for step in 1..=steps {
             sleep(Duration::from_millis(50)).await;
             let at = step * 50;
-            if let Err(v) = check(&watched) {
+            if let Err(v) = check(&watched, rules.keep_window) {
                 first.lock().unwrap().get_or_insert((at, v));
             }
             let i = usize::try_from(rng.below(3)).unwrap();
@@ -783,7 +863,7 @@ fn simulate(seed: u64, rules: Rules, duration: Duration) -> (Store, Counts, Opti
             net.unclog_link(bucket.id(), nodes[n]);
         }
         sleep(Duration::from_secs(5)).await;
-        if let Err(v) = check(&watched) {
+        if let Err(v) = check(&watched, rules.keep_window) {
             first.lock().unwrap().get_or_insert((u64::MAX, v));
         }
     });
@@ -792,8 +872,9 @@ fn simulate(seed: u64, rules: Rules, duration: Duration) -> (Store, Counts, Opti
 }
 
 /// The invariant on the final bucket: a committed alarm is listed under
-/// the exact entry the state names.
-fn check(store: &Store) -> Result<(), String> {
+/// the exact entry the state names, due at the alarm's time or, kept
+/// (`window` > 0), less than `window` before it; never after it.
+fn check(store: &Store, window: u64) -> Result<(), String> {
     let store = store.lock().unwrap();
     let Some(state) = stored_head(&store) else {
         return Ok(());
@@ -804,8 +885,17 @@ fn check(store: &Store) -> Result<(), String> {
     let Some(entry) = &state.indexed else {
         return Err(format!("alarm {at} committed with no entry named"));
     };
-    if entry.at != at {
-        return Err(format!("alarm {at} names an entry due at {}", entry.at));
+    if entry.at > at {
+        return Err(format!(
+            "alarm {at} names an entry due later, at {}: a sweep would deliver it late",
+            entry.at
+        ));
+    }
+    if at - entry.at >= window.max(1) {
+        return Err(format!(
+            "alarm {at} names an entry due at {}, a window or more earlier",
+            entry.at
+        ));
     }
     if !store.contains_key(&key(entry)) {
         return Err(format!(
@@ -827,12 +917,14 @@ fn a_committed_alarm_always_keeps_its_index_entry() {
     let seeds_run = if only.is_some() { 1 } else { seeds() };
     let (mut alarms, mut clears, mut deletes, mut takeovers, mut ending_with_alarm) =
         (0, 0, 0, 0, 0);
-    let mut joined = 0;
+    let (mut joined, mut kept, mut early) = (0, 0, 0);
     for seed in only.map_or(0..seeds(), |s| s..s + 1) {
         let (store, counts, violation) = simulate(seed, SAFE, Duration::from_secs(30));
         if let Some((at, v)) = violation {
             panic!("seed {seed} at {at} ms: {v}");
         }
+        kept += counts.kept;
+        early += counts.early;
         alarms += counts.alarms;
         clears += counts.clears;
         deletes += counts.deletes;
@@ -863,8 +955,14 @@ fn a_committed_alarm_always_keeps_its_index_entry() {
         only.is_some() || ending_with_alarm > seeds_run / 4,
         "too few runs end with an alarm to check ({ending_with_alarm})"
     );
+    assert!(kept > seeds_run, "alarms rarely kept their entry ({kept})");
+    assert!(
+        only.is_some() || early > seeds_run / 5,
+        "deliveries rarely met an entry kept early ({early})"
+    );
     eprintln!(
         "alarm index: {seeds_run} seeds x 30 s: {takeovers} takeovers, {alarms} alarms set, \
+         {kept} kept their earlier entry, {early} early deliveries wrote the true one, \
          {clears} stale clears, {deletes} deletes, {joined} first uploads from joining \
          nodes; invariant held throughout; {ending_with_alarm} runs end with an alarm, \
          each still listed"
@@ -926,6 +1024,40 @@ fn clearing_before_ones_own_upload_is_caught() {
         seeds().max(2_000),
     );
     eprintln!("alarm index: clearing without a fence caught at seed {seed}");
+}
+
+/// ADR 0009, amendment of 2026-12-18: keeping an entry when the alarm
+/// moves earlier (within the window either way, not only later) leaves an
+/// entry later than its alarm.
+#[test]
+fn keeping_an_entry_later_than_its_alarm_is_caught() {
+    let (seed, violation) = caught_within(
+        Rules {
+            keep_later: true,
+            ..SAFE
+        },
+        seeds(),
+    );
+    assert!(
+        violation.contains("due later"),
+        "seed {seed}: another violation: {violation}"
+    );
+    eprintln!("alarm index: keeping a later entry caught at seed {seed}: {violation}");
+}
+
+/// The rule off (a window of 0) is the model before the amendment: it
+/// still holds, and nothing is kept.
+#[test]
+fn without_the_window_every_new_time_is_a_new_entry() {
+    let rules = Rules {
+        keep_window: 0,
+        ..SAFE
+    };
+    for seed in 0..seeds().min(50) {
+        let (_, counts, violation) = simulate(seed, rules, Duration::from_secs(30));
+        assert!(violation.is_none(), "seed {seed}: {violation:?}");
+        assert_eq!((counts.kept, counts.early), (0, 0), "seed {seed}");
+    }
 }
 
 #[test]
@@ -1048,6 +1180,22 @@ fn batched_publishing_intermediate_entry_is_caught() {
         batched::Violation::AlarmMissing,
     );
 }
+/// ADR 0009, amendment of 2026-12-18, on the split model: keeping an
+/// entry when the alarm moves earlier leaves a state whose alarm only an
+/// entry due after it lists.
+#[test]
+fn batched_keeping_an_entry_later_than_its_alarm_is_caught() {
+    batched::caught(
+        batched::Switch::KeepLaterEntry,
+        batched::Violation::EntryLate,
+    );
+    batched::caught_mode(
+        batched::Switch::KeepLaterEntry,
+        batched::Violation::EntryLate,
+        false,
+    );
+}
+
 #[test]
 fn batched_removing_r3_is_caught() {
     batched::caught(batched::Switch::NoR3, batched::Violation::AlarmMissing);
@@ -1091,7 +1239,7 @@ fn actor_restore_indexes_before_replacement_under_takeovers_and_late_deletes() {
             Duration::from_secs(30),
         );
         assert!(violation.is_none(), "seed {seed}: {violation:?}");
-        check(&store).unwrap();
+        check(&store, SAFE.keep_window).unwrap();
         restores += counts.restores;
     }
     assert!(restores > seeds(), "restore scenario was not exercised");

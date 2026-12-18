@@ -42,6 +42,11 @@ const EVENT_MAX: u64 = 3;
 // Includes entry + segment + reply + completion and the next capture tick.
 const ROUND_TRIP: u64 = 10;
 const STOP_BUDGET: u64 = 3 * ROUND_TRIP;
+/// ADR 0009, amendment of 2026-12-18: an alarm moved later by less than
+/// this keeps its earlier entry (the server's sweep period, at most the
+/// overdue age). The due times are 1000, 2000 and 3000: a move one step
+/// later keeps the entry, two steps later or any earlier writes a new one.
+const KEEP_WINDOW: u64 = 1_500;
 
 /// Exactly one protocol rule is changed at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +105,10 @@ pub(crate) enum Switch {
     /// The idle snapshot taken with a segment in flight: the database as
     /// it is now, labelled at the acknowledged head.
     IdleSnapshotInFlight,
+    /// ADR 0009, amendment of 2026-12-18, made unsafe: an entry is kept
+    /// when the alarm moves by less than the window either way, so also
+    /// when it moves earlier, leaving an entry later than its alarm.
+    KeepLaterEntry,
 }
 
 /// The handover kind that is a hibernation, in the order the sites are
@@ -129,6 +138,10 @@ pub(crate) enum Violation {
     /// An index entry at a time named by no state, left after a delivery
     /// from the index (a sweep) of that time.
     OrphanLeft,
+    /// A restorable state whose alarm is listed only under an entry due
+    /// after it (or a window or more before it): a sweep would deliver the
+    /// alarm late (ADR 0009, amendment of 2026-12-18).
+    EntryLate,
     /// A periodic snapshot of rows a reset on its node erased, created in
     /// the bucket after that reset: deleted data left behind.
     ErasedLeft,
@@ -140,7 +153,11 @@ struct Db {
     rows: Vec<u64>,
     erased: BTreeSet<u64>,
     resets: BTreeSet<u64>,
+    /// The index entry the state names.
     alarm: Option<Entry>,
+    /// The committed alarm's due time: the entry's, or (kept, ADR 0009,
+    /// amendment of 2026-12-18) less than [`KEEP_WINDOW`] after it.
+    due: Option<u64>,
     boundary: u64,
 }
 
@@ -323,6 +340,9 @@ pub(crate) struct Counts {
     pub(crate) snapshots_after_foreign_reset: u64,
     /// Idle snapshots started at a hibernation (ADR 0042).
     pub(crate) idle_snapshots: u64,
+    /// Commits that moved the alarm and kept its entry (ADR 0009,
+    /// amendment of 2026-12-18).
+    pub(crate) kept: u64,
 }
 
 impl Counts {
@@ -390,6 +410,7 @@ impl Counts {
         self.snapshots_cancelled += other.snapshots_cancelled;
         self.resets_after_given_up_snapshot += other.resets_after_given_up_snapshot;
         self.snapshots_after_foreign_reset += other.snapshots_after_foreign_reset;
+        self.kept += other.kept;
     }
 }
 
@@ -656,6 +677,12 @@ impl World {
     /// A completed local event (or a mid-event flush boundary). Caller tested
     /// event admission before running for up to EVENT_MAX ticks.
     fn commit(&mut self, actor: usize, alarm: Option<u64>) {
+        self.commit_within(actor, alarm, KEEP_WINDOW);
+    }
+
+    /// [`Self::commit`] under a window of `window`: 0 for a delivery that
+    /// found its alarm not due, which writes the true entry.
+    fn commit_within(&mut self, actor: usize, alarm: Option<u64>, window: u64) {
         let a = &mut self.actors[actor];
         let Some(h) = a.hold.as_mut() else {
             return;
@@ -666,10 +693,22 @@ impl World {
         self.serial += 1;
         h.local.rows.push(self.serial);
         h.local.boundary = self.serial;
-        if alarm_index::needs_publish(h.local.alarm.as_ref(), alarm) {
+        let named = h.local.alarm.as_ref();
+        let publish = if self.rule == Switch::KeepLaterEntry
+            && let (Some(named), Some(at)) = (named, alarm)
+            && named.at.abs_diff(at) < window
+        {
+            false
+        } else {
+            alarm_index::needs_publish_within(named, alarm, window)
+        };
+        if publish {
             h.local.alarm = alarm
                 .map(|at| Entry::owned(at, h.generation, format!("{:x}", self.serial)).unwrap());
+        } else if alarm != h.local.due && alarm.is_some() {
+            self.outcome.counts.kept += 1;
         }
+        h.local.due = alarm;
         h.pending.push(Boundary {
             db: h.local.clone(),
             at: self.now,
@@ -813,7 +852,7 @@ impl World {
             && h.pending.is_empty()
             && h.flights.is_empty()
         {
-            let alarm = h.local.alarm.as_ref().map(|e| e.at);
+            let alarm = h.local.due;
             self.commit(actor, alarm);
         }
         let Some(h) = self.actors[actor].hold.as_mut() else {
@@ -1672,6 +1711,7 @@ impl World {
         let mut after = before.clone();
         after.erased.extend(after.rows.drain(..));
         after.alarm = None;
+        after.due = None;
         after.boundary = self.serial;
         after.resets.insert(self.serial);
         let obj = Object {
@@ -1780,7 +1820,7 @@ impl World {
             let Some(h) = &self.actors[actor].hold else {
                 return;
             };
-            let alarm = h.local.alarm.as_ref().map(|e| e.at);
+            let alarm = h.local.due;
             self.commit(actor, alarm);
             self.flush(actor).await;
             if self.actors[actor]
@@ -1936,7 +1976,7 @@ impl World {
                     return None;
                 }
                 if fence {
-                    let alarm = h.local.alarm.as_ref().map(|e| e.at);
+                    let alarm = h.local.due;
                     if !self.can_start(actor) {
                         return Some(Operation::CleanupAdmission(without));
                     }
@@ -2127,6 +2167,16 @@ impl World {
                         && !a.entries.contains(entry)
                     {
                         self.outcome.violations.insert(Violation::AlarmMissing);
+                    }
+                    // The entry the state names lists its alarm no later
+                    // than it is due, and less than a window before.
+                    if let Some(due) = db.due
+                        && !db
+                            .alarm
+                            .as_ref()
+                            .is_some_and(|e| e.at <= due && due - e.at < KEEP_WINDOW)
+                    {
+                        self.outcome.violations.insert(Violation::EntryLate);
                     }
                 }
             }
@@ -2352,7 +2402,9 @@ pub(crate) fn simulate(seed: u64, rule: Switch, batching: bool) -> Outcome {
                 12 => {
                     // A stale-hint LIST admitted at a drained barrier resumes
                     // after ownership changes. R3 protects the successor entry.
-                    w.event(a, Some(2000)).await;
+                    // (3000: two steps after the start's 1000, so the entry
+                    // changes; one step later would keep it.)
+                    w.event(a, Some(3000)).await;
                     w.flush(a).await;
                     let h = w.actors[a].hold.as_ref().unwrap();
                     let generation = h.generation;
@@ -2444,7 +2496,9 @@ pub(crate) fn simulate(seed: u64, rule: Switch, batching: bool) -> Outcome {
                     // Entry failure must never launch this segment; after failure
                     // a fresh capture from the consumed position leaves a hole.
                     w.actors[a].next_entry_fail = true;
-                    w.event(a, Some(2000)).await;
+                    // 3000: two steps after the start's 1000, so the segment
+                    // has an entry to publish (one step later keeps it).
+                    w.event(a, Some(3000)).await;
                     w.advance(1).await;
                     if w.can_start(a) {
                         w.commit(a, None);
@@ -2515,7 +2569,8 @@ pub(crate) fn simulate(seed: u64, rule: Switch, batching: bool) -> Outcome {
                     // the entry the acknowledged head names there. One read
                     // before the same hold wrote on is stale: the head now
                     // names another entry, which that read would clear.
-                    w.event(a, Some(2000)).await;
+                    // (3000, so the entry changes, as in scenario 12.)
+                    w.event(a, Some(3000)).await;
                     w.flush(a).await;
                     let Some(h) = w.actors[a].hold.as_ref() else {
                         continue;
@@ -2642,6 +2697,7 @@ pub(crate) fn safe(batching: bool) {
         ("wait crash", totals.wait_crashes),
         ("wait cut", totals.wait_cuts),
         ("late reset", totals.reset_late),
+        ("entry kept", totals.kept),
     ] {
         assert!(value >= count, "{name}: {value} < {count}; {totals:?}");
     }
@@ -2961,10 +3017,7 @@ impl Deliveries {
 
 impl World {
     fn committed(&self, actor: usize) -> Option<u64> {
-        self.actors[actor]
-            .hold
-            .as_ref()
-            .and_then(|h| h.local.alarm.as_ref().map(|e| e.at))
+        self.actors[actor].hold.as_ref().and_then(|h| h.local.due)
     }
 
     fn named(&self, actor: usize) -> Option<u64> {
@@ -3264,6 +3317,25 @@ impl World {
         self.advance(100).await;
         if self.hold_generation(actor) != Some(d.local.hold) || !self.idle(actor) {
             return;
+        }
+        // The sweep delivers an entry at the committed time while the state
+        // names one kept earlier (ADR 0009, amendment of 2026-12-18): the
+        // round is not due, so the delivery writes the true entry, with no
+        // window, and the hint, at the committed time, is not stale.
+        let committed = self.committed(actor);
+        if let Some(at) = committed
+            && self.named(actor) != Some(at)
+            && self.actors[actor].entries.iter().any(|e| e.at == at)
+        {
+            if !self.can_start(actor) {
+                return;
+            }
+            self.commit_within(actor, Some(at), 0);
+            self.flush(actor).await;
+            self.advance(100).await;
+            if self.hold_generation(actor) != Some(d.local.hold) || !self.idle(actor) {
+                return;
+            }
         }
         let named = self.named(actor);
         let times: BTreeSet<u64> = self.actors[actor]
