@@ -182,7 +182,7 @@ Rules:
 | Python | T | **Supported, by exception until 0.18** (criterion 4; embedded runtime) | Upstream (componentize-py 0.26) | No outbound HTTP in the SDK yet. Ends by: `fetch` and the batch helper. The largest component |
 | C / C++ | N | **Supported, by exception until 0.18** (criterion 4) | Limited (wasi-sdk has a `wasm32-wasip3` target; C async bindings in progress) | No outbound HTTP in the SDK yet. Ends by: `fetch` and the batch helper. Built with wasi-sdk's `wasm32-wasip2` target, with no adapter |
 | Zig | W | **Supported, by exception until 0.18** (criterion 4) | None (its bindings have no async) | No outbound HTTP in the SDK yet (it sits over the C SDK). Ends by: the same helpers |
-| Go (standard) | T | **Experimental** (embedded runtime) | Limited (needs a patched Go) | Core list complete; missing numbers (criterion 6) |
+| Go (standard) | T | **Experimental** (embedded runtime) | Limited (componentize-go builds async worlds only with a patched Go, for `runtime.wasiOnIdle`, golang/go#76775, not in a Go release; the 0.2 world builds with a released Go) | Criteria 1, 3, 4 and 6 hold; missing 90 days of green nightly (criterion 5): its chat room and jobs app entered CI on 2026-12-10, so 2027-03-10 at the earliest. As on TinyGo, the shared tests do not call `SetAlarm` or the `Alarm` hook from Go (criterion 2) |
 | D | W | **Experimental** | Unknown | Missing the batch helper (criterion 4) and numbers (criterion 6); `-betterC` only |
 | MoonBit | M | **Experimental** | In progress (its bindings model `future` and `stream`; untried) | Missing the batch helper and numbers; a breaking upstream change in 2026 (criterion 3) |
 | C# / .NET | N | **Experimental** (embedded runtime) | In progress | A counter on the raw bindings; no SDK, and every upstream release is a preview (criteria 3 to 6) |
@@ -205,6 +205,7 @@ No language is Partial / community today.
 | 2026-12-15 | Go (TinyGo) | Supported by exception until 0.18 | Bindings generator marked unmaintained upstream (criterion 2) |
 | 2026-12-18 | Go (TinyGo) | Supported (exception ended) | The SDK moved to `wit-bindgen go`, maintained upstream, and carries the patched runtime support it needs on TinyGo (criterion 2 met) |
 | 2026-12-18 | C / C++ | Build class W to N; tier unchanged | The SDK links with wasi-sdk's `wasm32-wasip2` target, so the toolchain writes the component and no adapter is involved |
+| 2026-12-18 | Go (standard) | Reviewed for Supported; stays Experimental | Numbers measured and toolchain pinned by digest; 90 days of green nightly missing (criterion 5) |
 
 ## 12. Review of this policy
 

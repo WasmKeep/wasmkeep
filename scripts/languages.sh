@@ -139,8 +139,8 @@ echo '-- crates/wasmkeep-server/tests/guests/ts-fetch'
 (cd crates/wasmkeep-server/tests/guests/ts-fetch && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build && npm run --silent build:starlingmonkey)
 echo '-- bench/channels-room'
 (cd bench/channels-room && { [ -d node_modules ] || npm ci --silent; } && npm run --silent build)
-# Standard Go: componentize-go on PATH (it downloads its own binary into
-# the user's cache directory on first use) and Go 1.27.1+ ($GO_STD, or go).
+# Standard Go: componentize-go ($COMPONENTIZE_GO, or on PATH) and Go 1.27.1+
+# ($GO_STD, or go); scripts/install-standard-go.sh installs both, pinned.
 if command -v "${COMPONENTIZE_GO:-componentize-go}" >/dev/null 2>&1; then
   for ex in examples/go-std-*/; do
     echo "-- $ex"

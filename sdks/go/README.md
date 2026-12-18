@@ -85,10 +85,14 @@ wrap componentize-go's bindings instead of TinyGo's: the API is the same,
 and so are the `kv`, `queue` and `workflow` clients. The bindings are
 committed in `internal/stdgen`, and the module's `componentize-go.toml`
 names the world and its WIT, so the command needs no other option. In a
-git checkout, add `GOFLAGS=-buildvcs=false`. componentize-go downloads
-its own binary from its GitHub release into the user's cache directory on
-first use. This path is Experimental: the component is about 2.7 MB, most
-of it Go's runtime, and has no numbers from `bench/run.sh` yet
+git checkout, add `GOFLAGS=-buildvcs=false`. Installed with `go install`,
+componentize-go downloads its own binary from its GitHub release into the
+user's cache directory on first use, without checking it;
+`scripts/install-standard-go.sh DIR` in the repository installs Go and that
+binary checked by SHA-256 instead, as CI does. A released Go builds the
+actor world: componentize-go asks for a patched Go only for worlds with
+component-model async (WASI 0.3). This path is Experimental: the component
+is about 2.7 MB, most of it Go's runtime
 ([standard Go](../../docs/languages.md#standard-go-through-componentize-go)).
 
 ## Install
