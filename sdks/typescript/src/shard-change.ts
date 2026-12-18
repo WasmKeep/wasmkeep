@@ -1,7 +1,7 @@
 /** Source-driven split/merge protocol. Calls leave the source only in drive(). */
 import { Reader, Writer } from './wire';
 import { point } from './directory-state';
-import { WALKED, PAGE_ROWS, U64_MAX, ShardError, askMoving, corrupt, invalid, eq, sat, contains, nextAction, retry, newChange, decodeAsk, encodeAsk, decodePage, encodePage, decodeProgress, encodeProgress, encodeShardStatus, pageDecision, parseCursor, walkCursor, num, bytes, text, end, one, u64s, type ChangeRow, type Config, type Page, type Progress, type PageDecision, type Reply, type Row } from './shard-state';
+import { WALKED, PAGE_ROWS, U64_MAX, ShardError, askMoving, corrupt, invalid, eq, sat, contains, nextAction, pageGap, retry, newChange, decodeAsk, encodeAsk, decodePage, encodePage, decodeProgress, encodeProgress, encodeShardStatus, pageDecision, parseCursor, walkCursor, num, bytes, text, end, one, u64s, type ChangeRow, type Config, type Page, type Progress, type PageDecision, type Reply, type Row } from './shard-state';
 import { inspect } from './shard-restore';
 import { serveRepair } from './shard-repair';
 import { transaction, flush, heldIn, heldAnswer, HOLD_RECHECK_MS, releaseHeld, coalesce, loadChange, saveChange, deleteChange, meta, setEnded, outcome, setRange, namesOf, shardCaller, rangesIn, pt, optPt, int, blob, str, textReply, errorReply, callOrFail, type Db, type Env, type Store } from './shard-node';
@@ -11,6 +11,17 @@ function failed(env: Env, r: ChangeRow, now: bigint): bigint { [r.retryAt, r.bac
 const peer = (r: ChangeRow): string => r.peer ?? corrupt();
 const opOf = (r: ChangeRow): bigint => r.op ?? corrupt();
 const keeper = (e: Env): string => namesOf(e)[0].keeper();
+/** After a page: in `copying` the next one waits for `pageGap`, so that the
+ * source serves the ranges it keeps in between, unless `paced` is false (a
+ * `delta` that did not fit one page catches up at once). The closed window
+ * never waits, nor does a held shard (a repair's move), which serves no
+ * key. Only the time of the next step changes, never which step it is. */
+function pace(env: Env, r: ChangeRow, now: bigint, paced: boolean): Next {
+    if (!paced || r.step !== 'copying' || heldIn(env))
+        return 'yield';
+    r.retryAt = pageGap(now, env.nowMs());
+    return r.retryAt;
+}
 export function drive(env: Env, store: Store, config: Config): bigint | undefined {
     const now = env.nowMs();
     // The hold (ADR 0049, section 9): no step of a change, nothing released.
@@ -218,8 +229,9 @@ function walk(env: Env, store: Store, config: Config, r: ChangeRow, now: bigint)
         r.started = now;
     }
     succeeded(r);
+    const next = pace(env, r, now, true);
     saveChange(env, r);
-    return 'yield';
+    return next;
 }
 export interface DeltaPage {
     rows: Row[];
@@ -265,8 +277,9 @@ function sendDelta(env: Env, r: ChangeRow, d: DeltaPage, last: bigint, seal: Uin
     if (last > 0n && p.sealed === last && last === r.round)
         return sealed(env, r, now);
     succeeded(r);
+    const next = pace(env, r, now, d.all);
     saveChange(env, r);
-    return 'yield';
+    return next;
 }
 function fence(env: Env, r: ChangeRow, now: bigint): Next {
     transaction(env, false, db => { setRange(db, r.lo, 'closed', false); r.step = 'closed'; r.closedAt = now; succeeded(r); saveChange(db, r); });

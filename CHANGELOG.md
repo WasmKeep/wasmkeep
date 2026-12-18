@@ -52,6 +52,18 @@ The text under a version's heading is its GitHub release text
   `wasmkeep`, adapter and encoder versions in a `wasmkeep-build` custom
   section. `scripts/componentize-core.sh` now also checks the adapter's own
   SHA-256 on every run.
+- **`Admin::summary`, `Admin::source` and `Admin::sizes`** on sharded maps
+  (Rust, TypeScript, Go `Summary`/`Source`/`Sizes`, Python
+  `summary`/`source`/`sizes`). `summary` reads the keeper and the map and
+  asks no shard: poll it instead of `status`. `source` adds the source's
+  view of the change (step, pages, `delta`) without counting sizes;
+  `sizes` counts every shard's rows; `status` is `source` and `sizes`.
+- **Which shard answered a map request.** A shard of a map names, on
+  every key request it served, the map version of the range that served
+  it (`wasmkeep-shard-version` response header), and the map client keeps
+  the last answer's shard and version: Rust `MapClient::last_answered()`,
+  TypeScript `lastAnswered()`, Python `last_answered()`, Go
+  `LastAnswered()` (shard only). A shard before 0.16.1 names no version.
 
 ### Changed
 
@@ -67,6 +79,20 @@ The text under a version's heading is its GitHub release text
   wakes the actor once early, and that wake writes the entry at the
   alarm's own time. No format changes; nodes of earlier versions read
   such state and simply write a new entry.
+- **Sharded maps: a source copying a range keeps answering the ranges it
+  keeps** (#727). After each page of the walk it waits three times what
+  the page's event took (1 ms to 5 s) before the next, so requests queued
+  for its other ranges run in between: the walk takes at most about a
+  quarter of the source's time and is about four times as long as its own
+  pages (longer under write load, since each page's flush counts). A
+  request that arrives during a page still waits for it. Writes to the
+  moving range that outrun a page are still caught up at once, so a
+  change fences at the same write rates as before. A held shard (a
+  repair's move) does not wait. Nothing changes for the moving range
+  (served until the fence, `503 closed` from it). ADR 0049, section 6.
+- **ADR 0049 section 11's knee bound** is now `max(500 ms, 2 × B)`, `B`
+  the p99 of a direct durable write of the cell's value size (256 bytes)
+  to the same bucket, measured in the same session.
 - **`bench/shardload`**: `--value-bytes`, `--reads`, `--phase`,
   `--actors-per-rate`, bounded retries with backoff that never overlap a
   timed-out attempt, `--scrape`; `bench/shardcheck.py` checks that no two
@@ -150,6 +176,11 @@ The text under a version's heading is its GitHub release text
   sealed are not cut again (a stuck tree drains with `--cpu-budget-ms`
   raised). Once 0.16.1 has run, leaf and sum classes roll back to 0.16.0
   only.
+- **Sharded maps: the hint in `409 moved` reaches the shard through a
+  node** (#738). The host now keeps `x-wasmkeep-shard-hint` on a call
+  between actors, beside the key-value and queue names (ADR 0023), so a
+  shard can name the shard a range went to, and a client holding an older
+  map goes there in one call.
 
 ## 0.16.0 (2026-12-18)
 

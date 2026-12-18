@@ -29,6 +29,7 @@ from .wire import U64_MAX, Reader, Writer, check_u64, lossy
 
 __all__ = [
     "HINT_HEADER",
+    "VERSION_HEADER",
     "MAX_CHECKED",
     "MAX_SHAPE",
     "RETRY_FOR_MS",
@@ -54,6 +55,11 @@ __all__ = [
 
 PREFIX = "/wasmkeep-shard/v1/"
 HINT_HEADER = "x-wasmkeep-shard-hint"
+VERSION_HEADER = "wasmkeep-shard-version"
+"""The response header with which a shard names, on every key request it
+served (never on a refusal), the map version of the range that served it. A
+response header: a caller of any release ignores it; a shard before 0.16.1
+sends none."""
 """The request header with which a caller asks a shard to name, in a `409
 moved`, the shard the range went to. Without it a shard never writes the
 hint (a caller of an SDK before 0.16 reads any byte after the version as a
@@ -878,6 +884,24 @@ class Status:
     shards: List[ShardSize]
 
 
+@dataclass
+class Summary:
+    """What the keeper and the directory hold: the change in progress, the
+    last 64 changes, and the published map."""
+
+    keeper: KeeperStatus
+    map: directory.Map
+
+
+@dataclass
+class SourceSummary:
+    """`Summary` and the source's view of the change in progress."""
+
+    keeper: KeeperStatus
+    map: directory.Map
+    source: Optional[ShardStatus]
+
+
 class Admin:
     """The operator's and the app's calls on a map. Expose them only behind
     the application's access rule."""
@@ -909,14 +933,34 @@ class Admin:
     def _inspect(self, address: str) -> ShardView:
         return decode_shard_view(self._call(address, "inspect"))
 
-    def status(self) -> Status:
-        """The keeper's view, the source's, and each shard's rows and bytes
-        (in the map's order)."""
+    def summary(self) -> Summary:
+        """The keeper's status and the map: two calls, neither to a shard, so
+        it stays cheap to poll while the shards are loaded or one of them is
+        copying a range. The two are read one after the other, so around a
+        commit they can each be on either side of it. `source` adds the
+        source's view, `status` that and every shard's size."""
+        self.names.validate()
+        return Summary(self._keeper_status(), self.entries())
+
+    def source(self) -> SourceSummary:
+        """`summary` and the source's view of the change in progress: one
+        call more, to the source, which answers between two events of the
+        change (so it can wait for one page). No size is counted."""
         self.names.validate()
         keeper = self._keeper_status()
         source = self._shard_status(keeper.current.source) if keeper.current else None
+        return SourceSummary(keeper, self.entries(), source)
+
+    def sizes(self) -> List[ShardSize]:
+        """Each shard's rows and bytes (in the map's order): one call per
+        shard, each of which counts its rows (a scan of its store). For an
+        operator, not for a poller under load."""
+        self.names.validate()
+        return self._sizes_of(self.entries())
+
+    def _sizes_of(self, m: directory.Map) -> List[ShardSize]:
         shards: List[ShardSize] = []
-        for e in self.entries().entries:
+        for e in m.entries:
             if any(s.shard == e.target for s in shards):
                 continue
             # A shard of an SDK before 0.16 has no inspect: no size.
@@ -925,7 +969,14 @@ class Admin:
             except ShardError:
                 size = None
             shards.append(ShardSize(e.target, size[0] if size else None, size[1] if size else None))
-        return Status(keeper, source, shards)
+        return shards
+
+    def status(self) -> Status:
+        """The keeper's view, the source's, and each shard's rows and bytes
+        (in the map's order): `source` and `sizes`. Every shard is asked, so
+        a poller under load should call `summary` or `source`."""
+        s = self.source()
+        return Status(s.keeper, s.source, self._sizes_of(s.map))
 
     def check(self, highest: Optional[int] = None) -> Report:
         """After a restore (ADR 0049, section 9): reads shards 0 to `highest`

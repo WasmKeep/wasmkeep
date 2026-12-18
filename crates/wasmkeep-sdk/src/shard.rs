@@ -64,6 +64,14 @@ const CLOSED: &[u8] = b"closed";
 /// never writes the hint: a caller of an SDK before 0.16 reads any byte
 /// after the version as a malformed refusal.
 pub const HINT_HEADER: &str = "x-wasmkeep-shard-hint";
+/// The response header with which a shard names, on every key request it
+/// served (never on a refusal), the map version of the range that served
+/// it: the version of that range's last change, read from the shard's own
+/// rows in the same event. A response header, not a byte of the `v1` body,
+/// so a caller of any release ignores it; a shard before 0.16.1 sends none.
+/// Outside the `x-wasmkeep-` range, which the host keeps for itself and
+/// drops from an actor's answer to a call.
+pub const VERSION_HEADER: &str = "wasmkeep-shard-version";
 
 /// Errors of the shard module, its client and its admin calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -710,34 +718,76 @@ impl Admin {
         }
         ShardStatus::decode(&body)
     }
-    /// The keeper's view (the change in progress, the last 64 changes), the
-    /// source's (its step, closed time, reopenings, `delta`, `stalled`), and
-    /// the rows and bytes of each shard the map names.
+    /// What the keeper and the directory hold: the change in progress and
+    /// the last 64 changes, and the published map. Two calls, neither to a
+    /// shard, so it stays cheap to poll while the shards are loaded or one
+    /// of them is copying a range. The two are read one after the other,
+    /// so around a commit the keeper and the map can each be on either side
+    /// of it. [`Admin::source`] adds the source's view of the change,
+    /// [`Admin::status`] that and every shard's size.
     #[cfg(feature = "actor")]
-    pub fn status(&self) -> Result<Status, Error> {
+    pub fn summary(&self) -> Result<Summary, Error> {
+        self.names.validate()?;
+        Ok(Summary {
+            keeper: self.keeper_status()?,
+            map: self.entries()?,
+        })
+    }
+    /// [`Admin::summary`] and the source's view of the change in progress
+    /// (its step, closed time, reopenings, `delta`, `stalled`, pages): one
+    /// call more, to the source, which answers between two events of the
+    /// change (so it can wait for one page). No size is counted.
+    #[cfg(feature = "actor")]
+    pub fn source(&self) -> Result<SourceSummary, Error> {
         self.names.validate()?;
         let keeper = self.keeper_status()?;
         let source = match &keeper.current {
             Some(g) => Some(self.shard_status(&g.source)?),
             None => None,
         };
+        Ok(SourceSummary {
+            keeper,
+            map: self.entries()?,
+            source,
+        })
+    }
+    /// The rows and bytes of each shard the map names, in the map's order:
+    /// one call per shard, each of which counts its rows (a scan of its
+    /// store). For an operator, not for a poller under load.
+    #[cfg(feature = "actor")]
+    pub fn sizes(&self) -> Result<Vec<ShardSize>, Error> {
+        self.names.validate()?;
+        Ok(self.sizes_of(&self.entries()?))
+    }
+    #[cfg(feature = "actor")]
+    fn sizes_of(&self, map: &Map) -> Vec<ShardSize> {
         let mut shards: Vec<ShardSize> = Vec::new();
-        for e in self.entries()?.entries {
+        for e in &map.entries {
             if shards.iter().any(|s| s.shard == e.target) {
                 continue;
             }
             // A shard of an SDK before 0.16 has no `inspect`: no size.
             let size = self.inspect(&e.target).ok().and_then(|v| v.size());
             shards.push(ShardSize {
-                shard: e.target,
+                shard: e.target.clone(),
                 rows: size.map(|s| s.0),
                 bytes: size.map(|s| s.1),
             });
         }
+        shards
+    }
+    /// The keeper's view (the change in progress, the last 64 changes), the
+    /// source's (its step, closed time, reopenings, `delta`, `stalled`), and
+    /// the rows and bytes of each shard the map names: [`Admin::source`]
+    /// and [`Admin::sizes`]. Every shard is asked, so a poller under load
+    /// should call [`Admin::summary`] or [`Admin::source`].
+    #[cfg(feature = "actor")]
+    pub fn status(&self) -> Result<Status, Error> {
+        let s = self.source()?;
         Ok(Status {
-            keeper,
-            source,
-            shards,
+            keeper: s.keeper,
+            source: s.source,
+            shards: self.sizes_of(&s.map),
         })
     }
     #[cfg(feature = "actor")]
@@ -924,8 +974,9 @@ impl repair::RepairIo for LiveRepair<'_> {
 }
 #[cfg(feature = "actor")]
 pub use change::{
-    Action, Ask, CLEAN_ROWS, ChangeRow, ChangeStatus, Kind, PAGE_BYTES, PAGE_ROWS, Page,
-    PageDecision, Progress, ShardStatus, Side, Step, WALKED, next_action, page_decision, retry,
+    Action, Ask, CLEAN_ROWS, ChangeRow, ChangeStatus, Kind, PAGE_BYTES, PAGE_GAP_FACTOR,
+    PAGE_GAP_MAX_MS, PAGE_GAP_MIN_MS, PAGE_ROWS, Page, PageDecision, Progress, ShardStatus, Side,
+    Step, WALKED, next_action, page_decision, page_gap, retry,
 };
 /// The keeper's tables' form, for the schema module's tests.
 #[cfg(all(test, feature = "actor"))]
@@ -953,7 +1004,25 @@ pub struct Status {
     /// count).
     pub shards: Vec<ShardSize>,
 }
-/// A shard's size, as [`Admin::status`] reports it.
+/// What [`Admin::summary`] reports.
+#[cfg(feature = "actor")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub keeper: KeeperStatus,
+    /// The published map.
+    pub map: Map,
+}
+/// What [`Admin::source`] reports.
+#[cfg(feature = "actor")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSummary {
+    pub keeper: KeeperStatus,
+    /// The published map.
+    pub map: Map,
+    /// The source's status of the change in progress.
+    pub source: Option<ShardStatus>,
+}
+/// A shard's size, as [`Admin::sizes`] and [`Admin::status`] report it.
 #[cfg(feature = "actor")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardSize {

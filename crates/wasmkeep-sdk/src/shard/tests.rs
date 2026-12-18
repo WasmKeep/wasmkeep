@@ -613,9 +613,15 @@ fn page_vectors() {
 #[test]
 fn step_vectors() {
     let opt = |s: &str| (s != "-").then(|| s.parse::<u64>().unwrap());
-    let mut seen = 0;
+    let (mut seen, mut gaps) = (0, 0);
     for line in lines(include_str!("step-vectors.txt")) {
         let p: Vec<_> = line.split('|').collect();
+        if p[0] == "gap" {
+            let t: Vec<u64> = p[1].split(',').map(|n| n.parse().unwrap()).collect();
+            assert_eq!(page_gap(t[0], t[1]), p[2].parse::<u64>().unwrap(), "{line}");
+            gaps += 1;
+            continue;
+        }
         let f: Vec<_> = p[0].split(',').collect();
         let row = ChangeRow {
             side: Side::Source,
@@ -656,7 +662,7 @@ fn step_vectors() {
         assert_eq!(a.as_str(), p[3], "{line}");
         seen += 1;
     }
-    assert!(seen >= 20);
+    assert!(seen >= 20 && gaps >= 6);
 }
 
 #[test]

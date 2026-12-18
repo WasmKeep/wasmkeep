@@ -5,7 +5,7 @@
 //! `fixed` class serves the fixed-count shard, for the TTL checks of both
 //! shard handlers.
 use wasmkeep_sdk::directory::{self, Entry, Map};
-use wasmkeep_sdk::kv::{self, Client, Error, PutOptions, Route};
+use wasmkeep_sdk::kv::{self, Answered, Client, Error, PutOptions, Route};
 use wasmkeep_sdk::shard::{self, Admin};
 use wasmkeep_sdk::{Actor, actors, http, params, storage};
 
@@ -680,15 +680,341 @@ fn after_repair() -> Result<(), String> {
     Ok(())
 }
 
+/// What one page takes at the target in [`kept_during_copy`]: a slow peer
+/// or bucket, so that each page holds the source's event that long.
+const SLOW_PAGE_MS: u64 = 200;
+fn mono_ms() -> u64 {
+    wasmkeep_sdk::wasi::clocks::monotonic_clock::now() / 1_000_000
+}
+/// ADR 0049, section 6: while the source copies a range page by page, the
+/// range it keeps answers. Each page takes [`SLOW_PAGE_MS`] at the target,
+/// and the copy takes at least eight of them. A steady client's writes and
+/// reads of the kept range during the change wait for a page about once
+/// per page event (at most those nine plus four take half a page or more),
+/// and at least three of them are answered per page event: with the next
+/// page due at once, nearly every request waited for a page. The change ends with every
+/// write where the map says. The progress is read with `source`, which
+/// counts no size.
+fn kept_during_copy() -> Result<(), String> {
+    let admin = Admin::new("kv", "kept");
+    expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
+    let c = Client::on_map("kv", "kept").route(Route::Shape(1));
+    let (mut moving, mut kept) = (Vec::new(), Vec::new());
+    for i in 0.. {
+        let k = format!("m{i}");
+        if directory::point(k.as_bytes()) >= HALF {
+            if moving.len() < 64 {
+                moving.push(k);
+            }
+        } else if kept.len() < 10 {
+            kept.push(k);
+        }
+        if moving.len() == 64 && kept.len() == 10 {
+            break;
+        }
+    }
+    let mut acked = std::collections::BTreeMap::new();
+    for k in moving.iter().chain(&kept) {
+        c.put(k, b"0").map_err(err)?;
+        acked.insert(k.clone(), "0".to_owned());
+    }
+    expect(
+        call("kv/kept.1", "POST", &format!("/test/slow/{SLOW_PAGE_MS}"))?.status,
+        200,
+    )?;
+    let began = mono_ms();
+    let op = admin.split(0, HALF).map_err(err)?;
+    let (mut fast, mut total, mut slowest, mut pages) = (0u64, 0u64, 0u64, 0u64);
+    for round in 1.. {
+        for k in &kept {
+            // Writes and reads in turn, one request every 20 ms or so (the
+            // driver's whole loop is one event, inside its CPU budget).
+            // With the next page due at once, each found a page ahead of it.
+            let t = mono_ms();
+            if total % 2 == 0 {
+                let value = format!("{round}");
+                c.put(k, &value).map_err(err)?;
+                acked.insert(k.clone(), value);
+            } else {
+                expect(
+                    c.get(k).map_err(err)?.map(|e| e.value),
+                    acked.get(k).map(|v| v.clone().into_bytes()),
+                )?;
+            }
+            let took = mono_ms().saturating_sub(t);
+            total += 1;
+            fast += u64::from(took < SLOW_PAGE_MS / 2);
+            slowest = slowest.max(took);
+            wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(20_000_000).block();
+        }
+        let s = admin.source().map_err(err)?;
+        if s.keeper.current.is_none() {
+            break;
+        }
+        let seen = s.source.and_then(|s| s.change).map_or(0, |c| c.pages);
+        pages = pages.max(seen);
+        if round > 300 {
+            return Err("the split did not end".into());
+        }
+    }
+    let took = mono_ms().saturating_sub(began);
+    expect(call("kv/kept.1", "POST", "/test/slow/0")?.status, 200)?;
+    let summary = admin.summary().map_err(err)?;
+    expect(summary.keeper.last_ended, op)?;
+    expect(summary.map.entries.len(), 2)?;
+    // 64 rows in pages of 8, each held at the target: the copy ran (the
+    // walk's eight pages, then the last one; `pages` is the count the
+    // source showed while copying, 0 if no poll fell in the copy).
+    const PAGE_EVENTS: u64 = 9;
+    if took < 8 * SLOW_PAGE_MS {
+        return Err(format!("the copy took {took} ms ({pages} pages seen)"));
+    }
+    let slow = total - fast;
+    if slow > PAGE_EVENTS + 4 || total < 3 * PAGE_EVENTS {
+        return Err(format!(
+            "{slow} of {total} requests to the kept range took {} ms or more during a copy of {took} ms ({pages} pages seen, slowest {slowest} ms)",
+            SLOW_PAGE_MS / 2
+        ));
+    }
+    for route in [Route::Shape(2), Route::Directory] {
+        let c = Client::on_map("kv", "kept").route(route);
+        for (k, v) in &acked {
+            expect(
+                c.get(k).map_err(err)?.map(|e| e.value),
+                Some(v.clone().into_bytes()),
+            )?;
+        }
+        expect(c.list("m", None, 1000).map_err(err)?.len(), acked.len())?;
+    }
+    // `sizes` counts what each shard holds; `status` is the two calls and
+    // the sizes.
+    let sizes = admin.sizes().map_err(err)?;
+    expect(
+        sizes.iter().map(|s| s.rows).collect::<Vec<_>>(),
+        vec![Some(10), Some(64)],
+    )?;
+    let status = admin.status().map_err(err)?;
+    expect(status.shards, sizes)?;
+    expect(status.keeper, summary.keeper)?;
+    Ok(())
+}
+/// The map client names the shard that answered and the map version that
+/// shard served the key under (`MapClient::last_answered`, the shard's
+/// `wasmkeep-shard-version`). During a split under writes and reads every
+/// answer names a shard and a version; a key is never answered under a
+/// lower version after a higher one, nor by two shards under one version.
+/// After the change, the moving key is answered by the new shard under the
+/// new map version, the kept key by the old shard under it too.
+fn answered_during_split() -> Result<(), String> {
+    let admin = Admin::new("kv", "named");
+    expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
+    let c = Client::on_map("kv", "named").route(Route::Shape(1));
+    for i in 0..48 {
+        c.put(format!("n{i}"), b"0").map_err(err)?;
+    }
+    let (lo, hi) = (key(false, 0), key(true, 0));
+    let mut last: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut by: std::collections::BTreeMap<(String, u64), String> = Default::default();
+    let mut record = |k: &str, c: &kv::MapClient| -> Result<Answered, String> {
+        let a = c
+            .last_answered()
+            .ok_or_else(|| format!("{k}: no shard named"))?;
+        let v = a
+            .version
+            .ok_or_else(|| format!("{k}: {} named no version", a.shard))?;
+        if last.get(k).is_some_and(|prev| v < *prev) {
+            return Err(format!("{k}: answered under {v} after {:?}", last.get(k)));
+        }
+        last.insert(k.to_owned(), v);
+        match by.get(&(k.to_owned(), v)) {
+            Some(other) if *other != a.shard => {
+                return Err(format!(
+                    "{k}: {other} and {} both answered under {v}",
+                    a.shard
+                ));
+            }
+            _ => {
+                by.insert((k.to_owned(), v), a.shard.clone());
+            }
+        }
+        Ok(a)
+    };
+    for k in [&lo, &hi] {
+        c.put(k, b"0").map_err(err)?;
+        let a = record(k, &c)?;
+        expect(a.shard.as_str(), "kv/named.0")?;
+    }
+    let op = admin.split(0, HALF).map_err(err)?;
+    let mut answers = 0;
+    for round in 1.. {
+        for k in [&lo, &hi] {
+            c.put(k, format!("{round}")).map_err(err)?;
+            record(k, &c)?;
+            expect(
+                c.get(k).map_err(err)?.map(|e| e.value),
+                Some(format!("{round}").into_bytes()),
+            )?;
+            record(k, &c)?;
+            answers += 2;
+        }
+        if admin.summary().map_err(err)?.keeper.current.is_none() {
+            break;
+        }
+        if round > 3000 {
+            return Err("the split did not end".into());
+        }
+    }
+    let map = admin.entries().map_err(err)?;
+    expect(admin.summary().map_err(err)?.keeper.last_ended, op)?;
+    // After the fence and the commit: the moving key on the new shard, the
+    // kept one on the old, both under the new map version.
+    for (k, shard) in [(&hi, "kv/named.1"), (&lo, "kv/named.0")] {
+        expect(c.get(k).map_err(err)?.is_some(), true)?;
+        let a = record(k, &c)?;
+        expect((a.shard.as_str(), a.version), (shard, Some(map.version)))?;
+    }
+    if answers < 4 {
+        return Err(format!("only {answers} answers during the split"));
+    }
+    Ok(())
+}
+/// The test's page delay, on the target: `test_slow`'s value, if set.
+fn slow_down(path: &str) {
+    if path != "/wasmkeep-shard/v1/page" {
+        return;
+    }
+    let ms = storage::query("SELECT ms FROM test_slow", &[])
+        .ok()
+        .and_then(|r| r.values.first()?.first()?.as_i64())
+        .unwrap_or(0);
+    if ms > 0 {
+        wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ms as u64 * 1_000_000)
+            .block();
+    }
+}
+fn set_slow(ms: &str) -> Result<(), String> {
+    let ms: i64 = ms.parse().map_err(err)?;
+    storage::exec_durable(
+        "CREATE TABLE IF NOT EXISTS test_slow (ms INTEGER NOT NULL)",
+        &[],
+    )
+    .map_err(err)?;
+    storage::exec_durable("DELETE FROM test_slow", &[]).map_err(err)?;
+    storage::exec_durable("INSERT INTO test_slow (ms) VALUES (?1)", &params![ms])
+        .map(drop)
+        .map_err(err)
+}
+
 /// A change's calls to a blocked shard: answered `503`, as a node that does
 /// not answer.
 fn blocked(path: &str) -> bool {
     let protocol = ["page", "progress", "open", "drop", "done"]
         .iter()
         .any(|op| path == format!("/wasmkeep-shard/v1/{op}"));
-    protocol
-        && storage::query("SELECT 1 FROM sqlite_master WHERE name = 'test_block'", &[])
-            .is_ok_and(|r| !r.values.is_empty())
+    let table = |name: &str| {
+        storage::query(
+            "SELECT 1 FROM sqlite_master WHERE name = ?1",
+            &params![name],
+        )
+        .is_ok_and(|r| !r.values.is_empty())
+    };
+    (protocol && table("test_block"))
+        || (path == "/wasmkeep-shard/v1/done" && table("test_block_done"))
+}
+
+/// ADR 0049, the hint in `409 moved`, through a node: a source whose
+/// change is at its last step (`finishing`, held there by a target that
+/// does not answer `done`) answers a request that carries
+/// `x-wasmkeep-shard-hint` for the range it gave away with `409 moved`
+/// naming the target, and a client holding the old map goes there once
+/// and is served, without reading the map. Without the header the shard
+/// names no target.
+fn hint_through_node() -> Result<(), String> {
+    let admin = Admin::new("kv", "hinted");
+    expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
+    let old = Map {
+        version: 1,
+        entries: vec![Entry {
+            lo: 0,
+            hi: None,
+            target: "kv/hinted.0".into(),
+            version: 1,
+            meta: vec![],
+        }],
+    };
+    let hi = key(true, 0);
+    Client::on_map("kv", "hinted").put(&hi, b"v").map_err(err)?;
+    expect(call("kv/hinted.1", "POST", "/test/block-done")?.status, 200)?;
+    admin.split(0, HALF).map_err(err)?;
+    let mut step = None;
+    for _ in 0..500 {
+        step = admin
+            .source()
+            .map_err(err)?
+            .source
+            .and_then(|s| s.change)
+            .map(|c| c.step);
+        if step.as_deref() == Some("finishing") {
+            break;
+        }
+        wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(20_000_000).block();
+    }
+    expect(step.as_deref(), Some("finishing"))?;
+    let hex: String = hi.bytes().map(|b| format!("{b:02x}")).collect();
+    let ask = |hint: bool| -> Result<(u16, Vec<u8>), String> {
+        let r = actors::call(
+            "kv/hinted.0",
+            &actors::Request {
+                method: "GET".into(),
+                path: format!("/wasmkeep-shard/v1/kv/k/{hex}"),
+                headers: if hint {
+                    vec![(shard::HINT_HEADER.into(), "1".into())]
+                } else {
+                    vec![]
+                },
+                body: vec![],
+            },
+        )
+        .map_err(err)?;
+        Ok((r.status, r.body))
+    };
+    // `moved` with the version, then the hint only when asked for.
+    let moved = |b: &[u8]| -> Option<Option<String>> {
+        let len = u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        if b.get(4..4 + len)? != b"moved" {
+            return None;
+        }
+        let rest = b.get(12 + len..)?;
+        if rest.is_empty() {
+            return Some(None);
+        }
+        let n = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        Some(String::from_utf8(rest.get(4..4 + n)?.to_vec()).ok())
+    };
+    let (status, body) = ask(false)?;
+    expect((status, moved(&body)), (409, Some(None::<String>)))?;
+    let (status, body) = ask(true)?;
+    expect(
+        (status, moved(&body)),
+        (409, Some(Some("kv/hinted.1".to_owned()))),
+    )?;
+    // A client holding the old map follows the hint once.
+    let stale = Client::on_map("kv", "hinted").route(Route::Snapshot(old));
+    expect(
+        stale.get(&hi).map_err(err)?.map(|e| e.value),
+        Some(b"v".to_vec()),
+    )?;
+    expect(
+        stale.last_answered().map(|a| a.shard),
+        Some("kv/hinted.1".to_owned()),
+    )?;
+    // The source's next retry of `done` ends the change (after this event:
+    // its retries back off for seconds).
+    expect(
+        call("kv/hinted.1", "POST", "/test/unblock-done")?.status,
+        200,
+    )?;
+    Ok(())
 }
 
 impl http::Guest for Guest {
@@ -712,6 +1038,18 @@ impl http::Guest for Guest {
                 )
                 .map(drop)
                 .map_err(err),
+                None if rest.starts_with("slow/") => set_slow(&rest[5..]),
+                None if rest == "block-done" => storage::exec_durable(
+                    "CREATE TABLE IF NOT EXISTS test_block_done (id INTEGER PRIMARY KEY)",
+                    &[],
+                )
+                .map(drop)
+                .map_err(err),
+                None if rest == "unblock-done" => {
+                    storage::exec_durable("DROP TABLE IF EXISTS test_block_done", &[])
+                        .map(drop)
+                        .map_err(err)
+                }
                 None if rest == "unblock" => {
                     storage::exec_durable("DROP TABLE IF EXISTS test_block", &[])
                         .map(drop)
@@ -722,7 +1060,10 @@ impl http::Guest for Guest {
             ("kv", None) if blocked(&path) => {
                 return http::respond(o, 503, "text/plain", b"blocked by the test");
             }
-            ("kv", None) => return kv::mapped::handle(r, o),
+            ("kv", None) => {
+                slow_down(&path);
+                return kv::mapped::handle(r, o);
+            }
             ("directory", _) => return directory::handler::handle(r, o),
             ("driver", Some(cmd)) => match cmd {
                 "born" => born(),
@@ -740,6 +1081,9 @@ impl http::Guest for Guest {
                 "held-check" => held_check(),
                 "held-repair" => held_repair(),
                 "after-repair" => after_repair(),
+                "kept-during-copy" => kept_during_copy(),
+                "answered-during-split" => answered_during_split(),
+                "hint-through-node" => hint_through_node(),
                 _ => Err("unknown command".into()),
             },
             _ => Err("not found".into()),

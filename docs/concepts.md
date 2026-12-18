@@ -82,9 +82,10 @@ node's actors with `actors.call`:
   every one the front sets on its response is removed before the client
   gets it. On
   `actors.call`, the host drops every `x-wasmkeep-` header a guest set
-  (actors too), but the four the SDKs' key-value and queue clients send
-  (`x-wasmkeep-kv-expect`, `-kv-ttl-ms`, `-kv-durable`,
-  `x-wasmkeep-queue-delay-ms`), and sets the actor and caller itself.
+  (actors too), but the five the SDKs' key-value, queue and sharded-map
+  clients send (`x-wasmkeep-kv-expect`, `-kv-ttl-ms`, `-kv-durable`,
+  `x-wasmkeep-queue-delay-ms`, `x-wasmkeep-shard-hint`), and sets the
+  actor and caller itself.
 - **Limits.** A 30 s wall per request, response included. A call gives
   up with `timeout` while 5 s of that wall remain, or after the actors'
   call limit, whichever comes first, so the front can still answer. At most

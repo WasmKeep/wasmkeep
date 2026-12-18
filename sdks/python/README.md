@@ -209,7 +209,7 @@ and their tests read the shared vectors in
 | `directory` | `point(key)`; `Client(address)`: `lookup`, `entries`; `Map.lookup` |
 | `aggregate` | `Client(tree, route=)`: `add`, `add_durable`, `read`, `list`, `setup`, `stats`; routes `Leaves(n)`, `Snapshot(map)`, `Directory()`. An add the leaf never ran (its queue full, `429`, or `503` without `x-wasmkeep-outcome: unknown`) goes to the next leaf once; nothing else is resent |
 | `kv` | `MapClient(class, map, route=, retry_for_ms=)`: `get`, `put`, `put_with`, `compare_and_set`, `delete`, `delete_if`, `list`. A shard's refusal is followed (the hint once, then the map) for `retry_for_ms`, then `KvError` "closed"; a failed call is never resent |
-| `shard` | `Admin(class, map)`: `setup`, `split`, `merge`, `move_boundary`, `status`, `cancel`, `check`, `repair`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
+| `shard` | `Admin(class, map)`: `setup`, `split`, `merge`, `move_boundary`, `summary`, `source`, `sizes`, `status`, `cancel`, `check`, `repair`; routes `Shape(n)`, `Snapshot(map)`, `Directory()` |
 
 See [`examples/py-sharded-kv`](../../examples/py-sharded-kv).
 

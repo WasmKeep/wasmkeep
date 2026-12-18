@@ -105,7 +105,21 @@ export interface Status {
      * not count). */
     shards: ShardSize[];
 }
-/** A shard's size, as `Admin.status()` reports it. */
+/** What `Admin.summary()` reports. */
+export interface Summary {
+    keeper: KeeperStatus;
+    /** The published map. */
+    map: Map;
+}
+/** What `Admin.source()` reports. */
+export interface SourceSummary {
+    keeper: KeeperStatus;
+    /** The published map. */
+    map: Map;
+    /** The source's status of the change in progress. */
+    source?: ShardStatus;
+}
+/** A shard's size, as `Admin.sizes()` and `Admin.status()` report it. */
 export interface ShardSize {
     shard: string;
     rows: bigint | undefined;
@@ -203,20 +217,46 @@ export class Admin {
     private keeperStatus(): KeeperStatus { return decodeKeeperStatus(this.call(this.names.keeper(), 'status')); }
     private shardStatus(address: string): ShardStatus { return decodeShardStatus(this.call(address, 'status')); }
     private inspect(address: string): ShardView { return decodeShardView(this.call(address, 'inspect')); }
-    /** The keeper's view (the change in progress, the last 64 changes), the
-     * source's, and the rows and bytes of each shard the map names. */
-    status(): Status {
+    /** What the keeper and the directory hold: the change in progress and
+     * the last 64 changes, and the published map. Two calls, neither to a
+     * shard, so it stays cheap to poll while the shards are loaded or one of
+     * them is copying a range. The two are read one after the other, so
+     * around a commit they can each be on either side of it. `source()` adds
+     * the source's view, `status()` that and every shard's size. */
+    summary(): Summary {
+        this.names.validate();
+        return { keeper: this.keeperStatus(), map: this.entries() };
+    }
+    /** `summary()` and the source's view of the change in progress: one call
+     * more, to the source, which answers between two events of the change
+     * (so it can wait for one page). No size is counted. */
+    source(): SourceSummary {
         this.names.validate();
         const keeper = this.keeperStatus(), source = keeper.current && this.shardStatus(keeper.current.source);
+        return { keeper, map: this.entries(), source };
+    }
+    /** The rows and bytes of each shard the map names, in the map's order:
+     * one call per shard, each of which counts its rows (a scan of its
+     * store). For an operator, not for a poller under load. */
+    sizes(): ShardSize[] { return this.sizesOf(this.entries()); }
+    private sizesOf(map: Map): ShardSize[] {
         const shards: ShardSize[] = [];
-        for (const e of this.entries().entries) {
+        for (const e of map.entries) {
             if (shards.some(s => s.shard === e.target))
                 continue;
             // A shard of an SDK before 0.16 has no `inspect`: no size.
             const view = quiet(() => this.inspect(e.target)), size = view && shardViewSize(view);
             shards.push({ shard: e.target, rows: size?.[0], bytes: size?.[1] });
         }
-        return { keeper, source, shards };
+        return shards;
+    }
+    /** The keeper's view (the change in progress, the last 64 changes), the
+     * source's, and the rows and bytes of each shard the map names:
+     * `source()` and `sizes()`. Every shard is asked, so a poller under load
+     * should call `summary()` or `source()`. */
+    status(): Status {
+        const s = this.source();
+        return { keeper: s.keeper, source: s.source, shards: this.sizesOf(s.map) };
     }
     /** After a restore (ADR 0049, section 9): reads shards `0` to `highest`
      * (the highest shard number the bucket holds, from a listing of the

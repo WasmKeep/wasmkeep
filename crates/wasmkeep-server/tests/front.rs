@@ -722,8 +722,8 @@ async fn a_front_finishing_after_a_whole_answer_is_not_stopped() {
 }
 
 /// A client's own names in the host's range never reach an actor either,
-/// the SDKs' key-value and queue names included: only another actor (or
-/// the front) sends those.
+/// the SDKs' key-value, queue and shard-hint names included: only another
+/// actor (or the front) sends those.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_clients_wasmkeep_headers_do_not_reach_an_actor() {
     let node = start(Setup::default()).await;
@@ -732,6 +732,7 @@ async fn a_clients_wasmkeep_headers_do_not_reach_an_actor() {
         "x-wasmkeep-kv-ttl-ms",
         "x-wasmkeep-kv-durable",
         "x-wasmkeep-queue-delay-ms",
+        "x-wasmkeep-shard-hint",
         "x-wasmkeep-node",
         "x-wasmkeep-future",
     ] {

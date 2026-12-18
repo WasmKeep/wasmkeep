@@ -6,7 +6,9 @@
   ([amendment of 2026-12-14](#amendment-of-2026-12-14-the-v1-wire-is-settled));
   the hold, `check` and `repair` of section 9 built in 0.16
   ([amendments of 2026-12-15](#amendment-of-2026-12-15-the-hold-and-check-are-built)
-  and [2026-12-16](#amendment-of-2026-12-16-repair-is-built)). Statements marked
+  and [2026-12-16](#amendment-of-2026-12-16-repair-is-built)); the copy's
+  pace, a cheap status and section 11's bound in 0.16.1
+  ([amendment of 2026-12-17](#amendment-of-2026-12-17-the-copy-yields-a-cheap-status-the-bound)). Statements marked
   *(inferred)* were not read in the code; figures marked *(derived)*
   are computed from measured ones, not measured.
 - Milestone: `0.12.0`, "Sharding with controlled resharding on the
@@ -375,7 +377,31 @@ The client waits (50 ms doubling to 800 ms, with jitter), reads the map
 again at most once per wait, and tries again for up to `retry_for`
 (10 s by default); then the app gets `Closed`. A key of any other range
 is not refused. Requests to the source for the range it keeps wait in
-its mailbox while P4 to P7 run in one event.
+its mailbox while an event of the change runs: one page of the copy, or
+P4 to P7, which run in one event.
+
+**The copy yields to the ranges the source keeps**
+([amendment of 2026-12-17](#amendment-of-2026-12-17-the-copy-yields-a-cheap-status-the-bound)).
+After a page of the walk, or a page of `delta` that took every key, sent
+while the moving range still serves (`copying`), the source sends the next
+one only after three times what that page's event took (the flush before
+the page included), at least 1 ms and at most 5 s. Those pages then take
+at most about a quarter of the source's time, and the walk is about four
+times as long as its own events, plus at least 1 ms a page; under write
+load each event's flush is longer, so the walk is slower than four times
+the pages alone. A `delta` that does not fit one page is sent without the
+wait, page after page, as before: the source is busy for that catch-up,
+but the change can still fence while writes to the moving range arrive
+faster than one page per gap. A longer walk gathers a larger `delta`
+before its first catch-up. A request for a kept range that arrives during a
+page still waits for the rest of it (a flush of the source and the
+target's durable apply), as before; one that arrives between two pages
+does not wait for the copy. The yield bounds the copy's share, not that
+wait. Nothing about what a request is
+answered changes: a key of the moving range is served (and recorded in
+`delta`) until the fence, and refused `closed` from the fence on. From the
+fence on nothing waits: the last page and the steps to the target's `open`
+run as before, inside the window's budget.
 
 **An estimate, with every node and the bucket answering.** Four waits
 on the bucket: the source's flush of the fence, the target's flush of
@@ -684,7 +710,11 @@ each node's front. A sharded key-value store, strict class, values of
 256 bytes, keys uniform over one million, half durable `put` and half
 `get`, no retry by the generator beyond the client's own. A **knee** is
 the highest step, of 120 s, at which 97 % of the offered requests are
-answered with p99 at or below 500 ms.
+answered with p99 at or below `max(500 ms, 2 × B)`, where `B` is the p99
+of durable writes of the cell's value size (256 bytes) made straight to
+the same bucket in the same session as the cell
+([amendment of 2026-12-17](#amendment-of-2026-12-17-the-copy-yields-a-cheap-status-the-bound);
+it was 500 ms alone until then).
 
 | Cell | Shape | What runs | Target |
 |---|---|---|---|
@@ -815,7 +845,10 @@ to M2.
 2. **A deadline per call.** The budget before the seal is exceeded
    most by a call that does not answer, whose deadline the caller
    cannot shorten.
-3. **Pacing the copy.** One page per alarm, with the source stopped for
+3. **Pacing the copy.** *Settled in 0.16.1: the copy yields between
+   pages
+   ([amendment of 2026-12-17](#amendment-of-2026-12-17-the-copy-yields-a-cheap-status-the-bound)).*
+   One page per alarm, with the source stopped for
    each. Whether a gap between pages, or several pages per event, serves
    callers better is for M3.
 4. **Slowing the writers of a range** whose `delta` never fits one
@@ -1038,3 +1071,114 @@ corrupt row: a shard class that a repair has touched runs the 0.16 SDK.
   where the map names neither, and a range whose only copies were set
   aside, which `check` then reports served by none. The module never
   deletes an aside range; removing one is not in this version.
+
+## Amendment of 2026-12-17: the copy yields, a cheap status, the bound
+
+From the 0.16 cells M0, M1 and M3 (issue #727). No WIT change, host call,
+format row or gate; the tables stay at version 1 and the `v1` wire is
+unchanged.
+
+- **The copy yields** (section 6, not settled 3). The host delivers an
+  alarm through the actor's mailbox in arrival order, as it does a
+  request. Until now the source asked for its next alarm at once after
+  each page, so during a copy its mailbox was never idle: every request
+  for a range it keeps waited for the page ahead of it, and under load a
+  cycle grew to a page plus everything that arrived while it ran. In M3
+  the source's whole range, the half it kept included, was slow for the
+  length of the copy. Now, after a page of the walk, or a page of `delta`
+  that took every key, the source records in its change row's `retry_at`
+  (an existing column) the time of the next page: three times what the
+  event took up to the page's answer, at least 1 ms and at most 5 s after
+  it. A wake of the same instance before then (the store's expiry, a
+  request that finds no alarm) waits too; a source taken over usually
+  pages at once, since the row saved after a page reaches the bucket only
+  when something flushes it. A `delta` that does not fit one page is sent
+  at once, page after page: pacing it too would divide by four the write
+  rate to the moving range at which the change can fence, and above that
+  rate `delta` would never fit, so the change would report `stalled` and
+  give up after copying for nothing. A held shard (a repair's move) does
+  not wait: it serves no key, so there is nothing to yield to. The rule is
+  a pure function (`page_gap` in Rust, `pageGap` in TypeScript), in
+  `step-vectors.txt` with the `wait` it causes. `give_up_after_ms` counts
+  from the last page while the walk runs, so a value at or below about
+  four times a page's event would now cancel every walk.
+  - *What it does not change.* The gap moves when the next step runs,
+    never which step it is or what any request is answered: every step is
+    decided from the row at the alarm, and an alarm could already come late
+    or be lost (section 3), which the model tests exercise. A write to the
+    moving range during the copy is served and recorded in `delta` until
+    the fence, refused `closed` from the fence, and sent on by the map after
+    the commit, as before. Nothing waits from the fence on (a walk again
+    after a reset, the last page), so the closed window's budget is spent
+    as before, and `delta` converges at the same write rates as before.
+  - *What it bounds, and what it does not.* The yield bounds the copy's
+    share of the source, not the wait of a request that arrives during a
+    page: that request still waits for the rest of the page's event (a
+    flush of the source, and the target's durable apply). With a steady
+    stream of requests that do not wait for each other, about one in four
+    arrives during a page. Whether the kept range then stays within
+    section 11's bound at M3's rate is what M3 measures.
+  - *Why not a refusal.* The kept range could have been answered with a
+    `503` and a delay while a page runs. A 0.16.0 client waits out only the
+    refusals it knows (`409 moved`, `503 closed`); any other answer from a
+    shard reaches the app as an error. So no new body: if yielding is not
+    enough, the fallback is `503 closed`, which those clients already wait
+    out.
+  - *A test on a node* (`crates/wasmkeep-server/tests/shard.rs`) holds
+    each page 200 ms at the target while one client writes and reads the
+    range the source keeps, one request about every 20 ms, during a split:
+    the copy must last at least eight pages, at most one request per page
+    event (plus four) may take 100 ms or more, and at least three must be
+    answered per page event. With the next page due at once, nearly every
+    request waited for a page. A model test sends writes to the moving
+    range faster than one page per gap drains them: the change fences only
+    because a `delta` that does not fit goes at once.
+- **A cheap status.** `Admin::status` asks the keeper, the source, the
+  directory, and then every shard for `inspect`, each of which counts its
+  rows; a poller every 200 ms timed out once the writers started.
+  `Admin::summary` (`summary()`, `Summary()`) reads the keeper's `status`
+  and the directory's map and asks no shard, so it stays cheap while the
+  shards are loaded or one of them is copying. `Admin::sizes` is each
+  shard's count on its own, and `Admin::source` the summary with the
+  source's view of the change (one call more, to the source, which can
+  wait for one page; no size). `status` keeps its meaning: `source` and
+  the sizes. The summary's two reads are made one after the other, so
+  around a commit the keeper and the map can each be on either side of
+  it. In Rust, TypeScript, Go and Python; no new route, so callers and
+  shards of any 0.16 release mix.
+- **The hint reaches the shard** (#738). The host dropped every name of
+  its `x-wasmkeep-` range from a call between actors but the four
+  key-value and queue names, `x-wasmkeep-shard-hint` included, so through
+  a node no 0.16 shard saw the request and none ever named the target.
+  The host now keeps that name too (ADR 0023, the note of 2026-12-17). A
+  test on a node holds a source in its last step and checks that a request
+  with the header gets `409 moved` naming the target, one without it does
+  not, and a client holding the old map is served by the target.
+- **Which shard answered, and under which version.** A cell's checker
+  must see that no key was answered by two shards under one map version,
+  nor under a lower version after a higher one, so every answer the app
+  passes on names both. A shard adds to every key request it served (never
+  to a refusal) the response header `wasmkeep-shard-version`: the version
+  of the range that served it, read from its own rows in the same event as
+  the check. A source serves the moving range under the old version until
+  the fence; the target serves it under the change's version from its
+  `open`, and the source raises its own ranges to that version when it
+  cleans; so a key's versions only rise, and one version has one server. It
+  is a header, not a byte of the `v1` body, so callers of every release
+  ignore it, and it lies outside the `x-wasmkeep-` range, which the host
+  drops from an answer to a call. The map client keeps the last answer's
+  shard (the one it called) and version: `MapClient::last_answered` in
+  Rust, `lastAnswered()` in TypeScript, `last_answered()` in Python;
+  `LastAnswered()` in Go names the shard only, since a Go `call.Caller`
+  returns no headers. A shard before 0.16.1 sends no version.
+- **Section 11's bound.** Every write of a strict shard is a durable
+  write to the bucket, so a durable `put`'s p99 through the shard cannot
+  be lower than the bucket's own, and a request may also wait behind the
+  shard's previous write. In the 0.16 cells the bucket alone answered a
+  durable write in 0.42 s at p99 (#727), which left a 500 ms bound almost
+  no room for the app actor, the shard and the queue. The bound becomes
+  `max(500 ms, 2 × B)`, `B` the bucket's own p99 for a durable write of the
+  cell's value size (256 bytes), measured in the same session as the cell,
+  so the cells
+  measure the shards and not the bucket. It is written here, before the
+  0.16.1 cells; the other thresholds of section 11 are unchanged.

@@ -3,7 +3,7 @@ import { call } from './call';
 import { actors, CallError } from './actors';
 import { Reader, Writer, toBytes, toU64, toU32, hex, lossy, MAX_KEY_LEN, mergePages } from './wire';
 import { point } from './directory-state';
-import { Names, PREFIX, RETRY_FOR_MS, ShardError, HINT_HEADER, parseRefusal, coversOnce, num, bytes, getHi, end, type Route, type Bounds } from './shard-state';
+import { Names, PREFIX, RETRY_FOR_MS, ShardError, HINT_HEADER, VERSION_HEADER, parseRefusal, coversOnce, num, bytes, getHi, end, type Route, type Bounds } from './shard-state';
 import { routed, liveIo, targetOf, type Snapshot } from './shard-client';
 import { KvError } from './kv';
 /** Exact u64 versions and expiry times, including values above 2^53. */
@@ -75,8 +75,18 @@ function decodeReply<T>(f: () => T): T {
         throw e;
     }
 }
+/** Which shard answered a `MapClient`'s last key request, and under which map
+ * version (`MapClient.lastAnswered()`). */
+export interface Answered {
+    /** The shard that served the request (`class/name`): the one called last. */
+    shard: string;
+    /** The map version of the range that served it, as the shard's own rows
+     * hold it (`VERSION_HEADER`); `undefined` from a shard before 0.16.1. */
+    version?: bigint;
+}
 /** No read cache: every key request is checked against the owner's database. */
 export class MapClient {
+    private answered: Answered | undefined;
     private names: Names;
     private routing: Route = { kind: 'directory' };
     private snapshot: Snapshot = {};
@@ -93,6 +103,7 @@ export class MapClient {
         const k = toBytes(key);
         if (k.length > MAX_KEY_LEN)
             throw new KvError('key-too-long');
+        this.answered = undefined;
         try {
             return routed<T>(this.names, this.routing, this.snapshot, point(k), this.retryMs, liveIo(this.names), target => {
                 // This client reads the hint of a `409 moved` (ADR 0049).
@@ -100,13 +111,22 @@ export class MapClient {
                 if ('error' in r)
                     throw new KvError('call', r.error);
                 const a = parseRefusal(r.reply.status, r.reply.body);
-                return a ? { refused: a } : { served: decodeReply(() => served(r.reply.status, r.reply.body)) };
+                if (a)
+                    return { refused: a };
+                const v = r.reply.headers?.find(([n]) => n.toLowerCase() === VERSION_HEADER)?.[1];
+                this.answered = { shard: target, version: v !== undefined && /^[0-9]+$/.test(v) ? BigInt(v) : undefined };
+                return { served: decodeReply(() => served(r.reply.status, r.reply.body)) };
             });
         }
         catch (e) {
             return convert(e);
         }
     }
+    /** Which shard answered the last key request (`get`, a write or a
+     * delete), and under which map version: `undefined` if it got no shard's
+     * answer (a refusal for the whole retry time, a failed call). Set on a
+     * conflict too, which is that shard's answer. */
+    lastAnswered(): Answered | undefined { return this.answered && { ...this.answered }; }
     get(key: string | Uint8Array): MapEntry | undefined { return this.send(key, 'GET', [], new Uint8Array(), mappedGet); }
     put(key: string | Uint8Array, value: string | Uint8Array): bigint { return this.putWith(key, value); }
     compareAndSet(key: string | Uint8Array, expected: bigint | number | undefined, value: string | Uint8Array): bigint { return this.putWith(key, value, { expect: expected === undefined ? 'absent' : { version: expected } }); }

@@ -64,6 +64,12 @@ export interface Reply {
  * never writes the hint: a caller of an SDK before 0.16 reads any byte after
  * the version as a malformed refusal. */
 export const HINT_HEADER = 'x-wasmkeep-shard-hint';
+/** The response header with which a shard names, on every key request it
+ * served (never on a refusal), the map version of the range that served it,
+ * from its own rows in the same event. A response header, not a byte of the
+ * `v1` body: a caller of any release ignores it; a shard before 0.16.1 sends
+ * none. Outside the host's `x-wasmkeep-` range, which a call's answer drops. */
+export const VERSION_HEADER = 'wasmkeep-shard-version';
 /** The refusal a shard sends for an answer other than `serve`; a `moved`
  * names `hint`, the shard the range went to, when given. */
 export function refusal(a: Answer, hint?: string): Reply | undefined {
@@ -194,6 +200,10 @@ export type Route = {
 export interface Config {
     closeBudgetMs: bigint;
     stallAfterMs: bigint;
+    /** After this long past the end of the walk (while it runs, past its last
+     * page) the source cancels; 0 is never. The next page waits up to three
+     * times the page's event (at most 5 s): a value at or below about four
+     * times a page's event cancels every walk. */
     giveUpAfterMs: bigint;
     pageRows: number;
     pageBytes: number;
@@ -295,6 +305,21 @@ export function retry(r: ChangeRow, now: bigint): [
     const inside = ['closed', 'sealed', 'committed'].includes(r.step), max = inside ? 5000n : 60000n;
     const b = r.backoff === 0n ? (inside ? 250n : 1000n) : r.backoff * 2n < max ? r.backoff * 2n : max;
     return [sat(now + b), b];
+}
+/** After a page of the walk, or a page of `delta` that took every key, sent
+ * while the moving range still serves (`copying`), the source waits this
+ * many times what the page's event took before it sends the next (ADR 0049,
+ * section 6): those pages take at most a quarter of the source's time, and
+ * the requests queued for the ranges it keeps run between two of them. A
+ * `delta` that does not fit one page is sent without the wait. */
+export const PAGE_GAP_FACTOR = 3n, PAGE_GAP_MIN_MS = 1n, PAGE_GAP_MAX_MS = 5000n;
+/** The earliest time of the next page after a paced page of `copying` whose
+ * event began at `started` and sent it by `ended` (the flush before the
+ * page included), kept in the row's `retryAt` so that an earlier wake of the
+ * same instance waits too. */
+export function pageGap(started: bigint, ended: bigint): bigint {
+    const spent = ended > started ? ended - started : 0n, gap = spent * PAGE_GAP_FACTOR;
+    return sat(ended + (gap < PAGE_GAP_MIN_MS ? PAGE_GAP_MIN_MS : gap > PAGE_GAP_MAX_MS ? PAGE_GAP_MAX_MS : gap));
 }
 export type PageDecision = 'apply' | 'skip' | 'refuse';
 export function pageDecision(have: bigint, cursor: Uint8Array, open: boolean, seq: bigint, after: Uint8Array): PageDecision {

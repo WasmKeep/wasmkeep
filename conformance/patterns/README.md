@@ -61,7 +61,7 @@ read it (as the hint is), or once those SDKs are no longer supported.
 | [`shard/client-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/client-vectors.txt) | an admin answer and its error; a key request's answer and what the client does; a hint and whether it is followed |
 | [`shard/check-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/check-vectors.txt) | a shard's ranges and a point, then its answer (nodes only) |
 | [`shard/page-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/page-vectors.txt) | a target's decision on a page (nodes only) |
-| [`shard/step-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/step-vectors.txt) | a source's next step (nodes only) |
+| [`shard/step-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/step-vectors.txt) | a source's next step, and the wait after a page of the copy (`gap` lines) (nodes only) |
 | [`shard/shape-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/shape-vectors.txt) | the map `setup(n)` builds and the shard `Shape(n)` picks |
 | [`shard/report-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/report-vectors.txt) | what `check` read of a map's shards, keeper and directory after a restore, then its report (from 0.16) |
 | [`shard/repair-vectors.txt`](../../crates/wasmkeep-sdk/src/shard/repair-vectors.txt) | the same, then `repair`'s plan (nodes only, from 0.16) |

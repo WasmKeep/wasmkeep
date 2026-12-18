@@ -482,6 +482,7 @@ impl Client {
             route: Route::Directory,
             snapshot: RefCell::new(None),
             retry_for_ms: crate::shard::RETRY_FOR_MS,
+            answered: RefCell::new(None),
         }
     }
 }
@@ -497,6 +498,20 @@ pub struct MapClient {
     route: Route,
     snapshot: RefCell<Option<Map>>,
     retry_for_ms: u64,
+    answered: RefCell<Option<Answered>>,
+}
+
+/// Which shard answered a [`MapClient`]'s last key request, and under which
+/// map version ([`MapClient::last_answered`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answered {
+    /// The shard that served the request (`class/name`): the one the client
+    /// called last.
+    pub shard: String,
+    /// The map version of the range that served it, as the shard's own
+    /// rows hold it ([`VERSION_HEADER`](crate::shard::VERSION_HEADER));
+    /// `None` from a shard before 0.16.1.
+    pub version: Option<u64>,
 }
 
 impl MapClient {
@@ -538,6 +553,7 @@ impl MapClient {
         headers.push((crate::shard::HINT_HEADER.to_owned(), "1".to_owned()));
         let mut io = Live(directory::Client::new(self.names.directory()));
         let mut snapshot = self.snapshot.borrow_mut();
+        *self.answered.borrow_mut() = None;
         routed(
             &self.names,
             &self.route,
@@ -551,6 +567,11 @@ impl MapClient {
                 if let Some((answer, hint)) = parse_refusal(r.status, &r.body) {
                     return Ok(Reply::Refused(answer, hint));
                 }
+                *self.answered.borrow_mut() = Some(Answered {
+                    shard: target.to_owned(),
+                    version: wire::header(&r.headers, crate::shard::VERSION_HEADER)
+                        .and_then(|v| v.parse().ok()),
+                });
                 served(r.status, &r.body).map(Reply::Served)
             },
         )
@@ -558,6 +579,15 @@ impl MapClient {
             Failure::Attempt(e) => e,
             Failure::Shard(e) => from_shard(e),
         })
+    }
+
+    /// Which shard answered the last key request (`get`, a write or a
+    /// delete), and under which map version: `None` if it got no shard's
+    /// answer (a refusal for the whole retry time, a failed call). Set on a
+    /// conflict too, which is that shard's answer. For a log that checks
+    /// that no two shards answered one key under one version.
+    pub fn last_answered(&self) -> Option<Answered> {
+        self.answered.borrow().clone()
     }
 
     /// The entry at `key`.

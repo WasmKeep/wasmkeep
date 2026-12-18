@@ -16,7 +16,10 @@ pub struct Config {
     /// After this long past the end of the walk, `status` says `stalled`.
     pub stall_after_ms: u64,
     /// After this long past the end of the walk, the source cancels by
-    /// itself; 0 is never.
+    /// itself; 0 is never. While the walk runs it counts from the last
+    /// page, and the next page waits up to [`change::PAGE_GAP_FACTOR`]
+    /// times the page's event (at most 5 s): a value at or below about
+    /// four times a page's event cancels every walk.
     pub give_up_after_ms: u64,
     /// A page's bounds: rows and bytes (one larger row travels alone).
     pub page_rows: usize,
@@ -454,6 +457,19 @@ pub fn ranges_in(db: &mut dyn Db) -> Result<(Vec<Range>, u64), Error> {
         .map_err(sql)?;
     let version = int(meta.first().and_then(|r| r.first())).ok_or_else(corrupt)?;
     Ok((ranges, version))
+}
+/// The map version of the range that serves `point` now (sent as
+/// [`VERSION_HEADER`]), or `None` when this shard does not serve it (a
+/// refusal, or the hold).
+pub fn served_version_in(env: &mut impl Env, point: u64) -> Result<Option<u64>, Error> {
+    if held_in(env) {
+        return Ok(None);
+    }
+    let (ranges, version) = ranges_in(env)?;
+    Ok(match check(&ranges, version, point) {
+        Answer::Serve => ranges.iter().find(|r| r.contains(point)).map(|r| r.version),
+        _ => None,
+    })
 }
 /// [`ranges_in`] on the host.
 pub fn ranges() -> Result<(Vec<Range>, u64), Error> {

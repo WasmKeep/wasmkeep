@@ -112,6 +112,9 @@ fn a_call_drops_every_wasmkeep_header_the_guest_set() {
                 header("X-WasmKeep-KV-TTL-MS", "1000"),
                 header("x-wasmkeep-kv-durable", "1"),
                 header("x-wasmkeep-queue-delay-ms", "50"),
+                // The sharded map's hint request (ADR 0049, since 0.16).
+                header("X-WasmKeep-Shard-Hint", "1"),
+                header("x-wasmkeep-shard-other", "x"),
             ],
             body: Vec::new(),
         },
@@ -133,9 +136,11 @@ fn a_call_drops_every_wasmkeep_header_the_guest_set() {
             "x-wasmkeep-kv-expect",
             "x-wasmkeep-kv-ttl-ms",
             "x-wasmkeep-queue-delay-ms",
+            "x-wasmkeep-shard-hint",
         ]
     );
     assert_eq!(req.headers()["x-wasmkeep-actor"], "default/b/y");
+    assert_eq!(req.headers()["x-wasmkeep-shard-hint"], "1");
     assert_eq!(req.headers()["x-other"], "kept");
 }
 

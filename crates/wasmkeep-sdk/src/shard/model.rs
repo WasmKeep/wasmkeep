@@ -1150,6 +1150,137 @@ fn a_clean_split_then_merges_back_on_either_side() {
     assert!(r.c.acked > 30, "{}", r.c.acked);
 }
 
+/// Section 6, the copy's pace: after each page of `copying` the source's
+/// row and alarm name a later time ([`page_gap`]), and a write to the half
+/// it keeps, sent between two pages, is served by it; a write to the moving
+/// half is served too, and reaches the target through `delta`.
+#[test]
+fn a_copying_source_waits_between_pages_and_serves_what_it_keeps() {
+    let mut r = Run::new(5, small());
+    let source = split_half(&mut r);
+    let kept = (0..)
+        .map(|i| format!("kept{i}").into_bytes())
+        .find(|k| directory::point(k) < HALF)
+        .unwrap();
+    let moving = (0..)
+        .map(|i| format!("moving{i}").into_bytes())
+        .find(|k| directory::point(k) >= HALF)
+        .unwrap();
+    let put = |n: usize| KeyOp::Put {
+        value: format!("v{n}").into_bytes(),
+        options: PutOptions::default(),
+    };
+    let (mut paced, mut last) = (0, 0);
+    for n in 0..5_000 {
+        let Some((t, name)) = r.w.next_alarm() else {
+            break;
+        };
+        r.w.now.set(r.w.now.get().max(t));
+        let before = r.w.change_row(&source);
+        r.w.fire(&name);
+        one_server(&r.w, &r.c, "after an alarm");
+        let after = r.w.change_row(&source);
+        if name == source
+            && let (Some(b), Some(a)) = (&before, &after)
+            && a.step == Step::Copying
+            && a.pages > b.pages
+        {
+            let now = r.w.now.get();
+            assert!(a.retry_at >= now + PAGE_GAP_MIN_MS, "{a:?} at {now}");
+            let alarm = r.w.actors[&source].borrow().alarm;
+            assert!(alarm.is_some_and(|t| t > now), "{alarm:?} at {now}");
+            // Between two pages: the kept half and the moving half both
+            // answer.
+            for key in [&kept, &moving] {
+                let a = r.w.client(&source, key, put(n)).unwrap();
+                assert_eq!(a.0, 200, "{}", String::from_utf8_lossy(&a.1));
+            }
+            last = n;
+            paced += 1;
+        }
+        if r.w.quiescent() {
+            break;
+        }
+    }
+    assert!(paced >= 3, "{paced} paced pages");
+    assert!(r.w.quiescent(), "the split did not end");
+    assert_eq!(r.w.map().entries.len(), 2);
+    for (key, at) in [(&kept, &source), (&moving, &r.w.map().entries[1].target)] {
+        let a = r.w.client(at, key, KeyOp::Get).unwrap();
+        assert_eq!(a.0, 200, "{}", String::from_utf8_lossy(&a.1));
+        assert!(
+            a.1.windows(format!("v{last}").len())
+                .any(|w| w == format!("v{last}").as_bytes()),
+            "{key:?}"
+        );
+    }
+}
+
+/// Section 6, the pace and `delta`: once the walk has ended, writes to the
+/// moving range arrive faster than one page per gap drains them. A `delta`
+/// that does not fit one page is sent without the gap, so it catches up and
+/// the change fences; paced, it would never fit and the change would give
+/// up after copying for nothing.
+#[test]
+fn a_delta_that_does_not_fit_a_page_catches_up_unpaced() {
+    let mut r = Run::new(6, small());
+    let source = split_half(&mut r);
+    let walked = |r: &Run| {
+        r.w.change_row(&source)
+            .is_some_and(|c| c.step == Step::Copying && c.cursor == WALKED && c.have.is_some())
+    };
+    for _ in 0..2_000 {
+        if walked(&r) {
+            break;
+        }
+        let (t, name) = r.w.next_alarm().unwrap();
+        r.w.now.set(r.w.now.get().max(t));
+        r.w.fire(&name);
+    }
+    assert!(walked(&r), "the walk did not end");
+    // Eight fresh keys of the moving range per millisecond (at most 20 per
+    // step), from here on: a page carries three.
+    let (mut last, mut fresh) = (r.w.now.get(), 0u64);
+    let mut fenced = false;
+    for _ in 0..150 {
+        if r.w
+            .change_row(&source)
+            .is_none_or(|c| c.step != Step::Copying)
+        {
+            fenced = true;
+            break;
+        }
+        let (t, name) = r.w.next_alarm().unwrap();
+        let now = r.w.now.get().max(t);
+        r.w.now.set(now);
+        for _ in 0..((now - last) * 8).min(20) {
+            let key = loop {
+                fresh += 1;
+                let k = format!("hot{fresh}").into_bytes();
+                if directory::point(&k) >= HALF {
+                    break k;
+                }
+            };
+            let put = KeyOp::Put {
+                value: b"x".to_vec(),
+                options: PutOptions::default(),
+            };
+            let a = r.w.client(&source, &key, put).unwrap();
+            assert_eq!(a.0, 200, "{}", String::from_utf8_lossy(&a.1));
+        }
+        last = now;
+        r.w.fire(&name);
+    }
+    assert!(
+        fenced,
+        "never fenced: {:?}, delta {:?}",
+        r.w.change_row(&source),
+        r.w.ctx(&source, true)
+            .query("SELECT count(*) FROM wasmkeep_shard_delta", &[])
+    );
+    r.finish("a delta that caught up");
+}
+
 #[test]
 fn setup_shape_is_reached_through_splits() {
     let mut r = Run::new(2, small());
@@ -1739,6 +1870,10 @@ fn nothing_leaves_the_source_that_the_bucket_does_not_hold() {
             .unwrap()
             .not_yet_durable(&r.w, &s, Some(value));
         let pages = r.w.calls.borrow().get("page").copied().unwrap_or(0);
+        // The source's next step, once the copy's pace allows it (section 6).
+        if let Some(c) = r.w.change_row(&s) {
+            r.w.now.set(r.w.now.get().max(c.retry_at));
+        }
         r.w.fire(&s);
         if r.w.calls.borrow().get("page").copied().unwrap_or(0) > pages {
             reached += 1;
