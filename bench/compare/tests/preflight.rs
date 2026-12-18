@@ -68,6 +68,8 @@ impl Fixture {
             .env("TMPDIR", &self.0)
             .env("PREFLIGHT_TEST_CARGO_MARKER", self.0.join("cargo-ran"))
             .env("PREFLIGHT_TEST_SERVER_MARKER", self.0.join("server-ran"))
+            // bench/run.sh then skips building the benches' guests.
+            .env("WASMKEEP_TEST_GUESTS", self.0.join("guests"))
             .args([
                 "-c",
                 "ulimit -Sn \"$1\" || { printf 'test requires child soft limit %s; inherited hard limit is %s\\n' \"$1\" \"$(ulimit -Hn)\" >&2; exit 77; }; shift; exec \"$@\"",

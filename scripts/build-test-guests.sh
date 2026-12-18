@@ -5,7 +5,10 @@
 # it before `cargo nextest run`, with WASMKEEP_TEST_GUESTS naming that
 # directory: build_guest then reads the component instead of running cargo.
 #
-#   scripts/build-test-guests.sh <out dir>
+#   scripts/build-test-guests.sh <out dir> [<name> ...]
+#
+# With names, only those guests are built (bench/run.sh builds the benches'
+# own this way); a name not in the list below is an error.
 #
 # Why: each guest is a Cargo workspace of its own, built in release with LTO.
 # A test that finds its guest cold builds it inside its own time limit, and
@@ -21,13 +24,16 @@
 # they have in common are compiled once.
 #
 # The list: every `build_guest("<dir>", "<name>")` written out in the server
-# crate, and the guests the jobs, workflows and sharded-kv tests name through
-# format!, listed below. A guest that is in neither still builds the first
+# crate (its tests and its benches), the guests the jobs, workflows and
+# sharded-kv tests name through format!, and the workflow bench's guest, named
+# in a table, all listed below. bench/run.sh runs this script too, so no
+# benchmark builds a guest while it is being timed. A guest that is in neither still builds the first
 # time a test asks for it, as before.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-out=${1:?usage: scripts/build-test-guests.sh <out dir>}
+out=${1:?usage: scripts/build-test-guests.sh <out dir> [<name> ...]}
+shift
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/target/test-guests-build}
@@ -37,7 +43,7 @@ server=crates/wasmkeep-server
 pairs=$(
   {
     # A call may span lines.
-    find "$server/src" "$server/tests" -name '*.rs' -exec cat {} + | python3 -c '
+    find "$server/src" "$server/tests" "$server/benches" -name '*.rs' -exec cat {} + | python3 -c '
 import re, sys
 for d, n in re.findall(r"build_guest\(\s*\"([^\"]+)\",\s*\"([^\"]+)\"", sys.stdin.read()):
     print(d, n)'
@@ -45,12 +51,22 @@ for d, n in re.findall(r"build_guest\(\s*\"([^\"]+)\",\s*\"([^\"]+)\"", sys.stdi
     for class in kv queue app; do echo "../../examples/jobs/$class jobs_$class"; done
     for class in orders ledger app; do echo "../../examples/workflows/$class workflows_$class"; done
     for class in kv directory app; do echo "../../examples/sharded-kv/$class sharded_kv_$class"; done
+    # Named in a table in benches/workflow.rs.
+    echo "tests/guests/wf-bench wf_bench"
   } | sort -u
 )
 
 # One component per name: two guests under one name would overwrite each other.
 dupes=$(awk '{print $2}' <<<"$pairs" | sort | uniq -d)
 [ -z "$dupes" ] || { echo "guests with the same name: $dupes" >&2; exit 1; }
+
+if [ $# -gt 0 ]; then
+  for want in "$@"; do
+    awk -v n="$want" '$2 == n { found = 1 } END { exit !found }' <<<"$pairs" \
+      || { echo "no guest named $want" >&2; exit 1; }
+  done
+  pairs=$(awk 'NR == FNR { want[$1] = 1; next } $2 in want' <(printf '%s\n' "$@") <(printf '%s\n' "$pairs"))
+fi
 
 count=0
 start=$SECONDS

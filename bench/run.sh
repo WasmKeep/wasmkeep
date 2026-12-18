@@ -20,6 +20,25 @@ host=${BENCH_HOST:-unspecified}
 thp=$(sed -n 's/.*\[\(.*\)\].*/\1/p' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null || true)
 [ -n "$thp" ] || thp=unknown
 
+# Every guest a bench loads, built before any bench runs (scripts/
+# build-test-guests.sh): build_guest then reads the component instead of
+# running cargo between, or during, timed benches. A guest named in a way
+# this list does not see is still built by the bench itself, as before.
+# With WASMKEEP_TEST_GUESTS already set (a directory of components built
+# by that script), it is used as it is.
+if [ -z "${WASMKEEP_TEST_GUESTS:-}" ]; then
+  guests=$(
+    {
+      grep -rhoE 'build_guest\("[^"]+", *"[^"]+"' crates/wasmkeep-server/benches \
+        | awk -F'"' '{ print $4 }'
+      echo wf_bench # named in a table in benches/workflow.rs
+    } | sort -u
+  )
+  # shellcheck disable=SC2086 # one word per guest name
+  bash scripts/build-test-guests.sh target/bench-guests $guests
+  export WASMKEEP_TEST_GUESTS=$PWD/target/bench-guests
+fi
+
 rm -rf target/criterion
 cargo bench -p wasmkeep-runtime -p wasmkeep-server "$@"
 

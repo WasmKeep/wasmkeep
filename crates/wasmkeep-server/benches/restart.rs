@@ -19,11 +19,16 @@
 //!
 //! Data lives in the system's temporary directory (tmpfs on the recording
 //! workstation): every file is in memory, as after a restart that finds the
-//! page cache warm; a cold disk is not measured. Run `bench/run.sh` to
-//! record results as CSV.
+//! page cache warm; a cold disk is not measured. The directory has a fixed
+//! name, `wasmkeep-bench-restart` (about 4 GB at 100,000 actors): emptied
+//! when the bench starts (what a killed run left), and removed when it ends,
+//! panics, or is stopped by SIGINT or SIGTERM. Two runs at once on one
+//! machine would share it: run one at a time. Run `bench/run.sh` to record
+//! results as CSV.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // bench code
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, SamplingMode, criterion_group, criterion_main};
@@ -34,6 +39,67 @@ use wasmkeep_storage::{Storage, StorageConfig};
 mod scale;
 
 use scale::{Client, Node, alarms_fired, now_ms, post_all};
+
+/// The bench's data directory (see the module's comment): removed on drop.
+struct DataDir(PathBuf);
+
+impl DataDir {
+    /// Empties and creates the directory, and removes it if the process is
+    /// stopped by SIGINT or SIGTERM (a SIGKILL leaves it to the next run).
+    fn create() -> Self {
+        let path = std::env::temp_dir().join("wasmkeep-bench-restart");
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            assert!(
+                meta.is_dir() && !meta.file_type().is_symlink(),
+                "{} is not a directory",
+                path.display()
+            );
+            remove_all(&path);
+        }
+        std::fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            let on_signal = path.clone();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let mut term = signal(SignalKind::terminate()).unwrap();
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = term.recv() => {}
+                    }
+                });
+                eprintln!("restart: stopped, removing {}", on_signal.display());
+                remove_all(&on_signal);
+                std::process::exit(130);
+            });
+        }
+        Self(path)
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        remove_all(&self.0);
+    }
+}
+
+/// Removes `path` and what it holds, retrying while a node still running
+/// creates files in it.
+fn remove_all(path: &Path) {
+    for _ in 0..20 {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    eprintln!("restart: could not remove {}", path.display());
+}
 
 /// Local actor counts.
 const SIZES: [usize; 3] = [1_000, 10_000, 100_000];
@@ -80,8 +146,8 @@ fn serving(data: &std::path::Path) -> (Node, Duration) {
 
 #[allow(clippy::too_many_lines)]
 fn benches(c: &mut Criterion) {
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path();
+    let dir = DataDir::create();
+    let data = dir.0.as_path();
     let hour = now_ms() + 3_600_000;
     let mut created = 0;
 

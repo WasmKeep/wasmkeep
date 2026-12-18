@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use wasmkeep_runtime::{Runtime, RuntimeConfig};
+use wasmkeep_runtime::{ComponentCache, Runtime, RuntimeConfig};
 use wasmkeep_server::{ActorConfig, ActorService};
 
 #[path = "../../tests/support/guests.rs"]
@@ -20,6 +20,40 @@ mod guests;
 pub(crate) fn test_actor() -> &'static [u8] {
     static WASM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     WASM.get_or_init(|| guests::build_guest("tests/guests/test-actor", "test_actor"))
+}
+
+/// This bench's own component cache directory, emptied when the process
+/// first asks for it: `target/tmp/bench-components/<bench>`. Opening a cache
+/// scans and prunes its directory, and a node's start opens one, so a
+/// directory shared with the tests (holding their artifacts) made
+/// `restart/serving/*` slower by what it held. Here it holds only this
+/// bench's test actor, compiled once by the first start.
+fn component_cache_dir() -> &'static std::path::Path {
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let tmp = option_env!("CARGO_TARGET_TMPDIR").map_or_else(
+            || std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"),
+            std::path::PathBuf::from,
+        );
+        let bench = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            // Cargo names the binary `<bench>-<hash>`: one directory per
+            // bench, whatever the build.
+            .map(|s| {
+                s.rsplit_once('-')
+                    .map_or(s.clone(), |(name, _)| name.to_owned())
+            })
+            .unwrap_or_else(|| "scale".into());
+        let dir = tmp.join("bench-components").join(bench);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("{}: {e}", dir.display()),
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    })
 }
 
 /// Keep-alive HTTP/1.1 client over a blocking socket.
@@ -160,7 +194,8 @@ impl Node {
                 cluster.advertise = format!("http://{addr}");
             }
             let runtime = Runtime::new(&RuntimeConfig::default()).unwrap();
-            let component = guests::compile(&runtime, wasm);
+            let cache = ComponentCache::new(runtime.clone(), component_cache_dir()).unwrap();
+            let component = cache.get_or_compile(wasm).unwrap();
             let classes = vec![("t".to_owned(), component, wasm.to_vec())];
             let service = ActorService::new(runtime, config, classes).unwrap();
             tokio::spawn(wasmkeep_server::serve(

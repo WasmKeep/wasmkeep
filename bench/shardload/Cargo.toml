@@ -1,6 +1,6 @@
 [package]
 name = "wasmkeep-shardload"
-description = "Load generator for the sharded key-value example (examples/sharded-kv): a per-key send/ack log, and a poller of the change in progress."
+description = "Load generator for the sharded key-value example (examples/sharded-kv): a per-key send/ack log, per-step metrics scrapes, and a poller of the change in progress."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -20,6 +20,8 @@ path = "src/main.rs"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util"] }
 clap.workspace = true
 serde_json.workspace = true
+# Raises the open-file limit (one connection per request in flight).
+rustix = { workspace = true, features = ["process"] }
 
 [lints]
 workspace = true

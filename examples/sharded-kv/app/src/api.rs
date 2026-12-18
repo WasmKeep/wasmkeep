@@ -24,10 +24,21 @@ fn authorized(r: &IncomingRequest) -> bool {
 fn route(r: &IncomingRequest) -> Result<(u16, Vec<u8>), String> {
     let path = r.path_with_query().unwrap_or_default();
     let route = path.split('?').next().unwrap_or_default();
-    // Shape(1) deliberately stays stale after a split. Refusals cause the
-    // SDK to refresh the map; the map never authorizes a shard to serve.
+    // The shape `admin/setup` makes and the route assumes: `SHARDS` in the
+    // app's environment, 1 when unset. Shape(n) deliberately stays stale
+    // after a split. Refusals cause the SDK to refresh the map; the map
+    // never authorizes a shard to serve.
+    let shards = env::get("SHARDS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(1);
+    // TODO(#727): answer with `x-shard` (the shard that served the key) and
+    // `x-shard-map` (the map version it served under), which shardload logs
+    // and bench/shardcheck.py checks (no two shards for one key under one
+    // map version). The SDK's map client does not say which shard answered
+    // yet; the headers come with that accessor.
     let client = kv::Client::on_map("kv", "users")
-        .route(kv::Route::Shape(1))
+        .route(kv::Route::Shape(shards))
         .retry_for(500);
     let admin = Admin::new("kv", "users");
     let text = |s: String| Ok((200, s.into_bytes()));
@@ -37,21 +48,38 @@ fn route(r: &IncomingRequest) -> Result<(u16, Vec<u8>), String> {
         }
         return match (r.method(), route) {
             (Method::Post, "/admin/setup") => admin
-                .setup(1)
+                .setup(shards)
                 .map(|v| (200, format!("{v}\n").into_bytes()))
                 .map_err(|e| e.to_string()),
+            // TODO(#727): `Admin::source()` once it is in the SDK: the keeper,
+            // the map and the source's change, without the size of every
+            // shard that `status()` reads (a `count` on each), which a poller
+            // at 200 ms cannot afford under load. The line stays the same.
             (Method::Get, "/admin/status") => {
                 let s = admin.status().map_err(|e| e.to_string())?;
                 text(match s.keeper.current {
-                    Some(g) => format!(
-                        "op={} source={} step={} target={}\n",
-                        g.op,
-                        g.source,
-                        s.source
-                            .and_then(|s| s.change)
-                            .map_or("unknown".into(), |c| c.step),
-                        g.target
-                    ),
+                    Some(g) => {
+                        let change = s.source.and_then(|s| s.change);
+                        // The source's own counters, for the closed window
+                        // (bench/shardwindow.py).
+                        let counters = change.as_ref().map_or(String::new(), |c| {
+                            format!(
+                                " pages={} closed_ms={} reopenings={} delta={} stalled={}",
+                                c.pages,
+                                c.closed_ms,
+                                c.reopenings,
+                                c.delta,
+                                u8::from(c.stalled)
+                            )
+                        });
+                        format!(
+                            "op={} source={} step={} target={}{counters}\n",
+                            g.op,
+                            g.source,
+                            change.map_or("unknown".into(), |c| c.step),
+                            g.target
+                        )
+                    }
                     None => format!("idle last_ended={}\n", s.keeper.last_ended),
                 })
             }
