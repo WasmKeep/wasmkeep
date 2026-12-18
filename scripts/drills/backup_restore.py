@@ -295,10 +295,15 @@ def main():
             rows.append(("actors_checked", len(expected), "count"))
             rows.append(("acknowledged_floor", sum(expected.values()), "count"))
             # These counters belong to this new node alone, not the backup CLI.
+            # By operation and status, summed over the key families.
+            requests = {}
             for line in http(metrics, "/metrics").splitlines():
-                match = re.fullmatch(r'wasmkeep_bucket_requests_total\{operation="([^"]+)",status="([^"]+)"\} (\d+)', line)
+                match = re.fullmatch(r'wasmkeep_bucket_requests_total\{([^}]*)\} (\d+)', line)
                 if match:
-                    rows.append((f"restored_node/{match[1]}/{match[2]}", int(match[3]), "count"))
+                    label = dict(re.findall(r'(\w+)="([^"]*)"', match[1]))
+                    series = f"restored_node/{label['operation']}/{label['status']}"
+                    requests[series] = requests.get(series, 0) + int(match[2])
+            rows.extend((series, count, "count") for series, count in requests.items())
             if writer:
                 stop.set()
                 writer.join()

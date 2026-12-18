@@ -347,14 +347,19 @@ heartbeat period. Thus at default periods the GET rate per process is
 and secrets, plus the minute file-usage reads. For three processes and
 two apps this is **8.700 GET/s**, about a 2.6× increase, with 0.667 PUT/s
 and about 0.233 LIST/s, plus 0.017 LIST/s per app collected there. Hourly
-passes add the small collector-only costs above. The transport is
-shared but the membership observations belong to each app's independent
-lease/twin/fence checks. Caching these between loops would need a separate
-freshness proof; this accounting change does not alter those semantics.
+passes add the small collector-only costs above. This is the build that
+was measured: each app's runtime reads its peers itself, over a shared
+transport. A build whose process reads each body once a period for all
+its runtimes ([ADR 0056](adr/0056-storage-efficiency.md), option 2) reads
+**N × A** bodies a period instead of **N × A²**; the
+[harness](benchmarks.md#bucket-requests-at-rest) accepts either and says
+which it measured.
 Old node objects left under `nodes/` also cost reads until forgotten.
 
 GET totals sum **all** `status` labels of
-`wasmkeep_bucket_requests_total{operation="get"}`. `status="not_found"`
+`wasmkeep_bucket_requests_total{operation="get"}`, and all its `family`
+labels: `family="nodes"` is the heartbeats, `control` the change marker,
+`apps` the deploy, safety and secrets pointers, `blobs` the file usage. `status="not_found"`
 is a subset, not an additional operation. In this fixture it accounts for
 2.017 GET/s per app: control, four safety markers, the secrets pointer,
 and the minute file-usage read (until the hourly pass publishes usage).

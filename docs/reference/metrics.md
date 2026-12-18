@@ -146,7 +146,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `wasmkeep_bucket_requests_total` | counter | `operation` (`get`, `head`, `put`, `delete`, `list`, `copy`, `rename`, `multipart`), `status` (`ok`, `not_found`, `precondition`, `error`) | Requests to the bucket. |
+| `wasmkeep_bucket_requests_total` | counter | `operation` (`get`, `head`, `put`, `delete`, `list`, `copy`, `rename`, `multipart`), `status` (`ok`, `not_found`, `precondition`, `error`), `family` (`nodes`, `control`, `formats`, `apps`, `assets`, `wal`, `snapshot`, `history`, `owners`, `leases`, `alarms`, `moves`, `deletes`, `restores`, `ended`, `blobs`, `other`) | Requests to the bucket, by what the key holds. |
 | `wasmkeep_bucket_request_seconds` | histogram | `operation`, `status` | How long a bucket request took; a listing counts to its end or drop. |
 | `wasmkeep_restore_read_seconds` | histogram | none | One object a restore read from the bucket, resends included. |
 | `wasmkeep_restore_failures_total` | counter | none | Restores that failed or ran out of time; the next event restores again. |
