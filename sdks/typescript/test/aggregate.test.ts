@@ -10,13 +10,13 @@ import {
     newState, cloneState, merge, seal, add, apply, confirmChildren, acknowledge, flushPlan, nextAlarm, armAt, split, encodeBatch, decodeBatch, encodeApply, decodeApply,
     decodeAck, parseRole, parentOf, accepts, leafFor, makeConfig, AggregateError, MAX_SERIES, decodeAdd, decodeSetup, decodeRead, decodeList, decodeReadReply, decodeListReply,
     outcome, encodeStats, decodeStats, putTotal, signedBits, sortedKeys, SEAL_SIZE, SEALS_PER_ALARM, BATCH_SIZE, OUTBOX_SIZE, sealAll, sendBatches, encodeMeta, decodeMeta, stalled, newProgress,
-    type Ack, type State, type Total, type Durable,
+    seriesOk, text, type Ack, type State, type Total, type Durable,
 } from "../src/aggregate-state";
 import { create, change, point, type Map as DirMap } from "../src/directory-state";
 import { define, alarm as runAlarm } from "../src/aggregate";
 import * as aggregate from "../src/aggregate";
 import { define as defineDirectory } from "../src/directory";
-import { Writer, hex, toBytes, compareBytes } from "../src/wire";
+import { Reader, Writer, hex, toBytes, compareBytes } from "../src/wire";
 import type { ActorDefinition, ActorRequest } from "../src/index";
 
 const vectors = (name: string) => readFileSync(`../../crates/wasmkeep-sdk/src/aggregate/${name}`, "utf8").split("\n").filter(l => l !== "" && !l.startsWith("#"));
@@ -842,4 +842,77 @@ test("an add the leaf never ran goes to the next leaf once, with the same body",
     const map = initialMap();
     r = run({ snapshot: map }, [full, ok]);
     assert.deepEqual([r.calls.length, r.error], [1, "full"], "one entry: no next leaf");
+});
+
+/** `decodeRead` as it was before #734: a decoder and `seriesOk` per name. */
+function decodeReadPerName(body: Uint8Array): string[] {
+    const r = new Reader(body), n = r.u64();
+    if (n === undefined || n > 1024n)
+        throw new AggregateError("invalid");
+    const names: string[] = [];
+    for (let i = 0n; i < n; i++) {
+        const name = text(r);
+        if (!seriesOk(name))
+            throw new AggregateError("invalid");
+        names.push(name);
+    }
+    return names;
+}
+test("a read's names decode in one pass as they did one by one (#734)", () => {
+    const body = (names: Uint8Array[], extra: number[] = []) => {
+        const w = new Writer().u64(names.length);
+        for (const b of names)
+            w.bytes(b);
+        return Uint8Array.from([...w.finish(), ...extra]);
+    };
+    const s = (v: string) => toBytes(v);
+    const long = (i: number) => s(`series/${String(i).padStart(6, "0")}/${"abcdefghij".repeat(10)}`);
+    const many = Array.from({ length: 1000 }, (_, i) => long(i));
+    const cases: [string, Uint8Array][] = [
+        ["none", body([])],
+        ["ascii", body([s("total"), s("page:42"), s(" ~")])],
+        ["128 bytes", body([s("a".repeat(128))])],
+        ["129 bytes", body([s("a".repeat(129))])],
+        ["empty", body([s("")])],
+        ["non-ASCII", body([s("café"), s("日本"), s("😀"), s("é".repeat(64))])],
+        ["128 bytes of non-ASCII", body([s("é".repeat(64))])],
+        ["130 bytes of non-ASCII", body([s("é".repeat(65))])],
+        ["a byte-order mark kept", body([Uint8Array.from([0xef, 0xbb, 0xbf, 0x61])])],
+        ["C0 control", body([s("a"), s("b\x1f")])],
+        ["DEL", body([s("a\x7f")])],
+        ["C1 control", body([s("a\u0085")])],
+        ["NUL", body([Uint8Array.from([0x61, 0x00])])],
+        ["invalid UTF-8", body([Uint8Array.from([0x61, 0xff])])],
+        ["overlong", body([Uint8Array.from([0xc0, 0xaf])])],
+        ["lone surrogate", body([Uint8Array.from([0xed, 0xa0, 0x80])])],
+        ["trailing bytes", body([s("total")], [0, 0, 0, 1, 0x41])],
+        ["cut in a length", body([s("total")]).slice(0, 15)],
+        ["cut in a name", body([s("total")]).slice(0, 16)],
+        ["count above the names", Uint8Array.from([...new Writer().u64(2).bytes(s("a")).finish()])],
+        ["1,024 names", body(Array.from({ length: 1024 }, () => s("x")))],
+        ["1,025 names", Uint8Array.from([...new Writer().u64(1025).finish()])],
+        // Over 8 KiB of names, one byte to decode or refuse in the last.
+        ["1,000 long names", body(many)],
+        ["1,000 long names, the last non-ASCII", body([...many.slice(0, 999), s("série")])],
+        ["1,000 long names, the last a control", body([...many.slice(0, 999), s("x\x01")])],
+    ];
+    for (const [what, b] of cases) {
+        let want: string[] | string;
+        try {
+            want = decodeReadPerName(b);
+        }
+        catch (e) {
+            want = (e as AggregateError).kind;
+        }
+        let got: string[] | string;
+        try {
+            got = decodeRead(b);
+        }
+        catch (e) {
+            assert(e instanceof AggregateError, what);
+            got = e.kind;
+        }
+        assert.deepEqual(got, want, what);
+    }
+    assert.equal(decodeRead(body(many)).length, 1000);
 });

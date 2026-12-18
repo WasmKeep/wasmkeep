@@ -946,6 +946,11 @@ on QuickJS 100 names of about 110 bytes cost about 45 M fuel, and 1,000
 cost 250 M to 1 G, past the budget on a slower machine. On TypeScript
 roots keep a read to 100 or 200 names; the read path is not changed
 here.
+Changed since (#734): a root decodes a read's names in one pass, with
+no decoder, re-encoding or regular expression per name when they are
+printable ASCII. On QuickJS 1,000 names
+of about 110 bytes now cost about 127 M fuel (454 M before), 100 about
+17 M; a read of up to 1,024 names fits the budget.
 
 **A tree that has stopped applying.** A trap rolls the parent's event
 back, so the parent cannot count its own failures: the evidence is the

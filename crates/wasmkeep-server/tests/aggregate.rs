@@ -31,8 +31,18 @@ async fn start_with_cap(data: &std::path::Path, guest: &[u8], cap: usize) -> Ser
 }
 /// The classes `leaf`, `sum`, `directory` and `driver`, each from its guest.
 async fn start_classes(data: &std::path::Path, guests: [&[u8]; 4], cap: usize) -> Server {
+    start_on(data, guests, cap, RuntimeConfig::default().cpu_budget).await
+}
+/// [`start_classes`], each event's CPU budget `cpu_budget`.
+async fn start_on(
+    data: &std::path::Path,
+    guests: [&[u8]; 4],
+    cap: usize,
+    cpu_budget: Duration,
+) -> Server {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 128,
+        cpu_budget,
         ..RuntimeConfig::default()
     })
     .unwrap();
@@ -696,4 +706,101 @@ async fn typescript_tree_ships_total_beside_many_pages() {
     fuel::assert_class_ceiling("sum", "fetch", NODE_FUEL);
     fuel::assert_class_ceiling("leaf", "fetch", NODE_FUEL);
     fuel::assert_class_ceiling("leaf", "alarm", NODE_FUEL);
+}
+
+// ------------------------------------------------ a QuickJS root's read (#734)
+
+/// The sum class of examples/ts-page-views, or another `sum.wasm` named by
+/// `WASMKEEP_AGGREGATE_SUM_WASM` (another release's, to measure it).
+fn typescript_sum() -> Option<Vec<u8>> {
+    let sum = page_views("sum.wasm")?;
+    Some(std::env::var_os("WASMKEEP_AGGREGATE_SUM_WASM").map_or(sum, |p| std::fs::read(p).unwrap()))
+}
+/// The fuel ceiling of the read below: the SDK before #734 spent about
+/// 454 M on it (45 ms on a fast workstation, a CPU-budget trap under
+/// load), this one about 127 M.
+const READ_FUEL: u64 = 200_000_000;
+
+/// #734: a TypeScript root answers one `read` of 1,000 names of about 110
+/// bytes, 512 of them held, within the default 50 ms CPU budget and
+/// [`READ_FUEL`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typescript_root_reads_a_thousand_long_names_within_budget() {
+    let Some(sum) = typescript_sum() else {
+        return;
+    };
+    assert_eq!(
+        RuntimeConfig::default().cpu_budget,
+        Duration::from_millis(50),
+        "this test holds the default budget"
+    );
+    let rust = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start_classes(data.path(), [&rust, &sum, &rust, &rust], 16 << 20).await;
+    // 512 series held at the root: 16 applies of 32 new series.
+    for seq in 1..=16 {
+        assert_eq!(command(server.addr, &format!("seed/{seq}/32")).await, "200");
+    }
+    let mut runs = Vec::new();
+    for _ in 0..3 {
+        let before = spent("sum", "fetch");
+        assert_eq!(command(server.addr, "readmany/1000").await, "512,512");
+        let after = spent("sum", "fetch");
+        assert_eq!(after.0 - before.0, 1, "one read");
+        runs.push((after.1 - before.1, (after.2 - before.2) * 1000.0));
+    }
+    eprintln!("root read of 1,000 long names, 512 held (fuel, ms): {runs:?}");
+    assert_eq!(
+        wasmkeep_runtime::cpu_budget_exceeded_total(),
+        0,
+        "CPU budget trap"
+    );
+    for (fuel, _) in runs {
+        assert!(
+            fuel <= READ_FUEL,
+            "a read cost {fuel} fuel, over {READ_FUEL}"
+        );
+    }
+    server.stop().await;
+}
+
+/// The cost of one `read` at the TypeScript root by the number of long
+/// names asked (#734), up to 512 of them held, under a budget it cannot
+/// reach. Prints; asserts nothing but the answers. Run by hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement: run by hand with --run-ignored"]
+async fn typescript_root_read_by_names() {
+    let Some(sum) = typescript_sum() else {
+        return;
+    };
+    let rust = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
+    let data = tempfile::tempdir().unwrap();
+    let server = start_on(
+        data.path(),
+        [&rust, &sum, &rust, &rust],
+        16 << 20,
+        Duration::from_secs(10),
+    )
+    .await;
+    for seq in 1..=16 {
+        assert_eq!(command(server.addr, &format!("seed/{seq}/32")).await, "200");
+    }
+    for n in [1, 100, 250, 512, 1000] {
+        let mut runs = Vec::new();
+        for _ in 0..3 {
+            let before = spent("sum", "fetch");
+            let held = n.min(512);
+            assert_eq!(
+                command(server.addr, &format!("readmany/{n}")).await,
+                format!("{held},{held}")
+            );
+            let after = spent("sum", "fetch");
+            assert_eq!(after.0 - before.0, 1, "one read");
+            runs.push((after.1 - before.1, (after.2 - before.2) * 1000.0));
+        }
+        let fuel = runs.iter().map(|r| r.0).min().unwrap();
+        let ms = runs.iter().map(|r| r.1).fold(f64::MAX, f64::min);
+        eprintln!("root read of {n:4} long names: {fuel:>11} fuel, {ms:6.2} ms (least of 3)");
+    }
+    server.stop().await;
 }
