@@ -7,8 +7,10 @@
 #       lockfiles changed only in WasmKeep's own versions, commits
 #       "release: X.Y.Z" and opens the pull request of that title.
 #   scripts/release.sh tag X.Y.Z [--base BRANCH] [--at SHA]
-#       Once that pull request is merged: waits for the job "full suite" of
-#       CI to pass on its merge commit, creates and pushes the two signed
+#       Once that pull request is merged: waits for CI to pass on its merge
+#       commit (scripts/ci-gate.sh: the job "full suite", or for a commit
+#       that is the version bump alone, its parent's full suite and its own
+#       light jobs), creates and pushes the two signed
 #       tags, waits for release.yml, checks the draft's files against
 #       SHA256SUMS, publishes the draft as a pre-release, and prints the
 #       publish.yml run, whose registries a maintainer approves.
@@ -37,7 +39,7 @@ die() { printf 'release.sh: %s\n' "$*" >&2; exit 1; }
 say() { printf '==> %s\n' "$*"; }
 
 usage() {
-  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
@@ -87,39 +89,16 @@ merged_release_sha() {
   printf '%s\n' "$sha"
 }
 
-# The rule of release.yml and publish.yml: among the CI runs for the commit
-# on $base, of any event, one whose job "full suite" concluded success.
-# Waits while a run without it is queued or in progress; fails once none is.
+# The rule of release.yml and publish.yml (scripts/ci-gate.sh), on $base
+# alone: a CI run for the commit, of any event, whose job "full suite"
+# concluded success; or, for a release-only commit (the version bump and
+# nothing else), its parent's full suite with its own light jobs. Waits
+# while a run that could decide is queued or in progress.
 wait_full_suite() {
-  local sha=$1 runs id event status full waiting empty=0
-  say "waiting for the full suite of CI on $sha ($base)"
-  while :; do
-    runs=$(gh run list --repo "$REPO" --workflow ci.yml --commit "$sha" --limit 100 \
-      --json databaseId,event,status,headBranch \
-      | jq -c --arg b "$base" '[.[] | select(.headBranch == $b)]') \
-      || die "cannot list the CI runs for $sha"
-    if [ "$(jq length <<<"$runs")" -eq 0 ]; then
-      # A push run is listed a few seconds after the merge: three looks.
-      empty=$((empty + 1))
-      [ "$empty" -lt 3 ] || die "no CI run on $base for $sha: push runs start on main and release/**"
-      sleep "$POLL"
-      continue
-    fi
-    waiting=0
-    while read -r id event status; do
-      full=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" --paginate \
-        --jq '.jobs[] | select(.name == "full suite") | .conclusion') \
-        || die "cannot read the jobs of run $id"
-      printf '    run %s (%s): %s, full suite: %s\n' "$id" "$event" "$status" "${full:-not run}"
-      if [ "$full" = success ]; then
-        say "the full suite passed on $sha (run $id)"
-        return 0
-      fi
-      [ "$status" = completed ] || waiting=$((waiting + 1))
-    done < <(jq -r '.[] | "\(.databaseId) \(.event) \(.status)"' <<<"$runs")
-    [ "$waiting" -gt 0 ] || die "no CI run for $sha has a full suite that passed, and none is running: see https://github.com/$REPO/actions/workflows/ci.yml, fix forward or re-run the failed jobs, then run this again"
-    sleep "$POLL"
-  done
+  local sha=$1
+  say "waiting for CI on $sha ($base)"
+  GH_REPO=$REPO scripts/ci-gate.sh "$sha" "$version" --branch "$base" --pause "$POLL" \
+    || die "CI has not passed on $sha (above): see https://github.com/$REPO/actions/workflows/ci.yml"
 }
 
 # ---------------------------------------------------------------- prepare
@@ -164,7 +143,7 @@ prepare() {
     git push --quiet -u origin "$branch"
   fi
   pr=$(gh pr create --repo "$REPO" --base "$base" --head "$branch" --title "$title" \
-    --body "Release $version: the version bump of \`scripts/release.sh prepare\`. Its section in CHANGELOG.md is the release text. Once this is merged, \`scripts/release.sh tag $version\` waits for the full suite on the merge commit.") \
+    --body "Release $version: the version bump of \`scripts/release.sh prepare\`. Its section in CHANGELOG.md is the release text. Once this is merged, \`scripts/release.sh tag $version\` waits for CI on the merge commit (scripts/ci-gate.sh).") \
     || die "cannot open the pull request"
   say "opened $pr: merge it once its checks pass, then scripts/release.sh tag $version"
 }
