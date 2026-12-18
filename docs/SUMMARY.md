@@ -147,5 +147,5 @@ are designs, not available capabilities. -->
 - [0054 Removing the ownership records of ended actors](adr/0054-ownership-records-that-are-removed.md)
 - [0055 Pool limits for a whole cluster (proposed, not built)](adr/0055-pool-limits-for-a-whole-cluster.md)
 - [0056 Storage efficiency: objects and bucket requests (accepted for 0.17, not built)](adr/0056-storage-efficiency.md)
-- [0057 Moving running actors by load (proposed, not built)](adr/0057-moving-running-actors-by-load.md)
+- [0057 Moving running actors by load (accepted, not built)](adr/0057-moving-running-actors-by-load.md)
 
