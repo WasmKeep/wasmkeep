@@ -45,6 +45,12 @@ chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 base64 = "=0.23.1"
 # Reads the bucket client's timeout as object_store parses it; already locked through object_store.
 humantime = "=2.4.0"
+# `wasmkeep build`: the preview1 reactor adapter, embedded and verified by digest before use; the crate is the adapter's own distribution and holds only its binaries.
+wasi-preview1-component-adapter-provider = "=50.0.1"
+# `wasmkeep build`: wraps a core module into a component (the library under `wasm-tools component new`); already locked through wasmtime.
+wit-component = { version = "=0.261.0", default-features = false }
+# `wasmkeep build`: reads a core module's imports, exports and custom sections; already locked through wasmtime.
+wasmparser.workspace = true
 wasmkeep-runtime.workspace = true
 wasmkeep-server.workspace = true
 wasmkeep-cluster.workspace = true

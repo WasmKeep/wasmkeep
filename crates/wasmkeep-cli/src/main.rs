@@ -13,6 +13,7 @@ use wasmkeep_cli::backup;
 use wasmkeep_cli::{open_bucket_unchecked, parse_app, parse_bucket};
 mod actor_cmd;
 mod assets;
+mod build_cmd;
 mod cluster_cmd;
 mod deploy;
 mod dev;
@@ -83,6 +84,9 @@ enum Command {
     /// node serving the app runs (`serve --app`). Nodes switch within a few
     /// seconds, each actor at its next event; no actor is dropped.
     Deploy(DeployArgs),
+    /// Wrap a WASI 0.1 reactor core module into a component with the pinned,
+    /// embedded adapter, and run the deploy check on the result.
+    Build(build_cmd::BuildArgs),
     /// Inspect or steer a cluster through its bucket.
     #[command(subcommand)]
     Cluster(ClusterCommand),
@@ -780,6 +784,7 @@ fn main() -> anyhow::Result<()> {
         Command::Assets(AssetsCommand::Collect(args)) => assets_collect(args),
         Command::Serve(args) => serve(*args),
         Command::Deploy(args) => deploy(args),
+        Command::Build(args) => build_cmd::run(&args),
         Command::Cluster(ClusterCommand::Status(args)) => cluster_status(args),
         Command::Cluster(ClusterCommand::Drain(args)) => cluster_drain(&args, true),
         Command::Cluster(ClusterCommand::Undrain(args)) => cluster_drain(&args, false),

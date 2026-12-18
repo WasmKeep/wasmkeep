@@ -282,6 +282,17 @@ Usage: `wasmkeep deploy [OPTIONS] --bucket <BUCKET>`
 | `--recreate` |  | Deploy to an app deleted with `wasmkeep app delete`: its tombstone is removed first, only if nothing else of it is left in the bucket |
 | `--version-retention-secs <SECS>` | `3600` | Seconds an old version stays in the bucket before this command may delete it (ADR 0012). |
 
+### `wasmkeep build`
+
+Wrap a WASI 0.1 reactor core module into a component with the pinned, embedded adapter, and run the deploy check on the result
+
+Usage: `wasmkeep build [OPTIONS] --out <PATH> <MODULE>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `<MODULE>  The core module: WASI 0.1, a reactor (no `_start`), built with the actor bindings` | |  |
+| `-o, --out <PATH>` |  | Where to write the component. |
+
 ### `wasmkeep cluster`
 
 Inspect or steer a cluster through its bucket
@@ -558,6 +569,20 @@ Usage: `wasmkeep actor where [OPTIONS] --bucket <BUCKET> <ACTORS>...`
 | `--app <APP>` |  | The actors' app, TENANT/APP; `default/default` when an actor is written `default/CLASS/NAME` |
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables; read access is enough) |
 | `--json` |  | Print JSON instead of a table, for scripts |
+
+#### `wasmkeep actor list`
+
+List the actors of one class whose history the bucket holds, from the bucket's listing alone; with `--map`, the shards of a sharded map and the highest shard number, which `Admin::check` takes after a restore (ADR 0049).
+
+Usage: `wasmkeep actor list [OPTIONS] --bucket <BUCKET> <TENANT/APP> <CLASS>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `<TENANT/APP>  The app, TENANT/APP` | |  |
+| `<CLASS>       The class whose actors to list` | |  |
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables; read access is enough) |
+| `--map <MAP>` |  | Only the shards of this sharded map (actors named `MAP.<n>`), in number order, then the highest number: what `Admin::check` takes |
+| `--json` |  | Print JSON instead of lines, for scripts |
 
 ### `wasmkeep secrets`
 

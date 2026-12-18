@@ -7,6 +7,20 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## Unreleased
+
+### Added
+
+- `wasmkeep build MODULE -o OUT`: wraps a WASI 0.1 reactor core module into a
+  WASI 0.2 component with the preview1 adapter the binary embeds (Wasmtime
+  50.0.1's, checked against its pinned SHA-256 before every use; no other
+  adapter can be named), then runs the checks a deploy runs on a class. It
+  refuses command modules, components and modules without the actor bindings
+  by name, writes the same bytes for the same module, and stamps the
+  `wasmkeep`, adapter and encoder versions in a `wasmkeep-build` custom
+  section. `scripts/componentize-core.sh` now also checks the adapter's own
+  SHA-256 on every run.
+
 ## 0.16.0 (2026-12-18)
 
 Aggregation trees keep "preview": on TypeScript nodes a root stops
