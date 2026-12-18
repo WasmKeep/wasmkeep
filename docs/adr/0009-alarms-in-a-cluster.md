@@ -537,7 +537,9 @@ it. An actor that re-arms at every event, as a room does at each round
 upload: two PUTs and a DELETE per segment where one PUT would do, and
 the entry PUT is on the event's path in a strict class (ADR 0034,
 section 1) and on the segment's upload task in a batched one (ADR 0034,
-section 9).
+section 9). This is the entry rule of option 5 of
+[ADR 0056](0056-storage-efficiency.md) (row 8: alarm-entry PUTs at most
+a tenth of segment PUTs).
 
 ### The rule
 
