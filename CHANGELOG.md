@@ -92,7 +92,9 @@ from: they ship in the next release, not in 0.16.1.
   changed, at their start and once a minute: about 0.43 GET/s per app and
   node at rest instead of 2, almost none of them answered "not found".
   Before the finalize nothing changes, so a delete by a 0.16 `wasmkeep` is
-  still seen within a period
+  still seen within a period; the finalize writes each app's marker.
+  `secrets rotate-key` and `deploy --recreate` now check the app's
+  upgrade floor, as the other writers do
   ([upgrading to 0.17](docs/deploy/upgrading-to-0.17.md#one-change-marker-per-app-fewer-reads-at-rest-after-the-finalize)).
 
 ### Fixed

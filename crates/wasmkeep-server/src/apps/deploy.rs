@@ -40,24 +40,29 @@ impl AppRef {
         .format();
         let body = PutPayload::from(body.into_bytes());
         match self.store.put_opts(&self.path("current"), body, opts).await {
-            Ok(_) => {}
+            Ok(_) => Ok(()),
             Err(
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
-            ) => return Err(DeployError::Conflict),
-            Err(e) => return Err(bucket(e)),
+            ) => Err(DeployError::Conflict),
+            Err(e) => Err(bucket(e)),
         }
-        // Then the change marker: nodes on it read `current` when it
-        // changes. The switch is done, which the error says (a rollback
-        // run again would go one more version back).
-        self.announce_change().await.map_err(|e| {
-            DeployError::Bucket(format!(
-                "{}: `current` was switched to {version} (seq {seq}); only the write of the \
-                 app's change marker failed ({e}), so its nodes may take up to a minute to \
-                 run it. Do not run a rollback again (it would go one more version back)",
-                self.name()
-            ))
-        })
+    }
+
+    /// The change marker after [`Self::swap_current`]: nodes on it read
+    /// `current` when it changes. Retried, as the checks after a switch
+    /// are; a failure is held by the caller until those checks ran, then
+    /// reported (the switch is done either way).
+    async fn announce_switch(&self) -> Result<(), String> {
+        let mut written = self.announce_change().await;
+        for wait in [250, 500] {
+            if written.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            written = self.announce_change().await;
+        }
+        written.map_err(|e| e.to_string())
     }
 
     /// The objects of the version directory `version` that `manifest` names
@@ -803,6 +808,9 @@ impl AppRef {
             }
             self.swap_current(read.map(|(_, v)| v), &version, seq)
                 .await?;
+            // Then the change marker; a failure is reported after the
+            // checks below, which run either way.
+            let announced = self.announce_switch().await;
             // Deleted while this deployed (ADR 0028): what it wrote is left to
             // `app delete`, which removes everything but the tombstone.
             if self.tombstone().await?.is_some() {
@@ -817,6 +825,15 @@ impl AppRef {
             // is written again from what this deploy holds.
             self.complete_version(&version, &manifest, Some(&text), &uploads, &copies)
                 .await?;
+            if let Err(e) = announced {
+                return Err(DeployError::Bucket(format!(
+                    "{}: `current` was switched to {version} (seq {seq}) and its objects \
+                     checked; only the write of the app's change marker failed ({e}), so its \
+                     nodes may take up to a minute to run it. A deploy run again checks the \
+                     version's objects again; it does not write the marker",
+                    self.name()
+                )));
+            }
             Ok(Deployed {
                 repaired,
                 current: Current {
@@ -989,6 +1006,9 @@ impl AppRef {
         let marked = true;
         let seq = current.seq + 1;
         self.swap_current(Some(read), &previous, seq).await?;
+        // Then the change marker; a failure is reported after the checks
+        // below, which run either way.
+        let announced = self.announce_switch().await;
         // Deleted while this rolled back (ADR 0028), as a deploy checks. A
         // rollback is not idempotent: run again after a failed check, it
         // would go one more version back, so the check is retried, and a
@@ -1044,11 +1064,20 @@ impl AppRef {
             let outcome = match self.read_current().await {
                 Ok(Some((now, at))) if now.version == previous && now.seq == seq => {
                     match self.swap_current(Some(at), &current.version, seq + 1).await {
-                        Ok(()) => format!(
-                            "`current` names {} again (seq {})",
-                            current.version,
-                            seq + 1
-                        ),
+                        Ok(()) => match self.announce_switch().await {
+                            Ok(()) => format!(
+                                "`current` names {} again (seq {})",
+                                current.version,
+                                seq + 1
+                            ),
+                            Err(e) => format!(
+                                "`current` names {} again (seq {}); the write of the app's \
+                                 change marker failed ({e}), so its nodes may take up to a \
+                                 minute to see it",
+                                current.version,
+                                seq + 1
+                            ),
+                        },
                         Err(DeployError::Conflict) => {
                             "`current` was moved meanwhile and was left as it is".to_owned()
                         }
@@ -1069,6 +1098,15 @@ impl AppRef {
                 "{}: {previous} lost {} while this rolled back to it; {outcome}",
                 self.name(),
                 missing.join(", "),
+            )));
+        }
+        if let Err(e) = announced {
+            return Err(DeployError::Bucket(format!(
+                "{}: `current` was switched to {previous} (seq {seq}) and its objects checked; \
+                 only the write of the app's change marker failed ({e}), so its nodes may take \
+                 up to a minute to run it. Do not run the rollback again (it would go one more \
+                 version back)",
+                self.name()
             )));
         }
         Ok(Deployed {

@@ -624,6 +624,9 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 None => rt.block_on(secret_store::apps_with_secrets(&store, &prefix))?,
             };
             for (tenant, app) in apps {
+                // A writer of `secrets/current` (and of the app's change
+                // marker after it), as `set` and `reset` are.
+                check_writer(&args.bucket, &tenant, &app)?;
                 let one = SecretStore::new(Arc::clone(&store), &prefix, &tenant, &app);
                 let keys = [old.clone(), new.clone()];
                 // Re-sealing adds no entry: no front check (ADR 0023).

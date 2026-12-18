@@ -30,11 +30,14 @@ pub(super) fn read_local_marker(path: &std::path::Path) -> Result<Option<Vec<u8>
 /// are read only when its change marker changed (its floor at 0.17), and
 /// a count of the reads of its keys, each made after a read of the marker.
 /// The secrets follower reads `secrets/current` at each new count, not
-/// every period.
+/// every period, while the deploy follower keeps reading the marker (one
+/// held up, in a long compile for one, leaves it to read every period).
 #[derive(Debug, Default)]
 pub struct AppReads {
     on_marker: AtomicBool,
     reads: AtomicU64,
+    /// When the deploy follower last read the marker.
+    marker_read_at: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl AppReads {
@@ -55,6 +58,24 @@ impl AppReads {
     /// The follower reads the app's keys now, after the marker.
     pub(crate) fn read_now(&self) {
         self.reads.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The follower read the marker now.
+    fn marker_read(&self) {
+        *self
+            .marker_read_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(tokio::time::Instant::now());
+    }
+
+    /// Whether the follower read the marker within `within`: if not, it is
+    /// held up (a long compile, a slow bucket), and the secrets follower
+    /// reads `secrets/current` every period meanwhile.
+    pub(crate) fn marker_read_within(&self, within: Duration) -> bool {
+        self.marker_read_at
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|at| at.elapsed() <= within)
     }
 }
 
@@ -88,7 +109,10 @@ impl AppRef {
         // `secrets/current`) are read: every period below the floor 0.17;
         // from it, when the app's change marker changed, and every minute
         // (`wasmkeep_cluster::app_changed`).
-        let mut watch = ChangeWatch::new();
+        let mut watch = match marker_hook::fallback(&self.name()) {
+            Some(ms) => ChangeWatch::new().with_fallback_ms(ms),
+            None => ChangeWatch::new(),
+        };
         let origin = tokio::time::Instant::now();
         let ms = || u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
         let name = self.name();
@@ -134,7 +158,11 @@ impl AppRef {
             // marker, so a new marker read here means the key is read
             // below, and an old one is read again next period.
             let marker = if watch.reads_marker() {
-                self.change_marker().await.map_err(|_| ())
+                let marker = self.change_marker().await.map_err(|_| ());
+                if marker.is_ok() {
+                    reads.marker_read();
+                }
+                marker
             } else {
                 Ok(None)
             };
@@ -454,13 +482,41 @@ pub fn slow_follower_compiles(app: &str, by: std::time::Duration) -> impl Drop +
 /// floor says: what a test of this build, whose own minor version is below
 /// the marker's floor, needs to run nodes on the marker.
 mod marker_hook {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Mutex;
 
     static ON: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    static FALLBACK: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
     pub(super) fn in_force(app: &str) -> bool {
         ON.lock().unwrap_or_else(|p| p.into_inner()).contains(app)
+    }
+
+    pub(super) fn fallback(app: &str) -> Option<u64> {
+        FALLBACK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(app)
+            .copied()
+    }
+
+    pub(super) struct Fallback(pub(super) String);
+
+    impl Drop for Fallback {
+        fn drop(&mut self) {
+            FALLBACK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.0);
+        }
+    }
+
+    pub(super) fn set_fallback(app: String, ms: u64) -> Fallback {
+        FALLBACK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(app.clone(), ms);
+        Fallback(app)
     }
 
     pub(super) struct On(pub(super) String);
@@ -486,4 +542,35 @@ mod marker_hook {
 #[doc(hidden)]
 pub fn change_marker_in_force(app: &str) -> impl Drop + Send + use<> {
     marker_hook::set(app.to_owned())
+}
+
+/// Test hook: until the guard drops, the deploy follower of `app`
+/// (`tenant/app`) on the change marker reads the app's keys at least every
+/// `every` instead of every minute. Taken when the follower starts.
+#[doc(hidden)]
+pub fn change_marker_fallback(app: &str, every: Duration) -> impl Drop + Send + use<> {
+    marker_hook::set_fallback(
+        app.to_owned(),
+        u64::try_from(every.as_millis()).unwrap_or(u64::MAX),
+    )
+}
+
+#[cfg(test)]
+mod app_reads_tests {
+    use super::*;
+
+    /// The secrets follower relies on the deploy follower only while it
+    /// keeps reading the marker.
+    #[tokio::test(start_paused = true)]
+    async fn the_marker_read_is_fresh_for_two_periods_only() {
+        let reads = AppReads::default();
+        let period = Duration::from_secs(3);
+        assert!(!reads.marker_read_within(period * 2), "never read");
+        reads.marker_read();
+        assert!(reads.marker_read_within(period * 2));
+        tokio::time::advance(period * 2).await;
+        assert!(reads.marker_read_within(period * 2));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!reads.marker_read_within(period * 2), "held up");
+    }
 }

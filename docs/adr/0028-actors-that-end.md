@@ -647,8 +647,15 @@ change marker. Every writer of one of the six keys that say whether and
 what a node serves (`current`, the tombstone `deleted`, a whole-app
 restore's fence `restoring`, `recreated`, `restored`, `secrets/current`)
 then rewrites `apps/<tenant>/<app>/changed` with a new body, and the
-command fails if that write fails (its object stays; a run again writes
-the marker). A node reads the marker every period, and the six keys only
+command fails if that write fails, once its other checks ran (its object
+stays). A resumed `app delete` and a `secrets` command run again write
+the marker; a deploy run again writes none when nothing changed, and a
+rollback must not be run again (it would go one more version back): their
+nodes see the version within the minute. A whole-app restore fails on it
+only while its fence stands; after the fence is removed it warns. The
+marker stays with the tombstone (`app delete` removes every other key),
+and `cluster upgrade finalize` writes it for each app it raises to 0.17,
+so a node never reads "absent" both before and after a change. A node reads the marker every period, and the six keys only
 when its body differs from the one read before its last read of them, at
 its start and after every lapse of its lease (the check of section 5,
 unchanged), on a wake-up, at its first period once the floor is 0.17, and
@@ -677,7 +684,13 @@ reads the marker again a period later.
   failed) delays what the key says by at most the minute; the simulation
   `sim/tests/madsim_change_marker.rs` checks every write is seen within
   a period of the next marker that landed, within a period of the
-  minute in any case, and within a period below the floor.
+  minute in any case, and within a period below the floor (a period more
+  for each full read that failed meanwhile), and that each broken rule
+  (among them a marker removed with the app's keys) breaks the bound it
+  should.
+- **The secrets follower** reads `secrets/current` after each read of
+  the keys by the deploy follower, and every period while that follower
+  has not read the marker for two periods (held up in a long compile).
 - **The restore fence** (ADR 0033): its quiet wait counts on the app's
   node leases, which it fences, never on running nodes reading the fence,
   so it is unchanged. A node reads the fence at its start as before.

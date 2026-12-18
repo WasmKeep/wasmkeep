@@ -490,13 +490,18 @@ impl SecretStore {
         // A read that left something to retry (a bucket outage, a newer
         // set not reachable yet, an unreadable `current`) is made again
         // every period, as below the floor, so a stale set still blocks
-        // after `stale_after`.
+        // after `stale_after`; so is every read while the deploy follower
+        // has not read the marker for two periods (held up in a long
+        // compile, say).
         let reads = service.app_reads();
         let mut settled_at: Option<u64> = None;
         loop {
             tokio::time::sleep(period).await;
             let read_at = reads.reads();
-            if reads.on_marker() && settled_at == Some(read_at) {
+            if reads.on_marker()
+                && settled_at == Some(read_at)
+                && reads.marker_read_within(period * 2)
+            {
                 continue;
             }
             let current = match self.current().await {

@@ -85,12 +85,26 @@ pub struct ChangeWatch {
     read_with: Option<Option<Vec<u8>>>,
     /// When the last full read succeeded.
     full_read_at: Option<u64>,
+    /// [`FALLBACK_MS`] unless a test set another ([`Self::with_fallback_ms`]).
+    fallback_ms: Option<u64>,
 }
 
 impl ChangeWatch {
     /// Nothing read yet: the first period reads the floor and the six.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The same with a fallback of `ms` instead of [`FALLBACK_MS`]: for
+    /// tests, which cannot wait a minute.
+    #[must_use]
+    pub fn with_fallback_ms(mut self, ms: u64) -> Self {
+        self.fallback_ms = Some(ms);
+        self
+    }
+
+    fn fallback(&self) -> u64 {
+        self.fallback_ms.unwrap_or(FALLBACK_MS)
     }
 
     /// Whether the marker is relied on (the floor was found at [`SINCE`]).
@@ -104,7 +118,7 @@ impl ChangeWatch {
         !self.in_force
             && self
                 .floor_read_at
-                .is_none_or(|at| now_ms.saturating_sub(at) >= FALLBACK_MS)
+                .is_none_or(|at| now_ms.saturating_sub(at) >= self.fallback())
     }
 
     /// The floor as read at `now_ms` (`None`: the read failed or the
@@ -139,7 +153,7 @@ impl ChangeWatch {
         let (Some(with), Some(at)) = (&self.read_with, self.full_read_at) else {
             return true;
         };
-        if now_ms.saturating_sub(at) >= FALLBACK_MS {
+        if now_ms.saturating_sub(at) >= self.fallback() {
             return true;
         }
         match marker {

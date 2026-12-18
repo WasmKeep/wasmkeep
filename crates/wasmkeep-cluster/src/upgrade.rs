@@ -237,7 +237,10 @@ pub enum Rule {
     Extend,
     /// Written only when the app's floor is at or above the version that
     /// introduced it and every live node of the app announces these
-    /// words. No word: every version since the first floor reads it.
+    /// words. No word: every version since the first floor reads it. One
+    /// row gates its reader instead ([`APP_CHANGE_MARKER`]): the key is
+    /// written by every writer of its version, below the floor too (no
+    /// older node reads it), and relied on only from the floor.
     Gate(&'static [&'static str]),
     /// A form from before this version's writers, still decoded.
     ReadOnly,

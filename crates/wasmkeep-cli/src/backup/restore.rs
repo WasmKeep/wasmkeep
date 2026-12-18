@@ -73,14 +73,25 @@ pub(super) async fn same_or_create(
 }
 
 /// Rewrites the app's change marker (`apps/<t>/<a>/changed`) after this
-/// restore wrote or removed its fence, `restored`, `current` or
-/// `secrets/current`: from the app's floor 0.17 nodes read those keys
-/// when the marker changed (or once a minute). A failure fails the
-/// restore, its fence kept for a retry.
+/// restore wrote its fence and `restored`: from the app's floor 0.17 nodes
+/// read those keys when the marker changed (or once a minute). Written
+/// while the fence stands, so a failure fails the restore with its fence
+/// kept for a retry.
 async fn announce(store: &Store, tp: &str, app: &(String, String)) -> anyhow::Result<()> {
     apps::announce_change(store.as_ref(), tp, &app.0, &app.1)
         .await
         .context("writing the app's change marker")
+}
+
+/// The same after the fence is removed: the restore (or its `--abort`) is
+/// done, and a rerun would start another one. A failure is a warning:
+/// nodes still see the change within a minute (their full read).
+async fn announce_done(store: &Store, tp: &str, app: &(String, String)) {
+    if let Err(e) = announce(store, tp, app).await {
+        eprintln!(
+            "warning: {e:#}. The fence is removed and this command is done: do not run it again. Nodes see the change within a minute instead of a period."
+        );
+    }
 }
 
 // Conditional replacements prevent a timed-out request from landing late
@@ -603,6 +614,7 @@ pub(super) async fn execute_settled(
                             "restore-lock",
                             "recreated",
                             "deleted",
+                            "changed",
                         ]
                         .contains(&tail.as_str())
                         {
@@ -613,7 +625,7 @@ pub(super) async fn execute_settled(
                 nodes(args, target, tp).await?;
             }
             target.delete(&Key::from(fence.as_str())).await?;
-            announce(target, tp, &args.app).await?;
+            announce_done(target, tp, &args.app).await;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -1021,7 +1033,7 @@ pub(super) async fn execute_settled(
             nodes(args, target, tp).await?;
             if journal["undoing"] == true {
                 for (tail, meta) in list_bounded(target, &format!("{base}/")).await? {
-                    if !["restoring", "restored", "restore-lock", "recreated", "deleted"].contains(&tail.as_str()) {
+                    if !["restoring", "restored", "restore-lock", "recreated", "deleted", "changed"].contains(&tail.as_str()) {
                         target.delete(&meta.location).await?;
                     }
                 }
@@ -1175,7 +1187,7 @@ pub(super) async fn execute_settled(
         target.delete(&Key::from(fence.as_str())).await?;
         // `current` and `secrets/current` were written above, and the fence
         // is gone: then the marker, so nodes serve the app within a period.
-        announce(target, tp, &args.app).await?;
+        announce_done(target, tp, &args.app).await;
         println!("Restored {name} from {id}; each actor at its own moment. Due alarms may fire again; no ownership or intents restored.");
         println!("Start: wasmkeep serve --app {name} --bucket {}", args.bucket);
         Ok(())

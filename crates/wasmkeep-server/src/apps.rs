@@ -49,7 +49,9 @@ pub use collect::KEEP_PREVIOUS;
 pub use delete::fence_app_nodes;
 pub use delete::{DeleteApp, LATE_WRITES, delete_app};
 pub use diff::Diff;
-pub use follow::{AppReads, change_marker_in_force, slow_follower_compiles};
+pub use follow::{
+    AppReads, change_marker_fallback, change_marker_in_force, slow_follower_compiles,
+};
 pub use manifest::{
     AllowConnection, CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL,
     DEFAULT_TRANSACTION_TIMEOUT_MS, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES, MAX_CONNECTIONS,
@@ -566,10 +568,14 @@ impl AppRef {
         Ok(written)
     }
 
-    /// Every key of the app but its tombstone, as listed (full locations in
+    /// Every key of the app but its tombstone and its change marker, as
+    /// listed (full locations in
     /// the store's encoding, for [`Self::delete_keys`]): under `state/<t>/<a>/` (histories, ownership records, the
     /// alarm index, requests) and `apps/<t>/<a>/` (every version, the
-    /// deploy history, the sealed secrets).
+    /// deploy history, the sealed secrets). The marker stays with the
+    /// tombstone: removed, a node that read it absent before the delete
+    /// would read it absent after, and not see the tombstone until its
+    /// full read a minute on.
     ///
     /// # Errors
     /// The bucket did not answer.
@@ -577,6 +583,7 @@ impl AppRef {
         self.check_not_restoring().await?;
         use futures_util::TryStreamExt as _;
         let tombstone = self.path(TOMBSTONE);
+        let marker = self.path(wasmkeep_cluster::app_changed::MARKER);
         let mut out = Vec::new();
         for base in [
             format!("{}state/{}/{}/", self.prefix, self.tenant, self.app),
@@ -591,7 +598,7 @@ impl AppRef {
             out.extend(
                 listed
                     .into_iter()
-                    .filter(|m| m.location != tombstone)
+                    .filter(|m| m.location != tombstone && m.location != marker)
                     .map(|m| m.location.to_string()),
             );
         }
@@ -599,7 +606,8 @@ impl AppRef {
         Ok(out)
     }
 
-    /// Whether the app has any key but its tombstone, under either of the
+    /// Whether the app has any key but its tombstone and its change
+    /// marker, under either of the
     /// prefixes [`Self::app_keys`] lists: the first page of each listing
     /// at most, never the whole app (an app with a long history has
     /// hundreds of thousands of keys, minutes of listing).
@@ -609,6 +617,7 @@ impl AppRef {
     pub async fn has_keys(&self) -> Result<bool, DeployError> {
         use futures_util::TryStreamExt as _;
         let tombstone = self.path(TOMBSTONE);
+        let marker = self.path(wasmkeep_cluster::app_changed::MARKER);
         for base in [
             format!("{}state/{}/{}/", self.prefix, self.tenant, self.app),
             self.base.clone(),
@@ -617,7 +626,7 @@ impl AppRef {
                 .store
                 .list(Some(&StorePath::from(base.trim_end_matches('/'))));
             while let Some(meta) = listed.try_next().await.map_err(bucket)? {
-                if meta.location != tombstone {
+                if meta.location != tombstone && meta.location != marker {
                     return Ok(true);
                 }
             }
@@ -672,6 +681,15 @@ impl AppRef {
         let Some(body) = self.tombstone().await? else {
             return Ok(false);
         };
+        // A writer of the tombstone and `recreated` (and of the change
+        // marker after them): refused below the app's floor, before
+        // anything is removed (ADR 0043, section 3).
+        let readers = self.readers().await?;
+        self.this_minor()
+            .and_then(|this| readers.writer(this))
+            .map_err(|why| {
+                DeployError::Refused(format!("{}: {why}; the tombstone is kept", self.name()))
+            })?;
         // A collection pass sends no delete once it can read the tombstone
         // (#563), and a delete it sent before lands within `late` of it.
         // When the tombstone's write landed, on the bucket's clock: its

@@ -23,12 +23,16 @@ fn app_ref(store: &Arc<dyn ObjectStore>) -> AppRef {
 }
 
 /// A bucket that counts the reads of each key, and refuses every write
-/// of the change marker while `refuse` is set.
+/// of the change marker while `refuse` is set. A refused write first
+/// lands a tombstone with `delete_on_refuse` (an `app delete` meanwhile),
+/// and removes the object `lose_on_refuse` names (a collector's delete).
 #[derive(Debug)]
 struct Watched {
     inner: Arc<dyn ObjectStore>,
     reads: Arc<std::sync::Mutex<std::collections::BTreeMap<String, usize>>>,
     refuse: Arc<std::sync::atomic::AtomicBool>,
+    delete_on_refuse: bool,
+    lose_on_refuse: Arc<std::sync::Mutex<Option<StorePath>>>,
 }
 
 impl Watched {
@@ -47,8 +51,47 @@ impl Watched {
             inner: Arc::clone(inner),
             reads: Arc::clone(&reads),
             refuse: Arc::clone(&refuse),
+            delete_on_refuse: false,
+            lose_on_refuse: Arc::default(),
         });
         (store, reads, refuse)
+    }
+
+    /// [`Self::over`], deleting the app at the first refused write.
+    fn deleting(
+        inner: &Arc<dyn ObjectStore>,
+    ) -> (Arc<dyn ObjectStore>, Arc<std::sync::atomic::AtomicBool>) {
+        let refuse: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let store: Arc<dyn ObjectStore> = Arc::new(Self {
+            inner: Arc::clone(inner),
+            reads: Arc::default(),
+            refuse: Arc::clone(&refuse),
+            delete_on_refuse: true,
+            lose_on_refuse: Arc::default(),
+        });
+        (store, refuse)
+    }
+
+    /// [`Self::over`], removing the object the returned slot names at the
+    /// first refused write.
+    #[allow(clippy::type_complexity)]
+    fn losing(
+        inner: &Arc<dyn ObjectStore>,
+    ) -> (
+        Arc<dyn ObjectStore>,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::Mutex<Option<StorePath>>>,
+    ) {
+        let refuse: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let lose: Arc<std::sync::Mutex<Option<StorePath>>> = Arc::default();
+        let store: Arc<dyn ObjectStore> = Arc::new(Self {
+            inner: Arc::clone(inner),
+            reads: Arc::default(),
+            refuse: Arc::clone(&refuse),
+            delete_on_refuse: false,
+            lose_on_refuse: Arc::clone(&lose),
+        });
+        (store, refuse, lose)
     }
 }
 
@@ -69,6 +112,21 @@ impl ObjectStore for Watched {
         if location.as_ref().ends_with("/changed")
             && self.refuse.load(std::sync::atomic::Ordering::SeqCst)
         {
+            if self.delete_on_refuse {
+                let tombstone = StorePath::from(format!("apps/{TENANT}/{APP}/deleted"));
+                let _ = self
+                    .inner
+                    .put_opts(
+                        &tombstone,
+                        b"test".to_vec().into(),
+                        object_store::PutMode::Create.into(),
+                    )
+                    .await;
+            }
+            let lost = self.lose_on_refuse.lock().unwrap().take();
+            if let Some(lost) = lost {
+                let _ = object_store::ObjectStoreExt::delete(&self.inner, &lost).await;
+            }
             return Err(object_store::Error::Generic {
                 store: "watched",
                 source: "the change marker's write is refused".into(),
@@ -286,4 +344,254 @@ async fn a_marker_that_cannot_be_written_fails_the_command() {
     // Resumed: written then, and `false` (the tombstone was there).
     refuse.store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(!app.write_tombstone("test").await.unwrap());
+}
+
+/// A deploy whose marker write fails still runs its checks after the
+/// switch: here a delete that landed meanwhile is reported, not hidden
+/// behind the marker's error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_whose_marker_fails_still_checks_for_a_delete() {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (store, refuse) = Watched::deleting(&bucket);
+    deploy(&store).await.unwrap();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = app_ref(&store)
+        .deploy(
+            &deploy_runtime(),
+            vec![("t".to_owned(), test_actor_wasm().to_vec())],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, DeployError::Refused(m) if m.contains("was deleted while this deployed")),
+        "{e}"
+    );
+}
+
+/// A rollback whose marker write fails still checks the objects of the
+/// version it went back to, and puts `current` back if one is gone
+/// (#563).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_whose_marker_fails_still_puts_current_back_over_a_lost_object() {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (store, refuse, lose) = Watched::losing(&bucket);
+    deploy(&store).await.unwrap();
+    let app = app_ref(&store);
+    let first = app.current().await.unwrap().unwrap();
+    app.deploy(
+        &deploy_runtime(),
+        vec![("t".to_owned(), test_actor_wasm().to_vec())],
+    )
+    .await
+    .unwrap();
+    let second = app.current().await.unwrap().unwrap();
+    // One object of the first version, not its manifest, is removed
+    // just after the switch back to it.
+    let prefix = StorePath::from(format!("apps/{TENANT}/{APP}/{}/", first.version));
+    let objects: Vec<_> = futures_util::TryStreamExt::try_collect(bucket.list(Some(&prefix)))
+        .await
+        .unwrap();
+    let lost = objects
+        .iter()
+        .find(|o| !o.location.as_ref().ends_with("/manifest"))
+        .unwrap();
+    *lose.lock().unwrap() = Some(lost.location.clone());
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e = app.rollback(false).await.unwrap_err();
+    assert!(e.to_string().contains("lost"), "{e}");
+    let now = app.current().await.unwrap().unwrap();
+    assert_eq!(now.version, second.version, "`current` was put back");
+}
+
+/// While the tombstone stands the marker stays: an `app delete` removes
+/// every other key, so a node that read the marker before the delete
+/// sees it change (absent to absent would hide the delete until the
+/// minute). `deploy --recreate` does not count it as data left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_app_keeps_its_marker_and_can_be_recreated() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&store).await.unwrap();
+    let app = app_ref(&store);
+    let marker = StorePath::from(format!("apps/{TENANT}/{APP}/changed"));
+    assert!(app.write_tombstone("test").await.unwrap());
+    let keys = app.app_keys().await.unwrap();
+    assert!(!keys.iter().any(|k| k.ends_with("/changed")), "{keys:?}");
+    app.delete_keys(&keys).await.unwrap();
+    assert!(!app.has_keys().await.unwrap());
+    assert!(
+        object_store::ObjectStoreExt::head(&store, &marker)
+            .await
+            .is_ok(),
+        "the marker stays"
+    );
+    assert!(app.recreate(Duration::ZERO).await.unwrap());
+}
+
+/// On the marker, a change written with no marker (a 0.16 writer after
+/// the finalize, a marker write that failed) is still seen: by the
+/// follower's own fallback, the full read every minute (here shortened).
+#[tokio::test(flavor = "multi_thread")]
+async fn on_the_marker_a_tombstone_with_no_marker_is_seen_by_the_fallback() {
+    let app = format!("{TENANT}/{APP}");
+    let _on = wasmkeep_server::apps::change_marker_in_force(&app);
+    let fallback = Duration::from_millis(1_500);
+    let _every = wasmkeep_server::apps::change_marker_fallback(&app, fallback);
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&bucket).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _follows) = app_node_following("a", dir.path(), &bucket).await.unwrap();
+    settle().await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let tombstone = StorePath::from(format!("apps/{TENANT}/{APP}/deleted"));
+    object_store::ObjectStoreExt::put(&bucket, &tombstone, b"test".to_vec().into())
+        .await
+        .unwrap();
+    tokio::time::timeout(fallback + A_FEW_PERIODS, a.service.app_deleted())
+        .await
+        .expect("the node did not stop within its fallback of the tombstone");
+}
+
+fn secrets_of(store: &Arc<dyn ObjectStore>) -> wasmkeep_server::secret_store::SecretStore {
+    wasmkeep_server::secret_store::SecretStore::new(Arc::clone(store), "", TENANT, APP)
+}
+
+/// On the marker, the secrets follower reads `secrets/current` only
+/// after the deploy follower read the app's keys: not at rest, and within
+/// a few periods of a change (which writes the marker).
+#[tokio::test(flavor = "multi_thread")]
+async fn on_the_marker_secrets_are_read_at_a_change_only() {
+    use wasmkeep_server::secrets::{SecretSet, SecretsKey};
+    let _on = wasmkeep_server::apps::change_marker_in_force(&format!("{TENANT}/{APP}"));
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&bucket).await.unwrap();
+    let key = SecretsKey::generate().unwrap();
+    let set = |value: &'static str| move |s: &mut SecretSet| s.set("t", "TOKEN", value);
+    secrets_of(&bucket)
+        .change(std::slice::from_ref(&key), &key, set("one"))
+        .await
+        .unwrap()
+        .unwrap();
+    let (store, reads, _) = Watched::over(&bucket);
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _follows) = app_node_following("a", dir.path(), &store).await.unwrap();
+    tokio::spawn(secrets_of(&store).follow(
+        a.service.clone(),
+        vec![key.clone()],
+        None,
+        Duration::from_millis(200),
+        wasmkeep_server::secret_store::STALE_AFTER,
+    ));
+    settle().await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let at_rest = reads_of(&reads, "secrets/current");
+    assert!(at_rest >= 1, "read once at the start");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        reads_of(&reads, "secrets/current"),
+        at_rest,
+        "`secrets/current` read at rest"
+    );
+    secrets_of(&bucket)
+        .change(std::slice::from_ref(&key), &key, set("two"))
+        .await
+        .unwrap()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while reads_of(&reads, "secrets/current") == at_rest {
+        assert!(
+            started.elapsed() < A_FEW_PERIODS,
+            "`secrets/current` not read within a few periods of a change"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// While the deploy follower is held up (here compiling a new version for
+/// seconds) it reads no marker: the secrets follower then reads
+/// `secrets/current` every period, and a change made meanwhile is read
+/// within a few periods, not after the compile.
+#[tokio::test(flavor = "multi_thread")]
+async fn on_the_marker_secrets_are_read_while_the_deploy_follower_is_held_up() {
+    use wasmkeep_server::secrets::{SecretSet, SecretsKey};
+    let app = format!("{TENANT}/{APP}");
+    let _on = wasmkeep_server::apps::change_marker_in_force(&app);
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&bucket).await.unwrap();
+    let key = SecretsKey::generate().unwrap();
+    let set = |value: &'static str| move |s: &mut SecretSet| s.set("t", "TOKEN", value);
+    secrets_of(&bucket)
+        .change(std::slice::from_ref(&key), &key, set("one"))
+        .await
+        .unwrap()
+        .unwrap();
+    let (store, reads, _) = Watched::over(&bucket);
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _follows) = app_node_following("a", dir.path(), &store).await.unwrap();
+    tokio::spawn(secrets_of(&store).follow(
+        a.service.clone(),
+        vec![key.clone()],
+        None,
+        Duration::from_millis(200),
+        wasmkeep_server::secret_store::STALE_AFTER,
+    ));
+    settle().await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    // A new version the follower takes 8 s to compile.
+    let _slow = wasmkeep_server::apps::slow_follower_compiles(&app, Duration::from_secs(8));
+    app_ref(&bucket)
+        .deploy(
+            &deploy_runtime(),
+            vec![("t".to_owned(), test_actor_wasm().to_vec())],
+        )
+        .await
+        .unwrap();
+    // In its compile, past the read of `secrets/current` it allowed.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let before = reads_of(&reads, "secrets/current");
+    secrets_of(&bucket)
+        .change(std::slice::from_ref(&key), &key, set("two"))
+        .await
+        .unwrap()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while reads_of(&reads, "secrets/current") == before {
+        assert!(
+            started.elapsed() < A_FEW_PERIODS,
+            "`secrets/current` not read while the deploy follower compiled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// `deploy --recreate` is a writer of the tombstone and of `recreated`:
+/// a `wasmkeep` below the app's floor is refused before it removes
+/// anything (it would write no marker the nodes rely on).
+#[tokio::test(flavor = "multi_thread")]
+async fn recreate_by_a_writer_below_the_floor_is_refused() {
+    use wasmkeep_cluster::app_format::floor;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&store).await.unwrap();
+    let app = app_ref(&store);
+    assert!(app.write_tombstone("test").await.unwrap());
+    app.delete_keys(&app.app_keys().await.unwrap())
+        .await
+        .unwrap();
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    let above = floor::Minor {
+        major: this.major,
+        minor: this.minor + 1,
+    };
+    object_store::ObjectStoreExt::put(
+        &store,
+        &StorePath::from(floor::key("", TENANT, APP)),
+        floor::encode(above).into(),
+    )
+    .await
+    .unwrap();
+    let e = app.recreate(Duration::ZERO).await.unwrap_err();
+    assert!(matches!(e, DeployError::Refused(_)), "{e}");
+    assert!(
+        app.tombstone().await.unwrap().is_some(),
+        "the tombstone stays"
+    );
 }

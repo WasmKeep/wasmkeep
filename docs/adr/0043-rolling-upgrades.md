@@ -1483,6 +1483,17 @@ By section 6, against the `v0.14.1` tree (which writes none of them),
   before node leases (its operations, the `version 1` record and
   `madsim_lease`): see [ADR 0045](0045-the-generation-floor-of-a-restored-app.md#amendment-of-2026-12-12-the-cleanup-removed-in-015).
 
+## Note of 2026-12-18: a row that gates its reader (0.17)
+
+`upgrade::FORMATS` has one gated row whose floor gates the reader, not
+the writer: `keys: app change marker` (since 0.17, no word; [ADR
+0028, amendment of 2026-12-18](0028-actors-that-end.md#amendment-of-2026-12-18-one-change-marker-per-app-017)).
+Every 0.17 writer writes the marker below the floor too, since no older
+node reads it; a node relies on it (reads the app's keys only when it
+changed) only once the app's floor is 0.17, when no writer that does not
+write it may write to the app. `cluster upgrade finalize` at 0.17 writes
+each app's marker.
+
 ## Not settled
 
 1. **The window after an upgrade** (Context, 1). Why a room's edges
