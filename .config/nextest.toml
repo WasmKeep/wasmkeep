@@ -161,6 +161,16 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 filter = '(binary(cluster) | binary(cluster_over_tls)) & test(/room_drain_under_connected_clients_merges_no_edge$/)'
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+[[profile.default.overrides]]
+# The Go cases of patterns_langs take 2 to 5 s on a workstation, but in the
+# languages job they start late, beside the StarlingMonkey and Python
+# compiles on four vCPUs: 92 and 108 s on main before the heap case, which
+# then pushed both past two minutes. The heap case has its own tests now;
+# this leaves room for the runner. Still ended after four minutes if one
+# hangs.
+filter = 'binary(=patterns_langs)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 # Pull requests (ci.yml). The cluster suite is compiled twice, plain and
 # over mutual TLS (tests/cluster_over_tls.rs); the TLS copy differs only
 # where nodes talk to each other. A pull request runs it without the
