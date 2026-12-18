@@ -8,7 +8,10 @@
   ([amendments of 2026-12-15](#amendment-of-2026-12-15-the-hold-and-check-are-built)
   and [2026-12-16](#amendment-of-2026-12-16-repair-is-built)); the copy's
   pace, a cheap status and section 11's bound in 0.16.1
-  ([amendment of 2026-12-17](#amendment-of-2026-12-17-the-copy-yields-a-cheap-status-the-bound)). Statements marked
+  ([amendment of 2026-12-17](#amendment-of-2026-12-17-the-copy-yields-a-cheap-status-the-bound));
+  a policy by which a map reshards itself by size, accepted and not
+  built
+  ([amendment of 2026-12-18](#amendment-of-2026-12-18-a-map-that-reshards-itself-by-size)). Statements marked
   *(inferred)* were not read in the code; figures marked *(derived)*
   are computed from measured ones, not measured.
 - Milestone: `0.12.0`, "Sharding with controlled resharding on the
@@ -71,7 +74,9 @@ One SDK module, in Rust (`wasmkeep_sdk::shard`) and then TypeScript
 (`shard` in `@wasmkeep/sdk`), with a sharded key-value store as its
 first user. The app deploys the shard's code as one `internal` class,
 beside a **directory** class. Nothing reshards by itself: a change is
-started by an operator or by the app.
+started by an operator or by the app. (Unless the keeper was given a
+policy:
+[amendment of 2026-12-18](#amendment-of-2026-12-18-a-map-that-reshards-itself-by-size).)
 
 ```text
 callers ──get, put──▶ shard ◀──page, open (from the source's alarm)── shard (source)
@@ -173,7 +178,11 @@ shard only while it holds the keeper's grant, and there is one grant
 per map, so no two shards call each other at the same time. ADR 0025's
 two failures cannot be reached: no call enters an actor waiting in its
 own chain, and the order source, target, keeper, directory has no
-cycle *(inferred: an alarm's event starts a chain of its own)*.
+cycle *(inferred: an alarm's event starts a chain of its own)*. A keeper
+with a policy also calls shards, from its alarm and only while it holds
+no grant: section A6 of the
+[amendment of 2026-12-18](#amendment-of-2026-12-18-a-map-that-reshards-itself-by-size)
+restates this argument.
 
 **One alarm, several uses.** A shard's `on-alarm` does what is due of
 each (the change's next step, the store's expiry), then sets the
@@ -233,7 +242,10 @@ directory has; moving a boundary is a split and then a merge.
 `Admin::split`, `Admin::merge` or `Admin::setup`, which send `start` to
 the source shard. There is no command in `wasmkeep-cli`: the app
 exposes the calls it wants behind its own access rule (the example has
-`POST admin/split`). Never the system. The keeper grants one change per
+`POST admin/split`). Never the system, unless the keeper was given a
+policy
+([amendment of 2026-12-18](#amendment-of-2026-12-18-a-map-that-reshards-itself-by-size)):
+then the keeper sends the same `start`. The keeper grants one change per
 map at a time and answers `409 busy`, naming the change in progress,
 to any other.
 
@@ -1182,3 +1194,434 @@ unchanged.
   so the cells
   measure the shards and not the bucket. It is written here, before the
   0.16.1 cells; the other thresholds of section 11 are unchanged.
+
+## Amendment of 2026-12-18: a map that reshards itself, by size
+
+Accepted with this amendment; not built. It is what the build starts
+from, and it is amended again "as built". Until now "nothing reshards by
+itself" (Decision), and section 5 says of who starts a change: "Never
+the system". Both sentences now hold **unless the map's keeper was given
+a policy with `Admin::auto`**. No WIT change, host call, host change,
+cluster format row or gate; every `v1` route and its bytes stay as they
+are. Statements marked *(to verify)* are for the build's first hours and
+are corrected here when it knows. The keeper's alarm, the policy's rows,
+how a source knows a change is automatic, the routes and the policy's
+check were read in the code before the build, and are settled below.
+
+**The rule in one line.** With a policy, the keeper reads the size of
+every shard at an interval, and when a shard is too large or two
+neighbours are small enough it asks for one split or one merge, exactly
+as an operator would. Off unless asked for; one change at a time; it
+stops and says why rather than insist.
+
+### A1. An automatic change is an ordinary change
+
+The keeper starts an automatic change by sending `start` to the source
+shard, the call `Admin::split` and `Admin::merge` send. From there it is
+section 5 unchanged: the source records its intent (P1), asks the keeper
+for the grant with `begin` (P2), copies, fences, seals, commits through
+the keeper, opens the target and cleans. In particular:
+
+- **No shortcut at the keeper.** The keeper does not grant itself
+  anything when it decides. The grant is issued at the source's `begin`,
+  checked against `entries()` as for any change. If an operator's change
+  took the grant in between, the automatic one is answered `409 busy`
+  like any other and is dropped.
+- **The invariant and its two facts are untouched** (section 4). So are
+  the closed window and its budget (section 6), the copy's yield, the
+  page rules, every row of the interrupted-changes table, and what a
+  batched or `peer-held` shard may lose (section 8). A kill of any node
+  inside any step of an automatic change is a row of that table.
+- **`cancel` cancels it**, until the source has seen the seal, as any
+  change.
+- **It is listed like any change**: in `status`, in `summary`, and in
+  the keeper's last 64 changes, marked as automatic.
+- **The source says it is automatic, at `begin`.** `start` takes no id
+  from its caller (the request id is the shard's own counter, returned
+  only in the answer), so the keeper cannot tie a later `begin` to its
+  decision by itself: the answer can be lost, or the call can run late.
+  The source knows (its row of A8 is written with the change row), and
+  sends a mark in bytes after `begin`'s ask. The keeper already ignores
+  bytes after the ask and keeps them out of the arguments a repeated
+  request must match, so the dedupe is unchanged and a 0.16 keeper reads
+  such a `begin` as any other. The keeper records the granted `op` as
+  automatic, in a table of A8 keyed by `op`, in the transaction of the
+  grant. A `begin` without the mark is an operator's.
+- **One at a time** per map: the keeper's one grant already says so.
+  Several changes at once stay not settled (5).
+
+What is new is only who decides, when, and what stops the deciding.
+
+### A2. The policy and its defaults
+
+`Admin::auto(policy)` records the policy in the keeper, durably
+(`exec`, then `storage.flush`), and sets the keeper's alarm.
+`Admin::auto(off)` records it off. Both are behind the app's own access
+rule, as the other admin calls are.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `interval` | 5 min (1 min to 1 h) | Time between two readings |
+| `split_above` | 64 MiB (at least 1 MiB) | A shard whose serving ranges hold more bytes than this is split |
+| `merge_below` | a quarter of `split_above` (16 MiB); 0 is never | Two neighbours whose bytes together are under this are merged |
+| `merge_after` | 6 readings in a row (25 min from the first) | For how long the pair must have stayed under it |
+| `gap` | 10 min (at least one `interval`) | Least time from the end of any change of the map, automatic or not, to the start of the next automatic one |
+| `max_shards` | 64 *(chosen)* | No split while the map has this many entries |
+| `min_shards` | the map's entry count when the policy is set | No merge while the map has this many entries or fewer |
+| `reopen_limit` | 3 | An automatic change whose closed window was reopened this many times is cancelled (A4) |
+| `max_numbers` | four times `max_shards` | No reading once the keeper's next shard number passes this: each reading asks every number below it (A3). `auto` is refused if it is below the keeper's next number |
+
+Sizes are bytes of the app's rows in `serving` ranges, as `inspect`
+reports them (`Store::size`). A store that reports no size (`None`)
+cannot have a policy: `auto` is refused. `auto` is also refused unless
+`merge_below` is at most half of `split_above`, and `min_shards` is at
+most `max_shards`, itself at most the directory's entry limit. Asking
+`auto` again after a stop, with `min_shards` left to its default, sets
+it to the map's entry count at that moment.
+
+**Why a policy does not flap.** A split happens above `split_above`
+and leaves two shards holding more than `split_above` together, so more
+than twice `merge_below` by the bound above: they are not merged back.
+A merge leaves one shard under `merge_below`, at most half of
+`split_above`: it is not split again. With the defaults the margins are
+four times and a quarter. A pair must also stay small for `merge_after`
+readings in a row (six: 25 minutes from the first to the last), and two
+automatic changes are at least `gap` apart.
+
+**Only size.** A shard has no counter of its request rate, and none is
+added. A shard that is hot and small is not split by this policy; an
+operator's `split` still is the answer. Whether size alone is enough is
+what cell M7 reports.
+
+### A3. A reading, and what it decides
+
+The keeper's alarm runs the policy. (A keeper holds no rows of the app
+and no expiry, so its one alarm is free: today the keeper's `on-alarm`
+finds no change row and no served range, and does nothing.)
+
+**The alarm is never left unset while the policy is `on`.** A keeper
+of 0.16 clears its alarm at its first `on-alarm`, so a rollback across
+one interval, or any lost alarm, would leave the state `on` and no
+reading ever again. So any event of the keeper (`init`, `begin`,
+`commit`, `end`, `status`, `policy`, `auto`) that finds the state `on`
+and no alarm pending sets the alarm to now, as section 3's rule does
+for a source's change row. A last reading older than two intervals
+counts as missed: the `merge_after` counts start again.
+
+At each `interval`, in `on-alarm`:
+
+1. **If the map is held** (`WASMKEEP_SHARD_HOLD` names it, read with
+   `env.get`): stop, reason `held` (A4).
+2. **If the keeper holds a grant** (a change is in progress, anybody's):
+   do nothing and look again at the next interval. **The keeper reads no
+   shard while it holds a grant** (A6). A reading skipped so counts as
+   missed for `merge_after`, without counting toward `silent`.
+3. **Read.** `entries()` from the directory, then `inspect` on every
+   shard from `0` to the keeper's next shard number less one
+   (`call-many`, 16 at a time, where the seam has it; one at a time
+   otherwise). Before its first call the keeper records the reading as
+   begun and sets its alarm for the next interval, so a reading that
+   fails or outlives its event is retried at the interval and not at
+   once. It abandons the reading at the first call that reaches its
+   deadline. A reading in which a shard does not answer, that does not
+   finish in the event, or that is found begun and not finished, is a
+   **missed** reading: nothing is decided from it, and counts of
+   readings in a row (`merge_after`) start again. Three missed in a
+   row: stop, reason `silent`. The counts are kept per pair, by both
+   entries' `lo` and shards, and start again when the map's version
+   changes. **A reading's cost** grows with the keeper's next number,
+   not with the map's entries: every split uses a new number, a merge
+   retires one without reuse, and each reading wakes every retired
+   shard. Each `inspect` counts the shard's rows (the cost `summary`
+   was built to avoid), and `middle` is another scan. A keeper whose
+   next number passes `max_numbers` stops, reason `too many shards`;
+   the operator raises `max_numbers` with `auto` to go on, knowing a
+   reading's cost. Cell M7 reports the stall of a reading.
+4. **Check what was read** (A5). Anything reported: stop, reason
+   `check`, with the first line.
+5. **Decide**, if `gap` has passed since the last change ended, and
+   nothing is in flight: **decide nothing** (`waiting`) when any shard
+   read shows a change row, `asked` included, or when the keeper's last
+   decision has been neither granted, nor refused, nor found absent from
+   its shard's reading. A `start` whose `begin` is late (it waits for a
+   flush, or is retried after a `503`) is so never followed by a second
+   automatic change on the reading from before it.
+   - **Split** the largest shard above `split_above` (the lowest `lo`
+     among equals), if the map has fewer than `max_shards` entries. The
+     keeper asks that shard for the **middle of its bytes** (`middle`,
+     a new route of the shard) in its largest entry, if it owns several:
+     the smallest point `at` above the entry's `lo` such that the rows
+     below `at` hold at least half of the entry's bytes, read from the
+     store's index on `(point, key)`. If that `at` leaves no row at or
+     above it, `at` is the highest point that holds a row. Only when
+     every row of the entry is at one point (one key holds the shard's
+     bytes, or keys whose points are equal) can nothing be split: stop,
+     reason `one key`. A store that names no middle cannot have a
+     policy, as one that reports no size. Keys spread evenly over points
+     (a point is a hash of the key), so the middle of the bytes is near
+     the middle of the range unless rows differ much in size. Otherwise `start(split, lo, at)` to that shard.
+   - **Otherwise merge** the adjacent pair with the fewest bytes
+     together, among the pairs that have been under `merge_below` for
+     `merge_after` readings in a row, if the map has more than
+     `min_shards` entries. The smaller of the two gives its range to the
+     other (`Keep::Left` or the opposite), so the smaller half is what
+     is copied. A shard that owns several entries is read per entry.
+   - **Otherwise nothing.** At `max_shards` with a shard above
+     `split_above`, the status says `at max`; that is a state, not a
+     stop.
+6. **`start` is the last call of the event.** The keeper records the
+   decision (the change, the reading it came from, the time) before it
+   sends it, and sets its alarm for the next interval. A `start` refused
+   three readings in a row (for example "this shard does not serve that
+   entry") stops the policy, reason `refused`, rather than ask again for
+   ever.
+
+A split is always preferred to a merge. A reading decides at most one
+change. `Admin::auto(off)` and a stop take effect at the next alarm at
+the latest: a change already started finishes unless it is cancelled.
+
+### A4. When it stops, and what the status says
+
+A policy is in one of three states, recorded in the keeper:
+
+| State | Meaning |
+|---|---|
+| `off` | No policy, or `auto(off)`. The keeper's alarm is not set |
+| `on` | Readings run. The status adds what the last one found: `idle`, `waiting` (a change in progress, or `gap` not passed), `at max`, or the change it started |
+| `stopped: <reason>` | Readings do not run and the keeper's alarm is not set. **Only `Admin::auto(policy)` starts them again**; nothing restarts by itself |
+
+The reasons of a stop:
+
+| Reason | When |
+|---|---|
+| `held` | The map is held (section 9). After a restore the operator runs `check`, `repair` if needed, removes the hold, and then asks for the policy again |
+| `check` | The reading found one of the findings A5 lists: a line `check` would report, an `aside` range, or `rewound`. The first line is kept |
+| `silent` | Three readings in a row missed a shard |
+| `one key` | A shard is above `split_above` and every row of its largest entry is at one point |
+| `refused` | The shard refused the keeper's `start` three readings in a row |
+| `too many shards` | The keeper's next shard number passed `max_numbers` (A3) |
+| `reopened` | An automatic change reopened its closed window `reopen_limit` times. The source cancels it itself at that reopening, as `give_up_after` cancels a change that does not converge. The keeper's `start` carries the limit after `start`'s `v1` fields; the source keeps it in a row of a table of its own (A8), keyed by the change row's `request` and written in the same transaction as the change row. A row whose request is not the change row's is ignored and deleted, so a row left by a rollback (a 0.16 shard finishes the change and deletes its change row, not this one) never limits a later operator's change. Not a value of the change row's `kind`: a shard reads an unknown `kind` as a corrupt row. A 0.16 shard ignores bytes after `start`'s fields, runs the change with no limit and sends no mark at `begin`, so the keeper lists that change as an operator's and no stop follows it; only a merge can reach such a shard, since it has no `middle` |
+| `not committed` | An automatic change ended any other way than committed: cancelled by a caller, given up as `stalled`, refused by the directory. An operator who cancels an automatic change does not want the next reading to start it again |
+
+So every automatic change that does not commit stops the policy. The
+keeper learns it at `end(op)`, which is already "released before any
+`commit`". The source sends the outcome (`done`, `cancelled`,
+`gave up`, `reopened`) in bytes after `end`'s `op`, which the keeper of
+0.16 ignores; the keeper records it with the stop, in the transaction
+that releases the grant. No call from the keeper to the source is
+needed for the reason, and a stopped policy, whose alarm is not set,
+needs none.
+
+**Where it is read.** `Admin::summary` (the cheap status of the
+amendment of 2026-12-17) gains the policy's state, its fields, the time
+and sizes of the last reading and the reason and time of a stop. It
+still asks no shard. The keeper's existing `status` answer keeps its
+bytes, since the SDKs before 0.16 refuse a byte after its fields: the
+policy is read on a **new route of the keeper beside the `v1` ones**,
+`policy`; a keeper built before this amendment has no such route and
+its class answers `404`, which the client reads as `off`. `Admin::auto`
+sends the keeper's `auto`; the shard's `middle` and the `aside` call of
+A8 are new routes too. No existing route changes, so
+callers and shards of 0.16 and later keep mixing; a shard class whose
+map has a policy runs the SDK that has these routes.
+
+### A5. What the keeper can check, and what it cannot
+
+`check` (section 9) needs an inventory that a restore could not rewind:
+the highest shard number, from a listing of the bucket. The keeper has
+no listing. It runs `check`'s own analysis on its reading, with its
+next shard number less one in place of the listing's highest, its own
+status and the directory's map, and stops on:
+
+- any line that makes `check` unclean (`two`, `none`, `unnamed`,
+  `beyond`, `incoming`, `ungranted`, `orphan`, `behind`, `grant`,
+  `no-map`), except `silent`, which is a missed reading (A3);
+- an `aside` range, which `check` reports without blocking: the policy
+  does not change a map that holds rows nobody serves (A8 says how an
+  operator clears one);
+- a shard that has seen an `op` at or above the keeper's next one
+  (`rewound`: the keeper was put back, and its counters are behind what
+  the shards saw).
+
+The analysis already reads a change in progress as such: a source's
+row in `asked` (no `op` yet), and a source `finishing` or `cancelling`
+whose `op` the keeper has ended, are not findings. So a reading taken
+between an operator's `start` and its `begin`, or between the keeper's
+`end` and the source's last write, does not stop the policy.
+
+`rewound` reads a shard's `seen` and the `op` of its change row: a
+keeper's grants and a repair's `raise` keep both below the keeper's
+next `op`, so either at or above it means the keeper was put back. A
+keeper put back alone after a later change is always caught, as
+`ungranted` or as `rewound` once that change's source recorded its
+end.
+
+This is not `check`. A keeper put back by a restore, when no shard it
+reads saw a later `op`, can have a next number below a shard that still
+serves, and will not see that shard. A keeper put back to a moment when
+the policy was `on`, after an operator turned it off, runs it again if
+no change was granted since. A rewound keeper's `plan` can also name as
+target a retired or never-read shard number and issue an `op` again;
+the target's first page refuses an `op` it has seen and the keeper's
+`holds` refuses a map that does not hold the change, so such a change
+never commits, and the policy stops `not committed`, after up to
+`give_up_after`. **After a restore that touched a
+map, hold it and run `check`, as section 9 says; the hold stops the
+policy.** The policy's own check exists so that a map that already
+disagrees with itself is never changed further by a decision nobody
+took.
+
+### A6. Calls: one direction more, and why no two actors wait on each other
+
+Section 3 says no handler but the keeper's makes a call, and that the
+keeper calls only the directory. With a policy the keeper also calls
+shards, from its alarm:
+
+| Who | Calls | In which event |
+|---|---|---|
+| the keeper, with a policy `on` and **no grant held** | the directory (`entries`); every shard (`inspect`); one shard (`middle`, then `start`) | `on-alarm` only |
+
+A source calls the keeper (`begin`, `commit`, `end`) from its own alarm.
+The two directions could make a source and the keeper wait on each
+other: ADR 0025's second failure, which section 3 excluded by having no
+cycle. It is excluded here by the grant:
+
+- The keeper reads only while it holds no grant, and the check is made
+  in the same event as the reading. With no grant no change is past P2
+  (unless the keeper was put back by a restore, which A5 stops on), so
+  no source is sending `commit`, and `end` is sent only by a source
+  finishing a change whose grant the keeper still holds. A source that
+  repeats an `end` already answered (its answer was lost) is the one
+  exception: it waits for the reading like any caller of the keeper, and
+  the reading waits for its `inspect` only if that shard is in the same
+  batch: the collision of the last point below, with the same bound.
+- `start` is the last call of the keeper's event, and a shard's `start`
+  handler makes no call. The source's `begin` is sent from its alarm,
+  after the handler returned; the keeper's event has ended or is ending
+  with no call left to make.
+- **One collision remains, and it is bounded.** A shard's alarm can
+  send `begin` at the moment the keeper's alarm calls that shard
+  (`inspect`, `middle` or `start`): after an operator's `start`, or
+  when a source retries a `begin` answered `503`. Each waits in the
+  other's mailbox until a call's deadline (the event's wall less 5 s:
+  25 s by default), then both fail: the source retries by its alarm's
+  backoff, and the keeper abandons the reading at that first deadline
+  (A3) and reads again at its next interval, as a missed reading.
+  Requests to that shard wait for that time, once per reading at most.
+  It needs a `begin` sent within the seconds of a reading, with a
+  policy on. A keeper put back by a restore while a source retries
+  `commit` or `end` against it can meet this at every reading; the
+  stop then reads `silent` where `check` would say `ungranted`, which
+  is why the docs say to hold a map before a restore. A repair's
+  `raise` and `abandon` come from `Admin`, not from a shard, and add no
+  cycle. A deadline per call
+  (not settled 2) would shorten it; until then the docs say to turn the
+  policy off, or to expect `409 busy` and at worst this wait, when
+  changing a map by hand under a policy.
+
+A shard still calls another shard only as the source of the granted
+change.
+
+### A7. Routes
+
+An automatic split is a split made outside `setup`. It takes the ranges
+it touches out of the `Shape(n)` family (section 7): a front that routes
+by `Shape(n)` pays three calls for keys of those ranges, for good, and
+`n` no longer describes the map. **A map with a policy should be reached
+by `Snapshot` (an actor that keeps the map) or `Directory`**; the docs
+say so where they describe `auto`. A hint in the refusal (not
+settled 6) still helps only in a change's last step.
+
+### A8. The API
+
+```rust
+let admin = Admin::new("kv", "users");
+admin.auto(Policy::default())?;                       // by size, the defaults of A2
+admin.auto(Policy { split_above: 256 << 20, max_shards: 32, ..Policy::default() })?;
+admin.auto(Policy::off())?;
+let summary = admin.summary()?;                       // .auto: Off | On { .. } | Stopped { reason, at }
+```
+
+Rust first; TypeScript from the vectors (`policy-vectors.txt`: a
+policy, a reading, the last change and the clock, then the decision or
+the stop: A3 as a pure function). The Go and Python `shard.Admin`
+clients gain the two calls and the summary's field.
+
+**The policy's rows.** The policy, its state, the last reading, the
+count of readings each pair stayed small and, on a source, the reopen
+limit of its automatic change are rows of **a pattern of their own**,
+`shard.auto`, version 1, in tables of their own, created by every
+keeper and shard of this SDK at `init`. The keeper's and the shard's
+tables stay at version 1 and change in nothing. Not a version 2 of
+`shard.keeper`: `wasmkeep_schema` has no migration step (a form's
+record is written only when its tables are created, and a later version
+is refused), so a version 2 would need one, and would make an SDK of
+0.16 refuse every keeper after a rollback, maps with no policy
+included. Unlike the first forms, this one is written on an existing
+database: a keeper or shard of this SDK creates the tables and the
+form's record at its first `init`, held or not. An SDK before this
+amendment ignores the new tables: it runs
+no policy, which is the safe side, and an upgrade back finds the policy
+as it was left. The tables are listed in
+`conformance/schema/patterns.json` with the other forms. They are the
+SDK's, not a cluster format.
+
+**An `aside` range an operator can clear.** A map that changes by
+itself must not be left with a range nobody can remove. `Admin` gains a
+call, for a held map only, that reopens an `aside` range on the shard
+the map names for it, or drops one once `check` shows a complete copy
+serving elsewhere (the amendment of 2026-12-16 left removing one "not in
+this version"). It is the shard's `aside` route, with the range and
+`reopen` or `drop`, refused unless the map is held; `Admin` runs `check`
+first and sends it only when the map names that shard for the whole
+range (`reopen`) or another shard serves all of it (`drop`). `drop` is
+the one deletion outside the protocol that section 9 allows, and it is
+the operator's: an `aside` range set aside because both shards took
+writes holds the only copy of some of them, so `drop` also takes the
+range's row count, as `check` reported it, and is refused if the shard
+holds another count.
+
+### A9. Tests, and the cell
+
+- **The model** of stage K2 and K3 (source, target, keeper and directory
+  as states), with the policy's decision taken at every step where the
+  keeper holds no grant, kills and late answers as before, and a restore
+  of each actor to an earlier point: no point `serving` on two shards
+  after any step without a restore; with one, the policy stops (`held`
+  or `check`) before it starts a change, in every case its check can
+  see, and the cases it cannot see are listed.
+- **Pure decision**, from `policy-vectors.txt`: each default at its
+  edge; split before merge; the gap; `max_shards` and `min_shards`; the
+  smaller of a pair moves; a missed reading resets `merge_after`.
+- **On a node**: a map of one shard that grows splits by itself and,
+  emptied, merges back, with no admin call but `auto`; a single
+  oversized key stops it with `one key` instead of splitting forever; a
+  held map starts nothing and reads `stopped: held`; a keeper rolled
+  back to 0.16 across one alarm and upgraded again resumes its readings
+  (the alarm rule of A3); a `start` with a late `begin` is never
+  followed by a second automatic change (A3, step 5); `auto(off)` during
+  a change lets it finish and starts no other; `cancel` of an automatic
+  change stops the policy; an operator's `split` during a reading is
+  answered or `busy`, and the wait of A6 is bounded by the deadline; a
+  0.16 caller reaches a map with a policy.
+- **Cell M7** (section 11's workload, three nodes): a map of one shard
+  with the default policy, written at half M1's knee until it holds
+  512 MiB, then keys deleted until it holds 64 MiB; the source's node
+  killed once inside P3, P5 and P7 of an automatic split. Passes when:
+  the map splits and later merges with no admin call; never two changes
+  at once nor two automatic ones less than 10 minutes apart; no key
+  lost, none doubled, none answered by two shards (M3's checker); the
+  kept range answered at 97 % or more during each copy; `auto(off)`
+  during a change is followed by no other change; no shard stays above
+  twice `split_above` for longer than two changes take. The default
+  (off) is reconsidered only after M7 passed on two releases.
+
+### A10. What this amendment does not do
+
+- No trigger by request rate, CPU or latency.
+- No several changes at once, and no change of the copy, the fence or
+  the window.
+- No host read path: the routes of section 7 are as they were.
+- It does not make a restore safe by itself (A5).
+- It does not shrink a map below the count it had when the policy was
+  set, unless `min_shards` says so.
