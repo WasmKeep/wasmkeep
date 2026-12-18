@@ -1649,16 +1649,26 @@ from A1 to A10, it is here.
   answers `auto` with 404, which `Admin.auto` reports as refused, and
   `policy` with 404, read as off. Go and Python have the `Admin` calls and
   the summary's field.
+- **`max_numbers` is a count.** A split decided when the keeper's next
+  number is already `max_numbers` stops, `too many shards`, instead of
+  taking that number: the keeper never numbers a shard at or past
+  `max_numbers`, so a reading never asks more. A merge takes no number
+  and goes on.
 - **The model** (`shard/model_auto.rs`) runs the policy with an interval
-  shorter than a step, so a reading falls between every two events of
-  every change, under kills, lost, late and duplicated calls; and it puts
-  each of the source, the target, the keeper and the directory back to
-  every earlier point of an automatic split, with no hold, then reads
-  once. In that sweep no case starts a change while `check` would report
-  the map unclean; a keeper put back alone, which `check` finds clean,
-  is stopped by `beyond` (a shard numbered past its `next_shard`) or
-  `rewound`. The model is synchronous: A6's crossing of a reading and an
-  operator's call is argued there, not run.
+  shorter than a step, under kills, lost, late and duplicated calls, and
+  sets it again after each stop, as an operator would. It asserts that a
+  reading fell in every step of a change, on the source and on the
+  target; that a reading under a grant decides nothing; and that the
+  keeper's next number never passes `max_numbers`. It also puts each of
+  the source, the target, the keeper and the directory back to every
+  earlier point of an automatic split, with no hold and with a further
+  split due. It then runs every alarm until the policy stops, starts a
+  change, or 400 events. In that sweep no reading starts a change while
+  `check` would report the map unclean; the changes it does start are
+  listed, each from a clean map. A keeper put back alone, which `check`
+  finds clean, is stopped by `beyond` (a shard numbered past its
+  `next_shard`) or `rewound`. The model is synchronous: A6's crossing of
+  a reading and an operator's call is argued there, not run.
 - **#686.** Items 2 (`ForgetAside` only when the map names the source
   for none of the range), 3 (a merge's `holds` compares the target) and
   4 (the `aside` call of A8) are built. Item 1, an older source round

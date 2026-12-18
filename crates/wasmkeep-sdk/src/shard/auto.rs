@@ -745,6 +745,14 @@ pub(crate) fn set_policy<E: Env>(env: &mut E, p: Policy) -> Result<(), Error> {
     env.set_alarm(Some(now));
     Ok(())
 }
+/// Replaces the policy and keeps the rest of the row (its state, the
+/// reading begun, the pending decision, the counts), for tests.
+#[cfg(test)]
+pub(crate) fn replace_policy(db: &mut dyn Db, p: Policy) -> Result<(), Error> {
+    let mut row = load(db)?;
+    row.policy = Some(p);
+    save(db, &row)
+}
 /// The keeper's policy state, for tests.
 #[cfg(test)]
 pub(crate) fn status_in(db: &mut dyn Db) -> Result<AutoStatus, Error> {
@@ -997,6 +1005,19 @@ pub(crate) fn alarm<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<Option<u
             row.found = "waiting".into();
             save(env, &row)?;
             return Ok(Some(next));
+        }
+        // A split takes the keeper's next number: it would pass
+        // `max_numbers`, so the readings that follow could not ask every
+        // number. A merge takes none and goes on.
+        Decision::Split { .. } if k.next_shard >= p.max_numbers => {
+            stop(
+                &mut row,
+                "too many shards",
+                &format!("next shard {} at {}", k.next_shard, p.max_numbers),
+                now,
+            );
+            save(env, &row)?;
+            return Ok(None);
         }
         Decision::Split { shard, lo, hi } => {
             let mut w = Writer::default();
