@@ -8,6 +8,11 @@
 // GET /fetch-all?u=I&u=... (each I percent-encoded `N URL`) sends those
 // requests, GETs or POSTs of N bytes, with FetchAll, and answers one line
 // each, as /fetch words it; with seq=1, one Fetch after the other instead.
+//
+// GET /alarm-set?in=MS sets the alarm MS milliseconds from now,
+// GET /alarm-clear clears it, and GET /alarm-state answers
+// `fired=N pending=yes|no`: N counts the Alarm hook's runs, which it
+// records in SQLite.
 package main
 
 import (
@@ -20,13 +25,26 @@ import (
 )
 
 func init() {
-	wasmkeep.Serve(wasmkeep.Actor{Fetch: fetch})
+	wasmkeep.Serve(wasmkeep.Actor{
+		Init: func() error {
+			_, err := wasmkeep.Exec("CREATE TABLE IF NOT EXISTS fired (at INTEGER NOT NULL)")
+			return err
+		},
+		Fetch: fetch,
+		Alarm: func() error {
+			_, err := wasmkeep.Exec("INSERT INTO fired (at) VALUES (?)", wasmkeep.NowMs())
+			return err
+		},
+	})
 }
 
 func fetch(req *wasmkeep.Request) wasmkeep.Response {
 	path, query, _ := strings.Cut(req.Path, "?")
 	if req.Method == "GET" && path == "/fetch-all" {
 		return fetchAll(query)
+	}
+	if req.Method == "GET" && strings.HasPrefix(path, "/alarm-") {
+		return alarm(path, query)
 	}
 	if req.Method != "GET" || path != "/fetch" {
 		return wasmkeep.Text(404, "GET /fetch?url=...\n")
@@ -83,6 +101,30 @@ func fetchAll(query string) wasmkeep.Response {
 		}
 	}
 	return wasmkeep.Text(200, out.String())
+}
+
+func alarm(path, query string) wasmkeep.Response {
+	switch path {
+	case "/alarm-set":
+		q, _ := url.ParseQuery(query)
+		in, _ := strconv.ParseInt(q.Get("in"), 10, 64)
+		wasmkeep.SetAlarm(wasmkeep.NowMs() + in)
+		return wasmkeep.Text(200, "set")
+	case "/alarm-clear":
+		wasmkeep.ClearAlarm()
+		return wasmkeep.Text(200, "cleared")
+	case "/alarm-state":
+		n, err := wasmkeep.QueryInt("SELECT count(*) FROM fired")
+		if err != nil {
+			return wasmkeep.Text(500, err.Error())
+		}
+		pending := "no"
+		if _, ok := wasmkeep.GetAlarm(); ok {
+			pending = "yes"
+		}
+		return wasmkeep.Text(200, "fired="+strconv.FormatInt(n, 10)+" pending="+pending)
+	}
+	return wasmkeep.Text(404, "no such alarm route\n")
 }
 
 func main() {}

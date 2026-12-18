@@ -306,9 +306,9 @@ Trade-offs:
   An actor that reads a lot of data in one instance's life (hundreds of
   megabytes over many events) runs out of memory and its instance is
   restarted.
-- **Not covered by the shared tests:** `SetAlarm` and the `Alarm` hook,
-  `ExecDurable` and `DeleteSelf` from Go (`Call` is, through the jobs
-  app's clients).
+- **Not covered by the shared tests:** `ExecDurable` and `DeleteSelf`
+  from Go (`Call` is, through the jobs app's clients; alarms and the
+  `Alarm` hook are, on TinyGo and standard Go, by `fetch_langs`).
 
 ### Standard Go, through componentize-go
 

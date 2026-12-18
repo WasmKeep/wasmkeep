@@ -744,6 +744,47 @@ async fn go_standard() {
     }
 }
 
+/// The Go SDK's alarms (`SetAlarm`, `GetAlarm`, `ClearAlarm`) and its
+/// `Alarm` hook, on the go-fetch guest: an alarm fires once and is then
+/// no longer pending; a cleared one never fires.
+async fn go_alarms(lang: &str, wasm: &[u8]) {
+    let data = tempfile::tempdir().unwrap();
+    let local = EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]);
+    let addr = start(data.path(), wasm, local).await;
+    let state = || async { get_from_guest(addr, "/alarm-state").await.0 };
+    assert_eq!(state().await, "fired=0 pending=no", "{lang}");
+    assert_eq!(get_from_guest(addr, "/alarm-set?in=200").await.0, "set");
+    assert_eq!(state().await, "fired=0 pending=yes", "{lang}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = state().await;
+        if now == "fired=1 pending=no" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{lang}: {now}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A cleared alarm does not fire.
+    assert_eq!(get_from_guest(addr, "/alarm-set?in=300").await.0, "set");
+    assert_eq!(get_from_guest(addr, "/alarm-clear").await.0, "cleared");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(state().await, "fired=1 pending=no", "{lang}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn go_alarm() {
+    if let Some(wasm) = go_guest() {
+        go_alarms("go", &wasm).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn go_standard_alarm() {
+    if let Some(wasm) = prebuilt("go-fetch", "go_fetch-std.wasm") {
+        go_alarms("go-std", &wasm).await;
+    }
+}
+
 /// `text` with the port of every `127.0.0.1:<port>` left out.
 fn without_ports(text: &str) -> String {
     let mut out = String::new();
