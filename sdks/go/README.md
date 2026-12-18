@@ -59,8 +59,9 @@ tinygo build -target=wasip2 -no-debug -opt=2 \
 wasmkeep serve --actor hits=actor.wasm
 ```
 
-The module needs Go 1.27.1 or newer: TinyGo 0.45 (with Go 1.27) is what
-CI builds with, and 0.43 builds the examples too.
+The module needs Go 1.27.1 or newer and TinyGo 0.45 or newer (with Go
+1.27), what CI builds with: the bindings use `runtime.Pinner`, which TinyGo
+added in 0.45.
 Nothing else is needed: the bindings `wit-bindgen go` generates are
 committed in `internal/gen`, on a patched copy of their runtime support
 ([internal/wit](internal/wit/README.md): upstream's does not build with

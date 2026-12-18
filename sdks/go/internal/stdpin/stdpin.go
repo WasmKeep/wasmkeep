@@ -1,5 +1,3 @@
-//go:build wasip1 && !tinygo
-
 // Package stdpin releases what the host writes into a standard-Go guest
 // once it has been lifted (the TinyGo bindings free it instead: see
 // ../wit/runtime/lift.go).
@@ -30,22 +28,30 @@
 // Leave.
 package stdpin
 
-import (
-	"sync/atomic"
-
-	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
-)
+import "sync/atomic"
 
 var lifting atomic.Int32
+
+// unpin is upstream's runtime.Unpin on standard Go for wasip1
+// (unpin_wasip1.go); elsewhere, where the package builds only for its
+// tests, it does nothing.
+var unpin = func() {}
 
 // Enter: what the host writes from now on must stay pinned until Leave.
 func Enter() {
 	lifting.Add(1)
 }
 
-// Leave: everything the host wrote since Enter has been lifted.
+// Leave: everything the host wrote since Enter has been lifted. A Leave
+// without its Enter is a bug in the generated bindings: it panics and
+// leaves the count as it was, rather than unpin what another lift still
+// needs, or never unpin again.
 func Leave() {
-	if lifting.Add(-1) == 0 {
-		witRuntime.Unpin()
+	switch n := lifting.Add(-1); {
+	case n < 0:
+		lifting.Add(1)
+		panic("stdpin: Leave without Enter")
+	case n == 0:
+		unpin()
 	}
 }

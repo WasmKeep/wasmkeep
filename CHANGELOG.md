@@ -143,7 +143,9 @@ The text under a version's heading is its GitHub release text
   is unchanged; apps rebuild with no change to their code. The counter
   grows from 116 KB to 185 KB. `scripts/generate.sh` needs only
   componentize-go now, and `go vet` skips its unsafe-pointer check on the
-  generated bindings.
+  generated bindings. **The SDK now needs TinyGo 0.45 or newer**, up from
+  0.43: the new bindings use `runtime.Pinner`, which TinyGo added in 0.45.
+  `scripts/doctor.sh` reports an older `tinygo`.
 
 ### Fixed
 
