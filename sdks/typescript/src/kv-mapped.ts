@@ -44,11 +44,16 @@ export const KvStore: Store = {
     deleteRange(db, lo, hi, limit) { return db.exec(`DELETE FROM ${KV} WHERE key IN (SELECT key FROM ${KV} WHERE point >= ?1 AND (?2 IS NULL OR point < ?2) LIMIT ?3)`, [pt(lo), optPt(hi), BigInt(limit)]); },
     sealData(db) { return new Writer().u64(seq(db)).finish(); },
     size(db, lo, hi) {
-        const r = db.query(`SELECT count(*), coalesce(sum(length(key) + length(value)), 0) FROM ${KV} WHERE point >= ?1 AND (?2 IS NULL OR point < ?2)`, [pt(lo), optPt(hi)])[0];
+        const r = db.query(SIZE_SQL, [pt(lo), optPt(hi)])[0];
         return [int(r?.[0]) ?? 0n, int(r?.[1]) ?? 0n];
     },
     applySeal(db, data) { const theirs = num(new Reader(data)); db.exec('UPDATE wasmkeep_shard_kv_meta SET seq = max(seq, ?1) WHERE id = 1', [theirs]); },
 };
+/** A range's rows and bytes, read from the table's own b-tree: through the
+ * `(point, key)` index each row is a lookup in the table, which reads its
+ * overflow pages. `NOT INDEXED` alone does not keep this WITHOUT ROWID
+ * table off the index; the `+point` terms do (as in the Rust SDK). */
+export const SIZE_SQL = `SELECT count(*), coalesce(sum(length(key) + length(value)), 0) FROM ${KV} NOT INDEXED WHERE +point >= ?1 AND (?2 IS NULL OR +point < ?2)`;
 /** Creates the shard module's tables and the store's, and writes the
  * shard's first state if it has none. Throws when they are in a form this
  * SDK does not read (`wasmkeep_schema`). */

@@ -48,6 +48,11 @@ The text under a version's heading is its GitHub release text
 - **A merge's keeper checks the target too** (#686): a change is held by
   the map only when the range's neighbour is the target it was granted
   for.
+- **A mapped KV shard's size reads only the lengths**: `size` and
+  `middle` (Rust) and `size` (TypeScript) scan the table instead of a
+  lookup per row through the `(point, key)` index, which read every value's
+  overflow pages. Same answers; a query-plan test checks the shape on the
+  host's SQLite and node's.
 
 ## 0.16.1 (2026-12-19)
 
