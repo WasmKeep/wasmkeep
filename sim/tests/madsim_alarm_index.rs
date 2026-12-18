@@ -545,8 +545,8 @@ impl Node<'_> {
         // (it came early: the alarm is not due) writes the true entry, as
         // `index_and_replicate` does with no window; the kept one is then
         // named by nothing and cleared below. (The server writes it for
-        // any delivery that finds its alarm not due; only one at the kept
-        // entry's time changes anything.)
+        // any delivery that finds its alarm not due, whatever its hint:
+        // more often than this model, never less.)
         if self.rules.keep_window > 0
             && let (Some(at), Some(indexed)) = (o.state.alarm, o.state.indexed.clone())
             && indexed.at == hint

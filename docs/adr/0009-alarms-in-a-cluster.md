@@ -558,12 +558,15 @@ section 9).
   lists the one it kept, and an owner that stops re-arming fires its
   alarm from its own timer before then.
 - **A delivery that finds its alarm not due writes the true entry.** The
-  alarm event that reads a committed alarm later than now (after an
-  entry kept earlier came due on a sweep: the owner died, or a node's
-  clock runs ahead) publishes it with no window: a fresh entry at the
-  alarm's own time, recorded, replicated, and the stale-hint clear then
-  removes the earlier entry, which no state names any more (R2). So a
-  kept entry costs at most one delivery that runs nothing.
+  alarm event that reads a committed alarm later than now publishes it
+  with no window: a fresh entry at the alarm's own time, recorded,
+  replicated, and the stale-hint clear then removes the earlier entry,
+  which no state names any more (R2). So a kept entry costs at most one
+  delivery that runs nothing. With the window at most the overdue age, a
+  sweep lists a kept entry only once its alarm is due on the sweeping
+  node's clock: such an early delivery comes from clock skew between
+  nodes (up to the lease's skew bound), not from the owner's death, after
+  which the survivors deliver the alarm itself.
 - **Only an earlier entry may be kept.** The window is a bound on cost;
   the safety rule is that the entry the state names is due no later than
   its alarm. An entry later than the alarm would let a sweep deliver the
@@ -600,14 +603,22 @@ writes of one actor re-arming 60 s ahead at each of 20 events, 50 ms
 apart, after its first event, on one node with the default sweep period
 and a 10 s lease: segment PUTs, entry PUTs and entry DELETEs. Strict and
 batched both made one segment PUT per event and no entry PUT or DELETE.
-With the window forced to 0 (the rule off) each event also made one
-entry PUT and one DELETE: two PUTs and a DELETE per segment, as before.
+With the window forced to 0 (the rule off, by a change made for that
+run only) each event also made one entry PUT and one DELETE: two PUTs
+and a DELETE per segment, as before. In a room the actor that re-arms
+at every round is its pusher (ADR 0040, section 13), whose round sets
+the next alarm through plain events with no durable write, so the rule
+applies to it.
 
 ### Tests
 
 - `wasmkeep_cluster::alarm_index`: the rule's boundaries (the same time,
   just inside and at the window, earlier, legacy, a window of 0,
   overflow), and that a window of 0 is the exact rule.
+- `tests/cluster/alarms.rs`: besides the count above, an alarm moved a
+  little later keeps its earlier entry, its owner is cut off, and the
+  other node's sweep delivers it once and leaves no entry
+  (`a_kept_earlier_entry_still_brings_the_alarm_to_another_node`).
 - `sim/tests/madsim_alarm_index.rs`: the strict model applies the rule
   (a window of 1.5 s between due times 1 s apart) and writes the true
   entry when a delivery comes at a kept entry's time. The invariant now

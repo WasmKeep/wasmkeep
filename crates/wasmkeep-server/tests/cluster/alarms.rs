@@ -1257,3 +1257,68 @@ async fn a_round_that_rearms_a_little_later_keeps_its_entry() {
         );
     }
 }
+
+/// The due time of an index entry, from its full key
+/// (`…/alarms/<at, 15 digits>/…`).
+fn entry_due(key: &str) -> u128 {
+    let (_, rest) = key.split_once("/alarms/").unwrap();
+    rest.split('/').next().unwrap().parse().unwrap()
+}
+
+/// An alarm moved a little later keeps its earlier entry (ADR 0009,
+/// amendment of 2026-12-18); when its owner is then cut off, the other
+/// node's sweep finds that entry, delivers the alarm once (due by then),
+/// and no entry is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_earlier_entry_still_brings_the_alarm_to_another_node() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let down = Arc::new(AtomicBool::new(false));
+    let seen_by_a: Arc<dyn ObjectStore> =
+        Arc::new(Flaky::new(Arc::clone(&shared), Arc::clone(&down)));
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let idle = Duration::from_secs(30);
+    // The window here is the sweep period, 200 ms (the overdue age is 1.2 s).
+    let a = node_with("a", da.path(), &seen_by_a, idle, "t", test_actor_wasm()).await;
+    let b = node_with("b", db.path(), &shared, idle, "t", test_actor_wasm()).await;
+    settle().await;
+
+    let name = "kept";
+    let path = format!("/actor/t/{name}/alarm?in=1500");
+    let r = send(a.addr, "POST", &path, "").await;
+    let after_first = epoch_ms();
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    // Moved later by less than the window: the first entry stays.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let before_second = epoch_ms();
+    let r = send(a.addr, "POST", &path, "").await;
+    let after_second = epoch_ms();
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let listed = index_entries_for(&shared, name).await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let due = entry_due(&listed[0]);
+    if after_second - after_first < 150 {
+        assert!(
+            due <= after_first + 1_500 && due < before_second + 1_500,
+            "the entry was replaced: due {due}, second alarm at {before_second} + 1500 or later"
+        );
+    } else {
+        // A slow runner moved it by the window or more: a new entry.
+        eprintln!("the second event came too late to keep the entry");
+    }
+    down.store(true, Ordering::SeqCst);
+
+    // a is gone: b's sweep lists the entry once it is overdue (1.2 s after
+    // its time), when the alarm, at most 200 ms later, is due. It runs once
+    // and the entry goes.
+    wait_delivered(&shared, &[name]).await;
+    let r = send(b.addr, "GET", &format!("/actor/t/{name}/fired"), "").await;
+    assert_eq!(r.node.as_deref(), Some("b"), "b took the actor over");
+    assert_eq!(
+        (r.status, r.body.trim()),
+        (200, "1"),
+        "the alarm fired once on b"
+    );
+    wait_unindexed(&shared, name, Duration::from_secs(5)).await;
+    drop(a);
+}
