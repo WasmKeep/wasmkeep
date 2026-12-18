@@ -56,7 +56,7 @@ env:
 jobs:
   # A pull request runs format, clippy, MSRV, the simulations, the
   # examples, the C SDK's unit tests, licences, the docs, and the Linux
-  # x86_64 tests in six shards.
+  # x86_64 tests in ten shards.
   # The arm64 tests, every language, the S3 suites and the PostgreSQL
   # connector run on a push (main, release/**), nightly and by hand; macOS
   # only nightly and by hand. Their names stay required checks: a skipped
@@ -315,21 +315,21 @@ jobs:
   # aggregator jobs after each matrix. Unsharded, the suite took 51 to 53
   # minutes on x86_64 and about as long on arm64.
   #
-  # x86_64: six shards, on every run (a pull request too). A pull request
+  # x86_64: ten shards, on every run (a pull request too). A pull request
   # and a merge queue entry use the nextest `pr` profile
   # (.config/nextest.toml): a test failing once is run again and reported
   # as FLAKY. A push, nightly or dispatched
   # run uses the default profile: no retry, and all of the cluster suite's
   # TLS copy.
   test-linux:
-    name: test shard (ubuntu-latest, ${{ matrix.shard }}/6)
+    name: test shard (ubuntu-latest, ${{ matrix.shard }}/10)
     timeout-minutes: 45
     needs: changes
     if: ${{ !cancelled() && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -381,7 +381,7 @@ jobs:
         run: |
           ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests"
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
-      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
+      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/10 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
 
   # The required check: fails unless every shard passed, or all were
   # skipped (a draft, or a pull request that changes no code). It runs when
