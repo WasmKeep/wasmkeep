@@ -203,8 +203,14 @@ The text under a version's heading is its GitHub release text
   runtime applies every read as it lands and keeps its own verdicts. With
   two apps on three processes, the reads of `nodes/*` drop from 4 to 2
   GET/s per process (apps × nodes a round, not apps² × nodes). A runtime
-  that stops does not stop the reads for the others. No format or
-  protocol change; a process with one app reads as before.
+  that stops does not stop the reads for the others, and should the
+  process's reads stop (a fault in them), each runtime reads the nodes
+  itself after a period and a quarter, as before. No format or protocol
+  change; a process with one app reads as before, with one more round as
+  it starts. `wasmkeep_listing_seconds` now times each round of the
+  process, and `wasmkeep_heartbeat_age_milliseconds` is observed once per
+  read for the process, leaving out all of its node ids (each app's
+  runtime used to observe its siblings' heartbeats too).
 
 ### Fixed
 

@@ -112,9 +112,9 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_node_fences_total` | counter | none | Fences this node wrote over a node that stopped renewing its lease. |
 | `wasmkeep_node_hellos_total` | counter | none | Signed hellos from peers that just started, each asking for a listing of the nodes. |
 | `wasmkeep_releases_after_lapse_total` | counter | none | Actors this node released after its lease ran out, before it saw the lapse. |
-| `wasmkeep_listing_seconds` | histogram | none | One listing of the cluster's heartbeats, with the view and pins it refreshes. |
+| `wasmkeep_listing_seconds` | histogram | none | One round of reads (or a first listing) of the cluster's heartbeats, once a period for the process, with the view and pins it refreshes. |
 | `wasmkeep_heartbeat_read_milliseconds` | histogram | none | One read of a peer's heartbeat; timed-out ones at the read attempt. |
-| `wasmkeep_heartbeat_age_milliseconds` | histogram | none | How old each peer's heartbeat was when this node applied it, by this node's clock. |
+| `wasmkeep_heartbeat_age_milliseconds` | histogram | none | How old each peer's heartbeat was when this process applied it, by its clock; once per read, the process's own node ids left out. |
 | `wasmkeep_heartbeat_read_failures_total` | counter | none | Reads of a peer's heartbeat that failed or timed out. |
 | `wasmkeep_heartbeat_early_reads_total` | counter | none | Peers' heartbeats read before the next round because the trust in them would have ended before it. |
 | `wasmkeep_signatures_refused_full_total` | counter | `record` (`calls`, `control`, `ingress`) | Node calls refused because the record of used signatures was full. |

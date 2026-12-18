@@ -3230,7 +3230,8 @@ done once per runtime.
   once a round, all at once, each within one read attempt, as a
   runtime's round did. The round's period is the shortest of its
   runtimes' heartbeat periods, so no runtime is read for less often than
-  when it read alone.
+  when it read alone; a runtime with a shorter period that joins between
+  two rounds brings the next one forward to its period.
 - **A runtime joins after its first round.** Its start check and its
   first round (a listing, or one read by key of each node the process
   already holds) are its own, as before. From its second period on, it
@@ -3241,26 +3242,45 @@ done once per runtime.
   whichever runtime or task issued it. Each runtime applies the same
   bodies, with the same reads marked as just read, to its own view, its
   own trust, its own fence watch and its own failover wait. So each
-  verdict is still a runtime's own, and it is taken on the table as the
-  process holds it then: a read issued before one already applied
-  changes nothing, so **no runtime judges a body older than the newest
-  the process has**.
+  verdict is still a runtime's own. Each apply hands the runtimes joined
+  when it began the whole table as the process holds it under the lock,
+  and a read issued before one already applied changes nothing: **at
+  each apply, no runtime is given a body older than the newest the
+  process has**. A runtime that joins while a read is being applied
+  misses that apply and gets the whole table at the next one, at most a
+  round later; until then it judges on its own first round, as it did
+  alone.
 - **A runtime that stops leaves the reads**, and they go on for the
   others: a runtime is dropped from them when its cluster is gone, when
   it left the process, or when another process was found running as its
-  node. With no runtime joined, the reader waits for one.
+  node. With no runtime joined, the reader waits for one; it ends with
+  the process's transport.
+- **A runtime reads alone when the rounds are quiet.** Should the
+  reader's task end otherwise (a panic while applying a read to some
+  runtime) or be stuck, no round is issued or lands any more. Each
+  runtime checks at each of its periods: when no round was issued or
+  landed for more than its period and a quarter, it reads every node
+  itself that period, as it did before this amendment, and logs it once.
+  Its view, its failovers and its twin check are then at most a period
+  and a quarter later than when it read alone, never the listing's
+  interval (ADR 0038, section 3: a fault in one app's runtime costs that
+  app at most).
 - **Early reads once per heartbeat for the process.** A runtime whose
   trust in a peer would end before the process's next round could land
   reads it early, as before (amendment of 2026-11-20), planned against
   the process's next round each time a round lands, as a runtime planned
-  them after its own round. A peer already read early by another runtime
-  of the process for the same heartbeat is not read again: that read is
-  applied to every runtime as it lands.
-- **Listings.** Each runtime keeps its listing task (discovery, and the
-  listings asked by a hello or an unknown pin). A scheduled listing is
-  skipped when another runtime of the process listed within the
-  scheduled interval, since that listing was applied to it too; the next
-  is counted from it.
+  them after its own round. A peer whose early read by another runtime
+  of the process for the same heartbeat landed is not read again: that
+  read was applied to every runtime as it landed. While that read is
+  under way, the other runtimes wait for it to end; if it failed or
+  timed out, it counts as no read, and the next runtime due reads the
+  peer itself. A read's slowest answer plans the lead of the early reads
+  of the runtime that made it; a round's, every runtime's.
+- **Listings.** Each runtime keeps its listing task and its schedule
+  (discovery, and the listings asked by a hello or an unknown pin), as
+  before; each listing is applied to every runtime. Sharing the
+  schedule is left to a change of its own, measured on a bucket with
+  latency.
 
 ### What does not change
 
@@ -3272,7 +3292,15 @@ done once per runtime.
   as before. The fence watch and the failover times in the cluster tests
   are unchanged.
 - **Formats and protocol.** Nothing new is written, read or announced.
-  A process with one app reads exactly as before.
+  A process with one app reads the same nodes at the same period, with
+  one more round as it starts: its first round is its own, and the
+  process's first round follows when it joins.
+- **Metrics.** `wasmkeep_listing_seconds` times each round of the
+  process (and each runtime's own first round, and the rounds of a
+  runtime reading alone). `wasmkeep_heartbeat_age_milliseconds` is
+  observed once per read applied in the process, for the peers' bodies
+  just read, leaving out every node id the process runs; before, each
+  runtime observed every body it read, its siblings' included.
 - **What reads judge ownership.** The reads an acquisition makes of a
   record holder's lease are the acquisition's own, unchanged.
 
@@ -3281,9 +3309,9 @@ done once per runtime.
 `nodes/*` reads per process with two apps on three processes go from
 apps² × nodes a round to apps × nodes: 4.0 to 2.0 GET/s with 3 s
 periods, by the model of [the requests at rest](../benchmarks.md#bucket-requests-at-rest).
-The unit test below counts 88 reads of `nodes/` in 20 rounds of two
-runtimes of one process with four nodes (80 for the rounds, 8 for one
-listing), against 176 before. The simulation counts 3.2 reads a round
+The unit test below counts 96 reads of `nodes/` in 20 rounds of two
+runtimes of one process with four nodes (80 for the rounds, 16 for each
+runtime's scheduled listing), against 176 before. The simulation counts 3.2 reads a round
 for process P's four nodes, against 7.9 when its runtimes read apart.
 The fence and failover tests of the cluster suite (`node_leases`,
 `failover`, `failover_wait`) pass with their timing bounds unchanged.
@@ -3301,8 +3329,15 @@ The fence and failover tests of the cluster suite (`node_leases`,
   `a_trust_ending_between_two_rounds_is_read_early_in_time` (a trust
   that ends half a period after a round is renewed by an early read
   before it ends).
+  `a_process_whose_rounds_ended_still_reads_each_node_every_period` (the
+  reader's task aborted, the listings held up: a node is still read about
+  once a period); `a_shorter_period_joining_between_two_rounds_is_read_at_once`;
+  `each_round_of_the_process_is_timed`;
+  `the_heartbeat_age_leaves_out_every_node_id_of_the_process`.
 - In `membership`: `one_round_reads_each_node_once_for_every_runtime`,
   `a_node_is_read_early_once_a_heartbeat_for_the_process`,
+  `an_early_read_that_failed_is_read_by_another_runtime`,
+  `a_runtime_reads_itself_once_the_rounds_are_quiet_past_its_period`,
   `the_broken_reader_ends_with_its_first_runtime`.
 - `sim/tests/madsim_shared_process.rs` runs both processes on one reader
   each (`ProcessReads` in `sim/src/node.rs`, on the same
@@ -3310,7 +3345,17 @@ The fence and failover tests of the cluster suite (`node_leases`,
   only its own node ids, and no running runtime more than 600 ms (a
   period and most of an attempt) without a round of peer reads, when a
   process dies, when one runtime stops and starts again, and when the
-  runtime that joined first stops for good. One more test counts process
-  P's reads of `nodes/` against its runtimes reading apart. The broken
-  variant whose reads end with the first runtime that joined
-  (`ReaderFault::EndsWithFirst`) is caught by the round check.
+  runtime that joined first stops for good. When process P's reader is
+  aborted, each of its runtimes reads alone, none goes without peer reads
+  longer than that bound plus a period and a quarter, and both keep their
+  actors. One more test counts process P's reads of `nodes/`
+  against its runtimes reading apart. Two broken variants are caught:
+  reads that end with the first runtime that joined
+  (`ReaderFault::EndsWithFirst`), and runtimes that never read alone once
+  the reader ended (`ReaderFault::NoFallback`).
+- What the simulation does not exercise: `ProcessReads` shares the rule
+  (`SharedReads`) with the server, not the server's task of the rounds;
+  it reads one node after another, hands each read to the runtimes in
+  order, under no shared lock, and has no early reads. The fan-out under
+  the lock, reads landing out of order and the early reads are covered
+  by the server's unit tests above.
