@@ -742,24 +742,12 @@ impl Cluster {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take(&hold.key, hold.generation);
-        let noted = self
-            .removals
-            .shaped
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&hold.key);
-        let judged = self
-            .removals
-            .judged
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&hold.key);
-        let woke = self
-            .removals
-            .woke
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&hold.key)
+        // Each note is taken only up to this hold's generation: a later
+        // hold's stays for its own release (#724), should this release be
+        // handled after that hold noted it (its answer slow, or read back).
+        let noted = take_up_to(&self.removals.shaped, &hold.key, hold.generation, |n| n.0);
+        let judged = take_up_to(&self.removals.judged, &hold.key, hold.generation, |g| *g);
+        let woke = take_up_to(&self.removals.woke, &hold.key, hold.generation, |g| *g)
             == Some(hold.generation);
         let shaped = judged != Some(hold.generation)
             && matches!(hold.head.peers.released_tail(hold.generation), Ok(None))
@@ -1008,6 +996,21 @@ impl Cluster {
             .unwrap_or_else(|p| p.into_inner());
         let room = ENTRIES_MAX.saturating_sub(queued.len());
         queued.splice(0..0, clears.into_iter().take(room));
+    }
+}
+
+/// Takes `key`'s note from `notes` if the hold it names (`generation_of`)
+/// is at or below `generation`: a note of a later hold stays (#724).
+fn take_up_to<V>(
+    notes: &Mutex<HashMap<String, V>>,
+    key: &str,
+    generation: u64,
+    generation_of: impl Fn(&V) -> u64,
+) -> Option<V> {
+    let mut notes = notes.lock().unwrap_or_else(|p| p.into_inner());
+    match notes.get(key) {
+        Some(note) if generation_of(note) <= generation => notes.remove(key),
+        _ => None,
     }
 }
 

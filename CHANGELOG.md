@@ -219,6 +219,7 @@ The text under a version's heading is its GitHub release text
   not a minute, since nothing else finds such an actor. The warnings
   logged when such an entry is dropped no longer say that expiry or the
   backfill finds it.
+
 - **The restart and alarm-recovery benches retry admission refusals while
   they grow their actors.** On a 4-core machine with the data directory on
   disk, a POST that set a new actor's alarm could be refused with 503
@@ -232,6 +233,20 @@ The text under a version's heading is its GitHub release text
   once, and the panic message now carries the start of the answer's body.
   Waiting for a node to serve also stops at a 500 instead of retrying it
   for two minutes. `tests/bench_client.rs` covers both rules.
+
+- **Removal follow-ups** (#724). A release that conflicts is judged on
+  the read it already made of the record: no second read follows. Under a
+  mass lapse, an actor taken over costs two requests instead of three, and
+  `LeaseHold::release` no longer runs up to a second past its own bound.
+  During a rolling upgrade (the gate of `records-removed` closed), idle
+  expiry no longer remembers a young deleted actor as deleted, so a visit
+  once the gate opens removes it or writes its ended entry; before, it was
+  skipped until the collecting node restarted (or `cluster records
+  backfill` ran). The release of an earlier hold of an actor, handled
+  after a later hold of it was noted (its answer slow, or read back), now
+  leaves that later hold's notes (its ended shape, a removal's judgement,
+  an erase owed) for its own release.
+
 - **Through PgBouncer, a batch cut by a server crash answers
   `unknown-outcome`, not the pooler's `08P01`** (#665). When the server
   session under a batch was lost, PgBouncer answered its own error

@@ -71,7 +71,7 @@ use madsim::time::{Instant, sleep};
 use wasmkeep_cluster::generation_floor::{self as gf, GenerationFloor, Markers};
 use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
 use wasmkeep_cluster::node_lease::{
-    AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, Owners, Released,
+    AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, Owners, ReadBack, Released,
 };
 use wasmkeep_cluster::removal::{self, Fault, Keys, Mark, Removed};
 use wasmkeep_cluster::replication::{Listing, Segment, SegmentId, segment_key, snapshot_key};
@@ -442,12 +442,13 @@ async fn finish<C: Clock>(
 
 /// Releases `hold`, again while it has no answer, and tells whether it
 /// landed. A release that landed with its answer lost is then superseded
-/// by itself: as the server does (#718), the record is read back once,
-/// and only one naming nobody at the hold's generation is that release.
-/// Read back so, no acquisition above that generation may have landed
-/// before the read was sent (the record's generation never goes down):
-/// checked. One that lands while the read is on its way may be recorded
-/// first; the read still proves the release landed.
+/// by itself: as the server does (#718, #724), it is judged on the read
+/// the release made after its conflict, and only a record naming nobody
+/// at the hold's generation is that release. Read so, no acquisition
+/// above that generation may have landed before the release was sent
+/// (the record's generation never goes down, and the read follows the
+/// release's write): checked. One that lands while the release is on its
+/// way may be recorded first; the read still proves the release landed.
 async fn release<C: Clock>(
     owners: &Owners<Client, C>,
     hold: &Hold,
@@ -455,19 +456,23 @@ async fn release<C: Clock>(
     out: &Mutex<Outcome>,
 ) -> bool {
     for _ in 0..20 {
-        match owners.release(hold).await {
+        // Acquisitions that landed before the release is sent: its read
+        // cannot find the record below any of them. One that lands
+        // between the release's write and its read is not checked (the
+        // read is sent inside `release_answer`): a weaker check than a
+        // snapshot taken just before the read, still sound.
+        let above = out
+            .lock()
+            .unwrap()
+            .acquired
+            .iter()
+            .find(|(_, g)| *g > hold.generation)
+            .cloned();
+        let answer = owners.release_answer(hold).await;
+        match answer.released {
             Released::Released => return true,
             Released::Superseded => {
-                // Acquisitions that landed before the read is sent: the
-                // read cannot find the record below any of them.
-                let above = out
-                    .lock()
-                    .unwrap()
-                    .acquired
-                    .iter()
-                    .find(|(_, g)| *g > hold.generation)
-                    .cloned();
-                let Ok(Some(_)) = owners.released_at(RECORD, hold.generation).await else {
+                let Some(ReadBack::ReleasedAt(_)) = answer.read_back else {
                     return false;
                 };
                 let mut out = out.lock().unwrap();

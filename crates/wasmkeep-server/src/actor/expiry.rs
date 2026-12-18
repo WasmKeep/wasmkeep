@@ -41,8 +41,8 @@
 //! delete's own empty database, nothing written since, and finds its
 //! history down to the reset and the snapshot at it, deletes nothing
 //! (`Kept("deleted")`); the version the release of that hold writes is
-//! remembered ([`DeletedRecords`]), and later passes skip the record while
-//! it is that version. A history with more left (an erase that failed or
+//! remembered ([`DeletedRecords`]), once the gate of `records-removed` is
+//! open, and later passes skip the record while it is that version. A history with more left (an erase that failed or
 //! was lost, an upload that landed after it) is deleted again: for a class
 //! with an idle limit, which the idle sweep leaves out, that visit is the
 //! retry.
@@ -369,11 +369,16 @@ impl ActorState {
                     // Whatever became of the delete's own entry (#718),
                     // the removal pass finds the actor by this one; later
                     // visits skip the version this release writes.
+                    // The gate closed (a rolling upgrade): its version is
+                    // not remembered, so a visit once the gate opens
+                    // notes its shape or removes it (#724). Until then,
+                    // each visit restores it again, within the visits'
+                    // own cap ([`Budget`]).
                     if gate {
                         self.note_ended_shape_at(head);
                         tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), generation, "idle expiry: a deleted actor kept, not removed now (its record young); the release of its hold writes its ended entry");
+                        cluster.expired_deleted.expect(key, generation);
                     }
-                    cluster.expired_deleted.expect(key, generation);
                     return Expired::Kept("deleted");
                 }
                 Ok(false) => {}

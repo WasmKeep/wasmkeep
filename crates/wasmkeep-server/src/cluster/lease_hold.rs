@@ -25,7 +25,7 @@ use wasmkeep_cluster::holds::{Parked, Retried, Validity};
 use wasmkeep_cluster::local_heads::{LocalHeads, Requirement};
 use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::node_lease::{
-    AcquireError, Hold, Naming, Released, Rewritten, WITNESS_FORMAT_TTL_MS,
+    AcquireError, Hold, Naming, ReleaseAnswer, Released, Rewritten, WITNESS_FORMAT_TTL_MS,
 };
 use wasmkeep_cluster::recorded_head::Position;
 
@@ -1042,8 +1042,9 @@ const WITNESS_GATE_TTL: Duration = Duration::from_millis(WITNESS_FORMAT_TTL_MS);
 /// How long a release is tried before it is left to the background.
 const RELEASE_TRIES: Duration = Duration::from_secs(1);
 
-/// Passes in a row whose read back of a superseded release gets no answer
-/// before it is given up as superseded (#718).
+/// Passes in a row whose read back of a superseded release finds the
+/// record unreadable before it is given up as superseded (#718). A read
+/// with no answer leaves the release pending, sent again as any other.
 const READ_BACK_TRIES: u32 = 10;
 
 /// What reading back a release that came back `Superseded` found
@@ -1055,7 +1056,7 @@ enum ReadBack {
     Landed,
     /// Any other record, a removal's mark or none: superseded.
     Superseded,
-    /// No answer (or an unreadable record): nothing done; read again.
+    /// An unreadable record: nothing done; read again.
     Unread,
 }
 
@@ -1103,10 +1104,10 @@ impl LeaseHold {
                 .release_attempt()
                 .min(left.max(Duration::from_millis(50)));
             let invalid = !cluster.node_lease_valid();
-            let (sent, written) =
-                tokio::time::timeout(bound, cluster.owners.release_written(&hold))
-                    .await
-                    .unwrap_or((Released::Pending, None));
+            let answer = tokio::time::timeout(bound, cluster.owners.release_answer(&hold))
+                .await
+                .unwrap_or(ReleaseAnswer::PENDING);
+            let (sent, written) = (answer.released, answer.written);
             if invalid && sent == Released::Released {
                 cluster.released_after_lapse(&hold.key);
             }
@@ -1116,25 +1117,22 @@ impl LeaseHold {
                     return LeaseReturn::Released;
                 }
                 // A try cut off at its bound may have landed, its answer
-                // lost, and this one conflicted with it (#718).
-                // Read back with no answer: left to the background,
-                // which reads again.
-                Released::Superseded => {
-                    let bound = cluster.release_attempt();
-                    match cluster.superseded_release(&hold, bound).await {
-                        ReadBack::Landed => {
-                            if invalid {
-                                cluster.released_after_lapse(&hold.key);
-                            }
-                            return LeaseReturn::Released;
+                // lost, and this one conflicted with it (#718), judged on
+                // the conflict's own read (#724). An unreadable record:
+                // left to the background, which reads again.
+                Released::Superseded => match cluster.superseded_release(&hold, answer.read_back) {
+                    ReadBack::Landed => {
+                        if invalid {
+                            cluster.released_after_lapse(&hold.key);
                         }
-                        ReadBack::Superseded => return LeaseReturn::Superseded,
-                        ReadBack::Unread => {
-                            cluster.pending.push(PendingEntry::Release(hold));
-                            return LeaseReturn::Pending;
-                        }
+                        return LeaseReturn::Released;
                     }
-                }
+                    ReadBack::Superseded => return LeaseReturn::Superseded,
+                    ReadBack::Unread => {
+                        cluster.pending.push(PendingEntry::Release(hold));
+                        return LeaseReturn::Pending;
+                    }
+                },
                 Released::Pending | Released::Unchanged
                     if tokio::time::Instant::now() >= deadline =>
                 {
@@ -1735,21 +1733,22 @@ impl Cluster {
     async fn send_release(&self, hold: &Hold) -> Released {
         self.gate_for_release(hold).await;
         let invalid = !self.node_lease_valid();
-        let (sent, written) =
-            tokio::time::timeout(self.release_attempt(), self.owners.release_written(hold))
-                .await
-                .unwrap_or((Released::Pending, None));
+        let answer = tokio::time::timeout(self.release_attempt(), self.owners.release_answer(hold))
+            .await
+            .unwrap_or(ReleaseAnswer::PENDING);
+        let (sent, written) = (answer.released, answer.written);
         if invalid && sent == Released::Released {
             self.released_after_lapse(&hold.key);
         }
         if sent == Released::Released {
             self.release_landed(hold, written);
         }
-        // Read back: this release, landed with its answer lost (#718), or
-        // another hold's record now, and this one's long name goes (#702);
-        // with no answer, pending, read again in the background.
+        // Read back by the conflict's own read (#724): this release,
+        // landed with its answer lost (#718), or another hold's record
+        // now, and this one's long name goes (#702); an unreadable record,
+        // pending, read again in the background.
         if sent == Released::Superseded {
-            return match self.superseded_release(hold, self.release_attempt()).await {
+            return match self.superseded_release(hold, answer.read_back) {
                 ReadBack::Landed => {
                     if invalid {
                         self.released_after_lapse(&hold.key);
@@ -1764,7 +1763,8 @@ impl Cluster {
     }
 
     /// A release of `hold` came back `Superseded`: the record no longer
-    /// is the version the hold knew. It is read back (within `bound`).
+    /// is the version the hold knew. It is judged on the read the release
+    /// made after its conflict (`read`, #724: no second read is sent).
     /// Naming nobody at the hold's generation, it is this release, landed
     /// with its answer lost: a try cut off at its bound that landed, then
     /// a try sent again that conflicted with it (ADR 0054, amendment 24;
@@ -1781,25 +1781,28 @@ impl Cluster {
     /// idle pass's continuation armed for the hold is queued; only the
     /// frozen head's local entry stays ([`Self::landed`]). Any other
     /// record, a mark or none is superseded, as before: the hold's kept
-    /// name goes (#702), and a continuation armed for it is cleared. No
-    /// answer does nothing: the caller keeps the release pending, read
-    /// again.
-    async fn superseded_release(&self, hold: &Hold, bound: Duration) -> ReadBack {
-        let read =
-            tokio::time::timeout(bound, self.owners.released_at(&hold.key, hold.generation)).await;
+    /// name goes (#702), and a continuation armed for it is cleared. An
+    /// unreadable record (or no read) does nothing: the caller keeps the
+    /// release pending, read again.
+    fn superseded_release(
+        &self,
+        hold: &Hold,
+        read: Option<wasmkeep_cluster::node_lease::ReadBack>,
+    ) -> ReadBack {
+        use wasmkeep_cluster::node_lease::ReadBack as Read;
         match read {
-            Ok(Ok(Some(version))) => {
+            Some(Read::ReleasedAt(version)) => {
                 self.read_back_done(&hold.key);
                 tracing::info!(key = %crate::logging::text(&hold.key), generation = hold.generation, "a release came back superseded, and the record read back shows it landed with its answer lost: handled as released");
                 self.landed(hold, Some(version), true);
                 ReadBack::Landed
             }
-            Ok(Ok(None)) => {
+            Some(Read::Other) => {
                 self.read_back_done(&hold.key);
                 self.release_superseded(hold);
                 ReadBack::Superseded
             }
-            Ok(Err(_)) | Err(_) => ReadBack::Unread,
+            Some(Read::Unreadable) | None => ReadBack::Unread,
         }
     }
 
@@ -2166,12 +2169,13 @@ impl Cluster {
                     // superseded one is read back first (#718).
                     PendingEntry::Release(hold) => {
                         self.after_rewrite(&hold).await;
-                        let (sent, written) = tokio::time::timeout(
+                        let answer = tokio::time::timeout(
                             self.lease_attempt,
-                            self.owners.release_written(&hold),
+                            self.owners.release_answer(&hold),
                         )
                         .await
-                        .unwrap_or((Released::Pending, None));
+                        .unwrap_or(ReleaseAnswer::PENDING);
+                        let (sent, written) = (answer.released, answer.written);
                         match sent {
                             Released::Released => {
                                 self.release_landed(&hold, written);
@@ -2184,11 +2188,11 @@ impl Cluster {
                             // version read; otherwise a continuation an
                             // idle pass armed for it is cleared (ADR 0042,
                             // ADR 0054 amendment 24).
-                            // A read back with no answer keeps the release
-                            // pending, read again on the next passes, up to
-                            // READ_BACK_TRIES in a row.
+                            // A record read back unreadable keeps the
+                            // release pending, read again on the next
+                            // passes, up to READ_BACK_TRIES in a row.
                             Released::Superseded => {
-                                match self.superseded_release(&hold, self.lease_attempt).await {
+                                match self.superseded_release(&hold, answer.read_back) {
                                     ReadBack::Landed | ReadBack::Superseded => Retried::Ended,
                                     ReadBack::Unread
                                         if self.read_back_unanswered(&hold.key, hold.generation)
@@ -2198,7 +2202,7 @@ impl Cluster {
                                     }
                                     ReadBack::Unread => {
                                         self.read_back_done(&hold.key);
-                                        tracing::info!(key = %crate::logging::text(&hold.key), generation = hold.generation, tries = READ_BACK_TRIES, "a release came back superseded and reading the record back got no answer: given up as superseded; its ended entry, if any, is written by idle expiry or the backfill");
+                                        tracing::info!(key = %crate::logging::text(&hold.key), generation = hold.generation, tries = READ_BACK_TRIES, "a release came back superseded and the record read back was unreadable: given up as superseded; its ended entry, if any, is written by idle expiry or the backfill");
                                         self.release_superseded(&hold);
                                         Retried::Ended
                                     }
