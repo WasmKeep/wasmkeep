@@ -5,7 +5,8 @@ on:
   # main has moved on), runs the full suite but macOS: the tests on Linux
   # x86_64 and arm64, sharded, the S3 suites, every language and the
   # PostgreSQL connector. The job "full suite" says whether a run was
-  # full; release.yml and publish.yml wait for it. The nightly schedule and
+  # full; release.yml and publish.yml wait for it (scripts/ci-gate.sh). The
+  # nightly schedule and
   # a run by hand add macOS. A pull request runs the fast jobs and the
   # Linux x86_64 tests; so does an entry of main's merge queue
   # (`merge_group`), on the commit the queue would merge: the pull request
@@ -994,10 +995,11 @@ jobs:
   # Whether this run was the full suite, judged by what ran rather than by
   # the event: every job below concluded success (a skipped one fails here).
   # release.yml and publish.yml build and publish only a commit with a
-  # "full suite" that passed, in a run on main or on the release branch.
-  # It runs on a push, nightly and by hand; skipped on a pull request and
-  # a merge queue entry, and not a required check. macOS is not in it: it runs nightly and by hand
-  # only. The shard matrices are listed beside their aggregators, which
+  # "full suite" that passed, in a run on main or on the release branch,
+  # or a version-bump commit whose parent's did (scripts/ci-gate.sh,
+  # docs/releasing.md). It runs on a push, nightly and by hand; skipped on
+  # a pull request and a merge queue entry, and not a required check.
+  # macOS is not in it: it runs nightly and by hand only. The shard matrices are listed beside their aggregators, which
   # accept a matrix skipped as a whole.
   full-suite:
     name: full suite
