@@ -7,7 +7,10 @@ on:
   # PostgreSQL connector. The job "full suite" says whether a run was
   # full; release.yml and publish.yml wait for it. The nightly schedule and
   # a run by hand add macOS. A pull request runs the fast jobs and the
-  # Linux x86_64 tests.
+  # Linux x86_64 tests; so does an entry of main's merge queue
+  # (`merge_group`), on the commit the queue would merge: the pull request
+  # on top of main and of the entries ahead of it. Every job treats a
+  # `merge_group` run as a pull request's.
   push:
     branches: [main, "release/**"]
   schedule:
@@ -19,6 +22,8 @@ on:
     # for review starts the run. `labeled`: the label `bench` starts the
     # benchmark comparison.
     types: [opened, synchronize, reopened, ready_for_review, labeled]
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -35,8 +40,11 @@ defaults:
 # hand or by the nightly schedule. A release commit (its message starts
 # with "release: ", the title of a release pull request) gets a group of
 # its own, keyed by its SHA: the next merge never cancels the run its tag
-# waits for. A pull request, scheduled or dispatched run has no head
-# commit, so its group ends in "latest".
+# waits for. A pull request, merge queue, scheduled or dispatched run has
+# no head commit, so its group ends in "latest". Each merge queue entry has
+# a branch of its own (gh-readonly-queue/main/pr-N-SHA), so one entry's
+# run never cancels another's; the queue cancels the runs of the entries
+# it drops itself.
 concurrency:
   group: "ci-${{ github.event_name }}-${{ github.ref }}-${{ startsWith(github.event.head_commit.message, 'release: ') && github.sha || 'latest' }}"
   cancel-in-progress: true
@@ -53,7 +61,7 @@ jobs:
   # connector run on a push (main, release/**), nightly and by hand; macOS
   # only nightly and by hand. Their names stay required checks: a skipped
   # job reports as passed. A release needs a "full suite" that passed on
-  # its commit.
+  # its commit. A merge queue entry runs what a pull request runs.
   #
   # Documentation, benchmark result files, the two release workflows
   # (which run on a tag or a published release) and the CodeQL workflow
@@ -121,13 +129,18 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          fetch-depth: 2 # a pull request's merge commit and its first parent, the base
+          # A pull request's merge commit and its first parent, the base. A
+          # merge queue entry is one squashed commit per entry on top of its
+          # base: deep enough for a full queue (the ruleset builds at most
+          # five entries); a base not fetched runs everything.
+          fetch-depth: ${{ github.event_name == 'merge_group' && 20 || 2 }}
           persist-credentials: false
       - id: classify
         env:
           EVENT: ${{ github.event_name }}
-          BASE: ${{ github.base_ref }}
-        run: ./scripts/ci-changes.sh "$EVENT" "$BASE" | tee -a "$GITHUB_OUTPUT"
+          BASE: ${{ github.base_ref || github.event.merge_group.base_ref }}
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: ./scripts/ci-changes.sh "$EVENT" "${BASE#refs/heads/}" "$BASE_SHA" | tee -a "$GITHUB_OUTPUT"
 
   fmt:
     name: rustfmt
@@ -206,7 +219,7 @@ jobs:
         run: python3 -I scripts/check-toolchain.py
       - name: Check every introduced commit
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
           if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
             python3 -I scripts/check-benchmark-paths.py --range "$BASE_SHA..HEAD"
@@ -303,8 +316,9 @@ jobs:
   # minutes on x86_64 and about as long on arm64.
   #
   # x86_64: six shards, on every run (a pull request too). A pull request
-  # uses the nextest `pr` profile (.config/nextest.toml): a test failing
-  # once is run again and reported as FLAKY. A push, nightly or dispatched
+  # and a merge queue entry use the nextest `pr` profile
+  # (.config/nextest.toml): a test failing once is run again and reported
+  # as FLAKY. A push, nightly or dispatched
   # run uses the default profile: no retry, and all of the cluster suite's
   # TLS copy.
   test-linux:
@@ -367,7 +381,7 @@ jobs:
         run: |
           ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests"
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
-      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6 ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
+      - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/6 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
 
   # The required check: fails unless every shard passed, or all were
   # skipped (a draft, or a pull request that changes no code). It runs when
@@ -390,12 +404,13 @@ jobs:
           esac
 
   # arm64: four shards, on a push, nightly and by hand; never on a pull
-  # request (its check reports as passed there, from the aggregator below).
+  # request or a merge queue entry (its check reports as passed there,
+  # from the aggregator below).
   test-linux-arm:
     name: test shard (ubuntu-24.04-arm, ${{ matrix.shard }}/4)
     timeout-minutes: 45
     needs: changes
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     strategy:
       fail-fast: false
       matrix:
@@ -484,7 +499,7 @@ jobs:
         run: |
           ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests"
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
-      - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/3 ${{ github.event_name == 'pull_request' && '--profile pr' || '' }}
+      - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/3 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
 
   # Not on pull requests or pushes, and not part of "full suite": macOS is
   # no release target and has no code path of its own, its runners are the
@@ -608,7 +623,7 @@ jobs:
     name: leases on an S3 API (moto)
     timeout-minutes: 45
     needs: changes
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -647,7 +662,7 @@ jobs:
     name: connect (PostgreSQL)
     timeout-minutes: 45
     needs: changes
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -718,7 +733,7 @@ jobs:
     name: every language passes the same tests
     timeout-minutes: 40
     needs: changes
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' && needs.changes.result != 'skipped' && (needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
     runs-on: ubuntu-24.04
     env:
       WASMKEEP_REQUIRE_LANGS: "1"
@@ -980,8 +995,8 @@ jobs:
   # the event: every job below concluded success (a skipped one fails here).
   # release.yml and publish.yml build and publish only a commit with a
   # "full suite" that passed, in a run on main or on the release branch.
-  # It runs on a push, nightly and by hand; skipped on a pull request, and
-  # not a required check. macOS is not in it: it runs nightly and by hand
+  # It runs on a push, nightly and by hand; skipped on a pull request and
+  # a merge queue entry, and not a required check. macOS is not in it: it runs nightly and by hand
   # only. The shard matrices are listed beside their aggregators, which
   # accept a matrix skipped as a whole.
   full-suite:
@@ -1008,7 +1023,7 @@ jobs:
       - languages
       - docs
       - examples
-    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.event_name != 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

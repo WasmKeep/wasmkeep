@@ -208,6 +208,7 @@ class Changes(Fixture):
         self.assertTrue(self.code(self.writes('docs/overview.md'), event='push'))
 
     def test_any_other_event(self):
+        # merge_group without its base commit: see MergeQueue below.
         self.assertTrue(self.code(self.writes('docs/overview.md'), event='merge_group'))
         self.assertTrue(self.answer())
         self.assertTrue(self.answer(''))
@@ -229,6 +230,62 @@ class Changes(Fixture):
         with tempfile.TemporaryDirectory() as empty:
             self.env['GIT_CEILING_DIRECTORIES'] = str(Path(empty).parent)
             self.assertEqual(self.answers('pull_request', cwd=empty), (True, True))
+
+
+class MergeQueue(Fixture):
+    """A merge queue entry (`merge_group`): one squashed commit per entry on
+    top of main, compared with main at the entry's base commit."""
+
+    def queued(self, *changes, base='main'):
+        """Both answers for the last of `changes`, each a squashed entry on
+        top of main and of the ones before it, as the queue builds them."""
+        base_sha = self.git('rev-parse', 'main').strip()
+        self.git('switch', '-q', '--detach', 'main')
+        for change in changes:
+            if change:
+                change()
+            self.commit('entry')
+        return self.answers('merge_group', base, base_sha)
+
+    def test_docs_only(self):
+        self.assertEqual(self.queued(self.writes('docs/overview.md', 'README.md')), (False, False))
+
+    def test_code(self):
+        self.assertTrue(self.queued(self.writes('crates/wasmkeep-server/src/lib.rs'))[0])
+
+    def test_an_entry_ahead_with_code_counts(self):
+        # The docs-only entry is tested on top of the code entry ahead of it.
+        self.assertTrue(self.queued(self.writes('crates/wasmkeep-server/src/lib.rs'),
+                                    self.writes('docs/overview.md'))[0])
+
+    def test_an_entry_ahead_with_a_lockfile_runs_the_advisories(self):
+        self.assertTrue(self.queued(self.writes('Cargo.lock'), self.writes('docs/overview.md'))[1])
+
+    def test_a_new_readme_beside_code_is_code(self):
+        self.assertTrue(self.queued(self.writes('examples/ts-new/README.md'))[0])
+        self.git('switch', '-q', 'main')
+        self.assertFalse(self.queued(self.writes('examples/jobs/app/README.md'))[0])
+
+    def test_an_empty_entry(self):
+        self.assertTrue(self.queued(None)[0])
+
+    def test_another_base_branch(self):
+        self.assertTrue(self.queued(self.writes('docs/overview.md'), base='release/0.16')[0])
+
+    def test_a_base_commit_that_is_missing_wrong_or_no_ancestor(self):
+        self.queued(self.writes('docs/overview.md'))
+        head = self.git('rev-parse', 'HEAD').strip()
+        for base_sha in ('', 'main', 'f' * 40, head[:12]):
+            with self.subTest(base_sha=base_sha):
+                self.assertEqual(self.answers('merge_group', 'main', base_sha), (True, True))
+        # A commit that exists but is not an ancestor of HEAD.
+        self.git('switch', '-q', '-c', 'other', 'main')
+        self.write('docs/other.md')
+        self.commit('other')
+        other = self.git('rev-parse', 'HEAD').strip()
+        self.git('switch', '-q', '--detach', head)
+        self.assertEqual(self.answers('merge_group', 'main', other), (True, True))
+        self.assertEqual(self.answers('merge_group', 'main', head), (True, True))  # empty diff
 
 
 class Advisories(Fixture):

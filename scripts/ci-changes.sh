@@ -3,24 +3,30 @@
 # "code=false", then "advisories=run" or "advisories=skip"
 # (.github/workflows/ci.yml, job "changes").
 #
-#   scripts/ci-changes.sh <event> <base branch>      in the checkout CI made
+#   scripts/ci-changes.sh <event> <base branch> [<base commit>]
+#                                                   in the checkout CI made
 #
-# code=false only for a pull request whose every changed path is on the
-# list below: documentation, benchmark result files, the two release
-# workflows and the CodeQL workflow with its configuration, which no code
-# job reads. The "docs site" and "benchmark publication paths" jobs check those
-# and always run. Everything else answers code=true: another event, a
-# pull request into another branch than main (its base may hold code main
-# never tested), a checkout that is not a pull request's merge commit, a
-# diff that fails or is empty, and any path not on the list. A README
+# code=false only for a pull request, or a merge queue entry, whose every
+# changed path is on the list below: documentation, benchmark result files,
+# the two release workflows and the CodeQL workflow with its configuration,
+# which no code job reads. The "docs site" and "benchmark publication paths"
+# jobs check those and always run. A pull request's change is its merge
+# commit against the first parent; a merge queue entry's (`merge_group`,
+# with the entry's base commit as the third argument) is HEAD against
+# that base commit, so the entries queued ahead of it count too.
+# Everything else answers code=true: another event, a pull request or entry
+# into another branch than main (its base may hold code main never
+# tested), a pull request checkout that is not a merge commit, an entry
+# whose base commit is missing or no ancestor of HEAD, a diff that fails
+# or is empty, and any path not on the list. A README
 # beside code counts only if the base already has it: a new one may sit
 # in a directory a build globs over or regenerates.
 #
 # A file read by a test or a build is code even under docs/: add it next to
 # docs/reference/api.md.
 #
-# advisories=skip only for the same kind of pull request (into main, a
-# merge commit, a diff that worked and is not empty) whose changed paths
+# advisories=skip only for the same kind of pull request or entry (into
+# main, a diff that worked and is not empty) whose changed paths
 # hold no Cargo.lock and no deny.toml, at any depth: the cargo-deny job then
 # leaves out its advisories check, which reads the advisory database and
 # the lockfiles alone. Anything else, a doubt included, answers run.
@@ -29,16 +35,34 @@ set -uo pipefail
 code=true
 advisories=run
 classify() {
-  [ "${1:-}" = pull_request ] || { echo "event '${1:-}': everything runs" >&2; return; }
-  [ "${2:-}" = main ] || { echo "base '${2:-}' is not main: everything runs" >&2; return; }
-  # A pull request is checked out as its merge into the base: the first
-  # parent is the base, the second the change.
-  git rev-parse -q --verify 'HEAD^2' >/dev/null \
-    || { echo 'HEAD is not a merge commit: everything runs' >&2; return; }
+  local from
+  case "${1:-}" in
+    pull_request)
+      [ "${2:-}" = main ] || { echo "base '${2:-}' is not main: everything runs" >&2; return; }
+      # A pull request is checked out as its merge into the base: the first
+      # parent is the base, the second the change.
+      git rev-parse -q --verify 'HEAD^2' >/dev/null \
+        || { echo 'HEAD is not a merge commit: everything runs' >&2; return; }
+      from='HEAD^1'
+      ;;
+    merge_group)
+      [ "${2:-}" = main ] || { echo "base '${2:-}' is not main: everything runs" >&2; return; }
+      # A merge queue entry is the pull request squashed on top of main and
+      # of the entries ahead of it: compared with main at the entry's base,
+      # the commit main has tested, so the entries ahead of it count too.
+      [[ ${3:-} =~ ^[0-9a-f]{40}$ ]] || { echo "base commit '${3:-}' is no commit id: everything runs" >&2; return; }
+      git rev-parse -q --verify "$3^{commit}" >/dev/null \
+        || { echo "base commit $3 is not fetched: everything runs" >&2; return; }
+      git merge-base --is-ancestor "$3" HEAD \
+        || { echo "base commit $3 is not an ancestor of HEAD: everything runs" >&2; return; }
+      from=$3
+      ;;
+    *) echo "event '${1:-}': everything runs" >&2; return ;;
+  esac
   local files f
   # --no-renames: a file moved onto the list still shows the path it left.
   # quotePath: a path git has to quote matches nothing below, so it is code.
-  files=$(git -c core.quotePath=true diff --no-renames --name-only 'HEAD^1' HEAD) \
+  files=$(git -c core.quotePath=true diff --no-renames --name-only "$from" HEAD) \
     || { echo 'git diff failed: everything runs' >&2; return; }
   [ -n "$files" ] || { echo 'no changed path: everything runs' >&2; return; }
   code=false
@@ -60,7 +84,7 @@ classify() {
       # no job here reads its workflow or its configuration.
       .github/workflows/codeql.yml|.github/codeql/*) continue ;;
       deploy/*/README.md|sdks/*/README.md|examples/*/README.md)
-        git cat-file -e "HEAD^1:$f" 2>/dev/null && continue ;;
+        git cat-file -e "$from:$f" 2>/dev/null && continue ;;
     esac
     echo "code: $f" >&2
     code=true

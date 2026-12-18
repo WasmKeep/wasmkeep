@@ -9,11 +9,17 @@
 #   cla.sh sign         record the commenter's signature, then evaluate the
 #                       pull request signed on and the other open ones the
 #                       commenter opened, authored or co-authored a commit in
+#   cla.sh queue        for a merge queue entry: evaluate the pull request
+#                       it was made for, as `check` does, and publish each
+#                       status on the entry's commit too, where the queue
+#                       reads the required checks
 #
 # Environment: GH_TOKEN, REPO (owner/name), SCRIPT_REF (the commit the
 # workflow runs from), SIGNATURES_BRANCH, SIGNATURES_PATH, CLA_PATH,
 # EXEMPT_IDS (account ids, space-separated), PHRASE, RUN_URL; for `sign`
-# also PR, NAME, USER_ID, COMMENT_ID, COMMENT_URL, CREATED_AT, REPO_ID.
+# also PR, NAME, USER_ID, COMMENT_ID, COMMENT_URL, CREATED_AT, REPO_ID; for
+# `queue` also QUEUE_REF (the entry's branch,
+# refs/heads/gh-readonly-queue/main/pr-N-HEAD) and QUEUE_SHA (its commit).
 # Event fields arrive only through these variables, never in the script's
 # text.
 #
@@ -23,6 +29,10 @@
 set -euo pipefail
 
 CONTEXT=cla/verified
+# `queue` only: the merge queue entry's commit, which gets each status the
+# pull request's head gets, and the head the entry was made from.
+MIRROR=""
+EXPECT_HEAD=""
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -85,6 +95,21 @@ post_status() { # sha state description
     return 1
   fi
   echo "$CONTEXT on ${1:0:12}: $2 ($3)"
+  if [ -n "$MIRROR" ] && [ "$MIRROR" != "$1" ]; then
+    if ! gh api -X POST "repos/$REPO/statuses/$MIRROR" --input "$work/status.json" > /dev/null; then
+      echo "::error::Could not publish $CONTEXT ($2) on the merge queue entry ${MIRROR:0:12}."
+      return 1
+    fi
+    echo "$CONTEXT on the merge queue entry ${MIRROR:0:12}: $2 ($3)"
+  fi
+}
+
+# A status on the merge queue entry's commit alone, for an entry whose pull
+# request is not the one queued, or cannot be evaluated.
+post_queue() { # state description
+  local entry=$MIRROR
+  MIRROR=""
+  post_status "$entry" "$1" "$2"
 }
 
 # An error status: the check could not finish, so the commit is neither
@@ -201,11 +226,24 @@ evaluate() { # pr
        || ! state=$(jq -er '.state | strings' "$work/pr.json") \
        || ! head=$(jq -er '.head.sha | strings' "$work/pr.json"); then
       echo "::error title=CLA not checked::#$pr could not be read."
+      if [ -n "$MIRROR" ]; then
+        post_queue error "CLA not checked: #$pr could not be read." || true
+      fi
       return 1
     fi
     if [ "$state" != open ]; then
       echo "#$pr is $state: not evaluated."
+      if [ -n "$MIRROR" ]; then
+        post_queue failure "CLA: #$pr is $state, so its merge queue entry is not checked." || true
+        return 1
+      fi
       return 0
+    fi
+    # A queue entry is made from one head, and a push takes the pull
+    # request out of the queue: another head is not the commit queued.
+    if [ -n "$EXPECT_HEAD" ] && [ "$head" != "$EXPECT_HEAD" ]; then
+      post_queue failure "CLA: #$pr's head is ${head:0:12}, not ${EXPECT_HEAD:0:12}, which this queue entry was made from." || true
+      return 1
     fi
     if ! read_store; then
       post_error "$head" "CLA not checked: the signature store is unreadable."
@@ -421,6 +459,20 @@ case "${1:-}" in
   check)
     evaluate "${2:?usage: cla.sh check PR}"
     ;;
+  queue)
+    # The entry's branch names the pull request and the head the entry was
+    # made from; a branch of any other shape fails the entry.
+    [[ ${QUEUE_SHA:-} =~ ^[0-9a-f]{40}$ ]] || { echo "::error::QUEUE_SHA is not a commit id."; exit 1; }
+    MIRROR=$QUEUE_SHA
+    if [[ ${QUEUE_REF:-} =~ ^refs/heads/gh-readonly-queue/[^/]+/pr-([0-9]+)-([0-9a-f]{40})$ ]]; then
+      EXPECT_HEAD=${BASH_REMATCH[2]}
+      evaluate "${BASH_REMATCH[1]}"
+    else
+      post_queue failure "CLA: the merge queue entry's branch names no pull request." || true
+      echo "::error title=CLA not checked::${QUEUE_REF:-(none)} is not a merge queue entry's branch."
+      exit 1
+    fi
+    ;;
   sign)
     if ! state=$(gh api "repos/$REPO/pulls/$PR" --jq '.state'); then
       echo "::error::#$PR could not be read: nothing recorded."
@@ -449,7 +501,7 @@ case "${1:-}" in
     exit "$rc"
     ;;
   *)
-    echo "usage: cla.sh check PR | cla.sh sign" >&2
+    echo "usage: cla.sh check PR | cla.sh sign | cla.sh queue" >&2
     exit 2
     ;;
 esac
