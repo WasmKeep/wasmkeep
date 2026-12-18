@@ -694,10 +694,20 @@ with its leaf's node, like any batched write; a sealed batch is applied once.
 A retried add can count twice. The Rust SDK speaks the same wire and passes the
 same vectors. `examples/ts-page-views` in the repository runs it.
 
-On TypeScript nodes a root apply fits about 150 series and a leaf about
-1,000 pending series within the default 50 ms CPU budget; past that the tree
-stops applying (nothing is lost). A node's `--cpu-budget-ms` raised to about
-1,000 drains it. A fix that guarantees progress is planned (#728).
+A node seals at most 128 series into a batch, taking its series in turn,
+and a parent applies one new batch per call, so a tree of TypeScript nodes
+keeps applying within the default 50 ms CPU budget: on QuickJS a root
+applies 128 new series in about 34 M fuel (about 4 ms on a fast machine),
+and an add costs at most about 10 M fuel with 1,500 series pending (#728).
+A child moves up to 512 series per confirmation cycle (two to four
+seconds at the defaults); with more series pending than that, each waits
+its turn for a cycle or more, and none waits for the adds to stop. On a
+TypeScript root keep a `read` to 100 or 200 names: 1,000 long names can
+pass the budget. Batches a 0.16.0 node sealed (up to 1,024 series) are
+not cut again: if a tree built with 0.16.0 has stopped applying, raise the
+nodes' `--cpu-budget-ms` to about 1,000 until it drains. Rebuild the sum
+class before the leaves: a 0.16.0 TypeScript root can stop applying under
+0.16.1 leaves. Once 0.16.1 has run, roll the classes back to 0.16.0 only.
 
 ### Room core (ADR 0040, R2)
 

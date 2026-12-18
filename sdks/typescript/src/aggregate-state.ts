@@ -5,8 +5,20 @@ import { lookup as lookupEntry, type Map, type Change } from "./directory-state"
 
 export const PREFIX = "/wasmkeep-aggregate/v1/";
 export const MAX_SERIES = 16_384;
+/** The most series a decoder accepts in one batch (the wire's bound). */
 export const BATCH_SIZE = 1024;
+/** The most series a node seals into one batch (#728): one batch is what a
+ * parent applies in one event. A 0.16.1 QuickJS root applies 128 new
+ * series in about 34 M fuel; the seal's own cost bounds it at the child. */
+export const SEAL_SIZE = 128;
 export const OUTBOX_SIZE = 4;
+/** Batches one alarm seals at most: on QuickJS a seal costs about 0.5 M
+ * fuel a series (#728). An alarm whose answers freed room in the outbox
+ * seals again at once. */
+export const SEALS_PER_ALARM = 1;
+/** Apply calls one alarm makes at most: one per batch, and one to learn
+ * what the parent holds. */
+export const MAX_CALLS = OUTBOX_SIZE + 1;
 export const MAX_LEAVES = 4096;
 export const FAN_IN = 64;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
@@ -54,8 +66,9 @@ export const directoryAddress = (c: Config, tree: string) => `${c.directoryClass
 export function nameOk(s: string, max: number): boolean {
     return s.length > 0 && s.length <= max && /^[a-z0-9_-]+$/.test(s);
 }
+const CONTROL = /[\x00-\x1f\x7f-\x9f]/;
 export function seriesOk(s: string): boolean {
-    return s.length > 0 && toBytes(s).length <= 128 && !/[\x00-\x1f\x7f-\x9f]/.test(s);
+    return s.length > 0 && toBytes(s).length <= 128 && !CONTROL.test(s);
 }
 export function amountOk(v: bigint): boolean { return v >= I64_MIN && v <= I64_MAX; }
 
@@ -79,16 +92,23 @@ export function parseIndex(s: string, min: number, max: number): number {
 
 export function number(r: Reader): bigint { const n = r.u64(); if (n === undefined)
     return invalid(); return n; }
-export function text(r: Reader): string {
-    const b = r.bytes();
-    if (b === undefined)
-        return invalid();
+let utf8: TextDecoder | undefined;
+/** Strict UTF-8, or `invalid`. One decoder for every string: building one
+ * per series cost a root's apply more than the series' arithmetic (#728). */
+function utf8Text(b: Uint8Array): string {
     try {
-        return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(b);
+        utf8 ??= new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+        return utf8.decode(b);
     }
     catch {
         return invalid();
     }
+}
+export function text(r: Reader): string {
+    const b = r.bytes();
+    if (b === undefined)
+        return invalid();
+    return utf8Text(b);
 }
 /** The end of the fields a `v1` decoder knows. The bytes after them are a
  * later version's optional fields and are ignored (ADR 0047, section 8): a
@@ -104,9 +124,22 @@ export function readTotal(r: Reader): Total {
 }
 export function putTotal(w: Writer, t: Total): void { w.u64(t.count).u64(signedBits(t.sum)); }
 
+/** UTF-16 code units in code point order (which is UTF-8 byte order): a
+ * surrogate sorts above every other unit of the basic plane. */
+const rank = (u: number): number => (u >= 0xd800 && u < 0xe000 ? u + 0x2000 : u >= 0xe000 ? u - 0x800 : u);
+/** Two strings in UTF-8 byte order, without encoding them. */
+export function compareUtf8(a: string, b: string): number {
+    const n = Math.min(a.length, b.length);
+    for (let i = 0; i < n; i++) {
+        const x = a.charCodeAt(i), y = b.charCodeAt(i);
+        if (x !== y)
+            return rank(x) - rank(y);
+    }
+    return a.length - b.length;
+}
 /** UTF-8 byte order of the keys, as Rust orders a `BTreeMap<String, _>`. */
 export function sortedKeys<V>(m: ReadonlyMap<string, V>): string[] {
-    return [...m.keys()].map(k => [k, toBytes(k)] as const).sort((a, b) => compareBytes(a[1], b[1])).map(([k]) => k);
+    return [...m.keys()].sort(compareUtf8);
 }
 const sortedSeqs = <V>(m: ReadonlyMap<bigint, V>): bigint[] => [...m.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
@@ -141,6 +174,38 @@ export function decodeStats(body: Uint8Array): Stats {
     end(r);
     return s;
 }
+/** A sender's progress, kept after the stats in the meta row's blob (a
+ * reader of 0.16.0 stops at the stats): its apply calls that failed in a
+ * row, when the parent last confirmed a batch of it (or its outbox was
+ * empty), and when it last logged that it is stalled (times in ms; 0 is
+ * never); and the last series it sealed, where the next seal starts. */
+export interface Progress {
+    failedSends: number;
+    progressAt: number;
+    warnedAt: number;
+    cursor: string;
+}
+export const newProgress = (): Progress => ({ failedSends: 0, progressAt: 0, warnedAt: 0, cursor: "" });
+export function encodeMeta(s: Stats, p: Progress): Uint8Array {
+    const w = new Writer();
+    for (const f of STAT_FIELDS)
+        w.u64(s[f]);
+    return w.u64(p.failedSends).u64(p.progressAt).u64(p.warnedAt).bytes(toBytes(p.cursor)).finish();
+}
+export function decodeMeta(body: Uint8Array): { stats: Stats; progress: Progress } {
+    const r = new Reader(body), stats = newStats();
+    for (const f of STAT_FIELDS)
+        stats[f] = number(r);
+    // Absent in a row 0.16.0 wrote.
+    const [failedSends, progressAt, warnedAt] = [r.u64(), r.u64(), r.u64()].map(v => Number(v ?? 0n));
+    const b = r.bytes();
+    let cursor = "";
+    try {
+        cursor = b === undefined ? "" : utf8Text(b);
+    }
+    catch { /* Start from the first series. */ }
+    return { stats, progress: { failedSends, progressAt, warnedAt, cursor } };
+}
 const sat = (a: bigint, b: bigint): bigint => (a + b > U64_MAX ? U64_MAX : a + b);
 
 // ------------------------------------------------------------------ state
@@ -157,9 +222,10 @@ export interface State {
     nextSeq: bigint;
     confirmWait: number;
     stats: Stats;
+    progress: Progress;
 }
 type Map_<V> = globalThis.Map<string, V>;
-export const newState = (): State => ({ pending: new globalThis.Map(), totals: new globalThis.Map(), outbox: new globalThis.Map(), children: new globalThis.Map(), nextSeq: 1n, confirmWait: 0, stats: newStats() });
+export const newState = (): State => ({ pending: new globalThis.Map(), totals: new globalThis.Map(), outbox: new globalThis.Map(), children: new globalThis.Map(), nextSeq: 1n, confirmWait: 0, stats: newStats(), progress: newProgress() });
 const copyTotals = (m: Map_<Total>): Map_<Total> => new globalThis.Map([...m].map(([k, t]) => [k, { ...t }]));
 export function cloneState(s: State): State {
     return {
@@ -170,6 +236,7 @@ export function cloneState(s: State): State {
         nextSeq: s.nextSeq,
         confirmWait: s.confirmWait,
         stats: { ...s.stats },
+        progress: { ...s.progress },
     };
 }
 
@@ -207,8 +274,12 @@ export function decodeBatch(body: Uint8Array): Map_<Total> {
     const rows: Map_<Total> = new globalThis.Map();
     let last: Uint8Array = new Uint8Array();
     for (let i = 0n; i < n; i++) {
-        const s = text(r), t = readTotal(r), bytes = toBytes(s);
-        if (!seriesOk(s) || compareBytes(bytes, last) <= 0 || t.count === 0n)
+        // The name's bytes once: decoded, checked and ordered as they came.
+        const bytes = r.bytes();
+        if (bytes === undefined)
+            invalid();
+        const s = utf8Text(bytes), t = readTotal(r);
+        if (bytes.length === 0 || bytes.length > 128 || CONTROL.test(s) || compareBytes(bytes, last) <= 0 || t.count === 0n)
             invalid();
         last = bytes;
         rows.set(s, t);
@@ -222,7 +293,16 @@ export function encodeApply(outbox: ReadonlyMap<bigint, Uint8Array>): Uint8Array
         w.u64(s).bytes(outbox.get(s)!);
     return w.finish();
 }
+/** An apply's batches by sequence, each decoded (and so checked). */
 export function decodeApply(body: Uint8Array): globalThis.Map<bigint, Uint8Array> {
+    const out = splitApply(body);
+    for (const b of out.values())
+        decodeBatch(b);
+    return out;
+}
+/** An apply's framing: its batches by sequence, in order, not decoded. A
+ * node decodes only the batches it has not applied, once each (#728). */
+export function splitApply(body: Uint8Array): globalThis.Map<bigint, Uint8Array> {
     const r = new Reader(body), n = number(r);
     if (n === 0n || n > BigInt(OUTBOX_SIZE))
         invalid();
@@ -236,8 +316,7 @@ export function decodeApply(body: Uint8Array): globalThis.Map<bigint, Uint8Array
         const b = r.bytes();
         if (b === undefined)
             invalid();
-        decodeBatch(b);
-        out.set(s, b.slice());
+        out.set(s, b);
     }
     end(r);
     return out;
@@ -345,38 +424,99 @@ export function decodeAck(body: Uint8Array): Ack {
     return a;
 }
 
-export function add(s: State, amounts: ReadonlyArray<readonly [string, bigint]>): void {
+/** Adds to `s.pending`, which need hold only the series of `amounts` (a
+ * node loads those alone, #728): `others` is how many pending series it
+ * does not hold. Atomic: on any error the state is unchanged. */
+export function add(s: State, amounts: ReadonlyArray<readonly [string, bigint]>, others = 0): void {
     if (amounts.length === 0 || amounts.length > 64 || amounts.some(([k, v]) => !seriesOk(k) || !amountOk(v)))
         invalid();
-    const next = copyTotals(s.pending), stats = { ...s.stats };
-    for (const [k, v] of amounts)
-        merge(entry(next, k), { count: 1n, sum: v }, stats);
-    if (next.size > MAX_SERIES)
+    const touched: Map_<Total> = new globalThis.Map(), stats = { ...s.stats };
+    for (const [k, v] of amounts) {
+        let t = touched.get(k);
+        if (!t) {
+            const old = s.pending.get(k);
+            t = old ? { ...old } : { count: 0n, sum: 0n };
+            touched.set(k, t);
+        }
+        merge(t, { count: 1n, sum: v }, stats);
+    }
+    let size = others + s.pending.size;
+    for (const k of touched.keys())
+        if (!s.pending.has(k))
+            size++;
+    if (size > MAX_SERIES)
         throw new AggregateError("full");
-    s.pending = next;
+    for (const [k, t] of touched)
+        s.pending.set(k, t);
     s.stats.saturations = stats.saturations;
 }
-/** Turns up to 1,024 pending series (in byte order) into the next batch. */
+/** Pending's names in the order the seals take them: from the first above
+ * the cursor (the last name sealed), in byte order, wrapping to the first.
+ * So every series is sealed in its turn, whatever its name: from the first
+ * name each time, the same names were sealed every cycle and a name late
+ * in byte order waited for the adds to stop (#728). */
+export function sealOrder(s: State): string[] {
+    const keys = sortedKeys(s.pending), c = s.progress.cursor;
+    const i = c === "" ? 0 : keys.findIndex(k => compareUtf8(k, c) > 0);
+    return i <= 0 ? keys : [...keys.slice(i), ...keys.slice(0, i)];
+}
+/** Turns up to `SEAL_SIZE` pending series, the next in `sealOrder`, into
+ * the next batch (in byte order, as the wire requires). A node loads only
+ * the series it can seal, and one more to know some are left (#728). */
 export function seal(s: State): boolean {
-    if (s.pending.size === 0 || s.outbox.size >= OUTBOX_SIZE)
-        return false;
+    return sealFrom(s, sealOrder(s), 0) > 0;
+}
+/** `seal` of `order` from `at`; how many it took. */
+function sealFrom(s: State, order: string[], at: number): number {
+    if (at >= order.length || s.outbox.size >= OUTBOX_SIZE)
+        return 0;
     if (s.nextSeq >= I64_MAX)
         throw new AggregateError("full");
-    const rows: Map_<Total> = new globalThis.Map();
-    for (const k of sortedKeys(s.pending).slice(0, BATCH_SIZE))
-        rows.set(k, s.pending.get(k)!);
-    s.outbox.set(s.nextSeq, encodeBatch(rows));
+    const next = order.slice(at, at + SEAL_SIZE), taken = [...next].sort(compareUtf8), w = new Writer().u64(taken.length);
+    s.progress.cursor = next[next.length - 1];
+    for (const k of taken) {
+        w.bytes(toBytes(k));
+        putTotal(w, s.pending.get(k)!);
+    }
+    s.outbox.set(s.nextSeq, w.finish());
     s.nextSeq += 1n;
-    for (const k of rows.keys())
+    for (const k of taken)
         s.pending.delete(k);
-    return true;
+    return taken.length;
 }
-/** A child's request. Atomic: on any error the state is unchanged. */
-export function apply(s: State, child: string, batches: ReadonlyMap<bigint, Uint8Array>, root: boolean): Ack {
-    decodeApply(encodeApply(batches));
+/** Seals up to `SEALS_PER_ALARM` batches, while the outbox has room and
+ * something is pending, under one durable point; how many batches. */
+export function sealAll(s: State): number {
+    const order = sealOrder(s);
+    let n = 0;
+    for (let at = 0, took; n < SEALS_PER_ALARM && (took = sealFrom(s, order, at)) > 0; at += took)
+        n++;
+    return n;
+}
+/** A child's batches by sequence, in order: those it holds already
+ * (`undefined`, never decoded), and the others decoded, each once. */
+export type Incoming = globalThis.Map<bigint, Map_<Total> | undefined>;
+export function incoming(s: State, child: string, batches: ReadonlyMap<bigint, Uint8Array>): Incoming {
+    const have = s.children.get(child)?.have ?? 0n, out: Incoming = new globalThis.Map();
+    for (const seq of sortedSeqs(batches))
+        out.set(seq, seq <= have ? undefined : decodeBatch(batches.get(seq)!));
+    return out;
+}
+/** A child's request. Atomic: on any error the state is unchanged. A batch
+ * the child sent before and this node applied is skipped without being
+ * decoded. */
+export function apply(s: State, child: string, batches: ReadonlyMap<bigint, Uint8Array>, root: boolean, others = 0): Ack {
+    if (batches.size === 0 || batches.size > OUTBOX_SIZE)
+        invalid();
+    return applyIncoming(s, child, incoming(s, child, batches), root, others);
+}
+/** `apply`, the batches decoded (`incoming`). On a middle, `s.pending`
+ * need hold only the series of those batches: `others` is how many
+ * pending series it does not hold. */
+export function applyIncoming(s: State, child: string, batches: Incoming, root: boolean, others = 0): Ack {
     const next = cloneState(s);
     const ack = { ...(next.children.get(child) ?? { have: 0n, durable: 0n }) };
-    for (const seq of sortedSeqs(batches)) {
+    for (const [seq, decoded] of batches) {
         if (seq <= ack.have) {
             next.stats.repeatsSkipped = sat(next.stats.repeatsSkipped, 1n);
             continue;
@@ -385,10 +525,12 @@ export function apply(s: State, child: string, batches: ReadonlyMap<bigint, Uint
             next.stats.gaps = sat(next.stats.gaps, 1n);
             next.stats.batchesMissed = sat(next.stats.batchesMissed, seq - ack.have - 1n);
         }
+        if (decoded === undefined)
+            invalid();
         const rows = root ? next.totals : next.pending;
-        for (const [k, t] of decodeBatch(batches.get(seq)!))
+        for (const [k, t] of decoded)
             merge(entry(rows, k), t, next.stats);
-        if (!root && rows.size > MAX_SERIES)
+        if (!root && others + rows.size > MAX_SERIES)
             throw new AggregateError("full");
         ack.have = seq;
         next.stats.batchesApplied = sat(next.stats.batchesApplied, 1n);
@@ -402,10 +544,64 @@ export function confirmChildren(s: State): void {
     for (const a of s.children.values())
         a.durable = a.have;
 }
-export function acknowledge(s: State, ack: Ack): void {
+/** A parent's answer: the batches at or below `durable` are deleted. When
+ * any is, the parent is confirming again, and the confirm wait starts over
+ * (under steady adds it otherwise climbed to 60 s, #728). */
+export function acknowledge(s: State, ack: Ack, now = 0): void {
+    let deleted = false;
     for (const seq of [...s.outbox.keys()])
-        if (seq <= ack.durable)
+        if (seq <= ack.durable) {
             s.outbox.delete(seq);
+            deleted = true;
+        }
+    if (deleted) {
+        s.confirmWait = 0;
+        s.progress.progressAt = now;
+    }
+}
+/** The sequences of the next apply call, or undefined for none. `held` is
+ * the `have` the parent last answered in this alarm (undefined before the
+ * first answer). The first call carries the oldest batch alone; each next
+ * one the outbox up to the first batch the parent does not hold. The
+ * batches before it are repeats the parent skips without decoding them,
+ * but a parent that lost them since (its node died and its plain commits
+ * with it) applies them again, in order, so no batch is ever skipped
+ * (#728). */
+export function nextApply(outbox: ReadonlyMap<bigint, Uint8Array>, held: bigint | undefined): bigint[] | undefined {
+    const seqs = sortedSeqs(outbox);
+    if (seqs.length === 0)
+        return undefined;
+    if (held === undefined)
+        return [seqs[0]];
+    const i = seqs.findIndex(seq => seq > held);
+    return i < 0 ? undefined : seqs.slice(0, i + 1);
+}
+/** One alarm's sends: `nextApply`'s calls, at most `MAX_CALLS`, each
+ * `deliver`ed (its answer, or undefined when the call failed). Stops at the
+ * first failure: a later batch must never reach the parent before an
+ * earlier one. The sequences of each call made, and whether one failed. */
+export function sendBatches(s: State, deliver: (batches: globalThis.Map<bigint, Uint8Array>) => Ack | undefined, now = 0): { calls: bigint[][]; failed: boolean } {
+    const calls: bigint[][] = [];
+    let held: bigint | undefined, failed = false;
+    for (let seqs = nextApply(s.outbox, held); seqs !== undefined && calls.length < MAX_CALLS; seqs = nextApply(s.outbox, held)) {
+        calls.push(seqs);
+        const ack = deliver(new globalThis.Map(seqs.map(seq => [seq, s.outbox.get(seq)!])));
+        if (ack === undefined) {
+            failed = true;
+            break;
+        }
+        acknowledge(s, ack, now);
+        // The parent holds what it was sent, or more; anything else (a
+        // parent behind its own answer) waits for the next alarm.
+        if (ack.have < seqs[seqs.length - 1])
+            break;
+        held = ack.have;
+    }
+    if (failed)
+        s.progress.failedSends = Math.min(s.progress.failedSends + 1, 1_000_000);
+    else if (calls.length > 0)
+        s.progress.failedSends = 0;
+    return { calls, failed };
 }
 export function statsOf(s: State, root: boolean): Stats {
     let unconfirmed = 0n;
@@ -441,14 +637,19 @@ export function armAt(existing: bigint | null | undefined, now: number, c: Confi
     return existing == null || existing > BigInt(at) ? at : undefined;
 }
 /** The next alarm (ms), or undefined for none. */
-export function nextAlarm(s: State, c: Config, now: number, failed: boolean, sealed: boolean): number | undefined {
+export function nextAlarm(s: State, c: Config, now: number, failed: boolean, sealed: boolean, freed = false): number | undefined {
     let delay: number;
-    if (s.stats.reached < s.stats.wanted || (sealed && s.pending.size > 0))
+    // Rows pending and room in the outbox, after a seal or an answer that
+    // made room (`freed`): seal again at once. A full outbox waits for its
+    // parent's confirmation (#728).
+    if (s.stats.reached < s.stats.wanted || ((sealed || freed) && !failed && s.pending.size > 0 && s.outbox.size < OUTBOX_SIZE))
         delay = 0;
     else if (s.pending.size > 0 || failed)
         delay = c.flushEveryMs;
     else if (s.outbox.size > 0) {
-        const wait = s.confirmWait === 0 ? Math.min(c.flushEveryMs * 2, 60_000) : s.confirmWait;
+        // The wait backs off for an outbox that does not change; a new
+        // batch starts it over, as a confirmation does (#728).
+        const wait = s.confirmWait === 0 || sealed ? Math.min(c.flushEveryMs * 2, 60_000) : s.confirmWait;
         s.confirmWait = Math.min(wait * 2, 60_000);
         return now + wait;
     }
@@ -458,6 +659,16 @@ export function nextAlarm(s: State, c: Config, now: number, failed: boolean, sea
     }
     s.confirmWait = 0;
     return now + delay;
+}
+/** Flush intervals without a confirmation after which a sender with
+ * batches waiting is stalled. */
+export const STALLED_FLUSHES = 10;
+/** Whether this sender's parent has stopped taking its batches: five sends
+ * in a row failed, or no batch was confirmed for `STALLED_FLUSHES` flush
+ * intervals while some waited (#728). */
+export function stalled(s: State, c: Config, now: number): boolean {
+    const p = s.progress;
+    return s.outbox.size > 0 && (p.failedSends >= 5 || (p.progressAt > 0 && now - p.progressAt >= STALLED_FLUSHES * c.flushEveryMs));
 }
 /** The root's next step toward `wanted` leaves: split the widest range, lowest first among equals. */
 export function split(c: Config, tree: string, map: Map): Change {

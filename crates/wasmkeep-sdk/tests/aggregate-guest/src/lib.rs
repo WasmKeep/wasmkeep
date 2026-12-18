@@ -34,6 +34,11 @@ fn bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u32).to_be_bytes());
     out.extend_from_slice(b);
 }
+/// A series name of about 110 bytes (the limit is 128): `prefix`, then
+/// `i`, then padding.
+fn long_series(prefix: &str, i: usize) -> String {
+    format!("{prefix}{i:05}{}", "x".repeat(100))
+}
 fn sealed_body() -> Vec<u8> {
     let mut b = Vec::new();
     u64bytes(&mut b, 1);
@@ -127,6 +132,42 @@ impl Actor for Guest {
                 });
                 assert_eq!(result, Err(stopped));
             }
+            return Ok(());
+        }
+        if a.class == "leaf" && a.name == "calib.0" {
+            // One apply of batches of `n` long series, the last new at
+            // `seq`, after it the `held` before it (repeats when the root
+            // has them): a root's apply by its size (the fuel tests).
+            let cmd = get("cmd")?;
+            let p: Vec<u64> = cmd.split('-').filter_map(|s| s.parse().ok()).collect();
+            let &[n, seq, held] = p.as_slice() else {
+                return Ok(());
+            };
+            let first = seq.saturating_sub(held).max(1);
+            let mut body = Vec::new();
+            u64bytes(&mut body, seq - first + 1);
+            for s in first..=seq {
+                let mut batch = Vec::new();
+                u64bytes(&mut batch, n);
+                for i in 0..n as usize {
+                    bytes(&mut batch, long_series(&format!("c{s:03}"), i).as_bytes());
+                    u64bytes(&mut batch, 1);
+                    u64bytes(&mut batch, 1);
+                }
+                u64bytes(&mut body, s);
+                bytes(&mut body, &batch);
+            }
+            let response = actors::call(
+                "sum/calib",
+                &actors::Request {
+                    method: "POST".into(),
+                    path: "/wasmkeep-aggregate/v1/apply".into(),
+                    headers: vec![],
+                    body,
+                },
+            );
+            put("result", &response.map_or(0, |r| r.status).to_string())?;
+            put("cmd", "")?;
             return Ok(());
         }
         if a.class == "leaf" && a.name == "saturation.0" {
@@ -353,6 +394,97 @@ fn drive(cmd: &str) -> Result<Option<String>, String> {
             }
             "ok".into()
         }
+        // ADR 0047, section 9's shape: `n` adds, each `total` and one of
+        // `pages` pages (which sort before `total`), through `Leaves(1)`;
+        // 25 adds an alarm.
+        "pages" => {
+            let n: usize = p[2].parse().map_err(err)?;
+            let pages: usize = p[3].parse().map_err(err)?;
+            let mut i: usize = get("progress")?.parse().unwrap_or(0);
+            let c = client(tree, 1);
+            for _ in 0..25 {
+                if i >= n {
+                    break;
+                }
+                let page = format!("page:{:04}", i % pages);
+                c.add(format!("k{i}").as_bytes(), &[("total", 1), (&page, 1)])
+                    .map_err(err)?;
+                i += 1;
+            }
+            put("progress", &i.to_string())?;
+            if i < n {
+                alarms::set_alarm(wasmkeep_sdk::now_ms());
+                return Ok(None);
+            }
+            "ok".into()
+        }
+        // `n` distinct long series, `per` to an add, through `Leaves(1)`; 25
+        // adds an alarm.
+        "spread" => {
+            let n: usize = p[2].parse().map_err(err)?;
+            let per: usize = p[3].parse().map_err(err)?;
+            let mut i: usize = get("progress")?.parse().unwrap_or(0);
+            let c = client(tree, 1);
+            for _ in 0..25 {
+                if i >= n {
+                    break;
+                }
+                let names: Vec<String> = (i..n.min(i + per)).map(|j| long_series("s", j)).collect();
+                let amounts: Vec<(&str, i64)> = names.iter().map(|s| (s.as_str(), 1)).collect();
+                c.add(format!("k{i}").as_bytes(), &amounts).map_err(err)?;
+                i = n.min(i + per);
+            }
+            put("progress", &i.to_string())?;
+            if i < n {
+                alarms::set_alarm(wasmkeep_sdk::now_ms());
+                return Ok(None);
+            }
+            "ok".into()
+        }
+        // How many of `spread`'s `n` series the root holds, then the sum of
+        // their counts.
+        "spread-check" => {
+            let n: usize = p[2].parse().map_err(err)?;
+            let names: Vec<String> = (0..n).map(|j| long_series("s", j)).collect();
+            let (mut present, mut counted) = (0u64, 0u64);
+            // A read of 100 names at a time: one of 1,024 long names costs a
+            // QuickJS root several times an apply of 64.
+            for chunk in names.chunks(100) {
+                let asked: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                for t in c.read(&asked).map_err(err)?.into_iter().flatten() {
+                    present += 1;
+                    counted += t.count;
+                }
+            }
+            format!("{present},{counted}")
+        }
+        // One apply of `n` new series at `seq`, from leaf calib.0 to the
+        // root sum/calib: its answer's status.
+        "calib" => {
+            let path = if get("progress")? == "0" {
+                put("progress", "1")?;
+                format!("/test/cmd/{}-{}-{}", p[1], p[2], p.get(3).unwrap_or(&"0"))
+            } else {
+                "/test/result".into()
+            };
+            let response = actors::call(
+                "leaf/calib.0",
+                &actors::Request {
+                    method: "POST".into(),
+                    path,
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .map_err(err)?;
+            assert_eq!(response.status, 200);
+            let body = String::from_utf8(response.body).map_err(err)?;
+            if body == "pending" || body == "queued" {
+                alarms::set_alarm(wasmkeep_sdk::now_ms() + 10);
+                return Ok(None);
+            }
+            body
+        }
         "durable" => {
             c.add_durable(b"paid", &[("paid", 250)]).map_err(err)?;
             "ok".into()
@@ -397,7 +529,7 @@ impl http::Guest for Guest {
             || (a.class == "leaf"
                 && matches!(
                     a.name.as_str(),
-                    "replay.0" | "restart.0" | "sdkseal.0" | "saturation.0"
+                    "replay.0" | "restart.0" | "sdkseal.0" | "saturation.0" | "calib.0"
                 )
                 && path.starts_with("/test/"))
         {

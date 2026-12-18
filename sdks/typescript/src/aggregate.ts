@@ -20,9 +20,9 @@ import * as directory from "./directory-client";
 import { DirectoryError } from "./directory-state";
 import { Reader, Writer, header, toBytes } from "./wire";
 import {
-    PREFIX, AggregateError, invalid, makeConfig, parseRole, parentOf, accepts, newState, cloneState, add, seal, apply, confirmChildren, acknowledge,
-    statsOf, flushPlan, nextAlarm, armAt, split, encodeApply, decodeApply, decodeAck, decodeBatch, encodeStats, decodeStats, decodeAdd, decodeSetup, decodeRead, decodeList,
-    putTotal, leafAddress, directoryAddress, type Config, type ConfigOptions, type State, type Total, type Role, type Durable,
+    PREFIX, OUTBOX_SIZE, SEAL_SIZE, SEALS_PER_ALARM, AggregateError, invalid, makeConfig, parseRole, parentOf, accepts, newState, cloneState, add, sealAll, incoming, applyIncoming, sendBatches,
+    confirmChildren, stalled, statsOf, flushPlan, nextAlarm, armAt, split, encodeApply, splitApply, decodeAck, encodeStats, encodeMeta, decodeMeta,
+    decodeAdd, decodeSetup, decodeRead, decodeList, putTotal, leafAddress, directoryAddress, type Config, type ConfigOptions, type State, type Total, type Role, type Durable,
 } from "./aggregate-state";
 export { Client, type Route, type ClientOptions, type Page } from "./aggregate-client";
 export { AggregateError, makeConfig, type Config, type ConfigOptions, type Total, type Stats, type ErrorKind } from "./aggregate-state";
@@ -69,57 +69,98 @@ export function init(): void {
     });
 }
 
-function rowTotals(r: Row[]): Map<string, Total> {
-    return new Map(r.map(row => [value(row.series, "text").val, { count: u64(row.count), sum: value(row.sum, "integer").val }]));
+/** `SELECT series,count,sum` rows, read by position. */
+function totalsOf(statement: string, params: Value[] = []): Map<string, Total> {
+    const r = sql(() => storage.query(statement, params)), out = new Map<string, Total>();
+    for (const [series, count, sum] of r.values)
+        out.set(value(series, "text").val, { count: u64(count), sum: value(sum, "integer").val });
+    return out;
 }
-/** Pending is capped by MAX_SERIES. Root totals are unbounded: fetched by key or by a SQL-limited page, never by this loader. */
-function load(): State {
+/** What an event reads of its node's state; the meta row always. Each
+ * event loads only what it uses (#728): an add the series it adds, a seal
+ * the series it can seal. Root totals are unbounded: fetched by key or by
+ * a SQL-limited page only. */
+interface Parts {
+    /** The pending series of these names, or the first in byte order up
+     * to what a seal can take (and one more, to know some are left). */
+    pending?: string[] | "seal";
+    outbox?: boolean;
+    children?: boolean;
+}
+function load(parts: Parts): State {
     const s = newState();
-    s.pending = rowTotals(rows("SELECT series,count,sum FROM wasmkeep_aggregate_pending"));
-    for (const row of rows("SELECT seq,body FROM wasmkeep_aggregate_outbox ORDER BY seq"))
-        s.outbox.set(u64(row.seq), value(row.body, "blob").val);
-    for (const row of rows("SELECT child,have,durable FROM wasmkeep_aggregate_children"))
-        s.children.set(value(row.child, "text").val, { have: u64(row.have), durable: u64(row.durable) });
     const [meta] = rows("SELECT next_seq,confirm_wait,stats FROM wasmkeep_aggregate_meta WHERE id=1");
     if (meta) {
         s.nextSeq = u64(meta.next_seq);
         s.confirmWait = Number(u64(meta.confirm_wait));
-        s.stats = decodeStats(value(meta.stats, "blob").val);
+        ({ stats: s.stats, progress: s.progress } = decodeMeta(value(meta.stats, "blob").val));
     }
+    if (parts.outbox)
+        for (const row of rows("SELECT seq,body FROM wasmkeep_aggregate_outbox ORDER BY seq"))
+            s.outbox.set(u64(row.seq), value(row.body, "blob").val);
+    if (parts.children)
+        for (const row of rows("SELECT child,have,durable FROM wasmkeep_aggregate_children"))
+            s.children.set(value(row.child, "text").val, { have: u64(row.have), durable: u64(row.durable) });
+    if (parts.pending === "seal") {
+        // The next names after the cursor, wrapping to the first (`sealOrder`).
+        const want = Math.max(Math.min(OUTBOX_SIZE - s.outbox.size, SEALS_PER_ALARM), 0) * SEAL_SIZE + 1, cursor = string(s.progress.cursor);
+        s.pending = totalsOf("SELECT series,count,sum FROM wasmkeep_aggregate_pending WHERE series>?1 ORDER BY series LIMIT ?2", [cursor, integer(BigInt(want))]);
+        if (s.pending.size < want)
+            for (const [k, t] of totalsOf("SELECT series,count,sum FROM wasmkeep_aggregate_pending WHERE series<=?1 ORDER BY series LIMIT ?2", [cursor, integer(BigInt(want - s.pending.size))]))
+                s.pending.set(k, t);
+    }
+    else if (parts.pending)
+        s.pending = keyed("pending", parts.pending);
     return s;
 }
-function loadTotals(names: string[]): Map<string, Total> {
+/** The rows of `table` (`pending` or `totals`) of these names. */
+function keyed(table: string, names: string[]): Map<string, Total> {
     const totals = new Map<string, Total>();
     // Bound both the result size and the number of SQL bind parameters.
     for (let i = 0; i < names.length; i += 64) {
         const chunk = names.slice(i, i + 64);
-        for (const [k, t] of rowTotals(rows(`SELECT series,count,sum FROM wasmkeep_aggregate_totals WHERE series IN (${chunk.map(() => "?").join(",")})`, chunk.map(string))))
+        for (const [k, t] of totalsOf(`SELECT series,count,sum FROM wasmkeep_aggregate_${table} WHERE series IN (${chunk.map(() => "?").join(",")})`, chunk.map(string)))
             totals.set(k, t);
     }
     return totals;
 }
+const loadTotals = (names: string[]) => keyed("totals", names);
+/** How many pending series this node holds that `held` does not. */
+function others(held: Map<string, Total>): number {
+    return Number(u64(rows("SELECT COUNT(*) AS n FROM wasmkeep_aggregate_pending")[0]?.n)) - held.size;
+}
 // Counts use all 64 bits of SQLite's integer, read back as unsigned.
 // Arithmetic happens in the pure state, never in SQLite.
 function saveRows(table: string, before: Map<string, Total>, after: Map<string, Total>): void {
-    for (const k of before.keys())
-        if (!after.has(k))
-            storage.exec(`DELETE FROM wasmkeep_aggregate_${table} WHERE series=?1`, [string(k)]);
+    const gone = [...before.keys()].filter(k => !after.has(k));
+    for (let i = 0; i < gone.length; i += 64) {
+        const chunk = gone.slice(i, i + 64);
+        storage.exec(`DELETE FROM wasmkeep_aggregate_${table} WHERE series IN (${chunk.map(() => "?").join(",")})`, chunk.map(string));
+    }
+    const changed: [string, Total][] = [];
     for (const [k, t] of after) {
         const old = before.get(k);
-        if (old && old.count === t.count && old.sum === t.sum)
-            continue;
-        storage.exec(`INSERT INTO wasmkeep_aggregate_${table} (series,count,sum) VALUES (?1,?2,?3) ON CONFLICT(series) DO UPDATE SET count=excluded.count,sum=excluded.sum`, [string(k), asI64(t.count), integer(t.sum)]);
+        if (!old || old.count !== t.count || old.sum !== t.sum)
+            changed.push([k, t]);
+    }
+    // One statement for up to 64 rows: a host call per series cost a root's
+    // apply more than its arithmetic (#728).
+    for (let i = 0; i < changed.length; i += 64) {
+        const chunk = changed.slice(i, i + 64), params: Value[] = [];
+        for (const [k, t] of chunk)
+            params.push(string(k), asI64(t.count), integer(t.sum));
+        storage.exec(`INSERT INTO wasmkeep_aggregate_${table} (series,count,sum) VALUES ${chunk.map(() => "(?,?,?)").join(",")} ON CONFLICT(series) DO UPDATE SET count=excluded.count,sum=excluded.sum`, params);
     }
 }
-const same = (a: Uint8Array | undefined, b: Uint8Array) => a !== undefined && a.length === b.length && a.every((x, i) => x === b[i]);
 function save(before: State, after: State): void {
     saveRows("pending", before.pending, after.pending);
     saveRows("totals", before.totals, after.totals);
     for (const seq of before.outbox.keys())
         if (!after.outbox.has(seq))
             storage.exec("DELETE FROM wasmkeep_aggregate_outbox WHERE seq=?1", [asI64(seq)]);
+    // A sealed batch never changes: a row is written once, when it appears.
     for (const [seq, body] of after.outbox)
-        if (!same(before.outbox.get(seq), body))
+        if (!before.outbox.has(seq))
             storage.exec("INSERT INTO wasmkeep_aggregate_outbox (seq,body) VALUES (?1,?2)", [asI64(seq), blob(body)]);
     for (const [child, ack] of after.children) {
         const old = before.children.get(child);
@@ -127,7 +168,7 @@ function save(before: State, after: State): void {
             continue;
         storage.exec("INSERT INTO wasmkeep_aggregate_children (child,have,durable) VALUES (?1,?2,?3) ON CONFLICT(child) DO UPDATE SET have=excluded.have,durable=excluded.durable", [string(child), asI64(ack.have), asI64(ack.durable)]);
     }
-    storage.exec("INSERT INTO wasmkeep_aggregate_meta (id,next_seq,confirm_wait,stats) VALUES (1,?1,?2,?3) ON CONFLICT(id) DO UPDATE SET next_seq=excluded.next_seq,confirm_wait=excluded.confirm_wait,stats=excluded.stats", [asI64(after.nextSeq), integer(BigInt(after.confirmWait)), blob(encodeStats(after.stats))]);
+    storage.exec("INSERT INTO wasmkeep_aggregate_meta (id,next_seq,confirm_wait,stats) VALUES (1,?1,?2,?3) ON CONFLICT(id) DO UPDATE SET next_seq=excluded.next_seq,confirm_wait=excluded.confirm_wait,stats=excluded.stats", [asI64(after.nextSeq), integer(BigInt(after.confirmWait)), blob(encodeMeta(after.stats, after.progress))]);
 }
 function persist(before: State, after: State, durable: boolean): void {
     sql(() => {
@@ -157,30 +198,43 @@ function arm(c: Config): void {
 function serve(c: Config, role: Role, tree: string, tenant: string, caller: string, op: string, body: Uint8Array): { status: number; body: Uint8Array } {
     if (op === "apply" && !accepts(c, tree, role, tenant, caller))
         throw new AggregateError("forbidden");
-    const before = load(), s = cloneState(before);
     switch (true) {
         case (op === "add" || op === "add-durable") && role.kind === "leaf": {
-            add(s, decodeAdd(body));
+            // Only the series this add touches (#728), as a root reads its totals.
+            const amounts = decodeAdd(body), before = load({ pending: [...new Set(amounts.map(([k]) => k))] }), s = cloneState(before);
+            const fresh = amounts.some(([k]) => !before.pending.has(k));
+            add(s, amounts, fresh ? others(before.pending) : 0);
             arm(c);
             persist(before, s, op === "add-durable");
             return { status: 204, body: new Uint8Array() };
         }
         case op === "apply" && role.kind !== "leaf": {
-            const batches = decodeApply(body);
-            if (role.kind === "root") {
-                const have = s.children.get(caller)?.have ?? 0n, names = new Set<string>();
-                for (const [seq, b] of batches)
-                    if (seq > have)
-                        for (const k of decodeBatch(b).keys())
-                            names.add(k);
+            const batches = splitApply(body), before = load({ children: true });
+            // Each batch this node has not applied is decoded once; the others not at all.
+            const decoded = incoming(before, caller, batches), names = new Set<string>();
+            for (const rows of decoded.values())
+                for (const k of rows?.keys() ?? [])
+                    names.add(k);
+            let rest = 0;
+            if (role.kind === "root")
                 before.totals = loadTotals([...names]);
-                s.totals = new Map([...before.totals].map(([k, t]) => [k, { ...t }]));
+            else {
+                before.pending = keyed("pending", [...names]);
+                rest = names.size > 0 ? others(before.pending) : 0;
             }
-            const ack = apply(s, caller, batches, role.kind === "root");
+            const s = cloneState(before);
+            const ack = applyIncoming(s, caller, decoded, role.kind === "root", rest);
             arm(c);
             persist(before, s, false);
             return { status: 200, body: new Writer().u64(ack.have).u64(ack.durable).finish() };
         }
+        default:
+            return serveRoot(role, op, body);
+    }
+}
+function serveRoot(role: Role, op: string, body: Uint8Array): { status: number; body: Uint8Array } {
+    const before = load({ children: op === "stats" }), s = cloneState(before);
+    switch (true) {
         case op === "setup" && role.kind === "root": {
             const n = decodeSetup(body);
             if (n < 1n || n > 4096n)
@@ -210,7 +264,7 @@ function serve(c: Config, role: Role, tree: string, tenant: string, caller: stri
         case op === "list" && role.kind === "root": {
             const [prefix, after, n] = decodeList(body);
             // BINARY order matches byte order; substr treats %, _ and non-ASCII prefixes literally, unlike LIKE.
-            const found = rowTotals(rows("SELECT series,count,sum FROM wasmkeep_aggregate_totals WHERE series>=?1 AND series>?2 AND substr(series,1,length(?1))=?1 ORDER BY series LIMIT ?3", [string(prefix), string(after), integer(n + 1n)]));
+            const found = totalsOf("SELECT series,count,sum FROM wasmkeep_aggregate_totals WHERE series>=?1 AND series>?2 AND substr(series,1,length(?1))=?1 ORDER BY series LIMIT ?3", [string(prefix), string(after), integer(n + 1n)]);
             const page = [...found].slice(0, Number(n)), w = new Writer().u64(found.size > Number(n) ? 1 : 0).u64(page.length);
             for (const [name, t] of page) {
                 w.bytes(toBytes(name));
@@ -278,6 +332,32 @@ function shape(c: Config, tree: string, s: State): void {
     }
 }
 
+/** Sends the outbox to `parent` one new batch per apply call, oldest
+ * first (`nextApply`), so one apply costs the parent one batch at most
+ * (#728). Stops at the first call that fails: a later batch must never
+ * reach the parent before an earlier one. Whether a call failed. */
+function send(parent: string, s: State): boolean {
+    return sendBatches(s, batches => {
+        try {
+            const result = call(parent, "POST", PREFIX + "apply", [], encodeApply(batches));
+            return "reply" in result && result.reply.status === 200 ? decodeAck(result.reply.body) : undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }, Date.now()).failed;
+}
+/** Logs, at most once a minute, that `parent` has stopped taking this
+ * node's batches (`stalled`). Nothing is lost meanwhile: the batches stay
+ * in the outbox and the adds in pending. */
+function warnIfStalled(c: Config, parent: string, s: State, now: number): void {
+    if (!stalled(s, c, now) || now - s.progress.warnedAt < 60_000)
+        return;
+    s.progress.warnedAt = now;
+    const since = s.progress.progressAt > 0 ? `${Math.round((now - s.progress.progressAt) / 1000)} s` : "a while";
+    console.error(`aggregate: ${parent} has confirmed no batch of this node for ${since} (${s.outbox.size} waiting, ${s.progress.failedSends} sends failed in a row); a parent over its CPU budget shows in wasmkeep_cpu_budget_exceeded_total`);
+}
+
 /** Establishes durability before any upward send. A timed-out durable point
  * retries in 50 ms; other storage errors propagate to the host's alarm retry.
  * `afterDurable` is for tests: it runs right after a successful durable
@@ -286,9 +366,14 @@ export function alarm(c: Config, afterDurable?: () => void): void {
     const a = wkActors.selfAddress();
     const { tree, role } = parseRole(c, a.class, a.name);
     const parent = parentOf(c, tree, role);
-    const before = load(), s = cloneState(before);
+    const before = load({ pending: "seal", outbox: true, children: true }), s = cloneState(before);
     let plan = flushPlan(s, parent !== undefined, "ready", Date.now());
-    const sealed = plan.seal ? seal(s) : false;
+    if ((plan.seal && s.outbox.size === 0) || (s.outbox.size > 0 && s.progress.progressAt === 0))
+        // The wait for a confirmation starts with the first batch, or now
+        // for batches a 0.16.0 node left (it kept no time).
+        s.progress.progressAt = Date.now();
+    // One batch of at most 128 series under one durable point (#728).
+    const sealed = plan.seal ? sealAll(s) > 0 : false;
     let failure: unknown, outcome: Durable = "ready";
     try {
         if (sealed)
@@ -322,19 +407,12 @@ export function alarm(c: Config, afterDurable?: () => void): void {
             failed = true;
         }
     }
-    if (plan.send && parent !== undefined) {
-        try {
-            const result = call(parent, "POST", PREFIX + "apply", [], encodeApply(s.outbox));
-            if ("reply" in result && result.reply.status === 200)
-                acknowledge(s, decodeAck(result.reply.body));
-            else
-                failed = true;
-        }
-        catch {
-            failed = true;
-        }
-    }
-    const at = nextAlarm(s, c, Date.now(), failed, sealed);
+    const waiting = s.outbox.size;
+    if (plan.send && parent !== undefined)
+        failed = send(parent, s) || failed;
+    if (parent !== undefined)
+        warnIfStalled(c, parent, s, Date.now());
+    const at = nextAlarm(s, c, Date.now(), failed, sealed, s.outbox.size < waiting);
     if (at !== undefined)
         alarms.setAlarm(BigInt(at));
     persist(beforeSend, s, false);

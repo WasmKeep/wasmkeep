@@ -104,6 +104,20 @@ The text under a version's heading is its GitHub release text
   bucket root, and hashed long names are kept. New metrics:
   `wasmkeep_local_reclaimed_total`, `wasmkeep_local_reclaimed_bytes_total`.
   ADR 0054, amendment 25.
+- **Aggregation trees always make progress** (#728). A node seals at most
+  128 series into a batch, taking its series in turn, and sends one new
+  batch per apply call, oldest first, so a root applies one capped batch
+  per event: on TypeScript (QuickJS) 128 new series cost about 34 M fuel,
+  against 368 M in 0.16.0. An add reads and writes only its own series,
+  so a leaf with thousands of series pending stays within its budget. The
+  confirm wait starts over when a batch is confirmed or sealed: the last
+  batch after the adds stop is confirmed in about 4 s, not up to 60 s. A
+  child logs when its parent has stopped confirming its batches. The wire
+  does not change. Rebuild the sum class before the leaves (a 0.16.0
+  TypeScript root can stop under 0.16.1 leaves); batches a 0.16.0 leaf
+  sealed are not cut again (a stuck tree drains with `--cpu-budget-ms`
+  raised). Once 0.16.1 has run, leaf and sum classes roll back to 0.16.0
+  only.
 
 ## 0.16.0 (2026-12-18)
 

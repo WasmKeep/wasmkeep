@@ -51,6 +51,103 @@ fn batch_vectors() {
         assert_eq!(s.stats.saturations, p[3].parse::<u64>().unwrap());
         assert_eq!(encode_batch(&decode_batch(body).unwrap()), *body);
     }
+    // The cut is the sender's: a decoder still takes the 1,024 series a
+    // 0.16.0 node seals, and no more.
+    let rows = |n: usize| -> BTreeMap<String, Total> {
+        (0..n)
+            .map(|i| (format!("s{i:04}"), Total { count: 1, sum: 1 }))
+            .collect()
+    };
+    assert_eq!(SEAL_SIZE, 128);
+    // A seal starts after the last name sealed, wraps to the first, and
+    // writes its batch in byte order.
+    let mut wrap = State {
+        pending: rows(130),
+        ..State::default()
+    };
+    wrap.progress.cursor = "s0128".into();
+    wrap.seal().unwrap();
+    let mut want: Vec<String> = rows(127).into_keys().collect();
+    want.push("s0129".into());
+    assert_eq!(
+        decode_batch(&wrap.outbox[&1])
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>(),
+        want
+    );
+    assert_eq!(wrap.progress.cursor, "s0126");
+    assert_eq!(
+        wrap.pending.keys().cloned().collect::<Vec<_>>(),
+        ["s0127", "s0128"]
+    );
+    wrap.seal().unwrap();
+    assert_eq!(
+        decode_batch(&wrap.outbox[&2])
+            .unwrap()
+            .into_keys()
+            .collect::<Vec<_>>(),
+        ["s0127", "s0128"]
+    );
+    assert_eq!(
+        decode_batch(&encode_batch(&rows(BATCH_SIZE)))
+            .unwrap()
+            .len(),
+        BATCH_SIZE
+    );
+    assert!(decode_batch(&encode_batch(&rows(BATCH_SIZE + 1))).is_err());
+}
+#[test]
+fn send_vectors() {
+    let mut n = 0;
+    for line in lines(include_str!("send-vectors.txt")) {
+        n += 1;
+        let p: Vec<_> = line.split('|').collect();
+        let parent_ack = nums(p[1]);
+        let fails: usize = p[2].parse().unwrap();
+        let mut s = State::default();
+        for seq in nums(p[0]) {
+            s.outbox.insert(seq, batch(1));
+        }
+        let mut parent = State::default();
+        parent.children.insert(
+            "child".into(),
+            Ack {
+                have: parent_ack[0],
+                durable: parent_ack[1],
+            },
+        );
+        let mut call = 0;
+        let (calls, failed) = s.send_batches(
+            |batches| {
+                call += 1;
+                (call != fails).then(|| parent.apply("child", batches, true).unwrap())
+            },
+            0,
+        );
+        assert_eq!(failed, fails > 0, "{line}");
+        let render = |v: Vec<String>, sep: &str| {
+            if v.is_empty() {
+                "-".into()
+            } else {
+                v.join(sep)
+            }
+        };
+        let calls = calls
+            .iter()
+            .map(|c| c.iter().map(u64::to_string).collect::<Vec<_>>().join(","))
+            .collect();
+        assert_eq!(render(calls, ";"), p[3], "{line}");
+        let left = s.outbox.keys().map(u64::to_string).collect();
+        assert_eq!(render(left, ","), p[4], "{line}");
+        assert_eq!(
+            parent.children["child"].have,
+            p[5].parse::<u64>().unwrap(),
+            "{line}"
+        );
+        assert_eq!(parent.stats.gaps, 0, "{line}");
+    }
+    assert_eq!(n, 8);
 }
 #[test]
 fn apply_vectors() {
@@ -125,8 +222,9 @@ fn flush_vectors() {
         // COMMIT and replication are independent: exec-durable may commit
         // locally and then report uploading (or lose the durability response).
         let durable_snapshot = s.clone();
+        let mut sealed = 0;
         if plan.seal && p[4] == "1" {
-            s.seal().unwrap();
+            sealed = s.seal_all().unwrap() as u64;
         }
         let committed = s.clone();
         let mut deleted = 0;
@@ -134,18 +232,35 @@ fn flush_vectors() {
             s.confirm_children();
             if plan.send && p[2] != "failed" {
                 let old = s.outbox.len();
-                s.acknowledge(Ack {
-                    have: a[1] + 1,
-                    durable: p[2].parse().unwrap(),
-                });
+                s.acknowledge(
+                    Ack {
+                        have: a[1] + 1,
+                        durable: p[2].parse().unwrap(),
+                    },
+                    1000,
+                );
                 deleted = (old - s.outbox.len()) as u64;
             }
-            next_alarm(&mut s, &Config::new(), 1000, p[2] == "failed", plan.seal)
+            next_alarm(
+                &mut s,
+                &Config::new(),
+                1000,
+                p[2] == "failed",
+                plan.seal,
+                deleted > 0,
+            )
         } else {
             plan.retry
         };
         if outcome != Durable::Ready && p[4] == "1" && plan.seal {
-            assert_eq!(s.next_seq, a[1] + 2, "committed seal: {line}");
+            assert_eq!(s.next_seq, a[1] + 1 + sealed, "committed seal: {line}");
+            assert_eq!(
+                sealed,
+                a[0].div_ceil(SEAL_SIZE as u64)
+                    .min(OUTBOX_SIZE as u64 - a[1])
+                    .min(SEALS_PER_ALARM as u64),
+                "{line}"
+            );
             assert!(
                 s.outbox.contains_key(&(a[1] + 1)),
                 "committed bytes: {line}"
@@ -156,7 +271,7 @@ fn flush_vectors() {
             let retry = flush_plan(&s, parent, Durable::Uploading, 1050);
             assert!(!retry.send);
             if retry.seal {
-                s.seal().unwrap();
+                s.seal_all().unwrap();
             }
             for (seq, body) in &committed.outbox {
                 assert_eq!(s.outbox.get(seq), Some(body));
@@ -166,7 +281,7 @@ fn flush_vectors() {
             }
             // Losing the locally committed seal is safe: nothing was sent.
             let mut restored = durable_snapshot.clone();
-            restored.seal().unwrap();
+            restored.seal_all().unwrap();
             assert_eq!(restored.outbox, committed.outbox);
             assert_eq!(restored.next_seq, committed.next_seq);
             let ready = flush_plan(&restored, parent, Durable::Ready, 1100);
@@ -281,6 +396,110 @@ fn bounds_and_atomic_refusals() {
     assert_eq!(root.children["child"].durable, 0);
     root.confirm_children();
     assert_eq!(root.children["child"].durable, 1);
+    // A node loads only the series an add or an apply touches: `others`
+    // counts the rest, and the bound stays exact.
+    let mut part = State::default();
+    assert_eq!(
+        part.add_with(&[("new".into(), 1)], MAX_SERIES),
+        Err(Error::Full)
+    );
+    assert_eq!(part, State::default());
+    part.add_with(&[("new".into(), 1), ("new".into(), 2)], MAX_SERIES - 1)
+        .unwrap();
+    part.add_with(&[("new".into(), 1)], MAX_SERIES - 1).unwrap();
+    assert_eq!(part.pending["new"], Total { count: 3, sum: 4 });
+    assert_eq!(
+        State::default().apply_with("child", &batches, false, MAX_SERIES),
+        Err(Error::Full)
+    );
+    State::default()
+        .apply_with("child", &batches, false, MAX_SERIES - 1)
+        .unwrap();
+    // A batch the node holds is skipped without being decoded; one it does
+    // not is decoded, and refused if malformed.
+    let mut held = State::default();
+    held.apply("child", &batches, true).unwrap();
+    held.apply(
+        "child",
+        &BTreeMap::from([(1, vec![1]), (2, batch(1))]),
+        true,
+    )
+    .unwrap();
+    assert_eq!(held.totals["total"].count, 2);
+    assert!(
+        held.apply("child", &BTreeMap::from([(3, vec![1])]), true)
+            .is_err()
+    );
+}
+#[test]
+fn a_parent_that_loses_applies_between_two_calls_gets_them_again() {
+    // One alarm, three batches: after the first call the parent's node
+    // dies and comes back at its durable state (nothing of this child).
+    // The next call carries the first batch again, so the parent applies
+    // both in order: no gap, nothing skipped, nothing twice.
+    let mut child = State::default();
+    for seq in 1..=3 {
+        child.outbox.insert(seq, batch(1));
+    }
+    let durable = State::default();
+    let mut parent = durable.clone();
+    let mut call = 0;
+    let (calls, failed) = child.send_batches(
+        |batches| {
+            call += 1;
+            if call == 2 {
+                parent = durable.clone();
+            }
+            Some(parent.apply("child", batches, true).unwrap())
+        },
+        0,
+    );
+    assert!(!failed);
+    assert_eq!(calls, vec![vec![1], vec![1, 2], vec![1, 2, 3]]);
+    assert_eq!(parent.totals["total"].count, 3);
+    assert_eq!(parent.stats.gaps, 0);
+}
+#[test]
+fn a_sender_is_stalled_after_five_failed_sends_or_ten_flushes() {
+    let c = Config::new();
+    let mut s = State::default();
+    assert!(!s.stalled(&c, 1_000_000));
+    s.outbox.insert(1, batch(1));
+    s.progress.progress_at = 1_000_000;
+    assert!(!s.stalled(&c, 1_000_000 + 19_999));
+    assert!(s.stalled(&c, 1_000_000 + 20_000));
+    for _ in 0..5 {
+        assert!(!s.stalled(&c, 1_000_001));
+        s.send_batches(|_| None, 0);
+    }
+    assert!(s.stalled(&c, 1_000_001));
+    s.send_batches(
+        |_| {
+            Some(Ack {
+                have: 1,
+                durable: 0,
+            })
+        },
+        0,
+    );
+    assert_eq!(s.progress.failed_sends, 0);
+    // The progress rides after the stats in the meta row; a row 0.16.0
+    // wrote (the stats alone) reads as no progress yet.
+    let p = Progress {
+        failed_sends: 3,
+        progress_at: 1234,
+        warned_at: 5678,
+        cursor: "page:\u{e9}".into(),
+    };
+    assert_eq!(
+        decode_meta(&encode_meta(&s.stats, &p)).unwrap(),
+        (s.stats.clone(), p.clone())
+    );
+    assert_eq!(
+        decode_meta(&s.stats.encode()).unwrap(),
+        (s.stats.clone(), Progress::default())
+    );
+    assert_eq!(Stats::decode(&encode_meta(&s.stats, &p)).unwrap(), s.stats);
 }
 #[test]
 fn roles_reject_strangers_and_noncanonical_names() {
@@ -338,20 +557,47 @@ fn confirm_backoff_and_failed_send() {
     let mut s = State::default();
     s.outbox.insert(1, batch(1));
     for wait in [4000, 8000, 16000, 32000, 60000, 60000] {
-        assert_eq!(next_alarm(&mut s, &c, 10, false, false), Some(10 + wait));
+        assert_eq!(
+            next_alarm(&mut s, &c, 10, false, false, false),
+            Some(10 + wait)
+        );
     }
-    assert_eq!(next_alarm(&mut s, &c, 10, true, false), Some(2010));
+    assert_eq!(next_alarm(&mut s, &c, 10, true, false, false), Some(2010));
     assert_eq!(s.confirm_wait, 0);
-    s.acknowledge(Ack {
-        have: 1,
-        durable: 0,
-    });
+    let ack = |have, durable| Ack { have, durable };
+    s.acknowledge(ack(1, 0), 10);
     assert_eq!(s.outbox.len(), 1);
-    s.acknowledge(Ack {
-        have: 1,
-        durable: 1,
-    });
-    assert_eq!(next_alarm(&mut s, &c, 10, false, false), None);
+    s.acknowledge(ack(1, 1), 10);
+    assert_eq!(next_alarm(&mut s, &c, 10, false, false, false), None);
+    // An answer that confirms a batch starts the wait over, and so does a
+    // new batch (#728): under steady adds the outbox is never empty, and
+    // the wait climbed to 60 s.
+    s.outbox.insert(2, batch(1));
+    s.outbox.insert(3, batch(1));
+    for wait in [4000, 8000, 16000] {
+        assert_eq!(
+            next_alarm(&mut s, &c, 10, false, false, false),
+            Some(10 + wait)
+        );
+    }
+    s.acknowledge(ack(3, 1), 10);
+    assert_eq!(
+        next_alarm(&mut s, &c, 10, false, false, false),
+        Some(10 + 32000)
+    );
+    s.acknowledge(ack(3, 2), 10);
+    assert_eq!(
+        next_alarm(&mut s, &c, 10, false, false, false),
+        Some(10 + 4000)
+    );
+    assert_eq!(
+        next_alarm(&mut s, &c, 10, false, false, false),
+        Some(10 + 8000)
+    );
+    assert_eq!(
+        next_alarm(&mut s, &c, 10, false, true, false),
+        Some(10 + 4000)
+    );
 }
 #[test]
 fn an_add_pulls_a_later_alarm_in() {
@@ -377,28 +623,37 @@ impl Tree {
         }
     }
     fn add(&mut self, now: u64) {
-        self.leaf.add(&[("total".into(), 1)]).unwrap();
+        self.add_series(now, &["total"]);
+    }
+    fn add_series(&mut self, now: u64, series: &[&str]) {
+        let amounts: Vec<_> = series.iter().map(|s| ((*s).to_owned(), 1)).collect();
+        self.leaf.add(&amounts).unwrap();
         Self::arm(&mut self.leaf_alarm, now, &self.c);
     }
     fn fire_leaf(&mut self, now: u64) {
         self.leaf_alarm = None;
         let plan = flush_plan(&self.leaf, true, Durable::Ready, now);
-        let sealed = plan.seal && self.leaf.seal().unwrap();
+        let sealed = plan.seal && self.leaf.seal_all().unwrap() > 0;
         self.leaf.confirm_children();
+        let waiting = self.leaf.outbox.len();
         if plan.send {
-            let ack = self
-                .root
-                .apply("leaf", &self.leaf.outbox.clone(), true)
-                .unwrap();
-            Self::arm(&mut self.root_alarm, now, &self.c);
-            self.leaf.acknowledge(ack);
+            let (root, root_alarm, c) = (&mut self.root, &mut self.root_alarm, &self.c);
+            self.leaf.send_batches(
+                |batches| {
+                    let ack = root.apply("leaf", batches, true).unwrap();
+                    Self::arm(root_alarm, now, c);
+                    Some(ack)
+                },
+                now,
+            );
         }
-        self.leaf_alarm = next_alarm(&mut self.leaf, &self.c, now, false, sealed);
+        let freed = self.leaf.outbox.len() < waiting;
+        self.leaf_alarm = next_alarm(&mut self.leaf, &self.c, now, false, sealed, freed);
     }
     fn fire_root(&mut self, now: u64) {
         self.root_alarm = None;
         self.root.confirm_children();
-        self.root_alarm = next_alarm(&mut self.root, &self.c, now, false, false);
+        self.root_alarm = next_alarm(&mut self.root, &self.c, now, false, false, false);
     }
     fn due(&mut self, now: u64) {
         let due = |a: Option<u64>| a.is_some_and(|at| at <= now);
@@ -411,6 +666,58 @@ impl Tree {
             }
         }
     }
+}
+#[test]
+fn every_series_ships_under_steady_adds_to_many_series() {
+    // ADR 0047, section 9's shape: each add is `total` and one of 1,000
+    // pages; `total` sorts after every `page:` name. A seal that always
+    // took the first names in byte order sealed the same pages every
+    // cycle, and `total` reached the root only after the adds stopped.
+    let mut t = Tree {
+        c: Config::new(),
+        leaf: State::default(),
+        root: State::default(),
+        leaf_alarm: None,
+        root_alarm: None,
+    };
+    let start = 1_000_000;
+    let (mut now, mut adds, mut at20) = (start, 0u64, 0);
+    while now < start + 30_000 {
+        t.due(now);
+        for _ in 0..10 {
+            let page = format!("page:{:04}", adds % 1000);
+            t.add_series(now, &["total", &page]);
+            adds += 1;
+        }
+        if now - start == 20_000 {
+            at20 = adds;
+        }
+        now += 100;
+    }
+    let total = |t: &Tree| t.root.totals.get("total").map_or(0, |x| x.count);
+    assert!(
+        total(&t) >= at20,
+        "the root's total is {} 10 s after {at20} adds",
+        total(&t)
+    );
+    let stop = now;
+    while total(&t) < adds && now < stop + 60_000 {
+        t.due(now);
+        now += 100;
+    }
+    assert!(
+        now - stop <= 10_000,
+        "the total reached the root {} ms after the stop",
+        now - stop
+    );
+    let pages: Vec<_> = t
+        .root
+        .totals
+        .iter()
+        .filter(|(k, _)| k.starts_with("page:"))
+        .collect();
+    assert_eq!(pages.len(), 1000);
+    assert_eq!(pages.iter().map(|(_, t)| t.count).sum::<u64>(), adds);
 }
 #[test]
 fn steady_adds_flush_every_flush_interval() {
@@ -439,7 +746,19 @@ fn steady_adds_flush_every_flush_interval() {
         applied >= 25,
         "{applied} batches applied at the root in 60 s"
     );
-    // Adds stop: the rest arrives, and the confirm wait still backs off.
+    // Adds stop: the last batch is confirmed after a flush and one confirm
+    // wait from its start (4 s), not one climbed to 60 s.
+    let stop = now;
+    while (!t.leaf.outbox.is_empty() || !t.leaf.pending.is_empty()) && now < stop + 120_000 {
+        t.due(now);
+        now += 100;
+    }
+    assert!(
+        now - stop <= 6_000,
+        "the leaf's last batch was confirmed {} ms after the last add",
+        now - stop
+    );
+    // The rest arrives, and the confirm wait still backs off.
     for _ in 0..400 {
         let Some(next) = t.leaf_alarm.into_iter().chain(t.root_alarm).min() else {
             break;
@@ -480,22 +799,25 @@ fn alarm(nodes: &mut [ModelNode], i: usize, deliver: bool, answer: bool) {
         _ => None,
     };
     if parent.is_some() {
-        nodes[i].live.seal().unwrap();
+        nodes[i].live.seal_all().unwrap();
     }
     durable(&mut nodes[i]);
     nodes[i].live.confirm_children();
+    // The node's own sends: a lost answer is a failed call, after the
+    // parent applied it; the sender stops there.
     if let Some(p) = parent
         && deliver
-        && !nodes[i].live.outbox.is_empty()
     {
-        let batches = nodes[i].live.outbox.clone();
-        let ack = nodes[p]
-            .live
-            .apply(&format!("child{i}"), &batches, p == 4)
-            .unwrap();
-        if answer {
-            nodes[i].live.acknowledge(ack);
-        }
+        let mut child = std::mem::take(&mut nodes[i].live);
+        let parent = &mut nodes[p].live;
+        child.send_batches(
+            |batches| {
+                let ack = parent.apply(&format!("child{i}"), batches, p == 4).unwrap();
+                answer.then_some(ack)
+            },
+            0,
+        );
+        nodes[i].live = child;
     }
 }
 #[test]
