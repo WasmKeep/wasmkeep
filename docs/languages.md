@@ -344,8 +344,8 @@ its earlier `wit-bindgen-go` bindings) and Rust
 - **Size and start.** 2.75 MB, most of it Go's runtime (stripping custom
   sections saves under 3%), against 116 KB on TinyGo in the same run
   (192 KB since the TinyGo SDK moved to `wit-bindgen go` and frees what
-  the host writes); the node's first compile of it takes about 1.4 s, a new actor's first request
-  4.1 ms.
+  the host writes); the node's first compile of it takes about 1.4 s, a
+  new actor's first request 4.1 ms.
 - **Rough edges.** The build needs `-buildvcs=false` inside a git
   checkout. Installed with `go install`, componentize-go downloads its
   own binary from its GitHub release on first use, unchecked;
