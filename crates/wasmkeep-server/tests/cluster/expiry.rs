@@ -490,6 +490,7 @@ async fn visits_to_deleted_actors_do_not_spend_the_expiry_budget() {
         config.cluster.as_mut().unwrap().expiry_budget = wasmkeep_cluster::expiry::Budget {
             expiries: 1,
             deleted: 50,
+            alarmed: 50,
         };
     };
     let a = expiring_adjusted("a", dirs[0].path(), &store, idle, limit, budget).await;

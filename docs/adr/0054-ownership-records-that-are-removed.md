@@ -1382,3 +1382,16 @@ What the build found, and what it changed in the record above.
       objects until it is deleted again; amendments 7 and 24 said that
       expiry or the backfill finds it, which is not so for these. The
       warning logged for such a drop now says so.
+28. **Idle expiry's memory evicts one record, and alarm visits have a cap
+    of their own** (#702; amendment 22). The records idle expiry
+    remembers (those it found deleted, and those kept for an alarm in
+    the actor's database) were all forgotten at once at 100,000, so every
+    one was visited again. Now the record noted longest ago is forgotten,
+    one at a time; forgetting one costs only its next visit, which judges
+    the actor again (a conditional acquisition, a restore, a check for an
+    alarm). Visits that keep an actor for an alarm (`Kept("alarm")`) now
+    spend a cap of their own, 1,000 a pass (`Budget::alarmed`), as visits
+    to deleted actors do, not the pass's 1,000 expiries: a collector that
+    restarted, remembering none of them, still reaches the actors behind
+    them in the same pass. A pass whose alarm cap is spent stops, and
+    the next pass goes on from its cursor.
