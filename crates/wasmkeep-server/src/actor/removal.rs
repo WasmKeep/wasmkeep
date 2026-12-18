@@ -566,8 +566,8 @@ async fn removal_pass(
         })
         .collect();
     // Per class, its actors listed and not examined yet, each at its
-    // highest entry, in key order.
-    let mut queues: Vec<std::collections::VecDeque<(String, u64)>> =
+    // highest entry and whether any entry listed has a body, in key order.
+    let mut queues: Vec<std::collections::VecDeque<(String, u64, bool)>> =
         listings.iter().map(|_| Default::default()).collect();
     let (mut jobs, mut removed) = (0, 0);
     let cut = loop {
@@ -585,10 +585,13 @@ async fn removal_pass(
             {
                 Ok((entries, next)) => {
                     listing.pages += 1;
-                    for (record, generation) in entries {
+                    for (record, generation, body) in entries {
                         match queue.back_mut() {
-                            Some(last) if last.0 == record => last.1 = last.1.max(generation),
-                            _ => queue.push_back((record, generation)),
+                            Some(last) if last.0 == record => {
+                                last.1 = last.1.max(generation);
+                                last.2 |= body;
+                            }
+                            _ => queue.push_back((record, generation, body)),
                         }
                     }
                     match next {
@@ -611,13 +614,13 @@ async fn removal_pass(
         }
         let mut actors = Vec::with_capacity(picked.len());
         let mut after = Vec::with_capacity(picked.len());
-        for (i, (record, generation)) in picked {
+        for (i, (record, generation, body)) in picked {
             let class = listings[i].class.clone();
             after.push((
                 class.clone(),
                 cluster.ended_entry_key(&class, &record, generation),
             ));
-            actors.push((class, record, generation));
+            actors.push((class, record, generation, body));
         }
         let Some((started, done)) = round(inner, cluster, state, actors).await else {
             // The round's raise failed: its actors are examined again by
@@ -645,15 +648,15 @@ async fn removal_pass(
 }
 
 /// One round of the pass over `actors` (class, record segment, highest
-/// entry): their records read, the generation floor raised once for those
-/// due, then their jobs. How many jobs were started, and how many removed
-/// their actor; `None` if the raise was refused or failed, and no job
-/// started.
+/// entry, whether an entry listed has a body): their records read, the
+/// generation floor raised once for those due, then their jobs. How many
+/// jobs were started, and how many removed their actor; `None` if the
+/// raise was refused or failed, and no job started.
 async fn round(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     state: &mut PassState,
-    actors: Vec<(String, String, u64)>,
+    actors: Vec<(String, String, u64, bool)>,
 ) -> Option<(usize, usize)> {
     use futures_util::StreamExt as _;
     let now = now_ms();
@@ -662,11 +665,13 @@ async fn round(
     let finishes = &finishes;
     let actors: Vec<_> = actors
         .into_iter()
-        .filter(|(class, record, generation)| !state.young.skips(class, record, *generation, now))
+        .filter(|(class, record, generation, _)| {
+            !state.young.skips(class, record, *generation, now)
+        })
         .collect();
     let examined: Vec<((String, String, u64), Examined)> = futures_util::stream::iter(actors)
-        .map(|(class, record, generation)| async move {
-            let found = examine(inner, cluster, finishes, &class, &record, generation).await;
+        .map(|(class, record, generation, body)| async move {
+            let found = examine(inner, cluster, finishes, &class, &record, generation, body).await;
             ((class, record, generation), found)
         })
         .buffer_unordered(removal::JOBS_MAX)
@@ -714,7 +719,8 @@ async fn round(
 }
 
 /// One actor of the ended index, by its class and record segment, its
-/// highest entry at `generation`: its record read.
+/// highest entry at `generation`, `named` if an entry listed has a body:
+/// its record read.
 async fn examine(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
@@ -722,26 +728,17 @@ async fn examine(
     class: &str,
     record: &str,
     generation: u64,
+    named: bool,
 ) -> Examined {
     if !read(&inner.classes).contains_key(class) {
         return Examined::Nothing;
     }
-    // A long name shortened with a hash: told back by an entry's body
-    // (#610), or left.
-    let name = match wasmkeep_storage::decode_segment(record) {
-        Some(name) => name,
-        None => match cluster.name_from_entries(class, record).await {
-            Some(name) => name,
-            None => return Examined::Nothing,
-        },
-    };
-    let Ok(address) = ActorAddress::new(&inner.tenant, class, &name) else {
-        return Examined::Nothing;
-    };
+    // Read by its record segment: no name is needed to find it absent
+    // (#702).
     let path = object_store::path::Path::from(format!(
         "{}{}",
         cluster.state_root().prefix(),
-        cluster.owner_key(&address)
+        cluster.record_key(class, record)
     ));
     let read = tokio::time::timeout(cluster.lease_attempt, async {
         match cluster.store.get(&path).await {
@@ -758,12 +755,24 @@ async fn examine(
         Ok(Ok(Some(found))) => found,
         // Removed already (or never written): the entries are left over.
         Ok(Ok(None)) => {
-            cluster
-                .clear_ended(address.class(), record, generation)
-                .await;
+            cluster.clear_ended(class, record, generation).await;
             return Examined::Nothing;
         }
         _ => return Examined::Nothing,
+    };
+    // A long name shortened with a hash: told back by an entry's body
+    // (#610), looked for only if the listing showed one with a body
+    // (#702); otherwise left.
+    let name = match wasmkeep_storage::decode_segment(record) {
+        Some(name) => name,
+        None if named => match cluster.name_from_entries(class, record).await {
+            Some(name) => name,
+            None => return Examined::Nothing,
+        },
+        None => return Examined::Nothing,
+    };
+    let Ok(address) = ActorAddress::new(&inner.tenant, class, &name) else {
+        return Examined::Nothing;
     };
     if let Some(mark) = Mark::decode(&body) {
         let version = wasmkeep_cluster::lease::Version(format!(

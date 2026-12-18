@@ -15,7 +15,7 @@ use super::*;
 use object_store::path::Path as StorePath;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
+pub(super) enum Op {
     List,
     Get,
     Put,
@@ -24,20 +24,20 @@ enum Op {
 
 /// One request: what, the key or prefix.
 #[derive(Debug, Clone)]
-struct Logged {
-    op: Op,
-    key: String,
+pub(super) struct Logged {
+    pub(super) op: Op,
+    pub(super) key: String,
 }
 
 /// A bucket that logs every request a node sends it.
 #[derive(Debug)]
-struct Counted {
+pub(super) struct Counted {
     inner: Arc<dyn ObjectStore>,
     log: Arc<std::sync::Mutex<Vec<Logged>>>,
 }
 
 impl Counted {
-    fn over(inner: &Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Log) {
+    pub(super) fn over(inner: &Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Log) {
         let log: Arc<std::sync::Mutex<Vec<Logged>>> = Arc::default();
         let store: Arc<dyn ObjectStore> = Arc::new(Self {
             inner: Arc::clone(inner),
@@ -151,15 +151,15 @@ impl ObjectStore for Counted {
 
 /// A node's request log.
 #[derive(Clone)]
-struct Log(Arc<std::sync::Mutex<Vec<Logged>>>);
+pub(super) struct Log(Arc<std::sync::Mutex<Vec<Logged>>>);
 
 impl Log {
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.0.lock().unwrap().len()
     }
 
     /// The requests from `from` on.
-    fn since(&self, from: usize) -> Vec<Logged> {
+    pub(super) fn since(&self, from: usize) -> Vec<Logged> {
         self.0.lock().unwrap()[from..].to_vec()
     }
 

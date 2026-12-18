@@ -47,6 +47,21 @@ async fn owner_keys_are_relative_to_the_prefix() {
     }
 }
 
+/// #702: the removal pass reads a record by its class and record segment
+/// alone (an entry's key), with no name: the same key as the actor's.
+#[tokio::test]
+async fn a_record_key_from_its_segment_is_the_actors() {
+    for prefix in ["", "p", "p/"] {
+        let c = node_on(prefix);
+        for name in [PLAIN.to_owned(), ESCAPED.to_owned(), long()] {
+            assert_eq!(
+                c.record_key("chat", &wasmkeep_storage::encode_segment(&name)),
+                c.owner_key(&actor(&name))
+            );
+        }
+    }
+}
+
 /// `encode_segment` of [`long`]: cut to 167 bytes, then `~` and a hash.
 fn long_encoded() -> String {
     format!("{}~85e62acd750c4eb56b7b6a1d66dca5bf", "x".repeat(167))

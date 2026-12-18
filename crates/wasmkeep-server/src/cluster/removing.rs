@@ -17,7 +17,8 @@ use super::*;
 const GATE_TTL: Duration = Duration::from_secs(60);
 
 /// Entries queued for writing at most; past it a new one is dropped (a
-/// hint: its actor is found by the expiry or the backfill instead).
+/// hint: its actor is found by the expiry or the backfill instead, unless
+/// its name is shortened with a hash, #702).
 const ENTRIES_MAX: usize = 100_000;
 
 /// Pages of the ended index idle expiry lists for one window of a class,
@@ -30,6 +31,14 @@ const ENTRIES_EVERY: Duration = Duration::from_secs(1);
 /// Writes of one entry that may fail before it is dropped (#718): at
 /// least a minute of rounds.
 const ENTRY_TRIES: u32 = 60;
+
+/// Writes of an entry with a body (an actor whose record segment is
+/// shortened with a hash, #610) that may fail before it is dropped
+/// (#702): at least an hour of rounds. Nothing else finds such an actor
+/// (idle expiry and the backfill leave hashed records), and an entry
+/// written late is a hint, which the removal judges again under its own
+/// hold.
+const ENTRY_TRIES_NAMED: u32 = 3_600;
 
 /// The app's generation floor as a round of the removal pass raised it,
 /// answered, in this node's lease `epoch` (ADR 0054, amendment 26): given
@@ -440,13 +449,15 @@ impl Cluster {
 
     /// Lists a page of `class`'s folder of the ended index after `after`
     /// (a key relative to the bucket prefix, or the folder's start): each
-    /// entry's record segment and generation, and where the next page
-    /// starts (`None`: the folder's end).
+    /// entry's record segment, generation and whether it has a body (the
+    /// listing's size, #702: only a body names an actor whose record
+    /// segment is shortened with a hash), and where the next page starts
+    /// (`None`: the folder's end).
     pub(crate) async fn list_ended_class_page(
         &self,
         class: &str,
         after: Option<&str>,
-    ) -> Result<(Vec<(String, u64)>, Option<String>), String> {
+    ) -> Result<(Vec<(String, u64, bool)>, Option<String>), String> {
         use wasmkeep_cluster::store::Store as _;
         let folder = removal::ended_class(&self.root, class);
         let page = tokio::time::timeout(
@@ -463,7 +474,7 @@ impl Cluster {
             .filter_map(|m| {
                 let rest = m.key.strip_prefix(&folder)?;
                 let (record, generation) = removal::parse_entry(rest)?;
-                Some((record.to_owned(), generation))
+                Some((record.to_owned(), generation, m.size > 0))
             })
             .collect();
         Ok((entries, page.next))
@@ -665,22 +676,43 @@ impl Cluster {
     /// `class`/`record` read from the highest generation down, the first
     /// whose body names an actor whose record segment is `record`. `None`
     /// if none does (all written by 0.15, or by the backfill, which have
-    /// no body): such an actor is left, as before 0.16.
+    /// no body): such an actor is left, as before 0.16. Empty entries are
+    /// not read (#702).
     pub(crate) async fn name_from_entries(&self, class: &str, record: &str) -> Option<String> {
         use wasmkeep_cluster::control::Keys as _;
+        use wasmkeep_cluster::store::Store as _;
         let folder = removal::ended_actor(&self.root, class, record);
-        let listed = tokio::time::timeout(self.lease_attempt, self.control_keys.list_keys(&folder))
+        // Every page of the folder, as the whole listing before: a body
+        // may follow any number of empty entries.
+        let mut keys: Vec<String> = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = tokio::time::timeout(
+                self.lease_attempt,
+                self.control_keys.list_page(
+                    &folder,
+                    after.as_deref(),
+                    wasmkeep_cluster::store::PAGE,
+                ),
+            )
             .await
             .ok()?
             .ok()?;
-        let mut keys: Vec<String> = listed
-            .into_iter()
-            .map(|(key, _)| key)
-            .filter(|key| {
-                key.strip_prefix(&folder)
-                    .is_some_and(|g| g.len() == 20 && g.bytes().all(|b| b.is_ascii_digit()))
-            })
-            .collect();
+            keys.extend(
+                page.objects
+                    .into_iter()
+                    .filter(|m| m.size > 0)
+                    .map(|m| m.key)
+                    .filter(|key| {
+                        key.strip_prefix(&folder)
+                            .is_some_and(|g| g.len() == 20 && g.bytes().all(|b| b.is_ascii_digit()))
+                    }),
+            );
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
         // Highest generation first: the newest release wrote it.
         keys.sort_unstable_by(|a, b| b.cmp(a));
         for key in keys {
@@ -776,8 +808,10 @@ impl Cluster {
                 .unwrap_or_else(|p| p.into_inner())
                 .push(key.clone());
             queued.push((key, body, 0));
-        } else {
+        } else if body.is_empty() {
             tracing::warn!(key = %crate::logging::text(&key), "an ended entry was dropped: the queue is full; the actor is found by its expiry or the backfill");
+        } else {
+            tracing::warn!(key = %crate::logging::text(&key), "an ended entry was dropped: the queue is full. Its actor's name is shortened with a hash, so neither expiry nor the backfill finds it: it keeps its record until it is deleted again");
         }
     }
 
@@ -845,9 +879,10 @@ impl Cluster {
     /// one this node queued for an earlier hold of an actor is then
     /// cleared by a later hold's clear queued here meanwhile. An entry
     /// whose write fails is put back, unless a clear of this round covers
-    /// it, up to [`ENTRY_TRIES`] writes; dropped, it is logged (#718:
-    /// idle expiry skips a deleted actor it kept, so only the backfill
-    /// would find it then).
+    /// it, up to [`ENTRY_TRIES`] writes ([`ENTRY_TRIES_NAMED`] for one
+    /// with a body, which nothing else finds, #702); dropped, it is logged
+    /// (#718: idle expiry skips a deleted actor it kept, so only the
+    /// backfill would find it then, and nothing finds one with a body).
     async fn write_entries(&self) {
         use wasmkeep_cluster::control::Keys as _;
         let queued = std::mem::take(
@@ -902,10 +937,17 @@ impl Cluster {
             if cleared {
                 continue;
             }
-            if failed < ENTRY_TRIES {
-                again.push((key, body, failed));
+            let tries = if body.is_empty() {
+                ENTRY_TRIES
             } else {
+                ENTRY_TRIES_NAMED
+            };
+            if failed < tries {
+                again.push((key, body, failed));
+            } else if body.is_empty() {
                 tracing::warn!(key = %crate::logging::text(&key), tries = failed, "writing an ended entry failed; dropped, the actor is found by the backfill (or a later expiry visit)");
+            } else {
+                tracing::warn!(key = %crate::logging::text(&key), tries = failed, "writing an ended entry failed; dropped. Its actor's name is shortened with a hash, so neither expiry nor the backfill finds it: it keeps its record until it is deleted again");
             }
         }
         if !again.is_empty() {
@@ -940,12 +982,23 @@ impl Cluster {
             .unwrap_or_else(|p| p.into_inner());
         let room = ENTRIES_MAX.saturating_sub(queued.len());
         let dropped = entries.len().saturating_sub(room);
+        let named = entries
+            .iter()
+            .skip(room)
+            .filter(|(_, body, _)| !body.is_empty())
+            .count();
         queued.splice(0..0, entries.into_iter().take(room));
         drop(queued);
-        if dropped > 0 {
+        if dropped > named {
             tracing::warn!(
-                dropped,
+                dropped = dropped - named,
                 "ended entries not written were dropped: the queue is full; their actors are found by the backfill"
+            );
+        }
+        if named > 0 {
+            tracing::warn!(
+                dropped = named,
+                "ended entries not written were dropped: the queue is full. Their actors' names are shortened with a hash, so neither expiry nor the backfill finds them: they keep their records until they are deleted again"
             );
         }
         let mut queued = self
@@ -1072,6 +1125,151 @@ impl LongNames {
 #[cfg(test)]
 mod tests {
     use super::LongNames;
+    use super::{Cluster, ClusterConfig, ENTRY_TRIES, StateRoot};
+    use object_store::ObjectStore;
+    use object_store::path::Path as StorePath;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wasmkeep_cluster::removal;
+
+    /// A bucket whose writes under `/ended/` fail while `failing` is set.
+    #[derive(Debug)]
+    struct FailEnded {
+        inner: Arc<dyn ObjectStore>,
+        failing: AtomicBool,
+    }
+
+    impl std::fmt::Display for FailEnded {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FailEnded({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for FailEnded {
+        async fn put_opts(
+            &self,
+            location: &StorePath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if location.as_ref().contains("/ended/") && self.failing.load(Ordering::SeqCst) {
+                return Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "an ended entry's write failed".into(),
+                });
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &StorePath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &StorePath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&StorePath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &StorePath,
+            to: &StorePath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    /// #702: the name of a hashed actor is found past a full page of
+    /// empty entries (written by 0.15 or the backfill) before its one
+    /// entry with a body.
+    #[tokio::test]
+    async fn a_name_is_found_past_a_page_of_empty_entries() {
+        use wasmkeep_cluster::control::Keys as _;
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let config = ClusterConfig::new("n1", "http://n1", store);
+        let c = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+        let name = format!("long-{}", "n".repeat(220));
+        let record = wasmkeep_storage::encode_segment(&name);
+        assert!(wasmkeep_storage::decode_segment(&record).is_none());
+        let page = u64::try_from(wasmkeep_cluster::store::PAGE).unwrap();
+        for generation in 1..=page {
+            let key = removal::ended_key(&c.root, "c", &record, generation);
+            c.control_keys.put_empty(&key).await.unwrap();
+        }
+        let key = removal::ended_key(&c.root, "c", &record, page + 1);
+        c.control_keys
+            .put_body(&key, removal::entry_body(&name))
+            .await
+            .unwrap();
+        assert_eq!(c.name_from_entries("c", &record).await, Some(name));
+    }
+
+    /// #702, item 4: an entry with a body (an actor whose record segment
+    /// is shortened with a hash) is the only thing that finds its actor:
+    /// expiry and the backfill both leave such records. Its write is
+    /// tried past the bound of an empty entry's, which expiry or the
+    /// backfill still find. Before, both were dropped after
+    /// [`ENTRY_TRIES`] failed writes.
+    #[tokio::test]
+    async fn an_entry_with_a_body_is_tried_past_an_empty_ones_bound() {
+        use wasmkeep_cluster::control::Keys as _;
+        let store = Arc::new(FailEnded {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            failing: AtomicBool::new(true),
+        });
+        let config = ClusterConfig::new("n1", "http://n1", Arc::clone(&store) as _);
+        let c = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+        *c.removals.gate.lock().unwrap() = Some((tokio::time::Instant::now(), true));
+        let named = removal::ended_key(&c.root, "c", "long~0123", 7);
+        let empty = removal::ended_key(&c.root, "c", "short", 7);
+        c.removals.queued.lock().unwrap().extend([
+            (named.clone(), removal::entry_body("long"), 0),
+            (empty.clone(), Vec::new(), 0),
+        ]);
+        for _ in 0..ENTRY_TRIES + 10 {
+            c.write_entries().await;
+        }
+        store.failing.store(false, Ordering::SeqCst);
+        c.write_entries().await;
+        assert_eq!(
+            c.control_keys.get_body(&named).await.unwrap(),
+            Some(removal::entry_body("long")),
+            "the entry with a body was dropped"
+        );
+        assert_eq!(c.control_keys.get_body(&empty).await.unwrap(), None);
+        assert!(c.removals.queued.lock().unwrap().is_empty());
+    }
 
     /// #702, item 1: a release of hold 5 landing after the actor was
     /// acquired again at 6 (a release retried in the background) leaves

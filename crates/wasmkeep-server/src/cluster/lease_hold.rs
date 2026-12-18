@@ -1650,14 +1650,17 @@ impl Cluster {
     /// like the database file name, so any actor name is a safe key.
     pub(crate) fn owner_key(&self, address: &ActorAddress) -> String {
         self.assert_mine(address);
-        self.root.key(
-            Family::Owners,
-            &format!(
-                "{}/{}",
-                address.class(),
-                wasmkeep_storage::encode_segment(address.name())
-            ),
+        self.record_key(
+            address.class(),
+            &wasmkeep_storage::encode_segment(address.name()),
         )
+    }
+
+    /// The ownership record of `class`'s actor whose record segment is
+    /// `record` (as an entry of the ended index spells it): its
+    /// [`Self::owner_key`], with no name needed (#702).
+    pub(crate) fn record_key(&self, class: &str, record: &str) -> String {
+        self.root.key(Family::Owners, &format!("{class}/{record}"))
     }
 
     /// The first generation of an actor's first ownership record: above

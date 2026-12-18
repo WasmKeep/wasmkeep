@@ -1338,3 +1338,47 @@ What the build found, and what it changed in the record above.
       round, even below its own generation, is caught (a generation
       reused). The simulation has one actor, so its round is one
       removal.
+
+## Amendments of 0.16.1 (2026-12-18)
+
+27. **Entries of a name shortened with a hash** (#702; amendment 18).
+    - *No body, no reads.* An actor whose record segment is shortened
+      with a hash and whose entries are all empty (written by a 0.15 node
+      or by the backfill) cost the pass a listing of its folder and a GET
+      of each entry on every pass, outside its cap of jobs. The pass now
+      takes each entry's size from its listing of the class's folder
+      (`list_ended_class_page`), and looks for the name only if an entry
+      of the actor listed has a body; the lookup itself lists every page of
+      the actor's folder, as before, and reads only entries with a body. Entries of one actor split across two pages or rounds
+      are examined as two actors; a part with no body looks for no name,
+      and the part with one does. A size never clears anything.
+    - *Absent record, entries cleared with no name.* The pass reads an
+      actor's record by its class and record segment (the entry's key,
+      `Cluster::record_key`, the same key as `owner_key`), before it needs
+      the name. A record not found clears the actor's entries at or below
+      the highest listed, as it did for a name told back, so the entries
+      of a hashed actor whose record is gone no longer stay for good.
+      Only a record read as not found clears; a read with no answer does
+      nothing. **Left:** a hashed actor with only empty entries and a
+      record costs one GET of its record per pass, as any actor the pass
+      cannot remove does, until a 0.16 node deletes it again and its
+      release writes an entry with the name.
+    - *An entry with a body is written for longer.* A write of an entry
+      with a body that fails is put back on the queue for 3,600 rounds
+      (an hour or more), not 60: nothing else finds such an actor, since
+      idle expiry and the backfill leave hashed records. A late write is
+      safe: an entry is a hint (section 3), and nothing is removed until
+      the removal judges the actor again under its own hold, which clears
+      the entries of one it finds not ended. A later hold's clear sent
+      before the late write leaves a stale entry. It stays until a removal
+      judges the actor (a pass that finds it young, held or in use
+      leaves it), and while it stays idle expiry would skip the actor;
+      but only an actor whose name is shortened with a hash has an entry
+      with a body, and expiry never takes those. The clear check of a
+      round still covers only clears of that round.
+      **Left:** an entry with a body that is dropped anyway (the queue
+      full, a gate read closed, the node stopped before the flush, or the
+      hour of failed writes) leaves its actor with its record and its two
+      objects until it is deleted again; amendments 7 and 24 said that
+      expiry or the backfill finds it, which is not so for these. The
+      warning logged for such a drop now says so.

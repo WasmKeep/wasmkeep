@@ -981,6 +981,94 @@ async fn an_actor_with_a_hashed_record_name_is_removed_by_the_pass() {
     assert!(!keys_under(&store, &folder(&bare)).await.is_empty());
 }
 
+/// #702: an actor whose record segment is shortened with a hash, its
+/// entries all without a body (as a 0.15 node or the backfill writes
+/// them). The pass learns that from its listing of the index (each
+/// entry's size), so it reads none of them, and lists not the actor's
+/// folder, pass after pass. Once its record is gone (removed by another
+/// means), the pass clears its entries with no name: it needs only the
+/// record segment. Before, every pass listed the folder and read each
+/// entry, and the entries stayed for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hashed_record_whose_entries_have_no_body_costs_no_reads_of_them() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (counted, log) = super::listings::Counted::over(&store);
+    let data = tempfile::tempdir().unwrap();
+    let a = removing("a", data.path(), &counted, |config| {
+        config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(2);
+    })
+    .await;
+    settle().await;
+    let bare = format!("long-{}", "e".repeat(220));
+    assert!(wasmkeep_storage::decode_segment(&wasmkeep_storage::encode_segment(&bare)).is_none());
+    let r = send(a.addr, "POST", &format!("/actor/v/{bare}/durable"), "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let r = send(
+        a.addr,
+        "POST",
+        &format!("/actor/v/{bare}/delete-durable"),
+        "",
+    )
+    .await;
+    assert_eq!((r.status, r.body.trim()), (200, "deleted"), "{}", r.body);
+    let folder = format!(
+        "{}/",
+        test_key(
+            Family::Ended,
+            &format!("v/{}", wasmkeep_storage::encode_segment(&bare))
+        )
+    );
+    within("the entry written", Duration::from_secs(20), async || {
+        !keys_under(&store, &folder).await.is_empty()
+    })
+    .await;
+    for key in keys_under(&store, &folder).await {
+        store
+            .put(
+                &object_store::path::Path::parse(&key).unwrap(),
+                Vec::new().into(),
+            )
+            .await
+            .unwrap();
+    }
+    // Past its age, and a few passes.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let from = log.len();
+    tokio::time::sleep(PASS * 8).await;
+    // As the bucket spells it (`~` escaped).
+    let under = object_store::path::Path::from(folder.trim_end_matches('/'))
+        .as_ref()
+        .to_owned();
+    let read: Vec<_> = log
+        .since(from)
+        .into_iter()
+        .filter(|l| {
+            matches!(l.op, super::listings::Op::Get | super::listings::Op::List)
+                && l.key.starts_with(&under)
+        })
+        .collect();
+    assert!(read.is_empty(), "the bodiless entries were read: {read:?}");
+    assert!(matches!(
+        owners_key(&store, "v", &bare).await,
+        Some(OwnerObject::Record(_))
+    ));
+    // Its record removed by other means: its entries are cleared.
+    store
+        .delete(&object_store::path::Path::from(test_key(
+            Family::Owners,
+            &format!("v/{}", wasmkeep_storage::encode_segment(&bare)),
+        )))
+        .await
+        .unwrap();
+    assert!(owners_key(&store, "v", &bare).await.is_none());
+    within(
+        "the entries of the absent record cleared",
+        Duration::from_secs(20),
+        async || keys_under(&store, &folder).await.is_empty(),
+    )
+    .await;
+}
+
 /// Whether node data directory `data` keeps any file of actor `t/<name>`
 /// (its database, WAL, sidecar or a copy set aside).
 fn keeps_files_of(data: &Path, name: &str) -> bool {
