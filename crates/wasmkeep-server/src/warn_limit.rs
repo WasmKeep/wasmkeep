@@ -42,7 +42,14 @@ enum Admit {
 struct Windows(HashMap<&'static str, Window>);
 
 impl Windows {
+    #[cfg(test)]
     fn admit(&mut self, reason: &'static str, now: Instant) -> Admit {
+        self.admit_up_to(reason, now, BURST)
+    }
+
+    /// What to do with one more line for `reason`: log the first `burst` of
+    /// an interval, count the rest.
+    fn admit_up_to(&mut self, reason: &'static str, now: Instant, burst: u32) -> Admit {
         let w = self.0.entry(reason).or_insert(Window {
             start: now,
             logged: 0,
@@ -54,7 +61,7 @@ impl Windows {
             w.start = now;
             w.logged = 0;
         }
-        if w.logged < BURST {
+        if w.logged < burst {
             w.logged += 1;
             Admit::Log { earlier }
         } else {
@@ -81,6 +88,8 @@ impl Windows {
 #[derive(Debug)]
 pub(crate) struct WarnLimit {
     what: &'static str,
+    /// Lines logged per reason in one [`INTERVAL`].
+    burst: u32,
     windows: Mutex<Windows>,
 }
 
@@ -88,6 +97,16 @@ impl WarnLimit {
     pub(crate) fn new(what: &'static str) -> Arc<Self> {
         Arc::new(Self {
             what,
+            burst: BURST,
+            windows: Mutex::default(),
+        })
+    }
+
+    /// A limit of one line per reason an [`INTERVAL`], then the summary.
+    pub(crate) fn once(what: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            what,
+            burst: 1,
             windows: Mutex::default(),
         })
     }
@@ -102,7 +121,7 @@ impl WarnLimit {
     pub(crate) fn allow(self: &Arc<Self>, app: &Arc<str>, reason: &'static str) -> bool {
         // tokio's clock, as the timer's: a test pauses both.
         let now = tokio::time::Instant::now().into_std();
-        let admit = self.locked().admit(reason, now);
+        let admit = self.locked().admit_up_to(reason, now, self.burst);
         match admit {
             Admit::Log { earlier } => {
                 self.summary(app, reason, earlier);
@@ -253,6 +272,33 @@ mod tests {
         );
         assert!(text.contains("WARN"), "{text}");
         assert!(limit.allow(&app, "trap"));
+    }
+
+    /// `WarnLimit::once` (#663): one line per reason an interval, each
+    /// reason on its own, then lines again in the next interval.
+    #[test]
+    fn once_logs_one_line_per_reason_an_interval() {
+        let mut windows = Windows::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            windows.admit_up_to("ownership", t0, 1),
+            Admit::Log { earlier: 0 }
+        );
+        assert_eq!(
+            windows.admit_up_to("ownership", t0, 1),
+            Admit::Suppress {
+                first: true,
+                start: t0
+            }
+        );
+        assert_eq!(
+            windows.admit_up_to("deploy", t0, 1),
+            Admit::Log { earlier: 0 }
+        );
+        assert_eq!(
+            windows.admit_up_to("ownership", t0 + INTERVAL, 1),
+            Admit::Log { earlier: 1 }
+        );
     }
 
     #[test]

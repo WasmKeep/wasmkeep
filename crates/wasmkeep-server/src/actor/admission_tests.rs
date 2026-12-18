@@ -788,7 +788,9 @@ async fn activation_deadline(lease_lapse: bool) {
     }
     let outcome = within(rx).await.unwrap();
     match outcome {
-        Outcome::Refused(why) => {
+        Outcome::Refused(refused) => {
+            assert_eq!(refused.cause, crate::metrics::Unavailable::Activation);
+            let why = refused.why;
             assert!(why.contains("activation"), "{why}");
             assert!(
                 why.contains(if lease_lapse { "lease" } else { "wall-clock" }),
@@ -1187,4 +1189,112 @@ async fn a_host_call_limit_under_the_hosts_own_limits_is_refused() {
     let mut large = config();
     large.storage.max_call_bytes = 40 << 20;
     assert!(ActorService::new(runtime(40 << 20), large, vec![]).is_err());
+}
+
+/// Log lines written while a [`capture_logs`] guard lives.
+#[derive(Clone, Default)]
+struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    /// The lines that contain `message`.
+    fn lines(&self, message: &str) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .filter(|l| l.contains(message))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Captures this thread's lines at INFO and above (a current-thread
+/// runtime's tasks included) until the guard drops.
+fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || writer.clone())
+        .finish();
+    (logs, tracing::subscriber::set_default(subscriber))
+}
+
+/// `wasmkeep_admission_unavailable_total{cause}` (this process's: nextest
+/// runs each test alone).
+fn unavailable(cause: &str) -> u64 {
+    let page = crate::metrics::render(crate::metrics::Gauges::default());
+    let series = format!("wasmkeep_admission_unavailable_total{{cause=\"{cause}\"}} ");
+    page.lines()
+        .find_map(|l| l.strip_prefix(&series))
+        .unwrap_or_else(|| panic!("no {series}in:\n{page}"))
+        .parse()
+        .unwrap()
+}
+
+/// Issue #663: "this node cannot run the actor now" (503) is logged at
+/// WARN with the actor, the cause and why, once per cause in an interval
+/// (the rest are counted, by cause), never silently.
+#[tokio::test]
+async fn a_request_the_node_cannot_run_now_is_logged_with_why() {
+    use http_body_util::BodyExt as _;
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &["TOKEN"]);
+    let (logs, _guard) = capture_logs();
+    let before = unavailable("unconfigured");
+    for _ in 0..3 {
+        let address = ActorAddress::new("default", "test", "callee").unwrap();
+        let req = hyper::Request::get("/fired").body(http_body_util::BodyExt::map_err(
+            http_body_util::Empty::<bytes::Bytes>::new(),
+            |never: std::convert::Infallible| -> wasmtime_wasi_http::Error { match never {} },
+        ));
+        let Ok(response) = service
+            .dispatch(address, req.unwrap(), Arc::from(Vec::new()), true)
+            .await
+        else {
+            panic!("handed back");
+        };
+        assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "this node cannot run the actor now; retry\n"
+        );
+    }
+    assert_eq!(unavailable("unconfigured") - before, 3);
+    let lines = logs.lines("cannot run the actor now");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    assert!(line.contains("WARN"), "{line}");
+    assert!(line.contains("actor=test/callee"), "{line}");
+    assert!(line.contains("cause=unconfigured"), "{line}");
+    assert!(line.contains("TOKEN is not set"), "{line}");
+}
+
+/// Issue #663, for `actors.call`: the same refusal is logged and counted
+/// by cause, and the caller still gets why.
+#[tokio::test]
+async fn a_call_the_node_cannot_run_now_is_logged_with_why() {
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &["TOKEN"]);
+    let (logs, _guard) = capture_logs();
+    let before = unavailable("unconfigured");
+    match call_from(&service, "default", "callee").await {
+        Err(super::CallError::Failed(e)) => assert_eq!(e, "TOKEN is not set"),
+        other => panic!("{:?}", other.map(|r| r.status)),
+    }
+    assert_eq!(unavailable("unconfigured") - before, 1);
+    let lines = logs.lines("cannot run the actor now");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("actor=test/callee"), "{}", lines[0]);
+    assert!(lines[0].contains("cause=unconfigured"), "{}", lines[0]);
+    assert!(lines[0].contains("TOKEN is not set"), "{}", lines[0]);
 }

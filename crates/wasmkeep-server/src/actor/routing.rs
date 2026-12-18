@@ -420,9 +420,9 @@ impl ServiceInner {
                 return match response_rx.await {
                     Ok(Outcome::Served(response)) => collect_response(response, budget, head).await,
                     Ok(Outcome::Failed(e)) => Err(CallError::Failed(e)),
-                    Ok(Outcome::Refused(e)) => {
-                        crate::metrics::refused(crate::metrics::Refusal::Unavailable);
-                        Err(CallError::Failed(e))
+                    Ok(Outcome::Refused(refused)) => {
+                        self.not_now(&target, &refused, "call");
+                        Err(CallError::Failed(refused.why))
                     }
                     Ok(Outcome::Missing) => {
                         crate::metrics::refused(crate::metrics::Refusal::Access);

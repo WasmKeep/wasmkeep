@@ -204,14 +204,15 @@ The text under a version's heading is its GitHub release text
   between actors, beside the key-value and queue names (ADR 0023), so a
   shard can name the shard a range went to, and a client holding an older
   map goes there in one call.
-- **A request answered `503` "this node cannot run the actor now; retry"
-  is logged with why** (#663). The line was at debug, so a node at the
-  default level answered it with nothing in its log for some of its
-  causes (a required value not set, the app's secrets, a deploy this node
-  is behind, an activation cut short). It is now an info line, `event not
-  run: this node cannot run the actor now; retry`, with the actor and
-  `why`. The two causes that already had an info line (the ownership not
-  available now, an existence check that failed) now have two.
+- **"this node cannot run the actor now" is logged with why** (#663). A
+  request answered that 503, or an actor call failed for the same reason,
+  was logged at most at debug for most causes. Now each is logged at WARN
+  with the actor, the cause and why: the first of each cause in a minute,
+  then one line with how many more. A new counter,
+  `wasmkeep_admission_unavailable_total{cause}`, splits them by cause:
+  `unconfigured`, `existence`, `ownership`, `refused`, `deploy` and
+  `activation`. The two INFO lines `event refused for now; retry`, logged
+  for every such event of two causes, are replaced by it.
 - **A connector's breaker reaches a server back up within 5 s** (#667).
   The pause between its probes doubled up to 30 s, so after an outage of
   about 20 s the first call that reached the server came about 11 s after
