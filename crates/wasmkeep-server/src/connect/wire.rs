@@ -507,7 +507,16 @@ impl Conn {
             _ => MAX_CONTROL,
         };
         if body > limit {
-            return Err(ReadError::TooLarge);
+            // An error that cannot be read cannot tell whether the session
+            // lived through it (a pooler's own error closes it, #665): the
+            // call is cut mid-flight, never `too-large`, which promises
+            // that nothing of a batch was kept and nothing more of a
+            // statement runs.
+            return Err(if tag == b'E' {
+                ReadError::Broken
+            } else {
+                ReadError::TooLarge
+            });
         }
         while self.buf.len() < 5 + body {
             self.read_exactly(5 + body).await?;
@@ -555,6 +564,23 @@ impl Conn {
     /// Reads up to and including `ReadyForQuery`; its status.
     async fn read_ready(&mut self) -> Result<u8, ReadError> {
         Ok(self.read_sync(None).await?.0)
+    }
+
+    /// After an error inside a batch, before `COMMIT` was sent: whether the
+    /// server's session lived through it, its `ReadyForQuery` read. An
+    /// error that ends the session (a `FATAL`, or a pooler's own: PgBouncer
+    /// answers 08P01 "server conn crashed?" and closes, #665) is the
+    /// connection cut mid-flight, `Broken`, as on a direct connection: the
+    /// caller answers `unknown-outcome` with its own text, never the
+    /// error, whose text is the pooler's or the server's state and not the
+    /// batch's answer. Only an error the session survived is the batch's
+    /// `sql` (PostgreSQL answers 08P01 itself, at `ERROR`, for a bind that
+    /// does not fit its statement).
+    async fn survived(&mut self) -> Result<(), ReadError> {
+        self.read_ready()
+            .await
+            .map(|_| ())
+            .map_err(|_| ReadError::Broken)
     }
 
     /// Reads up to and including `ReadyForQuery`: its status, and the first
@@ -820,7 +846,7 @@ impl Conn {
         let mut budget = Budget::new(caps.0, caps.1);
         // BEGIN's own answer.
         if let Err(e) = self.read_statement(&mut budget, false).await? {
-            let _ = self.read_ready().await;
+            self.survived().await?;
             return Ok((Err(e), false));
         }
         let mut outcomes = Vec::with_capacity(statements.len());
@@ -828,6 +854,7 @@ impl Conn {
             match self.read_statement(&mut budget, statement.rows).await? {
                 Ok(outcome) => outcomes.push(outcome),
                 Err(mut e) => {
+                    self.survived().await?;
                     e.statement = u32::try_from(i).ok();
                     // Nothing more is sent: the connection closes and the
                     // server rolls back.
@@ -1276,14 +1303,16 @@ mod tests {
 
     #[tokio::test]
     async fn errors_are_charged_to_the_answer_and_must_be_text() {
-        // An error past the bytes left: refused at its header.
+        // An error past the bytes left: refused at its header, and, since
+        // whether the session lived through it cannot be read, a broken
+        // connection, not `too-large` (#665).
         let (client, mut server) = tokio::io::duplex(1 << 20);
         let mut c = conn(client);
         server.write_all(&error(&vec![b'x'; 10_000])).await.unwrap();
         let mut budget = Budget::new(10, 1_000);
         assert!(matches!(
             c.read_statement(&mut budget, true).await,
-            Err(ReadError::TooLarge)
+            Err(ReadError::Broken)
         ));
         // An error that is not UTF-8: a protocol error.
         let (client, mut server) = tokio::io::duplex(1 << 20);
@@ -1301,7 +1330,7 @@ mod tests {
         let mut budget = Budget::new(10, 1_000);
         assert!(matches!(
             c.read_sync(Some(&mut budget)).await,
-            Err(ReadError::TooLarge)
+            Err(ReadError::Broken)
         ));
     }
 

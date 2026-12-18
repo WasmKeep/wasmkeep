@@ -20,6 +20,20 @@ use super::pool::{Answer, AppConnectors, Work};
 use super::{CONNECT_FAILED, Failure};
 use crate::apps::Connection;
 
+/// Where in a statement's answer [`Mode::PoolerCrashAt`] cuts it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Step {
+    /// In place of `ParseComplete`.
+    Parse,
+    /// In place of `BindComplete`.
+    Bind,
+    /// Once parsed and bound, in place of the rows.
+    Execute,
+    /// Once parsed and bound: an error whose header claims 2 MiB, past
+    /// any answer cap, then the close.
+    HugeError,
+}
+
 /// What the scripted server does once a session started.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Mode {
@@ -67,6 +81,25 @@ enum Mode {
     /// Answers as `Answer`, but never answers a `COMMIT`, once read: the
     /// server has it, the client hears nothing.
     StallAtCommit,
+    /// As PgBouncer when its server session crashed under a call (#665):
+    /// `BEGIN` completes, then the first other statement is answered with
+    /// the pooler's own error (SQLSTATE 08P01) and the connection closed,
+    /// with no `ReadyForQuery`. A `COMMIT` gets the same.
+    PoolerCrash,
+    /// As `Answer`, but a `COMMIT` gets the pooler's own error and the
+    /// connection is closed: the server may have committed.
+    PoolerCrashAtCommit,
+    /// The pooler's own error, then a close, in place of the answer of the
+    /// statement at this place in a sync's pipeline (0: a batch's
+    /// `BEGIN`), at the given step. Statements before it are answered.
+    PoolerCrashAt(usize, Step),
+    /// As `Answer`, but the simple query `BEGIN; SET LOCAL ...` of a
+    /// transaction across calls gets the pooler's error and a close.
+    PoolerCrashAtBegin,
+    /// As `Answer`, but a statement other than `BEGIN` is answered with
+    /// SQLSTATE 08P01 at `ERROR`, the session kept (`ReadyForQuery`
+    /// follows), as PostgreSQL answers a bind that does not fit.
+    ProtocolError,
 }
 
 #[derive(Default)]
@@ -115,6 +148,19 @@ fn sql_error(code: &str) -> Vec<u8> {
     body.extend(cstr(code));
     body.push(b'M');
     body.extend(cstr("refused"));
+    body.push(0);
+    msg(b'E', &body)
+}
+
+/// PgBouncer's own error when the server session it lent was lost: its
+/// text names the pooler's state, never the guest's statement.
+fn pooler_error() -> Vec<u8> {
+    let mut body = vec![b'S'];
+    body.extend(cstr("ERROR"));
+    body.push(b'C');
+    body.extend(cstr("08P01"));
+    body.push(b'M');
+    body.extend(cstr("server conn crashed?"));
     body.push(0);
     msg(b'E', &body)
 }
@@ -311,15 +357,43 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 }
                 let mut out = Vec::new();
                 let mut failed = false;
-                for (sql, described) in pending.drain(..) {
+                for (i, (sql, described)) in pending.drain(..).enumerate() {
                     if failed {
                         continue;
+                    }
+                    if let Mode::PoolerCrashAt(at, step) = mode
+                        && at == i
+                    {
+                        if step != Step::Parse {
+                            out.extend(msg(b'1', &[]));
+                        }
+                        if matches!(step, Step::Execute | Step::HugeError) {
+                            out.extend(msg(b'2', &[]));
+                        }
+                        if step == Step::HugeError {
+                            out.push(b'E');
+                            out.extend((4u32 + (2 << 20)).to_be_bytes());
+                        } else {
+                            out.extend(pooler_error());
+                        }
+                        socket.write_all(&out).await?;
+                        return Ok(());
                     }
                     out.extend(msg(b'1', &[]));
                     out.extend(msg(b'2', &[]));
                     if sql == "BEGIN" {
                         in_tx = true;
                         out.extend(complete("BEGIN"));
+                        continue;
+                    }
+                    if mode == Mode::PoolerCrash {
+                        out.extend(pooler_error());
+                        socket.write_all(&out).await?;
+                        return Ok(());
+                    }
+                    if mode == Mode::ProtocolError {
+                        out.extend(sql_error("08P01"));
+                        failed = true;
                         continue;
                     }
                     // As now, not as at the hello: a reload or a demotion
@@ -379,6 +453,10 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
             b'Q' => {
                 let sql = text(&body);
                 seen.sql.lock().unwrap().push(sql.clone());
+                if sql.starts_with("BEGIN;") && mode == Mode::PoolerCrashAtBegin {
+                    socket.write_all(&pooler_error()).await?;
+                    return Ok(());
+                }
                 if sql.starts_with("BEGIN;") {
                     in_tx = true;
                     let mut out = complete("BEGIN");
@@ -394,6 +472,10 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 if sql == "COMMIT" {
                     in_tx = false;
                     if mode == Mode::CutAtCommit {
+                        return Ok(());
+                    }
+                    if matches!(mode, Mode::PoolerCrash | Mode::PoolerCrashAtCommit) {
+                        socket.write_all(&pooler_error()).await?;
                         return Ok(());
                     }
                     if mode == Mode::StallAtCommit {
@@ -4260,4 +4342,185 @@ async fn a_failing_endpoint_closes_no_healthy_connection_while_backing_off() {
         assert_eq!(e.unwrap_err(), Failure::Unavailable(CONNECT_FAILED.into()));
     }
     assert_eq!(c.counts("main"), Some((2, 0, 0)));
+}
+
+// ---------------------------------------------------------------------
+// A pooler's own errors (#665)
+// ---------------------------------------------------------------------
+
+fn crash_batch() -> Work {
+    Work::Batch(vec![Statement {
+        sql: "INSERT INTO t VALUES (1)".into(),
+        params: Vec::new(),
+        rows: false,
+    }])
+}
+
+/// #665: through a pooler, a batch whose server session crashed after its
+/// `BEGIN` gets the pooler's own error (08P01) and the connection closes,
+/// no `ReadyForQuery` after it. That is a connection cut mid-flight, as on
+/// a direct connection: `unknown-outcome` saying the batch was rolled
+/// back, never the pooler's error as the batch's `sql`, and the pooler's
+/// text is not passed on. A single statement cut so is `unknown-outcome`
+/// too: it may have been kept.
+#[tokio::test]
+async fn a_poolers_own_error_that_ends_the_session_is_an_unknown_outcome() {
+    for pooler in [true, false] {
+        let s = server(Mode::PoolerCrash).await;
+        let c = keyed(opened(s.addr), &plain_url(s.addr), false, pooler);
+        match c.call("c", far(), "main", crash_batch(), None).await {
+            Err(Failure::Unknown(why)) => {
+                assert!(why.contains("before COMMIT was sent"), "{why}");
+                assert!(!why.contains("crashed"), "{why}");
+            }
+            other => panic!("pooler {pooler}: {other:?}"),
+        }
+        assert_eq!(ran(&s, "COMMIT"), 0);
+        match c.call("c", far(), "main", insert(), None).await {
+            Err(Failure::Unknown(why)) => assert!(!why.contains("crashed"), "{why}"),
+            other => panic!("pooler {pooler}: {other:?}"),
+        }
+    }
+}
+
+/// #665: a `COMMIT` answered by the pooler's own error, the connection
+/// then closed, may have been kept: `unknown-outcome`, never `sql`.
+#[tokio::test]
+async fn a_poolers_own_error_at_commit_is_an_unknown_outcome() {
+    let s = server(Mode::PoolerCrashAtCommit).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+    match c.call("c", far(), "main", crash_batch(), None).await {
+        Err(Failure::Unknown(why)) => {
+            assert!(why.contains("may have been kept"), "{why}");
+            assert!(!why.contains("crashed"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ran(&s, "COMMIT"), 1);
+}
+
+/// #665: an error the server answers with its session still open (a
+/// `ReadyForQuery` after it) stays the batch's `sql`, whatever its
+/// SQLSTATE: PostgreSQL answers 08P01 itself for a bind that does not fit
+/// its statement, and nothing of the batch is kept.
+#[tokio::test]
+async fn an_error_the_session_survives_stays_the_batchs_sql() {
+    let s = server(Mode::ProtocolError).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+    match c.call("c", far(), "main", crash_batch(), None).await {
+        Err(Failure::Sql(e)) => assert_eq!(e.sqlstate, "08P01"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ran(&s, "COMMIT"), 0);
+    let s = server(Mode::Answer).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+    s.seen.role.store(READ_ONLY, Ordering::SeqCst);
+    match c.call("c", far(), "main", crash_batch(), None).await {
+        Err(Failure::Sql(e)) => assert_eq!(e.sqlstate, "25006"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ran(&s, "COMMIT"), 0);
+}
+
+fn three_inserts() -> Work {
+    Work::Batch((1..=3).map(tx_insert).collect())
+}
+
+/// `why` of an `unknown-outcome`, and that it says nothing of the pooler.
+fn unknown(e: Result<impl std::fmt::Debug, Failure>, case: &str) -> String {
+    match e {
+        Err(Failure::Unknown(why)) => {
+            assert!(!why.contains("crashed"), "{case}: {why}");
+            why
+        }
+        other => panic!("{case}: {other:?}"),
+    }
+}
+
+/// #665: the pooler's error-then-close anywhere in a batch before its
+/// `COMMIT` (at its `BEGIN`, at a later statement with others still in
+/// the pipeline, in place of a statement's parse or bind) is a cut
+/// connection: `unknown-outcome`, the batch rolled back, never `sql`.
+#[tokio::test]
+async fn a_poolers_own_error_anywhere_in_a_batch_is_an_unknown_outcome() {
+    for (at, step) in [
+        (0, Step::Execute),
+        (0, Step::Parse),
+        (2, Step::Execute),
+        (2, Step::Parse),
+        (2, Step::Bind),
+        (3, Step::Execute),
+    ] {
+        let case = format!("statement {at}, {step:?}");
+        let s = server(Mode::PoolerCrashAt(at, step)).await;
+        let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+        let why = unknown(
+            c.call("c", far(), "main", three_inserts(), None).await,
+            &case,
+        );
+        assert!(why.contains("before COMMIT was sent"), "{case}: {why}");
+        assert_eq!(ran(&s, "COMMIT"), 0, "{case}");
+    }
+    // A single statement, at its parse or bind: it may still have run
+    // for all the node can tell.
+    for step in [Step::Parse, Step::Bind] {
+        let s = server(Mode::PoolerCrashAt(0, step)).await;
+        let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+        unknown(
+            c.call("c", far(), "main", insert(), None).await,
+            &format!("{step:?}"),
+        );
+    }
+}
+
+/// #665, Astra's review: an error frame past the answer's cap cannot be
+/// read, so whether the session lived through it is not known: a batch
+/// cut so is `unknown-outcome` (rolled back, its COMMIT not sent), and a
+/// single statement too (it may have run), never `too-large`.
+#[tokio::test]
+async fn an_error_past_the_answer_cap_is_an_unknown_outcome() {
+    let s = server(Mode::PoolerCrashAt(2, Step::HugeError)).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+    let why = unknown(
+        c.call("c", far(), "main", three_inserts(), None).await,
+        "batch",
+    );
+    assert!(why.contains("before COMMIT was sent"), "{why}");
+    let s = server(Mode::PoolerCrashAt(0, Step::HugeError)).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+    unknown(c.call("c", far(), "main", insert(), None).await, "exec");
+}
+
+/// #665: in a transaction across calls, the pooler's error-then-close at
+/// its `BEGIN`, at a statement (parse or execution) or at its `COMMIT` is
+/// `unknown-outcome`, never the pooler's error as `sql`.
+#[tokio::test]
+async fn a_poolers_own_error_in_a_transaction_across_calls_is_an_unknown_outcome() {
+    let s = server(Mode::PoolerCrashAtBegin).await;
+    let c = tx_connectors(&s, 2, None);
+    let mut ev = EventTransactions::default();
+    unknown(
+        begin(&mut ev, Some(Arc::clone(&c)), "c", far(), "main", None)
+            .await
+            .map(|_| ()),
+        "begin",
+    );
+    for step in [Step::Parse, Step::Execute] {
+        let s = server(Mode::PoolerCrashAt(0, step)).await;
+        let c = tx_connectors(&s, 2, None);
+        let mut ev = EventTransactions::default();
+        let tx = begun(&mut ev, &c).await;
+        let why = unknown(
+            tx.run(far(), tx_insert(1), None).await,
+            &format!("{step:?}"),
+        );
+        assert!(why.contains("rolled back"), "{step:?}: {why}");
+    }
+    let s = server(Mode::PoolerCrashAtCommit).await;
+    let c = tx_connectors(&s, 2, None);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    let why = unknown(tx.commit(far()).await, "commit");
+    assert!(why.contains("may have been kept"), "{why}");
 }
