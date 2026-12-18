@@ -7,7 +7,7 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## Unreleased
+## 0.16.1 (unreleased)
 
 ### Added
 
@@ -35,6 +35,19 @@ The text under a version's heading is its GitHub release text
   wakes the actor once early, and that wake writes the entry at the
   alarm's own time. No format changes; nodes of earlier versions read
   such state and simply write a new entry.
+- **`bench/shardload`**: `--value-bytes`, `--reads`, `--phase`,
+  `--actors-per-rate`, bounded retries with backoff that never overlap a
+  timed-out attempt, `--scrape`; `bench/shardcheck.py` checks that no two
+  shards answer one key; `bench/shardwindow.py` and
+  `bench/metrics_delta.py` are new.
+- **`bench/aggload`**: lines written as they happen; the probe stops at a
+  deadline, with its input or its parent, and can probe leaves under a
+  middle; `bench/aggcheck.py` names unlogged series and can wait for the
+  tree to catch up.
+- **`examples/sharded-kv`**: the shape from `SHARDS`; the source's
+  counters in `admin/status`.
+- **`bench/run.sh` builds the benches' guests first**; the restart bench
+  removes its data on exit and on a signal.
 
 ## 0.16.0 (2026-12-18)
 
