@@ -194,6 +194,7 @@ impl NodeProcess {
                     rounds: wasmkeep_cluster::membership::SharedReads::new(),
                     round_joined: Arc::new(tokio::sync::Notify::new()),
                     round: Mutex::default(),
+                    landed: tokio::sync::watch::Sender::new(0),
                     listed: Mutex::default(),
                 });
                 // The process's rounds of heartbeat reads: its own task,
@@ -321,6 +322,9 @@ pub(crate) struct Transport {
     pub(super) round_joined: Arc<tokio::sync::Notify>,
     /// The rounds as they go ([`RoundState`]).
     round: Mutex<RoundState>,
+    /// Counts the rounds landed: each runtime plans its early reads again
+    /// from the trust each one renewed.
+    landed: tokio::sync::watch::Sender<u64>,
     /// When the last listing of `nodes/` that landed was issued, by any
     /// runtime of the process.
     listed: Mutex<Option<tokio::time::Instant>>,
@@ -423,6 +427,12 @@ impl Transport {
     /// The round landed; `ok` if every read answered.
     pub(super) fn round_landed(&self, ok: bool) {
         self.round.lock().unwrap_or_else(|p| p.into_inner()).failed = !ok;
+        self.landed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Changes each time a round lands ([`Self::round_landed`]).
+    pub(super) fn rounds_landed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.landed.subscribe()
     }
 
     /// Whether the last round's reads all answered (true before any).

@@ -94,6 +94,10 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
     // This runtime's place in the process's rounds, from its second
     // period on; it leaves them when this loop ends.
     let mut joined: Option<InRounds> = None;
+    // The process's rounds landing, once joined: the early reads are
+    // planned again from the trust each one renewed, as they were right
+    // after this runtime's own round.
+    let mut landed: Option<tokio::sync::watch::Receiver<u64>> = None;
     loop {
         // From the top: the period does not stretch by the bucket's latency.
         let next = tokio::time::Instant::now() + every;
@@ -135,6 +139,7 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
                 return;
             }
             // From now on the process's rounds read for this runtime.
+            landed = Some(c.transport.rounds_landed());
             joined = Some(InRounds::join(&c, &cluster, every));
             ok
         } else {
@@ -171,17 +176,46 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
             // renews the trust before that period's round could.
             let early = tokio::select! {
                 biased;
-                () = tokio::time::sleep_until(next) => None,
-                () = tokio::time::sleep_until(early_at), if due.is_some() => due,
+                () = tokio::time::sleep_until(next) => Planned::Tick,
+                () = round_landed(&mut landed) => Planned::Again,
+                () = tokio::time::sleep_until(early_at), if due.is_some() => {
+                    due.map_or(Planned::Tick, |(_, ids)| Planned::Read(ids))
+                }
             };
-            let Some((_, ids)) = early else {
-                break;
+            let ids = match early {
+                Planned::Tick => break,
+                Planned::Again => continue,
+                Planned::Read(ids) => ids,
             };
             let Some(c) = cluster.upgrade() else {
                 return;
             };
             c.read_early(&ids, &mut read_early).await;
         }
+    }
+}
+
+/// What a runtime's wait between two periods ended with.
+enum Planned {
+    /// The period's end.
+    Tick,
+    /// A round of the process landed: plan the early reads again.
+    Again,
+    /// Early reads due now.
+    Read(Vec<String>),
+}
+
+/// Resolves when a round of the process lands; never before this runtime
+/// joined the rounds.
+async fn round_landed(landed: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+    match landed {
+        Some(rx) => {
+            if rx.changed().await.is_err() {
+                // The transport is gone: nothing lands any more.
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending().await,
     }
 }
 
@@ -224,7 +258,8 @@ fn reads_apply(c: &std::sync::Weak<Cluster>) -> bool {
 /// within one read attempt, every read applied to every runtime joined as
 /// it lands ([`Cluster::apply_heartbeats`]). A runtime that stops leaves
 /// the rounds, which go on for the others; with no runtime joined they
-/// wait for one. Ends with the transport.
+/// wait for one (a task that waits so holds no reference to the
+/// transport). Ends when the transport is gone at the top of a round.
 pub(super) async fn round_loop(transport: std::sync::Weak<super::process::Transport>) {
     use wasmkeep_cluster::membership::Next;
     loop {
@@ -1353,7 +1388,7 @@ impl Cluster {
     /// a read of the process is news to each of its runtimes as it lands,
     /// whichever runtime or task issued it, and none applies a view older
     /// than one another applied before.
-    fn apply_heartbeats(&self, read: Heartbeats, issued: std::time::Instant) {
+    pub(super) fn apply_heartbeats(&self, read: Heartbeats, issued: std::time::Instant) {
         let transport = Arc::clone(&self.transport);
         // Taken before the lock, and let go after it: a runtime whose last
         // reference this is ends outside it.

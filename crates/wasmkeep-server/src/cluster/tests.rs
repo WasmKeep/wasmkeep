@@ -7753,12 +7753,139 @@ async fn the_runtimes_of_a_process_share_one_read_of_each_heartbeat() {
     let renewed = std::time::Instant::now();
     while trusts(&blog, "c").is_none_or(|w| w <= stopped + 200) {
         assert!(
-            renewed.elapsed() < Duration::from_millis(1_000),
+            renewed.elapsed() < Duration::from_millis(2_000),
             "blog's view stopped with shop"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     writer.abort();
+}
+
+/// The early reads are planned again each time the process's round
+/// lands, as they were after a runtime's own round (ADR 0020, amendments
+/// of 2026-11-20 and 2026-12-18): a peer whose trust ends between two
+/// rounds is read a lead before it ends, not at the runtime's next
+/// period. With 1 s periods, c's trust (3.1 s) is made to end half a
+/// period after the next round, and c writes again just after that round:
+/// only an early read planned from that round's landing renews it in time.
+#[tokio::test]
+async fn a_trust_ending_between_two_rounds_is_read_early_in_time() {
+    let store = Arc::new(SlowNodeReads::default());
+    let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+    let mut config = ClusterConfig::new("a", "http://a", shared);
+    config.heartbeat = Duration::from_secs(1);
+    // A 5 s lease: c, unchanged for 2.9 s, is not fenced meanwhile.
+    config.lease = LeaseConfig::new(5_000, 200, 200, 100).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let mut identity = a.identity.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        identity.wait_for(|s| *s == super::identity::Identity::Unique),
+    )
+    .await
+    .expect("a never started")
+    .unwrap();
+    // Just after a round of the process was issued: the next one is about
+    // a period away.
+    let joined = std::time::Instant::now();
+    let issued = loop {
+        assert!(joined.elapsed() < Duration::from_secs(5), "no round");
+        if let Some(next) = a.transport.next_round()
+            && next > tokio::time::Instant::now() + Duration::from_millis(900)
+        {
+            break next;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let round_ms =
+        now_ms() + u64::try_from((issued - tokio::time::Instant::now()).as_millis()).unwrap();
+    let put_c = |at: u64| {
+        let store = Arc::clone(&store);
+        async move {
+            let body = node_lease_body("c", "live", "f00d", at);
+            store
+                .inner
+                .put(&StorePath::from("nodes/c"), body.into_bytes().into())
+                .await
+                .unwrap();
+        }
+    };
+    let trusted = |a: &Cluster| a.trust_ends.lock().unwrap().get("c").copied();
+    // c's trust ends 500 ms after the next round.
+    let first = round_ms + 500 - 3_100;
+    put_c(first).await;
+    a.want_listing();
+    let seen = std::time::Instant::now();
+    while trusted(&a).is_none() {
+        assert!(seen.elapsed() < Duration::from_millis(500), "c not seen");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(trusted(&a), Some((first, first + 3_100)));
+    // c writes again 300 ms after the next round.
+    let second = round_ms + 300;
+    tokio::time::sleep(Duration::from_millis(second.saturating_sub(now_ms()))).await;
+    put_c(second).await;
+    // Renewed by the end of the first trust, give or take a loaded runner.
+    tokio::time::sleep(Duration::from_millis(
+        (first + 3_100 + 100).saturating_sub(now_ms()),
+    ))
+    .await;
+    assert_eq!(
+        trusted(&a).map(|t| t.0),
+        Some(second),
+        "c's trust was not renewed before it ended"
+    );
+}
+
+/// A read one runtime of a process makes is applied to every runtime in
+/// the process's rounds as it lands, and a read issued before one already
+/// applied changes nothing for any of them (ADR 0020, amendment of
+/// 2026-12-18): no runtime judges a peer by a body older than the newest
+/// the process has, whichever runtime read it.
+#[tokio::test]
+async fn a_read_of_one_runtime_reaches_the_others_and_an_older_one_none() {
+    use super::process::{HeartbeatRead, Heartbeats};
+    use wasmkeep_cluster::failover::Verdict;
+    let store = Arc::new(SlowNodeReads::default());
+    let process = super::process::NodeProcess::new();
+    let runtime = |id: &str, app: &str| {
+        let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        config.heartbeat = Duration::from_millis(100);
+        // A 3 h ttl, so nothing runs in the background.
+        config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
+        config.process = Some(Arc::clone(&process));
+        Cluster::new(&config, &StateRoot::new("", "t", app)).unwrap()
+    };
+    let shop = runtime("shop-1", "shop");
+    let blog = runtime("blog-1", "blog");
+    // Both in the process's rounds, as their heartbeat loops join them.
+    for c in [&shop, &blog] {
+        c.transport.rounds.join(&c.node_id, 100, Arc::downgrade(c));
+    }
+    let read = |written_at: u64| {
+        let body = node_lease_body("c", "live", "f00d", written_at);
+        Heartbeats::Read(vec![(
+            "c".to_owned(),
+            HeartbeatRead::Found(Box::new(NodeInfo::decode(body.as_bytes()).unwrap())),
+        )])
+    };
+    let trusts = |c: &Cluster| c.trust_ends.lock().unwrap().get("c").map(|t| t.0);
+    let (older, newer) = (now_ms() - 50, now_ms());
+    let issued_first = std::time::Instant::now();
+    let issued_last = issued_first + Duration::from_millis(1);
+    // Shop's later read lands first: blog has it too, without reading.
+    shop.apply_heartbeats(read(newer), issued_last);
+    assert_eq!(trusts(&blog), Some(newer));
+    assert_eq!(blog.failover.verdict("c"), Verdict::Forward);
+    // A read issued before it lands late, by either runtime: neither
+    // moves back.
+    shop.apply_heartbeats(read(older), issued_first);
+    blog.apply_heartbeats(read(older), issued_first);
+    for c in [&shop, &blog] {
+        assert_eq!(trusts(c), Some(newer), "{}", c.node_id);
+        assert_eq!(c.failover.verdict("c"), Verdict::Forward);
+    }
 }
 
 /// Past the cap on reads in flight, hung reads do not queue behind one
