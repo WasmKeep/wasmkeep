@@ -8,6 +8,12 @@ Run: python3 bench/idle-requests.py --endpoint http://127.0.0.1:5055 \
   --output bench/results/DATE-COMMIT-idle-bucket-requests.csv
 No remote endpoints or credentials are accepted. No actor traffic is generated.
 Each GET source must be within 10% of the model (unknown keys fail).
+Peer bodies (`nodes/*`) are read once a period, and again at each listing of
+`nodes/` (every ten periods), either by each app's runtime or once by the
+process: the harness accepts both, the same number of reads for every body,
+and writes the number of readers it measured (a `model` row).
+Every request is read by key family, from the wire and from the server's
+`family` label; the two must agree, and none may be `other`.
 The CSV contains exact key/status counts and separate summed server metrics;
 not_found is a subset of GET, never added to it. Startup is excluded.
 """
@@ -43,20 +49,106 @@ def http(url, method='GET', host=None):
 
 
 def metrics(addr):
+    """The node's bucket requests by (operation, family, status)."""
     result = Counter()
-    for op, status, value in re.findall(
-            r'^wasmkeep_bucket_requests_total\{operation="([^"]+)",status="([^"]+)"\} (\d+)$',
-            http(f'http://{addr}/metrics'), re.M):
-        result[op, status] += int(value)
+    for labels, value in re.findall(r'^wasmkeep_bucket_requests_total\{([^}]*)\} (\d+)$',
+                                    http(f'http://{addr}/metrics'), re.M):
+        label = dict(re.findall(r'(\w+)="([^"]*)"', labels))
+        result[label['operation'], label['family'], label['status']] += int(value)
     if not result:
         raise RuntimeError('no bucket metrics')
     return result
 
 
+# The server's `family` label (crates/wasmkeep-server/src/counted_store.rs);
+# scripts/test_idle_requests.py checks this copy against its table.
+FAMILIES = ('nodes', 'control', 'formats', 'apps', 'assets', 'wal', 'snapshot', 'history',
+            'owners', 'leases', 'alarms', 'moves', 'deletes', 'restores', 'ended', 'blobs',
+            'other')
+STATE = {'owners': 'owners', 'leases': 'leases', 'alarms': 'alarms', 'moves': 'moves',
+         'deletes': 'deletes', 'restores': 'restores', 'ended': 'ended', 'blobs': 'blobs',
+         'blob-usage': 'blobs', 'blob-sweeps': 'blobs'}
+
+
+def key_family(key):
+    parts = key.split('/')
+    while parts and parts[0] not in ('state', 'apps', 'nodes', 'control', 'formats'):
+        parts.pop(0)
+    root, rest = (parts[0], parts[1:]) if parts else (None, [])
+    at = lambda i: rest[i] if len(rest) > i else None
+    if root in ('nodes', 'control', 'formats'):
+        return root
+    if root == 'apps':
+        return 'assets' if at(2) == '_assets' else 'apps'
+    if root == 'state':
+        if at(2) == 'actors':
+            return {'wal': 'wal', 'snapshot': 'snapshot'}.get(at(5), 'history')
+        return STATE.get(at(2), 'other')
+    return 'other'
+
+
+def wire_status(code):
+    if 200 <= code < 300:
+        return 'ok'
+    return {404: 'not_found', 304: 'precondition', 409: 'precondition',
+            412: 'precondition'}.get(code, 'error')
+
+
+def by_family(counts):
+    """Wire counts (operation, key, HTTP status) as (operation, family, status)."""
+    result = Counter()
+    for (op, key, code), count in counts.items():
+        result[op, key_family(key), wire_status(code)] += count
+    return result
+
+
+def check_families(wire, metric, allowance=10):
+    """Fail when the server attributed a request to `other`, or when the
+    wire and the server's label disagree on a family by more than the
+    snapshots' boundary allowance."""
+    wire = by_family(wire)
+    for (op, family, status), count in sorted(metric.items()):
+        if family == 'other' and count:
+            raise AssertionError(f'{count} {op} {status} attributed to no family (other)')
+    for op, family, status in sorted(set(wire) | {k for k, v in metric.items() if v}):
+        if abs(wire[op, family, status] - metric[op, family, status]) > allowance:
+            raise AssertionError(f'{op} {family} {status}: wire {wire[op, family, status]}, '
+                                 f'metric {metric[op, family, status]}')
+
+
+PERIOD = 3  # seconds: the default heartbeat and pointer period
+# A reader's scheduled listing of `nodes/` every this many periods reads each
+# body (wasmkeep_cluster::membership::FULL_LISTING_EVERY): one read in
+# eleven of a body comes with that listing.
+LISTING_EVERY = 10
+PEER_READS = 1 + 1 / LISTING_EVERY
+
+
+def peer_reads_per_period(counts, apps, elapsed):
+    """How many readers read each `nodes/<id>` body: `apps` when every
+    app's runtime reads its peers itself, 1 when the process reads each
+    once. Each reader reads every body once a period and again at each of
+    its listings; every one of the 3 × apps bodies the same, within 10%."""
+    reads = Counter()
+    for (op, key, _), count in counts.items():
+        if op == 'get' and key.startswith('nodes/'):
+            reads[key] += count
+    if len(reads) != 3 * apps:
+        raise AssertionError(f'nodes: {len(reads)} bodies read, {3 * apps} expected')
+    per_period = {key: count * PERIOD / elapsed for key, count in reads.items()}
+    for k in sorted({1, apps}):
+        if all(abs(r / (k * PEER_READS) - 1) <= .10 for r in per_period.values()):
+            return k
+    raise AssertionError(f'nodes: reads a period {sorted(per_period.items())}, '
+                         f'expected each {PEER_READS:.2f} or {apps * PEER_READS:.2f}')
+
+
 def check_get_model(counts, apps, elapsed):
     """Fail on an unaccounted GET or a source outside 10% of its cadence."""
-    expected = {'nodes': apps * apps, 'control/changed': apps / 3, 'blob-usage': apps / 60}
-    expected.update({key: apps / 3 for key in
+    peers = peer_reads_per_period(counts, apps, elapsed)
+    expected = {'nodes': peers * PEER_READS * 3 * apps / PERIOD, 'control/changed': apps / PERIOD,
+                'blob-usage': apps / 60}
+    expected.update({key: apps / PERIOD for key in
                      ('current', 'deleted', 'restoring', 'recreated', 'restored', 'secrets/current')})
     measured = Counter()
     for (op, key, status), count in counts.items():
@@ -161,7 +253,7 @@ def main():
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     with open(args.output, 'w', newline='') as output:
         writer = csv.writer(output)
-        writer.writerow(['commit', 'apps', 'node', 'seconds', 'source', 'operation', 'key', 'status', 'count', 'per_s'])
+        writer.writerow(['commit', 'apps', 'node', 'seconds', 'source', 'operation', 'key', 'family', 'status', 'count', 'per_s'])
         for apps in (1, 2):
             with tempfile.TemporaryDirectory(prefix='idle-requests-') as temp:
                 root = Path(temp)
@@ -216,22 +308,19 @@ def main():
                     if any(c.poll() is not None for c in children):
                         raise RuntimeError('node exited during window')
                     for n, node in enumerate('abc'):
-                        for (op, key, status), count in sorted((after[n] - before[n]).items()):
-                            writer.writerow([commit, apps, node, f'{elapsed:.6f}', 'wire', op, key, status, count, f'{count / elapsed:.6f}'])
-                        for (op, status), count in sorted((after_metrics[n] - before_metrics[n]).items()):
-                            writer.writerow([commit, apps, node, f'{elapsed:.6f}', 'metric', op, '', status, count, f'{count / elapsed:.6f}'])
-                        get_count = sum(c for (op, _, _), c in (after[n] - before[n]).items() if op == 'get')
-                        metric_get = sum(c for (op, _), c in (after_metrics[n] - before_metrics[n]).items() if op == 'get')
+                        wire, metric = after[n] - before[n], after_metrics[n] - before_metrics[n]
+                        for (op, key, status), count in sorted(wire.items()):
+                            writer.writerow([commit, apps, node, f'{elapsed:.6f}', 'wire', op, key, key_family(key), status, count, f'{count / elapsed:.6f}'])
+                        for (op, family, status), count in sorted(metric.items()):
+                            writer.writerow([commit, apps, node, f'{elapsed:.6f}', 'metric', op, '', family, status, count, f'{count / elapsed:.6f}'])
+                        get_count = sum(c for (op, _, _), c in wire.items() if op == 'get')
+                        metric_get = sum(c for (op, _, _), c in metric.items() if op == 'get')
                         print(f'  {node}: {get_count / elapsed:.4f} GET/s; wire={get_count}, metrics={metric_get}', flush=True)
-                        if abs(get_count - metric_get) > 10:
-                            raise RuntimeError('wire/metric mismatch exceeds snapshot boundary allowance')
-                        for label, code in [('ok', 200), ('not_found', 404)]:
-                            wire = sum(c for (op, _, status), c in (after[n] - before[n]).items()
-                                       if op == 'get' and status == code)
-                            metric = (after_metrics[n] - before_metrics[n])['get', label]
-                            if abs(wire - metric) > 10:
-                                raise RuntimeError(f'GET status mismatch: {label}: {wire} vs {metric}')
-                        check_get_model(after[n] - before[n], apps, elapsed)
+                        check_families(wire, metric)
+                        check_get_model(wire, apps, elapsed)
+                        peers = peer_reads_per_period(wire, apps, elapsed)
+                        print(f'  {node}: each peer body read by {peers} reader(s)', flush=True)
+                        writer.writerow([commit, apps, node, f'{elapsed:.6f}', 'model', 'get', 'nodes/', 'nodes', 'readers', peers, ''])
                     output.flush()
                 except BaseException:
                     for log in logs:

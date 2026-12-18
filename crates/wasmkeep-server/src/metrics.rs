@@ -619,13 +619,14 @@ pub(crate) struct Metrics {
     /// the event stopped before answering), rescheduled with backoff.
     pub(crate) alarm_dropped_deliveries: AtomicU64,
     /// Requests to the bucket, by operation (`get`, `head`, `put`, `delete`,
-    /// `list`, `copy`, `rename`, `multipart`) and status (`ok`,
-    /// `not_found`, `precondition`, `error`).
+    /// `list`, `copy`, `rename`, `multipart`), status (`ok`,
+    /// `not_found`, `precondition`, `error`) and the family of the key
+    /// ([`crate::counted_store::FAMILIES`]).
     pub(crate) bucket_requests: Family<AtomicU64>,
     pub(crate) trace_spans_dropped: AtomicU64,
     pub(crate) trace_exports: Family<AtomicU64>,
     /// How long each bucket request took, by operation and status
-    /// (the labels of `bucket_requests`).
+    /// (the labels of `bucket_requests` but its `family`).
     pub(crate) bucket_request_seconds: Family<Histogram<Wide>>,
     /// How much later than asked the runtime woke the probe task.
     pub(crate) runtime_schedule_lag_seconds: Histogram<Wide>,
@@ -1705,8 +1706,13 @@ impl Metrics {
         }
         for operation in BUCKET_OPERATIONS {
             for status in BUCKET_STATUSES {
-                m.bucket_requests
-                    .get(&[("operation", operation), ("status", status)]);
+                for family in crate::counted_store::FAMILIES {
+                    m.bucket_requests.get(&[
+                        ("operation", operation),
+                        ("status", status),
+                        ("family", family),
+                    ]);
+                }
             }
         }
         let one = |f: &Family<AtomicU64>, label: &str, values: &[&str]| {

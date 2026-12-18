@@ -316,10 +316,9 @@ curl -s 127.0.0.1:9100/metrics | grep -E '^wasmkeep_(ready|admission_refused_tot
 ```text
 wasmkeep_ready 1
 ...
-wasmkeep_bucket_requests_total{operation="get",status="ok"} 13
-wasmkeep_bucket_requests_total{operation="get",status="not_found"} 4
-wasmkeep_bucket_requests_total{operation="get",status="precondition"} 0
-wasmkeep_bucket_requests_total{operation="get",status="error"} 0
+wasmkeep_bucket_requests_total{operation="get",status="ok",family="nodes"} 13
+wasmkeep_bucket_requests_total{operation="get",status="not_found",family="apps"} 4
+wasmkeep_bucket_requests_total{operation="get",status="error",family="nodes"} 0
 ...
 wasmkeep_admission_refused_total{reason="access"} 0
 wasmkeep_admission_refused_total{reason="capacity"} 0
@@ -457,7 +456,7 @@ rm -rf .wasmkeep/prod .wasmkeep/cluster
 - **Durable write latency** (`wasmkeep_durable_write_seconds`): your
   bucket's health as actors feel it, and the alert on its p99 says when
   it degrades.
-- **Bucket requests** (`wasmkeep_bucket_requests_total` by operation):
+- **Bucket requests** (`wasmkeep_bucket_requests_total` by operation and family):
   compare them with the bucket's bill after a few days.
 - **Bucket growth**: old history is collected after each actor's
   snapshot, and deploys keep six versions

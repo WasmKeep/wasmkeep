@@ -7,10 +7,23 @@ Usage: python3 -I bench/soak_samples.py <soak dir>/samples.csv
 "Writable again" is, per actor probed after a kill, the time from the kill
 to the end of its first acknowledged probe write. Only Python's standard
 library is used.
+
+With --requests <soak dir> it reports instead the bucket requests the
+nodes made during the run, by operation, key family and status, summed
+over the nodes, from the metrics pages the soak keeps
+(`metrics-start-<id>.txt`, `metrics-kill<n>-<id>.txt`, the killed node's
+`metrics-before-kill<n>-<id>.txt`, `metrics-<id>.txt`). The page after a
+node's `before-kill` page counts from zero (the node restarted); so does a
+page with any series below the page before it, in case the page before the
+kill is missing, and then what the node counted since its last page is
+lost. --seconds adds a rate.
 """
 
 import argparse
 import csv
+from collections import Counter
+import pathlib
+import re
 import sys
 
 
@@ -81,10 +94,72 @@ def report(rows):
     return lines
 
 
+def bucket_requests(page):
+    """`wasmkeep_bucket_requests_total` of one metrics page, by
+    (operation, family, status)."""
+    result = Counter()
+    for labels, value in re.findall(
+        r"^wasmkeep_bucket_requests_total\{([^}]*)\} (\d+)$", page, re.M
+    ):
+        label = dict(re.findall(r'(\w+)="([^"]*)"', labels))
+        result[label["operation"], label["family"], label["status"]] += int(value)
+    return result
+
+
+def requests(directory):
+    """The requests of every node with a start page, from it to its last
+    page, restarts counted from zero."""
+    directory = pathlib.Path(directory)
+    starts = sorted(directory.glob("metrics-start-*.txt"))
+    if not starts:
+        raise ValueError(f"no metrics-start-<id>.txt in {directory}")
+    total = Counter()
+    for start in starts:
+        node = start.name[len("metrics-start-") : -len(".txt")]
+        # (kill, 0 after it / 1 just before it), the end last.
+        order = []
+        for path in directory.glob(f"metrics-*kill*-{node}.txt"):
+            match = re.fullmatch(rf"metrics-(before-)?kill(\d+)-{re.escape(node)}\.txt", path.name)
+            if match:
+                order.append(((int(match[2]), 0 if match[1] else 1), path))
+        pages = [path for _, path in sorted(order)]
+        if (directory / f"metrics-{node}.txt").exists():
+            pages.append(directory / f"metrics-{node}.txt")
+        before = bucket_requests(start.read_text())
+        ended = False
+        for path in pages:
+            now = bucket_requests(path.read_text())
+            restarted = ended or any(now[k] < v for k, v in before.items())
+            total.update(now if restarted else now - before)
+            before = now
+            ended = path.name.startswith("metrics-before-kill")
+    return total
+
+
+def requests_report(directory, seconds):
+    lines = ["operation,family,status,requests,per_s"]
+    for (op, family, status), count in sorted(requests(directory).items()):
+        if count:
+            rate = f"{count / seconds:.3f}" if seconds else ""
+            lines.append(f"{op},{family},{status},{count},{rate}")
+    return lines
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=argparse.FileType("r", encoding="utf-8"))
+    parser.add_argument("input", nargs="?", type=argparse.FileType("r", encoding="utf-8"))
+    parser.add_argument("--requests", metavar="DIR", help="the soak's directory")
+    parser.add_argument("--seconds", type=float, help="the run's length, for a rate")
     args = parser.parse_args()
+    if args.requests:
+        try:
+            lines = requests_report(args.requests, args.seconds)
+        except ValueError as error:
+            parser.error(str(error))
+        sys.stdout.write("\n".join(lines) + "\n")
+        return
+    if args.input is None:
+        parser.error("name samples.csv, or --requests DIR")
     with args.input as source:
         try:
             lines = report(list(csv.DictReader(source)))

@@ -51,5 +51,94 @@ class SoakSamplesTest(unittest.TestCase):
         self.assertEqual(lines[-1], "all,,3,13100,14500,14500,,,")
 
 
+def page(**series):
+    """A metrics page: `put_wal_ok=3` is put, family wal, status ok."""
+    lines = ["# TYPE wasmkeep_bucket_requests_total counter"]
+    for name, value in series.items():
+        op, family, status = name.split("_", 2)
+        lines.append(
+            f'wasmkeep_bucket_requests_total{{operation="{op}",status="{status}",family="{family}"}} {value}'
+        )
+    lines.append('wasmkeep_bucket_request_seconds_count{operation="put",status="ok"} 99')
+    return "\n".join(lines) + "\n"
+
+
+class SoakRequestsTest(unittest.TestCase):
+    def write(self, files):
+        import tempfile
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = pathlib.Path(temp.name)
+        for name, text in files.items():
+            (root / name).write_text(text)
+        return root
+
+    def test_requests_are_read_by_operation_family_and_status(self):
+        self.assertEqual(
+            soak_samples.bucket_requests(page(put_wal_ok=3, get_nodes_not_found=2)),
+            {("put", "wal", "ok"): 3, ("get", "nodes", "not_found"): 2},
+        )
+
+    def test_requests_are_summed_from_the_start_over_kills_and_restarts(self):
+        root = self.write({
+            "metrics-start-a.txt": page(put_wal_ok=10, put_nodes_ok=5),
+            "metrics-start-b.txt": page(put_wal_ok=100, put_nodes_ok=50),
+            # Kill 1 takes a: its own page just before, b's after.
+            "metrics-before-kill1-a.txt": page(put_wal_ok=15, put_nodes_ok=6),
+            "metrics-kill1-b.txt": page(put_wal_ok=130, put_nodes_ok=60),
+            # Kill 2 takes b; a came back and counts from zero.
+            "metrics-before-kill2-b.txt": page(put_wal_ok=140, put_nodes_ok=70),
+            "metrics-kill2-a.txt": page(put_wal_ok=7, put_nodes_ok=2),
+            "metrics-a.txt": page(put_wal_ok=27, put_nodes_ok=12),
+            # b came back and counted past its last page: still from zero.
+            "metrics-b.txt": page(put_wal_ok=200, put_nodes_ok=80),
+        })
+        totals = soak_samples.requests(root)
+        # a: 5, then 7 from zero, then 20. b: 30, 10, then 200 from zero.
+        self.assertEqual(totals[("put", "wal", "ok")], 5 + 7 + 20 + 30 + 10 + 200)
+        self.assertEqual(totals[("put", "nodes", "ok")], 1 + 2 + 10 + 10 + 10 + 80)
+
+    def test_a_restart_without_the_page_before_is_read_from_a_lower_count(self):
+        root = self.write({
+            "metrics-start-a.txt": page(put_wal_ok=10, put_nodes_ok=5),
+            "metrics-start-b.txt": page(put_wal_ok=100, put_nodes_ok=50),
+            # a is killed first: b's page at that kill, then b's at the
+            # second kill, when b itself is killed; a came back and counts
+            # from zero again.
+            "metrics-kill1-b.txt": page(put_wal_ok=130, put_nodes_ok=60),
+            "metrics-kill2-a.txt": page(put_wal_ok=7, put_nodes_ok=2),
+            "metrics-a.txt": page(put_wal_ok=27, put_nodes_ok=12),
+            "metrics-b.txt": page(put_wal_ok=4, put_nodes_ok=1),
+            # No start page: not counted.
+            "metrics-c.txt": page(put_wal_ok=1000),
+        })
+        totals = soak_samples.requests(root)
+        # a: start 10, then a restart (7 below 10: counted from 0), 27:
+        # 7 + 20. b: 30, then a restart, 4.
+        self.assertEqual(totals[("put", "wal", "ok")], 27 + 34)
+        self.assertEqual(totals[("put", "nodes", "ok")], 12 + 11)
+
+    def test_the_requests_report_has_a_line_per_series_and_a_rate(self):
+        root = self.write({
+            "metrics-start-a.txt": page(put_wal_ok=0, get_apps_not_found=0),
+            "metrics-a.txt": page(put_wal_ok=60, get_apps_not_found=30),
+        })
+        self.assertEqual(
+            soak_samples.requests_report(root, 60),
+            [
+                "operation,family,status,requests,per_s",
+                "get,apps,not_found,30,0.500",
+                "put,wal,ok,60,1.000",
+            ],
+        )
+        self.assertEqual(soak_samples.requests_report(root, None)[1], "get,apps,not_found,30,")
+
+    def test_no_start_page_is_an_error(self):
+        root = self.write({"metrics-a.txt": page(put_wal_ok=1)})
+        with self.assertRaisesRegex(ValueError, "metrics-start"):
+            soak_samples.requests(root)
+
+
 if __name__ == "__main__":
     unittest.main()

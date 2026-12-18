@@ -1292,15 +1292,28 @@ An empty alarm sweep lists but reads no objects. File maintenance adds
 on the collector. The source-accounting assertion first rejected
 `blob-usage` as unmodeled; the corrected model includes it.
 
-Each app's membership loop reads every logical node heartbeat, even for
-other apps. With three processes, a second app doubles both the loops
-and the number of heartbeats: membership grows from 1 to 4 GET/s per
-process. The other seven reads per app per 3 seconds double from 2.333
-to 4.667. File-usage reads add 0.017 and 0.033 respectively. Thus
-**3.350 → 8.700 GET/s**, about a 2.6× ratio; there is no
-unexplained multi-app GET source. Sharing a transport does not coalesce
-these independently timed membership observations. No polling or safety
-timing is changed by this investigation.
+On the measured build, each app's membership loop reads every logical
+node heartbeat, even for other apps. With three processes, a second app
+doubles both the loops and the number of heartbeats: membership grows
+from 1 to 4 GET/s per process. The other seven reads per app per 3 seconds
+double from 2.333 to 4.667. File-usage reads add 0.017 and 0.033
+respectively. Thus **3.350 → 8.700 GET/s**, about a 2.6× ratio; there is no
+unexplained multi-app GET source. On that build a shared transport did not
+coalesce these independently timed membership observations. No polling or
+safety timing is changed by this investigation.
+
+**The harness since, by family.** It counts peer bodies per process: every
+`nodes/<id>` body must be read the same number of times, once a period and
+again at each scheduled listing of `nodes/` (every ten periods), either by
+each app's runtime (the measured build: `apps` readers) or once by the
+process for all of them ([ADR 0056](adr/0056-storage-efficiency.md),
+option 2: 1 reader), within 10 %, and the CSV's `model` row names which.
+The table above counted no read at a listing; the harness now does. It
+also reads every request by key family: the server's `family` label on
+`wasmkeep_bucket_requests_total` against the family of each key on the
+wire, by operation and status, and fails when they differ by more than
+the snapshot boundary or when the server put any request under `other`.
+The CSV gains a `family` column. No figure above was measured with it.
 
 **Not-found is a subset of GET.** The server labels each request once
 with `operation` and `status` (`counted_store::get_opts`); total GET is the

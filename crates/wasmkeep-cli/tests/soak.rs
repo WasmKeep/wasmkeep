@@ -34,8 +34,12 @@
 //! Node data and logs go to `WASMKEEP_SOAK_DIR`, or `target/soak/<start>`;
 //! they are kept after the run, with the forensics: `samples.csv` (one row
 //! per write, probe, alarm fired, kill and restart, with wall-clock times,
-//! read by `bench/soak_samples.py`), and each live node's metrics page at
-//! every kill (`metrics-kill<n>-<id>.txt`) and at the end.
+//! read by `bench/soak_samples.py`), and each live node's metrics page as
+//! the kills' schedule starts (`metrics-start-<id>.txt`), at every kill
+//! (`metrics-kill<n>-<id>.txt`; the killed node's own just before it,
+//! `metrics-before-kill<n>-<id>.txt`) and at the end (`metrics-<id>.txt`): the
+//! bucket requests by family, which `bench/soak_samples.py --requests`
+//! sums.
 //!
 //! `WASMKEEP_SOAK_ACTORS` (60 by default) sets how many actors the clients
 //! write to. The run fails if the 99th percentile of "writable again after
@@ -722,6 +726,15 @@ fn three_nodes_against_a_real_bucket() {
     });
     let reads = Arc::new(Mutex::new(Reads::default()));
 
+    // Every node's metrics as the kills' schedule starts: the bucket
+    // requests of the run, by family, are counted from these
+    // (`bench/soak_samples.py --requests`).
+    for (i, id) in NODES.iter().enumerate() {
+        if let Some(page) = nodes.metrics(i).and_then(metrics_page) {
+            std::fs::write(dir.join(format!("metrics-start-{id}.txt")), page).unwrap();
+        }
+    }
+
     // Kills: round robin, one every `kill_every`, the first after one
     // interval; each node comes back after `DOWN`.
     let began = Instant::now();
@@ -778,6 +791,16 @@ fn three_nodes_against_a_real_bucket() {
             }
         }
         std::thread::sleep(Duration::from_millis(due.saturating_sub(now_ms())));
+        // The victim's metrics as its process ends: what it counted
+        // since its previous page, which a restart would lose.
+        if let Some(page) = nodes.metrics(victim).and_then(metrics_page) {
+            let name = format!(
+                "metrics-before-kill{}-{}.txt",
+                kills.len() + 1,
+                NODES[victim]
+            );
+            std::fs::write(dir.join(name), page).unwrap();
+        }
         live.lock().unwrap()[victim] = false;
         let killed = Instant::now();
         events.push((now_ms(), "kill", None, victim, None));

@@ -245,8 +245,8 @@ the app the node serves (`serve --app tenant/app`), or the implicit app
 
 A counter whose labels take a fixed set of values has every series on the
 page from the node's start, at 0: `wasmkeep_failover_waits_total`,
-`wasmkeep_bucket_requests_total` (every operation and status, `error`
-included), `wasmkeep_admission_refused_total`,
+`wasmkeep_bucket_requests_total` (every operation, status and family,
+`error` included), `wasmkeep_admission_refused_total`,
 `wasmkeep_event_cuts_total`, `wasmkeep_forwards_total`,
 `wasmkeep_signatures_refused_full_total`,
 `wasmkeep_signatures_public_dropped_total`,
@@ -343,7 +343,7 @@ its first request.
 | `wasmkeep_node_fences_total` | counter | Fences this node wrote over a node that stopped renewing its lease (crashed, or cut off from the bucket). |
 | `wasmkeep_node_hellos_total` | counter | Signed hellos from peers that just started; each makes this node list `nodes/` at once (at most one early listing per heartbeat period). |
 | `wasmkeep_releases_after_lapse_total` | counter | Actors this node released while its own lease was not valid, the release landing although the lease writes did not: mostly after the lease ran out and before the lease task saw it (an event reached the actor, found its hold no longer valid and gave it up), also between the lease task's seeing the lapse and its ending the holds, and for a hold whose acquisition landed after the lapse. Another node may take those actors at once, without a fence. Counted on the node that released them, when the release was answered: one that landed with its reply lost is not, so read it as a lower bound. Its log warns at the first since the lease was last valid, and gives the count once the lease is valid again. See Failovers below. |
-| `wasmkeep_bucket_requests_total{operation,status}` | counter | Requests this node made to the bucket: cost and errors. See below. |
+| `wasmkeep_bucket_requests_total{operation,status,family}` | counter | Requests this node made to the bucket: cost and errors, by what the key holds. See below. |
 | `wasmkeep_failovers_total` | counter | Actors this node took over whose ownership record still named another node, freed because that node was fenced, released or replaced by a new process. See below. |
 | `wasmkeep_history_collected_total` | counter | Objects of actors' history deleted from the bucket by garbage collection ([ADR 0012](adr/0012-bucket-garbage-collection.md)). |
 | `wasmkeep_history_collect_failures_total` | counter | Garbage-collection passes that failed (a bucket error); the next snapshot tries again. Steadily rising: the bucket refuses deletes. |
@@ -384,7 +384,7 @@ its first request.
 | `wasmkeep_segment_upload_seconds` | histogram | One segment's upload, from its first PUT to the bucket's acknowledgement, resends included (batched and strict classes). Only acknowledged uploads are observed. Compare with `wasmkeep_event_start_rule_wait_seconds` and `wasmkeep_batched_waits_total{reason="age"}`: holds with slow uploads point at the bucket; holds with fast uploads point at the node (capture, budget, CPU). |
 | `wasmkeep_segment_upload_retries_total` | counter | PUTs of a segment sent again after an error, a stall or a race with an earlier attempt. Rising with a healthy node: the bucket or the link is flaky. |
 | `wasmkeep_segment_upload_failures_total` | counter | Segment uploads given up without an acknowledgement (the actor's replication fails or the event errs, as for any failed upload). |
-| `wasmkeep_bucket_request_seconds{operation,status}` | histogram | How long each bucket request took, with the labels of `wasmkeep_bucket_requests_total`; series appear at their first request. A listing counts to its last item or its drop, and a streamed delete's items from the one before. Slow `put` and `get` here with slow lease writes and heartbeat reads is the bucket; compare with `wasmkeep_segment_upload_seconds`, which is one segment from its first PUT to its acknowledgement, resends included. |
+| `wasmkeep_bucket_request_seconds{operation,status}` | histogram | How long each bucket request took, with the labels of `wasmkeep_bucket_requests_total` but `family`; series appear at their first request. A listing counts to its last item or its drop, and a streamed delete's items from the one before. Slow `put` and `get` here with slow lease writes and heartbeat reads is the bucket; compare with `wasmkeep_segment_upload_seconds`, which is one segment from its first PUT to its acknowledgement, resends included. |
 | `wasmkeep_runtime_schedule_lag_seconds` | histogram | A task sleeps 100 ms in a loop and records how much later than that it woke: the delay before the node's async runtime ran a ready task. Near zero on a healthy node. See [reading scheduling lag](#reading-scheduling-lag). |
 | `wasmkeep_batched_waits_total{reason}` | counter | Times a batched actor's next event waited at the end of the one before (the event-start rule), by `reason`: `age` (a commit waited unsent past `--max-unsent-age`), `bytes` (the next segment was full, an event was over the cap, or the WAL asked for a checkpoint) and `budget` (the node's budget of segments in flight was full). |
 | `wasmkeep_flush_seconds` | histogram | How long a batched `storage.flush` (or `exec-durable`'s flush) took, answered `ok` or not. |
@@ -559,6 +559,16 @@ index, replication, restores and following a deployed app. `operation` is
 | `precondition` | A conditional write or read lost its condition (the object exists, or changed since it was read). Routine for leases: another node won the race. |
 | `error` | Anything else: unreachable bucket, refused credentials, throttling, a server error. |
 
+`family` is what the key holds, read from where the bucket's layout puts
+it (the same set as the `family` attribute of the `bucket` trace span):
+`nodes` (node leases and heartbeats), `control` (drain intents and their change marker), `formats`, `apps` (deploy pointers, manifests, components, secrets), `assets`, `wal`, `snapshot`, `history` (the rest of an actor's history), `owners`, `leases`, `alarms`, `moves`, `deletes`, `restores`, `ended`, `blobs` (files, their usage and sweeps), `other`. A listing takes the family of its prefix, a copy or a
+rename that of its source; a listing of a whole root or of no prefix, and
+a delete that failed before naming its key, are `other`. The set is fixed,
+so the series are bounded. `sum by (family)` of a `rate()` is what each
+part of the cluster costs in requests:
+[Bucket requests at rest](benchmarks.md#bucket-requests-at-rest) reads it
+that way.
+
 Watch `status="error"`; the other two are part of normal operation. A
 listing counts once per call, however many pages it took: S3 and R2 return
 1,000 keys a page, so a restore of an actor with 10,000 objects in the
@@ -690,7 +700,7 @@ default, and filters by node and class.
 | Overview | Nodes ready and not ready (with the reason), resident actors, open WebSockets, failovers over the time range. |
 | Events | Events per second by class and outcome, the failed share by class, duration p50 and p99, events stopped by the host (wall clock, lost lease, CPU budget). |
 | Actors and placement | Wakes and hibernations, instantiation p50 and p99, forwards by kind, alarm admission retries. |
-| Bucket and leases | Bucket requests by operation and by status, durable write p50 and p99, bucket errors and node lease failures per node, failovers per node. |
+| Bucket and leases | Bucket requests by operation and by status (the `family` label is summed over), durable write p50 and p99, bucket errors and node lease failures per node, failovers per node. |
 | Failover waits and refusals | Requests kept for a takeover, by how the wait ended; admissions refused, by reason. |
 
 A test (`the_grafana_dashboard_uses_only_metrics_that_exist`) fails if the
