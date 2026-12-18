@@ -59,6 +59,12 @@ pub(crate) enum Cover {
 /// What this node keeps for the removal of ended actors' records.
 #[derive(Debug, Default)]
 pub(crate) struct Removals {
+    /// The refusal of an app recreated or restored since this node started
+    /// was logged (once a node: its runtime's epoch never changes).
+    other_epoch_logged: std::sync::atomic::AtomicBool,
+    /// The pass's rounds are stalled, their raise refused or failed:
+    /// logged when it starts, and when it clears.
+    rounds_stalled: std::sync::atomic::AtomicBool,
     /// This runtime's app epoch (ADR 0030, section 2), set once when the
     /// node starts its removal tasks: the pass's raise and a job's removal
     /// are refused once the app was recreated or restored since.
@@ -326,12 +332,26 @@ impl Cluster {
     /// is raised ([`removal::raise_floor_above_zero`]).
     pub(crate) async fn cover_floor(self: &Arc<Self>, g: u64) -> Cover {
         if let Err(why) = self.removal_app_epoch_ok().await {
-            tracing::debug!(%why, "removal pass: no round now");
+            if why == Self::OTHER_EPOCH {
+                if !self
+                    .removals
+                    .other_epoch_logged
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::warn!(tenant = %self.root.tenant(), app = %self.root.app(), "removal pass: the app was recreated or restored since this node started, so no ended actor is removed here; restart the node to resume removals");
+                }
+                tracing::debug!(%why, "removal pass: no round now");
+            } else {
+                self.round_stalled(&why);
+            }
             return Cover::Failed;
         }
         let epoch = self.validity.epoch();
         let may_send = self.removal_may_send(epoch);
         if !may_send() {
+            self.round_stalled(
+                "this node's lease is not valid with a request's time to spare, or the app's tombstone was seen",
+            );
             return Cover::Failed;
         }
         let key = wasmkeep_cluster::generation_floor::key(&self.root);
@@ -344,12 +364,45 @@ impl Cluster {
         )
         .await
         {
-            Ok(true) => Cover::Covered(FloorCovered { epoch, floor: g }),
-            Ok(false) => Cover::Zero,
+            Ok(true) => {
+                self.round_cleared();
+                Cover::Covered(FloorCovered { epoch, floor: g })
+            }
+            Ok(false) => {
+                self.round_cleared();
+                Cover::Zero
+            }
             Err(e) => {
-                tracing::debug!(error = %e, "removal pass: raising the generation floor for a round failed");
+                self.round_stalled(&format!(
+                    "raising the generation floor for a round failed: {e}"
+                ));
                 Cover::Failed
             }
+        }
+    }
+
+    /// A round's raise was refused or failed: no removal runs until one
+    /// answers. At WARN when the stall starts, at debug while it lasts.
+    fn round_stalled(&self, why: &str) {
+        if self
+            .removals
+            .rounds_stalled
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::debug!(%why, "removal pass: no round now");
+        } else {
+            tracing::warn!(tenant = %self.root.tenant(), app = %self.root.app(), %why, "removal pass: stalled; no ended actor is removed until a round's raise of the generation floor answers");
+        }
+    }
+
+    /// A round's raise answered: a stall, if any, cleared (at INFO).
+    fn round_cleared(&self) {
+        if self
+            .removals
+            .rounds_stalled
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::info!(tenant = %self.root.tenant(), app = %self.root.app(), "removal pass: resumed, a round's raise of the generation floor answered");
         }
     }
 

@@ -791,6 +791,11 @@ impl Cluster {
         }
     }
 
+    /// Why [`Self::app_epoch_is`] refuses an app recreated or restored
+    /// since this node started.
+    pub(crate) const OTHER_EPOCH: &'static str =
+        "the app was recreated or restored since this node started";
+
     /// Whether the app is neither deleted nor restoring and still at
     /// `epoch`, this runtime's, from its markers read now (`Err`: why not,
     /// or no answer): the reclaim of removed actors' local files (ADR 0054,
@@ -798,7 +803,7 @@ impl Cluster {
     pub(crate) async fn app_epoch_is(&self, epoch: &str) -> Result<(), String> {
         match self.fresh_app_epoch().await {
             Ok(fresh) if fresh == epoch => Ok(()),
-            Ok(_) => Err("the app was recreated or restored since this node started".into()),
+            Ok(_) => Err(Self::OTHER_EPOCH.into()),
             Err(Markers::Gone(why) | Markers::Unread(why)) => Err(why),
         }
     }
