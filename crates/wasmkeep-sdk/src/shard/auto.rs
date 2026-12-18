@@ -468,15 +468,16 @@ pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
         },
         crate::schema::Table {
             name: "wasmkeep_shard_auto_ops",
-            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_auto_ops (op INTEGER PRIMARY KEY, at INTEGER NOT NULL)",
-            columns: &[("op", "INTEGER"), ("at", "INTEGER")],
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_auto_ops (op INTEGER PRIMARY KEY, at INTEGER NOT NULL, mark INTEGER NOT NULL)",
+            columns: &[("op", "INTEGER"), ("at", "INTEGER"), ("mark", "INTEGER")],
         },
         crate::schema::Table {
             name: "wasmkeep_shard_auto_change",
-            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_auto_change (request BLOB PRIMARY KEY, reopen_limit INTEGER NOT NULL, why TEXT)",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_auto_change (request BLOB PRIMARY KEY, reopen_limit INTEGER NOT NULL, mark INTEGER NOT NULL, why TEXT)",
             columns: &[
                 ("request", "BLOB"),
                 ("reopen_limit", "INTEGER"),
+                ("mark", "INTEGER"),
                 ("why", "TEXT"),
             ],
         },
@@ -758,23 +759,40 @@ pub(crate) fn replace_policy(db: &mut dyn Db, p: Policy) -> Result<(), Error> {
 pub(crate) fn status_in(db: &mut dyn Db) -> Result<AutoStatus, Error> {
     Ok(status_of(&load(db)?))
 }
+/// The pending decision as kept: the source and the decision's mark.
+fn pending_of(shard: &str, mark: u64) -> String {
+    format!("{shard} {mark}")
+}
+/// The shard a pending decision was sent to.
+fn pending_shard(pending: &str) -> &str {
+    pending.split(' ').next().unwrap_or_default()
+}
+/// At `begin`, before anything else (A3, step 5): the keeper grants an
+/// automatic change only for the decision it is waiting on, from that
+/// source, while the policy is `on`. A `start` that outlived its reading
+/// (the reading after it found no change row and decided again, or the
+/// policy stopped or was turned off) is refused, and its source drops it.
+pub(crate) fn stands_behind(db: &mut dyn Db, caller: &str, mark: u64) -> Result<bool, Error> {
+    let row = load(db)?;
+    Ok(row.state == "on" && row.pending.as_deref() == Some(pending_of(caller, mark).as_str()))
+}
 /// At `begin`: a source's mark after the ask says the change is automatic.
 /// Recorded with the grant (`op`), and the pending decision is resolved
 /// whatever the answer.
 pub(crate) fn on_begin(
     db: &mut dyn Db,
     caller: &str,
-    marked: bool,
+    mark: Option<u64>,
     granted: Option<u64>,
     now: u64,
 ) -> Result<(), Error> {
-    if !marked {
+    let Some(mark) = mark else {
         return Ok(());
-    }
+    };
     if let Some(op) = granted {
         db.exec(
-            "INSERT OR REPLACE INTO wasmkeep_shard_auto_ops (op, at) VALUES (?1, ?2)",
-            &[i(op), i(now)],
+            "INSERT OR REPLACE INTO wasmkeep_shard_auto_ops (op, at, mark) VALUES (?1, ?2, ?3)",
+            &[i(op), i(now), i(mark)],
         )
         .map_err(sql)?;
         db.exec(
@@ -784,7 +802,7 @@ pub(crate) fn on_begin(
         .map_err(sql)?;
     }
     let mut row = load(db)?;
-    if row.pending.as_deref() == Some(caller) {
+    if row.pending.as_deref() == Some(pending_of(caller, mark).as_str()) {
         row.pending = None;
         if granted.is_some() {
             row.refused = 0;
@@ -980,7 +998,7 @@ pub(crate) fn alarm<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<Option<u
     // granted, refused, or gone from its shard.
     if let Some(s) = row.pending.clone() {
         let there = names
-            .shard_number(&s)
+            .shard_number(pending_shard(&s))
             .and_then(|n| reading.views.get(n as usize))
             .is_some_and(|v| v.change.is_some());
         if !there {
@@ -1063,13 +1081,17 @@ pub(crate) fn alarm<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<Option<u
             },
         ),
     };
-    // 6. Recorded before it is sent; `start` is the last call.
-    row.pending = Some(shard.clone());
+    // 6. Recorded before it is sent; `start` is the last call. The mark
+    // names this decision: the source sends it back with `begin`, and the
+    // keeper grants only the decision still pending.
+    // Readings are an interval apart: the reading's clock tells them apart.
+    let mark = now.max(1);
+    row.pending = Some(pending_of(&shard, mark));
     row.found = decision.to_string();
     save(env, &row)?;
     let mut w = Writer::default();
     ask.encode(&mut w);
-    w.u64(p.reopen_limit);
+    w.u64(p.reopen_limit).u64(mark);
     let answer = env.call(&shard, "start", w.finish());
     let mut row = load(env)?;
     match answer {
@@ -1279,12 +1301,17 @@ pub(crate) fn aside<E: Env, S: Store>(
 }
 /// At `start`: the limit after the ask's fields marks the change automatic.
 /// Kept keyed by the change's request, in the transaction of its row.
-pub(crate) fn mark_start(db: &mut dyn Db, request: &[u8], limit: u64) -> Result<(), Error> {
+pub(crate) fn mark_start(
+    db: &mut dyn Db,
+    request: &[u8],
+    limit: u64,
+    mark: u64,
+) -> Result<(), Error> {
     db.exec("DELETE FROM wasmkeep_shard_auto_change", &[])
         .map_err(sql)?;
     db.exec(
-        "INSERT INTO wasmkeep_shard_auto_change (request, reopen_limit) VALUES (?1, ?2)",
-        &[Value::Blob(request.to_vec()), i(limit)],
+        "INSERT INTO wasmkeep_shard_auto_change (request, reopen_limit, mark) VALUES (?1, ?2, ?3)",
+        &[Value::Blob(request.to_vec()), i(limit), i(mark)],
     )
     .map_err(sql)?;
     Ok(())
@@ -1295,6 +1322,17 @@ pub(crate) fn limit_of(db: &mut dyn Db, request: &[u8]) -> Result<Option<u64>, E
     let rows = db
         .query(
             "SELECT reopen_limit FROM wasmkeep_shard_auto_change WHERE request = ?1",
+            &[Value::Blob(request.to_vec())],
+        )
+        .map_err(sql)?;
+    Ok(int(rows.first().and_then(|r| r.first())))
+}
+/// The keeper's mark of the change asked as `request`, sent back with
+/// `begin`.
+pub(crate) fn mark_of(db: &mut dyn Db, request: &[u8]) -> Result<Option<u64>, Error> {
+    let rows = db
+        .query(
+            "SELECT mark FROM wasmkeep_shard_auto_change WHERE request = ?1",
             &[Value::Blob(request.to_vec())],
         )
         .map_err(sql)?;

@@ -865,8 +865,8 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
     let mut w = Writer::default();
     w.bytes(&row.request);
     ask.encode(&mut w);
-    if super::auto::limit_of(env, &row.request)?.is_some() {
-        w.u64(1);
+    if let Some(mark) = super::auto::mark_of(env, &row.request)? {
+        w.u64(mark);
     }
     let keeper = keeper_of(env)?;
     match env.call(&keeper, "begin", w.finish()) {
@@ -1609,7 +1609,9 @@ fn start<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     let ask = Ask::decode(&mut r)?;
     // After the ask: the keeper's reopen limit, which marks the change
     // automatic (amendment of 2026-12-18, A4).
+    // Then the keeper's mark of its decision, sent back with `begin`.
     let limit = r.u64().filter(|l| *l > 0);
+    let mark = r.u64().filter(|m| *m > 0).unwrap_or(1);
     end(&r);
     names_of(env)?;
     if let Some(row) = load(env)? {
@@ -1650,7 +1652,7 @@ fn start<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     transaction(env, false, |db| {
         save(db, &row)?;
         match limit {
-            Some(l) => super::auto::mark_start(db, &row.request, l),
+            Some(l) => super::auto::mark_start(db, &row.request, l, mark),
             None => super::auto::forget(db, &row.request),
         }
     })?;

@@ -115,6 +115,14 @@ fn automatic_changes_at_every_step_under_faults() {
                 next_shard <= small_policy().max_numbers,
                 "seed {seed}: next shard {next_shard}"
             );
+            // Each decision is granted at most once (M1).
+            let marks = r.w.auto_marks();
+            let distinct: BTreeSet<u64> = marks.iter().copied().collect();
+            assert_eq!(
+                distinct.len(),
+                marks.len(),
+                "seed {seed}: a decision granted twice: {marks:?}"
+            );
             let n = r.w.map().entries.len();
             if n > entries {
                 splits += 1;
@@ -226,6 +234,100 @@ fn a_policy_that_would_split_forever_stops_with_its_reason() {
     r.w.now.set(r.w.now.get() + 10_000);
     let _ = r.w.deliver(DRIVER, KEEPER, "status", &[]);
     assert_eq!(r.w.actors[KEEPER].borrow().alarm, None);
+}
+
+/// A world whose shard 0 is above `split_above`, with the policy on.
+fn grown(seed: u64) -> Run {
+    let r = Run::new(seed, small());
+    r.w.set_auto(Policy {
+        split_above: 1 << 10,
+        merge_below: 0,
+        ..small_policy()
+    });
+    for n in 0..8 {
+        let _ = r.w.client(
+            &shard(0),
+            format!("large{n}").as_bytes(),
+            KeyOp::Put {
+                value: vec![b'y'; 300],
+                options: PutOptions::default(),
+            },
+        );
+    }
+    r
+}
+impl World {
+    /// The marks of the automatic changes the keeper granted, one per op.
+    fn auto_marks(&self) -> Vec<u64> {
+        self.ctx(KEEPER, true)
+            .query("SELECT mark FROM wasmkeep_shard_auto_ops ORDER BY op", &[])
+            .unwrap()
+            .iter()
+            .map(|r| match r[0] {
+                Value::Integer(m) => m as u64,
+                _ => panic!("{r:?}"),
+            })
+            .collect()
+    }
+    /// Runs the shards' alarms (not the keeper's) until none is set, or
+    /// `n` of them.
+    fn shards_settle(&self, n: usize) {
+        for _ in 0..n {
+            let Some((at, name)) = self
+                .actors
+                .iter()
+                .filter(|(n, _)| n.as_str() != KEEPER)
+                .filter_map(|(n, a)| a.borrow().alarm.map(|t| (t, n.clone())))
+                .min()
+            else {
+                return;
+            };
+            self.now.set(self.now.get().max(at));
+            self.fire(&name);
+        }
+    }
+}
+
+/// M1 (A3, step 5): a `start` the policy no longer stands behind is refused
+/// at `begin`: after `auto_off`, and after the policy was set again (its
+/// pending decision gone). The source drops it; no automatic grant.
+#[test]
+fn a_start_the_policy_no_longer_stands_behind_is_refused_at_begin() {
+    for again in [false, true] {
+        let r = grown(36);
+        let before = r.w.map();
+        // The reading decides and sends `start`; the source's `begin` waits
+        // for its alarm.
+        r.w.read_now();
+        assert!(r.w.auto().found.starts_with("split"), "{:?}", r.w.auto());
+        assert!(r.w.change_row(&shard(0)).is_some());
+        if again {
+            r.w.set_auto(Policy {
+                split_above: 1 << 10,
+                merge_below: 0,
+                ..small_policy()
+            });
+            r.w.actors[KEEPER].borrow_mut().alarm = None;
+        } else {
+            let off =
+                r.w.deliver(DRIVER, KEEPER, "auto", &auto::encode_auto(None));
+            assert_eq!(off.map(|a| a.0), Ok(200));
+        }
+        r.w.shards_settle(200);
+        assert!(r.w.change_row(&shard(0)).is_none(), "the source kept it");
+        assert!(
+            r.w.auto_marks().is_empty(),
+            "granted: {:?}",
+            r.w.auto_marks()
+        );
+        assert!(!r.w.keeper_busy());
+        assert_eq!(r.w.map(), before);
+    }
+    // The decision still pending is granted, once.
+    let r = grown(37);
+    r.w.read_now();
+    r.w.shards_settle(1);
+    assert_eq!(r.w.auto_marks().len(), 1);
 }
 
 /// A4: a held map starts nothing: the reading stops, `held`, before it

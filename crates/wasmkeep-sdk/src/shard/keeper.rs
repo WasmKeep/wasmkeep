@@ -481,7 +481,7 @@ fn begin<E: Env, D: Dir>(
     let args = before[..before.len() - r.rest().len()].to_vec();
     // After the ask: the source's mark of an automatic change (amendment of
     // 2026-12-18, A1), outside the arguments a repeat must match.
-    let marked = r.u64() == Some(1);
+    let mark = r.u64().filter(|m| *m > 0);
     end(&r);
     if names.shard_number(caller).is_none() {
         return Err(Error::Forbidden);
@@ -558,6 +558,17 @@ fn begin<E: Env, D: Dir>(
         save(db, k)?;
         Ok(seq)
     };
+    // An automatic change the policy no longer stands behind (A3, step 5).
+    if let Some(m) = mark
+        && !super::auto::stands_behind(env, caller, m)?
+    {
+        let answer = b"refused: the policy no longer asks for this change\n".to_vec();
+        transaction(env, false, |db| {
+            record(db, &k, 409, &answer, None, "refused", None)?;
+            super::auto::on_begin(db, caller, mark, None, now)
+        })?;
+        return flushed(env, (409, answer));
+    }
     if let Some(current) = k.current {
         let busy = grant_where(env, "seq = ?1", &[i(current)])?
             .and_then(|g| g.op)
@@ -567,7 +578,7 @@ fn begin<E: Env, D: Dir>(
         let answer = format!("{busy}\n").into_bytes();
         transaction(env, false, |db| {
             record(db, &k, 409, &answer, None, "refused", None)?;
-            super::auto::on_begin(db, caller, marked, None, now)
+            super::auto::on_begin(db, caller, mark, None, now)
         })?;
         return flushed(env, (409, answer));
     }
@@ -576,7 +587,7 @@ fn begin<E: Env, D: Dir>(
         let answer = b"refused: a move is granted only while the map is held\n".to_vec();
         transaction(env, false, |db| {
             record(db, &k, 409, &answer, None, "refused", None)?;
-            super::auto::on_begin(db, caller, marked, None, now)
+            super::auto::on_begin(db, caller, mark, None, now)
         })?;
         return flushed(env, (409, answer));
     }
@@ -590,7 +601,7 @@ fn begin<E: Env, D: Dir>(
             let answer = format!("refused: {why}\n").into_bytes();
             transaction(env, false, |db| {
                 record(db, &k, 409, &answer, None, "refused", None)?;
-                super::auto::on_begin(db, caller, marked, None, now)
+                super::auto::on_begin(db, caller, mark, None, now)
             })?;
             return flushed(env, (409, answer));
         }
@@ -617,7 +628,7 @@ fn begin<E: Env, D: Dir>(
             Some((change.as_ref(), &target)),
         )?;
         k.current = Some(seq);
-        super::auto::on_begin(db, caller, marked, Some(op), now)?;
+        super::auto::on_begin(db, caller, mark, Some(op), now)?;
         save(db, &k)
     })?;
     flushed(env, (200, answer))
