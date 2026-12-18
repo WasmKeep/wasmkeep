@@ -88,7 +88,18 @@ _module("wit_world")
 _module("wit_world.exports")
 _module("wit_world.imports")
 _module("wit_world.imports.actors", Request=Request, Response=Response, call=_call)
-for _name in ("alarms", "env", "storage", "websockets", "streams", "wasi_http_types", "wasmkeep_actor_types"):
+for _name in (
+    "alarms",
+    "env",
+    "storage",
+    "websockets",
+    "streams",
+    "wasi_http_types",
+    "wasmkeep_actor_types",
+    "outgoing_handler",
+    "poll",
+    "monotonic_clock",
+):
     _module("wit_world.imports." + _name)
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))

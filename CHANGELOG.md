@@ -35,6 +35,18 @@ The text under a version's heading is its GitHub release text
 - **`wasmkeep-runtime`: wait classes** (#716): `WaitClass`,
   `PATIENT_SHARE`, `Mailboxes::submit_wait_as` and
   `Mailboxes::submit_wait_timed_as`.
+- **Outbound HTTP in the Python SDK**: `http.fetch(url, method=, headers=,
+  body=, timeout_ms=, limit=)` sends one request and returns a `Fetched`
+  (`status`, `headers`, `header_list`, `fields`, `body`, `text()`,
+  `json()`), raising `http.FetchError` when there is no response or its
+  body breaks before its end; `http.fetch_all([http.FetchRequest(...)])`
+  sends several at once (at most 16 open, the host's limit per actor) and
+  returns one `FetchResult` per request, in order. Both have the Rust,
+  TypeScript and Go SDKs' semantics and pass the same `fetch_langs` cases
+  (a new Python guest, `tests/guests/py-fetch`), with a stalled-body
+  timeout case added for Rust and Python. This ends Python's language
+  support exception (criterion 4): Python is plainly Supported. The
+  counter component grows by 41 KB (18.81 to 18.85 MB).
 
 ### Changed
 

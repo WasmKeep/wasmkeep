@@ -882,6 +882,7 @@ jobs:
           for ex in examples/c-*/; do "$ex/build.sh"; done
           for ex in examples/zig-*/; do ZIG="python -m ziglang" "$ex/build.sh"; done
           for ex in examples/py-*/; do "$ex/build.sh"; done
+          crates/wasmkeep-server/tests/guests/py-fetch/build.sh
           for ex in examples/go-*/; do "$ex/build.sh"; done
           crates/wasmkeep-server/tests/guests/go-fetch/build.sh
           crates/wasmkeep-server/tests/guests/go-fetch/build-std.sh

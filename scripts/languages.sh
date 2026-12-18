@@ -131,6 +131,8 @@ for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm 
     exit 1
   fi
 done
+echo '-- crates/wasmkeep-server/tests/guests/py-fetch'
+crates/wasmkeep-server/tests/guests/py-fetch/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/go-fetch'
 crates/wasmkeep-server/tests/guests/go-fetch/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/go-patterns'

@@ -1,0 +1,63 @@
+"""A test guest for crates/wasmkeep-server/tests/fetch_langs.rs: the Python
+SDK's `http.fetch` behind the same route as the Rust test-actor's.
+
+GET /fetch?url=U&send=N fetches U (percent-encoded) with a 5 s timeout and a
+4096-byte limit: a GET, or a POST of N bytes of `x` when N > 0. It answers
+`STATUS:BODY`, or `error: ...`.
+
+GET /fetch-all?u=I&u=... (each I percent-encoded `N URL`) sends those
+requests, GETs or POSTs of N bytes, with `http.fetch_all`, and answers one
+line each, as /fetch words it; with seq=1, one `http.fetch` after the other
+instead.
+"""
+
+from urllib.parse import parse_qs
+
+from wasmkeep import Actor, Response, http
+
+TIMEOUT_MS = 5000
+LIMIT = 4096
+
+
+def request(url, send):
+    if send > 0:
+        return http.FetchRequest(url, method="POST", body=b"x" * send, timeout_ms=TIMEOUT_MS, limit=LIMIT)
+    return http.FetchRequest(url, timeout_ms=TIMEOUT_MS, limit=LIMIT)
+
+
+def fetch_one(r):
+    """`r` through `http.fetch`, as a result."""
+    try:
+        got = http.fetch(r.url, method=r.method, body=r.body, timeout_ms=r.timeout_ms, limit=r.limit)
+    except http.FetchError as e:
+        return http.FetchResult(error=e)
+    return http.FetchResult(response=got)
+
+
+def line(result):
+    if not result.ok:
+        return f"error: {result.error}"
+    return f"{result.response.status}:{result.response.body.decode(errors='replace')}"
+
+
+class Fetch(Actor):
+    def fetch(self, req):
+        path, _, query = req.path.partition("?")
+        q = parse_qs(query)
+        if req.method == "GET" and path == "/fetch":
+            return line(fetch_one(request(q.get("url", [""])[0], int(q.get("send", ["0"])[0]))))
+        if req.method == "GET" and path == "/fetch-all":
+            batch = []
+            for item in q.get("u", []):
+                n, _, url = item.partition(" ")
+                batch.append(request(url, int(n)))
+            if q.get("seq"):
+                results = [fetch_one(r) for r in batch]
+            else:
+                results = http.fetch_all(batch)
+            # An empty batch is a 200 with an empty body (None would be a 204).
+            return "".join(line(r) + "\n" for r in results)
+        return Response("GET /fetch?url=...\n", 404)
+
+
+WitWorld, IncomingHandler = Fetch.exports()
