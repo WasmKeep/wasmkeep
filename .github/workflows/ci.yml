@@ -837,13 +837,19 @@ jobs:
           echo "MOON_HOME=$home" >> "$GITHUB_ENV"
           echo "$home/bin" >> "$GITHUB_PATH"
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        env:
+          # A directory of its own: no SDK the runner image ships can win.
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/dotnet
         with:
-          dotnet-version: "10.0.x"
+          # Exact: the SDK's runtime patch picks Microsoft.NET.ILLink.Tasks,
+          # which examples/csharp-*/packages.lock.json pins. Bump both together.
+          dotnet-version: "10.0.405"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          # componentize-dotnet and NativeAOT-LLVM: about 800 MB of preview packages.
+          # componentize-dotnet and NativeAOT-LLVM: about 800 MB of preview
+          # packages, restored in locked mode (CI=true) against the lock file.
           path: ~/.nuget/packages
-          key: nuget-${{ hashFiles('examples/csharp-*/*.csproj', 'examples/csharp-*/nuget.config') }}
+          key: nuget-${{ hashFiles('examples/csharp-*/*.csproj', 'examples/csharp-*/nuget.config', 'examples/csharp-*/packages.lock.json') }}
       - name: toolchains (standard Go, componentize-go)
         # For the Go SDK's standard-Go bindings, examples/go-std-* and the
         # standard-Go guests: Go and the componentize-go release binary,

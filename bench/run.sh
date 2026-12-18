@@ -78,7 +78,7 @@ cargo build --release -p wasmkeep-cli -p wasmkeep-compare
 targets="wasmkeep-rust wasmkeep-rust-durable"
 # The same counter in the other guest languages, when their toolchain is
 # here (see each example's build.sh for what it needs).
-for lang in zig c go go-std py; do
+for lang in zig c go go-std py csharp; do
   if examples/$lang-counter/build.sh >/dev/null 2>&1; then
     targets="$targets wasmkeep-$lang"
   else
