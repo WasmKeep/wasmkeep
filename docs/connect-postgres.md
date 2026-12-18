@@ -239,7 +239,11 @@ pg.batch("main", [
 - Limits per call: 10,000 rows and 8 MiB of answer (or the binding's
   lower `max-rows` and `max-bytes`), 4 MiB of request, 100 statements in a
   batch, and a timeout of 5 s by default (`timeout-ms` in the call's
-  options), never past the event's own deadline. A `timeout-ms` of 0 or
+  options), never past the event's own deadline. The server's errors
+  count toward the bytes of answer: an error past what is left cannot be
+  read, so whether the session lived through it is unknown, and the call
+  answers `unknown-outcome` (a `batch` cut so before its `COMMIT` was
+  sent is rolled back). A `timeout-ms` of 0 or
   a deadline already past answers `timeout` without sending anything (the
   SDKs still count it an unknown outcome: they cannot tell it apart). SQL
   with a NUL byte is refused before anything is sent.

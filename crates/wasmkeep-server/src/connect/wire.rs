@@ -507,7 +507,16 @@ impl Conn {
             _ => MAX_CONTROL,
         };
         if body > limit {
-            return Err(ReadError::TooLarge);
+            // An error that cannot be read cannot tell whether the session
+            // lived through it (a pooler's own error closes it, #665): the
+            // call is cut mid-flight, never `too-large`, which promises
+            // that nothing of a batch was kept and nothing more of a
+            // statement runs.
+            return Err(if tag == b'E' {
+                ReadError::Broken
+            } else {
+                ReadError::TooLarge
+            });
         }
         while self.buf.len() < 5 + body {
             self.read_exactly(5 + body).await?;
@@ -1294,14 +1303,16 @@ mod tests {
 
     #[tokio::test]
     async fn errors_are_charged_to_the_answer_and_must_be_text() {
-        // An error past the bytes left: refused at its header.
+        // An error past the bytes left: refused at its header, and, since
+        // whether the session lived through it cannot be read, a broken
+        // connection, not `too-large` (#665).
         let (client, mut server) = tokio::io::duplex(1 << 20);
         let mut c = conn(client);
         server.write_all(&error(&vec![b'x'; 10_000])).await.unwrap();
         let mut budget = Budget::new(10, 1_000);
         assert!(matches!(
             c.read_statement(&mut budget, true).await,
-            Err(ReadError::TooLarge)
+            Err(ReadError::Broken)
         ));
         // An error that is not UTF-8: a protocol error.
         let (client, mut server) = tokio::io::duplex(1 << 20);
@@ -1319,7 +1330,7 @@ mod tests {
         let mut budget = Budget::new(10, 1_000);
         assert!(matches!(
             c.read_sync(Some(&mut budget)).await,
-            Err(ReadError::TooLarge)
+            Err(ReadError::Broken)
         ));
     }
 

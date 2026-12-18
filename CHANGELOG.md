@@ -170,8 +170,11 @@ The text under a version's heading is its GitHub release text
   now its `sql` answer only if the session lived through it (the server's
   `ReadyForQuery` follows); otherwise the batch answers `unknown-outcome`
   with the node's own text, which says the server rolls it back. The
-  pooler's text is not passed on. Single statements and `COMMIT` already
-  answered so. The guide now says what a pooler's own errors become.
+  pooler's text is not passed on. Single statements, transactions across
+  calls and `COMMIT` already answered so. An error larger than what is
+  left of the answer's bytes, which cannot be read to tell, now answers
+  `unknown-outcome` too, not `too-large`. The guide now says what a
+  pooler's own errors become.
 
 - **A TypeScript root reads many long names within its budget** (#734).
   A `read` decoded each name with a new decoder, encoded it again to
