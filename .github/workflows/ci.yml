@@ -795,6 +795,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang lld wasi-libc libclang-rt-18-dev-wasm32
           pip install --require-hashes --only-binary=:all: -r scripts/requirements/languages.txt
+      - name: toolchains (C, wasi-sdk for wasm32-wasip2)
+        run: echo "WASI_SDK=$(scripts/install-wasi-sdk.sh "$RUNNER_TEMP")" >> "$GITHUB_ENV"
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.27.4"
@@ -888,6 +890,17 @@ jobs:
           for ex in examples/d-*/; do "$ex/build.sh"; done
           for ex in examples/moonbit-*/; do "$ex/build.sh"; done
           for ex in examples/csharp-*/; do "$ex/build.sh"; done
+      # C and C++ link as components (wasi-sdk's wasm32-wasip2 target): no
+      # component of examples/c-* may carry the WASI 0.1 adapter.
+      - name: C components carry no WASI 0.1 adapter
+        run: |
+          for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm; do
+            wasm-tools validate "$wasm"
+            hits=$(wasm-tools print "$wasm" | grep -c 'wasi_snapshot_preview1' || true)
+            if [ "$hits" != 0 ]; then
+              echo "::error::$wasm imports or embeds wasi_snapshot_preview1: the adapter is back"; exit 1
+            fi
+          done
       # The C, D and MoonBit request-body readers over fake WASI imports:
       # a body whose trailers report an error is not a complete one; then
       # the D and MoonBit clients' codec tests. The C SDK's other unit tests

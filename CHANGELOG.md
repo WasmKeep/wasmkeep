@@ -48,6 +48,16 @@ The text under a version's heading is its GitHub release text
   counters in `admin/status`.
 - **`bench/run.sh` builds the benches' guests first**; the restart bench
   removes its data on exit and on a signal.
+- **The C and C++ SDK links with wasi-sdk's `wasm32-wasip2` target.**
+  clang and `wasm-component-ld` write the component directly, so the
+  WASI 0.1 adapter and `scripts/componentize-core.sh` are out of the C
+  path (build class N). The counter is 63 KB instead of 151 KB; the
+  component imports a few more `wasi:cli` and `wasi:io/poll` interfaces
+  from wasi-libc, which the host already links. Building needs wasi-sdk 25
+  or later (`WASI_SDK`, or `scripts/install-wasi-sdk.sh DIR` on Linux
+  x86_64); Debian's and Ubuntu's `wasi-libc` package has no
+  `wasm32-wasip2`. The C SDK archive no longer holds
+  `scripts/componentize-core.sh`. Zig and D keep the adapter.
 
 - **Go on TinyGo is Supported, its exception ended.** The Go SDK's TinyGo
   side now wraps the bindings `wit-bindgen go` generates, the same
