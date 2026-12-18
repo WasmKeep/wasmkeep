@@ -364,14 +364,15 @@ pub fn round_floor(record_generations: impl IntoIterator<Item = u64>) -> Option<
         .and_then(|g| g.checked_add(1))
 }
 
-/// Whether the pass after one that started `started` jobs waits a pass
-/// period first: not when the pass stopped at its cap of `cap` jobs, nor
-/// when its time ran out while it was still removing (`cut`), since a
-/// backlog is left. A pass that reached the index's end, or met only
-/// entries not due yet, waits.
+/// Whether the pass after one that removed `removed` actors waits a pass
+/// period first: not when the pass was cut short (`cut`: at its cap of
+/// jobs, at its time, or at a class's page limit) after it removed some,
+/// since a backlog is left. A pass that reached the index's end, met only
+/// entries not due yet, or whose jobs all failed or were refused, waits:
+/// a bucket that refuses every removal is not asked again at once.
 #[must_use]
-pub fn waits_after(started: usize, cap: usize, cut: bool) -> bool {
-    !(started >= cap || (cut && started > 0))
+pub fn waits_after(removed: usize, cut: bool) -> bool {
+    !(cut && removed > 0)
 }
 
 /// Where one removal reads and writes, relative to the bucket prefix as
@@ -1263,12 +1264,12 @@ mod tests {
 
     #[test]
     fn a_pass_cut_short_while_removing_is_followed_at_once() {
-        // Stopped at its cap: a backlog is left.
-        assert!(!waits_after(1_000, 1_000, false));
-        // Its time ran out while it removed.
-        assert!(!waits_after(3, 1_000, true));
-        // Its time ran out with nothing due, or it reached the end.
-        assert!(waits_after(0, 1_000, true));
-        assert!(waits_after(12, 1_000, false));
+        // Cut short (its cap, its time, a page limit) after removals: a
+        // backlog is left.
+        assert!(!waits_after(3, true));
+        // Cut short with nothing removed (nothing due, every job failed),
+        // or it reached the end.
+        assert!(waits_after(0, true));
+        assert!(waits_after(12, false));
     }
 }

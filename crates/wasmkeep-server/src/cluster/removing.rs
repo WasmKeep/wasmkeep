@@ -297,12 +297,12 @@ impl Cluster {
 
     /// The app's generation floor raised to at least `g` for a round of
     /// the removal pass, before any removal of the round begins (ADR 0054,
-    /// amendment 26): under the same fence as a removal's own raise (this
-    /// node's lease in its current epoch, the app neither deleted nor
-    /// restoring, a floor never created). `None` unless the raise was
-    /// answered: each removal of the round then raises the floor itself.
+    /// amendment 26): under the same fence as a removal's own raise in
+    /// step 3 (this node's lease valid in its current epoch with an attempt
+    /// to spare, the app's tombstone not seen, a floor never created,
+    /// `markers` kept). `None` unless the raise was answered: each removal
+    /// of the round then raises the floor itself.
     pub(crate) async fn cover_floor(self: &Arc<Self>, g: u64) -> Option<FloorCovered> {
-        self.fresh_app_epoch_ok().await.ok()?;
         let epoch = self.validity.epoch();
         let may_send = self.removal_may_send(epoch);
         if !may_send() {

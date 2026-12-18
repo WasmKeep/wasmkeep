@@ -399,8 +399,8 @@ pub(super) async fn removal_loop(service: std::sync::Weak<ServiceInner>, cluster
         {
             continue;
         }
-        let (started, cut) = removal_pass(&inner, &cluster, &mut state).await;
-        wait = removal::waits_after(started, MAX_PER_PASS, cut);
+        let (removed, cut) = removal_pass(&inner, &cluster, &mut state).await;
+        wait = removal::waits_after(removed, cut);
     }
 }
 
@@ -483,9 +483,9 @@ enum Examined {
     Nothing,
 }
 
-/// One pass from `state`'s cursors: how many jobs it started, and whether
-/// it was cut short (its cap, its time, or a class's page limit) rather
-/// than reaching the end of every class.
+/// One pass from `state`'s cursors: how many actors it removed, and
+/// whether it was cut short (its cap of jobs, its time, or a class's page
+/// limit) rather than reaching the end of every class.
 async fn removal_pass(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
@@ -509,7 +509,7 @@ async fn removal_pass(
     // highest entry, in key order.
     let mut queues: Vec<std::collections::VecDeque<(String, u64)>> =
         listings.iter().map(|_| Default::default()).collect();
-    let mut jobs = 0;
+    let (mut jobs, mut removed) = (0, 0);
     let cut = loop {
         if jobs >= MAX_PER_PASS || started.elapsed() >= cluster.expiry_every {
             break true;
@@ -559,7 +559,9 @@ async fn removal_pass(
             );
             actors.push((class, record, generation));
         }
-        jobs += round(inner, cluster, state, actors).await;
+        let (started, done) = round(inner, cluster, state, actors).await;
+        jobs += started;
+        removed += done;
     };
     // A class whose end was listed and examined starts again next pass.
     for (listing, queue) in listings.iter().zip(&queues) {
@@ -567,18 +569,19 @@ async fn removal_pass(
             state.cursors.insert(listing.class.clone(), None);
         }
     }
-    (jobs, cut)
+    (removed, cut)
 }
 
 /// One round of the pass over `actors` (class, record segment, highest
 /// entry): their records read, the generation floor raised once for those
-/// due, then their jobs. How many jobs were started.
+/// due, then their jobs. How many jobs were started, and how many removed
+/// their actor.
 async fn round(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     state: &mut PassState,
     actors: Vec<(String, String, u64)>,
-) -> usize {
+) -> (usize, usize) {
     use futures_util::StreamExt as _;
     let now = now_ms();
     let actors: Vec<_> = actors
@@ -602,7 +605,7 @@ async fn round(
         }
     }
     let Some(floor) = removal::round_floor(due.iter().map(|d| d.generation)) else {
-        return 0;
+        return (0, 0);
     };
     // Raised before any job of the round starts: a removal whose
     // generation it covers sends no request for the floor.
@@ -617,8 +620,13 @@ async fn round(
     futures_util::stream::iter(due)
         .map(|d| start(inner, cluster, d, covered))
         .buffer_unordered(at_once)
-        .filter(|started| std::future::ready(*started))
-        .count()
+        .fold((0, 0), |(started, removed), outcome| {
+            std::future::ready(match outcome {
+                Some(true) => (started + 1, removed + 1),
+                Some(false) => (started + 1, removed),
+                None => (started, removed),
+            })
+        })
         .await
 }
 
@@ -719,13 +727,14 @@ fn in_use_here(inner: &ServiceInner, cluster: &Cluster, address: &ActorAddress) 
 }
 
 /// The removal job of a due actor, `covered` what its round raised the
-/// floor to: whether it was started.
+/// floor to: `None` if it was not started, otherwise whether it removed
+/// the actor.
 async fn start(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     due: Due,
     covered: Option<FloorCovered>,
-) -> bool {
+) -> Option<bool> {
     let Due {
         address,
         etag,
@@ -734,7 +743,7 @@ async fn start(
     } = due;
     // Woken here while the round read the others.
     if in_use_here(inner, cluster, &address) {
-        return false;
+        return None;
     }
     let job =
         inner
@@ -753,7 +762,7 @@ async fn start(
     if !matches!(outcome, Removal::Kept("active")) {
         inner.mailboxes.hibernate(&address);
     }
-    true
+    Some(outcome == Removal::Removed)
 }
 
 #[cfg(test)]

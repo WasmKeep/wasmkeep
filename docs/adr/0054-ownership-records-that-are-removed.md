@@ -1149,12 +1149,14 @@ What the build found, and what it changed in the record above.
       spare, two slots kept free, because a job holds a resident slot
       while it runs and a removal never makes room by evicting an actor
       in use. A node with no room runs four, as before.
-    - **No pause while a backlog lasts.** A pass that stopped at its cap
-      of 1,000 jobs, or whose time ran out (or a class reached its page
-      limit) while it removed, is followed by the next at once, not after
-      a period (`removal::waits_after`). A pass that reached every class's
-      end, or met only entries not due yet, waits a period as before, so
-      10,000 entries not due yet are not listed and read in a loop.
+    - **No pause while a backlog lasts.** A pass cut short (at its cap of
+      1,000 jobs, at its time, or at a class's page limit) after it
+      removed some actors is followed by the next at once, not after a
+      period (`removal::waits_after`). A pass that reached every class's
+      end, met only entries not due yet, or whose jobs all failed or were
+      refused, waits a period as before: 10,000 entries not due yet are
+      not listed and read in a loop, and a bucket that refuses every
+      removal is not asked again at once.
     - **The generation floor raised once per round**, before any removal
       of the round. The pass has read each due actor's record, and a
       removal acquires the record only unchanged since that read
@@ -1162,9 +1164,11 @@ What the build found, and what it changed in the record above.
       knows the highest generation any of its removals can hold
       (`removal::round_floor`). It raises the app's floor to that
       generation (`Cluster::cover_floor`) and starts the round's jobs only
-      after this answers. The raise is the one of step 3: under this
-      node's lease in its current epoch, the app neither deleted nor
-      restoring, a floor never created, `markers` kept.
+      after this answers. The raise is the one of step 3, under the same
+      fence: this node's lease valid in its current epoch with a request's
+      time to spare, the app's tombstone not seen, a floor never created,
+      `markers` kept. Each job still reads the app's markers before its
+      own requests, as before.
 
       Each job then skips step 3 only if its own hold's generation is at
       or below what the round raised, and only in the lease epoch the
