@@ -7,50 +7,6 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## Unreleased
-
-### Changed
-
-- **The removal of ended actors keeps up with a backlog** (#669; ADR
-  0054, amendment 26). The collecting node's pass takes the classes of
-  the ended index in turn, so one class's backlog no longer holds back
-  the classes that sort after it. It runs from 4 to 16 removals at once
-  as many are due, above 4 only into the resident room the node has to
-  spare. A pass cut short while it removed is followed by the next at
-  once instead of after a pass period, until every class was listed to
-  its end since the last pause. Once the app's generation floor
-  is above 0, it is raised once per round of up to 64 removals, before
-  any of them, not read by each. A record read too young to be due is not read again
-  before it can be. No new format and no gate: 0.16 nodes are
-  unaffected.
-- **Bucket requests by key family** (ADR 0056, option 1).
-  `wasmkeep_bucket_requests_total` has a third label, `family`: what the
-  key holds. Its values are `nodes`, `control`, `formats`, `apps`,
-  `assets`, `wal`, `snapshot`, `history`, `owners`, `leases`, `alarms`,
-  `moves`, `deletes`, `restores`, `ended`, `blobs` and `other`, the fixed
-  set the `bucket` trace span already used. Two changes to that set:
-  `control/` (drain intents and `control/changed`) now has its own
-  `control` family, and the file sweep records are counted under `blobs`;
-  both used to fall under `other`. The counter is seeded with every
-  combination at 0, so it goes from 32 series to 544.
-  - **What to update:** a query that sums by operation or status reads
-    the same as before. A scrape, script or rule that matches the exact
-    labels `{operation,status}` must now sum over `family`.
-  - `wasmkeep_bucket_request_seconds` keeps `operation` and `status` only.
-- **`bench/idle-requests.py` reads by family.** For each operation,
-  family and status, it compares the server's count with the family of
-  each key seen on the wire. It fails when they differ, and when any
-  request falls under `other`.
-  - **Peer bodies are counted per process.** Each `nodes/` body must be
-    read the same number of times: once a period, plus once at each
-    scheduled listing. That count may be once per app's runtime or once
-    per process; both pass. The CSV names which one it measured and
-    gains a `family` column.
-  - **The soak** keeps each node's metrics page when its kills start, and
-    the killed node's page just before each kill.
-    `bench/soak_samples.py --requests DIR` sums the run's bucket requests
-    by operation, family and status, across restarts.
-
 ## 0.16.1 (unreleased)
 
 ### Added
@@ -76,6 +32,9 @@ The text under a version's heading is its GitHub release text
   the last answer's shard and version: Rust `MapClient::last_answered()`,
   TypeScript `lastAnswered()`, Python `last_answered()`, Go
   `LastAnswered()` (shard only). A shard before 0.16.1 names no version.
+- **`wasmkeep-runtime`: wait classes** (#716): `WaitClass`,
+  `PATIENT_SHARE`, `Mailboxes::submit_wait_as` and
+  `Mailboxes::submit_wait_timed_as`.
 
 ### Changed
 
@@ -158,6 +117,45 @@ The text under a version's heading is its GitHub release text
   generated bindings. **The SDK now needs TinyGo 0.45 or newer**, up from
   0.43: the new bindings use `runtime.Pinner`, which TinyGo added in 0.45.
   `scripts/doctor.sh` reports an older `tinygo`.
+- **Bucket requests by key family** (ADR 0056, option 1).
+  `wasmkeep_bucket_requests_total` has a third label, `family`: what the
+  key holds. Its values are `nodes`, `control`, `formats`, `apps`,
+  `assets`, `wal`, `snapshot`, `history`, `owners`, `leases`, `alarms`,
+  `moves`, `deletes`, `restores`, `ended`, `blobs` and `other`, the fixed
+  set the `bucket` trace span already used. Two changes to that set:
+  `control/` (drain intents and `control/changed`) now has its own
+  `control` family, and the file sweep records are counted under `blobs`;
+  both used to fall under `other`. The counter is seeded with every
+  combination at 0, so it goes from 32 series to 544.
+  - **What to update:** a query that sums by operation or status reads
+    the same as before. A scrape, script or rule that matches the exact
+    labels `{operation,status}` must now sum over `family`.
+  - `wasmkeep_bucket_request_seconds` keeps `operation` and `status` only.
+- **`bench/idle-requests.py` reads by family.** For each operation,
+  family and status, it compares the server's count with the family of
+  each key seen on the wire. It fails when they differ, and when any
+  request falls under `other`.
+  - **Peer bodies are counted per process.** Each `nodes/` body must be
+    read the same number of times: once a period, plus once at each
+    scheduled listing. That count may be once per app's runtime or once
+    per process; both pass. The CSV names which one it measured and
+    gains a `family` column.
+  - **The soak** keeps each node's metrics page when its kills start, and
+    the killed node's page just before each kill.
+    `bench/soak_samples.py --requests DIR` sums the run's bucket requests
+    by operation, family and status, across restarts.
+- **The removal of ended actors keeps up with a backlog** (#669; ADR
+  0054, amendment 26). The collecting node's pass takes the classes of
+  the ended index in turn, so one class's backlog no longer holds back
+  the classes that sort after it. It runs from 4 to 16 removals at once
+  as many are due, above 4 only into the resident room the node has to
+  spare. A pass cut short while it removed is followed by the next at
+  once instead of after a pass period, until every class was listed to
+  its end since the last pause. Once the app's generation floor
+  is above 0, it is raised once per round of up to 64 removals, before
+  any of them, not read by each. A record read too young to be due is not read again
+  before it can be. No new format and no gate: 0.16 nodes are
+  unaffected.
 
 ### Fixed
 
@@ -219,6 +217,16 @@ The text under a version's heading is its GitHub release text
   length, recovered in 0.1 s, depending on where the doubling stood). The
   longest pause is now 5 s: a server back up is used again within 5 s,
   and a server still down costs a node one connect every 5 s per binding.
+- **At capacity, requests, calls and alarms no longer queue behind socket
+  wakes** (#716). Since 0.16.0 a freed slot goes to the caller that has
+  waited longest (#714). A WebSocket open or message waking an actor may
+  wait up to the event wall time (30 s), while the others wait 250 ms.
+  Under a storm of socket wakes, a request with more socket waiters ahead
+  of it than slots freed in 250 ms was refused. Socket wakes and close
+  callbacks now give way to the 250 ms callers, and still get at least
+  one freed slot in four while both wait. On a two-slot node with 192
+  sockets waking their actors, 7 to 12 of 13 sequential requests were
+  refused; now none of about 920 are.
 
 - **A Go actor no longer keeps everything the host wrote into it.** On
   TinyGo, every string, list and row the host returned (query results,

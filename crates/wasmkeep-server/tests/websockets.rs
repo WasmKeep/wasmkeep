@@ -522,3 +522,133 @@ async fn a_silent_client_is_pinged() {
         "first frame: {frame:?}"
     );
 }
+
+/// At capacity, socket wakes (opens and messages, which wait up to the wall
+/// time) and requests (which wait 250 ms) want the same slots. Behind one
+/// queue, a storm of socket wakes kept requests waiting behind them until
+/// their 250 ms ran out (#716): requests go first now. The sockets must
+/// still be served while requests keep the slots busy: they get a slot in
+/// four.
+///
+/// An upgrade's admission check, before the `101`, waits 250 ms like a
+/// request: with 192 opens at once on two slots, a slow machine refuses
+/// some with a `503` to retry. That is not what this test is about, so a
+/// refused open retries, as a client should, and the storm is measured
+/// once every socket is open: a socket that ends after that was refused
+/// a wake.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_are_admitted_through_a_storm_of_socket_wakes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const SOCKETS: usize = 192;
+    const STREAMS: usize = 8;
+    let (addr, _dir, _service) = start_with_limits(2, 256).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let echoed = Arc::new(AtomicUsize::new(0));
+    let connected = Arc::new(AtomicUsize::new(0));
+    let opens_by = tokio::time::Instant::now() + Duration::from_secs(30);
+    let sockets: Vec<_> = (0..SOCKETS)
+        .map(|i| {
+            let (stop, echoed, connected) = (
+                Arc::clone(&stop),
+                Arc::clone(&echoed),
+                Arc::clone(&connected),
+            );
+            tokio::spawn(async move {
+                let url = format!("ws://{addr}/actor/t/sock-{i}");
+                let mut ws = loop {
+                    match tokio_tungstenite::connect_async(&url).await {
+                        Ok((ws, _)) => break ws,
+                        Err(tokio_tungstenite::tungstenite::Error::Http(r))
+                            if r.status() == 503 && tokio::time::Instant::now() < opens_by =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        Err(_) => return,
+                    }
+                };
+                connected.fetch_add(1, Ordering::SeqCst);
+                while !stop.load(Ordering::SeqCst) {
+                    if ws.send(Message::text("wake")).await.is_err() {
+                        return;
+                    }
+                    match tokio::time::timeout(Duration::from_secs(40), ws.next()).await {
+                        Ok(Some(Ok(Message::Text(_)))) => {
+                            echoed.fetch_add(1, Ordering::SeqCst);
+                        }
+                        _ => return,
+                    }
+                }
+            })
+        })
+        .collect();
+    while connected.load(Ordering::SeqCst) < SOCKETS {
+        assert!(
+            tokio::time::Instant::now() < opens_by,
+            "only {} of {SOCKETS} sockets opened",
+            connected.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The storm is on: most sockets wait for a slot. Then requests to new
+    // names, several at a time, so some always wait for a slot too.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let echoed_before = echoed.load(Ordering::SeqCst);
+    let (served, refused) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let until = tokio::time::Instant::now() + Duration::from_secs(3);
+    let streams: Vec<_> = (0..STREAMS)
+        .map(|t| {
+            let (served, refused) = (Arc::clone(&served), Arc::clone(&refused));
+            tokio::spawn(async move {
+                let mut i = 0;
+                while tokio::time::Instant::now() < until {
+                    let response = post(addr, &format!("/actor/t/cold-{t}-{i}/fired")).await;
+                    i += 1;
+                    if response.starts_with("HTTP/1.1 200") {
+                        served.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+                        refused.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            })
+        })
+        .collect();
+    for stream in streams {
+        stream.await.unwrap();
+    }
+    let echoes = echoed.load(Ordering::SeqCst) - echoed_before;
+    let running = sockets.iter().filter(|s| !s.is_finished()).count();
+    stop.store(true, Ordering::SeqCst);
+    for socket in sockets {
+        socket.abort();
+    }
+    let (served, refused) = (
+        served.load(Ordering::SeqCst),
+        refused.load(Ordering::SeqCst),
+    );
+    // The mixed load's figures, for the record.
+    eprintln!(
+        "in 3 s: requests served {served}, refused {refused}; socket echoes {echoes}; \
+         sockets still open {running}/{SOCKETS}"
+    );
+    // Requests take three slots in four while sockets wait too. Without
+    // the classes they waited behind the socket wakes: about 136 served
+    // beside 4,200 echoes (and with one request at a time, most of them
+    // refused).
+    assert!(
+        served >= 40 && served >= echoes && refused * 2 <= served + refused,
+        "{served} requests served ({refused} refused) beside {echoes} socket echoes"
+    );
+    // Sockets get a slot in four while requests wait too (about 750
+    // echoes to 1,850 requests here); with requests strictly first, 3
+    // echoes got through.
+    assert!(
+        echoes * 10 >= served,
+        "{echoes} socket echoes beside {served} requests"
+    );
+    assert!(
+        running * 4 >= SOCKETS * 3,
+        "only {running} of {SOCKETS} sockets still open"
+    );
+}

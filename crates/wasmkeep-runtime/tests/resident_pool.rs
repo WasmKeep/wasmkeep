@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use wasmkeep_runtime::{ActorAddress, BoxError, MailboxConfig, Mailboxes, ResidentPool};
+use wasmkeep_runtime::{ActorAddress, BoxError, MailboxConfig, Mailboxes, ResidentPool, WaitClass};
 
 fn addr(name: &str) -> ActorAddress {
     ActorAddress::new("t", "c", name).unwrap()
@@ -330,6 +330,77 @@ async fn a_freed_pool_slot_goes_to_the_longest_waiting_admission_of_any_app() {
             *admitted.lock().unwrap(),
             ["older", "newer"],
             "round {round}: the pool slot went to the newer waiter"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_freed_pool_slot_goes_to_a_prompt_waiter_of_another_app_before_patient_ones() {
+    // A pool of one, held by app A's `held`, slow to close. Three patient
+    // waiters of A queue (socket wakes), then a prompt waiter of B (a
+    // request or an alarm). The slot that comes back is B's: the classes
+    // hold across the apps of a pool, as the order within one does (#716).
+    for round in 0..20 {
+        let pool = ResidentPool::new(1);
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let app = |gated: bool| {
+            let (gate, entered) = (Arc::clone(&gate), Arc::clone(&entered));
+            let m = Mailboxes::new(MailboxConfig::default(), move |address: ActorAddress| {
+                let state = Gated {
+                    gate: (gated && address.name() == "held").then(|| Arc::clone(&gate)),
+                    entered: Arc::clone(&entered),
+                };
+                async move { Ok::<_, BoxError>(state) }
+            });
+            m.join_pool(&pool, None);
+            m
+        };
+        let (a, b) = (app(true), app(false));
+        a.submit(&addr("held"), |_| Box::pin(async {}))
+            .await
+            .unwrap();
+        let admitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wait = |m: &Mailboxes<Gated>, name: &'static str, class: WaitClass| {
+            let admitted = Arc::clone(&admitted);
+            tokio::spawn(
+                m.submit_wait_as(&addr(name), Duration::from_secs(5), class, move |_| {
+                    admitted.lock().unwrap().push(name);
+                    Box::pin(async {})
+                }),
+            )
+        };
+        let tries = a.tries();
+        let mut waiters = vec![wait(&a, "patient0", WaitClass::Patient)];
+        let started = std::time::Instant::now();
+        while entered.load(Ordering::SeqCst) == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "never evicted");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        waiters.push(wait(&a, "patient1", WaitClass::Patient));
+        waiters.push(wait(&a, "patient2", WaitClass::Patient));
+        while a.tries() < tries + 3 {
+            assert!(started.elapsed() < Duration::from_secs(5), "never tried");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let tries = b.tries();
+        waiters.push(wait(&b, "prompt", WaitClass::Prompt));
+        while b.tries() == tries {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        {
+            let (lock, wake) = &*gate;
+            *lock.lock().unwrap() = true;
+            wake.notify_all();
+        }
+        for waiter in waiters {
+            waiter.await.unwrap().unwrap();
+        }
+        let admitted = admitted.lock().unwrap().clone();
+        assert_eq!(
+            admitted.first().copied(),
+            Some("prompt"),
+            "round {round}: the pool slot went to a patient waiter first: {admitted:?}"
         );
     }
 }

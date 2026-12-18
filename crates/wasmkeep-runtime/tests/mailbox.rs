@@ -8,7 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Notify, oneshot};
-use wasmkeep_runtime::{ActorAddress, BoxError, MailboxConfig, MailboxError, Mailboxes, Residency};
+use wasmkeep_runtime::{
+    ActorAddress, BoxError, MailboxConfig, MailboxError, Mailboxes, PATIENT_SHARE, Residency,
+    WaitClass,
+};
 
 fn addr(name: &str) -> ActorAddress {
     ActorAddress::new("t", "c", name).unwrap()
@@ -1271,6 +1274,265 @@ async fn a_waiter_held_back_for_an_older_one_still_asks_for_a_slot() {
     first.await.unwrap().unwrap();
     mailboxes.close();
     assert!(mailboxes.drained(Duration::from_secs(2)).await);
+}
+
+/// Names, in the order something happened to them.
+type Names = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Mailboxes of one slot whose `held` actor is resident and slow to close
+/// (its drop waits for `gate`): the mailboxes, the names dropped and the
+/// names admitted, in order.
+fn one_slot_held(gate: &DropGate) -> (Mailboxes<Recorded>, Names, Names) {
+    let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (g, d) = (Arc::clone(&gate.0), Arc::clone(&dropped));
+    let mailboxes = Mailboxes::new(
+        MailboxConfig {
+            max_resident: 1,
+            ..MailboxConfig::default()
+        },
+        move |address: ActorAddress| {
+            let state = Recorded {
+                name: address.name().to_owned(),
+                dropped: Arc::clone(&d),
+                gate: (address.name() == "held").then(|| Arc::clone(&g)),
+            };
+            async move { Ok::<_, BoxError>(state) }
+        },
+    );
+    (
+        mailboxes,
+        dropped,
+        Arc::new(std::sync::Mutex::new(Vec::new())),
+    )
+}
+
+/// A waiting admission of `class` for `name` that records its admission
+/// and keeps the actor busy for 2 ms.
+fn wait_as(
+    mailboxes: &Mailboxes<Recorded>,
+    admitted: &Arc<std::sync::Mutex<Vec<String>>>,
+    name: &str,
+    limit: Duration,
+    class: WaitClass,
+) -> tokio::task::JoinHandle<Result<(), MailboxError>> {
+    let admitted = Arc::clone(admitted);
+    let recorded = name.to_owned();
+    tokio::spawn(
+        mailboxes.submit_wait_as(&addr(name), limit, class, move |_| {
+            admitted.lock().unwrap().push(recorded);
+            // Busy a little, so arrivals every millisecond outpace the slot.
+            Box::pin(tokio::time::sleep(Duration::from_millis(2)))
+        }),
+    )
+}
+
+/// Waits until `mailboxes` has made `count` more admission tries than
+/// `before`.
+async fn tried(mailboxes: &Mailboxes<Recorded>, before: usize, count: usize) {
+    let started = std::time::Instant::now();
+    while mailboxes.tries() < before + count {
+        assert!(started.elapsed() < Duration::from_secs(5), "never tried");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Waits until `held` was asked to go and its drop has started.
+async fn held_closing(dropped: &std::sync::Mutex<Vec<String>>) {
+    let started = std::time::Instant::now();
+    while !dropped.lock().unwrap().contains(&"held".to_owned()) {
+        assert!(started.elapsed() < Duration::from_secs(5), "never evicted");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slot_freed_between_the_check_and_the_take_goes_to_the_older_waiter() {
+    // One slot, held by a resource `a` left behind (its residency). `older`
+    // waits for it. Then `newer` arrives: its order check finds no slot
+    // free, and a hook frees the slot right after, before `newer` takes
+    // one. The slot is `older`'s: `newer` gives it back and waits behind
+    // it (#716; before, `newer` kept it).
+    for round in 0..20 {
+        let worker: Arc<std::sync::Mutex<Option<Residency>>> = Arc::default();
+        let detached = Arc::clone(&worker);
+        let mailboxes = Mailboxes::new_with_residency(
+            MailboxConfig {
+                max_resident: 1,
+                ..MailboxConfig::default()
+            },
+            move |address: ActorAddress, residency| {
+                if address.name() == "a" {
+                    *detached.lock().unwrap() = Some(residency);
+                }
+                async { Ok::<_, BoxError>(()) }
+            },
+        );
+        mailboxes
+            .submit(&addr("a"), |_| Box::pin(async {}))
+            .await
+            .unwrap();
+        let admitted: Names = Arc::default();
+        let wait = |name: &'static str| {
+            let admitted = Arc::clone(&admitted);
+            tokio::spawn(
+                mailboxes.submit_wait(&addr(name), Duration::from_secs(5), move |_| {
+                    admitted.lock().unwrap().push(name.to_owned());
+                    Box::pin(async {})
+                }),
+            )
+        };
+        // Refused on its first try (and queued), it has `a` evicted; `a`'s
+        // residency keeps the slot.
+        let older = wait("older");
+        let started = std::time::Instant::now();
+        while mailboxes.resident() != 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "never evicted");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let freed = Arc::clone(&worker);
+        mailboxes.before_take(move |address| {
+            if address.name() == "newer" {
+                drop(freed.lock().unwrap().take());
+            }
+        });
+        let newer = wait("newer");
+        older.await.unwrap().unwrap();
+        newer.await.unwrap().unwrap();
+        assert!(
+            worker.lock().unwrap().is_none(),
+            "round {round}: never freed"
+        );
+        assert_eq!(
+            *admitted.lock().unwrap(),
+            ["older", "newer"],
+            "round {round}: the slot freed before the take went to the newer waiter"
+        );
+        mailboxes.close();
+        assert!(mailboxes.drained(Duration::from_secs(2)).await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_waiter_goes_ahead_of_patient_waiters_queued_before_it() {
+    // One slot, held by `held`, slow to close. Six patient waiters (socket
+    // wakes, which may wait up to an event's wall time) queue for it, then
+    // one prompt waiter (a request or an alarm, which may wait 250 ms).
+    // With one queue for both, the prompt waiter has six ahead of it and
+    // its wait runs out behind them under load (#716): the freed slot must
+    // be its.
+    for round in 0..20 {
+        let gate = DropGate::new();
+        let (mailboxes, dropped, admitted) = one_slot_held(&gate);
+        mailboxes
+            .submit(&addr("held"), |_| Box::pin(async {}))
+            .await
+            .unwrap();
+        let mut waiters = Vec::new();
+        let tries = mailboxes.tries();
+        waiters.push(wait_as(
+            &mailboxes,
+            &admitted,
+            "patient0",
+            Duration::from_secs(10),
+            WaitClass::Patient,
+        ));
+        held_closing(&dropped).await;
+        for i in 1..6 {
+            waiters.push(wait_as(
+                &mailboxes,
+                &admitted,
+                &format!("patient{i}"),
+                Duration::from_secs(10),
+                WaitClass::Patient,
+            ));
+        }
+        tried(&mailboxes, tries, 6).await;
+        let tries = mailboxes.tries();
+        waiters.push(wait_as(
+            &mailboxes,
+            &admitted,
+            "prompt",
+            Duration::from_secs(5),
+            WaitClass::Prompt,
+        ));
+        tried(&mailboxes, tries, 1).await;
+        gate.release();
+        for waiter in waiters {
+            waiter.await.unwrap().unwrap();
+        }
+        let admitted = admitted.lock().unwrap().clone();
+        assert_eq!(
+            admitted.first().map(String::as_str),
+            Some("prompt"),
+            "round {round}: the slot went to a patient waiter first: {admitted:?}"
+        );
+        mailboxes.close();
+        assert!(mailboxes.drained(Duration::from_secs(2)).await);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_patient_waiter_gets_a_slot_while_prompt_waiters_keep_arriving() {
+    // One slot, held by `held`, slow to close. A patient waiter queues,
+    // then prompt waiters queue behind it and keep arriving, more than
+    // the slot can serve. Prompt waiters go first (#716), but the patient
+    // one must not starve: it gets one of the first PATIENT_SHARE slots.
+    for round in 0..10 {
+        let gate = DropGate::new();
+        let (mailboxes, dropped, admitted) = one_slot_held(&gate);
+        mailboxes
+            .submit(&addr("held"), |_| Box::pin(async {}))
+            .await
+            .unwrap();
+        let tries = mailboxes.tries();
+        let patient = wait_as(
+            &mailboxes,
+            &admitted,
+            "patient",
+            Duration::from_secs(3),
+            WaitClass::Patient,
+        );
+        held_closing(&dropped).await;
+        tried(&mailboxes, tries, 1).await;
+        let tries = mailboxes.tries();
+        let prompt = |i: usize| {
+            wait_as(
+                &mailboxes,
+                &admitted,
+                &format!("prompt{i}"),
+                Duration::from_secs(5),
+                WaitClass::Prompt,
+            )
+        };
+        let mut prompts: Vec<_> = (0..8).map(prompt).collect();
+        tried(&mailboxes, tries, 8).await;
+        gate.release();
+        // Prompt load the slot cannot keep up with, until the patient
+        // waiter is through (or its wait ran out).
+        let mut next = 8;
+        while !patient.is_finished() {
+            prompts.push(prompt(next));
+            next += 1;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let outcome = patient.await.unwrap();
+        let admitted_now = admitted.lock().unwrap().clone();
+        assert!(
+            outcome.is_ok(),
+            "round {round}: the patient waiter starved behind {} prompt ones",
+            admitted_now.len()
+        );
+        let position = admitted_now.iter().position(|n| n == "patient").unwrap();
+        assert!(
+            position < PATIENT_SHARE,
+            "round {round}: the patient waiter got slot {position}: {admitted_now:?}"
+        );
+        for prompt in prompts {
+            let _ = prompt.await.unwrap();
+        }
+        mailboxes.close();
+        assert!(mailboxes.drained(Duration::from_secs(2)).await);
+    }
 }
 
 #[tokio::test]

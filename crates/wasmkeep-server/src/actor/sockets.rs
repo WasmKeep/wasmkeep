@@ -2,6 +2,7 @@
 //! runs one connection.
 
 use super::*;
+use wasmkeep_runtime::WaitClass;
 
 impl ActorState {
     /// `on-websocket-open`: whether to keep connection `conn`.
@@ -435,10 +436,15 @@ impl ServiceInner {
         let context = crate::traces::current();
         let result = self
             .mailboxes
-            .submit_wait_timed(&address, self.wall, move |s: &mut ActorState, waited| {
-                s.record_mailbox_wait(waited);
-                Box::pin(crate::traces::scope(context, s.ws_open(id, path, opener)))
-            })
+            .submit_wait_timed_as(
+                &address,
+                self.wall,
+                WaitClass::Patient,
+                move |s: &mut ActorState, waited| {
+                    s.record_mailbox_wait(waited);
+                    Box::pin(crate::traces::scope(context, s.ws_open(id, path, opener)))
+                },
+            )
             .await;
         let by_guest = matches!(result, Ok(Ok(Err(_))));
         // Only the guest's own reason reaches the client; host failures
@@ -641,10 +647,15 @@ impl ServiceInner {
             // One event per message, in order; waiting on it is the backpressure.
             let delivered = self
                 .mailboxes
-                .submit_wait_timed(&address, self.wall, move |s: &mut ActorState, waited| {
-                    s.record_mailbox_wait(waited);
-                    Box::pin(s.ws_message(id, msg))
-                })
+                .submit_wait_timed_as(
+                    &address,
+                    self.wall,
+                    WaitClass::Patient,
+                    move |s: &mut ActorState, waited| {
+                        s.record_mailbox_wait(waited);
+                        Box::pin(s.ws_message(id, msg))
+                    },
+                )
                 .await;
             if let Err(error) = delivered {
                 code = if matches!(error, MailboxError::Capacity(_)) {
@@ -803,7 +814,7 @@ impl ServiceInner {
                         };
                         let delivered = self
                             .mailboxes
-                            .submit_wait_timed(&address, self.wall, move |s: &mut ActorState, waited| {
+                            .submit_wait_timed_as(&address, self.wall, WaitClass::Patient, move |s: &mut ActorState, waited| {
                                 s.record_mailbox_wait(waited);
                                 Box::pin(s.ws_message(id, msg))
                             })
@@ -838,6 +849,14 @@ impl ServiceInner {
 
     /// Delivers `on-websocket-close`, waiting for capacity as long as it
     /// takes: a close the actor never sees would leave its state wrong.
+    ///
+    /// It waits as a patient caller, up to the wall time, as the socket's
+    /// open and messages do (#716): a mass disconnect of sockets whose
+    /// actors were evicted would otherwise put every close ahead of the
+    /// requests, calls and alarms, retrying in 250 ms waits, and turn them
+    /// into 503s until the closes were through. One long wait keeps its
+    /// place in the line; 250 ms waits retried would each draw a new one,
+    /// behind every socket waiter.
     async fn deliver_close(&self, address: &ActorAddress, id: u64, code: u16, reason: String) {
         let retry_jitter = std::collections::hash_map::RandomState::new();
         let mut retry_ceiling_ms = 20_u64;
@@ -846,9 +865,10 @@ impl ServiceInner {
             let reason = reason.clone();
             match self
                 .mailboxes
-                .submit_wait_timed(
+                .submit_wait_timed_as(
                     address,
-                    ADMISSION_WAIT,
+                    self.wall,
+                    WaitClass::Patient,
                     move |s: &mut ActorState, waited| {
                         s.record_mailbox_wait(waited);
                         Box::pin(s.ws_close(id, code, reason))
