@@ -7,7 +7,7 @@
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): in a batched class an entry is named at each event but PUT once per segment, before its upload; entries are retired only after that segment's acknowledgement; the fence is judged on the acknowledged head.
 - Amended 2026-11-19 (0.7.0): an event's end leaves a delivery in flight for the same time alone, a covered or dropped delivery is delivered again, a local redelivery of a time the hold already ran skips the stale-hint clear, and that clear's DELETEs run off the mailbox. See "Amendment of 2026-11-19" below.
 - Amended 2026-11-20 (0.7.0): what `on-alarm` sets or clears is its new alarm, the delivered time included; only an alarm it left untouched is cleared after delivery, and inside `on-alarm` `get-alarm` answers none until the handler touches the alarm. See "Amendment of 2026-11-20" below.
-- Amended 2026-12-18: an alarm moved later by less than a sweep period keeps its earlier entry; a delivery that finds its alarm not yet due writes the true entry. An entry is never kept later than its alarm. See "Amendment of 2026-12-18" below.
+- Amended 2026-12-18: an alarm moved later by less than a window, the sweep period or the overdue age (a lease period plus grace) if that is shorter, keeps its earlier entry; a delivery that finds its alarm not yet due writes the true entry. An entry is never kept later than its alarm. See "Amendment of 2026-12-18" below.
 - Date: 2026-11-03
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
 
@@ -158,7 +158,7 @@ pending alarms that any node can read cheaply, and every node sweeps it.
 - One extra PUT per event that changes the alarm (plus a DELETE of the old
   entry); none for events that leave it alone, even under a new lease
   generation, nor (amendment of 2026-12-18) for events that move it later
-  within a sweep period of its entry. A sweep reads only overdue entries.
+  within min(sweep period, overdue age) of its entry. A sweep reads only overdue entries.
 - An entry left behind (a crash between the PUT and the upload, a PUT that
   landed after it was given up) costs one wake-up when it comes due, then
   is removed. For an actor deleted since, the wake-up restores its empty
@@ -553,9 +553,10 @@ a tenth of segment PUTs).
   entry's time, not from the previous alarm: an actor that re-arms a
   little later at every event writes a new entry once per window, however
   small its steps.
-- **The window** is the sweep period, at most the age at which a sweep
-  lists an entry (a lease period plus grace): 10 s at the defaults (a
-  15 s overdue age), `alarm_index::keep_window_ms`. With it at most that
+- **The window** is min(sweep period, overdue age): the sweep period, at
+  most the age at which a sweep lists an entry (a lease period plus
+  grace); 10 s at the defaults (a 15 s overdue age),
+  `alarm_index::keep_window_ms`. With it at most that
   age, an owner that keeps re-arming moves its entry before any sweep
   lists the one it kept, and an owner that stops re-arming fires its
   alarm from its own timer before then.
@@ -564,19 +565,27 @@ a tenth of segment PUTs).
   with no window: a fresh entry at the alarm's own time, recorded,
   replicated, and the stale-hint clear then removes the earlier entry,
   which no state names any more (R2). So a kept entry costs at most one
-  delivery that runs nothing. With the window at most the overdue age, a
-  sweep lists a kept entry only once its alarm is due on the sweeping
-  node's clock: such an early delivery comes from clock skew between
-  nodes (up to the lease's skew bound), not from the owner's death, after
-  which the survivors deliver the alarm itself.
+  delivery that runs nothing, then a PUT and a DELETE. Such a delivery
+  comes for the kept entry's time in several ways: on the owner's own
+  node, a delivery its timer handed to the mailbox for the entry's time
+  runs after an event ahead of it moved the alarm a little later (and
+  kept the entry); a hand-off to a peer, or a retry after the bucket was
+  unreachable, carries the entry's time; a sweep on a node whose clock
+  runs ahead lists it (up to the lease's skew bound). Not after the
+  owner's death alone: with the window at most the overdue age, a sweep
+  lists a kept entry only once its alarm is due on the sweeping node's
+  clock, and the survivors then deliver the alarm itself. The cost is
+  bounded either way; safety does not depend on any of these.
 - **Only an earlier entry may be kept.** The window is a bound on cost;
   the safety rule is that the entry the state names is due no later than
   its alarm. An entry later than the alarm would let a sweep deliver the
   alarm late (by up to the window) after its owner dies, so a move
   earlier is always published.
-- Mid-event uploads (`exec-durable`, `storage.flush`) keep the exact
-  rule: they publish whenever the time differs. That is safe (an exact
-  entry), only not cheaper; an actor that re-arms there pays as before.
+- Mid-event uploads (`exec-durable`, `storage.flush`) use the same
+  window: an upload in the middle of an event keeps an entry its alarm is
+  a little later than, as the event's end does. (With the exact rule
+  there, a durable write in an event that leaves a kept alarm alone
+  would put a new entry and delete the old inside the guest's call.)
 
 ### What still holds
 

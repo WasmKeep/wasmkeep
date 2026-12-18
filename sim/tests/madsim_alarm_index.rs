@@ -64,9 +64,13 @@ const STATE: &str = "state/t/c/a/";
 const INDEX: &str = "alarms/t/";
 const CLASS: &str = "c";
 const NAME: &str = "a";
-/// The due times alarms move between: two, so an alarm often returns to a
-/// time it just left (and a key, or a stale time, is met again).
-const TIMES: [u64; 2] = [1_000, 2_000];
+/// The due times alarms move between: few, so an alarm often returns to a
+/// time it just left (and a key, or a stale time, is met again). Three, a
+/// step apart: with the window of 1.5 s (`SAFE`), a move one step later
+/// keeps the entry and a move two steps later does not.
+const TIMES: [u64; 3] = [1_000, 2_000, 3_000];
+/// How many due times there are, for the workload's draws.
+const TIME_COUNT: u64 = TIMES.len() as u64;
 const EPOCH_MS: u64 = 1_000_000;
 /// How long the lease client waits for the bucket.
 const WAIT: Duration = Duration::from_secs(3);
@@ -129,8 +133,8 @@ const SAFE: Rules = Rules {
     cut_at_first_upload: false,
     restores: false,
     restore_entry_after_upload: false,
-    // Between the two due times' distance and twice it: an alarm moved
-    // from the first to the second keeps its entry.
+    // Between one step of the due times and two: a move one step later
+    // keeps the entry, two steps later does not.
     keep_window: 1_500,
     keep_later: false,
 };
@@ -541,15 +545,17 @@ impl Node<'_> {
         if o.state.alarm == Some(hint) || !self.valid(o) {
             return true;
         }
-        // A delivery at the time of an entry kept earlier than the alarm
-        // (it came early: the alarm is not due) writes the true entry, as
-        // `index_and_replicate` does with no window; the kept one is then
-        // named by nothing and cleared below. (The server writes it for
-        // any delivery that finds its alarm not due, whatever its hint:
-        // more often than this model, never less.)
+        // A delivery that finds the alarm not due (half of them here; the
+        // model has no clock) writes the true entry, as the server's
+        // `index_and_replicate` does with no window, whatever its hint; an
+        // entry kept earlier is then named by nothing, and cleared below
+        // when the hint is its time. A delivery that finds the alarm due
+        // runs the handler instead, which writes no entry of its own here
+        // (the workload's next event moves the alarm).
+        let due = self.rng.chance(50);
         if self.rules.keep_window > 0
+            && !due
             && let (Some(at), Some(indexed)) = (o.state.alarm, o.state.indexed.clone())
-            && indexed.at == hint
             && indexed.at != at
         {
             if !self.publish(o, Some(at), 0).await {
@@ -636,13 +642,13 @@ impl Node<'_> {
             } else {
                 match self.rng.below(10) {
                     0..=4 => {
-                        let at = TIMES[usize::try_from(self.rng.below(2)).unwrap()];
+                        let at = TIMES[usize::try_from(self.rng.below(TIME_COUNT)).unwrap()];
                         self.set_alarm(&mut o, Some(at)).await
                     }
                     5..=6 => self.set_alarm(&mut o, None).await,
                     _ => {
                         cleared = true;
-                        let hint = TIMES[usize::try_from(self.rng.below(2)).unwrap()];
+                        let hint = TIMES[usize::try_from(self.rng.below(TIME_COUNT)).unwrap()];
                         self.clear_stale(&mut o, hint).await
                     }
                 }

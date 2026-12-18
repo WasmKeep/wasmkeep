@@ -542,9 +542,16 @@ impl ActorState {
                 replaced: None,
             });
         }
-        // Whether `previous` already lists the alarm (a legacy entry being
-        // re-tagged): failing to replace it loses nothing.
-        let listed = at.is_none() || previous.as_ref().is_some_and(|p| Some(p.at) == at);
+        // Whether `previous` already lists the alarm: a legacy entry being
+        // re-tagged, or one the event's window would keep (ADR 0009,
+        // amendment of 2026-12-18), which a delivery's rewrite with no
+        // window replaces. Failing to replace it loses nothing: it still
+        // lists the alarm, at or a little before its time.
+        let keep = self.alarm_keep_window();
+        let listed = at.is_none()
+            || previous.as_ref().is_some_and(|p| {
+                Some(p.at) == at || at.is_some_and(|at| alarm_index::keeps_entry(p, at, keep))
+            });
         let kept = Some(Published {
             named: previous.clone(),
             replaced: None,
@@ -681,16 +688,17 @@ impl ActorState {
     /// sweep lists an entry ([`alarm_index::keep_window_ms`]). 0 without a
     /// cluster.
     pub(super) fn alarm_keep_window(&self) -> u64 {
-        self.cluster.as_ref().map_or(0, |c| {
-            let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-            alarm_index::keep_window_ms(ms(c.alarm_sweep), ms(c.alarm_overdue))
-        })
+        self.cluster.as_deref().map_or(0, keep_window)
     }
 
     /// `publish_alarm` with no window, then the event replicated, then the
-    /// entry it replaced removed: after a delivery that ran no handler, so
-    /// an entry kept earlier than the alarm (which is how such a delivery
-    /// comes early) is replaced by the true one. Returns the entry the
+    /// entry it replaced removed: after a delivery that found its alarm not
+    /// due and ran no handler, so an entry kept earlier than the alarm is
+    /// replaced by the true one. Such a delivery can come for the kept
+    /// entry's time from this node's own timer (a delivery handed to the
+    /// mailbox behind an event that moved the alarm a little later), from a
+    /// hand-off or a retry after the bucket was unreachable, or from a
+    /// sweep on a node whose clock runs ahead. Returns the entry the
     /// replicated state names (`Some(None)`: none), if known.
     pub(super) async fn index_and_replicate(&mut self, at: Option<u64>) -> Option<Option<Entry>> {
         let published = self.publish_alarm(at, 0).await;
@@ -958,6 +966,16 @@ impl ActorState {
         self.alarm_failures = self.alarm_failures.saturating_add(1);
         self.alarms.set(self.address.clone(), at);
     }
+}
+
+/// How much later than its entry an alarm may move while the entry is kept
+/// on `cluster` (ms; ADR 0009, amendment of 2026-12-18): the sweep period,
+/// at most the age at which a sweep lists an entry
+/// ([`alarm_index::keep_window_ms`]). Events and mid-event uploads
+/// (`exec-durable`, `storage.flush`) use the same window.
+pub(super) fn keep_window(cluster: &Cluster) -> u64 {
+    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    alarm_index::keep_window_ms(ms(cluster.alarm_sweep), ms(cluster.alarm_overdue))
 }
 
 /// When to retry an alarm that failed `failures` times before (0: the

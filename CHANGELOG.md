@@ -25,9 +25,10 @@ The text under a version's heading is its GitHub release text
 
 - **An alarm moved a little later keeps its index entry** (ADR 0009,
   amendment of 2026-12-18). An event that moves the alarm later by less
-  than a sweep period (10 s at the defaults) no longer writes a new
-  entry to the bucket's alarm index and deletes the old one: the earlier
-  entry stays. An actor that re-arms at every event, such as a room at
+  than the sweep period, or the overdue age if that is shorter (10 s at
+  the defaults), no longer writes a new entry to the bucket's alarm index
+  and deletes the old one: the earlier entry stays. The same holds for
+  `exec-durable` and `storage.flush` in the middle of an event. An actor that re-arms at every event, such as a room at
   each round, now uploads one object per segment instead of two plus a
   DELETE. An entry is never kept later than its alarm, so a node that
   takes over an orphaned alarm finds it no later than before; at worst it
