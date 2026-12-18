@@ -218,7 +218,7 @@ The binding's circuit breaker works as
 failures in a row to reach the server (a failed connect, or a call sent
 that heard nothing back for a second before it timed out) it answers
 `unavailable("breaker open")` at once for 1 s, then lets one call through;
-the pause doubles up to 30 s while that call fails, and any answer closes
+the pause doubles up to 5 s while that call fails, and any answer closes
 it. A new connection to another server of the list than the last is counted in `wasmkeep_connect_failovers_total{change="server"}`. Errors the server answers, refusals by the node and
 `unknown-outcome` never count.
 

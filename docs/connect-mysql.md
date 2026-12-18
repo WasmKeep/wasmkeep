@@ -268,7 +268,7 @@ The binding's circuit breaker works as
 failures in a row to reach the server (a failed connect, or a call sent
 that heard nothing back for a second before it timed out) it answers
 `unavailable("breaker open")` at once for 1 s, then lets one call through;
-the pause doubles up to 30 s while that call fails, and any answer closes
+the pause doubles up to 5 s while that call fails, and any answer closes
 it. A new connection to another host than the last is counted in `wasmkeep_connect_failovers_total{change="primary"}`; a MySQL error is `error="sql"` in `wasmkeep_connect_errors_total`. Errors the server answers, refusals by the node and
 `unknown-outcome` never count.
 

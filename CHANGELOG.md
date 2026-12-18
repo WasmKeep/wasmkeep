@@ -181,6 +181,21 @@ The text under a version's heading is its GitHub release text
   between actors, beside the key-value and queue names (ADR 0023), so a
   shard can name the shard a range went to, and a client holding an older
   map goes there in one call.
+- **A request answered `503` "this node cannot run the actor now; retry"
+  is logged with why** (#663). The line was at debug, so a node at the
+  default level answered it with nothing in its log for some of its
+  causes (a required value not set, the app's secrets, a deploy this node
+  is behind, an activation cut short). It is now an info line, `event not
+  run: this node cannot run the actor now; retry`, with the actor and
+  `why`. The two causes that already had an info line (the ownership not
+  available now, an existence check that failed) now have two.
+- **A connector's breaker reaches a server back up within 5 s** (#667).
+  The pause between its probes doubled up to 30 s, so after an outage of
+  about 20 s the first call that reached the server came about 11 s after
+  its return (14 s was seen on a MariaDB binding; another stop, the same
+  length, recovered in 0.1 s, depending on where the doubling stood). The
+  longest pause is now 5 s: a server back up is used again within 5 s,
+  and a server still down costs a node one connect every 5 s per binding.
 
 - **A Go actor no longer keeps everything the host wrote into it.** On
   TinyGo, every string, list and row the host returned (query results,

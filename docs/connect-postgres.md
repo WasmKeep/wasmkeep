@@ -631,8 +631,8 @@ Each binding has a circuit breaker on each node. After **5 failures in a
 row** to reach its server, the binding answers `unavailable("breaker open")`
 at once, without dialling and without sending, for **1 s**; then one
 call goes through. If that call reaches the server, calls flow again; if
-not, the pause doubles (2 s, 4 s, ... up to **30 s**). So a server that
-comes back is used again within 30 s at the latest, and a dead one costs
+not, the pause doubles (2 s, 4 s, up to **5 s**). So a server that
+comes back is used again within 5 s at the latest, and a dead one costs
 a node one connect per pause instead of one per call.
 
 Only these count as failures: a connect that failed (no host answered,

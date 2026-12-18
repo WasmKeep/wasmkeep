@@ -208,8 +208,8 @@ model](connect-postgres.md#the-failure-model)).
 node. After 5 failures in a row to reach the server, the binding answers
 `unavailable("breaker open")` at once for 1 s, without dialling and without
 sending. Then one call goes through; if it reaches the server, calls flow
-again, and if not, the pause doubles (2 s, 4 s, up to 30 s). So a server
-that comes back is used again within 30 s, and a dead one costs a node one
+again, and if not, the pause doubles (2 s, 4 s, up to 5 s). So a server
+that comes back is used again within 5 s, and a dead one costs a node one
 connect per pause instead of one per call. An error the server answers, a
 refused login, and a connection that broke after a byte left do not count
 as failures.
