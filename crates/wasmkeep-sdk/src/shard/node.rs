@@ -123,6 +123,19 @@ pub trait Store {
         let _ = (db, lo, hi);
         Ok(None)
     }
+    /// The point that splits `[lo, hi)` at the middle of its bytes, for a
+    /// map with a policy (ADR 0049, amendment of 2026-12-18, A3):
+    /// `Some(None)` when every row is at one point; `None` (the default) if
+    /// the store does not name one, and then a map cannot have a policy.
+    fn middle(
+        &self,
+        db: &mut dyn Db,
+        lo: u64,
+        hi: Option<u64>,
+    ) -> Result<Option<Option<u64>>, Error> {
+        let _ = (db, lo, hi);
+        Ok(None)
+    }
 }
 
 /// The configuration value that holds maps after a restore (ADR 0049,
@@ -400,6 +413,9 @@ pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
         env.exec(t.ddl, &[]).map_err(sql)?;
     }
     let me = env.me();
+    if matches!(Role::parse(&me.name)?, Role::Shard { .. }) {
+        super::auto::init(env)?;
+    }
     let number = match Role::parse(&me.name)? {
         Role::Shard { number, .. } => Some(number),
         Role::Keeper { .. } => {
@@ -612,6 +628,11 @@ pub fn serve_keeper_with<E: Env, D: Dir>(
     body: &[u8],
 ) -> Option<(u16, Vec<u8>)> {
     super::keeper::serve(env, dir, caller, op, body)
+}
+/// The keeper's alarm: its policy's reading and decision (ADR 0049,
+/// amendment of 2026-12-18). Returns when it wants the alarm next.
+pub fn keeper_alarm_with<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<Option<u64>, Error> {
+    super::auto::alarm(env, dir)
 }
 /// [`serve_keeper_with`] on the host.
 pub fn serve_keeper(caller: &str, op: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {

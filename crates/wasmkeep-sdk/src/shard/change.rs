@@ -787,7 +787,11 @@ pub(crate) fn drive<E: Env, S: Store>(
             Action::Open => open(env, &mut row, now),
             Action::Clean => clean(env, store, config, &mut row, now),
             Action::Finish => finish(env, &mut row, now),
-            Action::Cancel => cancel_now(env, &mut row, now, "cancelled").map(|()| Next::Continue),
+            Action::Cancel => {
+                let why = if row.cancel { "cancelled" } else { "gave up" };
+                super::auto::set_why(env, &row.request, why)?;
+                cancel_now(env, &mut row, now, why).map(|()| Next::Continue)
+            }
             Action::Drop => drop_target(env, &mut row, now),
         }?;
         match r {
@@ -861,6 +865,9 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
     let mut w = Writer::default();
     w.bytes(&row.request);
     ask.encode(&mut w);
+    if super::auto::limit_of(env, &row.request)?.is_some() {
+        w.u64(1);
+    }
     let keeper = keeper_of(env)?;
     match env.call(&keeper, "begin", w.finish()) {
         Ok((200, body)) => {
@@ -914,6 +921,7 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
             let why = String::from_utf8_lossy(&body).trim().to_owned();
             transaction(env, false, |db| {
                 delete_row(db)?;
+                super::auto::forget(db, &row.request)?;
                 outcome(db, &row.request, None, &format!("refused: {why}"), now)
             })?;
             let _ = flush(env)?;
@@ -1222,6 +1230,13 @@ fn last<E: Env, S: Store>(
 /// the range serving but held, the next round and the step `copying`; the
 /// hold is released only once the bucket holds that transaction.
 fn reopen<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    // An automatic change reopened its window as often as its limit says:
+    // cancelled instead (A4).
+    if super::auto::limit_of(env, &row.request)?.is_some_and(|l| row.reopenings + 1 >= l) {
+        super::auto::set_why(env, &row.request, "reopened")?;
+        cancel_now(env, row, now, "reopened")?;
+        return Ok(Next::Continue);
+    }
     transaction(env, false, |db| {
         set_range(db, row.lo, State::Serving, true)?;
         row.round += 1;
@@ -1374,6 +1389,17 @@ fn clean<E: Env, S: Store>(
     })?;
     Ok(Next::Continue)
 }
+/// `end`'s body: the `op`, and after it, for an automatic change only, its
+/// outcome (a keeper before 0.17 ignores it).
+fn end_body(db: &mut dyn Db, row: &ChangeRow, op: u64, default: &str) -> Result<Vec<u8>, Error> {
+    let mut w = Writer::default();
+    w.u64(op);
+    if super::auto::limit_of(db, &row.request)?.is_some() {
+        let why = super::auto::why_of(db, &row.request)?.unwrap_or_else(|| default.to_owned());
+        w.bytes(why.as_bytes());
+    }
+    Ok(w.finish())
+}
 /// P8's end: `done` to the target, `end` to the keeper, then the row.
 fn finish<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
     // `done` and `end` end the change elsewhere: the source's own progress
@@ -1388,11 +1414,13 @@ fn finish<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Er
         return failed(env, row, now);
     }
     let keeper = keeper_of(env)?;
-    if !matches!(env.call(&keeper, "end", u64s(&[op])), Ok((200, _))) {
+    let body = end_body(env, row, op, "done")?;
+    if !matches!(env.call(&keeper, "end", body), Ok((200, _))) {
         return failed(env, row, now);
     }
     transaction(env, false, |db| {
         delete_row(db)?;
+        super::auto::forget(db, &row.request)?;
         set_ended(db, op)?;
         outcome(db, &row.request, Some(op), "done", now)
     })?;
@@ -1413,11 +1441,13 @@ fn drop_target<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Nex
         _ => return failed(env, row, now),
     }
     let keeper = keeper_of(env)?;
-    if !matches!(env.call(&keeper, "end", u64s(&[op])), Ok((200, _))) {
+    let body = end_body(env, row, op, "cancelled")?;
+    if !matches!(env.call(&keeper, "end", body), Ok((200, _))) {
         return failed(env, row, now);
     }
     transaction(env, false, |db| {
         delete_row(db)?;
+        super::auto::forget(db, &row.request)?;
         db.exec("DELETE FROM wasmkeep_shard_delta", &[])
             .map_err(sql)?;
         set_ended(db, op)?;
@@ -1543,6 +1573,8 @@ pub(crate) fn serve<E: Env, S: Store>(
         "cancel" => cancel(env, body),
         "status" => status(env, config),
         "inspect" => super::restore::inspect(env, store),
+        "middle" => super::auto::middle(env, store, body),
+        "aside" => super::auto::aside(env, store, config, body),
         "repair" => super::repair::serve(env, body),
         "reset" => target_reset(env, store, config, caller, body),
         "page" => page(env, store, caller, body),
@@ -1575,6 +1607,9 @@ pub(crate) fn decode_cancel(body: &[u8]) -> Result<(u64, Vec<u8>), Error> {
 fn start<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     let mut r = Reader::new(body);
     let ask = Ask::decode(&mut r)?;
+    // After the ask: the keeper's reopen limit, which marks the change
+    // automatic (amendment of 2026-12-18, A4).
+    let limit = r.u64().filter(|l| *l > 0);
     end(&r);
     names_of(env)?;
     if let Some(row) = load(env)? {
@@ -1612,7 +1647,13 @@ fn start<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     row.kind = Some(ask.kind);
     row.entry = ask.lo;
     row.hi = hi;
-    save(env, &row)?;
+    transaction(env, false, |db| {
+        save(db, &row)?;
+        match limit {
+            Some(l) => super::auto::mark_start(db, &row.request, l),
+            None => super::auto::forget(db, &row.request),
+        }
+    })?;
     if !flush(env)? {
         // Committed: the alarm takes it from here once it is in the bucket.
         env.set_alarm(Some(now + 50));

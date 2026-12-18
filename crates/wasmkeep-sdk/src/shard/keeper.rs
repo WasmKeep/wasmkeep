@@ -62,16 +62,20 @@ pub(crate) fn init(db: &mut dyn Db) -> Result<(), Error> {
     for t in PATTERN.tables {
         db.exec(t.ddl, &[]).map_err(sql)?;
     }
-    Ok(())
+    super::auto::init(db)
 }
 
-struct Keeper {
-    directory: String,
-    next_shard: u64,
-    next_op: u64,
+pub(crate) struct Keeper {
+    pub(crate) directory: String,
+    pub(crate) next_shard: u64,
+    pub(crate) next_op: u64,
     /// The `seq` of the grant in progress.
-    current: Option<u64>,
-    last_ended: u64,
+    pub(crate) current: Option<u64>,
+    pub(crate) last_ended: u64,
+}
+/// The keeper's counters, for the policy's alarm.
+pub(crate) fn numbers(db: &mut dyn Db) -> Result<Option<Keeper>, Error> {
+    load(db)
 }
 fn load(db: &mut dyn Db) -> Result<Option<Keeper>, Error> {
     let rows = db
@@ -245,8 +249,12 @@ pub(crate) fn serve<E: Env, D: Dir>(
         "status" => status(env),
         "raise" => held(env, &map).and_then(|()| raise(env, body)),
         "abandon" => held(env, &map).and_then(|()| abandon(env, body)),
+        "auto" => super::auto::auto(env, dir, body),
+        "policy" => super::auto::policy(env),
         _ => return None,
     };
+    // A3: a policy `on` never stays without an alarm.
+    let result = result.and_then(|r| super::auto::wake(env).map(|()| r));
     Some(match result {
         Ok(r) => r,
         Err(Error::Forbidden) => reply(403, "forbidden"),
@@ -306,6 +314,7 @@ fn abandon<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
                     &[i(now), i(g.seq)],
                 )
                 .map_err(sql)?;
+                super::auto::on_end(db, op, false, "abandoned by a repair", now)?;
                 save(db, &k)
             })?;
             flushed(env, reply(200, "ended"))
@@ -470,6 +479,9 @@ fn begin<E: Env, D: Dir>(
     let before = r.rest();
     let ask = Ask::decode(&mut r)?;
     let args = before[..before.len() - r.rest().len()].to_vec();
+    // After the ask: the source's mark of an automatic change (amendment of
+    // 2026-12-18, A1), outside the arguments a repeat must match.
+    let marked = r.u64() == Some(1);
     end(&r);
     if names.shard_number(caller).is_none() {
         return Err(Error::Forbidden);
@@ -554,7 +566,8 @@ fn begin<E: Env, D: Dir>(
             });
         let answer = format!("{busy}\n").into_bytes();
         transaction(env, false, |db| {
-            record(db, &k, 409, &answer, None, "refused", None).map(drop)
+            record(db, &k, 409, &answer, None, "refused", None)?;
+            super::auto::on_begin(db, caller, marked, None, now)
         })?;
         return flushed(env, (409, answer));
     }
@@ -562,7 +575,8 @@ fn begin<E: Env, D: Dir>(
     if ask.kind == Kind::Move && held(env, names.map()).is_err() {
         let answer = b"refused: a move is granted only while the map is held\n".to_vec();
         transaction(env, false, |db| {
-            record(db, &k, 409, &answer, None, "refused", None).map(drop)
+            record(db, &k, 409, &answer, None, "refused", None)?;
+            super::auto::on_begin(db, caller, marked, None, now)
         })?;
         return flushed(env, (409, answer));
     }
@@ -575,7 +589,8 @@ fn begin<E: Env, D: Dir>(
         Err(why) => {
             let answer = format!("refused: {why}\n").into_bytes();
             transaction(env, false, |db| {
-                record(db, &k, 409, &answer, None, "refused", None).map(drop)
+                record(db, &k, 409, &answer, None, "refused", None)?;
+                super::auto::on_begin(db, caller, marked, None, now)
             })?;
             return flushed(env, (409, answer));
         }
@@ -602,6 +617,7 @@ fn begin<E: Env, D: Dir>(
             Some((change.as_ref(), &target)),
         )?;
         k.current = Some(seq);
+        super::auto::on_begin(db, caller, marked, Some(op), now)?;
         save(db, &k)
     })?;
     flushed(env, (200, answer))
@@ -760,6 +776,14 @@ mod holds_tests {
 /// commit. Any other `op` the keeper issued has ended already: `ok`.
 fn end_grant<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     let op = op_body(body)?;
+    // After the op: an automatic change's outcome, for the stop's line.
+    let outcome = {
+        let mut r = Reader::new(body);
+        let _ = r.u64();
+        r.bytes()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default()
+    };
     let Some(mut k) = load(env)? else {
         return Ok(reply(409, "stale: no such change"));
     };
@@ -772,6 +796,7 @@ fn end_grant<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec
             if g.caller != caller {
                 return Ok(reply(409, "stale: not the change's source"));
             }
+            let committed = g.state == "committed";
             let now = env.now_ms();
             k.current = None;
             k.last_ended = k.last_ended.max(op);
@@ -781,6 +806,7 @@ fn end_grant<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec
                     &[i(now), i(g.seq)],
                 )
                 .map_err(sql)?;
+                super::auto::on_end(db, op, committed, &outcome, now)?;
                 save(db, &k)
             })?;
             flushed(env, reply(200, "ended"))
@@ -869,6 +895,10 @@ impl KeeperStatus {
     }
 }
 fn status<E: Env>(env: &mut E) -> Result<(u16, Vec<u8>), Error> {
+    Ok((200, status_of(env)?.encode()))
+}
+/// The keeper's status, as `status` answers it.
+pub(crate) fn status_of(env: &mut dyn Db) -> Result<KeeperStatus, Error> {
     let k = load(env)?;
     let rows = env
         .query(
@@ -895,10 +925,9 @@ fn status<E: Env>(env: &mut E) -> Result<(u16, Vec<u8>), Error> {
         }
         changes.push(g);
     }
-    let status = KeeperStatus {
+    Ok(KeeperStatus {
         current,
         last_ended: k.map_or(0, |k| k.last_ended),
         changes,
-    };
-    Ok((200, status.encode()))
+    })
 }

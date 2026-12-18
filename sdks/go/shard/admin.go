@@ -116,6 +116,9 @@ type Status struct {
 type Summary struct {
 	Keeper KeeperStatus
 	Map    directory.Map
+	// Auto is the keeper's policy: off, on with what its last reading
+	// found, or stopped with the reason. A keeper before 0.17 reads as off.
+	Auto AutoStatus
 }
 
 // SourceSummary is Summary and the source's view of the change in
@@ -143,7 +146,11 @@ func (a *Admin) Summary() (Summary, error) {
 	if err != nil {
 		return Summary{}, err
 	}
-	return Summary{Keeper: k, Map: m}, nil
+	auto, err := a.sendAuto("policy", nil)
+	if err != nil {
+		return Summary{}, err
+	}
+	return Summary{Keeper: k, Map: m, Auto: auto}, nil
 }
 
 // Source reads Summary and the source's view of the change in progress:

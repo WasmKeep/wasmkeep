@@ -1621,3 +1621,164 @@ fn a_repair_step_round_trips_through_its_call() {
     }
     assert!(repair::encode_step(&RepairStep::Abandon { op: 1 }).is_none());
 }
+
+/// ADR 0049, amendment of 2026-12-18, A3: the policy's decision, its
+/// counts and the middle of a shard's bytes, from `policy-vectors.txt`
+/// (shared with the TypeScript SDK).
+#[cfg(feature = "actor")]
+#[test]
+fn policy_vectors() {
+    use super::auto::{Decision, PairCount, Policy, Sized, decide, middle_of, next_counts};
+    let names = Names::new("kv", "m");
+    let entries = |s: &str| -> Vec<Sized> {
+        let parts: Vec<(u64, u64, u64)> = s
+            .split(',')
+            .map(|e| {
+                let p: Vec<_> = e.split(':').collect();
+                (
+                    hex_point(p[0]),
+                    p[1].parse().unwrap(),
+                    p[2].parse().unwrap(),
+                )
+            })
+            .collect();
+        parts
+            .iter()
+            .enumerate()
+            .map(|(i, (lo, n, bytes))| Sized {
+                lo: *lo,
+                hi: parts.get(i + 1).map(|p| p.0),
+                shard: names.shard(*n),
+                bytes: *bytes,
+            })
+            .collect()
+    };
+    let counts = |s: &str| -> Vec<PairCount> {
+        if s == "-" {
+            return vec![];
+        }
+        s.split(',')
+            .map(|c| {
+                let p: Vec<_> = c.split('/').collect();
+                PairCount {
+                    left: hex_point(p[0]),
+                    right: hex_point(p[1]),
+                    left_shard: names.shard(p[2].parse().unwrap()),
+                    right_shard: names.shard(p[3].parse().unwrap()),
+                    readings: p[4].parse().unwrap(),
+                }
+            })
+            .collect()
+    };
+    let show_counts = |c: &[PairCount]| -> String {
+        if c.is_empty() {
+            return "-".into();
+        }
+        c.iter()
+            .map(|c| {
+                format!(
+                    "{:x}/{:x}/{}/{}/{}",
+                    c.left,
+                    c.right,
+                    names.shard_number(&c.left_shard).unwrap(),
+                    names.shard_number(&c.right_shard).unwrap(),
+                    c.readings
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let mut seen = 0;
+    for line in lines(include_str!("policy-vectors.txt")) {
+        let f: Vec<&str> = line.split('|').collect();
+        match f[0] {
+            "decide" => {
+                let n: Vec<u64> = f[1].split(',').map(|x| x.parse().unwrap()).collect();
+                let p = Policy {
+                    split_above: n[0],
+                    merge_below: n[1],
+                    merge_after: n[2],
+                    gap_ms: n[3],
+                    max_shards: n[4],
+                    min_shards: n[5],
+                    ..Policy::default()
+                };
+                let (now, last) = f[4].split_once(',').unwrap();
+                let last = (last != "-").then(|| last.parse().unwrap());
+                let d: Decision = decide(
+                    &p,
+                    &entries(f[2]),
+                    &counts(f[3]),
+                    now.parse().unwrap(),
+                    last,
+                );
+                assert_eq!(d.to_string(), f[5], "{line}");
+            }
+            "counts" => {
+                let got = next_counts(&counts(f[2]), &entries(f[3]), f[1].parse().unwrap());
+                assert_eq!(show_counts(&got), f[4], "{line}");
+            }
+            "middle" => {
+                let points: Vec<(u64, u64)> = if f[2] == "-" {
+                    vec![]
+                } else {
+                    f[2].split(',')
+                        .map(|p| {
+                            let (a, b) = p.split_once(':').unwrap();
+                            (hex_point(a), b.parse().unwrap())
+                        })
+                        .collect()
+                };
+                let got = middle_of(&points, hex_point(f[1]));
+                assert_eq!(
+                    got.map_or("none".into(), |a| format!("{a:x}")),
+                    f[3],
+                    "{line}"
+                );
+            }
+            other => panic!("unknown vector {other}"),
+        }
+        seen += 1;
+    }
+    assert!(seen >= 25, "{seen}");
+}
+
+/// A2's bounds: no policy that could flap is accepted, and `Admin::auto`'s
+/// floors apply on top.
+#[cfg(feature = "actor")]
+#[test]
+fn a_policy_that_could_flap_is_refused() {
+    use super::auto::Policy;
+    assert_eq!(Policy::default().check(), Ok(()));
+    let flaps = Policy {
+        merge_below: 40 << 20,
+        ..Policy::default()
+    };
+    assert!(flaps.check_shape().is_err());
+    assert!(
+        Policy {
+            gap_ms: 1,
+            ..Policy::default()
+        }
+        .check_shape()
+        .is_err()
+    );
+    assert!(
+        Policy {
+            min_shards: 65,
+            ..Policy::default()
+        }
+        .check_shape()
+        .is_err()
+    );
+    // The floors are the route's, not the shape's.
+    let small = Policy {
+        interval_ms: 40,
+        split_above: 600,
+        merge_below: 300,
+        gap_ms: 40,
+        ..Policy::default()
+    };
+    assert_eq!(small.check_shape(), Ok(()));
+    assert!(small.check().is_err());
+}

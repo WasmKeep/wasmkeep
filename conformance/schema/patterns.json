@@ -89,6 +89,14 @@
       ]
     },
     {
+      "pattern": "shard.auto", "version": 1, "sdks": ["rust"],
+      "tables": [
+        { "table": "wasmkeep_shard_policy", "columns": [["id", "INTEGER"], ["policy", "BLOB"], ["state", "TEXT"], ["reason", "TEXT"], ["line", "TEXT"], ["stopped_at", "INTEGER"], ["last_at", "INTEGER"], ["found", "TEXT"], ["missed", "INTEGER"], ["refused", "INTEGER"], ["begun", "INTEGER"], ["pending", "TEXT"], ["counts", "BLOB"], ["counts_version", "INTEGER"]] },
+        { "table": "wasmkeep_shard_auto_ops", "columns": [["op", "INTEGER"], ["at", "INTEGER"]] },
+        { "table": "wasmkeep_shard_auto_change", "columns": [["request", "BLOB"], ["reopen_limit", "INTEGER"], ["why", "TEXT"]] }
+      ]
+    },
+    {
       "pattern": "shard.kv", "version": 1, "sdks": ["rust", "typescript"],
       "tables": [
         { "table": "wasmkeep_shard_kv", "columns": [["key", "BLOB"], ["point", "BLOB"], ["value", "BLOB"], ["version", "INTEGER"], ["expires_at", "INTEGER"]] },

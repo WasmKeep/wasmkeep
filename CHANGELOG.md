@@ -9,6 +9,29 @@ The text under a version's heading is its GitHub release text
 
 ## Unreleased
 
+### Added
+
+- **A map can reshard itself, by size** (ADR 0049, amendment of
+  2026-12-18). `Admin::auto(policy)` gives a map a policy: at each
+  interval its keeper reads every shard's size and splits a shard above
+  `split_above` (64 MiB by default), or merges two neighbours that stayed
+  under `merge_below` together for `merge_after` readings, one change at
+  a time and never within `gap` of the last. An automatic change is an
+  ordinary one, which the keeper asks of itself. Off by default. The
+  policy stops rather than insist (a held map, an unclean `check`, a
+  single key larger than `split_above`, a change not committed, too many
+  shard numbers), and `Admin::summary()` says why in its new `auto`
+  field; only `auto` starts it again, and `auto_off()` turns it off. The
+  keeper's rows are a new pattern, `shard.auto` version 1, created at
+  the next `init`; the keeper's and shards' tables are unchanged, and an
+  SDK of 0.16 ignores the new ones. TypeScript, Go and Python have the
+  `Admin` calls and the summary's field; the policy runs on a Rust
+  keeper only.
+- **An `aside` range can be cleared** (#686). For a held map,
+  `Admin::clear_aside` reopens a range a repair set aside on the shard the
+  map names for it, or drops its rows once `check` shows another shard
+  serving all of it, given the row count `check` reported.
+
 ### Fixed
 
 - **An early read of a peer's heartbeat that never ends no longer holds
@@ -19,6 +42,12 @@ The text under a version's heading is its GitHub release text
   the next runtime due reads the peer itself. A runtime still waiting for
   another's early read when its period ends also plans that read again
   in its next period.
+- **`repair` sets a range aside only when the map names the source for
+  none of it** (#686): a range it names in part serves again instead.
+  Rust, TypeScript, Go and Python planners, with a shared vector.
+- **A merge's keeper checks the target too** (#686): a change is held by
+  the map only when the range's neighbour is the target it was granted
+  for.
 
 ## 0.16.1 (2026-12-19)
 

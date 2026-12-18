@@ -8,6 +8,7 @@ import { dispose } from './stream-error';
 import { Reader, Writer, toBytes } from './wire';
 import { analyze, decodeShardView, reportClean, shardViewSize, type Line, type ShardView } from './shard-restore';
 import { repairRun, encodeStep, encodeRaise, stepShard } from './shard-repair';
+import { autoOff, checkPolicy, decodeAutoStatus, encodeAuto, type AutoStatus, type Policy } from './shard-auto';
 import { Names, ShardError, invalid, PREFIX, RETRY_FOR_MS, shapeShard, checkShape, widestCut, encodeAsk, decodeKeeperStatus, decodeShardStatus, followsHint, num, bytes, end, eq, type Answer, type Route, type Kind, type KeeperStatus, type ShardStatus } from './shard-state';
 export interface Io {
     nowMs(): number;
@@ -110,6 +111,10 @@ export interface Summary {
     keeper: KeeperStatus;
     /** The published map. */
     map: Map;
+    /** The keeper's policy (ADR 0049, amendment of 2026-12-18): off, on with
+     * what its last reading found, or stopped with the reason. A keeper
+     * before 0.17 is read as off. */
+    auto: AutoStatus;
 }
 /** What `Admin.source()` reports. */
 export interface SourceSummary {
@@ -225,7 +230,47 @@ export class Admin {
      * the source's view, `status()` that and every shard's size. */
     summary(): Summary {
         this.names.validate();
-        return { keeper: this.keeperStatus(), map: this.entries() };
+        return { keeper: this.keeperStatus(), map: this.entries(), auto: this.policy() };
+    }
+    /** The keeper's policy alone: one call, to the keeper. A keeper before
+     * 0.17 has no `policy` route and is read as off. */
+    policy(): AutoStatus {
+        this.names.validate();
+        const r = call(this.names.keeper(), 'POST', PREFIX + 'policy', [], new Uint8Array());
+        if ('error' in r)
+            throw new ShardError('call', r.error);
+        if (r.reply.status === 404)
+            return autoOff();
+        if (r.reply.status !== 200)
+            throw answerError(r.reply.status, r.reply.body);
+        return decodeAutoStatus(r.reply.body);
+    }
+    /** Gives the map a policy (ADR 0049, amendment of 2026-12-18): its keeper
+     * then reads every shard's size at each interval and splits a shard
+     * above `splitAbove`, or merges two small neighbours, one change at a
+     * time, as an operator would. It stops, and `summary()` says why, rather
+     * than insist; only this call starts it again. Refused out of its bounds,
+     * when a shard reports no size, or by a keeper without a policy (a class
+     * on an SDK before 0.17, or on this SDK, whose keeper has none yet). */
+    auto(policy: Policy): AutoStatus {
+        this.names.validate();
+        checkPolicy(policy);
+        const first = this.entries().entries[0];
+        if (first && shardViewSize(this.inspect(first.target)) === undefined)
+            throw new ShardError('refused', `${first.target} reports no size: a map whose store counts no bytes cannot have a policy`);
+        return this.sendAuto(policy);
+    }
+    /** Turns the policy off. A change it started finishes, unless cancelled. */
+    autoOff(): AutoStatus { this.names.validate(); return this.sendAuto(undefined); }
+    private sendAuto(policy?: Policy): AutoStatus {
+        const r = call(this.names.keeper(), 'POST', PREFIX + 'auto', [], encodeAuto(policy));
+        if ('error' in r)
+            throw new ShardError('call', r.error);
+        if (r.reply.status === 404)
+            throw new ShardError('refused', 'the keeper has no policy: its class runs an SDK without one');
+        if (r.reply.status !== 200)
+            throw answerError(r.reply.status, r.reply.body);
+        return decodeAutoStatus(r.reply.body);
     }
     /** `summary()` and the source's view of the change in progress: one call
      * more, to the source, which answers between two events of the change

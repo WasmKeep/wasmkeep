@@ -1625,3 +1625,44 @@ holds another count.
 - It does not make a restore safe by itself (A5).
 - It does not shrink a map below the count it had when the policy was
   set, unless `min_shards` says so.
+
+### A11. As built
+
+The Rust SDK runs the policy (`shard/auto.rs`); where the build differs
+from A1 to A10, it is here.
+
+- **The API.** `Admin::auto(policy)`, `Admin::auto_off()` (not a
+  `Policy::off()`), and `Admin::policy()`, one call to the keeper;
+  `Summary::auto` is an `AutoStatus`: the state (`Off`, `On` or
+  `Stopped { reason, line, at }`), the policy, when the last reading ran
+  and what it found (`idle`, `waiting`, `gap`, `at max`, a split or a
+  merge). A keeper before 0.17 has no `policy` route and reads as off.
+- **`no size`** also stops a reading, not only `auto`: a shard that stops
+  counting its bytes after the policy was set stops the policy at the
+  next reading.
+- **`drop`** is refused when the shard holds more rows than the count
+  sent, not merely another count: a drop resumed after a lost answer
+  finds fewer.
+- **TypeScript** has the policy, its bounds, its wire and the pure
+  decision (`shard-auto.ts`, the same `policy-vectors.txt`), and the
+  `Admin` calls; its keeper runs no policy yet: a TypeScript class
+  answers `auto` with 404, which `Admin.auto` reports as refused, and
+  `policy` with 404, read as off. Go and Python have the `Admin` calls and
+  the summary's field.
+- **The model** (`shard/model_auto.rs`) runs the policy with an interval
+  shorter than a step, so a reading falls between every two events of
+  every change, under kills, lost, late and duplicated calls; and it puts
+  each of the source, the target, the keeper and the directory back to
+  every earlier point of an automatic split, with no hold, then reads
+  once. In that sweep no case starts a change while `check` would report
+  the map unclean; a keeper put back alone, which `check` finds clean,
+  is stopped by `beyond` (a shard numbered past its `next_shard`) or
+  `rewound`. The model is synchronous: A6's crossing of a reading and an
+  operator's call is argued there, not run.
+- **#686.** Items 2 (`ForgetAside` only when the map names the source
+  for none of the range), 3 (a merge's `holds` compares the target) and
+  4 (the `aside` call of A8) are built. Item 1, an older source round
+  replacing a target's newer sealed copy, is not: it needs the round on
+  `page` and `progress` and the target's refusal of an older one, with
+  model cases of its own.
+- **Not built yet**: A9's node tests and cell M7.

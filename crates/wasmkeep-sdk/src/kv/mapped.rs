@@ -3,7 +3,7 @@
 //! seams so the module's model test runs this code.
 use super::*;
 use crate::shard::node::{
-    self, Config, Db, Env, Host, Row, Store, blob, i, int, opt_pt, pt, sql, transaction,
+    self, Config, Db, Env, Host, Row, Store, blob, i, int, opt_pt, point_of, pt, sql, transaction,
 };
 
 /// The shard class of a key-value store on a map (ADR 0049):
@@ -206,6 +206,52 @@ impl Store for KvStore {
         Ok(Some((
             int(r.and_then(|r| r.first())).unwrap_or(0),
             int(r.and_then(|r| r.get(1))).unwrap_or(0),
+        )))
+    }
+
+    fn middle(
+        &self,
+        db: &mut dyn Db,
+        lo: u64,
+        hi: Option<u64>,
+    ) -> Result<Option<Option<u64>>, crate::shard::Error> {
+        let range = "point >= ?1 AND (?2 IS NULL OR point < ?2)";
+        let rows = db
+            .query(
+                &format!(
+                    "SELECT min(point), max(point), coalesce(sum(length(key) + length(value)), 0) FROM {KV} WHERE {range}"
+                ),
+                &[pt(lo), opt_pt(hi)],
+            )
+            .map_err(sql)?;
+        let r = rows.first();
+        let (Some(first), Some(last)) = (
+            r.and_then(|r| r.first())
+                .filter(|v| !matches!(v, Value::Null)),
+            r.and_then(|r| r.get(1))
+                .filter(|v| !matches!(v, Value::Null)),
+        ) else {
+            return Ok(Some(None));
+        };
+        let (first, last) = (point_of(Some(first))?, point_of(Some(last))?);
+        let total = int(r.and_then(|r| r.get(2))).unwrap_or(0);
+        // The first point at which the bytes up to it reach half.
+        let half = db
+            .query(
+                &format!(
+                    "SELECT point FROM (SELECT point, sum(b) OVER (ORDER BY point ROWS UNBOUNDED PRECEDING) AS c \
+                     FROM (SELECT point, sum(length(key) + length(value)) AS b FROM {KV} WHERE {range} GROUP BY point)) \
+                     WHERE c * 2 >= ?3 ORDER BY point LIMIT 1"
+                ),
+                &[pt(lo), opt_pt(hi), Value::Integer(i64::try_from(total).unwrap_or(i64::MAX))],
+            )
+            .map_err(sql)?;
+        let half_at = match half.first().and_then(|r| r.first()) {
+            Some(v) => point_of(Some(v))?,
+            None => last,
+        };
+        Ok(Some(crate::shard::auto::middle_from(
+            first, last, half_at, lo,
         )))
     }
 
@@ -522,6 +568,26 @@ pub mod mapped {
     /// The alarm: the change's due steps, then the expiry of the ranges
     /// this shard serves; the alarm is set once, to the earliest of both.
     pub fn on_alarm_with<E: Env>(env: &mut E, config: &Config) -> Result<(), Error> {
+        on_alarm_with_dir(env, &mut node::HostDir, config)
+    }
+    /// [`on_alarm_with`], reaching the directory through `dir`: a keeper's
+    /// alarm runs its policy (ADR 0049, amendment of 2026-12-18), a shard's
+    /// takes the steps of its change and its expiry.
+    pub fn on_alarm_with_dir<E: Env, D: node::Dir>(
+        env: &mut E,
+        dir: &mut D,
+        config: &Config,
+    ) -> Result<(), Error> {
+        if matches!(
+            crate::shard::Role::parse(&env.me().name),
+            Ok(crate::shard::Role::Keeper { .. })
+        ) {
+            // A missed reading is recorded by the policy and answers `Ok`:
+            // the next one is at its interval, not in 250 ms.
+            let next = node::keeper_alarm_with(env, dir).map_err(store_error)?;
+            env.set_alarm(next);
+            return Ok(());
+        }
         if node::held_in(env) {
             // The hold (ADR 0049, section 9): no step, nothing deleted; the
             // alarm looks again so that the shard resumes once it is lifted.

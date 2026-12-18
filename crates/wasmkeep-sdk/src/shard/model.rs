@@ -315,7 +315,7 @@ impl World {
     fn fire(&self, name: &str) {
         self.actors[name].borrow_mut().alarm = None;
         let mut ctx = self.ctx(name, false);
-        let r = mapped::on_alarm_with(&mut ctx, &self.config);
+        let r = mapped::on_alarm_with_dir(&mut ctx, &mut MDir { w: self }, &self.config);
         let dead = self.actors[name].borrow().dead;
         self.finish(name);
         if let Err(e) = r
@@ -1064,7 +1064,7 @@ impl Run {
         self.deliver_late = true;
         // Late calls still arrive, after the faults.
         if !self.go(20_000, 1) {
-            let state: Vec<String> = (0..3)
+            let state: Vec<String> = (0..SHARDS)
                 .map(|n| {
                     let mut c = self.w.ctx(&shard(n), true);
                     format!(
@@ -2086,3 +2086,6 @@ mod restores;
 
 #[path = "model_repair.rs"]
 mod repairs;
+
+#[path = "model_auto.rs"]
+mod autos;

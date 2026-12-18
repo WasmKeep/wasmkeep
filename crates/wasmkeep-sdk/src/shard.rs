@@ -731,7 +731,150 @@ impl Admin {
         Ok(Summary {
             keeper: self.keeper_status()?,
             map: self.entries()?,
+            auto: self.policy()?,
         })
+    }
+    /// The keeper's policy alone: one call, to the keeper. A keeper before
+    /// 0.17 has no `policy` route and is read as off.
+    #[cfg(feature = "actor")]
+    pub fn policy(&self) -> Result<auto::AutoStatus, Error> {
+        self.names.validate()?;
+        let (status, body) = self.call(&self.names.keeper(), "policy", vec![])?;
+        match status {
+            200 => auto::AutoStatus::decode(&body),
+            404 => Ok(auto::AutoStatus::off()),
+            s => Err(answer_error(s, &body)),
+        }
+    }
+    /// Gives the map a policy (ADR 0049, amendment of 2026-12-18): from now
+    /// on its keeper reads every shard's size at each interval, and splits a
+    /// shard above `split_above` or merges two small neighbours, one change
+    /// at a time, as an operator would. It stops, and [`Admin::summary`]
+    /// says why, rather than insist; only this call starts it again.
+    ///
+    /// Refused when the policy is out of its bounds, when a shard's store
+    /// reports no size, or by a keeper before 0.17. A map with a policy is
+    /// best reached by `Route::Snapshot` or `Route::Directory`: an automatic
+    /// split takes ranges out of the `Shape(n)` family.
+    #[cfg(feature = "actor")]
+    pub fn auto(&self, policy: auto::Policy) -> Result<auto::AutoStatus, Error> {
+        self.names.validate()?;
+        policy.check().map_err(Error::Invalid)?;
+        // The keeper calls no shard from a handler (A6): the size is checked
+        // here, and the first reading stops on `no size` as the backstop.
+        let map = self.entries()?;
+        if let Some(e) = map.entries.first()
+            && self.inspect(&e.target)?.size().is_none()
+        {
+            return Err(Error::Refused(format!(
+                "{} reports no size: a map whose store counts no bytes cannot have a policy",
+                e.target
+            )));
+        }
+        self.send_auto(Some(&policy))
+    }
+    /// Turns the policy off. A change it started finishes, unless cancelled.
+    #[cfg(feature = "actor")]
+    pub fn auto_off(&self) -> Result<auto::AutoStatus, Error> {
+        self.names.validate()?;
+        self.send_auto(None)
+    }
+    #[cfg(feature = "actor")]
+    fn send_auto(&self, policy: Option<&auto::Policy>) -> Result<auto::AutoStatus, Error> {
+        let (status, body) = self.call(&self.names.keeper(), "auto", auto::encode_auto(policy))?;
+        match status {
+            200 => auto::AutoStatus::decode(&body),
+            404 => Err(Error::Refused(
+                "the keeper has no policy: its class runs an SDK before 0.17".into(),
+            )),
+            s => Err(answer_error(s, &body)),
+        }
+    }
+    /// Clears the `aside` range of shard `shard` that starts at `lo` (#686,
+    /// item 4), for a held map only: reopens it when the map names that
+    /// shard for all of it, or deletes its rows when the map names other
+    /// shards for all of it and `check` finds each part served once. Runs
+    /// `check` first (with the bucket's highest shard number, as
+    /// [`Admin::repair`]) and sends the count of rows it reported, so rows
+    /// written since are never deleted. Deleting is the one deletion outside
+    /// a change: the rows of an `aside` range set aside because two shards
+    /// took writes may be the only copy of some of them.
+    #[cfg(feature = "actor")]
+    pub fn clear_aside(
+        &self,
+        highest: u64,
+        shard: u64,
+        lo: u64,
+        how: auto::AsideHow,
+    ) -> Result<(), Error> {
+        let report = self.check(Some(highest))?;
+        let Some((hi, rows)) = report.lines.iter().find_map(|l| match l {
+            Line::Aside {
+                shard: s,
+                lo: l,
+                hi,
+                rows,
+            } if *s == shard && *l == lo => Some((*hi, *rows)),
+            _ => None,
+        }) else {
+            return Err(Error::Refused("check finds no such aside range".into()));
+        };
+        let map = report
+            .map
+            .clone()
+            .ok_or_else(|| Error::Refused("no map".into()))?;
+        let me = self.names.shard(shard);
+        let over: Vec<&directory::Entry> = map
+            .entries
+            .iter()
+            .filter(|e| e.lo < hi.unwrap_or(u64::MAX) && lo < e.hi.unwrap_or(u64::MAX))
+            .collect();
+        let overlaps =
+            |a: u64, b: Option<u64>| a < hi.unwrap_or(u64::MAX) && lo < b.unwrap_or(u64::MAX);
+        let how = match how {
+            auto::AsideHow::Reopen => {
+                if !over.iter().all(|e| e.target == me) {
+                    return Err(Error::Refused(
+                        "the map does not name that shard for all of the range".into(),
+                    ));
+                }
+                auto::AsideHow::Reopen
+            }
+            auto::AsideHow::Drop { .. } => {
+                let served = report.lines.iter().any(|l| match l {
+                    Line::Unserved { lo: a, hi: b } | Line::Two { lo: a, hi: b, .. } => {
+                        overlaps(*a, *b)
+                    }
+                    _ => false,
+                });
+                if over.iter().any(|e| e.target == me) || served {
+                    return Err(Error::Refused(
+                        "another shard does not serve all of the range once".into(),
+                    ));
+                }
+                auto::AsideHow::Drop {
+                    rows: rows.ok_or_else(|| {
+                        Error::Refused("the store does not count the range's rows".into())
+                    })?,
+                }
+            }
+        };
+        let body = auto::encode_aside(lo, hi, how);
+        let deadline = crate::now_ms().saturating_add(SETUP_FOR_MS);
+        loop {
+            let (status, answer) = self.call(&me, "aside", body.clone())?;
+            match status {
+                200 if Reader::new(&answer).u64() == Some(1) => return Ok(()),
+                200 => {}
+                503 => pause(50),
+                s => return Err(answer_error(s, &answer)),
+            }
+            if crate::now_ms() >= deadline {
+                return Err(Error::NotBuilt(
+                    "the range still holds rows; run it again".into(),
+                ));
+            }
+        }
     }
     /// [`Admin::summary`] and the source's view of the change in progress
     /// (its step, closed time, reopenings, `delta`, `stalled`, pages): one
@@ -918,6 +1061,8 @@ impl Admin {
 }
 
 #[cfg(feature = "actor")]
+pub mod auto;
+#[cfg(feature = "actor")]
 mod change;
 #[cfg(feature = "actor")]
 mod keeper;
@@ -972,6 +1117,11 @@ impl repair::RepairIo for LiveRepair<'_> {
         crate::now_ms() < self.deadline
     }
 }
+/// The policy's tables' form, for the schema module's tests.
+#[cfg(all(test, feature = "actor"))]
+pub(crate) use auto::PATTERN as AUTO_PATTERN;
+#[cfg(feature = "actor")]
+pub use auto::{AsideHow, AutoState, AutoStatus, Policy};
 #[cfg(feature = "actor")]
 pub use change::{
     Action, Ask, CLEAN_ROWS, ChangeRow, ChangeStatus, Kind, PAGE_BYTES, PAGE_GAP_FACTOR,
@@ -1011,6 +1161,10 @@ pub struct Summary {
     pub keeper: KeeperStatus,
     /// The published map.
     pub map: Map,
+    /// The keeper's policy (ADR 0049, amendment of 2026-12-18): off, on
+    /// with what its last reading found, or stopped with the reason. A
+    /// keeper before 0.17 is read as off.
+    pub auto: auto::AutoStatus,
 }
 /// What [`Admin::source`] reports.
 #[cfg(feature = "actor")]
