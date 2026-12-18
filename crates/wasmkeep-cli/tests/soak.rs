@@ -36,7 +36,8 @@
 //! per write, probe, alarm fired, kill and restart, with wall-clock times,
 //! read by `bench/soak_samples.py`), and each live node's metrics page as
 //! the kills' schedule starts (`metrics-start-<id>.txt`), at every kill
-//! (`metrics-kill<n>-<id>.txt`) and at the end (`metrics-<id>.txt`): the
+//! (`metrics-kill<n>-<id>.txt`; the killed node's own just before it,
+//! `metrics-before-kill<n>-<id>.txt`) and at the end (`metrics-<id>.txt`): the
 //! bucket requests by family, which `bench/soak_samples.py --requests`
 //! sums.
 //!
@@ -790,6 +791,16 @@ fn three_nodes_against_a_real_bucket() {
             }
         }
         std::thread::sleep(Duration::from_millis(due.saturating_sub(now_ms())));
+        // The victim's metrics as its process ends: what it counted
+        // since its previous page, which a restart would lose.
+        if let Some(page) = nodes.metrics(victim).and_then(metrics_page) {
+            let name = format!(
+                "metrics-before-kill{}-{}.txt",
+                kills.len() + 1,
+                NODES[victim]
+            );
+            std::fs::write(dir.join(name), page).unwrap();
+        }
         live.lock().unwrap()[victim] = false;
         let killed = Instant::now();
         events.push((now_ms(), "kill", None, victim, None));

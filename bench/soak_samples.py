@@ -11,10 +11,12 @@ library is used.
 With --requests <soak dir> it reports instead the bucket requests the
 nodes made during the run, by operation, key family and status, summed
 over the nodes, from the metrics pages the soak keeps
-(`metrics-start-<id>.txt`, `metrics-kill<n>-<id>.txt`, `metrics-<id>.txt`).
-A page with any series below the node's page before is read as a restart:
-it counts from zero, and what the node counted after its last page before
-the kill is lost. --seconds adds a rate.
+(`metrics-start-<id>.txt`, `metrics-kill<n>-<id>.txt`, the killed node's
+`metrics-before-kill<n>-<id>.txt`, `metrics-<id>.txt`). The page after a
+node's `before-kill` page counts from zero (the node restarted); so does a
+page with any series below the page before it, in case the page before the
+kill is missing, and then what the node counted since its last page is
+lost. --seconds adds a rate.
 """
 
 import argparse
@@ -114,19 +116,23 @@ def requests(directory):
     total = Counter()
     for start in starts:
         node = start.name[len("metrics-start-") : -len(".txt")]
-        kills = sorted(
-            directory.glob(f"metrics-kill*-{node}.txt"),
-            key=lambda p: int(p.name[len("metrics-kill") :].split("-", 1)[0]),
-        )
-        pages = [start, *kills]
+        # (kill, 0 after it / 1 just before it), the end last.
+        order = []
+        for path in directory.glob(f"metrics-*kill*-{node}.txt"):
+            match = re.fullmatch(rf"metrics-(before-)?kill(\d+)-{re.escape(node)}\.txt", path.name)
+            if match:
+                order.append(((int(match[2]), 0 if match[1] else 1), path))
+        pages = [path for _, path in sorted(order)]
         if (directory / f"metrics-{node}.txt").exists():
             pages.append(directory / f"metrics-{node}.txt")
         before = bucket_requests(start.read_text())
-        for path in pages[1:]:
+        ended = False
+        for path in pages:
             now = bucket_requests(path.read_text())
-            restarted = any(now[k] < v for k, v in before.items())
+            restarted = ended or any(now[k] < v for k, v in before.items())
             total.update(now if restarted else now - before)
             before = now
+            ended = path.name.startswith("metrics-before-kill")
     return total
 
 

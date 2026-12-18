@@ -84,6 +84,25 @@ class SoakRequestsTest(unittest.TestCase):
         root = self.write({
             "metrics-start-a.txt": page(put_wal_ok=10, put_nodes_ok=5),
             "metrics-start-b.txt": page(put_wal_ok=100, put_nodes_ok=50),
+            # Kill 1 takes a: its own page just before, b's after.
+            "metrics-before-kill1-a.txt": page(put_wal_ok=15, put_nodes_ok=6),
+            "metrics-kill1-b.txt": page(put_wal_ok=130, put_nodes_ok=60),
+            # Kill 2 takes b; a came back and counts from zero.
+            "metrics-before-kill2-b.txt": page(put_wal_ok=140, put_nodes_ok=70),
+            "metrics-kill2-a.txt": page(put_wal_ok=7, put_nodes_ok=2),
+            "metrics-a.txt": page(put_wal_ok=27, put_nodes_ok=12),
+            # b came back and counted past its last page: still from zero.
+            "metrics-b.txt": page(put_wal_ok=200, put_nodes_ok=80),
+        })
+        totals = soak_samples.requests(root)
+        # a: 5, then 7 from zero, then 20. b: 30, 10, then 200 from zero.
+        self.assertEqual(totals[("put", "wal", "ok")], 5 + 7 + 20 + 30 + 10 + 200)
+        self.assertEqual(totals[("put", "nodes", "ok")], 1 + 2 + 10 + 10 + 10 + 80)
+
+    def test_a_restart_without_the_page_before_is_read_from_a_lower_count(self):
+        root = self.write({
+            "metrics-start-a.txt": page(put_wal_ok=10, put_nodes_ok=5),
+            "metrics-start-b.txt": page(put_wal_ok=100, put_nodes_ok=50),
             # a is killed first: b's page at that kill, then b's at the
             # second kill, when b itself is killed; a came back and counts
             # from zero again.

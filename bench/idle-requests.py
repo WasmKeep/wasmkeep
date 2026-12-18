@@ -8,9 +8,10 @@ Run: python3 bench/idle-requests.py --endpoint http://127.0.0.1:5055 \
   --output bench/results/DATE-COMMIT-idle-bucket-requests.csv
 No remote endpoints or credentials are accepted. No actor traffic is generated.
 Each GET source must be within 10% of the model (unknown keys fail).
-Peer bodies (`nodes/*`) are read either once a period by each app's runtime
-or once a period by the process: the harness accepts both, the same number
-of reads for every body, and writes which it measured (a `model` row).
+Peer bodies (`nodes/*`) are read once a period, and again at each listing of
+`nodes/` (every ten periods), either by each app's runtime or once by the
+process: the harness accepts both, the same number of reads for every body,
+and writes the number of readers it measured (a `model` row).
 Every request is read by key family, from the wire and from the server's
 `family` label; the two must agree, and none may be `other`.
 The CSV contains exact key/status counts and separate summed server metrics;
@@ -116,12 +117,18 @@ def check_families(wire, metric, allowance=10):
 
 
 PERIOD = 3  # seconds: the default heartbeat and pointer period
+# A reader's scheduled listing of `nodes/` every this many periods reads each
+# body (wasmkeep_cluster::membership::FULL_LISTING_EVERY): one read in
+# eleven of a body comes with that listing.
+LISTING_EVERY = 10
+PEER_READS = 1 + 1 / LISTING_EVERY
 
 
 def peer_reads_per_period(counts, apps, elapsed):
-    """How many times a period each `nodes/<id>` body was read: `apps`
-    when every app's runtime reads its peers itself, 1 when the process
-    reads each once. Every one of the 3 × apps bodies the same, within 10%."""
+    """How many readers read each `nodes/<id>` body: `apps` when every
+    app's runtime reads its peers itself, 1 when the process reads each
+    once. Each reader reads every body once a period and again at each of
+    its listings; every one of the 3 × apps bodies the same, within 10%."""
     reads = Counter()
     for (op, key, _), count in counts.items():
         if op == 'get' and key.startswith('nodes/'):
@@ -130,16 +137,16 @@ def peer_reads_per_period(counts, apps, elapsed):
         raise AssertionError(f'nodes: {len(reads)} bodies read, {3 * apps} expected')
     per_period = {key: count * PERIOD / elapsed for key, count in reads.items()}
     for k in sorted({1, apps}):
-        if all(abs(r / k - 1) <= .10 for r in per_period.values()):
+        if all(abs(r / (k * PEER_READS) - 1) <= .10 for r in per_period.values()):
             return k
     raise AssertionError(f'nodes: reads a period {sorted(per_period.items())}, '
-                         f'expected each 1 or {apps}')
+                         f'expected each {PEER_READS:.2f} or {apps * PEER_READS:.2f}')
 
 
 def check_get_model(counts, apps, elapsed):
     """Fail on an unaccounted GET or a source outside 10% of its cadence."""
     peers = peer_reads_per_period(counts, apps, elapsed)
-    expected = {'nodes': peers * 3 * apps / PERIOD, 'control/changed': apps / PERIOD,
+    expected = {'nodes': peers * PEER_READS * 3 * apps / PERIOD, 'control/changed': apps / PERIOD,
                 'blob-usage': apps / 60}
     expected.update({key: apps / PERIOD for key in
                      ('current', 'deleted', 'restoring', 'recreated', 'restored', 'secrets/current')})
@@ -312,8 +319,8 @@ def main():
                         check_families(wire, metric)
                         check_get_model(wire, apps, elapsed)
                         peers = peer_reads_per_period(wire, apps, elapsed)
-                        print(f'  {node}: each peer body read {peers} time(s) a period', flush=True)
-                        writer.writerow([commit, apps, node, f'{elapsed:.6f}', 'model', 'get', 'nodes/', 'nodes', 'reads_per_period', peers, ''])
+                        print(f'  {node}: each peer body read by {peers} reader(s)', flush=True)
+                        writer.writerow([commit, apps, node, f'{elapsed:.6f}', 'model', 'get', 'nodes/', 'nodes', 'readers', peers, ''])
                     output.flush()
                 except BaseException:
                     for log in logs:

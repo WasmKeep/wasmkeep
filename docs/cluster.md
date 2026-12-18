@@ -314,7 +314,7 @@ expiry. Startup, retries, changed deploys and lease lapses are excluded.
 | What | Requests | Per process, one app |
 | --- | --- | --- |
 | Its node lease | 1 PUT a heartbeat period; no steady-state GET on a successful renewal | 0.333 PUT/s |
-| All node heartbeats, including its own | 1 GET per logical node a heartbeat period, including periods that LIST `nodes/`; 1 LIST every ten periods (30 s) | 1.000 GET/s, 0.033 LIST/s |
+| All node heartbeats, including its own | 1 GET per logical node a heartbeat period, and 1 more at the scheduled LIST of `nodes/` every ten periods (30 s), which reads every body it lists | 1.000 GET/s, 0.033 LIST/s, before the listing's reads |
 | The operator's intents (drains, moves, actor deletes and restores) | 1 GET of `control/changed` a heartbeat period; four intent LISTs when it changes, or every minute | 0.333 GET/s, 0.067 LIST/s |
 | The alarm index | 1 LIST when an entry is due for the sweep, at most every 10 s and at least every minute; no GET with an empty index | 0.017 LIST/s with no alarms |
 | Deployed version pointer (`apps/<tenant>/<app>/current`) | 1 GET every deploy check; no manifest/component GET when unchanged | 0.333 GET/s |

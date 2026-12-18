@@ -48,7 +48,7 @@ class IdleAccounting(unittest.TestCase):
         counts = Counter()
         for node in 'abc':
             for app in range(apps):
-                counts['get', f'nodes/{node}-{app}', 200] = 40 * apps
+                counts['get', f'nodes/{node}-{app}', 200] = 44 * apps
         counts['get', 'control/changed', 404] = 40 * apps
         for app in range(apps):
             counts['get', f'state/idle/app{app}/blob-usage', 404] = 2
@@ -57,7 +57,7 @@ class IdleAccounting(unittest.TestCase):
         return counts
 
     def test_one_and_two_apps_include_negative_gets(self):
-        for apps, total, missing in [(1, 402, 242), (2, 1044, 484)]:
+        for apps, total, missing in [(1, 414, 242), (2, 1092, 484)]:
             counts = self.fixture(apps)
             rates = bench.check_get_model(counts, apps, 120)
             self.assertAlmostEqual(sum(rates.values()), total / 120)
@@ -72,17 +72,17 @@ class IdleAccounting(unittest.TestCase):
 
     def test_peer_bodies_read_per_app_or_once_per_process(self):
         # Before shared reads every app's runtime reads each body once a
-        # period (`apps` reads of each key); with them the process reads
-        # each once. Both pass; anything else fails.
-        for apps, per_key, reads in [(1, 40, 1), (2, 80, 2), (2, 40, 1), (3, 120, 3), (3, 40, 1)]:
+        # period and at its scheduled listing (`apps` readers of each key);
+        # with them the process reads each once. Both pass; others fail.
+        for apps, per_key, reads in [(1, 44, 1), (2, 88, 2), (2, 44, 1), (3, 132, 3), (3, 44, 1)]:
             counts = self.fixture(apps)
             for node in 'abc':
                 for app in range(apps):
                     counts['get', f'nodes/{node}-{app}', 200] = per_key
             self.assertEqual(bench.peer_reads_per_period(counts, apps, 120), reads)
             rates = bench.check_get_model(counts, apps, 120)
-            self.assertAlmostEqual(rates['nodes'], reads * apps)
-        for per_key in (60, 20, 100):
+            self.assertAlmostEqual(rates['nodes'], reads * apps * 1.1)
+        for per_key in (66, 22, 110):
             counts = self.fixture(2)
             for node in 'abc':
                 for app in range(2):
@@ -92,7 +92,7 @@ class IdleAccounting(unittest.TestCase):
 
     def test_peer_bodies_read_unevenly_or_missing_fail(self):
         counts = self.fixture(2)
-        counts['get', 'nodes/a-0', 200] = 40
+        counts['get', 'nodes/a-0', 200] = 44
         with self.assertRaisesRegex(AssertionError, 'nodes'):
             bench.check_get_model(counts, 2, 120)
         counts = self.fixture(2)

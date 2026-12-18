@@ -1246,10 +1246,12 @@ coalesce these independently timed membership observations. No polling or
 safety timing is changed by this investigation.
 
 **The harness since, by family.** It counts peer bodies per process: every
-`nodes/<id>` body must be read the same number of times a period, either
-once by each app's runtime (the measured build: `apps` reads) or once by
-the process for all of them ([ADR 0056](adr/0056-storage-efficiency.md),
-option 2: 1 read), within 10 %, and the CSV's `model` row names which. It
+`nodes/<id>` body must be read the same number of times, once a period and
+again at each scheduled listing of `nodes/` (every ten periods), either by
+each app's runtime (the measured build: `apps` readers) or once by the
+process for all of them ([ADR 0056](adr/0056-storage-efficiency.md),
+option 2: 1 reader), within 10 %, and the CSV's `model` row names which.
+The table above counted no read at a listing; the harness now does. It
 also reads every request by key family: the server's `family` label on
 `wasmkeep_bucket_requests_total` against the family of each key on the
 wire, by operation and status, and fails when they differ by more than
