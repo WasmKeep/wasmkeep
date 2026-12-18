@@ -237,11 +237,16 @@ The text under a version's heading is its GitHub release text
 
 ### Security
 
-- Wasmtime 50.0.5 fixes RUSTSEC-2026-0691 (GHSA-gcf4-4grr-pjg8): a guest
-  re-entered on an async fiber while the host lowers values could use about
-  twice `max_wasm_stack` and abort the host. WasmKeep keeps Wasmtime's
-  default stack sizes, which the advisory lists as not affected, so this is
-  a precaution.
+- Wasmtime 50.0.5 fixes three advisories, none of which reaches WasmKeep's
+  configuration. RUSTSEC-2026-0691 (GHSA-gcf4-4grr-pjg8): a guest
+  re-entered on an async fiber could use about twice `max_wasm_stack` and
+  abort the host; WasmKeep keeps Wasmtime's default stack sizes, which the
+  advisory lists as not affected. RUSTSEC-2026-0692 (GHSA-pjcp-54pf-p75p):
+  the Winch compiler miscompiles `table.copy`, `table.fill` and
+  `table.init`; WasmKeep builds only Cranelift. RUSTSEC-2026-0693
+  (GHSA-2fwf-9c8x-wc25): a garbage collection on another thread misses Wasm
+  stack roots; WasmKeep compiles Wasmtime without its `gc` feature, so
+  there is no GC heap.
 
 ## 0.16.0 (2026-12-18)
 
