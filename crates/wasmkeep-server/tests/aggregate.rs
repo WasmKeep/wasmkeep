@@ -407,22 +407,52 @@ async fn saturation_survives_sql_reload_and_replay() {
 /// of one release applying to a root of the other. The same app source on
 /// every side; each reads and writes `wasmkeep-aggregate/v1/` as its release
 /// does (a 0.15 decoder refuses any byte after the fields it knows).
+/// One test per mix, so nextest runs them side by side: the five in one
+/// test took 80 to 95 s on a CI runner and passed its 120 s limit under load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_tree_of_one_release_serves_a_caller_of_another() {
+async fn a_tree_of_0150_nodes_serves_a_new_caller() {
+    across_releases("0.15.0 nodes, new caller", [Old, Old, Old, New]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_of_new_nodes_serves_a_0150_caller() {
+    across_releases("new nodes, 0.15.0 caller", [New, New, New, Old]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaves_of_0150_apply_to_a_new_root() {
+    across_releases("0.15.0 leaves, new root", [Old, New, New, New]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_leaves_apply_to_a_0150_root() {
+    across_releases("new leaves, 0.15.0 root", [New, Old, Old, Old]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_leaves_and_caller_use_a_0150_root() {
+    across_releases("new leaves and caller, 0.15.0 root", [New, Old, Old, New]).await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Release {
+    Old,
+    New,
+}
+use Release::{New, Old};
+
+/// `releases`: of the leaf, sum, directory and driver classes.
+async fn across_releases(which: &str, releases: [Release; 4]) {
     let new = guests::build_guest("../wasmkeep-sdk/tests/aggregate-guest", "aggregate_guest");
     let old = guests::build_guest(
         "../wasmkeep-sdk/tests/aggregate-guest-v0150",
         "aggregate_guest_v0150",
     );
-    let (new, old) = (new.as_slice(), old.as_slice());
-    // leaf, sum, directory, driver
-    for (which, classes) in [
-        ("0.15.0 nodes, new caller", [old, old, old, new]),
-        ("new nodes, 0.15.0 caller", [new, new, new, old]),
-        ("0.15.0 leaves, new root", [old, new, new, new]),
-        ("new leaves, 0.15.0 root", [new, old, old, old]),
-        ("new leaves and caller, 0.15.0 root", [new, old, old, new]),
-    ] {
+    let classes = releases.map(|r| match r {
+        Old => old.as_slice(),
+        New => new.as_slice(),
+    });
+    {
         let data = tempfile::tempdir().unwrap();
         let server = start_classes(data.path(), classes, 16 * 1024 * 1024).await;
         let addr = server.addr;
@@ -439,7 +469,7 @@ async fn a_tree_of_one_release_serves_a_caller_of_another() {
         until(addr, "read/tree", "1000,1000,1,250").await;
         assert_eq!(command(addr, "routes/tree").await, "ok", "{which}");
         until(addr, "read/tree", "1003,1003,1,250").await;
-        if std::ptr::eq(classes[3], new) {
+        if releases[3] == New {
             // More series than one batch holds: a new leaf's later calls
             // carry the batches before the new one, which the root skips.
             assert_eq!(command(addr, "spread/tree/600/8").await, "ok", "{which}");
