@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import * as s from '../src/shard-state';
 import { point, create, change, lookup } from '../src/directory-state';
 import { routed, answerError, type Io, type Attempt } from '../src/shard-client';
-import { decodeKeeperSetup } from '../src/shard-keeper';
+import { decodeKeeperSetup, holds } from '../src/shard-keeper';
 import { decodeCancel } from '../src/shard-change';
 import { refuseIn, pt, heldAnswer, type Db } from '../src/shard-node';
 import { decodeShardView, encodeShardView } from '../src/shard-restore';
@@ -330,4 +330,13 @@ test('a source names the target only when asked, past the commit, for a point it
         assert.deepEqual(refuseIn(db, moved, half - 1n, true), plain, 'a point the change does not move');
         assert.deepEqual(refuseIn(db, { kind: 'closed', delayMs: 50n }, half, true), s.refusal({ kind: 'closed', delayMs: 50n }));
     }
+});
+
+test('a merge holds only when the range went to its target (#686)', () => {
+    const e = (lo: bigint, hi: bigint | undefined, target: string) => ({ lo, hi, target, version: 1n, meta: new Uint8Array() });
+    const merge = { kind: 'merge', lo: 100n, keep: 'left', expect: 2n, op: '7' } as const;
+    const merged = { version: 3n, entries: [e(0n, undefined, 'kv/m.0')] };
+    assert.equal(holds(merged, merge, 'kv/m.0'), true);
+    assert.equal(holds({ version: 3n, entries: [e(0n, 50n, 'kv/m.0'), e(50n, undefined, 'kv/m.4')] }, merge, 'kv/m.0'), false);
+    assert.equal(holds(merged, merge, 'kv/m.2'), false);
 });

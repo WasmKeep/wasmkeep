@@ -201,7 +201,10 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
         // target opened this op only while it serves the range.
         const opened = tc?.step === 'open' || (ended && serves);
         const named = allNamed(s, c.peer);
-        const forget: Adopt = allNamed(s, names.shard(n)) ? 'forget' : 'forget-aside';
+        // Set aside only when the map names this shard for none of the range
+        // (#686); a range it names in part serves again.
+        const namedHere = map.entries.some(e => overlaps([e.lo, e.hi], s) && e.target === names.shard(n));
+        const forget: Adopt = namedHere ? 'forget' : 'forget-aside';
         let how: Adopt | undefined;
         switch (c.step) {
             // Past its commit, but the keeper or the map put back: it ends
