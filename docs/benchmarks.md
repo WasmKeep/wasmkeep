@@ -471,7 +471,9 @@ Rust counter, in one run of `bench/run.sh`. From
 on a shared cloud VM with 4 vCPUs (Intel Haswell), not the workstation
 of the tables above: compare ratios within this table, not across them.
 Go 1.27.4, componentize-go 0.5.4 and TinyGo 0.45.0, installed as CI
-installs them (`scripts/install-standard-go.sh`).
+installs them (`scripts/install-standard-go.sh`). The TinyGo column is the
+SDK on its earlier `wit-bindgen-go` bindings, before it moved to
+`wit-bindgen go` (185 KB since).
 
 | Counter | Rust | Go (TinyGo) | Go (standard) |
 | --- | --- | --- | --- |
