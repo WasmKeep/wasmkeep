@@ -149,8 +149,18 @@ fn write_output(out: &Path, module: &Path, component: &[u8]) -> Result<(), Build
             "the output is the input: it would be overwritten".into(),
         ));
     }
-    std::fs::write(out, component)
-        .map_err(|e| BuildError::Unwritable(format!("{}: {e}", out.display())))
+    // Written beside the output and renamed over it: the input is never
+    // truncated through a link, and a failed write leaves no partial file.
+    let unwritable =
+        |e: &dyn std::fmt::Display| BuildError::Unwritable(format!("{}: {e}", out.display()));
+    let dir = out
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| unwritable(&e))?;
+    std::io::Write::write_all(&mut file, component).map_err(|e| unwritable(&e))?;
+    file.persist(out).map_err(|e| unwritable(&e.error))?;
+    Ok(())
 }
 
 /// The whole build: inspect, wrap with the pinned adapter, stamp, check.
@@ -203,6 +213,7 @@ fn inspect(module: &[u8]) -> Result<(), BuildError> {
             } => {
                 return Err(BuildError::AlreadyComponent);
             }
+            Payload::StartSection { .. } => return Err(BuildError::CommandModule),
             Payload::ExportSection(reader) => {
                 for export in reader {
                     let export = export.map_err(|e| BuildError::NotWasm(e.to_string()))?;
@@ -389,15 +400,18 @@ mod tests {
     fn the_versions_are_stamped_in_a_custom_section() {
         let component = build(CORE).unwrap();
         let mut found = None;
+        let mut count = 0;
         for payload in wasmparser::Parser::new(0).parse_all(&component) {
             if let wasmparser::Payload::CustomSection(s) = payload.unwrap()
                 && s.name() == STAMP_SECTION
             {
+                count += 1;
                 found = Some(String::from_utf8(s.data().to_vec()).unwrap());
             }
         }
         let text = found.unwrap();
         assert_eq!(text, stamp_text());
+        assert_eq!(count, 1, "exactly one stamp section");
         assert!(text.contains(&format!("wasmkeep={}", wasmkeep_server::VERSION)));
         assert!(text.contains(&format!("adapter-sha256={ADAPTER_SHA256}")));
     }
@@ -475,6 +489,23 @@ mod tests {
             assert_eq!(value, n);
             assert_eq!(out.last().unwrap() & 0x80, 0);
         }
+    }
+
+    #[test]
+    fn a_module_with_a_start_function_is_refused() {
+        let wat = r#"(module (func $f) (start $f))"#;
+        assert_eq!(name(build(&wat::parse_str(wat).unwrap())), "command-module");
+    }
+
+    #[test]
+    fn a_hard_link_to_the_input_is_never_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("core.wasm");
+        let link = dir.path().join("out.wasm");
+        std::fs::write(&input, CORE).unwrap();
+        std::fs::hard_link(&input, &link).unwrap();
+        write_output(&link, &input, b"component").ok();
+        assert_eq!(std::fs::read(&input).unwrap(), CORE);
     }
 
     #[test]
