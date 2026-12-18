@@ -19,7 +19,8 @@
 # EXEMPT_IDS (account ids, space-separated), PHRASE, RUN_URL; for `sign`
 # also PR, NAME, USER_ID, COMMENT_ID, COMMENT_URL, CREATED_AT, REPO_ID; for
 # `queue` also QUEUE_REF (the entry's branch,
-# refs/heads/gh-readonly-queue/main/pr-N-HEAD) and QUEUE_SHA (its commit).
+# refs/heads/gh-readonly-queue/main/pr-N-SHA, where SHA is the entry's
+# base on main, not the pull request's head) and QUEUE_SHA (its commit).
 # Event fields arrive only through these variables, never in the script's
 # text.
 #
@@ -30,9 +31,8 @@ set -euo pipefail
 
 CONTEXT=cla/verified
 # `queue` only: the merge queue entry's commit, which gets each status the
-# pull request's head gets, and the head the entry was made from.
+# pull request's head gets.
 MIRROR=""
-EXPECT_HEAD=""
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -238,12 +238,6 @@ evaluate() { # pr
         return 1
       fi
       return 0
-    fi
-    # A queue entry is made from one head, and a push takes the pull
-    # request out of the queue: another head is not the commit queued.
-    if [ -n "$EXPECT_HEAD" ] && [ "$head" != "$EXPECT_HEAD" ]; then
-      post_queue failure "CLA: #$pr's head is ${head:0:12}, not ${EXPECT_HEAD:0:12}, which this queue entry was made from." || true
-      return 1
     fi
     if ! read_store; then
       post_error "$head" "CLA not checked: the signature store is unreadable."
@@ -460,12 +454,13 @@ case "${1:-}" in
     evaluate "${2:?usage: cla.sh check PR}"
     ;;
   queue)
-    # The entry's branch names the pull request and the head the entry was
-    # made from; a branch of any other shape fails the entry.
+    # The entry's branch names the pull request; a branch of any other
+    # shape fails the entry. Its SHA is the entry's base, not the pull
+    # request's head: the pull request's current head is evaluated, and
+    # GitHub takes a pull request out of the queue when its head changes.
     [[ ${QUEUE_SHA:-} =~ ^[0-9a-f]{40}$ ]] || { echo "::error::QUEUE_SHA is not a commit id."; exit 1; }
     MIRROR=$QUEUE_SHA
     if [[ ${QUEUE_REF:-} =~ ^refs/heads/gh-readonly-queue/[^/]+/pr-([0-9]+)-([0-9a-f]{40})$ ]]; then
-      EXPECT_HEAD=${BASH_REMATCH[2]}
       evaluate "${BASH_REMATCH[1]}"
     else
       post_queue failure "CLA: the merge queue entry's branch names no pull request." || true
