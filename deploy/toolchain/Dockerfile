@@ -13,7 +13,7 @@
 # | TypeScript | Node.js 26 and npm (jco, componentize-qjs and esbuild come with @wasmkeep/sdk) |
 # | Python     | Python 3.13, componentize-py                                  |
 # | Go         | Go 1.27 and TinyGo, wit-bindgen-go                            |
-# | C, Zig     | clang, lld and wasi-libc (Debian's), Zig (the ziglang package) |
+# | C, Zig     | wasi-sdk (clang, wasi-libc and wasm-component-ld for wasm32-wasip2; $WASI_SDK), Zig (the ziglang package) |
 # | all        | wasm-tools, wit-bindgen                                       |
 #
 # Not included: the Experimental languages (standard Go, D, MoonBit, C#),
@@ -60,6 +60,9 @@ ARG GO_SHA256_ARM64=3392582988a273a87ab5043ee1b2c9c17a2c3c00580bf9326c47a2e0aaae
 ARG TINYGO_VERSION=0.45.0
 ARG TINYGO_SHA256_AMD64=a8557e525b8b125b02ca52b6ece5ec3bd9bda8e6d9a04321a3b3a9c5c82bc8a8
 ARG TINYGO_SHA256_ARM64=20884c786bd891a6dc7f195d9fd71ddf2a9554039a039d9d5b986667cfb81576
+ARG WASI_SDK_VERSION=29
+ARG WASI_SDK_SHA256_AMD64=87d1d1a2879d139cdc624b968efad3d4a97b8078cdff95e63ac88ecafd1a0171
+ARG WASI_SDK_SHA256_ARM64=052ad773397dc9e5aa99fb4cfef694175e6b1e81bb2ad1d3c8e7b3fc81441b7c
 ARG WASM_TOOLS_VERSION=1.264.0
 ARG WASM_TOOLS_SHA256_AMD64=cd8f0476b2cf39b5ea938b1617cfd26b288323049ba623db111b49da718fd4a1
 ARG WASM_TOOLS_SHA256_ARM64=1646cc35fb7c740c466595608588ee82e98b09f46b3976c6c79340c942df5bda
@@ -97,20 +100,22 @@ tar xf "$file" -C "$dir" --strip-components=1 --no-same-owner
 rm -f "$file"
 SH
 RUN case "$TARGETARCH" in \
-      amd64) node=x64;   rust=x86_64;  a=AMD64 ;; \
-      arm64) node=arm64; rust=aarch64; a=ARM64 ;; \
+      amd64) node=x64;   rust=x86_64;  a=AMD64; sdk=x86_64 ;; \
+      arm64) node=arm64; rust=aarch64; a=ARM64; sdk=arm64 ;; \
       *) echo "unsupported architecture $TARGETARCH" >&2; exit 1 ;; \
     esac \
  && sum() { local v="${1}_SHA256_$a"; echo "${!v}"; } \
  && fetch-checked "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node}.tar.xz" "$(sum NODE)" /opt/node \
  && fetch-checked "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" "$(sum GO)" /opt/go \
  && fetch-checked "https://github.com/tinygo-org/tinygo/releases/download/v${TINYGO_VERSION}/tinygo${TINYGO_VERSION}.linux-${TARGETARCH}.tar.gz" "$(sum TINYGO)" /opt/tinygo \
+ && fetch-checked "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_SDK_VERSION}/wasi-sdk-${WASI_SDK_VERSION}.0-${sdk}-linux.tar.gz" "$(sum WASI_SDK)" /opt/wasi-sdk \
  && fetch-checked "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VERSION}/wasm-tools-${WASM_TOOLS_VERSION}-${rust}-linux.tar.gz" "$(sum WASM_TOOLS)" /opt/wasm-tools \
  && fetch-checked "https://github.com/bytecodealliance/wit-bindgen/releases/download/v${WIT_BINDGEN_VERSION}/wit-bindgen-${WIT_BINDGEN_VERSION}-${rust}-linux.tar.gz" "$(sum WIT_BINDGEN)" /opt/wit-bindgen \
  && ln -s /opt/wasm-tools/wasm-tools /opt/wit-bindgen/wit-bindgen /usr/local/bin/ \
  && find /opt/tinygo/src/device -mindepth 1 -maxdepth 1 ! -name arm -exec rm -rf {} + \
  && rm -rf /opt/tinygo/lib/nrfx /opt/tinygo/lib/mingw-w64 /opt/tinygo/lib/macos-minimal-sdk
 
+ENV WASI_SDK=/opt/wasi-sdk
 ENV PATH=/opt/node/bin:/opt/go/bin:/opt/tinygo/bin:/opt/python/bin:$PATH
 # Module downloads verified against the Go checksum database (go.sum).
 RUN GOBIN=/usr/local/bin GOPATH=/tmp/go GOCACHE=/tmp/go-cache \
@@ -140,7 +145,7 @@ RUN wasmkeep --version && rustc --version && cargo clippy --version \
  && node --version && npm --version && go version && tinygo version \
  && componentize-py --version && zig version \
  && wasm-tools --version && wit-bindgen --version && wit-bindgen-go --version \
- && clang --version | head -1
+ && clang --version | head -1 && "$WASI_SDK/bin/clang" --version | head -1
 
 WORKDIR /src
 LABEL org.opencontainers.image.title="wasmkeep-toolchain" \

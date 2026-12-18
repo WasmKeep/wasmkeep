@@ -15,23 +15,20 @@ In this directory:
 - `gen/`: the generated bindings (`actor.h`, `actor.c`,
   `actor_component_type.o`).
 - `wit/`: the WIT they were generated from.
-- `scripts/componentize-core.sh`: turns the core module clang writes into
-  a component, with the WASI 0.1 adapter of the Wasmtime version WasmKeep
-  uses. It downloads the adapter from crates.io on its first run and keeps
-  it in `target/wasi-adapter/` in this directory.
 - `LICENSE`, `NOTICE`: Apache License 2.0, and what else is in here.
 
 ## Build
 
-You need clang with lld and wasi-libc (or wasi-sdk), wasm-tools, curl and
-tar. Tried on Linux, with clang 18 and wasi-libc on Ubuntu 24.04 and
-wasm-tools 1.264.0:
+You need wasi-sdk 25 or later, which carries clang, wasi-libc for the
+`wasm32-wasip2` target and `wasm-component-ld`: clang links the component
+itself, with no adapter. Tried on Linux x86_64 with wasi-sdk 29:
 
 ```text
-Ubuntu/Debian: apt install clang lld wasi-libc libclang-rt-18-dev-wasm32
-Arch:          pacman -S clang lld wasi-libc wasi-compiler-rt
-wasm-tools:    cargo install wasm-tools, or a release binary
+wasi-sdk:  a release of WebAssembly/wasi-sdk on GitHub, extracted; set WASI_SDK to its directory
+Arch:      pacman -S clang lld wasi-libc wasi-compiler-rt wasm-component-ld (then SYSROOT=/usr/share/wasi-sysroot)
 ```
+
+Debian's and Ubuntu's `wasi-libc` package has no `wasm32-wasip2`: use wasi-sdk there.
 
 Put your actor in `app.c` (the
 [counter](https://github.com/WasmKeep/wasmkeep/blob/@REF@/examples/c-counter/counter.c)
@@ -39,13 +36,11 @@ is a start) next to this extracted directory, and run from there:
 
 ```bash
 SDK=wasmkeep-c-sdk-@VERSION@   # this directory
-# wasi-libc: /usr on Debian, /usr/share/wasi-sysroot on Arch,
-# $WASI_SDK/share/wasi-sysroot with wasi-sdk (also set CC=$WASI_SDK/bin/clang)
-SYSROOT=${SYSROOT:-$([ -d /usr/share/wasi-sysroot ] && echo /usr/share/wasi-sysroot || echo /usr)}
-${CC:-clang} --target=wasm32-wasi --sysroot="$SYSROOT" -O2 -mexec-model=reactor -I"$SDK" -I"$SDK/gen" \
+CC=${CC:-$WASI_SDK/bin/clang}
+SYSROOT=${SYSROOT:-$WASI_SDK/share/wasi-sysroot}
+"$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug -I"$SDK" -I"$SDK/gen" \
   app.c "$SDK/wasmkeep.c" "$SDK/wasmkeep_kv.c" "$SDK/wasmkeep_wire.c" "$SDK/wasmkeep_workflow.c" \
-  "$SDK/gen/actor.c" "$SDK/gen/actor_component_type.o" -o core.wasm
-"$SDK/scripts/componentize-core.sh" core.wasm actor.wasm
+  "$SDK/gen/actor.c" "$SDK/gen/actor_component_type.o" -o actor.wasm
 ```
 
 Then serve it with a `wasmkeep` binary of the same version:

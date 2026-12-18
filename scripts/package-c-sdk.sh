@@ -7,16 +7,19 @@
 # (LABEL: the version, or the release workflow's dev label; REF: the commit
 # or tag the READMEs link to, by default HEAD's commit). Each holds the SDK's
 # sources, the bindings `wit-bindgen c` generates for the `actor` world (so
-# a user needs no wit-bindgen), that WIT, scripts/componentize-core.sh, a
-# README (sdks/c/archive, sdks/zig/archive) whose links are absolute,
-# LICENSE and the SDK's NOTICE. Needs wit-bindgen 0.64.0.
+# a user needs no wit-bindgen), that WIT, a README (sdks/c/archive,
+# sdks/zig/archive) whose links are absolute, LICENSE and the SDK's NOTICE;
+# the Zig archive also holds scripts/componentize-core.sh (the C archive
+# links a component directly with wasi-sdk's wasm32-wasip2 target and needs
+# no adapter). Needs wit-bindgen 0.64.0.
 #
 # Then, unless CHECK=0, it checks each archive as a user gets it: extracted
 # into an empty directory outside the repository, with only the counter
 # example's source beside it, it runs the README's build block as written,
 # with a wit-bindgen on PATH that fails, and checks that the component is
-# valid and exports the actor world's hooks. That needs clang with wasi-libc, Zig 0.17 ($ZIG),
-# wasm-tools, curl and tar.
+# valid and exports the actor world's hooks. That needs wasi-sdk 25 or later
+# ($WASI_SDK; scripts/install-wasi-sdk.sh), clang with wasi-libc for the Zig
+# archive's C part, Zig 0.17 ($ZIG), wasm-tools, curl and tar.
 set -euo pipefail
 [ $# -ge 2 ] || { echo 'usage: scripts/package-c-sdk.sh OUT LABEL [REF]' >&2; exit 2; }
 mkdir -p "$1"
@@ -57,11 +60,13 @@ c_files() {
   wit-bindgen c "$wit" --world actor --out-dir "$1/gen" >/dev/null
   chmod 0644 "$1"/gen/*
 }
-common() {
+common() { # directory; "adapter" also installs the componentize script
   cp -r "$wit" "$1/wit"
   chmod -R u=rwX,go=rX "$1/wit"
-  mkdir -p "$1/scripts"
-  install -m 0755 scripts/componentize-core.sh "$1/scripts/"
+  if [ "${2:-}" = adapter ]; then
+    mkdir -p "$1/scripts"
+    install -m 0755 scripts/componentize-core.sh "$1/scripts/"
+  fi
   install -m 0644 LICENSE "$1/"
 }
 pack() {
@@ -82,7 +87,7 @@ zig=wasmkeep-zig-sdk-$label
 mkdir -p "$work/$zig/zig"
 install -m 0644 sdks/zig/*.zig "$work/$zig/zig/"
 c_files "$work/$zig/c"
-common "$work/$zig"
+common "$work/$zig" adapter
 install -m 0644 sdks/zig/NOTICE "$work/$zig/"
 readme sdks/zig/archive/README.md "$work/$zig/README.md"
 pack "$zig"

@@ -33,24 +33,23 @@ void wk_ws_message(uint64_t conn, wk_bytes data, bool binary) {
 
 A release carries this SDK (from 0.2.0 on) as
 `wasmkeep-c-sdk-<version>.tar.gz`, signed like its other files: the
-sources with the bindings already generated, the WIT and the componentize
-script, so building needs no clone and no wit-bindgen. Its README has the
+sources with the bindings already generated, the WIT, so building needs no clone and no wit-bindgen. Its README has the
 build command for the extracted directory. `WASMKEEP_SDK_VERSION` in
 `wasmkeep.h` is the release's version.
 
-From a clone, build it (clang with wasi-libc, or wasi-sdk) and serve it; see
+From a clone, build it with wasi-sdk's `wasm32-wasip2` target, which links
+the component directly (no adapter), and serve it; see
 [`examples/c-counter/build.sh`](../../examples/c-counter/build.sh), which
 this follows:
 
 ```bash
 wit-bindgen c crates/wasmkeep-wit/wit --world actor --out-dir gen
-# wasi-libc: /usr on Debian, /usr/share/wasi-sysroot on Arch,
-# $WASI_SDK/share/wasi-sysroot with wasi-sdk (also set CC=$WASI_SDK/bin/clang)
-SYSROOT=${SYSROOT:-$([ -d /usr/share/wasi-sysroot ] && echo /usr/share/wasi-sysroot || echo /usr)}
-${CC:-clang} --target=wasm32-wasi --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Igen -Isdks/c \
+# WASI_SDK: a wasi-sdk 25 or later (scripts/install-wasi-sdk.sh DIR downloads one on Linux x86_64);
+# on Arch, clang, lld, wasi-libc, wasi-compiler-rt and wasm-component-ld work with SYSROOT=/usr/share/wasi-sysroot.
+CC=${CC:-$WASI_SDK/bin/clang}; SYSROOT=${SYSROOT:-$WASI_SDK/share/wasi-sysroot}
+"$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug -Igen -Isdks/c \
   app.c sdks/c/wasmkeep.c sdks/c/wasmkeep_kv.c sdks/c/wasmkeep_wire.c sdks/c/wasmkeep_workflow.c \
-  gen/actor.c gen/actor_component_type.o -o core.wasm
-scripts/componentize-core.sh core.wasm actor.wasm
+  gen/actor.c gen/actor_component_type.o -o actor.wasm
 wasmkeep serve --actor hits=actor.wasm
 ```
 

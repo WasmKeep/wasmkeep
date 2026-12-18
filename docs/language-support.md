@@ -37,13 +37,13 @@ How a toolchain produces a component decides what a developer has to do and what
 
 | Class | What happens | Who maintains the conversion | In WasmKeep (2026-12) |
 |---|---|---|---|
-| **N: native target** | The compiler or its linker writes a component, and the language's runtime calls WASI 0.2 (or 0.3) directly | The language toolchain | Rust (`wasm32-wasip2`), Go on TinyGo (`-target=wasip2`), C# (componentize-dotnet, NativeAOT-LLVM) |
+| **N: native target** | The compiler or its linker writes a component, and the language's runtime calls WASI 0.2 (or 0.3) directly | The language toolchain | Rust (`wasm32-wasip2`), C / C++ (wasi-sdk's `wasm32-wasip2`), Go on TinyGo (`-target=wasip2`), C# (componentize-dotnet, NativeAOT-LLVM) |
 | **T: component-aware tool** | One tool embeds a runtime or wraps the build, and emits the component and its bindings. Several run the preview1 adapter **internally** | The tool's maintainers | TypeScript (componentize-qjs, ComponentizeJS), Python (componentize-py), standard Go (componentize-go) |
 | **M: no-WASI module** | The toolchain builds a core module with no WASI imports; `wasm-tools component embed` and `component new` wrap it without an adapter. It still needs bindings and the WIT metadata | The language toolchain plus `wasm-tools` | MoonBit |
-| **W: WasmKeep-wrapped** | The toolchain builds a WASI 0.1 reactor module that already contains the bindings; **WasmKeep's tooling** applies the preview1 adapter it pins and checks the result | WasmKeep: the adapter is pinned per release and its output is covered by the shared tests in CI | C / C++, Zig, D (the SDKs' build scripts over `scripts/componentize-core.sh`); `wasmkeep build` will replace the scripts |
+| **W: WasmKeep-wrapped** | The toolchain builds a WASI 0.1 reactor module that already contains the bindings; **WasmKeep's tooling** applies the preview1 adapter it pins and checks the result | WasmKeep: the adapter is pinned per release and its output is covered by the shared tests in CI | Zig, D (the SDKs' build scripts over `scripts/componentize-core.sh`); `wasmkeep build` will replace the scripts |
 | **A: user-run adapter** | The same conversion, but the **developer** obtains the adapter, chooses its version and runs the step | The developer | Any recipe outside WasmKeep's tooling |
 
-Precedence: when WasmKeep's tooling supplies and pins the adapter, the path is **W**; it is **A** only when the developer supplies or versions the adapter. A language whose toolchain gains a native target moves from W to N when its SDK switches (C and C++ can, with wasi-sdk's `wasm32-wasip2`).
+Precedence: when WasmKeep's tooling supplies and pins the adapter, the path is **W**; it is **A** only when the developer supplies or versions the adapter. A language whose toolchain gains a native target moves from W to N when its SDK switches (C and C++ did, with wasi-sdk's `wasm32-wasip2`).
 
 **What the adapter changes, whoever runs it** (classes W and A, and class T tools that use it internally):
 - **The language's own runtime sees only WASI 0.1**: no sockets and no HTTP from its standard library. Outbound HTTP through the SDK works, because `wasi:http` and the whole WasmKeep world are bound by the bindings as real component imports and exports; the adapter is not in that path.
@@ -180,7 +180,7 @@ Rules:
 | TypeScript / JavaScript on StarlingMonkey | T | **Supported** (embedded runtime) | In progress | Maintained tool, core list complete, numbers; the largest JavaScript component |
 | Go (TinyGo) | N | **Supported, by exception until 0.18** (criterion 2) | None | Native target and full core list, but its bindings generator is marked unmaintained. Ends by: moving to `wit-bindgen go`, or WasmKeep owning the generated bindings; otherwise Experimental. Garbage-collector pauses show in the tail CPU numbers |
 | Python | T | **Supported, by exception until 0.18** (criterion 4; embedded runtime) | Upstream (componentize-py 0.26) | No outbound HTTP in the SDK yet. Ends by: `fetch` and the batch helper. The largest component |
-| C / C++ | W (N available) | **Supported, by exception until 0.18** (criterion 4) | Limited (wasi-sdk has a `wasm32-wasip3` target; C async bindings in progress) | No outbound HTTP in the SDK yet. Ends by: `fetch` and the batch helper. Switching the link to `wasm32-wasip2` makes it class N |
+| C / C++ | N | **Supported, by exception until 0.18** (criterion 4) | Limited (wasi-sdk has a `wasm32-wasip3` target; C async bindings in progress) | No outbound HTTP in the SDK yet. Ends by: `fetch` and the batch helper. Built with wasi-sdk's `wasm32-wasip2` target, with no adapter |
 | Zig | W | **Supported, by exception until 0.18** (criterion 4) | None (its bindings have no async) | No outbound HTTP in the SDK yet (it sits over the C SDK). Ends by: the same helpers |
 | Go (standard) | T | **Experimental** (embedded runtime) | Limited (needs a patched Go) | Core list complete; missing numbers (criterion 6) |
 | D | W | **Experimental** | Unknown | Missing the batch helper (criterion 4) and numbers (criterion 6); `-betterC` only |
@@ -203,6 +203,7 @@ No language is Partial / community today.
 | 2026-12-15 | Zig, C / C++ | "Recommended once it has a guide" dropped | One language carries the label |
 | 2026-12-15 | Python, C / C++, Zig | Supported by exception until 0.18 | Outbound HTTP missing from the SDK (criterion 4) |
 | 2026-12-15 | Go (TinyGo) | Supported by exception until 0.18 | Bindings generator marked unmaintained upstream (criterion 2) |
+| 2026-12-18 | C / C++ | Build class W to N; tier unchanged | The SDK links with wasi-sdk's `wasm32-wasip2` target, so the toolchain writes the component and no adapter is involved |
 
 ## 12. Review of this policy
 
