@@ -999,9 +999,10 @@ hold writes an empty entry under `state/<tenant>/<app>/ended/`; every
 pass period the app's collecting node (the lowest-id live node of 0.15
 or later) lists that index, each class from a cursor of its own (ten
 pages a class at most), takes the classes in turn, and starts up to
-1,000 removals, from four to 32 at once as many are due and the node has
+1,000 removals, from four to 16 at once as many are due and the node has
 resident room to spare. A pass cut short while it removed is followed by
-the next at once, so a backlog is worked with no pause; a record read
+the next at once, so a backlog is worked with no pause until every class
+was listed to its end since the last one; a record read
 too young to be due is not read again before it can be. Once the
 generation floor is above 0, each round of up to 64 actors raises it
 once, before its removals.

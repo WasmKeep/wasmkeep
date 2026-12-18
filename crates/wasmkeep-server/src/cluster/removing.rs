@@ -32,17 +32,37 @@ const ENTRIES_EVERY: Duration = Duration::from_secs(1);
 const ENTRY_TRIES: u32 = 60;
 
 /// The app's generation floor as a round of the removal pass raised it,
-/// answered, in this node's lease `epoch` (ADR 0054, amendment 26): kept
-/// for that round only, never stored.
+/// answered, in this node's lease `epoch` (ADR 0054, amendment 26): given
+/// to that round's jobs only, never stored, and trusted by each only in
+/// the epoch it was raised in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FloorCovered {
     pub(crate) epoch: u64,
     pub(crate) floor: u64,
 }
 
+/// What a round's raise of the generation floor came to
+/// ([`Cluster::cover_floor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cover {
+    /// At least the round's generation, by an answered read or write.
+    Covered(FloorCovered),
+    /// The floor is 0: left for the first removal to raise, each job
+    /// raising it itself.
+    Zero,
+    /// Refused or failed (the app's markers, this node's lease, the
+    /// bucket): the round starts no job, as each would fail at its own
+    /// raise after taking its actor, which writes the record again.
+    Failed,
+}
+
 /// What this node keeps for the removal of ended actors' records.
 #[derive(Debug, Default)]
 pub(crate) struct Removals {
+    /// This runtime's app epoch (ADR 0030, section 2), set once when the
+    /// node starts its removal tasks: the pass's raise and a job's removal
+    /// are refused once the app was recreated or restored since.
+    epoch: std::sync::OnceLock<String>,
     /// The gate as last read: when, and open or not.
     gate: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// The app's upgrade floor was read at 0.15 or later: an empty
@@ -301,16 +321,18 @@ impl Cluster {
     /// step 3 (this node's lease valid in its current epoch with an attempt
     /// to spare, the app's tombstone not seen, a floor never created,
     /// `markers` kept), after the app's markers are read as a removal
-    /// reads them before its own. Only a floor already above 0 is raised
-    /// ([`removal::raise_floor_above_zero`]). `None` unless the floor is at
-    /// least `g` by an answered read or write: each removal of the round
-    /// then raises the floor itself.
-    pub(crate) async fn cover_floor(self: &Arc<Self>, g: u64) -> Option<FloorCovered> {
-        self.fresh_app_epoch_ok().await.ok()?;
+    /// reads them before its own, and refused once the app was recreated
+    /// or restored since this node started. Only a floor already above 0
+    /// is raised ([`removal::raise_floor_above_zero`]).
+    pub(crate) async fn cover_floor(self: &Arc<Self>, g: u64) -> Cover {
+        if let Err(why) = self.removal_app_epoch_ok().await {
+            tracing::debug!(%why, "removal pass: no round now");
+            return Cover::Failed;
+        }
         let epoch = self.validity.epoch();
         let may_send = self.removal_may_send(epoch);
         if !may_send() {
-            return None;
+            return Cover::Failed;
         }
         let key = wasmkeep_cluster::generation_floor::key(&self.root);
         match removal::raise_floor_above_zero(
@@ -322,11 +344,11 @@ impl Cluster {
         )
         .await
         {
-            Ok(true) => Some(FloorCovered { epoch, floor: g }),
-            Ok(false) => None,
+            Ok(true) => Cover::Covered(FloorCovered { epoch, floor: g }),
+            Ok(false) => Cover::Zero,
             Err(e) => {
                 tracing::debug!(error = %e, "removal pass: raising the generation floor for a round failed");
-                None
+                Cover::Failed
             }
         }
     }
@@ -477,6 +499,24 @@ impl Cluster {
             ),
         )
         .await;
+    }
+
+    /// Notes this runtime's app epoch for the removal pass and the
+    /// removals of idle expiry ([`Self::removal_app_epoch_ok`]).
+    pub(crate) fn set_removal_epoch(&self, epoch: &str) {
+        let _ = self.removals.epoch.set(epoch.to_owned());
+    }
+
+    /// Whether the app is neither deleted nor restoring and, once this
+    /// runtime's epoch is noted ([`Self::set_removal_epoch`]), still at
+    /// it, read now from its markers: a removal rests on the floor and
+    /// the records of the app's incarnation this node serves, never on
+    /// those of an app recreated or restored since.
+    pub(crate) async fn removal_app_epoch_ok(&self) -> Result<(), String> {
+        match self.removals.epoch.get() {
+            Some(epoch) => self.app_epoch_is(epoch).await,
+            None => self.app_markers_open().await,
+        }
     }
 
     /// Whether the app is neither deleted nor restoring, read now from

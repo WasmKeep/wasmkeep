@@ -23,7 +23,8 @@
 //! **The pass** ([`removal_loop`]), on the app's collecting node (the
 //! lowest-id live node of 0.15 or later), every expiry period (or
 //! `ended_record_age`, if shorter, as in tests), once the gate reads open,
-//! and at once after a pass cut short while it removed (amendment 26):
+//! and at once after a pass cut short while it removed, until every class
+//! wrapped since the last wait (amendment 26):
 //! each deployed class's folder of the ended index listed from a cursor of
 //! its own kept in memory, at most [`PAGES_PER_PASS`] pages a class, and
 //! the actors listed taken in rounds of [`removal::ROUND`], one class after
@@ -34,7 +35,8 @@
 //! Held, carrying a pointer, or written within `ended_record_age`: left for
 //! a later pass. Otherwise due: the round raises the app's generation
 //! floor once to the highest generation its removals can hold
-//! ([`Cluster::cover_floor`]), then starts their jobs, from
+//! ([`Cluster::cover_floor`]; none starts if that fails), then starts
+//! their jobs, from
 //! [`removal::JOBS_MIN`] to [`removal::JOBS_MAX`] at once as many are due
 //! and the node has resident room, at most [`MAX_PER_PASS`] a pass, none
 //! once the pass period has passed.
@@ -45,7 +47,7 @@ use object_store::ObjectStoreExt as _;
 
 use super::*;
 use crate::cluster::RECORD_CHANGED;
-use crate::cluster::removing::FloorCovered;
+use crate::cluster::removing::{Cover, FloorCovered};
 use wasmkeep_cluster::expiry::deleted_at_head;
 use wasmkeep_cluster::removal::{self, Mark, Removed};
 use wasmkeep_cluster::replication::{EMPTY, Listing, SegmentId};
@@ -56,9 +58,22 @@ pub(crate) const PAGES_PER_PASS: usize = 10;
 /// Removals a pass starts, at most.
 pub(crate) const MAX_PER_PASS: usize = 1_000;
 
-/// Resident slots a round leaves free when it runs more than
-/// [`removal::JOBS_MIN`] jobs at once.
+/// Resident slots the pass leaves free: a round sizes its jobs into the
+/// room above them, and a job beyond the first [`removal::JOBS_MIN`]
+/// running starts only while they are left.
 const ROOM_KEPT: usize = 2;
+
+/// How often a job above the round's first few looks for room again.
+const ROOM_WAIT: Duration = Duration::from_millis(50);
+
+/// One job of a round running: counted while it lives.
+struct Running<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 /// Records the pass remembers as not due yet, at most.
 const YOUNG_MAX: usize = 100_000;
@@ -265,9 +280,10 @@ impl ActorState {
         by: &'static str,
         covered: Option<FloorCovered>,
     ) -> Removal {
-        // A whole-app restore or a delete of the app under way: nothing
-        // is written (the requests are also fenced by the app's gate).
-        if let Err(why) = cluster.fresh_app_epoch_ok().await {
+        // A whole-app restore or a delete of the app under way, or the app
+        // recreated or restored since this node started: nothing is
+        // written (the requests are also fenced by the app's gate).
+        if let Err(why) = cluster.removal_app_epoch_ok().await {
             return Removal::Refused(why);
         }
         self.live = None;
@@ -379,6 +395,7 @@ pub(super) async fn removal_loop(service: std::sync::Weak<ServiceInner>, cluster
     let mut wait = true;
     loop {
         if wait {
+            state.wrapped.clear();
             tokio::time::sleep(every).await;
         } else {
             tokio::task::yield_now().await;
@@ -399,20 +416,23 @@ pub(super) async fn removal_loop(service: std::sync::Weak<ServiceInner>, cluster
         {
             continue;
         }
-        let (removed, cut) = removal_pass(&inner, &cluster, &mut state).await;
-        wait = removal::waits_after(removed, cut);
+        let (removed, cut, wrapped) = removal_pass(&inner, &cluster, &mut state).await;
+        wait = removal::waits_after(removed, cut, wrapped);
     }
 }
 
 /// What the pass keeps from one pass to the next, in memory only: lost
-/// with a restart or a change of collector, which costs a part of a cycle
-/// and a read of each record again.
+/// with a restart, which costs a part of a cycle and a read of each record
+/// again.
 #[derive(Debug, Default)]
 struct PassState {
     /// Per class, the key its next listing starts after (`None`: its
     /// folder's start).
     cursors: std::collections::HashMap<String, Option<String>>,
     young: Young,
+    /// The classes that wrapped (their end listed, or a listing failed)
+    /// since the last wait.
+    wrapped: std::collections::HashSet<String>,
 }
 
 /// Records the pass read and found written too recently to be due, by
@@ -421,18 +441,51 @@ struct PassState {
 /// be due. Every write of a record makes it younger, so it cannot be due
 /// earlier whatever happened to it since; a higher entry is read again.
 /// Skipping one only puts its removal off, never brings it forward.
-#[derive(Debug, Default)]
-struct Young(std::collections::HashMap<(String, String), (u64, u64)>);
+///
+/// At most [`YOUNG_MAX`] records: past it, a record not noted is read
+/// again each cycle, one GET more. When full, the records due since are
+/// dropped once a pass at most, so a full set is not scanned per record.
+#[derive(Debug)]
+struct Young {
+    records: std::collections::HashMap<(String, String), (u64, u64)>,
+    cap: usize,
+    /// Pruned already in this pass.
+    pruned: bool,
+}
+
+impl Default for Young {
+    fn default() -> Self {
+        Self::with_cap(YOUNG_MAX)
+    }
+}
 
 impl Young {
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            records: std::collections::HashMap::new(),
+            cap,
+            pruned: false,
+        }
+    }
+
+    /// A pass begins: a full set may be pruned once more.
+    fn new_pass(&mut self) {
+        self.pruned = false;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.records.len()
+    }
+
     /// Whether the record of `class`/`record`, its highest entry at
     /// `generation`, is known not to be due at `now`.
     fn skips(&mut self, class: &str, record: &str, generation: u64, now: u64) -> bool {
         let key = (class.to_owned(), record.to_owned());
-        match self.0.get(&key) {
+        match self.records.get(&key) {
             Some(&(g, until)) if g == generation && now <= until => true,
             Some(_) => {
-                self.0.remove(&key);
+                self.records.remove(&key);
                 false
             }
             None => false,
@@ -441,13 +494,17 @@ impl Young {
 
     /// Notes the record as not due until `until`, while room is left.
     fn note(&mut self, class: String, record: String, generation: u64, until: u64, now: u64) {
-        if self.0.len() >= YOUNG_MAX {
-            self.0.retain(|_, (_, u)| *u >= now);
-            if self.0.len() >= YOUNG_MAX {
+        if self.records.len() >= self.cap {
+            if self.pruned {
+                return;
+            }
+            self.pruned = true;
+            self.records.retain(|_, (_, u)| *u >= now);
+            if self.records.len() >= self.cap {
                 return;
             }
         }
-        self.0.insert((class, record), (generation, until));
+        self.records.insert((class, record), (generation, until));
     }
 }
 
@@ -483,18 +540,21 @@ enum Examined {
     Nothing,
 }
 
-/// One pass from `state`'s cursors: how many actors it removed, and
-/// whether it was cut short (its cap of jobs, its time, or a class's page
-/// limit) rather than reaching the end of every class.
+/// One pass from `state`'s cursors: how many actors it removed, whether
+/// it was cut short (its cap of jobs, its time, or a class's page limit)
+/// rather than reaching the end of every class, and whether every class
+/// has wrapped since the last wait.
 async fn removal_pass(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     state: &mut PassState,
-) -> (usize, bool) {
+) -> (usize, bool, bool) {
     let started = tokio::time::Instant::now();
     let mut classes: Vec<String> = read(&inner.classes).keys().cloned().collect();
     classes.sort();
     state.cursors.retain(|class, _| classes.contains(class));
+    state.wrapped.retain(|class| classes.contains(class));
+    state.young.new_pass();
     let mut listings: Vec<ClassListing> = classes
         .into_iter()
         .map(|class| ClassListing {
@@ -550,16 +610,24 @@ async fn removal_pass(
                 .any(|l| !l.end && !l.failed && l.pages >= PAGES_PER_PASS);
         }
         let mut actors = Vec::with_capacity(picked.len());
+        let mut after = Vec::with_capacity(picked.len());
         for (i, (record, generation)) in picked {
             let class = listings[i].class.clone();
-            // The next pass goes on after the last actor examined.
-            state.cursors.insert(
+            after.push((
                 class.clone(),
-                Some(cluster.ended_entry_key(&class, &record, generation)),
-            );
+                cluster.ended_entry_key(&class, &record, generation),
+            ));
             actors.push((class, record, generation));
         }
-        let (started, done) = round(inner, cluster, state, actors).await;
+        let Some((started, done)) = round(inner, cluster, state, actors).await else {
+            // The round's raise failed: its actors are examined again by
+            // the next pass, after a wait.
+            return (removed, false, true);
+        };
+        // The next pass goes on after the last actor examined.
+        for (class, key) in after {
+            state.cursors.insert(class, Some(key));
+        }
         jobs += started;
         removed += done;
     };
@@ -568,29 +636,37 @@ async fn removal_pass(
         if listing.end && queue.is_empty() {
             state.cursors.insert(listing.class.clone(), None);
         }
+        if (listing.end && queue.is_empty()) || listing.failed {
+            state.wrapped.insert(listing.class.clone());
+        }
     }
-    (removed, cut)
+    let wrapped = listings.iter().all(|l| state.wrapped.contains(&l.class));
+    (removed, cut, wrapped)
 }
 
 /// One round of the pass over `actors` (class, record segment, highest
 /// entry): their records read, the generation floor raised once for those
 /// due, then their jobs. How many jobs were started, and how many removed
-/// their actor.
+/// their actor; `None` if the raise was refused or failed, and no job
+/// started.
 async fn round(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     state: &mut PassState,
     actors: Vec<(String, String, u64)>,
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
     use futures_util::StreamExt as _;
     let now = now_ms();
+    // Stale marks met are finished a few at a time, as jobs run.
+    let finishes = tokio::sync::Semaphore::new(removal::JOBS_MIN);
+    let finishes = &finishes;
     let actors: Vec<_> = actors
         .into_iter()
         .filter(|(class, record, generation)| !state.young.skips(class, record, *generation, now))
         .collect();
     let examined: Vec<((String, String, u64), Examined)> = futures_util::stream::iter(actors)
         .map(|(class, record, generation)| async move {
-            let found = examine(inner, cluster, &class, &record, generation).await;
+            let found = examine(inner, cluster, finishes, &class, &record, generation).await;
             ((class, record, generation), found)
         })
         .buffer_unordered(removal::JOBS_MAX)
@@ -605,11 +681,15 @@ async fn round(
         }
     }
     let Some(floor) = removal::round_floor(due.iter().map(|d| d.generation)) else {
-        return (0, 0);
+        return Some((0, 0));
     };
     // Raised before any job of the round starts: a removal whose
     // generation it covers sends no request for the floor.
-    let covered = cluster.cover_floor(floor).await;
+    let covered = match cluster.cover_floor(floor).await {
+        Cover::Covered(covered) => Some(covered),
+        Cover::Zero => None,
+        Cover::Failed => return None,
+    };
     let share = inner.mailboxes.resident_share();
     let room = share
         .cap
@@ -617,8 +697,10 @@ async fn round(
         .min(share.limit.saturating_sub(share.process))
         .saturating_sub(ROOM_KEPT);
     let at_once = removal::jobs_for(due.len(), room);
+    let running = std::sync::atomic::AtomicUsize::new(0);
+    let running = &running;
     futures_util::stream::iter(due)
-        .map(|d| start(inner, cluster, d, covered))
+        .map(|d| start(inner, cluster, d, covered, running))
         .buffer_unordered(at_once)
         .fold((0, 0), |(started, removed), outcome| {
             std::future::ready(match outcome {
@@ -628,6 +710,7 @@ async fn round(
             })
         })
         .await
+        .into()
 }
 
 /// One actor of the ended index, by its class and record segment, its
@@ -635,6 +718,7 @@ async fn round(
 async fn examine(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
+    finishes: &tokio::sync::Semaphore,
     class: &str,
     record: &str,
     generation: u64,
@@ -688,6 +772,9 @@ async fn examine(
             meta.version.as_deref().unwrap_or_default()
         ));
         if mark.stale(now_ms(), &cluster.lease_config) {
+            let Ok(_finishing) = finishes.acquire().await else {
+                return Examined::Nothing;
+            };
             cluster.finish_removal(&address, mark, &version).await;
         }
         return Examined::Nothing;
@@ -734,6 +821,7 @@ async fn start(
     cluster: &Arc<Cluster>,
     due: Due,
     covered: Option<FloorCovered>,
+    running: &std::sync::atomic::AtomicUsize,
 ) -> Option<bool> {
     let Due {
         address,
@@ -741,10 +829,23 @@ async fn start(
         modified_ms,
         ..
     } = due;
-    // Woken here while the round read the others.
+    // Room for it now, as other jobs and requests take theirs: above
+    // the round's first few jobs, it waits for room or for fewer to run.
+    loop {
+        let share = inner.mailboxes.resident_share();
+        let room =
+            share.residents + ROOM_KEPT <= share.cap && share.process + ROOM_KEPT <= share.limit;
+        if room || running.load(std::sync::atomic::Ordering::Acquire) < removal::JOBS_MIN {
+            break;
+        }
+        tokio::time::sleep(ROOM_WAIT).await;
+    }
+    // Woken here while the round read the others, or while it waited.
     if in_use_here(inner, cluster, &address) {
         return None;
     }
+    running.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let _running = Running(running);
     let job =
         inner
             .mailboxes
@@ -768,6 +869,28 @@ async fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_young_set_is_pruned_once_a_pass() {
+        let mut young = Young::with_cap(2);
+        young.new_pass();
+        young.note("c".into(), "a".into(), 1, 10, 0);
+        young.note("c".into(), "b".into(), 1, 10, 0);
+        // Full, both past at 20: pruned, room for one.
+        young.note("c".into(), "x".into(), 1, 30, 20);
+        assert_eq!(young.len(), 1);
+        young.note("c".into(), "y".into(), 1, 30, 20);
+        assert_eq!(young.len(), 2);
+        // Full again in the same pass, `x` past at 40: not scanned again,
+        // the record is read again next cycle.
+        young.note("c".into(), "z".into(), 1, 50, 40);
+        assert_eq!(young.len(), 2);
+        assert!(!young.skips("c", "z", 1, 40));
+        // The next pass prunes once more.
+        young.new_pass();
+        young.note("c".into(), "z".into(), 1, 50, 40);
+        assert!(young.skips("c", "z", 1, 40));
+    }
     use wasmkeep_cluster::replication::{Segment, segment_key, snapshot_key};
 
     #[test]

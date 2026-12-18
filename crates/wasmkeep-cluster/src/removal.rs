@@ -310,13 +310,16 @@ pub enum Fault {
 /// runs, as every pass did before 0.17.
 pub const JOBS_MIN: usize = 4;
 
-/// Removal jobs at once, at the most: the node's restore reads at once
-/// (32, `RESTORE_READS` in the server), since each job restores its actor.
-pub const JOBS_MAX: usize = 32;
+/// Removal jobs at once, at the most: half the node's restore reads at
+/// once (32, `RESTORE_READS` in the server), since a job may restore its
+/// actor (a deleted actor's snapshot takes a read), and the requests'
+/// restores keep the other half.
+pub const JOBS_MAX: usize = 16;
 
-/// Actors a round of the pass examines, at most: as many as twice the
-/// jobs it may run, so a full round can keep [`JOBS_MAX`] busy.
-pub const ROUND: usize = 2 * JOBS_MAX;
+/// Actors a round of the pass examines, at most: four times the jobs it
+/// may run, so a full round can keep [`JOBS_MAX`] busy though some are
+/// not due, and the floor is raised once for many removals.
+pub const ROUND: usize = 4 * JOBS_MAX;
 
 /// Removal jobs at once for a round with `due` actors to remove, `room`
 /// resident slots to spare on the node (ADR 0054, amendment 26): as many
@@ -355,24 +358,30 @@ pub fn in_turn<T>(queues: &mut [std::collections::VecDeque<T>], max: usize) -> V
 /// removals: the highest a removal of the round can hold. A removal
 /// acquires the record only unchanged since the pass read it
 /// (`Owners::acquire_unchanged`), one generation above it, so the round
-/// knows each one. `None`: nothing to remove.
+/// knows each one. A record at the last generation cannot be held, so
+/// it counts for nothing here and its removal fails alone. `None`:
+/// nothing to remove.
 #[must_use]
 pub fn round_floor(record_generations: impl IntoIterator<Item = u64>) -> Option<u64> {
     record_generations
         .into_iter()
+        .filter_map(|g| g.checked_add(1))
         .max()
-        .and_then(|g| g.checked_add(1))
 }
 
 /// Whether the pass after one that removed `removed` actors waits a pass
 /// period first: not when the pass was cut short (`cut`: at its cap of
 /// jobs, at its time, or at a class's page limit) after it removed some,
-/// since a backlog is left. A pass that reached the index's end, met only
-/// entries not due yet, or whose jobs all failed or were refused, waits:
-/// a bucket that refuses every removal is not asked again at once.
+/// since a backlog is left, unless every class has wrapped (its end
+/// listed, or its listing failed) since the last wait (`wrapped`): a
+/// whole cycle of the index ran. A pass that reached the index's end, met
+/// only entries not due yet, or whose jobs all failed or were refused,
+/// waits: a bucket that refuses every removal is not asked again at once.
+/// So the pass rests at least once a cycle, however long each class and
+/// whatever trickle of due actors it meets.
 #[must_use]
-pub fn waits_after(removed: usize, cut: bool) -> bool {
-    !(cut && removed > 0)
+pub fn waits_after(removed: usize, cut: bool, wrapped: bool) -> bool {
+    wrapped || !(cut && removed > 0)
 }
 
 /// Where one removal reads and writes, relative to the bucket prefix as
@@ -1297,7 +1306,7 @@ mod tests {
         // Little due: today's four.
         assert_eq!(jobs_for(0, 1_000), JOBS_MIN);
         assert_eq!(jobs_for(3, 1_000), JOBS_MIN);
-        // As many as are due, up to the restore reads at once.
+        // As many as are due, up to half the restore reads at once.
         assert_eq!(jobs_for(10, 1_000), 10);
         assert_eq!(jobs_for(ROUND, 1_000), JOBS_MAX);
         // Above four only into the room to spare.
@@ -1326,16 +1335,22 @@ mod tests {
         assert_eq!(round_floor([4, 9, 7]), Some(10));
         assert_eq!(round_floor([]), None);
         assert_eq!(round_floor([u64::MAX]), None);
+        // An actor whose record is at the last generation cannot be held:
+        // it fails alone, the others' round goes on.
+        assert_eq!(round_floor([3, u64::MAX]), Some(4));
     }
 
     #[test]
     fn a_pass_cut_short_while_removing_is_followed_at_once() {
         // Cut short (its cap, its time, a page limit) after removals: a
         // backlog is left.
-        assert!(!waits_after(3, true));
+        assert!(!waits_after(3, true, false));
         // Cut short with nothing removed (nothing due, every job failed),
         // or it reached the end.
-        assert!(waits_after(0, true));
-        assert!(waits_after(12, false));
+        assert!(waits_after(0, true, false));
+        assert!(waits_after(12, false, false));
+        // Every class wrapped since the last wait: a whole cycle of the
+        // index ran, a trickle of due actors in long classes included.
+        assert!(waits_after(3, true, true));
     }
 }

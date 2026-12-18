@@ -478,6 +478,7 @@ impl ActorService {
             ));
             // The removal of ended actors' records (ADR 0054), on the
             // collecting node only, once the gate reads open.
+            cluster.set_removal_epoch(&config.blob_epoch);
             tokio::spawn(removal::removal_loop(
                 Arc::downgrade(&service.inner),
                 Arc::clone(&cluster),
