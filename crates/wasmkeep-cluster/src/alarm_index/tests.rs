@@ -268,6 +268,72 @@ fn only_a_change_or_a_legacy_entry_needs_publishing() {
 }
 
 #[test]
+fn a_later_alarm_within_the_window_keeps_its_earlier_entry() {
+    let indexed = owned(1_000, 1, "a");
+    let window = 10_000;
+    assert!(keeps_entry(&indexed, 1_000, window), "the same time");
+    assert!(keeps_entry(&indexed, 1_001, window));
+    assert!(keeps_entry(&indexed, 10_999, window), "just inside");
+    assert!(
+        !keeps_entry(&indexed, 11_000, window),
+        "a window later: a new entry"
+    );
+    assert!(
+        !keeps_entry(&indexed, 999, window),
+        "an entry later than its alarm is never kept"
+    );
+    assert!(!keeps_entry(&indexed, 0, window));
+    assert!(
+        !keeps_entry(&Entry::legacy(1_000), 1_001, window),
+        "a legacy entry is migrated"
+    );
+    assert!(
+        !keeps_entry(&indexed, 1_001, 0),
+        "no window: every new time is a new entry"
+    );
+    assert!(!keeps_entry(&owned(u64::MAX, 1, "a"), 0, u64::MAX));
+    assert!(keeps_entry(&owned(0, 1, "a"), u64::MAX - 1, u64::MAX));
+}
+
+#[test]
+fn publishing_within_the_window_writes_only_what_the_rule_cannot_keep() {
+    let indexed = owned(1_000, 1, "a");
+    let window = 10_000;
+    assert!(!needs_publish_within(Some(&indexed), Some(5_000), window));
+    assert!(needs_publish_within(Some(&indexed), Some(500), window));
+    assert!(needs_publish_within(Some(&indexed), Some(11_000), window));
+    assert!(
+        needs_publish_within(Some(&indexed), None, window),
+        "cleared"
+    );
+    assert!(needs_publish_within(None, Some(5_000), window));
+    assert!(!needs_publish_within(None, None, window));
+    assert!(needs_publish_within(
+        Some(&Entry::legacy(1_000)),
+        Some(1_000),
+        window
+    ));
+    // A window of 0 is `needs_publish`.
+    for (entry, at) in [
+        (Some(&indexed), Some(1_000)),
+        (Some(&indexed), Some(1_001)),
+        (Some(&indexed), Some(999)),
+        (Some(&indexed), None),
+        (None, Some(1)),
+        (None, None),
+    ] {
+        assert_eq!(needs_publish_within(entry, at, 0), needs_publish(entry, at));
+    }
+}
+
+#[test]
+fn the_window_is_the_sweep_period_at_most_the_overdue_age() {
+    assert_eq!(keep_window_ms(10_000, 15_000), 10_000);
+    assert_eq!(keep_window_ms(10_000, 1_200), 1_200);
+    assert_eq!(keep_window_ms(0, 1_200), 0);
+}
+
+#[test]
 fn the_generation_limits_what_may_be_deleted() {
     assert!(may_delete(&owned(1, 4, "a"), 5));
     assert!(may_delete(&owned(1, 5, "a"), 5));

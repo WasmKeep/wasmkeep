@@ -14,6 +14,10 @@
   figures). The strict-only foundations S0 (golden trace), S1
   (snapshot and reset guards) and S2 (`Held` and `Barrier`) are merged.
   Batched behavior shipped in 0.5.0, opt-in per class.
+- Amended 2026-12-18 by [ADR 0009](0009-alarms-in-a-cluster.md)'s
+  amendment of that day: an alarm moved later by less than a sweep
+  period keeps its entry, so a segment whose events only move the alarm
+  a little later publishes no entry (sections 3 and 9, and the figures).
 - Revised after the sign-off review (2026-11-15). That review signed the
   design off with conditions: the strict-only slices S0 to S5 of the
   plan may start; nothing that changes a batched class's behaviour
@@ -377,8 +381,12 @@ trip at the time and `e` the longest event:
   uncaptured.
 
 A segment that also publishes an alarm entry costs two PUTs in a row on
-its task (section 9), so for an actor whose every event changes its
-alarm, `r` above is two round trips.
+its task (section 9), so for an actor whose every event moves its alarm
+earlier, or later by a sweep period or more, `r` above is two round
+trips. Since ADR 0009's amendment of 2026-12-18 an alarm moved later by
+less than a sweep period keeps its entry: an actor that re-arms a little
+later at every event (a room's round) publishes one entry per sweep
+period, and its segments are one PUT each.
 
 Strict loses at most the one event whose upload was under way. A
 batched class trades that for throughput, and says so (section 12).
@@ -732,7 +740,9 @@ carries several events and only its end can be restored:
 
 - **Name at the event, publish at the segment.** At each event's end, as
   today, the node compares the committed alarm with the entry the
-  database names (`needs_publish`); if they differ it chooses a fresh
+  database names (`needs_publish`; since ADR 0009's amendment of
+  2026-12-18, `needs_publish_within`, which keeps an entry the alarm
+  moved later from by less than a sweep period); if a new one is needed it chooses a fresh
   key now (this hold's generation, a new nonce) and writes it into the
   `alarm_indexed` meta row, a local commit before the event's boundary.
   It does not PUT it then. When a segment is prepared, the entry named at
@@ -1029,7 +1039,7 @@ a measurement of it.
 | --- | --- | --- |
 | Durable write p50 next to the bucket | 47 to 62 ms, measured (soaks, VPS) | 1 to 2 round trips, about 55 to 110 ms; one more per segment that publishes an alarm entry; derived |
 | Writing events a second, one busy actor, real bucket | about 17, derived from the durable p50 | bounded by the event's own cost, derived |
-| PUTs per writing event | 1.03, measured (12-hour node-lease soak) | one per segment, two when its alarm entry changes: about one per round trip per busy actor, derived |
+| PUTs per writing event | 1.03, measured (12-hour node-lease soak) | one per segment, two when its alarm entry changes (not when the alarm only moves later within a sweep period of its entry, since ADR 0009's amendment of 2026-12-18): about one per round trip per busy actor, derived |
 | Room of 10 or 100 sockets on moto, offered 1,000 msg/s | 404 to 423 acknowledged a second, measured (PR #134, workstation) | up to the 1,000 a second the same room took without a bucket, measured there; derived as the ceiling |
 | Room of 1,000 sockets | 326 to 327 a second on moto, measured | the broadcast is the limit: without a bucket it fell behind at 1,000 a second (measured), so no better than that |
 | App-level batching, 1,000 msg/s into 1,000 sockets | 36 ms p50, 66 ms p99, measured (`batch-` mode) | not needed for throughput; still for one frame per socket per batch |
@@ -1043,7 +1053,13 @@ from 1,000 a second (if the actor could keep up, which today it cannot)
 to about 18 (derived), the segment holding about 55 events of a few
 pages each, far under the cap. An actor whose every event changes its
 alarm makes two PUTs per segment in a row, so about 9 segments and 18
-PUTs a second, each segment holding about 110 events.
+PUTs a second, each segment holding about 110 events. Since ADR 0009's
+amendment of 2026-12-18 that holds only for an alarm moved earlier, or
+later by a sweep period or more: one that moves a little later at every
+event (a room's round) keeps its entry, so its segments are one PUT
+each, about 18 a second, plus one entry PUT and one DELETE per sweep
+period (derived; the one-PUT-per-segment count is measured by a cluster
+test, see that amendment).
 
 ## Consequences
 

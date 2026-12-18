@@ -1023,3 +1023,237 @@ async fn an_entry_for_an_actor_the_bucket_never_had_stays_without_creating_it() 
     );
     drop(a);
 }
+
+/// PUTs and DELETEs a node sends its bucket, by kind of key.
+#[derive(Debug, Default)]
+struct Writes {
+    /// Alarm index entries (`alarms/`).
+    entry_puts: std::sync::atomic::AtomicU32,
+    entry_deletes: std::sync::atomic::AtomicU32,
+    /// History segments (`/wal/`).
+    segment_puts: std::sync::atomic::AtomicU32,
+}
+
+impl Writes {
+    fn now(&self) -> (u32, u32, u32) {
+        (
+            self.segment_puts.load(Ordering::SeqCst),
+            self.entry_puts.load(Ordering::SeqCst),
+            self.entry_deletes.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// A bucket that counts the writes [`Writes`] names and passes every
+/// request on.
+#[derive(Debug)]
+struct CountsWrites {
+    inner: Arc<dyn ObjectStore>,
+    writes: Arc<Writes>,
+}
+
+impl CountsWrites {
+    fn put(&self, key: &str) {
+        if key.contains("/alarms/") {
+            self.writes.entry_puts.fetch_add(1, Ordering::SeqCst);
+        } else if key.contains("/wal/") {
+            self.writes.segment_puts.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl std::fmt::Display for CountsWrites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CountsWrites({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for CountsWrites {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.put(location.as_ref());
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.put(location.as_ref());
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        use futures_util::StreamExt as _;
+        let writes = Arc::clone(&self.writes);
+        let counted = locations
+            .map(move |location| {
+                if let Ok(path) = &location
+                    && path.as_ref().contains("/alarms/")
+                {
+                    writes.entry_deletes.fetch_add(1, Ordering::SeqCst);
+                }
+                location
+            })
+            .boxed();
+        self.inner.delete_stream(counted)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+        offset: &object_store::path::Path,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list_with_offset(prefix, offset)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.put(to.as_ref());
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// An actor that re-arms a little later at every event, as a room's round
+/// does (ADR 0009, amendment of 2026-12-18), strict or batched. Returns
+/// (events, segment PUTs, entry PUTs, entry DELETEs) counted after the
+/// first event, which writes the entry.
+async fn rearming_every_event(batched: bool) -> (u32, u32, u32, u32) {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let writes = Arc::new(Writes::default());
+    let counted: Arc<dyn ObjectStore> = Arc::new(CountsWrites {
+        inner: Arc::clone(&shared),
+        writes: Arc::clone(&writes),
+    });
+    let data = tempfile::tempdir().unwrap();
+    // A sweep period of 10 s and an overdue age above it (a lease of 10 s
+    // plus grace), as at the defaults: an entry may be kept for 10 s.
+    let a = node_configured(
+        "a",
+        data.path(),
+        &counted,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |c| {
+            if batched {
+                c.batched.insert("t".into());
+            }
+            let cluster = c.cluster.as_mut().unwrap();
+            cluster.lease = LeaseConfig::new(10_000, 200, 200, 100).unwrap();
+            cluster.alarm_sweep = Duration::from_secs(10);
+        },
+    )
+    .await;
+    settle().await;
+    let name = if batched { "round-batched" } else { "round" };
+    let path = format!("/actor/t/{name}/alarm?in=60000");
+    let r = send(a.addr, "POST", &path, "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // The first event's uploads (a batched one's after its answer).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = writes.now();
+    // Then rounds, each re-arming 60 s from now: a little later each time.
+    let events = 20;
+    let started = std::time::Instant::now();
+    for _ in 0..events {
+        let r = send(a.addr, "POST", &path, "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        // A segment per round, as a room's rounds apart.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "the rounds took longer than the sweep period: {:?}",
+        started.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = writes.now();
+    assert_eq!(
+        index_entries_for(&shared, name).await.len(),
+        1,
+        "one entry lists the alarm"
+    );
+    drop(a);
+    (
+        events,
+        after.0 - before.0,
+        after.1 - before.1,
+        after.2 - before.2,
+    )
+}
+
+/// An actor whose every event moves its alarm a little later, as a room
+/// that re-arms at each round: its index entry, written at the first
+/// event, is kept while the alarm stays within the sweep period of it, so
+/// each round uploads its segment and nothing else. Before the rule (ADR
+/// 0009, amendment of 2026-12-18) each round also put a new entry and
+/// deleted the one it replaced: two PUTs and a DELETE per segment.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_that_rearms_a_little_later_keeps_its_entry() {
+    let mut runs = Vec::new();
+    for batched in [false, true] {
+        let (events, segments, entry_puts, entry_deletes) = rearming_every_event(batched).await;
+        eprintln!(
+            "re-arming at every event ({}): {events} events, {segments} segment PUTs, \
+             {entry_puts} entry PUTs, {entry_deletes} entry DELETEs",
+            if batched { "batched" } else { "strict" }
+        );
+        runs.push((events, segments, entry_puts, entry_deletes));
+    }
+    for (events, segments, entry_puts, entry_deletes) in runs {
+        assert!(
+            segments >= events / 2,
+            "most rounds upload a segment: {segments} for {events} events"
+        );
+        assert_eq!(
+            (entry_puts, entry_deletes),
+            (0, 0),
+            "the entry was rewritten while the alarm moved later within the sweep period \
+             ({segments} segment PUTs)"
+        );
+    }
+}

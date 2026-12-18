@@ -355,9 +355,10 @@ impl ActorState {
                     crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), %reason, "alarm will be retried");
                 }
                 // The retry is the committed alarm, moved later with backoff:
-                // it survives hibernation and moves, and the index (which
-                // mirrors the committed alarm) lists the retry time, so no
-                // sweep delivers it before then.
+                // it survives hibernation and moves, and the index lists
+                // the retry time or, kept from before (ADR 0009, amendment
+                // of 2026-12-18), a time less than a sweep period earlier,
+                // which no sweep lists before the retry is due.
                 let retry = retry_at(&self.limits, failures);
                 let moved = if deleted {
                     Ok(Ok(()))
@@ -506,7 +507,11 @@ impl ActorState {
     /// *before* the event is replicated: a crash in between leaves an entry
     /// for an alarm the bucket does not have, which costs one wake-up and
     /// is then removed. Nothing is written while the time is unchanged
-    /// (unless the entry is a legacy one, replaced to migrate it).
+    /// (unless the entry is a legacy one, replaced to migrate it), nor
+    /// while it is less than `window_ms` after the entry's own time: the
+    /// earlier entry is kept (ADR 0009, amendment of 2026-12-18). The
+    /// event's end passes [`Self::alarm_keep_window`]; a delivery that
+    /// found the alarm not due yet passes 0, so it writes the true entry.
     ///
     /// `None` without a cluster (or replica), or when what the database
     /// names is unknown. The replica is failed only when the event would
@@ -517,7 +522,11 @@ impl ActorState {
     /// When the event clears the alarm (or deletes the actor), or only
     /// re-tags a legacy entry already listing the time, nothing is at risk:
     /// a failure there leaves an extra entry, which costs one wake-up.
-    pub(super) async fn publish_alarm(&mut self, at: Option<u64>) -> Option<Published> {
+    pub(super) async fn publish_alarm(
+        &mut self,
+        at: Option<u64>,
+        window_ms: u64,
+    ) -> Option<Published> {
         if self.cluster.is_none() || self.replica().is_none() {
             return None;
         }
@@ -527,7 +536,7 @@ impl ActorState {
                 None => None,
             };
         };
-        if !alarm_index::needs_publish(previous.as_ref(), at) {
+        if !alarm_index::needs_publish_within(previous.as_ref(), at, window_ms) {
             return Some(Published {
                 named: previous,
                 replaced: None,
@@ -667,11 +676,24 @@ impl ActorState {
         }
     }
 
-    /// `publish_alarm`, then the event replicated, then the entry it
-    /// replaced removed. Returns the entry the replicated state names
-    /// (`Some(None)`: none), if known.
+    /// How much later than its entry an event may move the alarm while the
+    /// entry is kept (ms): the sweep period, at most the age at which a
+    /// sweep lists an entry ([`alarm_index::keep_window_ms`]). 0 without a
+    /// cluster.
+    pub(super) fn alarm_keep_window(&self) -> u64 {
+        self.cluster.as_ref().map_or(0, |c| {
+            let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+            alarm_index::keep_window_ms(ms(c.alarm_sweep), ms(c.alarm_overdue))
+        })
+    }
+
+    /// `publish_alarm` with no window, then the event replicated, then the
+    /// entry it replaced removed: after a delivery that ran no handler, so
+    /// an entry kept earlier than the alarm (which is how such a delivery
+    /// comes early) is replaced by the true one. Returns the entry the
+    /// replicated state names (`Some(None)`: none), if known.
     pub(super) async fn index_and_replicate(&mut self, at: Option<u64>) -> Option<Option<Entry>> {
-        let published = self.publish_alarm(at).await;
+        let published = self.publish_alarm(at, 0).await;
         self.replicate().await;
         let (named, replaced) = match published {
             Some(Published { named, replaced }) => (Some(named), replaced),

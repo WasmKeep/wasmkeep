@@ -7,6 +7,7 @@
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): in a batched class an entry is named at each event but PUT once per segment, before its upload; entries are retired only after that segment's acknowledgement; the fence is judged on the acknowledged head.
 - Amended 2026-11-19 (0.7.0): an event's end leaves a delivery in flight for the same time alone, a covered or dropped delivery is delivered again, a local redelivery of a time the hold already ran skips the stale-hint clear, and that clear's DELETEs run off the mailbox. See "Amendment of 2026-11-19" below.
 - Amended 2026-11-20 (0.7.0): what `on-alarm` sets or clears is its new alarm, the delivered time included; only an alarm it left untouched is cleared after delivery, and inside `on-alarm` `get-alarm` answers none until the handler touches the alarm. See "Amendment of 2026-11-20" below.
+- Amended 2026-12-18: an alarm moved later by less than a sweep period keeps its earlier entry; a delivery that finds its alarm not yet due writes the true entry. An entry is never kept later than its alarm. See "Amendment of 2026-12-18" below.
 - Date: 2026-11-03
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
 
@@ -51,8 +52,11 @@ pending alarms that any node can read cheaply, and every node sweeps it.
    entry it listed is recorded in the database (`alarm_indexed` meta:
    `<at>/<tag>`, empty for none; a bare `<at>` is a legacy entry), so the
    next owner, on any node, knows which entry stands for the alarm. An
-   unchanged alarm keeps its entry, whichever owner wrote it; a legacy one
-   is replaced by a tagged one on the next event (migration). Only while
+   unchanged alarm keeps its entry, whichever owner wrote it, and so
+   (since the amendment of 2026-12-18) does an alarm moved later by less
+   than a sweep period: the entry may then be earlier than the alarm,
+   never later; a legacy one is replaced by a tagged one on the next
+   event (migration). Only while
    its lease is valid and replication is healthy, so what the database
    names is in the bucket. If the index cannot be brought in line (the
    PUT fails, the recorded entry cannot be read or written, the lease
@@ -109,7 +113,9 @@ pending alarms that any node can read cheaply, and every node sweeps it.
    handler runs; setting or clearing an alarm outside a failed run resets
    it. So the backoff survives hibernation and moves, a handler that
    reschedules itself and fails still backs off, and the index lists the
-   retry time: no sweep delivers it early.
+   retry time (or, since the amendment of 2026-12-18, a time less than a
+   sweep period before it, which no sweep lists before the retry is
+   due): no sweep delivers it early.
 4. **Sweep.** Every `alarm_sweep` (10 s; less often when nothing is due,
    amendment of 2026-11-14) each node reads its tenant's index
    up to "now minus a lease period plus grace", stopping at the first entry
@@ -151,7 +157,8 @@ pending alarms that any node can read cheaply, and every node sweeps it.
   the one case that waits up to 75 s).
 - One extra PUT per event that changes the alarm (plus a DELETE of the old
   entry); none for events that leave it alone, even under a new lease
-  generation. A sweep reads only overdue entries.
+  generation, nor (amendment of 2026-12-18) for events that move it later
+  within a sweep period of its entry. A sweep reads only overdue entries.
 - An entry left behind (a crash between the PUT and the upload, a PUT that
   landed after it was given up) costs one wake-up when it comes due, then
   is removed. For an actor deleted since, the wake-up restores its empty
@@ -520,3 +527,105 @@ never read `get-alarm` inside `on-alarm`.
   alarm a round left must be armed once every result is in. At 200 seeds
   no violation; a completion that forgets a delivery covered by its own
   round's re-arm is caught (`forgetting_a_delivery_that_rearmed_its_own_time_is_caught`).
+
+## Amendment of 2026-12-18: an alarm moved a little later keeps its entry
+
+An entry's key carries its due time, so every new time was a new entry:
+a PUT before the event's upload and a DELETE of the replaced entry after
+it. An actor that re-arms at every event, as a room does at each round
+(its next round a little later than the last), paid both for every
+upload: two PUTs and a DELETE per segment where one PUT would do, and
+the entry PUT is on the event's path in a strict class (ADR 0034,
+section 1) and on the segment's upload task in a batched one (ADR 0034,
+section 9).
+
+### The rule
+
+- **An alarm moved later by less than the window keeps its entry.** At an
+  event's end the committed alarm `at` keeps the entry the database names,
+  due at `e`, when `e <= at < e + window` and the entry is tagged
+  (`alarm_index::keeps_entry`). Nothing is written to the index; the
+  database still names `e`'s entry, and the event replicates as any
+  event does. An alarm moved earlier, moved later by the window or more,
+  or cleared, is published as before, and the window is measured from the
+  entry's time, not from the previous alarm: an actor that re-arms a
+  little later at every event writes a new entry once per window, however
+  small its steps.
+- **The window** is the sweep period, at most the age at which a sweep
+  lists an entry (a lease period plus grace): 10 s at the defaults (a
+  15 s overdue age), `alarm_index::keep_window_ms`. With it at most that
+  age, an owner that keeps re-arming moves its entry before any sweep
+  lists the one it kept, and an owner that stops re-arming fires its
+  alarm from its own timer before then.
+- **A delivery that finds its alarm not due writes the true entry.** The
+  alarm event that reads a committed alarm later than now (after an
+  entry kept earlier came due on a sweep: the owner died, or a node's
+  clock runs ahead) publishes it with no window: a fresh entry at the
+  alarm's own time, recorded, replicated, and the stale-hint clear then
+  removes the earlier entry, which no state names any more (R2). So a
+  kept entry costs at most one delivery that runs nothing.
+- **Only an earlier entry may be kept.** The window is a bound on cost;
+  the safety rule is that the entry the state names is due no later than
+  its alarm. An entry later than the alarm would let a sweep deliver the
+  alarm late (by up to the window) after its owner dies, so a move
+  earlier is always published.
+- Mid-event uploads (`exec-durable`, `storage.flush`) keep the exact
+  rule: they publish whenever the time differs. That is safe (an exact
+  entry), only not cheaper; an actor that re-arms there pays as before.
+
+### What still holds
+
+- R1 to R4 and the fence are unchanged: a kept entry is one the state
+  already names, so nothing new is written or deleted for it. In a
+  batched class, keeping the entry is the same as an unchanged time: the
+  segment carries no new entry and retires nothing (ADR 0034, section 9).
+- An orphaned alarm is still found: the entry its state names lists it
+  at or before its time, so the survivors' sweeps reach it no later than
+  before, and up to a window earlier; the delivery then runs the alarm if
+  it is due, or writes the true entry if not.
+- A failed handler's retry (section 3) moves the alarm later by the
+  backoff. Within the window it keeps the entry it had; the retry then
+  fires from the owner's timer before any sweep lists that entry.
+- No format changes and no new key. During a rolling upgrade a node
+  without the rule reads a state whose entry is earlier than its alarm as
+  an alarm that differs from its entry, and publishes a new entry at the
+  next event or delivery (its exact rule): it costs the PUT and DELETE
+  this amendment saves, nothing more. Rolling back the same way.
+
+### Measured
+
+A cluster test (`tests/cluster/alarms.rs`,
+`a_round_that_rearms_a_little_later_keeps_its_entry`) counts the
+writes of one actor re-arming 60 s ahead at each of 20 events, 50 ms
+apart, after its first event, on one node with the default sweep period
+and a 10 s lease: segment PUTs, entry PUTs and entry DELETEs. Strict and
+batched both made one segment PUT per event and no entry PUT or DELETE.
+With the window forced to 0 (the rule off) each event also made one
+entry PUT and one DELETE: two PUTs and a DELETE per segment, as before.
+
+### Tests
+
+- `wasmkeep_cluster::alarm_index`: the rule's boundaries (the same time,
+  just inside and at the window, earlier, legacy, a window of 0,
+  overflow), and that a window of 0 is the exact rule.
+- `sim/tests/madsim_alarm_index.rs`: the strict model applies the rule
+  (a window of 1.5 s between due times 1 s apart) and writes the true
+  entry when a delivery comes at a kept entry's time. The invariant now
+  reads: the entry the state names exists and is due no later than the
+  alarm and less than a window before it. Over 200 seeds 1,244 alarm
+  moves kept their entry and 269 early deliveries wrote the true one
+  (both counted, and required), with no violation; the variant that keeps an entry when the
+  alarm moves earlier (`keeping_an_entry_later_than_its_alarm_is_caught`)
+  is caught. The split model of ADR 0034 separates the committed alarm's
+  time from the entry the state names and checks the same invariant on
+  every restorable state; it keeps entries too (required), and the same
+  variant is caught there, batched and strict
+  (`batched_keeping_an_entry_later_than_its_alarm_is_caught`). With a
+  window of 0 the strict model keeps nothing and still holds. Three
+  directed scenarios of the split model (a failed entry PUT, R3 after a
+  takeover, a clear judged on an old acknowledged entry) now move the
+  alarm two steps instead of one, since one step keeps the entry and
+  their mutants were no longer reached; and the delivery model's last
+  sweep, meeting an entry at the committed time while the state names one
+  kept earlier, first writes the true entry, as the server's delivery
+  does. Every earlier mutant of both models is still caught.

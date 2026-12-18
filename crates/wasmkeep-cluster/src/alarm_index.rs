@@ -224,6 +224,38 @@ pub fn needs_publish(indexed: Option<&Entry>, at: Option<u64>) -> bool {
     }
 }
 
+/// How much later than its indexed entry a committed alarm may be while
+/// the entry is kept (ms): the sweep period, but never more than the time
+/// an entry must be overdue before a sweep lists it (`overdue_ms`, a lease
+/// period plus grace). Within that, an owner that keeps re-arming replaces
+/// the entry before any sweep could list it.
+pub fn keep_window_ms(sweep_ms: u64, overdue_ms: u64) -> u64 {
+    sweep_ms.min(overdue_ms)
+}
+
+/// Whether the committed alarm `at` may stay indexed under `indexed`, an
+/// entry due earlier (ADR 0009, amendment of 2026-12-18): when `at` is at
+/// or after the entry's time and less than `window_ms` after it. An entry
+/// earlier than its alarm costs at most one early delivery, which finds
+/// the alarm not due and writes the true entry; an entry later than its
+/// alarm would let a sweep miss the alarm, so it is never kept. A legacy
+/// entry is not kept (it is migrated). A window of 0 keeps nothing.
+pub fn keeps_entry(indexed: &Entry, at: u64, window_ms: u64) -> bool {
+    !indexed.is_legacy()
+        && at
+            .checked_sub(indexed.at)
+            .is_some_and(|later| later < window_ms)
+}
+
+/// [`needs_publish`], except that an alarm moved later by less than
+/// `window_ms` keeps its earlier entry ([`keeps_entry`]).
+pub fn needs_publish_within(indexed: Option<&Entry>, at: Option<u64>, window_ms: u64) -> bool {
+    match (indexed, at) {
+        (Some(indexed), Some(at)) if keeps_entry(indexed, at, window_ms) => false,
+        _ => needs_publish(indexed, at),
+    }
+}
+
 /// R3: whether an owner at `my_generation` may delete `entry`. Never one a
 /// newer owner wrote. Legacy entries carry no generation.
 pub fn may_delete(entry: &Entry, my_generation: u64) -> bool {
