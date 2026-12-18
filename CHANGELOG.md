@@ -200,6 +200,17 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **The removal pass reads no empty entries of an actor whose name is
+  shortened with a hash, and clears them once its record is gone** (#702;
+  ADR 0054, amendment 27). Such an actor's empty entries (written by 0.15
+  or the backfill) cost a listing and a GET per entry on every pass, and
+  stayed for good. The pass now reads entry sizes from its listing, looks
+  for a name only when an entry has a body, and reads the record by its
+  key segment, so a record found absent clears the entries with no name.
+  An entry with a body whose write fails is now tried for an hour or more,
+  not a minute, since nothing else finds such an actor. The warnings
+  logged when such an entry is dropped no longer say that expiry or the
+  backfill finds it.
 - **Through PgBouncer, a batch cut by a server crash answers
   `unknown-outcome`, not the pooler's `08P01`** (#665). When the server
   session under a batch was lost, PgBouncer answered its own error
