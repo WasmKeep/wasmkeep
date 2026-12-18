@@ -16,8 +16,8 @@
 # | C, Zig     | wasi-sdk (clang, wasi-libc and wasm-component-ld for wasm32-wasip2; $WASI_SDK), Zig (the ziglang package) |
 # | all        | wasm-tools, wit-bindgen                                       |
 #
-# Not included: the Experimental languages (standard Go, D, MoonBit, C#),
-# whose tools are large or amd64-only. Every version below is the one
+# Not included: standard Go (componentize-go) and the Experimental languages
+# (D, MoonBit, C#), whose tools are large or amd64-only. Every version below is the one
 # .github/workflows/ci.yml installs, checked by scripts/check-toolchain.py;
 # downloads are checked by SHA-256 for both architectures. Exceptions:
 # Node.js (CI takes the newest 22.x; this pins one), and clang 19 from

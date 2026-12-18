@@ -52,9 +52,9 @@ own machines.**
 - **Languages with WASI 0.2 component toolchains.** Actors implement
   WasmKeep's component interfaces; an app can be polyglot, its actors in
   different languages calling each other. SDK capabilities and runtime
-  tradeoffs vary. Rust, TypeScript, Python, C, Zig and Go (TinyGo)
-  have SDKs and pass the same
-  tests; standard Go, D and MoonBit are experimental, and a C# counter
+  tradeoffs vary. Rust, TypeScript, Python, C, Zig and Go (TinyGo and
+  standard Go) have SDKs and pass the same
+  tests; D and MoonBit are experimental, and a C# counter
   builds through componentize-dotnet; more are next ([languages](docs/languages.md)). An
   actor imports WasmKeep's own interfaces (`wasmkeep:actor`, for storage,
   alarms, calls and sockets) besides WASI, so it runs on a host that

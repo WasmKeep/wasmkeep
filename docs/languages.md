@@ -157,7 +157,7 @@ both TypeScript engines. New in `0.4.2`.
    [several at once](#several-outbound-requests-at-once)), and the batch
    helper for D and MoonBit: it ends three exceptions.
 2. **Go (TinyGo) bindings** on a maintained generator.
-3. **Numbers** from `bench/run.sh` for standard Go, D and MoonBit.
+3. **Numbers** from `bench/run.sh` for D and MoonBit.
 4. **A C# SDK** on the bindings the [spike](#c-spike) uses.
 
 **Recipes** through the C SDK, the way Zig does: Nim (which compiles to C)
