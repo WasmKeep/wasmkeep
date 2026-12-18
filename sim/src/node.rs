@@ -180,8 +180,11 @@ type Reader = (std::sync::Weak<Mutex<Shared>>, Arc<[String]>);
 /// for every runtime of the process, raises the process's newest reads,
 /// and leaves each read in the inbox of every runtime watching that peer,
 /// whose own fence watch judges it ([`SharedReads`]). A runtime that stops
-/// leaves the rounds; they go on for the others. Spawn [`Self::run`] once
-/// per process.
+/// leaves the rounds; they go on for the others. Should the rounds end
+/// (their task aborted, as a panic would), each runtime finds them quiet
+/// past its period and reads its peers itself
+/// ([`SharedReads::rounds_stalled`]). Spawn [`Self::run`] once per
+/// process.
 #[derive(Debug)]
 pub struct ProcessReads<B, C> {
     rounds: SharedReads<Reader>,
@@ -190,6 +193,8 @@ pub struct ProcessReads<B, C> {
     clock: C,
     config: LeaseConfig,
     period_ms: u64,
+    /// When a round was last issued or landed.
+    active_ms: Mutex<Option<u64>>,
 }
 
 impl<B: Bucket, C: Clock + Copy> ProcessReads<B, C> {
@@ -213,7 +218,17 @@ impl<B: Bucket, C: Clock + Copy> ProcessReads<B, C> {
             clock,
             config,
             period_ms,
+            active_ms: Mutex::new(None),
         })
+    }
+
+    /// How long the rounds have been quiet at `now_ms` (no round issued or
+    /// landed), if one ever was.
+    fn quiet_ms(&self, now_ms: u64) -> Option<u64> {
+        self.active_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map(|at| now_ms.saturating_sub(at))
     }
 
     /// The process's table of newest lease reads.
@@ -241,13 +256,25 @@ impl<B: Bucket, C: Clock + Copy> ProcessReads<B, C> {
                 }
                 Next::Ended => return,
             };
+            *self
+                .active_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started);
             for id in &round.ids {
                 let key = format!("{NODES_PREFIX}{id}");
-                let Ok(read) = self.bucket.get(&key).await else {
+                let read = self.bucket.get(&key).await;
+                let now = self.clock.now_ms();
+                // Read one after another here, where the server's round
+                // reads all at once within one attempt: each read that
+                // ends shows the rounds going.
+                *self
+                    .active_ms
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+                let Ok(read) = read else {
                     // No answer: each runtime keeps what it last had.
                     continue;
                 };
-                let now = self.clock.now_ms();
                 let seen = read.and_then(|(body, _)| NodeLeaseObject::decode(&body));
                 match &seen {
                     Some(o) => self.reads.observe_at(id, o, Some(now), &self.config),
@@ -262,6 +289,10 @@ impl<B: Bucket, C: Clock + Copy> ProcessReads<B, C> {
                 }
             }
             let now = self.clock.now_ms();
+            *self
+                .active_ms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
             for (shared, _) in &round.runtimes {
                 if let Some(s) = shared.upgrade() {
                     lock(&s).round_at = Some(now);
@@ -272,6 +303,10 @@ impl<B: Bucket, C: Clock + Copy> ProcessReads<B, C> {
         }
     }
 }
+
+/// A runtime's place in its process's reads: the reader, its token, and
+/// when it joined (ms).
+type InProcess<B, C> = (Arc<ProcessReads<B, C>>, u64, u64);
 
 /// The nodes' lease objects' prefix in [`ProcessReads`]'s bucket.
 const NODES_PREFIX: &str = "nodes/";
@@ -341,7 +376,8 @@ pub struct LeaseTask<B, C> {
     shared: Arc<Mutex<Shared>>,
     /// Its place in its process's reads, if it joined them
     /// ([`LeaseNode::try_start_in`]): its peers are read there.
-    in_process: Option<(Arc<ProcessReads<B, C>>, u64)>,
+    /// The process's reads joined: its token, and when it joined.
+    in_process: Option<InProcess<B, C>>,
 }
 
 /// The buckets a node uses, one client each: its lease's, the lease
@@ -515,7 +551,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
                 cfg.ttl_ms() / 3,
                 (Arc::downgrade(&shared), setup.peers.clone().into()),
             );
-            (Arc::clone(p), token)
+            (Arc::clone(p), token, clock.now_ms())
         });
         let task = LeaseTask {
             in_process,
@@ -1005,7 +1041,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
 
     /// Leaves the process's reads, if it joined them.
     fn leave_process(&mut self) {
-        if let Some((p, token)) = self.in_process.take() {
+        if let Some((p, token, _)) = self.in_process.take() {
             p.rounds.leave(token);
         }
     }
@@ -1032,12 +1068,23 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
         // Joined to its process's reads: what the process's reader read for
         // it since (which raised the process's newest reads already), each
         // judged by this node's own watch.
-        if self.in_process.is_some() {
+        if let Some((p, _, joined_ms)) = &self.in_process {
+            let (p, joined_ms) = (Arc::clone(p), *joined_ms);
             let reads = std::mem::take(&mut lock(&self.shared).inbox);
             for (peer, seen, seen_at) in reads {
                 self.judge(env, &peer, seen, seen_at).await;
             }
-            return;
+            // Quiet rounds (their task ended): read the peers alone, as
+            // before joining.
+            let period_ms = cfg.ttl_ms() / 3;
+            let now = self.clock.now_ms();
+            let since_joined = now.saturating_sub(joined_ms);
+            let quiet = p
+                .quiet_ms(now)
+                .map_or(since_joined, |q| q.min(since_joined));
+            if !p.rounds.rounds_stalled(Some(quiet), period_ms) {
+                return;
+            }
         }
         for peer in self.setup.peers.clone() {
             let key = format!("{}{peer}", self.setup.nodes_prefix);

@@ -16,7 +16,9 @@
 //!
 //! - **the first runtime stops** (the one that joined the process's reads
 //!   first, never started again): its sibling's peers are still read every
-//!   round.
+//!   round;
+//! - **the process's reader ends** (its task aborted, as a panic would):
+//!   each runtime finds the rounds quiet and reads its peers itself.
 //!
 //! Each process reads its peers' lease objects once a round for both of
 //! its runtimes (ADR 0020, amendment of 2026-12-18: [`ProcessReads`]),
@@ -25,8 +27,10 @@
 //! node ids, and no running runtime goes longer than [`ROUND_GAP_MS`]
 //! without a round of peer reads (as long as when each read alone). One
 //! more test counts the process's reads of `nodes/`: once a round per
-//! node, against twice for runtimes reading apart; and the broken reader,
-//! which ends with the runtime that joined first, is caught.
+//! node, against twice for runtimes reading apart. Two broken variants are
+//! caught: a reader that ends with the runtime that joined first, and
+//! runtimes that never read alone once the reader ended
+//! ([`READER_ENDED_GAP_MS`]).
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --test madsim_shared_process --target-dir target/madsim`
 
@@ -73,6 +77,10 @@ const PERIOD_MS: u64 = 333;
 /// The longest a running runtime may go without a round of peer reads:
 /// a period and most of a read attempt, as when each runtime read alone.
 const ROUND_GAP_MS: u64 = 600;
+/// The same once the process's reader ended: what a runtime reading
+/// alone may go, plus the period and a quarter the rounds must be quiet
+/// before it reads alone.
+const READER_ENDED_GAP_MS: u64 = ROUND_GAP_MS + PERIOD_MS + PERIOD_MS / 4;
 
 fn record_key(node: usize, tail: &str) -> String {
     StateRoot::new("", "acme", APPS[node]).key(Family::Owners, tail)
@@ -260,12 +268,18 @@ fn attempt() -> Duration {
 }
 
 /// A process's reads of its peers in `mode`: its reader, spawned on the
-/// current simulated process (none apart), and its count of reads of
-/// `nodes/`.
-async fn process_reads(start: Instant, mode: Mode) -> (Option<Reads>, Arc<AtomicU64>) {
+/// current simulated process (none apart), its count of reads of
+/// `nodes/`, and the reader's task.
+async fn process_reads(
+    start: Instant,
+    mode: Mode,
+) -> (
+    (Option<Reads>, Arc<AtomicU64>),
+    Option<madsim::task::JoinHandle<()>>,
+) {
     let gets = Arc::new(AtomicU64::new(0));
     let Mode::Shared(fault) = mode else {
-        return (None, gets);
+        return ((None, gets), None);
     };
     let reads = ProcessReads::new(
         Counted::connect(attempt(), Some(&gets)).await,
@@ -274,8 +288,8 @@ async fn process_reads(start: Instant, mode: Mode) -> (Option<Reads>, Arc<Atomic
         PERIOD_MS,
         fault,
     );
-    madsim::task::spawn_local(Arc::clone(&reads).run(SimEnv(start)));
-    (Some(reads), gets)
+    let task = madsim::task::spawn_local(Arc::clone(&reads).run(SimEnv(start)));
+    ((Some(reads), gets), Some(task))
 }
 
 /// Aborts its task when dropped: a runtime stopped takes its lease task
@@ -345,6 +359,7 @@ enum Scenario {
     ProcessDies,
     OneRuntimeStops,
     FirstRuntimeStops,
+    ReaderEnds,
 }
 
 struct Outcome {
@@ -354,6 +369,9 @@ struct Outcome {
     /// Process P's reads of `nodes/` from 1 s in until `stopped_at`, both
     /// its runtimes running, and over how long.
     p_gets: (u64, u64),
+    /// The longest a running runtime may go without a round of peer reads
+    /// in this scenario.
+    gap_bound: u64,
 }
 
 fn simulate(seed: u64, scenario: Scenario) -> Outcome {
@@ -396,7 +414,7 @@ fn simulate_in(seed: u64, scenario: Scenario, mode: Mode) -> Outcome {
                     let world = Arc::clone(&world);
                     let p_gets = Arc::clone(&p_gets);
                     async move {
-                        let reads = process_reads(world.start, mode).await;
+                        let (reads, reader) = process_reads(world.start, mode).await;
                         *p_gets.lock().unwrap() = Some(Arc::clone(&reads.1));
                         let shop = madsim::task::spawn_local(runtime(
                             Arc::clone(&world),
@@ -410,6 +428,14 @@ fn simulate_in(seed: u64, scenario: Scenario, mode: Mode) -> Outcome {
                             0,
                             reads.clone(),
                         ));
+                        if scenario == Scenario::ReaderEnds {
+                            sleep(Duration::from_millis(stop_ms)).await;
+                            if let Some(reader) = reader {
+                                reader.abort();
+                            }
+                            let _ = (shop.await, blog.await);
+                            return;
+                        }
                         if scenario == Scenario::FirstRuntimeStops {
                             sleep(Duration::from_millis(stop_ms)).await;
                             // The runtime that joined the reads first, alone,
@@ -438,7 +464,7 @@ fn simulate_in(seed: u64, scenario: Scenario, mode: Mode) -> Outcome {
             move || {
                 let world = Arc::clone(&world);
                 async move {
-                    let reads = process_reads(world.start, mode).await;
+                    let (reads, _reader) = process_reads(world.start, mode).await;
                     let shop =
                         madsim::task::spawn_local(runtime(Arc::clone(&world), 2, 0, reads.clone()));
                     let blog = madsim::task::spawn_local(runtime(Arc::clone(&world), 3, 0, reads));
@@ -485,6 +511,11 @@ fn simulate_in(seed: u64, scenario: Scenario, mode: Mode) -> Outcome {
             st,
             stopped_at,
             p_gets,
+            gap_bound: if scenario == Scenario::ReaderEnds {
+                READER_ENDED_GAP_MS
+            } else {
+                ROUND_GAP_MS
+            },
         }
     })
 }
@@ -503,7 +534,7 @@ fn first_by(o: &Outcome, node: usize, start: u32, key: &str) -> Option<u64> {
 fn common_checks(seed: u64, o: &Outcome) {
     for (runtime, gap) in &o.st.round_gaps {
         assert!(
-            *gap <= ROUND_GAP_MS,
+            *gap <= o.gap_bound,
             "seed {seed}: {} (start {}) went {gap} ms without a round of peer reads",
             NAMES[runtime.0],
             runtime.1
@@ -655,6 +686,56 @@ fn a_reader_that_ends_with_its_first_runtime_is_caught() {
             .is_some_and(|g| *g > ROUND_GAP_MS)
     });
     assert!(caught.is_some(), "the broken reader was never caught");
+}
+
+/// The process's reader ending (a panic in it) leaves each runtime to
+/// read its peers itself: none goes longer than [`READER_ENDED_GAP_MS`]
+/// without them, and both keep their actors at their first generation
+/// (nothing fails over a process that still renews).
+#[test]
+fn the_process_reader_ending_leaves_each_runtime_reading_alone() {
+    let mut longest = 0;
+    for seed in 0..seeds() {
+        let o = simulate(seed, Scenario::ReaderEnds);
+        common_checks(seed, &o);
+        for node in [0, 1] {
+            assert!(
+                o.st.round_gaps.contains_key(&(node, 0)),
+                "seed {seed}: {} never saw a round",
+                NAMES[node]
+            );
+            longest = longest.max(o.st.round_gaps[&(node, 0)]);
+        }
+        // Both runtimes of P keep their actors: nothing failed over.
+        for node in [0, 1] {
+            for tail in TAILS {
+                let key = record_key(node, tail);
+                let gens: Vec<u64> =
+                    o.st.acquired
+                        .iter()
+                        .filter(|(_, _, k, _)| *k == key)
+                        .map(|(_, _, _, g)| *g)
+                        .collect();
+                assert_eq!(gens.len(), 1, "seed {seed}: {key} {gens:?}");
+            }
+        }
+    }
+    eprintln!("longest gap of P's runtimes once the reader ended: {longest} ms");
+}
+
+/// The broken variant whose runtimes never read alone: once the process's
+/// reader ended, they go without peer reads, and the check catches it.
+#[test]
+fn runtimes_that_never_read_alone_once_the_reader_ended_are_caught() {
+    let caught = (0..seeds().min(20)).find(|&seed| {
+        let o = simulate_in(
+            seed,
+            Scenario::ReaderEnds,
+            Mode::Shared(ReaderFault::NoFallback),
+        );
+        o.st.round_gaps.values().any(|g| *g > READER_ENDED_GAP_MS)
+    });
+    assert!(caught.is_some(), "the broken variant was never caught");
 }
 
 #[test]
