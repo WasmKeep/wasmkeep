@@ -101,8 +101,8 @@ interface's.
 
 ## Outside a component
 
-The host's functions (`storage`, `alarms`, `actors`, `sockets`, `env`, and
-`exports()`) exist only inside a built component, running on a WasmKeep
+The host's functions (`storage`, `alarms`, `actors`, `sockets`, `env`,
+`http`, and `exports()`) exist only inside a built component, running on a WasmKeep
 node. Under plain CPython the package imports, so an editor resolves it and
 the build command runs, but calling one of them raises `RuntimeError`: an
 actor is tried by building it and serving it (`wasmkeep serve` runs on a
@@ -122,6 +122,7 @@ plain values.
 | `actors.self_address()` | This actor's `ActorAddress` (`tenant`, `class_name`, `name`) |
 | `actors.call("class/name", method=, path=, headers=, body=)` | Calls another actor; returns a `CallResponse` (`status`, `headers`, `body`, `text()`, `json()`) |
 | `sockets.send(conn, data)`, `broadcast(data, except_conn=)`, `close(conn, code, reason)`, `connections()` | The actor's WebSockets (str is text, bytes binary) |
+| `http.fetch(url, method=, headers=, body=, timeout_ms=, limit=)`, `http.fetch_all(requests)` | Outbound HTTP, one request or several at once ([below](#outbound-http)) |
 | `Response(body, status, headers)`, `json(value, status)` | Full responses; a handler may also return str, bytes, a dict or a list |
 | `Headers`, `req.fields`, `CallResponse.fields` | Ordered header pairs, names compared without case: `get(name)` is the first value, `get_all(name)` every value in order, `append`, `set` (replaces all), `delete`. `req.header_list` and `CallResponse.header_list` are the raw pairs; a `Response` may take `header_list=[("set-cookie", "a=1"), ("set-cookie", "b=2")]`, and `actors.call` takes `headers=` as a dict (list values repeat), pairs or `Headers`. `Set-Cookie` is never joined |
 
@@ -134,17 +135,66 @@ the event (an alarm is retried).
 One instance of your class handles events until the actor hibernates; keep
 anything that must survive in `storage`, not on `self`.
 
-## Several outbound requests at once
+## Outbound HTTP
 
-The Python SDK has no outbound HTTP helper yet, for one request or
-several. componentize-py's own bindings for `wasi:http` are in the
-component, and they can keep several requests open together: start each
-with `wit_world.imports.outgoing_handler.handle`, then wait on their
-futures' pollables at once with `wit_world.imports.poll.poll`, keeping
-each future's result the first time `get()` returns one (a second `get()`
-fails). Tried by hand, outside the shared tests; the Rust, TypeScript and
-Go SDKs have helpers for it (`http::fetch_all`, `http.fetchAll`,
-`FetchAll`).
+`http.fetch` sends one request and waits for its response; `http.fetch_all`
+sends several at once and waits for all of them. Both behave as the Rust,
+TypeScript and Go SDKs' helpers do (`http::fetch` and `http::fetch_all`,
+`http.fetch` and `http.fetchAll`, `Fetch` and `FetchAll`), and pass the same
+shared tests.
+
+```python
+from wasmkeep import Actor, http
+
+
+class Prices(Actor):
+    def fetch(self, req):
+        r = http.fetch("https://api.example.com/price", timeout_ms=2000)
+        if r.status != 200:
+            return {"error": r.status}
+        return {"price": r.json()["price"]}
+```
+
+| | |
+| --- | --- |
+| `url` | `http://` or `https://` |
+| `method` | `GET` unless given |
+| `headers` | A dict (a list value sends one header per value), pairs in order, or a `Headers` |
+| `body` | bytes, or a str sent as UTF-8; sent with its `content-length` |
+| `timeout_ms` | Bounds connecting, the first byte of the response and each gap between bytes; 10 s unless given |
+| `limit` | Bytes of the response body kept (the rest is dropped unread, and that is not an error); 16 MiB unless given |
+
+The response, a `Fetched`, has `status`, `headers` (by name, the last value
+of a repeated one), `header_list` (every header in the order received),
+`fields` (a `Headers`), `body`, `text()` and `json()`. A status is never an
+error, 404 and 500 included. `http.FetchError` is raised when there is no
+response (refused, timed out, an unsupported scheme, the host's egress
+rules) and when the body breaks before its end (a reset, a close short of
+its `Content-Length`, a timeout between bytes): its message then says
+`incomplete body`, and the bytes that came are not returned as an answer.
+
+```python
+batch = http.fetch_all([
+    http.FetchRequest("https://a.example/x"),
+    http.FetchRequest("https://b.example/y", method="POST", body=b"..."),
+])
+for result in batch:          # one per request, in order
+    if result.ok:
+        print(result.response.status)
+    else:
+        print(result.error)   # a FetchError; the others still answered
+```
+
+The batch's requests are open together, their responses and bodies read as
+they come, so it takes about as long as its slowest request rather than the
+sum. The host lets an actor have 16 requests open at once: past 16, the rest
+start as earlier ones finish. A handler is synchronous, so `fetch_all` is
+the way to overlap requests; threads would not help.
+
+The actor's event waits meanwhile (other events to it queue); waiting does
+not count against its CPU budget, but does against the event's wall-clock
+limit (30 s by default). The host's egress rules apply: public addresses
+only unless the operator allows more, and not the ports browsers block.
 
 ## Key-value and queues
 

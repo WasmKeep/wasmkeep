@@ -97,6 +97,7 @@ __all__ = [
     "alarms",
     "directory",
     "env",
+    "http",
     "json",
     "kv",
     "queue",
@@ -577,5 +578,6 @@ class Actor:
 
 # The kv, queue and workflow clients (ADR 0015, ADR 0019) and the pattern
 # callers (directory, aggregate, shard; ADR 0047, ADR 0049) use `actors`,
-# `CallError` and `Response` above, so they are imported last.
-from . import aggregate, directory, kv, queue, shard, workflow  # noqa: E402
+# `CallError` and `Response` above, so they are imported last; outbound
+# HTTP (`http.fetch`, `http.fetch_all`) uses `_Outside` outside a component.
+from . import aggregate, directory, http, kv, queue, shard, workflow  # noqa: E402

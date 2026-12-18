@@ -179,7 +179,7 @@ Rules:
 | TypeScript / JavaScript on QuickJS (default) | T | **Supported** (embedded runtime) | Upstream (componentize-qjs 0.6 has an async runtime; WasmKeep pins 0.5, built sync) | Maintained tool, core list complete, numbers; few Web APIs |
 | TypeScript / JavaScript on StarlingMonkey | T | **Supported** (embedded runtime) | In progress | Maintained tool, core list complete, numbers; the largest JavaScript component |
 | Go (TinyGo) | N | **Supported** | None | Native target and full core list. Bindings by `wit-bindgen go` (the generator standard Go uses), on a patched copy of their runtime support that the SDK carries, since upstream's does not build with TinyGo. Garbage-collector pauses show in the tail CPU numbers |
-| Python | T | **Supported, by exception until 0.18** (criterion 4; embedded runtime) | Upstream (componentize-py 0.26) | No outbound HTTP in the SDK yet. Ends by: `fetch` and the batch helper. The largest component |
+| Python | T | **Supported** (embedded runtime) | Upstream (componentize-py 0.26) | Maintained tool, core list complete (outbound HTTP: `http.fetch` and `http.fetch_all`), numbers. The largest component |
 | C / C++ | N | **Supported, by exception until 0.18** (criterion 4) | Limited (wasi-sdk has a `wasm32-wasip3` target; C async bindings in progress) | No outbound HTTP in the SDK yet. Ends by: `fetch` and the batch helper. Built with wasi-sdk's `wasm32-wasip2` target, with no adapter |
 | Zig | W | **Supported, by exception until 0.18** (criterion 4) | None (its bindings have no async) | No outbound HTTP in the SDK yet (it sits over the C SDK). Ends by: the same helpers |
 | Go (standard) | T | **Supported, by exception until 2027-03-10** (criterion 5; embedded runtime) | Limited (componentize-go builds async worlds only with a patched Go, for `runtime.wasiOnIdle`, golang/go#76775, not in a Go release; the 0.2 world builds with a released Go) | Maintained tool, core list complete (alarms included, on both Go paths), numbers, tools pinned by digest. Its chat room and jobs app entered nightly CI on 2026-12-10, so the 90 days of green nightly end on 2027-03-10; ends by: that window passing green; otherwise Experimental. Its component carries Go's runtime: 2.75 MB and 1.89 MB per resident actor, against 116 KB and 368 KB on TinyGo (its earlier bindings) in the same run |
@@ -206,6 +206,7 @@ No language is Partial / community today.
 | 2026-12-18 | Go (TinyGo) | Supported (exception ended) | The SDK moved to `wit-bindgen go`, maintained upstream, and carries the patched runtime support it needs on TinyGo (criterion 2 met) |
 | 2026-12-18 | C / C++ | Build class W to N; tier unchanged | The SDK links with wasi-sdk's `wasm32-wasip2` target, so the toolchain writes the component and no adapter is involved |
 | 2026-12-18 | Go (standard) | Supported by owner exception: 90-day nightly window ends 2027-03-10 | Every other criterion holds: numbers measured, tools pinned by digest, alarms in the shared tests (criterion 5 excepted) |
+| 2026-12-18 | Python | Supported (exception ended) | Outbound HTTP in the SDK, `fetch` and the batch helper (criterion 4 met) |
 
 ## 12. Review of this policy
 

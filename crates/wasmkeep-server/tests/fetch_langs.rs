@@ -3,12 +3,13 @@
 //! (tests/guests/test-actor), the Go SDK's `Fetch` (tests/guests/go-fetch,
 //! built by its `build.sh`) and the TypeScript SDK's `http.fetch`
 //! (tests/guests/ts-fetch, `npm run build` and `npm run
-//! build:starlingmonkey` there), the D SDK's `fetchUrl` and the MoonBit
-//! SDK's `fetch_url` (tests/guests/d-fetch and moonbit-fetch, each built by
-//! its `build.sh`), against a local server, must give the same answers.
-//! Each SDK's batch helper
-//! (`http::fetch_all`, `FetchAll`, `http.fetchAll` on both engines) gives
-//! those answers too, in order, and keeps its
+//! build:starlingmonkey` there), the Python SDK's `http.fetch`
+//! (tests/guests/py-fetch, built by its `build.sh`), the D SDK's `fetchUrl`
+//! and the MoonBit SDK's `fetch_url` (tests/guests/d-fetch and
+//! moonbit-fetch, each built by its `build.sh`), against a local server,
+//! must give the same answers. Each SDK's batch helper
+//! (`http::fetch_all`, `FetchAll`, `http.fetchAll` on both engines,
+//! `http.fetch_all`) gives those answers too, in order, and keeps its
 //! requests open at once: the server sees them in flight together.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
@@ -33,6 +34,10 @@ fn rust_guest() -> Vec<u8> {
 
 fn go_guest() -> Option<Vec<u8>> {
     prebuilt("go-fetch", "go_fetch.wasm")
+}
+
+fn python_guest() -> Option<Vec<u8>> {
+    prebuilt("py-fetch", "py_fetch.wasm")
 }
 
 /// Requests the [`server`] has open (from the end of the request head to
@@ -916,5 +921,60 @@ async fn moonbit() {
         check("moonbit", &moonbit);
         let rust = answers(&rust_guest()).await;
         assert_eq!(moonbit[..3], rust[..3]);
+    }
+}
+
+/// A response whose body stalls after its first bytes: the guest's 5 s
+/// timeout between bytes ends it as an incomplete body, an error, and the
+/// event still answers.
+async fn stalled_body(lang: &str, wasm: &[u8]) {
+    let (stalling, served, _) = stalling_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let local = EgressPolicy::allowing(vec!["127.0.0.1".parse().unwrap()]);
+    let addr = start(dir.path(), wasm, local).await;
+    let started = Instant::now();
+    let got = fetch_from_guest(addr, &format!("http://{stalling}/stall"), 0).await;
+    let took = started.elapsed();
+    assert_eq!(served.load(Ordering::SeqCst), 1, "{lang}");
+    assert!(
+        got.starts_with("error: ") && got.contains(": incomplete body:"),
+        "{lang}: a stalled body is an error, got {got:?}"
+    );
+    assert!(
+        took >= Duration::from_secs(4) && took < Duration::from_secs(15),
+        "{lang}: ended by the 5 s timeout, took {took:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rust_timeout() {
+    stalled_body("rust", &rust_guest()).await;
+}
+
+/// The Python SDK's `http.fetch` (tests/guests/py-fetch, built by its
+/// `build.sh`): the same answers as Rust's.
+#[tokio::test(flavor = "multi_thread")]
+async fn python() {
+    if let Some(wasm) = python_guest() {
+        let python = answers(&wasm).await;
+        check("python", &python);
+        let rust = answers(&rust_guest()).await;
+        assert_eq!(python[..3], rust[..3]);
+    }
+}
+
+/// The Python SDK's `http.fetch_all`.
+#[tokio::test(flavor = "multi_thread")]
+async fn python_batches() {
+    if let Some(wasm) = python_guest() {
+        check_batches("python", &wasm).await;
+    }
+}
+
+/// The Python SDK's timeout: a stalled body ends as Rust's does.
+#[tokio::test(flavor = "multi_thread")]
+async fn python_timeout() {
+    if let Some(wasm) = python_guest() {
+        stalled_body("python", &wasm).await;
     }
 }
