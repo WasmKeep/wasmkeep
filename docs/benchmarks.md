@@ -1242,7 +1242,9 @@ Startup probes and deploy uploads are outside the windows.
 The [raw counts](../bench/results/2026-11-20-3b94b1c-idle-bucket-requests-loopback-3nodes-2min.csv)
 contain `wire` and `metric` rows separately: do not add these two views.
 The harness fails on an unknown GET key or a source more than 10% away
-from its modeled rate. Reproduce after building the CLI and counter:
+from its modeled rate; a read once a minute (file usage), which a
+two-minute window catches once to three times by where it starts, fails
+when a key is more than one read away from its share. Reproduce after building the CLI and counter:
 
 ```sh
 # Separate terminal; the existing S3 test fixture, no new project dependency:
