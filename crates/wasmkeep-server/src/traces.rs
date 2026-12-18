@@ -595,7 +595,7 @@ pub(crate) fn bucket(operation: &'static str, key: &str) -> Span {
     let mut span = Span::new(TRACING.get(), "bucket", parent);
     span.attribute("operation", operation);
     // An allowlist, never a raw key or a user-controlled label.
-    span.attribute("family", key_family(key));
+    span.attribute("family", crate::counted_store::key_family(key));
     span
 }
 
@@ -655,47 +655,9 @@ pub(crate) fn bucket_delete(started: std::time::Instant, key: &str) -> Span {
         now.checked_sub(started.elapsed()).unwrap_or(now),
     );
     span.attribute("operation", "delete");
-    span.attribute("family", key_family(key));
+    span.attribute("family", crate::counted_store::key_family(key));
     span
 }
-/// What a key holds, read at the place the layout puts it: the first
-/// segment that is one of the bucket's roots (only the operator's prefix
-/// comes before it), then the folder at its fixed depth. A tenant, app,
-/// class or actor named like a family is never read as one.
-fn key_family(key: &str) -> &'static str {
-    let mut parts = key.split('/').skip_while(|p| !ROOTS.contains(p));
-    match parts.next() {
-        Some("nodes") => "nodes",
-        Some("formats") => "formats",
-        // `apps/<tenant>/<app>/...`: a deploy, or its static assets.
-        Some("apps") => match parts.nth(2) {
-            Some("_assets") => "assets",
-            _ => "apps",
-        },
-        // `state/<tenant>/<app>/<folder>/...`
-        Some("state") => match parts.nth(2) {
-            // `actors/<class>/<name>/{wal,snapshot}/...`
-            Some("actors") => match parts.nth(2) {
-                Some("wal") => "wal",
-                Some("snapshot") => "snapshot",
-                _ => "history",
-            },
-            Some("owners") => "owners",
-            Some("leases") => "leases",
-            Some("alarms") => "alarms",
-            Some("moves") => "moves",
-            Some("deletes") => "deletes",
-            Some("restores") => "restores",
-            // The ended index (ADR 0054).
-            Some("ended") => "ended",
-            Some("blobs" | "blob-usage") => "blobs",
-            _ => "other",
-        },
-        _ => "other",
-    }
-}
-const ROOTS: [&str; 4] = ["state", "apps", "nodes", "formats"];
-
 pub(crate) fn with_context<T>(context: Option<Trace>, f: impl FnOnce() -> T) -> T {
     match context {
         Some(c) => CURRENT.sync_scope(c, f),
@@ -1303,36 +1265,6 @@ mod tests {
             method_name(&http::Method::from_bytes(b"get").unwrap()),
             "other"
         );
-    }
-
-    #[test]
-    fn traces_key_family_is_read_at_its_place() {
-        for (key, family) in [
-            ("state/acme/shop/actors/cart/42/wal/0001.ltx", "wal"),
-            (
-                "pre/fix/state/acme/shop/actors/cart/42/snapshot/1.ltx",
-                "snapshot",
-            ),
-            ("state/acme/shop/actors/cart/42/head", "history"),
-            ("state/acme/shop/owners/cart/42", "owners"),
-            ("state/acme/shop/alarms/0001", "alarms"),
-            (
-                "state/acme/shop/ended/cart/42/00000000000000000007",
-                "ended",
-            ),
-            ("state/acme/shop/blobs/1/abc", "blobs"),
-            ("apps/acme/shop/_assets/content/abc", "assets"),
-            ("apps/acme/shop/current", "apps"),
-            ("nodes/a", "nodes"),
-            // Names an app chooses, where a family's name would be.
-            ("state/wal/owners/actors/snapshot/wal/head", "history"),
-            ("state/acme/shop/owners/wal/snapshot", "owners"),
-            ("apps/nodes/wal/current", "apps"),
-            ("elsewhere/wal/1", "other"),
-            ("", "other"),
-        ] {
-            assert_eq!(key_family(key), family, "{key}");
-        }
     }
 
     #[test]

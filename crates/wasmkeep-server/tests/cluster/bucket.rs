@@ -1026,13 +1026,15 @@ async fn readiness_follows_the_bucket_and_metrics_count_events() {
         );
     }
     // Every bucket request is counted, failures apart from the rest.
+    // Summed over every key family.
     let bucket = |operation: &str, status: &str| {
         let series = format!(
-            "wasmkeep_bucket_requests_total{{operation=\"{operation}\",status=\"{status}\"}} "
+            "wasmkeep_bucket_requests_total{{operation=\"{operation}\",status=\"{status}\",family=\""
         );
         page.lines()
-            .find_map(|l| l.strip_prefix(series.as_str()))
-            .map_or(0, |v| v.trim().parse::<u64>().unwrap())
+            .filter_map(|l| l.strip_prefix(series.as_str()))
+            .map(|rest| rest.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap())
+            .sum::<u64>()
     };
     assert!(bucket("put", "ok") >= 3, "segments and heartbeats\n{page}");
     assert!(

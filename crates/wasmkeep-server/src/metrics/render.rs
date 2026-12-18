@@ -581,7 +581,7 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
     family(
         &mut out,
         "wasmkeep_bucket_requests_total",
-        "Requests to the bucket, by operation and status.",
+        "Requests to the bucket, by operation, status and the family of the key.",
         &m.bucket_requests,
     );
     head(

@@ -303,9 +303,11 @@ fn series_with_a_class_label_carry_the_tenant_and_app() {
         "ok",
         Duration::from_millis(3),
     );
-    inc(&METRICS
-        .bucket_requests
-        .get(&[("operation", "get"), ("status", "ok")]));
+    inc(&METRICS.bucket_requests.get(&[
+        ("operation", "get"),
+        ("status", "ok"),
+        ("family", "nodes"),
+    ]));
     let page = render_for(Gauges::default(), &shop());
     for line in [
         "wasmkeep_events_total{tenant=\"acme\",app=\"shop\",class=\"c\",kind=\"request\",outcome=\"ok\"} 1\n",
@@ -347,7 +349,7 @@ fn series_with_a_class_label_carry_the_tenant_and_app() {
         }
     }
     for line in [
-        "\nwasmkeep_bucket_requests_total{operation=\"get\",status=\"ok\"} 1\n",
+        "\nwasmkeep_bucket_requests_total{operation=\"get\",status=\"ok\",family=\"nodes\"} 1\n",
         "\nwasmkeep_admission_refused_total{reason=\"access\"} 0\n",
         "\nwasmkeep_actors_resident 0\n",
         "\nwasmkeep_websockets_open 0\n",
@@ -534,9 +536,11 @@ fn bounded_families_are_on_the_page_at_zero_from_the_start() {
     }
     for operation in BUCKET_OPERATIONS {
         for status in BUCKET_STATUSES {
-            expected.push(format!(
-                "wasmkeep_bucket_requests_total{{operation=\"{operation}\",status=\"{status}\"}} 0"
-            ));
+            for family in crate::counted_store::FAMILIES {
+                expected.push(format!(
+                    "wasmkeep_bucket_requests_total{{operation=\"{operation}\",status=\"{status}\",family=\"{family}\"}} 0"
+                ));
+            }
         }
     }
     for (name, label, values) in [
