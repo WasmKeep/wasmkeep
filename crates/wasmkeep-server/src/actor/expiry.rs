@@ -51,8 +51,11 @@
 //! deleted records keep their old idle origin, so they sort first. Visits
 //! that find an actor deleted therefore have a cap of their own
 //! ([`Budget`], 1,000 a pass) and do not consume the 1,000 expiries
-//! (#521): the pass takes its candidates in rounds, as many as both caps
-//! still allow, until a cap is spent or no candidate is left. Each pass
+//! (#521), and so do visits that keep an actor for an alarm in its
+//! database (#702): the pass takes its candidates in rounds, as many as
+//! every cap still allows, until a cap is spent or no candidate is left.
+//! The memory holds 100,000 records; past that the one noted longest ago
+//! is forgotten, one at a time (#702). Each pass
 //! also sets the gauge `wasmkeep_expiry_due`, the records past their limit
 //! in the windows it listed (#479).
 
@@ -95,22 +98,92 @@ enum Mark {
 /// Ownership records of actors this node's idle expiry deleted or found
 /// deleted (#471), by record key: in memory, so after a restart each is
 /// found deleted once more, at the cost of an acquisition and a restore.
+/// At [`DELETED_MAX`] the record noted longest ago is forgotten, one at a
+/// time (#702): forgetting one only costs its next visit, which judges
+/// the actor again.
 #[derive(Debug, Default)]
 pub(crate) struct DeletedRecords {
-    marks: std::sync::Mutex<HashMap<String, Mark>>,
+    marks: std::sync::Mutex<Memory>,
+}
+
+/// The records [`DeletedRecords`] remembers, and the order they were
+/// noted in.
+#[derive(Debug, Default)]
+struct Memory {
+    /// By record key: when it was noted (an increasing count), and what.
+    by_key: HashMap<String, (u64, Mark)>,
+    /// Keys in the order they were noted, each with its count; one whose
+    /// key was forgotten or noted again since is stale.
+    order: std::collections::VecDeque<(String, u64)>,
+    /// The next count.
+    next: u64,
+}
+
+impl Memory {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    fn get(&self, key: &str) -> Option<&Mark> {
+        self.by_key.get(key).map(|(_, mark)| mark)
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &str) -> bool {
+        self.by_key.contains_key(key)
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.by_key.remove(key);
+    }
+
+    /// Notes `key` as `mark`, now: at the cap, the record noted longest
+    /// ago goes first.
+    fn note(&mut self, key: String, mark: Mark) {
+        if !self.by_key.contains_key(&key) {
+            while self.by_key.len() >= DELETED_MAX {
+                let Some((old, at)) = self.order.pop_front() else {
+                    break;
+                };
+                if self.by_key.get(&old).is_some_and(|(noted, _)| *noted == at) {
+                    self.by_key.remove(&old);
+                }
+            }
+        }
+        let at = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.order.push_back((key.clone(), at));
+        self.by_key.insert(key, (at, mark));
+        // Stale order entries are dropped once they outnumber the records.
+        if self.order.len() > DELETED_MAX.saturating_mul(2) {
+            let by_key = &self.by_key;
+            self.order
+                .retain(|(k, at)| by_key.get(k).is_some_and(|(noted, _)| noted == at));
+        }
+    }
+
+    /// Replaces the mark of a remembered `key`, keeping when it was noted.
+    fn replace(&mut self, key: &str, mark: Mark) {
+        if let Some(entry) = self.by_key.get_mut(key) {
+            entry.1 = mark;
+        }
+    }
 }
 
 impl DeletedRecords {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Mark>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Memory> {
         self.marks.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn expect(&self, key: String, generation: u64) {
-        let mut marks = self.lock();
-        if marks.len() >= DELETED_MAX && !marks.contains_key(&key) {
-            marks.clear();
-        }
-        marks.insert(key, Mark::Expect { generation });
+        self.lock().note(key, Mark::Expect { generation });
+    }
+
+    /// Whether `key` is remembered (tests).
+    #[cfg(test)]
+    fn knows(&self, key: &str) -> bool {
+        self.lock().contains_key(key)
     }
 
     /// Whether `listed` (a listing's `ETag`) is the version a release of
@@ -150,8 +223,8 @@ impl DeletedRecords {
             };
         match written {
             Some(version) if still => {
-                marks.insert(
-                    hold.key.clone(),
+                marks.replace(
+                    &hold.key,
                     Mark::Released {
                         version: version.0.clone(),
                         generation: hold.generation,
@@ -549,8 +622,12 @@ async fn pass(
                 .expiry_candidates
                 .fetch_add(chosen.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let visits = chosen.len();
-            let found_deleted = visit(inner, cluster, class, chosen, skipped).await;
-            budget.spend(found_deleted, visits - found_deleted);
+            let (found_deleted, kept_alarm) = visit(inner, cluster, class, chosen, skipped).await;
+            budget.spend(
+                found_deleted,
+                kept_alarm,
+                visits - found_deleted - kept_alarm,
+            );
         }
         let cut = due.peek().is_some();
         if drawn {
@@ -594,14 +671,15 @@ async fn fresh_cursor(cluster: &Cluster, class: &str) -> Result<Option<String>, 
 
 /// One round of a pass: `chosen`'s expiries, [`PARALLEL`] at a time, each
 /// outcome counted. How many found the actor already deleted
-/// (`Kept("deleted")`), which spend their own cap (#521).
+/// (`Kept("deleted")`, or removed it), and how many kept it for an alarm
+/// (`Kept("alarm")`): each kind spends a cap of its own (#521, #702).
 async fn visit(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     class: &str,
     chosen: Vec<Listed>,
     skipped: &mut HashSet<(String, String, String)>,
-) -> usize {
+) -> (usize, usize) {
     let outcomes: Vec<(Listed, Expired)> =
         futures_util::StreamExt::collect(futures_util::StreamExt::buffer_unordered(
             futures_util::stream::iter(chosen.into_iter().map(|l| {
@@ -615,7 +693,7 @@ async fn visit(
             PARALLEL,
         ))
         .await;
-    let mut found_deleted = 0;
+    let (mut found_deleted, mut kept_alarm) = (0, 0);
     for (l, outcome) in outcomes {
         let reason = match &outcome {
             Expired::Done => continue,
@@ -632,6 +710,9 @@ async fn visit(
         if matches!(outcome, Expired::Kept("deleted")) {
             found_deleted += 1;
         }
+        if matches!(outcome, Expired::Kept("alarm")) {
+            kept_alarm += 1;
+        }
         if matches!(
             outcome,
             Expired::Changed | Expired::Kept("active" | "socket")
@@ -639,7 +720,7 @@ async fn visit(
             skipped.insert((class.to_owned(), l.name, l.version));
         }
     }
-    found_deleted
+    (found_deleted, kept_alarm)
 }
 
 /// One candidate: its job in the actor's mailbox, unless the actor is in
@@ -694,4 +775,48 @@ async fn expire_one(
         inner.mailboxes.hibernate(&address);
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DELETED_MAX, DeletedRecords};
+
+    /// #702, item 7: at the cap, one record is forgotten (the oldest
+    /// noted), not every one. Before, the whole memory was cleared, so
+    /// every record remembered (an alarmed actor's, a deleted one's) was
+    /// visited again, spending a pass's budget.
+    #[test]
+    fn at_the_cap_one_record_is_forgotten_not_all() {
+        let records = DeletedRecords::default();
+        for i in 0..=DELETED_MAX {
+            records.expect(format!("k{i}"), 1);
+        }
+        assert_eq!(records.lock().len(), DELETED_MAX);
+        assert!(!records.knows("k0"), "the oldest was kept");
+        assert!(
+            records.knows("k1"),
+            "a record other than the oldest was forgotten"
+        );
+        assert!(records.knows(&format!("k{DELETED_MAX}")));
+        // Noted again, a record does not grow the memory.
+        for _ in 0..10 {
+            records.expect(format!("k{DELETED_MAX}"), 2);
+        }
+        assert_eq!(records.lock().len(), DELETED_MAX);
+        assert!(records.knows("k1"));
+        // A new record evicts the oldest still noted (`k1`), past the
+        // stale order entries the record noted again left.
+        records.expect("new".to_owned(), 1);
+        assert!(!records.knows("k1"));
+        assert!(records.knows("k2"));
+        assert!(records.knows(&format!("k{DELETED_MAX}")));
+        assert!(records.knows("new"));
+        assert_eq!(records.lock().len(), DELETED_MAX);
+        // Noted again and again, the order stays bounded.
+        for _ in 0..DELETED_MAX {
+            records.expect("new".to_owned(), 3);
+        }
+        assert!(records.lock().order.len() <= DELETED_MAX * 2);
+        assert!(records.knows("k2"));
+    }
 }

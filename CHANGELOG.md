@@ -200,6 +200,14 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **Idle expiry forgets one remembered record at its cap, not all of them,
+  and visits that keep an actor for an alarm no longer spend the pass's
+  expiries** (#702; ADR 0054, amendment 28). At 100,000 records the memory
+  of deleted actors and of actors kept for an alarm was cleared, so every one
+  was visited again. Now the oldest is forgotten, one at a time. Visits that
+  find an alarm in the actor's database have their own cap of 1,000 a pass,
+  so a collector that restarted reaches the actors behind them in the same
+  pass.
 - **The removal pass reads no empty entries of an actor whose name is
   shortened with a hash, and clears them once its record is gone** (#702;
   ADR 0054, amendment 27). Such an actor's empty entries (written by 0.15
