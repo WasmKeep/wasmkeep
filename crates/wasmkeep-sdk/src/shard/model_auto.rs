@@ -608,3 +608,159 @@ fn an_aside_range_is_reopened_or_dropped_only_under_the_hold() {
     // Gone: a second drop finds no such range.
     assert_eq!(aside(lo, auto::AsideHow::Drop { rows: 0 }).0, 409);
 }
+
+// ---------------------------------------------------------------------
+// M2: each stop of A4 that a fault sweep does not reach, run directed.
+
+/// `grown`, with the policy's first decision sent and its `begin` granted:
+/// the source has a change row with an op.
+fn granted(seed: u64, p: Policy) -> Run {
+    let r = grown(seed);
+    r.w.set_auto(p);
+    r.w.read_now();
+    r.w.shards_settle(1);
+    let row = r.w.change_row(&shard(0)).expect("a change row");
+    assert!(row.op.is_some(), "{row:?}");
+    assert_eq!(r.w.auto_marks().len(), 1);
+    r
+}
+fn split_policy() -> Policy {
+    Policy {
+        split_above: 1 << 10,
+        merge_below: 0,
+        ..small_policy()
+    }
+}
+
+/// An automatic change whose closed window runs out `reopen_limit` times is
+/// cancelled at the source (`cancelling`), ends with the outcome
+/// `reopened`, and the keeper stops, `reopened`. Every key settles.
+#[test]
+fn an_automatic_change_reopened_to_its_limit_stops_the_policy() {
+    let mut r = granted(
+        40,
+        Policy {
+            reopen_limit: 2,
+            ..split_policy()
+        },
+    );
+    r.w.faults(true);
+    // Every last page is lost: the window runs out each round.
+    r.w.f.borrow_mut().script = Some(Box::new(|_, _, op, body| {
+        if op == "page" && Page::decode(body).is_ok_and(|p| p.last > 0) {
+            Fate::LostBefore
+        } else {
+            Fate::Deliver
+        }
+    }));
+    let (mut reopened, mut cancelling) = (false, false);
+    for _ in 0..2_000 {
+        if let Some(c) = r.w.change_row(&shard(0)) {
+            reopened |= c.reopenings > 0;
+            cancelling |= c.step == change::Step::Cancelling;
+        }
+        r.go(1, 1);
+        if stopped(&r.w.auto()).is_some() {
+            break;
+        }
+    }
+    let st = r.w.auto();
+    assert!(reopened, "never reopened");
+    assert!(cancelling, "never cancelling");
+    assert_eq!(stopped(&st), Some("reopened"), "{st:?}");
+    assert!(
+        matches!(&st.state, AutoState::Stopped { line, .. } if line.ends_with("reopened")),
+        "{st:?}"
+    );
+    r.finish("reopened to its limit");
+    assert_eq!(r.w.map().entries.len(), 1);
+}
+
+/// An operator's `cancel` of an automatic change stops the policy, `not
+/// committed`, and the next reading starts nothing.
+#[test]
+fn an_operator_cancel_of_an_automatic_change_stops_the_policy() {
+    let mut r = granted(41, split_policy());
+    let (s, b) = r.cancel(&shard(0));
+    assert_eq!(s, 200, "{b}");
+    r.finish("cancelled");
+    let st = r.w.auto();
+    assert_eq!(stopped(&st), Some("not committed"), "{st:?}");
+    assert!(
+        matches!(&st.state, AutoState::Stopped { line, .. } if line.ends_with("cancelled")),
+        "{st:?}"
+    );
+    r.w.now.set(r.w.now.get() + 10_000);
+    r.w.read_now();
+    assert!(!r.w.any_change_row());
+    assert_eq!(r.w.auto_marks().len(), 1);
+    assert_eq!(r.w.map().entries.len(), 1);
+}
+
+/// A repair's `abandon` of an automatic change stops the policy, `not
+/// committed`.
+#[test]
+fn a_repairs_abandon_of_an_automatic_change_stops_the_policy() {
+    let r = granted(42, split_policy());
+    let op = r.w.change_row(&shard(0)).unwrap().op.unwrap();
+    r.w.set_hold(Some("m"));
+    let mut b = Writer::default();
+    b.u64(op);
+    let (s, body) = r.w.deliver(DRIVER, KEEPER, "abandon", &b.finish()).unwrap();
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    let st = r.w.auto();
+    assert_eq!(stopped(&st), Some("not committed"), "{st:?}");
+    assert!(
+        matches!(&st.state, AutoState::Stopped { line, .. } if line.contains("abandoned")),
+        "{st:?}"
+    );
+}
+
+/// Three `start`s in a row refused by the source stop the policy,
+/// `refused`.
+#[test]
+fn three_refused_starts_stop_the_policy() {
+    let r = grown(43);
+    // The source's range held (a reopening not yet in its bucket): it
+    // refuses `start` for that entry.
+    {
+        let mut c = r.w.ctx(&shard(0), true);
+        c.exec("UPDATE wasmkeep_shard_ranges SET held = 1", &[])
+            .unwrap();
+        c.flush().unwrap();
+    }
+    for n in 0..3 {
+        r.w.now.set(r.w.now.get() + 100);
+        r.w.read_now();
+        let st = r.w.auto();
+        if n < 2 {
+            assert!(st.found.starts_with("refused"), "{st:?}");
+            assert_eq!(stopped(&st), None);
+        }
+    }
+    let st = r.w.auto();
+    assert_eq!(stopped(&st), Some("refused"), "{st:?}");
+    assert!(!r.w.any_change_row());
+    assert!(r.w.auto_marks().is_empty());
+}
+
+/// A shard that saw an op the keeper never issued (the keeper put back)
+/// stops the policy, `check` with the line `rewound`, before it decides.
+#[test]
+fn a_keeper_behind_a_shard_stops_the_policy_rewound() {
+    let r = grown(44);
+    {
+        let mut c = r.w.ctx(&shard(0), true);
+        c.exec("UPDATE wasmkeep_shard_meta SET seen = 1000", &[])
+            .unwrap();
+        c.flush().unwrap();
+    }
+    r.w.read_now();
+    let st = r.w.auto();
+    assert_eq!(stopped(&st), Some("check"), "{st:?}");
+    assert!(
+        matches!(&st.state, AutoState::Stopped { line, .. } if line.starts_with("rewound 0")),
+        "{st:?}"
+    );
+    assert!(!r.w.any_change_row());
+}
