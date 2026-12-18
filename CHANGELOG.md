@@ -235,6 +235,14 @@ The text under a version's heading is its GitHub release text
   Rebuild a Go actor to pick it up. The TinyGo counter grows from 185 KB
   to 192 KB.
 
+### Security
+
+- Wasmtime 50.0.5 fixes RUSTSEC-2026-0691 (GHSA-gcf4-4grr-pjg8): a guest
+  re-entered on an async fiber while the host lowers values could use about
+  twice `max_wasm_stack` and abort the host. WasmKeep keeps Wasmtime's
+  default stack sizes, which the advisory lists as not affected, so this is
+  a precaution.
+
 ## 0.16.0 (2026-12-18)
 
 Aggregation trees keep "preview": on TypeScript nodes a root stops

@@ -145,7 +145,7 @@ uses the generated bindings directly, as the example does.
 
 ## Known Wasmtime advisories on these paths
 
-WasmKeep pins Wasmtime 50.0.4. Two advisories that Wasmtime 51's release
+WasmKeep pins Wasmtime 50.0.5. Two advisories that Wasmtime 51's release
 notes list touch paths of the asynchronous support:
 [GHSA-xrvr-8678-5wp8](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-xrvr-8678-5wp8)
 (a panic when a component cancels a stream or future copy on the wrong
@@ -159,7 +159,13 @@ Of the December 2026 advisories,
 an error) is fixed in 50.0.4, and the two others on these paths
 ([GHSA-jhrw-5vg6-wjrr](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-jhrw-5vg6-wjrr),
 [GHSA-52vg-7v39-w5jm](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-52vg-7v39-w5jm))
-affect 51.0.0 only. The pinned version carries every fix.
+affect 51.0.0 only.
+[GHSA-gcf4-4grr-pjg8](https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-gcf4-4grr-pjg8)
+(RUSTSEC-2026-0691: a guest re-entered on an async fiber, for example to
+lower values into a WASI 0.3 stream, could use about twice
+`max_wasm_stack` and abort the host) is fixed in 50.0.5; WasmKeep keeps
+Wasmtime's default stack sizes, which it lists as not affected. The pinned
+version carries every fix.
 
 ## If an advisory lands that the pinned Wasmtime does not fix
 
