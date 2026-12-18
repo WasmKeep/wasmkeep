@@ -241,8 +241,9 @@ pub struct ClusterConfig {
     /// How often the collecting node runs an idle-expiry pass (ADR 0028,
     /// section 4): ten minutes; tests shorten it.
     pub expiry_every: Duration,
-    /// What one idle-expiry pass may start: 100 expiries and 1,000 visits
-    /// to deleted actors (#521); tests lower them.
+    /// What one idle-expiry pass may start: 1,000 expiries, 1,000 visits
+    /// to deleted actors (#521) and 1,000 visits that keep an actor for an
+    /// alarm (#702); tests lower them.
     pub expiry_budget: wasmkeep_cluster::expiry::Budget,
     /// Pages of the alarm index one idle-expiry pass lists, at most
     /// (`ALARM_PAGES_PER_PASS`, #479); tests lower it.
