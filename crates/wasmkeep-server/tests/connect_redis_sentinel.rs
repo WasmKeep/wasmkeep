@@ -839,41 +839,55 @@ enum R {
     A(Vec<R>),
 }
 
-fn read_r<'a>(
-    r: &'a mut BufReader<TcpStream>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = R> + Send + 'a>> {
+/// One RESP2 reply; `None` when the connection closed first (a failover
+/// drops a server's clients).
+fn read_r<'a, B: tokio::io::AsyncBufRead + Unpin + Send>(
+    r: &'a mut B,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<R>> + Send + 'a>> {
     Box::pin(async move {
         let mut line = String::new();
-        r.read_line(&mut line).await.unwrap();
+        r.read_line(&mut line).await.ok()?;
         let line = line.trim_end();
-        let (tag, rest) = line.split_at(1);
-        match tag {
+        let (tag, rest) = line.split_at_checked(1)?;
+        Some(match tag {
             "+" => R::S(rest.into()),
             "-" => R::E(rest.into()),
             ":" => R::I(rest.parse().unwrap()),
             "$" => {
                 let n: i64 = rest.parse().unwrap();
                 if n < 0 {
-                    return R::Nil;
+                    return Some(R::Nil);
                 }
                 let mut body = vec![0u8; usize::try_from(n).unwrap() + 2];
-                r.read_exact(&mut body).await.unwrap();
+                r.read_exact(&mut body).await.ok()?;
                 R::S(String::from_utf8_lossy(&body[..body.len() - 2]).into_owned())
             }
             "*" => {
                 let n: i64 = rest.parse().unwrap();
                 if n < 0 {
-                    return R::Nil;
+                    return Some(R::Nil);
                 }
                 let mut out = Vec::new();
                 for _ in 0..n {
-                    out.push(read_r(r).await);
+                    out.push(read_r(r).await?);
                 }
                 R::A(out)
             }
             _ => panic!("not RESP2: {line}"),
-        }
+        })
     })
+}
+
+/// A connection the server closed before its reply (a failover drops
+/// clients) is no reply, never a panic.
+#[tokio::test]
+async fn a_closed_connection_is_no_reply() {
+    assert_eq!(read_r(&mut &b""[..]).await, None);
+    assert_eq!(read_r(&mut &b"*2\r\n+OK\r\n"[..]).await, None);
+    assert_eq!(
+        read_r(&mut &b"*1\r\n+OK\r\n"[..]).await,
+        Some(R::A(vec![R::S("OK".into())]))
+    );
 }
 
 /// One command sent straight to `addr`, after `AUTH` when there is a
@@ -896,9 +910,9 @@ async fn resp(addr: SocketAddr, password: &str, args: &[&str]) -> R {
         send(args);
         stream.get_mut().write_all(&out).await.ok()?;
         if !password.is_empty() {
-            read_r(&mut stream).await;
+            read_r(&mut stream).await?;
         }
-        Some(read_r(&mut stream).await)
+        read_r(&mut stream).await
     };
     match tokio::time::timeout(Duration::from_secs(5), asked).await {
         Ok(Some(r)) => r,

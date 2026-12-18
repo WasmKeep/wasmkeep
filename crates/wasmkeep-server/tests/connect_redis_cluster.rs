@@ -282,6 +282,8 @@ impl R {
     }
 }
 
+/// One RESP2 reply; a connection closed before it is an error reply,
+/// never a slicing panic.
 fn read_r<'a>(
     r: &'a mut BufReader<TcpStream>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = R> + Send + 'a>> {
@@ -289,7 +291,9 @@ fn read_r<'a>(
         let mut line = String::new();
         r.read_line(&mut line).await.unwrap();
         let line = line.trim_end();
-        let (tag, rest) = line.split_at(1);
+        let Some((tag, rest)) = line.split_at_checked(1) else {
+            return R::E("connection closed".into());
+        };
         match tag {
             "+" => R::S(rest.into()),
             "-" => R::E(rest.into()),
