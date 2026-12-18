@@ -64,12 +64,16 @@ a list of numbers into Go memory and free the host's allocation, and
 `FreeList` frees a list of records (or of strings, lists, variants) after
 the loop that lifts its elements. Every allocation is freed once, after
 its last read; no lifted value points into it. A lift that panics (an
-invalid discriminant) stops the program, so it frees nothing. Empty
-strings and lists have no allocation and free nothing. `free` is TinyGo's,
-declared with `//export free` (`runtime/free_tinygo.go`); it stops the
-program on a pointer it did not allocate. `generate.sh` fails if an
-`unsafe.String` or `unsafe.Slice` is left in `internal/gen`, or if a lifting
-loop has no free.
+invalid discriminant) stops the program after freeing what it lifted so
+far; the rest goes with the instance. Empty strings and lists have no
+allocation and free nothing. `free` is TinyGo's, declared with
+`//export free` (`runtime/free_tinygo.go`); with the default collector
+(and `-gc=precise`) it releases the memory at once and stops the program
+on a pointer it did not allocate. With `-gc=leaking` it releases nothing;
+`-gc=boehm` replaces TinyGo's allocator and is not supported.
+`generate.sh` fails if an `unsafe.String` or `unsafe.Slice` is left in
+`internal/gen`, if a counted loop is not a list lift it knows, or if a
+lifting loop has no free.
 
 Standard Go's bindings keep upstream's lifting, but upstream's
 `cabi_realloc` pins every allocation until an export that lifts parameters

@@ -20,6 +20,14 @@
 // alive; the rest is collected. Goroutines can switch inside a lift (an
 // allocation may wait for the collector), which is why it counts rather
 // than unpinning as each lift ends.
+//
+// This relies on wasip1's execution model: one thread, goroutines that
+// switch only at scheduling points, none of which lies between Leave's
+// decrement and its Unpin. With goroutines running in parallel, an Enter
+// could slip in between and have its allocation unpinned; the upstream
+// pinner is global and would need a lock held across the host call.
+// generate.sh fails if a function lifts host memory outside Enter and
+// Leave.
 package stdpin
 
 import (

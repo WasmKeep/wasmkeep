@@ -91,6 +91,9 @@ func rewrite(path string, std bool) error {
 	}
 	if std {
 		r.addImport(file, pinImport, "witPin")
+		if r.err != nil {
+			return r.err
+		}
 	} else if !imports(file, runtimeImport, "witRuntime") {
 		return fmt.Errorf("lifts values but does not import %s as witRuntime", runtimeImport)
 	}
@@ -163,14 +166,12 @@ func (r *rewriter) visit(node ast.Node) bool {
 	return true
 }
 
-// isIndexLoop: `for index := 0; ...`, the shape of every lifting loop
-// (lowering ranges over the Go slice instead).
+// isIndexLoop: a counted loop (`for v := ...; ...`), the shape of every
+// lifting loop; lowering ranges over the Go slice instead. Whatever its
+// variable's name, liftLoop must then recognise it, or the rewrite fails.
 func isIndexLoop(loop *ast.ForStmt) bool {
 	init, ok := loop.Init.(*ast.AssignStmt)
-	if !ok || init.Tok != token.DEFINE || len(init.Lhs) != 1 || len(init.Rhs) != 1 {
-		return false
-	}
-	return isIdent(init.Lhs[0], "index")
+	return ok && init.Tok == token.DEFINE && len(init.Lhs) == 1
 }
 
 // liftLoop returns the list's pointer and length from
@@ -178,6 +179,16 @@ func isIndexLoop(loop *ast.ForStmt) bool {
 //	for index := 0; index < int(LENGTH); index++ {
 //		base := unsafe.Add(unsafe.Pointer(POINTER), index*(SIZE))
 func liftLoop(loop *ast.ForStmt) (pointer, length ast.Expr, ok bool) {
+	init := loop.Init.(*ast.AssignStmt)
+	if !isIdent(init.Lhs[0], "index") || len(init.Rhs) != 1 {
+		return nil, nil, false
+	}
+	if zero, ok := init.Rhs[0].(*ast.BasicLit); !ok || zero.Kind != token.INT || zero.Value != "0" {
+		return nil, nil, false
+	}
+	if post, ok := loop.Post.(*ast.IncDecStmt); !ok || post.Tok != token.INC || !isIdent(post.X, "index") {
+		return nil, nil, false
+	}
 	cond, ok := loop.Cond.(*ast.BinaryExpr)
 	if !ok || cond.Op != token.LSS || !isIdent(cond.X, "index") {
 		return nil, nil, false
@@ -236,8 +247,27 @@ func (r *rewriter) pinScopes(file *ast.File) {
 			// An import whose results the host writes through the
 			// return area; the deferred Leave runs once they are lifted.
 			r.insert(fn.Body.Lbrace+1, "\nwitPin.Enter()\ndefer witPin.Leave()")
+		case lifts(fn.Body):
+			r.fail(fn, "lifts host memory outside an import with a return area or an export that unpins")
+			return
 		}
 	}
+}
+
+// lifts: reads a string, a list or a counted loop of elements out of
+// memory.
+func lifts(body ast.Node) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.CallExpr:
+			found = found || isSelector(n.Fun, "unsafe", "String") || isSelector(n.Fun, "unsafe", "Slice")
+		case *ast.ForStmt:
+			found = found || isIndexLoop(n)
+		}
+		return !found
+	})
+	return found
 }
 
 func callsImport(body ast.Node) bool {
