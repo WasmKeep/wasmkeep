@@ -1,7 +1,8 @@
 //! Shared by the scale benches (`restart.rs`, `alarm_recovery.rs`): a
 //! blocking keep-alive HTTP client, a node on its own Tokio runtime (so it
 //! can be stopped as a crash stops a process), and the alarm events the
-//! process has run, read from the metrics page.
+//! process has run, read from the metrics page. `tests/bench_client.rs`
+//! tests the client's retry rule.
 
 #![allow(dead_code, reason = "not every bench uses every helper")]
 
@@ -77,6 +78,12 @@ impl Client {
     /// Sends `method path` with an empty body; returns the status, or
     /// `None` if the server closed first.
     pub(crate) fn send(&mut self, method: &str, path: &str) -> Option<u16> {
+        self.answer(method, path).map(|a| a.status)
+    }
+
+    /// Like `send`, with the answer's `Retry-After` (in seconds) if it has
+    /// one.
+    fn answer(&mut self, method: &str, path: &str) -> Option<Answer> {
         write!(
             self.stream,
             "{method} {path} HTTP/1.1\r\nHost: bench\r\nContent-Length: 0\r\n\r\n"
@@ -108,13 +115,30 @@ impl Client {
                 None => got.ends_with(b"0\r\n\r\n"),
             };
             if done {
-                return Some(head[9..12].parse().unwrap());
+                let retry_after = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("retry-after:"))
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(Duration::from_secs);
+                let status = head[9..12].parse().unwrap();
+                // Kept for a failure's message only (its first 200 bytes).
+                let body = if status == 200 {
+                    String::new()
+                } else {
+                    let body = &got[end + 4..];
+                    String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned()
+                };
+                return Some(Answer {
+                    status,
+                    retry_after,
+                    body,
+                });
             }
         }
     }
 
     /// Sends until a 200, reconnecting if the server closed or is not
-    /// listening yet; `pause` between attempts.
+    /// listening yet; `pause` between attempts. A 500 fails at once.
     pub(crate) fn until_ok(addr: SocketAddr, method: &str, path: &str, pause: Duration) -> Self {
         let deadline = Instant::now() + Duration::from_secs(120);
         loop {
@@ -126,8 +150,14 @@ impl Client {
                     buf: vec![0; 4096],
                 };
                 loop {
-                    match client.send(method, path) {
-                        Some(200) => return client,
+                    match client.answer(method, path) {
+                        Some(Answer { status: 200, .. }) => return client,
+                        // A node starting may answer 503 (not ready) or
+                        // 404 for a while; an event that failed never
+                        // becomes a 200 by waiting.
+                        Some(Answer {
+                            status: 500, body, ..
+                        }) => panic!("{method} {path}: 500 {body:?}"),
                         Some(_) => std::thread::sleep(pause),
                         None => break,
                     }
@@ -148,27 +178,76 @@ impl Client {
         });
         assert_eq!(status, Some(200), "{method} {path}");
     }
+
+    /// Like `ok`, but a 503 with `Retry-After` is sent again after the
+    /// time it names, for up to two minutes: a node that refuses admission
+    /// before the event runs ("actor capacity unavailable", while idle
+    /// actors hibernate to make room) asks for exactly that. Any other
+    /// answer that is not a 200 fails at once, a 500 above all. Returns
+    /// the refusals retried.
+    pub(crate) fn ok_retrying(&mut self, method: &str, path: &str) -> u64 {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut retried = 0;
+        loop {
+            let answer = self.answer(method, path).or_else(|| {
+                *self = Self::connect(self.addr);
+                self.answer(method, path)
+            });
+            match answer {
+                Some(Answer { status: 200, .. }) => return retried,
+                Some(Answer {
+                    status: 503,
+                    retry_after: Some(pause),
+                    ..
+                }) if Instant::now() + pause < deadline => {
+                    retried += 1;
+                    std::thread::sleep(pause);
+                }
+                other => panic!(
+                    "{method} {path}: {:?} after {retried} retried refusals \
+                     (only a 503 with Retry-After is retried)",
+                    other.map(|a| (a.status, a.retry_after, a.body))
+                ),
+            }
+        }
+    }
+}
+
+/// A response's status, `Retry-After` and (unless a 200) the start of its
+/// body.
+struct Answer {
+    status: u16,
+    retry_after: Option<Duration>,
+    body: String,
 }
 
 /// Sends `POST <path_of(i)>` for every `i` in `0..n` over `threads`
-/// connections; every answer must be a 200.
+/// connections; every answer must be a 200, after retrying any 503 that
+/// carries `Retry-After` ([`Client::ok_retrying`]). Says on stderr how
+/// many it retried.
 pub(crate) fn post_all(
     addr: SocketAddr,
     n: usize,
     threads: usize,
     path_of: impl Fn(usize) -> String + Sync,
 ) {
+    let retried = std::sync::atomic::AtomicU64::new(0);
     std::thread::scope(|s| {
         for t in 0..threads {
-            let path_of = &path_of;
+            let (path_of, retried) = (&path_of, &retried);
             s.spawn(move || {
                 let mut client = Client::connect(addr);
                 for i in (t..n).step_by(threads) {
-                    client.ok("POST", &path_of(i));
+                    let r = client.ok_retrying("POST", &path_of(i));
+                    retried.fetch_add(r, std::sync::atomic::Ordering::Relaxed);
                 }
             });
         }
     });
+    let retried = retried.into_inner();
+    if retried > 0 {
+        eprintln!("post_all: {n} requests, {retried} refusals (503, Retry-After) retried");
+    }
 }
 
 /// A node running on its own Tokio runtime: `kill` drops every task at once,

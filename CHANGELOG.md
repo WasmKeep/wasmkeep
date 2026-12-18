@@ -211,6 +211,19 @@ The text under a version's heading is its GitHub release text
   not a minute, since nothing else finds such an actor. The warnings
   logged when such an entry is dropped no longer say that expiry or the
   backfill finds it.
+- **The restart and alarm-recovery benches retry admission refusals while
+  they grow their actors.** On a 4-core machine with the data directory on
+  disk, a POST that set a new actor's alarm could be refused with 503
+  "actor capacity unavailable" and `Retry-After: 1`: idle actors were not
+  hibernating fast enough to make room for the next cold activation. The
+  event had not run and no alarm was set, but the bench treated the
+  refusal as a failure and stopped. The bench client now sends a 503 that
+  carries `Retry-After` again after the time it names, for up to two
+  minutes, and says on stderr how many refusals it retried. Any other
+  answer that is not a 200, a 500 included, still stops the bench at
+  once, and the panic message now carries the start of the answer's body.
+  Waiting for a node to serve also stops at a 500 instead of retrying it
+  for two minutes. `tests/bench_client.rs` covers both rules.
 - **Through PgBouncer, a batch cut by a server crash answers
   `unknown-outcome`, not the pooler's `08P01`** (#665). When the server
   session under a batch was lost, PgBouncer answered its own error
