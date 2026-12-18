@@ -187,8 +187,9 @@ jobs:
   # counter-<lang>.wasm, built with the tools and versions of CI's
   # `languages` job (scripts/check-toolchain.py checks the pins), with the
   # notices of the runtime each embeds appended to that file
-  # (scripts/runtime-notices.sh). The Experimental languages (standard Go,
-  # D, MoonBit, C#) are not released. Built once: a component is the same
+  # (scripts/runtime-notices.sh). Standard Go (Supported by exception,
+  # not yet in the toolchain image) and the Experimental languages (D,
+  # MoonBit, C#) are not released. Built once: a component is the same
   # file on every platform. The artifact's name starts with `build-`, so
   # the `sign` job takes these files with the binaries.
   components:

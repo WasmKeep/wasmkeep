@@ -845,8 +845,11 @@ jobs:
           path: ~/.nuget/packages
           key: nuget-${{ hashFiles('examples/csharp-*/*.csproj', 'examples/csharp-*/nuget.config') }}
       - name: toolchains (standard Go, componentize-go)
-        # For the Go SDK's standard-Go bindings and examples/go-std-*, with the Go TinyGo builds with (on PATH).
-        run: GOTOOLCHAIN=local go install github.com/bytecodealliance/componentize-go@v0.5.4
+        # For the Go SDK's standard-Go bindings, examples/go-std-* and the
+        # standard-Go guests: Go and the componentize-go release binary,
+        # each checked by SHA-256 (GO_STD and COMPONENTIZE_GO, which the
+        # build scripts and sdks/go/scripts/generate.sh read).
+        run: scripts/install-standard-go.sh "$RUNNER_TEMP/standard-go" >> "$GITHUB_ENV"
       - name: TypeScript SDK (types and WIT in sync with the host, type-check)
         working-directory: sdks/typescript
         run: |

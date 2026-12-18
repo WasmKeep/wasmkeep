@@ -12,7 +12,7 @@
 //! compare [--quick] --cluster [--wipe|--control] CLUSTER_TARGET...
 //! CLUSTER_TARGET = wasmkeep-rust-durable | wasmkeep-rust | celld-fleet | celld-bucket
 //! TARGET = wasmkeep-rust | wasmkeep-rust-durable | wasmkeep-zig | wasmkeep-c |
-//! wasmkeep-go | wasmkeep-ts | wasmkeep-ts-starlingmonkey | wasmkeep-py | workerd |
+//! wasmkeep-go | wasmkeep-go-std | wasmkeep-ts | wasmkeep-ts-starlingmonkey | wasmkeep-py | workerd |
 //! celld
 //! ```
 //!
@@ -566,6 +566,8 @@ fn component(target: &str) -> Option<(&'static str, &'static str)> {
         "wasmkeep-zig" => ("zig", "examples/zig-counter/counter.wasm"),
         "wasmkeep-c" => ("c", "examples/c-counter/counter.wasm"),
         "wasmkeep-go" => ("go", "examples/go-counter/counter.wasm"),
+        // The TinyGo counter's source built with standard Go (componentize-go).
+        "wasmkeep-go-std" => ("go-std", "examples/go-std-counter/counter.wasm"),
         "wasmkeep-py" => ("py", "examples/py-counter/counter.wasm"),
         _ => return None,
     })
@@ -712,7 +714,7 @@ fn main() {
     let targets: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     if targets.is_empty() {
         eprintln!(
-            "usage: compare [--quick] [--bucket|--cluster] wasmkeep-rust|wasmkeep-rust-durable|wasmkeep-zig|wasmkeep-c|wasmkeep-go|wasmkeep-ts|wasmkeep-ts-starlingmonkey|wasmkeep-py|workerd|celld ..."
+            "usage: compare [--quick] [--bucket|--cluster] wasmkeep-rust|wasmkeep-rust-durable|wasmkeep-zig|wasmkeep-c|wasmkeep-go|wasmkeep-go-std|wasmkeep-ts|wasmkeep-ts-starlingmonkey|wasmkeep-py|workerd|celld ..."
         );
         std::process::exit(2);
     }

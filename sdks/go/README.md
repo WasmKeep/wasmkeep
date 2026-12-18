@@ -1,7 +1,7 @@
 # WasmKeep actors in Go
 
 Write [WasmKeep](../../README.md) actors in Go, built with TinyGo's
-`wasip2` target or, experimental, with standard Go through componentize-go
+`wasip2` target or with standard Go through componentize-go
 ([below](#standard-go)): the same source builds with either. The
 `wasmkeep` package wraps the whole host API (storage,
 alarms, calls between actors, WebSockets, configuration, outbound HTTP);
@@ -85,10 +85,15 @@ wrap componentize-go's bindings instead of TinyGo's: the API is the same,
 and so are the `kv`, `queue` and `workflow` clients. The bindings are
 committed in `internal/stdgen`, and the module's `componentize-go.toml`
 names the world and its WIT, so the command needs no other option. In a
-git checkout, add `GOFLAGS=-buildvcs=false`. componentize-go downloads
-its own binary from its GitHub release into the user's cache directory on
-first use. This path is Experimental: the component is about 2.7 MB, most
-of it Go's runtime, and has no numbers from `bench/run.sh` yet
+git checkout, add `GOFLAGS=-buildvcs=false`. Installed with `go install`,
+componentize-go downloads its own binary from its GitHub release into the
+user's cache directory on first use, without checking it;
+`scripts/install-standard-go.sh DIR` in the repository installs Go and that
+binary checked by SHA-256 instead, as CI does. A released Go builds the
+actor world: componentize-go asks for a patched Go only for worlds with
+component-model async (WASI 0.3). This path is Supported, by exception
+until 2027-03-10, when its nightly CI reaches the 90 days the policy asks
+for. The component is about 2.7 MB, most of it Go's runtime
 ([standard Go](../../docs/languages.md#standard-go-through-componentize-go)).
 
 ## Install

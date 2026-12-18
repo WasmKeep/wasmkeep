@@ -50,7 +50,7 @@ the component carries an interpreter or a managed runtime, and is larger.
 | **Python** | Supported, by exception until 0.18 (embedded runtime) | T | [Python SDK](../sdks/python), [componentize-py](https://github.com/bytecodealliance/componentize-py) (CPython embedded) | Upstream (componentize-py 0.26); not tried in WasmKeep | Counter, chat room and [jobs app](../examples/py-jobs) (KV and queue clients) pass. 18.7 MB, the largest; 259 µs of CPU per request (2.5× Rust) and 7.8 MB per actor (31×) ([measured](benchmarks.md#the-same-counter-in-every-language)). Exception: no outbound HTTP in the SDK yet |
 | **C / C++** | Supported, by exception until 0.18 | W | [C SDK](../sdks/c) over `wit-bindgen c`; clang and wasi-libc from wasi-sdk's `wasm32-wasip2` target, no adapter | Limited upstream (a `wasm32-wasip3` target; C async bindings in progress) | Counter, [chat room](../examples/c-chat-room) and [jobs app](../examples/c-jobs) (KV and queue clients) pass; 63 KB. On the previous link (the WASI 0.1 adapter, 170 KB) it performed like Rust: 110 µs of CPU per request, 244 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language)); not measured again on this link. Exception: no outbound HTTP in the SDK yet |
 | **Zig** | Supported, by exception until 0.18 | W | [Zig SDK](../sdks/zig) over the C SDK; the WASI 0.1 adapter | None (its bindings have no async) | Counter, [chat room](../examples/zig-chat-room) and [jobs app](../examples/zig-jobs) (KV and queue clients) pass; 30 KB, the smallest. Performs like Rust: 107 µs of CPU per request, 242 KB per actor (with `--stack 1048576`; Zig's 16 MiB default stack takes megabytes more) ([measured](benchmarks.md#the-same-counter-in-every-language)). Exception: no outbound HTTP in the SDK yet |
-| **Go (standard)** | Experimental (embedded runtime) | T | [Go SDK](../sdks/go#standard-go), the same source as on TinyGo; [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4 with Go 1.27 | Limited upstream (needs a patched Go) | Counter, [chat room](../examples/go-std-chat-room) and [jobs app](../examples/go-std-jobs) pass, and outbound HTTP; 2.7 MB. No numbers from `bench/run.sh` yet (see [standard Go](#standard-go-through-componentize-go)) |
+| **Go (standard)** | Supported, by exception until 2027-03-10 (embedded runtime) | T | [Go SDK](../sdks/go#standard-go), the same source as on TinyGo; [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4 with Go 1.27 (`scripts/install-standard-go.sh` installs both, pinned) | Limited upstream (async worlds need a patched Go, golang/go#76775) | Counter, [chat room](../examples/go-std-chat-room) and [jobs app](../examples/go-std-jobs) (KV, queue and workflow clients) pass, and outbound HTTP and alarms; 2.75 MB. On a 4-vCPU VM, 526 µs of CPU per request (1.5× Rust, 1.3× TinyGo) and 1.89 MB per actor (7.5× Rust), with a shorter tail than TinyGo ([measured](benchmarks.md#standard-go-against-tinygo-and-rust)); see [standard Go](#standard-go-through-componentize-go). Exception: its nightly case reaches 90 days green on 2027-03-10 |
 | **D** | Experimental | W | [D SDK](../sdks/d) over `wit-bindgen d`; LDC (1.43 in CI) with `-betterC`, clang + wasi-libc, the WASI 0.1 adapter | Unknown | Counter, [chat room](../examples/d-chat-room) and [jobs app](../examples/d-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 88 KB. Missing for Supported: the batch helper for outbound HTTP, and numbers from `bench/run.sh` (see [D](#d)) |
 | **MoonBit** | Experimental | M | [MoonBit SDK](../sdks/moonbit) over `wit-bindgen moonbit`; `moon build --target wasm` (MoonBit 0.10.20 in CI), then `wasm-tools component embed --encoding utf16` and `component new` | In progress upstream | Counter, [chat room](../examples/moonbit-chat-room) and [jobs app](../examples/moonbit-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 49 KB. Missing for Supported: the batch helper, numbers from `bench/run.sh`, and a year without a breaking upstream change (the language is pre-1.0) (see [MoonBit](#moonbit)) |
 | **C# / .NET** | Experimental (spike; embedded runtime) | N | [componentize-dotnet](https://github.com/bytecodealliance/componentize-dotnet) 0.8.0-preview with NativeAOT-LLVM, straight on its bindings | In progress upstream | The [counter](../examples/csharp-counter) passes; 929 KB stripped. No SDK, chat room or numbers from `bench/run.sh`; every tool is preview (see [C#](#c-spike)) |
@@ -157,7 +157,7 @@ both TypeScript engines. New in `0.4.2`.
    [several at once](#several-outbound-requests-at-once)), and the batch
    helper for D and MoonBit: it ends three exceptions.
 2. **Go (TinyGo) bindings** on a maintained generator.
-3. **Numbers** from `bench/run.sh` for standard Go, D and MoonBit.
+3. **Numbers** from `bench/run.sh` for D and MoonBit.
 4. **A C# SDK** on the bindings the [spike](#c-spike) uses.
 
 **Recipes** through the C SDK, the way Zig does: Nim (which compiles to C)
@@ -200,7 +200,7 @@ The same counter, as built by each example's `build.sh` (sizes on disk; see
 | C | 170 KB |
 | C# | 929 KB (NativeAOT, debug sections stripped) |
 | TypeScript | 1.7 MB (QuickJS engine, the default) |
-| Go (standard) | 2.7 MB (componentize-go; Go's runtime) |
+| Go (standard) | 2.75 MB (componentize-go; Go's runtime) |
 | TypeScript on StarlingMonkey | 13.4 MB (StarlingMonkey JS engine) |
 | Python | 18.7 MB (CPython) |
 
@@ -306,9 +306,9 @@ Trade-offs:
   An actor that reads a lot of data in one instance's life (hundreds of
   megabytes over many events) runs out of memory and its instance is
   restarted.
-- **Not covered by the shared tests:** `SetAlarm` and the `Alarm` hook,
-  `ExecDurable` and `DeleteSelf` from Go (`Call` is, through the jobs
-  app's clients).
+- **Not covered by the shared tests:** `ExecDurable` and `DeleteSelf`
+  from Go (`Call` is, through the jobs app's clients; alarms and the
+  `Alarm` hook are, on TinyGo and standard Go, by `fetch_langs`).
 
 ### Standard Go, through componentize-go
 
@@ -335,15 +335,31 @@ What works:
 - **Go's own compiler and runtime**, not TinyGo's subset of them: what
   builds with `go build` for `wasip1` builds here.
 
-What is missing:
+Trade-offs, measured on one 4-vCPU cloud VM in one run with TinyGo (on
+its earlier `wit-bindgen-go` bindings) and Rust
+([benchmarks](benchmarks.md#standard-go-against-tinygo-and-rust)):
 
-- **Numbers.** 2.7 MB, most of it Go's runtime (stripping custom sections
-  saves under 3%), against 185 KB on TinyGo; no numbers from
-  `bench/run.sh` for CPU or memory per actor yet, so the path stays
-  Experimental.
+- **Memory.** 1.89 MB per resident actor, 7.5× Rust's and 5× TinyGo's:
+  each actor carries Go's runtime and heap.
+- **CPU.** 526 µs per request, 1.5× Rust's and 1.3× TinyGo's, but a
+  shorter tail than TinyGo: reads at p99 in 1.0 ms against 1.9 ms.
+- **Size and start.** 2.75 MB, most of it Go's runtime (stripping custom
+  sections saves under 3%), against 116 KB on TinyGo in the same run
+  (185 KB since the TinyGo SDK moved to `wit-bindgen go`); the node's
+  first compile of it takes about 1.4 s, a new actor's first request
+  4.1 ms.
 - **Rough edges.** The build needs `-buildvcs=false` inside a git
-  checkout, and the tool downloads its own binary from its GitHub release
-  into the user's cache directory on first use.
+  checkout. Installed with `go install`, componentize-go downloads its
+  own binary from its GitHub release on first use, unchecked;
+  `scripts/install-standard-go.sh` installs it checked by SHA-256, as CI
+  does.
+- **WASI 0.3.** componentize-go builds async worlds only with a patched
+  Go (golang/go#76775, `runtime.wasiOnIdle`, not in a Go release), which
+  it downloads for them; WasmKeep's 0.2 world needs none.
+
+It is Supported by exception until 2027-03-10, when its nightly case
+(the chat room and jobs app entered it on 2026-12-10) reaches the 90 green
+days the [policy](language-support.md#5-the-tiers) asks for.
 
 ## D
 

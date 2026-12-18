@@ -58,6 +58,22 @@ The text under a version's heading is its GitHub release text
   x86_64); Debian's and Ubuntu's `wasi-libc` package has no
   `wasm32-wasip2`. The C SDK archive no longer holds
   `scripts/componentize-core.sh`. Zig and D keep the adapter.
+- **Standard Go (componentize-go) is Supported, by exception until
+  2027-03-10.** Every criterion of the
+  [language support policy](docs/language-support.md#5-the-tiers) holds
+  but the 90 days of green nightly CI (criterion 5): its chat room and
+  jobs app entered nightly CI on 2026-12-10, so that window closes on
+  2027-03-10. Its numbers come from `bench/run.sh`, which now measures
+  the standard-Go counter (`wasmkeep-go-std`) beside the others
+  ([languages](docs/languages.md#standard-go-through-componentize-go),
+  [benchmarks](docs/benchmarks.md)). The shared tests now call
+  `SetAlarm`, `GetAlarm`, `ClearAlarm` and the `Alarm` hook from Go, on
+  TinyGo and standard Go. `scripts/install-standard-go.sh DIR` installs
+  Go 1.27.4 and the componentize-go 0.5.4 binary, each checked by
+  SHA-256; CI builds with them instead of `go install`, whose wrapper
+  downloads the binary unchecked. A released Go builds the actor world:
+  componentize-go needs a patched Go (golang/go#76775) only for
+  component-model async, so WASI 0.3 stays "Limited".
 
 - **Go on TinyGo is Supported, its exception ended.** The Go SDK's TinyGo
   side now wraps the bindings `wit-bindgen go` generates, the same

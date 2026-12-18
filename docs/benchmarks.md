@@ -458,6 +458,63 @@ request: Rust 215 µs, Zig 214, C 222, Go 364, TypeScript on StarlingMonkey
   this machine's caches and clock than the host does.
 - Component sizes are from each example's `build.sh` ([languages](languages.md)).
 
+## Standard Go against TinyGo and Rust
+
+**Measured after 0.16.0** (build `3f8f7b56`, 2026-12-18).
+
+The same Go counter ([`examples/go-counter`](../examples/go-counter)),
+one source built twice: with TinyGo (`build.sh` there) and with standard
+Go through componentize-go
+([`examples/go-std-counter`](../examples/go-std-counter)), next to the
+Rust counter, in one run of `bench/run.sh`. From
+[`bench/results/2026-12-18-3f8f7b56.csv`](../bench/results/2026-12-18-3f8f7b56.csv),
+on a shared cloud VM with 4 vCPUs (Intel Haswell), not the workstation
+of the tables above: compare ratios within this table, not across them.
+Go 1.27.4, componentize-go 0.5.4 and TinyGo 0.45.0, installed as CI
+installs them (`scripts/install-standard-go.sh`). The TinyGo column is the
+SDK on its earlier `wit-bindgen-go` bindings, before it moved to
+`wit-bindgen go` (185 KB since).
+
+| Counter | Rust | Go (TinyGo) | Go (standard) |
+| --- | --- | --- | --- |
+| Component | 99 KB | 116 KB | 2.75 MB |
+| **Server CPU per request** (8 clients) | 343 µs | 412 µs | **526 µs** |
+| Throughput, 8 clients, 1,000 actors | 9,582 req/s | 8,434 req/s | 6,787 req/s |
+| Read, resident actor (p50 / p99) | 375 / 603 µs | 417 / 1,897 µs | 582 / 1,028 µs |
+| Write, resident actor (p50 / p99) | 468 / 1,001 µs | 456 / 2,499 µs | 650 / 2,092 µs |
+| **Memory per resident actor** | 252 KB | 368 KB | **1.89 MB** |
+| Server memory, 1,000 resident actors | 307 MB | 457 MB | 2.03 GB |
+| First request to a new actor (p50) | 2.9 ms | 2.7 ms | 4.1 ms |
+| Process start to first response (empty compile cache) | 106 ms | 203 ms | 1.38 s |
+
+Reproduce on Linux x86_64 with Go, TinyGo and componentize-go installed
+(`export $(scripts/install-standard-go.sh DIR)` for the two standard-Go
+tools); `--bench instantiate` keeps the Criterion part to one short
+benchmark, the comparison is the same:
+
+```bash
+(ulimit -Sn 65536 && ./bench/run.sh --bench instantiate)
+```
+
+### How to read it
+
+- **Standard Go costs 1.5× Rust's CPU per request** (526 µs against
+  343 µs) and 1.3× TinyGo's; its throughput is 71% of Rust's.
+- **Its tail is shorter than TinyGo's.** Reads at p99 take 1.0 ms
+  against 1.9 ms on TinyGo, writes 2.1 ms against 2.5 ms: Go's
+  garbage collector runs concurrently, while TinyGo's stops the request
+  it runs in (the likely cause).
+  Its medians are higher (Go's runtime does more per call).
+- **Memory per resident actor is 7.5× Rust's and 5× TinyGo's** (1.89 MB):
+  every actor has its own Go runtime and heap. 1,000 resident actors took
+  2 GB on this machine.
+- **Starting is slower.** The 2.75 MB component takes 1.4 s to compile
+  on a node's first start (cached afterwards), and a new actor's first
+  request 4.1 ms against 2.9 ms for Rust.
+- Prefer TinyGo for many small actors or tight memory; standard Go when
+  the code needs Go's full standard library or packages TinyGo does not
+  build.
+
 ## TypeScript on QuickJS against StarlingMonkey
 
 **Measured before 0.1.0** (builds `351ea57` and `dec1a82`, 2026-11-06).

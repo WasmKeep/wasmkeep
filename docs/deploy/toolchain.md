@@ -26,7 +26,8 @@ v=0.14.1   # the version your nodes run, 0.4.2 or later
 | C, Zig | wasi-sdk 29 ($WASI_SDK: clang, wasi-libc and wasm-component-ld for `wasm32-wasip2`), Zig 0.17.1 (the `ziglang` package) |
 | Every one | `wasmkeep`, wasm-tools 1.264.0, wit-bindgen 0.64.0, git, curl |
 
-Not in it: the Experimental languages (standard Go, D, MoonBit, C#),
+Not in it: standard Go (componentize-go; `scripts/install-standard-go.sh`
+installs it, pinned) and the Experimental languages (D, MoonBit, C#),
 whose tools are large or published for amd64 only. Build those with their
 own tools ([Languages](../languages.md)).
 
