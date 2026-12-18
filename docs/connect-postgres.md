@@ -182,6 +182,19 @@ What is lost, against a direct connection:
   its own. A pooler in front of several servers is the pooler's to
   route.
 
+**The pooler's own errors.** A pooler answers some failures itself:
+PgBouncer sends SQLSTATE `08P01` with a text of its own ("server conn
+crashed?", "server login has been failing", "query_wait_timeout") and
+closes the connection. Such an error is not the statement's answer: a
+call that gets it after a byte of it left answers `unknown-outcome`, as
+the same cut answers on a direct connection, with the node's own text
+(the pooler's is not passed on). For a `batch` cut before its `COMMIT`
+was sent, that text says the server rolls the batch back, and nothing of
+it is kept; a single `query` or `exec`, or a `COMMIT`, may have been
+kept. An error after which the session stays open (the server's
+`ReadyForQuery` follows it) is the call's `sql` error, whatever its
+SQLSTATE.
+
 ## Call it
 
 Rust ([`wasmkeep_sdk::pg`](../crates/wasmkeep-sdk/README.md#postgresql)):
@@ -362,7 +375,7 @@ run twice.**
 | `not-allowed` | No such binding, the class is not listed, no URL, or a refused statement; nothing sent | No |
 | `unavailable` | No byte of the call can have reached the server: `pool busy`, `breaker open`, `node busy`, `not held` (this node no longer holds the actor), or the connect failed | Yes, it cannot run twice |
 | `timeout` | The deadline passed after the call was sent: what it changes may have been kept, and may still be | Only if keyed |
-| `unknown-outcome` | The connection broke once a byte may have left: what it changes may have been kept | Only if keyed |
+| `unknown-outcome` | The connection broke once a byte may have left, or the server or a pooler ended the session with an error ([the pooler's own errors](#through-pgbouncer)): what it changes may have been kept | Only if keyed |
 | `too-large` | The request or the answer passed a limit. A request over a limit is not sent; after `batch`, nothing is kept; after `query` or `exec`, the statement ran and what it changed may have been kept | Only if keyed |
 
 The SDKs answer the two questions directly: Rust's

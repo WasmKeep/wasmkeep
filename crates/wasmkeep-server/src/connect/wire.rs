@@ -557,6 +557,23 @@ impl Conn {
         Ok(self.read_sync(None).await?.0)
     }
 
+    /// After an error inside a batch, before `COMMIT` was sent: whether the
+    /// server's session lived through it, its `ReadyForQuery` read. An
+    /// error that ends the session (a `FATAL`, or a pooler's own: PgBouncer
+    /// answers 08P01 "server conn crashed?" and closes, #665) is the
+    /// connection cut mid-flight, `Broken`, as on a direct connection: the
+    /// caller answers `unknown-outcome` with its own text, never the
+    /// error, whose text is the pooler's or the server's state and not the
+    /// batch's answer. Only an error the session survived is the batch's
+    /// `sql` (PostgreSQL answers 08P01 itself, at `ERROR`, for a bind that
+    /// does not fit its statement).
+    async fn survived(&mut self) -> Result<(), ReadError> {
+        self.read_ready()
+            .await
+            .map(|_| ())
+            .map_err(|_| ReadError::Broken)
+    }
+
     /// Reads up to and including `ReadyForQuery`: its status, and the first
     /// error the server sent on the way. The implicit transaction of a
     /// single statement commits at the sync, after its completion: a
@@ -820,7 +837,7 @@ impl Conn {
         let mut budget = Budget::new(caps.0, caps.1);
         // BEGIN's own answer.
         if let Err(e) = self.read_statement(&mut budget, false).await? {
-            let _ = self.read_ready().await;
+            self.survived().await?;
             return Ok((Err(e), false));
         }
         let mut outcomes = Vec::with_capacity(statements.len());
@@ -828,6 +845,7 @@ impl Conn {
             match self.read_statement(&mut budget, statement.rows).await? {
                 Ok(outcome) => outcomes.push(outcome),
                 Err(mut e) => {
+                    self.survived().await?;
                     e.statement = u32::try_from(i).ok();
                     // Nothing more is sent: the connection closes and the
                     // server rolls back.

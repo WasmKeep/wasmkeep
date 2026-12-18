@@ -161,6 +161,18 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **Through PgBouncer, a batch cut by a server crash answers
+  `unknown-outcome`, not the pooler's `08P01`** (#665). When the server
+  session under a batch was lost, PgBouncer answered its own error
+  (SQLSTATE `08P01`, "server conn crashed?") and closed the connection,
+  and the batch returned that error as `sql`, where a direct connection
+  cut the same way answers `unknown-outcome`. An error inside a batch is
+  now its `sql` answer only if the session lived through it (the server's
+  `ReadyForQuery` follows); otherwise the batch answers `unknown-outcome`
+  with the node's own text, which says the server rolls it back. The
+  pooler's text is not passed on. Single statements and `COMMIT` already
+  answered so. The guide now says what a pooler's own errors become.
+
 - **A TypeScript root reads many long names within its budget** (#734).
   A `read` decoded each name with a new decoder, encoded it again to
   check its length and ran a regular expression over it: on QuickJS a
@@ -170,6 +182,7 @@ The text under a version's heading is its GitHub release text
   converted and checked natively, all at once. The same read now costs
   about 127 M fuel (18 ms). The wire and its checks do not change.
   Rebuild the sum class to take it.
+
 - **Removal: every node now reclaims its own local files of an actor that
   another node removed** (#719). A node keeps a database of an actor it
   held as a cache, and the removal deleted only the collecting node's

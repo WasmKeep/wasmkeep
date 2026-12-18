@@ -67,6 +67,18 @@ enum Mode {
     /// Answers as `Answer`, but never answers a `COMMIT`, once read: the
     /// server has it, the client hears nothing.
     StallAtCommit,
+    /// As PgBouncer when its server session crashed under a call (#665):
+    /// `BEGIN` completes, then the first other statement is answered with
+    /// the pooler's own error (SQLSTATE 08P01) and the connection closed,
+    /// with no `ReadyForQuery`. A `COMMIT` gets the same.
+    PoolerCrash,
+    /// As `Answer`, but a `COMMIT` gets the pooler's own error and the
+    /// connection is closed: the server may have committed.
+    PoolerCrashAtCommit,
+    /// As `Answer`, but a statement other than `BEGIN` is answered with
+    /// SQLSTATE 08P01 at `ERROR`, the session kept (`ReadyForQuery`
+    /// follows), as PostgreSQL answers a bind that does not fit.
+    ProtocolError,
 }
 
 #[derive(Default)]
@@ -115,6 +127,19 @@ fn sql_error(code: &str) -> Vec<u8> {
     body.extend(cstr(code));
     body.push(b'M');
     body.extend(cstr("refused"));
+    body.push(0);
+    msg(b'E', &body)
+}
+
+/// PgBouncer's own error when the server session it lent was lost: its
+/// text names the pooler's state, never the guest's statement.
+fn pooler_error() -> Vec<u8> {
+    let mut body = vec![b'S'];
+    body.extend(cstr("ERROR"));
+    body.push(b'C');
+    body.extend(cstr("08P01"));
+    body.push(b'M');
+    body.extend(cstr("server conn crashed?"));
     body.push(0);
     msg(b'E', &body)
 }
@@ -322,6 +347,16 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         out.extend(complete("BEGIN"));
                         continue;
                     }
+                    if mode == Mode::PoolerCrash {
+                        out.extend(pooler_error());
+                        socket.write_all(&out).await?;
+                        return Ok(());
+                    }
+                    if mode == Mode::ProtocolError {
+                        out.extend(sql_error("08P01"));
+                        failed = true;
+                        continue;
+                    }
                     // As now, not as at the hello: a reload or a demotion
                     // reaches the sessions already open.
                     if sql.starts_with("INSERT") && seen.role.load(Ordering::SeqCst) != PRIMARY {
@@ -394,6 +429,10 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 if sql == "COMMIT" {
                     in_tx = false;
                     if mode == Mode::CutAtCommit {
+                        return Ok(());
+                    }
+                    if matches!(mode, Mode::PoolerCrash | Mode::PoolerCrashAtCommit) {
+                        socket.write_all(&pooler_error()).await?;
                         return Ok(());
                     }
                     if mode == Mode::StallAtCommit {
@@ -4260,4 +4299,82 @@ async fn a_failing_endpoint_closes_no_healthy_connection_while_backing_off() {
         assert_eq!(e.unwrap_err(), Failure::Unavailable(CONNECT_FAILED.into()));
     }
     assert_eq!(c.counts("main"), Some((2, 0, 0)));
+}
+
+// ---------------------------------------------------------------------
+// A pooler's own errors (#665)
+// ---------------------------------------------------------------------
+
+fn crash_batch() -> Work {
+    Work::Batch(vec![Statement {
+        sql: "INSERT INTO t VALUES (1)".into(),
+        params: Vec::new(),
+        rows: false,
+    }])
+}
+
+/// #665: through a pooler, a batch whose server session crashed after its
+/// `BEGIN` gets the pooler's own error (08P01) and the connection closes,
+/// no `ReadyForQuery` after it. That is a connection cut mid-flight, as on
+/// a direct connection: `unknown-outcome` saying the batch was rolled
+/// back, never the pooler's error as the batch's `sql`, and the pooler's
+/// text is not passed on. A single statement cut so is `unknown-outcome`
+/// too: it may have been kept.
+#[tokio::test]
+async fn a_poolers_own_error_that_ends_the_session_is_an_unknown_outcome() {
+    for pooler in [true, false] {
+        let s = server(Mode::PoolerCrash).await;
+        let c = keyed(opened(s.addr), &plain_url(s.addr), false, pooler);
+        match c.call("c", far(), "main", crash_batch(), None).await {
+            Err(Failure::Unknown(why)) => {
+                assert!(why.contains("before COMMIT was sent"), "{why}");
+                assert!(!why.contains("crashed"), "{why}");
+            }
+            other => panic!("pooler {pooler}: {other:?}"),
+        }
+        assert_eq!(ran(&s, "COMMIT"), 0);
+        match c.call("c", far(), "main", insert(), None).await {
+            Err(Failure::Unknown(why)) => assert!(!why.contains("crashed"), "{why}"),
+            other => panic!("pooler {pooler}: {other:?}"),
+        }
+    }
+}
+
+/// #665: a `COMMIT` answered by the pooler's own error, the connection
+/// then closed, may have been kept: `unknown-outcome`, never `sql`.
+#[tokio::test]
+async fn a_poolers_own_error_at_commit_is_an_unknown_outcome() {
+    let s = server(Mode::PoolerCrashAtCommit).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+    match c.call("c", far(), "main", crash_batch(), None).await {
+        Err(Failure::Unknown(why)) => {
+            assert!(why.contains("may have been kept"), "{why}");
+            assert!(!why.contains("crashed"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ran(&s, "COMMIT"), 1);
+}
+
+/// #665: an error the server answers with its session still open (a
+/// `ReadyForQuery` after it) stays the batch's `sql`, whatever its
+/// SQLSTATE: PostgreSQL answers 08P01 itself for a bind that does not fit
+/// its statement, and nothing of the batch is kept.
+#[tokio::test]
+async fn an_error_the_session_survives_stays_the_batchs_sql() {
+    let s = server(Mode::ProtocolError).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+    match c.call("c", far(), "main", crash_batch(), None).await {
+        Err(Failure::Sql(e)) => assert_eq!(e.sqlstate, "08P01"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ran(&s, "COMMIT"), 0);
+    let s = server(Mode::Answer).await;
+    let c = keyed(opened(s.addr), &plain_url(s.addr), false, true);
+    s.seen.role.store(READ_ONLY, Ordering::SeqCst);
+    match c.call("c", far(), "main", crash_batch(), None).await {
+        Err(Failure::Sql(e)) => assert_eq!(e.sqlstate, "25006"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(ran(&s, "COMMIT"), 0);
 }
