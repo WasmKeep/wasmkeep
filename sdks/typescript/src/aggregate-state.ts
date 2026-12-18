@@ -365,19 +365,74 @@ export function decodeSetup(body: Uint8Array): bigint {
     end(r);
     return n;
 }
-/** `read`'s series names: at most 1,024, each a valid series. */
+/** Bytes as a string of one code unit each (Latin-1), converted natively
+ * 8 KiB at a time. */
+function latin1(b: Uint8Array): string {
+    let s = "";
+    for (let at = 0; at < b.length; at += 8192)
+        s += String.fromCharCode.apply(null, b.subarray(at, at + 8192) as unknown as number[]);
+    return s;
+}
+/** Whether every byte is printable ASCII (0x20 to 0x7e): text with no
+ * control character, its own UTF-8. Native minimum and maximum over 8 KiB
+ * at a time: on QuickJS a regular expression costs about 0.4 K fuel a
+ * character (#734). */
+function printableAscii(b: Uint8Array): boolean {
+    for (let at = 0; at < b.length; at += 8192) {
+        const chunk = b.subarray(at, at + 8192) as unknown as number[];
+        if (Math.min.apply(null, chunk) < 0x20 || Math.max.apply(null, chunk) > 0x7e)
+            return false;
+    }
+    return true;
+}
+/** `read`'s series names: at most 1,024, each a valid series (#734). One
+ * pass frames them and checks their lengths on the bytes they came as
+ * (strict UTF-8 decodes to as many bytes). Names all of printable ASCII,
+ * the usual case, become text in one native conversion and are checked in
+ * two native passes; others are decoded one by one and tested for control
+ * characters. A decoder and `seriesOk` per name (which encodes the name
+ * again and runs a regular expression over it) cost a QuickJS root about
+ * 0.4 M fuel a long name, most of a read of 1,000. */
 export function decodeRead(body: Uint8Array): string[] {
-    const r = new Reader(body), n = number(r);
+    const n = number(new Reader(body));
     if (n > 1024n)
         invalid();
-    const names: string[] = [];
-    for (let i = 0n; i < n; i++) {
-        const name = text(r);
-        if (!seriesOk(name))
+    const starts: number[] = [], lengths: number[] = [];
+    let at = 8, total = 0;
+    for (let i = 0; i < Number(n); i++) {
+        if (body.length - at < 4)
             invalid();
-        names.push(name);
+        const len = ((body[at] << 24) | (body[at + 1] << 16) | (body[at + 2] << 8) | body[at + 3]) >>> 0;
+        at += 4;
+        if (len === 0 || len > 128 || body.length - at < len)
+            invalid();
+        starts.push(at);
+        lengths.push(len);
+        at += len;
+        total += len;
     }
-    end(r);
+    // The bytes after the names are a later version's fields (`end`).
+    const packed = new Uint8Array(total);
+    let o = 0;
+    for (let i = 0; i < starts.length; i++) {
+        packed.set(body.subarray(starts[i], starts[i] + lengths[i]), o);
+        o += lengths[i];
+    }
+    const names: string[] = [];
+    if (printableAscii(packed)) {
+        const text = latin1(packed);
+        o = 0;
+        for (const len of lengths) {
+            names.push(text.slice(o, o + len));
+            o += len;
+        }
+        return names;
+    }
+    for (let i = 0; i < starts.length; i++)
+        names.push(utf8Text(body.subarray(starts[i], starts[i] + lengths[i])));
+    // A control character is one code unit: none spans two joined names.
+    if (CONTROL.test(names.join("")))
+        invalid();
     return names;
 }
 /** `list`'s prefix, `after` (empty: from the start) and limit, checked. */

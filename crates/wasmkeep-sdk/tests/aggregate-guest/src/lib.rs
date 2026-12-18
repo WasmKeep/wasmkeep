@@ -219,6 +219,38 @@ impl Actor for Guest {
             put("result", "ok")?;
             return Ok(());
         }
+        // #734: one apply to `sum/seed` of batch `seq`: `n` new long series,
+        // the `n` after the previous batch's.
+        if a.class == "leaf" && a.name == "seed.0" && !get("cmd")?.is_empty() {
+            let cmd = get("cmd")?;
+            let (seq, n) = cmd.split_once('-').ok_or("bad seed")?;
+            let seq: u64 = seq.parse().map_err(err)?;
+            let n: u64 = n.parse().map_err(err)?;
+            let mut batch = Vec::new();
+            u64bytes(&mut batch, n);
+            for i in (seq - 1) * n..seq * n {
+                bytes(&mut batch, long_series("seed", i as usize).as_bytes());
+                u64bytes(&mut batch, 1);
+                u64bytes(&mut batch, 1);
+            }
+            let mut body = Vec::new();
+            u64bytes(&mut body, 1);
+            u64bytes(&mut body, seq);
+            bytes(&mut body, &batch);
+            let response = actors::call(
+                "sum/seed",
+                &actors::Request {
+                    method: "POST".into(),
+                    path: "/wasmkeep-aggregate/v1/apply".into(),
+                    headers: vec![],
+                    body,
+                },
+            )
+            .map_err(err)?;
+            put("result", &response.status.to_string())?;
+            put("cmd", "")?;
+            return Ok(());
+        }
         if a.class == "leaf" && a.name == "restart.0" && get("sealed")?.is_empty() {
             // Persisted-outbox restart fixture: manually insert a batch. This
             // tests reopening/replay, not the SDK seal transaction.
@@ -511,6 +543,52 @@ fn drive(cmd: &str) -> Result<Option<String>, String> {
             assert_eq!(apply()?.status, 403);
             "ok".into()
         }
+        // #734: batch `seq` of `n` long series applied to `sum/seed` (through
+        // leaf/seed.0, a child of it): the apply's status.
+        "seed" => {
+            let path = if get("progress")? == "0" {
+                put("progress", "1")?;
+                format!("/test/cmd/{}-{}", p[1], p[2])
+            } else {
+                "/test/result".into()
+            };
+            let response = actors::call(
+                "leaf/seed.0",
+                &actors::Request {
+                    method: "POST".into(),
+                    path,
+                    headers: vec![],
+                    body: vec![],
+                },
+            )
+            .map_err(err)?;
+            assert_eq!(response.status, 200);
+            let body = String::from_utf8(response.body).map_err(err)?;
+            if body == "pending" || body == "queued" {
+                alarms::set_alarm(wasmkeep_sdk::now_ms() + 10);
+                return Ok(None);
+            }
+            body
+        }
+        // #734: one read of the first `n` long series from `sum/seed`: how
+        // many it holds, then the sum of their counts.
+        "readmany" => {
+            let n: usize = p[1].parse().map_err(err)?;
+            let names: Vec<String> = (0..n).map(|i| long_series("seed", i)).collect();
+            let asked: Vec<&str> = names.iter().map(String::as_str).collect();
+            let (mut present, mut counted) = (0u64, 0u64);
+            for t in Client::new("seed")
+                .with(config())
+                .read(&asked)
+                .map_err(err)?
+                .into_iter()
+                .flatten()
+            {
+                present += 1;
+                counted += t.count;
+            }
+            format!("{present},{counted}")
+        }
         "restart" | "sdkseal" => {
             client(p[0], 1).add(b"x", &[("total", 7)]).map_err(err)?;
             "ok".into()
@@ -529,7 +607,7 @@ impl http::Guest for Guest {
             || (a.class == "leaf"
                 && matches!(
                     a.name.as_str(),
-                    "replay.0" | "restart.0" | "sdkseal.0" | "saturation.0" | "calib.0"
+                    "replay.0" | "restart.0" | "sdkseal.0" | "saturation.0" | "calib.0" | "seed.0"
                 )
                 && path.starts_with("/test/"))
         {

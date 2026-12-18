@@ -701,9 +701,9 @@ applies 128 new series in about 34 M fuel (about 4 ms on a fast machine),
 and an add costs at most about 10 M fuel with 1,500 series pending (#728).
 A child moves up to 512 series per confirmation cycle (two to four
 seconds at the defaults); with more series pending than that, each waits
-its turn for a cycle or more, and none waits for the adds to stop. On a
-TypeScript root keep a `read` to 100 or 200 names: 1,000 long names can
-pass the budget. Batches a 0.16.0 node sealed (up to 1,024 series) are
+its turn for a cycle or more, and none waits for the adds to stop. A
+TypeScript root answers a `read` of 1,000 names of about 110 bytes in
+about 127 M fuel (about 18 ms on a fast machine, #734). Batches a 0.16.0 node sealed (up to 1,024 series) are
 not cut again: if a tree built with 0.16.0 has stopped applying, raise the
 nodes' `--cpu-budget-ms` to about 1,000 until it drains. Rebuild the sum
 class before the leaves: a 0.16.0 TypeScript root can stop applying under
