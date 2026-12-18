@@ -1002,8 +1002,9 @@ pages a class at most), takes the classes in turn, and starts up to
 1,000 removals, from four to 32 at once as many are due and the node has
 resident room to spare. A pass cut short while it removed is followed by
 the next at once, so a backlog is worked with no pause; a record read
-too young to be due is not read again before it can be. Each round of
-up to 64 actors raises the generation floor once, before its removals.
+too young to be due is not read again before it can be. Once the
+generation floor is above 0, each round of up to 64 actors raises it
+once, before its removals.
 A removal takes the record under a
 hold, only as listed and naming nobody, restores the actor and checks
 that its database is a delete's own (or empty) with nothing written

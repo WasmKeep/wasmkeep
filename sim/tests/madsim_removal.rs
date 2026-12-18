@@ -752,9 +752,12 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
                 let Some(g) = removal::round_floor([record.generation]) else {
                     continue;
                 };
-                let raised =
-                    removal::raise_floor(&client, FLOOR, g, &valid, &|| sleep(REQUEST_BOUND)).await;
-                if raised.is_ok() {
+                // Only a floor already above 0, as the server's round.
+                let raised = removal::raise_floor_above_zero(&client, FLOOR, g, &valid, &|| {
+                    sleep(REQUEST_BOUND)
+                })
+                .await;
+                if raised == Ok(true) {
                     covered = g;
                 }
                 // A restart inside the round: the floor raised, nothing of

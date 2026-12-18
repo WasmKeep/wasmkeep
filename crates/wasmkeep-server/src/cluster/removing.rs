@@ -300,16 +300,20 @@ impl Cluster {
     /// amendment 26): under the same fence as a removal's own raise in
     /// step 3 (this node's lease valid in its current epoch with an attempt
     /// to spare, the app's tombstone not seen, a floor never created,
-    /// `markers` kept). `None` unless the raise was answered: each removal
-    /// of the round then raises the floor itself.
+    /// `markers` kept), after the app's markers are read as a removal
+    /// reads them before its own. Only a floor already above 0 is raised
+    /// ([`removal::raise_floor_above_zero`]). `None` unless the floor is at
+    /// least `g` by an answered read or write: each removal of the round
+    /// then raises the floor itself.
     pub(crate) async fn cover_floor(self: &Arc<Self>, g: u64) -> Option<FloorCovered> {
+        self.fresh_app_epoch_ok().await.ok()?;
         let epoch = self.validity.epoch();
         let may_send = self.removal_may_send(epoch);
         if !may_send() {
             return None;
         }
         let key = wasmkeep_cluster::generation_floor::key(&self.root);
-        match removal::raise_floor(
+        match removal::raise_floor_above_zero(
             &self.control_keys,
             &key,
             g,
@@ -318,7 +322,8 @@ impl Cluster {
         )
         .await
         {
-            Ok(()) => Some(FloorCovered { epoch, floor: g }),
+            Ok(true) => Some(FloorCovered { epoch, floor: g }),
+            Ok(false) => None,
             Err(e) => {
                 tracing::debug!(error = %e, "removal pass: raising the generation floor for a round failed");
                 None

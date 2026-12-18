@@ -1487,3 +1487,44 @@ async fn a_backlog_larger_than_a_pass_falls_class_by_class_with_no_pause() {
         "{floor} requests of the generation floor for {T} removals"
     );
 }
+
+/// Amendment 26: a round of the removal pass never makes the first raise
+/// of an app's generation floor, since a floor above 0 turns off the
+/// adoption of a local database over an empty history (ADR 0054, section
+/// 4). An actor that never wrote to the bucket but has a database on the
+/// collecting node that was never uploaded, in an app whose floor is 0,
+/// keeps its record: its restore adopts that database and the removal
+/// judges it not ended, as before 0.17.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_leaves_a_never_uploaded_local_database_to_be_adopted() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    store
+        .put(
+            &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
+                "default", "default",
+            )),
+            wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE).into(),
+        )
+        .await
+        .unwrap();
+    markers_cleaned(&store, "default", "default").await;
+    let owner = object_store::path::Path::from(test_key(Family::Owners, "t/x"));
+    store
+        .put(&owner, b"wasmkeep-owner 1\n- -\n4\n".to_vec().into())
+        .await
+        .unwrap();
+    let entry = object_store::path::Path::from(test_key(Family::Ended, &format!("t/x/{:020}", 4)));
+    store.put(&entry, Vec::new().into()).await.unwrap();
+    let data = tempfile::tempdir().unwrap();
+    write_locally(data.path(), "x");
+    // The record old enough for the removal before the node starts.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let _a = removing("a", data.path(), &store, |_| {}).await;
+    // Many passes (every 300 ms, a second's age).
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(
+        owners_key(&store, "t", "x").await.is_some(),
+        "t/x was removed although its never-uploaded database was on the node"
+    );
+    assert_eq!(generation_floor(&store).await, 0);
+}

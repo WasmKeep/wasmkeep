@@ -404,6 +404,39 @@ pub async fn raise_floor<S: Store, F: std::future::Future<Output = ()>>(
     may_send: &impl Fn() -> bool,
     attempt: &impl Fn() -> F,
 ) -> Result<(), RemovalError> {
+    raise(store, key, g, true, may_send, attempt)
+        .await
+        .map(|_| ())
+}
+
+/// [`raise_floor`] for a round of the removal pass (amendment 26), only
+/// from a floor already above 0: `Ok(false)`, nothing written, while it
+/// is 0. The first raise of an app's floor turns off the adoption of a
+/// local database over an empty history ([`adopts_local`]), so it stays
+/// with a removal whose actor was judged ended first, as before.
+///
+/// # Errors
+/// [`RemovalError::Floor`], or [`RemovalError::Fenced`].
+pub async fn raise_floor_above_zero<S: Store, F: std::future::Future<Output = ()>>(
+    store: &S,
+    key: &str,
+    g: u64,
+    may_send: &impl Fn() -> bool,
+    attempt: &impl Fn() -> F,
+) -> Result<bool, RemovalError> {
+    raise(store, key, g, false, may_send, attempt).await
+}
+
+/// [`raise_floor`], from 0 too only if `from_zero`: whether the floor is
+/// at least `g` after.
+async fn raise<S: Store, F: std::future::Future<Output = ()>>(
+    store: &S,
+    key: &str,
+    g: u64,
+    from_zero: bool,
+    may_send: &impl Fn() -> bool,
+    attempt: &impl Fn() -> F,
+) -> Result<bool, RemovalError> {
     let floor = |e: FloorError| RemovalError::Floor(e.to_string());
     let no_answer = || RemovalError::Floor("no answer from the bucket in time".to_owned());
     for _ in 0..8 {
@@ -417,7 +450,10 @@ pub async fn raise_floor<S: Store, F: std::future::Future<Output = ()>>(
             )));
         };
         if found.generation >= g {
-            return Ok(());
+            return Ok(true);
+        }
+        if found.generation == 0 && !from_zero {
+            return Ok(false);
         }
         if !may_send() {
             return Err(RemovalError::Fenced);
@@ -427,7 +463,7 @@ pub async fn raise_floor<S: Store, F: std::future::Future<Output = ()>>(
             markers: found.markers,
         };
         match bounded(store.replace(key, to.encode(), &version), attempt()).await {
-            Some(Ok(_)) => return Ok(()),
+            Some(Ok(_)) => return Ok(true),
             Some(Err(BucketError::Conflict)) => {}
             Some(Err(e)) => return Err(RemovalError::Floor(e.to_string())),
             None => return Err(no_answer()),
@@ -1224,6 +1260,36 @@ mod tests {
             .unwrap_or_else(|_| panic!("covered at {covered}: still waiting"));
             assert_eq!(done.map_err(|_| ()), want, "covered at {covered}");
         }
+    }
+
+    /// Amendment 26: a round never makes the first raise of an app's
+    /// floor, which turns off the adoption of local databases; it raises
+    /// one already above 0.
+    #[tokio::test]
+    async fn a_round_raises_only_a_floor_already_above_zero() {
+        let b = stalled("none", "none");
+        let (keys, _) = ended(&b).await;
+        async fn at(b: &Stalled, key: &str) -> u64 {
+            generation_floor::read(&b.inner, key)
+                .await
+                .unwrap()
+                .0
+                .generation
+        }
+        let attempt = || tokio::time::sleep(ATTEMPT);
+        assert_eq!(
+            raise_floor_above_zero(&b, &keys.floor, 6, &|| true, &attempt).await,
+            Ok(false)
+        );
+        assert_eq!(at(&b, &keys.floor).await, 0);
+        raise_floor(&b, &keys.floor, 3, &|| true, &attempt)
+            .await
+            .unwrap();
+        assert_eq!(
+            raise_floor_above_zero(&b, &keys.floor, 6, &|| true, &attempt).await,
+            Ok(true)
+        );
+        assert_eq!(at(&b, &keys.floor).await, 6);
     }
 
     #[test]

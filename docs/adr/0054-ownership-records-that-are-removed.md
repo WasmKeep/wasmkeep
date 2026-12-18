@@ -1132,8 +1132,7 @@ What the build found, and what it changed in the record above.
     cut at its 10-minute period and then a sleep of another period. The
     ended index was followed in key order, so one class's backlog of
     2,665 actors held another class's ended actors about 1.5 h past their
-    age. Per removal the pass also sent about 23 GETs and 4.8 LISTs, most
-    of them reads of records not due yet, read again every pass. Five
+    age. Per removal the pass also sent about 23 GETs and 4.8 LISTs. Five
     changes, in the server's pass only (`actor/removal.rs`) and in the
     pure rules of `wasmkeep_cluster::removal`:
     - **Classes in turn.** Each deployed class's folder of the index
@@ -1156,7 +1155,9 @@ What the build found, and what it changed in the record above.
       end, met only entries not due yet, or whose jobs all failed or were
       refused, waits a period as before: 10,000 entries not due yet are
       not listed and read in a loop, and a bucket that refuses every
-      removal is not asked again at once.
+      removal is not asked again at once. The cost of a pass followed at
+      once is bounded by what it removed: at worst, a pass that removed one
+      actor listed ten pages of each class.
     - **The generation floor raised once per round**, before any removal
       of the round. The pass has read each due actor's record, and a
       removal acquires the record only unchanged since that read
@@ -1165,10 +1166,21 @@ What the build found, and what it changed in the record above.
       (`removal::round_floor`). It raises the app's floor to that
       generation (`Cluster::cover_floor`) and starts the round's jobs only
       after this answers. The raise is the one of step 3, under the same
-      fence: this node's lease valid in its current epoch with a request's
+      fence (this node's lease valid in its current epoch with a request's
       time to spare, the app's tombstone not seen, a floor never created,
-      `markers` kept. Each job still reads the app's markers before its
-      own requests, as before.
+      `markers` kept), after the app's markers are read as each job reads
+      them before its own requests (neither deleted nor restoring, nor
+      recreated or restored since this runtime began).
+
+      **Only from a floor already above 0**
+      (`removal::raise_floor_above_zero`). The first raise of an app's
+      floor turns off the adoption of a local database over an empty
+      history ([section 4](#4-the-removal), `adopts_local`). Made by a
+      round, before any judgment, it would set aside a database that was
+      never uploaded, and the removal would then find nothing local and
+      remove the actor. So, while the floor reads 0, the round raises
+      nothing and each job raises the floor itself after its judgment, as
+      before.
 
       Each job then skips step 3 only if its own hold's generation is at
       or below what the round raised, and only in the lease epoch the
@@ -1179,14 +1191,20 @@ What the build found, and what it changed in the record above.
 
       **Why the order of section 4 still holds.** Step 3's rule is that
       the floor is at least *G* before the mark at *G* is written. A raise
-      answered before the job began is before its mark. The floor never
-      goes down while the node's lease epoch lasts:
-      - only a removal, a finish, a seed and a restore write it;
-      - the first three only raise it;
-      - a restore runs with no node of the app live (ADR 0045, section 2),
-        so this node's epoch ends first;
-      - an app delete deletes it, and then no raise or mark is sent (the
-        app's fence).
+      answered before the job began is before its mark. The floor does not
+      go down while the round's removals run:
+      - a removal's and a finish's raise (`raise_floor`) and the
+        conditional raise of `generation_floor::raise` (a restore in
+        place, the cleanup of markers) only raise it;
+      - a node creates it only when it is absent
+        (`generation_floor::create_if_empty`), and a removal's raise never
+        creates it;
+      - only an app delete deletes it. Then no request of a removal is
+        sent (the app's tombstone in the fence), and an app created again
+        is `recreated`, which each job's read of the markers refuses.
+
+      A restore in place also runs with no node of the app live (ADR
+      0045, section 2), so this node's epoch ends first.
 
       What the round raised is kept in memory for that round only, never
       stored. A restarted collector, or one whose lease lapsed, raises it
@@ -1196,10 +1214,12 @@ What the build found, and what it changed in the record above.
       happens for a candidate judged not ended, or changed since. The
       floor only bounds a seeded record from below (ADR 0045). Live
       actors' records are above it or are acquired one generation up
-      from their own. The reclaim of local copies (amendment 25) keeps
-      sidecars above the floor. A higher floor makes more copies
-      candidates there, but each is still reclaimed only with its record
-      absent and its history empty. Idle expiry's inline removal and a
+      from their own. A floor already above 0 already turned off the
+      adoption of local databases, so a higher one changes nothing there.
+      The reclaim of local copies (amendment 25) keeps sidecars above the
+      floor. A higher floor makes more copies candidates there, but each
+      is still reclaimed only with its record absent and its history
+      empty. Idle expiry's inline removal and a
       finisher raise the floor themselves, as before.
     - **Fewer reads per removal where the pass holds the answer.**
       - The floor's GET, and its PUT whenever it rose, go from once per
@@ -1225,9 +1245,7 @@ What the build found, and what it changed in the record above.
       hour, against about 1,780, since the pause went;
     - at most 1,000 jobs a pass, with the next pass at once.
 
-    The number on a real cluster is a measurement for after the release.
-    If one collector still removes fewer actors an hour than end, a
-    later change shares the work among live nodes.
+    What a real cluster reaches is still to be measured.
 
     Requests per removal: the floor's GET leaves every removal but the
     first of a round. A record not due is read once until it can be due,
@@ -1240,6 +1258,7 @@ What the build found, and what it changed in the record above.
 
     **Tests.**
     - In `wasmkeep_cluster::removal`: `a_floor_its_round_raised_is_not_read_again`,
+      `a_round_raises_only_a_floor_already_above_zero`,
       `jobs_grow_with_what_is_due_into_the_room_to_spare`,
       `classes_are_taken_in_turn`,
       `a_round_raises_the_floor_to_the_highest_generation_it_can_hold`,
@@ -1247,9 +1266,13 @@ What the build found, and what it changed in the record above.
     - In the cluster tests (`removal.rs`):
       `a_backlog_larger_than_a_pass_falls_class_by_class_with_no_pause`
       has 2,400 ended actors in one class and three in a class that
-      sorts after it. The three go in the first round; the backlog never
-      stands still for half a period while it lasts; and the floor gets
-      fewer requests than a quarter of the removals.
+      sorts after it. Fewer than a pass's 1,000 of the first class are
+      deleted before the last of the three (in the order the deletes were
+      sent); the backlog never stands still for half a period while it
+      lasts; and the floor gets fewer requests than a quarter of the
+      removals. `a_round_leaves_a_never_uploaded_local_database_to_be_adopted`:
+      in an app whose floor is 0, an actor with a database on the
+      collecting node that was never uploaded keeps its record.
     - In `sim/tests/madsim_removal.rs`: half the remover's removals are
       preceded by a round's raise, the rest rely on an earlier one (below
       their generation once the actor was taken since). Now and then the
