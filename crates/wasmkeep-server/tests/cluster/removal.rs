@@ -1406,14 +1406,15 @@ async fn a_backlog_larger_than_a_pass_falls_class_by_class_with_no_pause() {
             shared.put(&entry, Vec::new().into()).await.unwrap();
         }
     };
+    // `v`'s first, so they are never younger than `t`'s.
+    for i in 0..3 {
+        seed("v", format!("w{i}"), 4).await;
+    }
     let mut puts = Vec::new();
     for i in 0..T {
         puts.push(seed("t", format!("n{i:05}"), 4 + (i as u64 % 97)));
     }
     futures_util::future::join_all(puts).await;
-    for i in 0..3 {
-        seed("v", format!("w{i}"), 4).await;
-    }
     let data = tempfile::tempdir().unwrap();
     // A pass every 8 s (the age, shorter than the expiry's period).
     let _a = removing("a", data.path(), &store, |config| {
@@ -1429,14 +1430,10 @@ async fn a_backlog_larger_than_a_pass_falls_class_by_class_with_no_pause() {
     };
     // Sampled every 100 ms until the backlog is gone.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
-    let mut t_when_v_went = None;
     let mut last = (T, tokio::time::Instant::now());
     let mut longest_stall = Duration::ZERO;
     loop {
         let (t, v) = (left("t").await, left("v").await);
-        if v == 0 && t_when_v_went.is_none() {
-            t_when_v_went = Some(t);
-        }
         let now = tokio::time::Instant::now();
         if t < last.0 {
             last = (t, now);
@@ -1453,19 +1450,36 @@ async fn a_backlog_larger_than_a_pass_falls_class_by_class_with_no_pause() {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let t_when_v_went = t_when_v_went.unwrap();
-    assert!(
-        t_when_v_went > T - 1_000,
-        "v's actors went only once {} of t's had gone: not in turn",
-        T - t_when_v_went
-    );
     assert!(
         longest_stall < PERIOD / 2,
         "the backlog stood still for {longest_stall:?} while it lasted: a pause between passes"
     );
-    let floor = log
-        .take()
-        .into_iter()
+    let seen = log.take();
+    // In the order the records were deleted: how many of `t`'s went
+    // before the last of `v`'s.
+    let (t_owners, v_owners) = (
+        format!("{}/", test_key(Family::Owners, "t")),
+        format!("{}/", test_key(Family::Owners, "v")),
+    );
+    let deleted: Vec<&String> = seen
+        .iter()
+        .filter(|(method, _)| *method == "DELETE")
+        .map(|(_, key)| key)
+        .collect();
+    let last_v = deleted
+        .iter()
+        .rposition(|key| key.starts_with(&v_owners))
+        .expect("v's records were deleted");
+    let t_before = deleted[..last_v]
+        .iter()
+        .filter(|key| key.starts_with(&t_owners))
+        .count();
+    assert!(
+        t_before < 1_000,
+        "v's actors went only once {t_before} of t's had gone: not in turn"
+    );
+    let floor = seen
+        .iter()
         .filter(|(_, key)| key.ends_with("/generation-floor"))
         .count();
     assert!(
