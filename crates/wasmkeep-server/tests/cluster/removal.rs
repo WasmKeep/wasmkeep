@@ -1360,3 +1360,116 @@ async fn a_copy_written_on_a_root_never_confirmed_is_kept_back_on_the_first() {
     })
     .await;
 }
+
+/// #669: more ended actors than one pass takes (2,400 against its 1,000),
+/// most in class `t` and three in class `v`, which sorts after it. The
+/// passes take the classes in turn, so `v`'s actors go in the first round
+/// instead of after `t`'s whole backlog; a pass cut short by its cap is
+/// followed by the next at once, so the backlog falls with no pause of a
+/// pass period while it lasts; and the generation floor is read and
+/// written once per round of removals, not once per removal (the records
+/// are at many generations, so a removal of its own would raise it often).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backlog_larger_than_a_pass_falls_class_by_class_with_no_pause() {
+    const T: usize = 2_400;
+    const PERIOD: Duration = Duration::from_secs(8);
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (store, log) = super::generation_floor::counting(&shared);
+    shared
+        .put(
+            &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
+                "default", "default",
+            )),
+            wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE).into(),
+        )
+        .await
+        .unwrap();
+    markers_cleaned(&shared, "default", "default").await;
+    // Released records that never wrote (an empty history), each with its
+    // entry: ended, and removable once their records are old enough.
+    let seed = |class: &'static str, name: String, generation: u64| {
+        let shared = Arc::clone(&shared);
+        async move {
+            let owner = object_store::path::Path::from(test_key(
+                Family::Owners,
+                &format!("{class}/{name}"),
+            ));
+            let entry = object_store::path::Path::from(test_key(
+                Family::Ended,
+                &format!("{class}/{name}/{generation:020}"),
+            ));
+            let released = format!("wasmkeep-owner 1\n- -\n{generation}\n");
+            shared
+                .put(&owner, released.into_bytes().into())
+                .await
+                .unwrap();
+            shared.put(&entry, Vec::new().into()).await.unwrap();
+        }
+    };
+    let mut puts = Vec::new();
+    for i in 0..T {
+        puts.push(seed("t", format!("n{i:05}"), 4 + (i as u64 % 97)));
+    }
+    futures_util::future::join_all(puts).await;
+    for i in 0..3 {
+        seed("v", format!("w{i}"), 4).await;
+    }
+    let data = tempfile::tempdir().unwrap();
+    // A pass every 8 s (the age, shorter than the expiry's period).
+    let _a = removing("a", data.path(), &store, |config| {
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.expiry_every = Duration::from_secs(600);
+        cluster.ended_record_age = PERIOD;
+    })
+    .await;
+    let left = async |class: &str| {
+        keys_under(&shared, &format!("{}/", test_key(Family::Owners, class)))
+            .await
+            .len()
+    };
+    // Sampled every 100 ms until the backlog is gone.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+    let mut t_when_v_went = None;
+    let mut last = (T, tokio::time::Instant::now());
+    let mut longest_stall = Duration::ZERO;
+    loop {
+        let (t, v) = (left("t").await, left("v").await);
+        if v == 0 && t_when_v_went.is_none() {
+            t_when_v_went = Some(t);
+        }
+        let now = tokio::time::Instant::now();
+        if t < last.0 {
+            last = (t, now);
+        } else if t < T {
+            // Removals started: no progress for how long.
+            longest_stall = longest_stall.max(now - last.1);
+        }
+        if t == 0 && v == 0 {
+            break;
+        }
+        assert!(
+            now < deadline,
+            "the backlog never fell: {t} of t and {v} of v left"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let t_when_v_went = t_when_v_went.unwrap();
+    assert!(
+        t_when_v_went > T - 1_000,
+        "v's actors went only once {} of t's had gone: not in turn",
+        T - t_when_v_went
+    );
+    assert!(
+        longest_stall < PERIOD / 2,
+        "the backlog stood still for {longest_stall:?} while it lasted: a pause between passes"
+    );
+    let floor = log
+        .take()
+        .into_iter()
+        .filter(|(_, key)| key.ends_with("/generation-floor"))
+        .count();
+    assert!(
+        floor < T / 4,
+        "{floor} requests of the generation floor for {T} removals"
+    );
+}

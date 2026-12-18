@@ -300,6 +300,78 @@ pub enum Fault {
     Unfenced,
     /// A finisher deletes without claiming the mark first.
     Unclaimed,
+    /// The remover skips the floor's raise whenever its round raised the
+    /// floor at all, even below its own generation: a round's raise
+    /// trusted past what it covered (ADR 0054, amendment 26).
+    CoverTrusted,
+}
+
+/// Removal jobs at once, at the least: what a round with little to remove
+/// runs, as every pass did before 0.17.
+pub const JOBS_MIN: usize = 4;
+
+/// Removal jobs at once, at the most: the node's restore reads at once
+/// (32, `RESTORE_READS` in the server), since each job restores its actor.
+pub const JOBS_MAX: usize = 32;
+
+/// Actors a round of the pass examines, at most: as many as twice the
+/// jobs it may run, so a full round can keep [`JOBS_MAX`] busy.
+pub const ROUND: usize = 2 * JOBS_MAX;
+
+/// Removal jobs at once for a round with `due` actors to remove, `room`
+/// resident slots to spare on the node (ADR 0054, amendment 26): as many
+/// as are due, from [`JOBS_MIN`] to [`JOBS_MAX`], and above [`JOBS_MIN`]
+/// only into the room, since a job holds a resident slot while it runs and
+/// a removal never makes room by evicting an actor in use.
+#[must_use]
+pub fn jobs_for(due: usize, room: usize) -> usize {
+    due.clamp(JOBS_MIN, JOBS_MAX).min(room).max(JOBS_MIN)
+}
+
+/// Up to `max` items taken from `queues` in turn, one from each queue
+/// that has any, then the next round (ADR 0054, amendment 26: a class's
+/// backlog no longer holds back the classes that sort after it). Each
+/// comes with the index of its queue.
+pub fn in_turn<T>(queues: &mut [std::collections::VecDeque<T>], max: usize) -> Vec<(usize, T)> {
+    let mut taken = Vec::new();
+    while taken.len() < max {
+        let before = taken.len();
+        for (i, queue) in queues.iter_mut().enumerate() {
+            if taken.len() == max {
+                break;
+            }
+            if let Some(item) = queue.pop_front() {
+                taken.push((i, item));
+            }
+        }
+        if taken.len() == before {
+            break;
+        }
+    }
+    taken
+}
+
+/// The generation a round raises the app's floor to before any of its
+/// removals: the highest a removal of the round can hold. A removal
+/// acquires the record only unchanged since the pass read it
+/// (`Owners::acquire_unchanged`), one generation above it, so the round
+/// knows each one. `None`: nothing to remove.
+#[must_use]
+pub fn round_floor(record_generations: impl IntoIterator<Item = u64>) -> Option<u64> {
+    record_generations
+        .into_iter()
+        .max()
+        .and_then(|g| g.checked_add(1))
+}
+
+/// Whether the pass after one that started `started` jobs waits a pass
+/// period first: not when the pass stopped at its cap of `cap` jobs, nor
+/// when its time ran out while it was still removing (`cut`), since a
+/// backlog is left. A pass that reached the index's end, or met only
+/// entries not due yet, waits.
+#[must_use]
+pub fn waits_after(started: usize, cap: usize, cut: bool) -> bool {
+    !(started >= cap || (cut && started > 0))
 }
 
 /// Where one removal reads and writes, relative to the bucket prefix as
@@ -398,10 +470,15 @@ async fn bounded<T>(
 /// (the version its acquisition wrote), whose restore judged the actor
 /// ended; `history` is what that judgment listed (keys relative to the
 /// history prefix). `give_up` is a timer of [`forget_delete_bound_ms`]
-/// made before this call.
+/// made before this call. `covered`: a floor the caller's round of
+/// removals raised before this removal began, answered, in the lease
+/// epoch this removal is fenced in (0: none); step 3 is skipped when it is
+/// at or above `g` (ADR 0054, amendment 26).
 ///
 /// 3. The generation floor raised to `g`: from here, a record seeded for
-///    the actor is above `g`.
+///    the actor is above `g`. Not sent when `covered` is at or above `g`:
+///    the floor never goes down within an incarnation of the app, so it is
+///    already there.
 /// 4. The mark written `If-Match` `held`: a failed condition (the node's
 ///    lease lapsed and another took the actor) stops with
 ///    [`Removed::Changed`]; the floor raised is harmless.
@@ -420,6 +497,7 @@ pub async fn remove<S: Store, C: Clock, F: std::future::Future<Output = ()>>(
     g: u64,
     held: &Version,
     history: &[String],
+    covered: u64,
     may_send: impl Fn() -> bool,
     give_up: impl std::future::Future<Output = ()>,
     attempt: impl Fn() -> F,
@@ -429,6 +507,13 @@ pub async fn remove<S: Store, C: Clock, F: std::future::Future<Output = ()>>(
     let (floor_first, fenced) = (fault != Fault::FloorAfterMark, fault != Fault::Unfenced);
     #[cfg(not(madsim))]
     let (floor_first, fenced) = (true, true);
+    // A broken variant trusts any raise of its round, even one below `g`.
+    #[cfg(madsim)]
+    let covered = if fault == Fault::CoverTrusted && covered > 0 {
+        u64::MAX
+    } else {
+        covered
+    };
     // A broken variant's remover sends whatever its lease or its deadline
     // say.
     let may_send = || !fenced || may_send();
@@ -440,7 +525,7 @@ pub async fn remove<S: Store, C: Clock, F: std::future::Future<Output = ()>>(
         }
     };
     let mut give_up = std::pin::pin!(give_up);
-    if floor_first {
+    if floor_first && g > covered {
         if !may_send() {
             return Err(RemovalError::Fenced);
         }
@@ -953,6 +1038,7 @@ mod tests {
                     5,
                     &version,
                     &history,
+                    0,
                     || true,
                     tokio::time::sleep(FAR),
                     || tokio::time::sleep(ATTEMPT),
@@ -1100,5 +1186,89 @@ mod tests {
             vec![reset[1].clone(), reset[0].clone()]
         );
         assert_eq!(removable(&reset, 4).0, Vec::<String>::new());
+    }
+
+    /// Amendment 26: a removal whose round already raised the floor to its
+    /// generation sends no request for the floor (a bucket that never
+    /// answers one does not hold it up); one whose round raised it below
+    /// its generation raises it itself, as before.
+    #[tokio::test]
+    async fn a_floor_its_round_raised_is_not_read_again() {
+        let history = vec![
+            seg(3, 5, 4),
+            snapshot_key(SegmentId {
+                generation: 5,
+                txid: 3,
+            }),
+        ];
+        for (covered, want) in [(5, Ok(Removed::Done)), (9, Ok(Removed::Done)), (4, Err(()))] {
+            let b = stalled("get", "generation-floor");
+            let (keys, version) = ended(&b).await;
+            let done = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                remove(
+                    &b,
+                    &Clocked(1_000),
+                    &keys,
+                    5,
+                    &version,
+                    &history,
+                    covered,
+                    || true,
+                    tokio::time::sleep(FAR),
+                    || tokio::time::sleep(ATTEMPT),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("covered at {covered}: still waiting"));
+            assert_eq!(done.map_err(|_| ()), want, "covered at {covered}");
+        }
+    }
+
+    #[test]
+    fn jobs_grow_with_what_is_due_into_the_room_to_spare() {
+        // Little due: today's four.
+        assert_eq!(jobs_for(0, 1_000), JOBS_MIN);
+        assert_eq!(jobs_for(3, 1_000), JOBS_MIN);
+        // As many as are due, up to the restore reads at once.
+        assert_eq!(jobs_for(10, 1_000), 10);
+        assert_eq!(jobs_for(ROUND, 1_000), JOBS_MAX);
+        // Above four only into the room to spare.
+        assert_eq!(jobs_for(ROUND, 6), 6);
+        assert_eq!(jobs_for(ROUND, 0), JOBS_MIN);
+    }
+
+    #[test]
+    fn classes_are_taken_in_turn() {
+        use std::collections::VecDeque;
+        let mut queues: Vec<VecDeque<&str>> = vec![
+            VecDeque::from(["a1", "a2", "a3", "a4"]),
+            VecDeque::new(),
+            VecDeque::from(["c1"]),
+        ];
+        assert_eq!(
+            in_turn(&mut queues, 4),
+            vec![(0, "a1"), (2, "c1"), (0, "a2"), (0, "a3")]
+        );
+        assert_eq!(in_turn(&mut queues, 4), vec![(0, "a4")]);
+        assert!(in_turn(&mut queues, 4).is_empty());
+    }
+
+    #[test]
+    fn a_round_raises_the_floor_to_the_highest_generation_it_can_hold() {
+        assert_eq!(round_floor([4, 9, 7]), Some(10));
+        assert_eq!(round_floor([]), None);
+        assert_eq!(round_floor([u64::MAX]), None);
+    }
+
+    #[test]
+    fn a_pass_cut_short_while_removing_is_followed_at_once() {
+        // Stopped at its cap: a backlog is left.
+        assert!(!waits_after(1_000, 1_000, false));
+        // Its time ran out while it removed.
+        assert!(!waits_after(3, 1_000, true));
+        // Its time ran out with nothing due, or it reached the end.
+        assert!(waits_after(0, 1_000, true));
+        assert!(waits_after(12, 1_000, false));
     }
 }

@@ -997,8 +997,14 @@ until the record has not been written for `--ended-record-age-secs`
 (86400, a day, by default; 7200 at least). The release of a delete's
 hold writes an empty entry under `state/<tenant>/<app>/ended/`; every
 pass period the app's collecting node (the lowest-id live node of 0.15
-or later) lists that index from a cursor (ten pages at most) and starts
-up to 1,000 removals, four at once. A removal takes the record under a
+or later) lists that index, each class from a cursor of its own (ten
+pages a class at most), takes the classes in turn, and starts up to
+1,000 removals, from four to 32 at once as many are due and the node has
+resident room to spare. A pass cut short while it removed is followed by
+the next at once, so a backlog is worked with no pause; a record read
+too young to be due is not read again before it can be. Each round of
+up to 64 actors raises the generation floor once, before its removals.
+A removal takes the record under a
 hold, only as listed and naming nobody, restores the actor and checks
 that its database is a delete's own (or empty) with nothing written
 since, that nothing older than the delete is left, that it has no alarm

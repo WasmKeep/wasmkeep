@@ -31,6 +31,15 @@ const ENTRIES_EVERY: Duration = Duration::from_secs(1);
 /// least a minute of rounds.
 const ENTRY_TRIES: u32 = 60;
 
+/// The app's generation floor as a round of the removal pass raised it,
+/// answered, in this node's lease `epoch` (ADR 0054, amendment 26): kept
+/// for that round only, never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FloorCovered {
+    pub(crate) epoch: u64,
+    pub(crate) floor: u64,
+}
+
 /// What this node keeps for the removal of ended actors' records.
 #[derive(Debug, Default)]
 pub(crate) struct Removals {
@@ -286,20 +295,54 @@ impl Cluster {
         }
     }
 
+    /// The app's generation floor raised to at least `g` for a round of
+    /// the removal pass, before any removal of the round begins (ADR 0054,
+    /// amendment 26): under the same fence as a removal's own raise (this
+    /// node's lease in its current epoch, the app neither deleted nor
+    /// restoring, a floor never created). `None` unless the raise was
+    /// answered: each removal of the round then raises the floor itself.
+    pub(crate) async fn cover_floor(self: &Arc<Self>, g: u64) -> Option<FloorCovered> {
+        self.fresh_app_epoch_ok().await.ok()?;
+        let epoch = self.validity.epoch();
+        let may_send = self.removal_may_send(epoch);
+        if !may_send() {
+            return None;
+        }
+        let key = wasmkeep_cluster::generation_floor::key(&self.root);
+        match removal::raise_floor(
+            &self.control_keys,
+            &key,
+            g,
+            &may_send,
+            &self.removal_attempt(),
+        )
+        .await
+        {
+            Ok(()) => Some(FloorCovered { epoch, floor: g }),
+            Err(e) => {
+                tracing::debug!(error = %e, "removal pass: raising the generation floor for a round failed");
+                None
+            }
+        }
+    }
+
     /// Steps 3 to 7 of a removal (ADR 0054, section 4) of `address`, under
     /// `hold` taken out of its cell in lease `epoch`
     /// ([`LeaseHold::take_for_removal`]), over `history` as its judgment
-    /// listed it.
+    /// listed it. `covered`: what the pass's round raised the floor to
+    /// ([`Self::cover_floor`]), trusted only in the epoch it was raised in.
     pub(crate) async fn run_removal(
         self: &Arc<Self>,
         address: &ActorAddress,
         hold: &Hold,
         epoch: u64,
         history: &[String],
+        covered: Option<FloorCovered>,
     ) -> Result<Removed, removal::RemovalError> {
         let keys = self.removal_keys(address);
         let may_send = self.removal_may_send(epoch);
         let give_up = self.removal_give_up();
+        let covered = covered.filter(|c| c.epoch == epoch).map_or(0, |c| c.floor);
         removal::remove(
             &self.control_keys,
             &SystemClock,
@@ -307,6 +350,7 @@ impl Cluster {
             hold.generation,
             &hold.version,
             history,
+            covered,
             may_send,
             give_up,
             self.removal_attempt(),
@@ -314,15 +358,17 @@ impl Cluster {
         .await
     }
 
-    /// Lists a page of the app's ended index after `after` (a key
-    /// relative to the bucket prefix): each entry's class, record segment,
-    /// generation and key, and where the next page starts.
-    pub(crate) async fn list_ended_page(
+    /// Lists a page of `class`'s folder of the ended index after `after`
+    /// (a key relative to the bucket prefix, or the folder's start): each
+    /// entry's record segment and generation, and where the next page
+    /// starts (`None`: the folder's end).
+    pub(crate) async fn list_ended_class_page(
         &self,
+        class: &str,
         after: Option<&str>,
-    ) -> Result<(Vec<Ended>, Option<String>), String> {
+    ) -> Result<(Vec<(String, u64)>, Option<String>), String> {
         use wasmkeep_cluster::store::Store as _;
-        let folder = format!("{}/", self.root.base(Family::Ended));
+        let folder = removal::ended_class(&self.root, class);
         let page = tokio::time::timeout(
             self.lease_attempt.saturating_mul(2),
             self.control_keys
@@ -336,13 +382,8 @@ impl Cluster {
             .into_iter()
             .filter_map(|m| {
                 let rest = m.key.strip_prefix(&folder)?;
-                let (class, rest) = rest.split_once('/')?;
                 let (record, generation) = removal::parse_entry(rest)?;
-                Some(Ended {
-                    class: class.to_owned(),
-                    record: record.to_owned(),
-                    generation,
-                })
+                Some((record.to_owned(), generation))
             })
             .collect();
         Ok((entries, page.next))
@@ -817,17 +858,6 @@ impl Cluster {
         let room = ENTRIES_MAX.saturating_sub(queued.len());
         queued.splice(0..0, clears.into_iter().take(room));
     }
-}
-
-/// One entry of the ended index, as listed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Ended {
-    /// The actor's class.
-    pub(crate) class: String,
-    /// Its ownership record's key segment (as `owners/<class>/` lists it).
-    pub(crate) record: String,
-    /// The generation of the hold whose release wrote it.
-    pub(crate) generation: u64,
 }
 
 /// Whether two positions are the same place in a history (the checksum

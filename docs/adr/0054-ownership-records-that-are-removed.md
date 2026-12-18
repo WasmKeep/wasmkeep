@@ -279,7 +279,10 @@ upgrade checks, and the traces' key families.
   most 1,000 removals, 4 at a time, within the pass period. Each entry is
   a candidate once its record is older than *A*: one HEAD or GET of the
   record decides, and a record changed since the entry (a later
-  generation) clears the entry instead.
+  generation) clears the entry instead. *(Since 0.17, the classes are
+  taken in turn, 4 to 32 jobs at once as many are due, with no pause
+  while a backlog lasts, and the floor raised once per round:
+  [amendment 26](#amendment-of-017-2026-12-18).)*
 - **Idle expiry**, inline: when its job finds a deleted actor
   (`Kept("deleted")`) whose record is older than *A*, it runs steps 3 to
   7 under the hold it already has, instead of releasing.
@@ -1120,3 +1123,134 @@ What the build found, and what it changed in the record above.
 
     In `witness_takeover.rs`: `a_peer_held_backlog_is_not_reclaimed`.
     `actor/reclaim.rs` has the unit tests.
+
+## Amendment of 0.17 (2026-12-18)
+
+26. **The removal pass keeps up with a backlog** (#669). Measured on
+    `0.15.0`, one collector removed about 1,780 actors an hour at most
+    while a backlog lasted: four jobs at once of about 4 s each, a pass
+    cut at its 10-minute period and then a sleep of another period. The
+    ended index was followed in key order, so one class's backlog of
+    2,665 actors held another class's ended actors about 1.5 h past their
+    age. Per removal the pass also sent about 23 GETs and 4.8 LISTs, most
+    of them reads of records not due yet, read again every pass. Five
+    changes, in the server's pass only (`actor/removal.rs`) and in the
+    pure rules of `wasmkeep_cluster::removal`:
+    - **Classes in turn.** Each deployed class's folder of the index
+      (`ended/<class>/`) is listed from a cursor of its own, at most ten
+      pages a class a pass. The actors listed are taken in rounds of at
+      most 64 (`removal::ROUND`), one from each class in turn
+      (`removal::in_turn`). A class's backlog no longer holds back the
+      classes that sort after it: each class gets a share of every round.
+    - **Jobs at once grow with what is due.** A round runs as many jobs
+      at once as it found actors due, from 4 to 32 (`removal::jobs_for`).
+      32 is the node's restore reads at once, since each job restores its
+      actor. Above 4 a round uses only the resident room the node has to
+      spare, two slots kept free, because a job holds a resident slot
+      while it runs and a removal never makes room by evicting an actor
+      in use. A node with no room runs four, as before.
+    - **No pause while a backlog lasts.** A pass that stopped at its cap
+      of 1,000 jobs, or whose time ran out (or a class reached its page
+      limit) while it removed, is followed by the next at once, not after
+      a period (`removal::waits_after`). A pass that reached every class's
+      end, or met only entries not due yet, waits a period as before, so
+      10,000 entries not due yet are not listed and read in a loop.
+    - **The generation floor raised once per round**, before any removal
+      of the round. The pass has read each due actor's record, and a
+      removal acquires the record only unchanged since that read
+      (`acquire_unchanged`), at one generation above it. So the round
+      knows the highest generation any of its removals can hold
+      (`removal::round_floor`). It raises the app's floor to that
+      generation (`Cluster::cover_floor`) and starts the round's jobs only
+      after this answers. The raise is the one of step 3: under this
+      node's lease in its current epoch, the app neither deleted nor
+      restoring, a floor never created, `markers` kept.
+
+      Each job then skips step 3 only if its own hold's generation is at
+      or below what the round raised, and only in the lease epoch the
+      raise was made in. Otherwise (a raise without an answer, a lapse
+      since, a record changed between the read and the acquisition, so
+      the acquisition fails anyway) it raises the floor itself, as
+      before.
+
+      **Why the order of section 4 still holds.** Step 3's rule is that
+      the floor is at least *G* before the mark at *G* is written. A raise
+      answered before the job began is before its mark. The floor never
+      goes down while the node's lease epoch lasts:
+      - only a removal, a finish, a seed and a restore write it;
+      - the first three only raise it;
+      - a restore runs with no node of the app live (ADR 0045, section 2),
+        so this node's epoch ends first;
+      - an app delete deletes it, and then no raise or mark is sent (the
+        app's fence).
+
+      What the round raised is kept in memory for that round only, never
+      stored. A restarted collector, or one whose lease lapsed, raises it
+      again.
+
+      **A floor raised higher than a removal needed is harmless.** This
+      happens for a candidate judged not ended, or changed since. The
+      floor only bounds a seeded record from below (ADR 0045). Live
+      actors' records are above it or are acquired one generation up
+      from their own. The reclaim of local copies (amendment 25) keeps
+      sidecars above the floor. A higher floor makes more copies
+      candidates there, but each is still reclaimed only with its record
+      absent and its history empty. Idle expiry's inline removal and a
+      finisher raise the floor themselves, as before.
+    - **Fewer reads per removal where the pass holds the answer.**
+      - The floor's GET, and its PUT whenever it rose, go from once per
+        removal to once per round.
+      - A record read and found written within `ended_record_age` is
+        remembered: its class, its record segment, the generation of its
+        highest entry, and the time before which it cannot be due (its
+        last write, the age and the skew bound, on this node's clock). It
+        is not read again before then, unless a higher entry is listed.
+        Every write of a record makes it younger, so a record cannot be
+        due earlier than remembered. Skipping it only puts its removal
+        off, never brings it forward. At most 100,000 records are
+        remembered; the memory is lost with a restart or a change of
+        collector.
+      - The record's second read, by the acquisition, stays: it is the
+        read the conditional write is made on.
+
+    **The bound reached**, by the constants, not measured. Throughput is
+    the jobs at once divided by one removal's wall time. On the test
+    cluster of #669 one removal took about 4 s, so:
+    - with 32 jobs, about 8 removals a second, 28,800 an hour;
+    - on a node with no resident room to spare, 4 jobs, about 3,600 an
+      hour, against about 1,780, since the pause went;
+    - at most 1,000 jobs a pass, with the next pass at once.
+
+    The number on a real cluster is a measurement for after the release.
+    If one collector still removes fewer actors an hour than end, a
+    later change shares the work among live nodes.
+
+    Requests per removal: the floor's GET leaves every removal but the
+    first of a round. A record not due is read once until it can be due,
+    not once per pass.
+
+    **No gate, no new format.** The pass writes nothing a removal did not
+    write before: the same floor, mark and deletes. A `0.16` collector and
+    a `0.17` one remove alike; only the collector, one node at a time,
+    runs the pass.
+
+    **Tests.**
+    - In `wasmkeep_cluster::removal`: `a_floor_its_round_raised_is_not_read_again`,
+      `jobs_grow_with_what_is_due_into_the_room_to_spare`,
+      `classes_are_taken_in_turn`,
+      `a_round_raises_the_floor_to_the_highest_generation_it_can_hold`,
+      `a_pass_cut_short_while_removing_is_followed_at_once`.
+    - In the cluster tests (`removal.rs`):
+      `a_backlog_larger_than_a_pass_falls_class_by_class_with_no_pause`
+      has 2,400 ended actors in one class and three in a class that
+      sorts after it. The three go in the first round; the backlog never
+      stands still for half a period while it lasts; and the floor gets
+      fewer requests than a quarter of the removals.
+    - In `sim/tests/madsim_removal.rs`: half the remover's removals are
+      preceded by a round's raise, the rest rely on an earlier one (below
+      their generation once the actor was taken since). Now and then the
+      remover stops right after a round's raise and starts again,
+      remembering none. The broken variant that trusts any raise of its
+      round, even below its own generation, is caught (a generation
+      reused). The simulation has one actor, so its round is one
+      removal.
