@@ -636,7 +636,7 @@ impl ActorService {
                 move |state: &mut ActorState, waited| {
                     state.record_mailbox_wait(waited);
                     Box::pin(async move {
-                        state.alarm(delivery.hint, delivery.swept, apart).await;
+                        Box::pin(state.alarm(delivery.hint, delivery.swept, apart)).await;
                         // Set when another node turned out to own it; and
                         // whether nothing of the actor is held here (its
                         // alarm handed off, or not runnable now).

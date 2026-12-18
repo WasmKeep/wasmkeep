@@ -20,7 +20,7 @@ wasmkeep-storage = { path = "crates/wasmkeep-storage" }
 wasmkeep-cluster = { path = "crates/wasmkeep-cluster" }
 # Exact versions are pinned here; wasmtime stays on one version per milestone
 # (see ROADMAP.md) and is never bumped in a feature change.
-wasmtime = { version = "=50.0.4", default-features = false, features = [
+wasmtime = { version = "=50.0.5", default-features = false, features = [
   "std",
   "runtime",
   "cranelift",
@@ -35,10 +35,10 @@ wasmtime = { version = "=50.0.4", default-features = false, features = [
   "component-model-async",
 ] }
 # Reads a component's own import and export names before it is compiled
-# (crates/wasmkeep-runtime/src/p3.rs): the version Wasmtime 50.0.4 uses.
+# (crates/wasmkeep-runtime/src/p3.rs): the version Wasmtime 50.0.5 uses.
 wasmparser = { version = "=0.261.0", default-features = false, features = ["std", "component-model"] }
-wasmtime-wasi = { version = "=50.0.4", default-features = false, features = ["p2", "p3"] }
-wasmtime-wasi-http = { version = "=50.0.4", default-features = false, features = ["p2", "p3", "default-send-request"] }
+wasmtime-wasi = { version = "=50.0.5", default-features = false, features = ["p2", "p3"] }
+wasmtime-wasi-http = { version = "=50.0.5", default-features = false, features = ["p2", "p3", "default-send-request"] }
 hyper = { version = "=1.12.0", features = ["server", "client", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio", "http1", "client-legacy"] }
 tower-service = "=0.3.3"

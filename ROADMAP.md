@@ -33,7 +33,7 @@ its [upgrading page](docs/deploy/upgrading-to-0.16.md).
 4. **Pool limits for a whole cluster**: one bound on a binding's
    connections across all nodes, not per node
    ([ADR 0055](docs/adr/0055-pool-limits-for-a-whole-cluster.md)).
-5. **Wasmtime stays 50.0.4**. 51.0.1 was measured against 0.15 and
+5. **Wasmtime stays on 50.x (50.0.5)**. 51.0.1 was measured against 0.15 and
    held: one restore row was 1.2 % slower with no cause found, and 51
    brings nothing 0.16 needs. 0.17 moves to Wasmtime 52. The WASI 0.3
    re-check on 51.0.1 is in
