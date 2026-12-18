@@ -7967,6 +7967,39 @@ fn the_heartbeat_age_leaves_out_every_node_id_of_the_process() {
     assert_eq!(ages, [800]);
 }
 
+/// An early read that never ends (its task cancelled, or a panic in it)
+/// counts as failed for the process: its heartbeat is not left marked
+/// under way, and the next runtime due reads it instead of waiting for a
+/// read that will never land.
+#[tokio::test]
+async fn a_cancelled_early_read_is_no_read_for_the_process() {
+    let store = Arc::new(SlowNodeReads::default());
+    let a = joined_runtime(&store, Duration::from_secs(1), 5_000).await;
+    let body = node_lease_body("c", "live", "f00d", now_ms());
+    store
+        .inner
+        .put(&StorePath::from("nodes/c"), body.into_bytes().into())
+        .await
+        .unwrap();
+    a.want_listing();
+    let held = std::time::Instant::now();
+    while a.trust_ends.lock().unwrap().get("c").is_none() {
+        assert!(held.elapsed() < Duration::from_secs(5), "c never trusted");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let w = a.trust_ends.lock().unwrap()["c"].0;
+    *store.hang.lock().unwrap() = Some("nodes/c".to_owned());
+    let mut read_early = HashMap::new();
+    let cut = tokio::time::timeout(
+        Duration::from_millis(200),
+        a.read_early(&["c".to_owned()], &mut read_early),
+    )
+    .await;
+    assert!(cut.is_err(), "the hanging read ended");
+    let next = a.transport.rounds.read_early([("c".to_owned(), w)]);
+    assert_eq!(next.read, ["c"], "{next:?}");
+}
+
 /// A read one runtime of a process makes is applied to every runtime in
 /// the process's rounds as it lands, and a read issued before one already
 /// applied changes nothing for any of them (ADR 0020, amendment of

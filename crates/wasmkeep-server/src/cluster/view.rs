@@ -237,7 +237,15 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
                 }
             };
             let ids = match early {
-                Planned::Tick => break,
+                Planned::Tick => {
+                    // Still waiting for another runtime's early read at the
+                    // period's end: planned again next period, read by this
+                    // runtime unless that read has landed by then.
+                    for id in pending.drain(..) {
+                        read_early.remove(&id);
+                    }
+                    break;
+                }
                 Planned::Again => continue,
                 Planned::Read(ids) => ids,
             };
@@ -251,6 +259,23 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
             }
             pending.extend(c.read_early(&ids, &mut read_early).await);
         }
+    }
+}
+
+/// Ends the process's early reads of `read` when dropped
+/// ([`super::process::Transport::early_reads_ended`]): those in `failed`
+/// failed, and every one of them if the read never finished (cancelled,
+/// or a panic).
+struct EarlyReadsEnd<'a> {
+    transport: &'a super::process::Transport,
+    read: &'a [String],
+    failed: Option<Vec<String>>,
+}
+
+impl Drop for EarlyReadsEnd<'_> {
+    fn drop(&mut self) {
+        let failed = self.failed.as_deref().unwrap_or(self.read);
+        self.transport.early_reads_ended(self.read, failed);
     }
 }
 
@@ -1437,9 +1462,16 @@ impl Cluster {
             std::sync::atomic::Ordering::Relaxed,
         );
         tracing::debug!(peers = ?ids, "reading heartbeats early: their trust would end before the next round lands");
-        let failed = self.read_planning(&ids).await;
+        // Ended whatever happens: a read cancelled or that panicked
+        // counts as failed, so no heartbeat stays marked under way.
+        let mut ended = EarlyReadsEnd {
+            transport: &self.transport,
+            read: &early.read,
+            failed: None,
+        };
         // Applied by now: a runtime that waited for them plans again.
-        self.transport.early_reads_ended(&early.read, &failed);
+        ended.failed = Some(self.read_planning(&ids).await);
+        drop(ended);
         early.pending
     }
 
