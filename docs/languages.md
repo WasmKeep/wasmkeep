@@ -53,7 +53,7 @@ the component carries an interpreter or a managed runtime, and is larger.
 | **Go (standard)** | Supported, by exception until 2027-03-10 (embedded runtime) | T | [Go SDK](../sdks/go#standard-go), the same source as on TinyGo; [componentize-go](https://github.com/bytecodealliance/componentize-go) 0.5.4 with Go 1.27 (`scripts/install-standard-go.sh` installs both, pinned) | Limited upstream (async worlds need a patched Go, golang/go#76775) | Counter, [chat room](../examples/go-std-chat-room) and [jobs app](../examples/go-std-jobs) (KV, queue and workflow clients) pass, and outbound HTTP and alarms; 2.75 MB. On a 4-vCPU VM, 526 µs of CPU per request (1.5× Rust, 1.3× TinyGo) and 1.89 MB per actor (7.5× Rust), with a shorter tail than TinyGo ([measured](benchmarks.md#standard-go-against-tinygo-and-rust)); see [standard Go](#standard-go-through-componentize-go). Exception: its nightly case reaches 90 days green on 2027-03-10 |
 | **D** | Experimental | W | [D SDK](../sdks/d) over `wit-bindgen d`; LDC (1.43 in CI) with `-betterC`, clang + wasi-libc, the WASI 0.1 adapter | Unknown | Counter, [chat room](../examples/d-chat-room) and [jobs app](../examples/d-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 88 KB. Missing for Supported: the batch helper for outbound HTTP, and numbers from `bench/run.sh` (see [D](#d)) |
 | **MoonBit** | Experimental | M | [MoonBit SDK](../sdks/moonbit) over `wit-bindgen moonbit`; `moon build --target wasm` (MoonBit 0.10.20 in CI), then `wasm-tools component embed --encoding utf16` and `component new` | In progress upstream | Counter, [chat room](../examples/moonbit-chat-room) and [jobs app](../examples/moonbit-jobs) (KV, queue and workflow clients) pass, and so does its outbound HTTP; 49 KB. Missing for Supported: the batch helper, numbers from `bench/run.sh`, and a year without a breaking upstream change (the language is pre-1.0) (see [MoonBit](#moonbit)) |
-| **C# / .NET** | Experimental (spike; embedded runtime) | N | [componentize-dotnet](https://github.com/bytecodealliance/componentize-dotnet) 0.8.0-preview with NativeAOT-LLVM, straight on its bindings | In progress upstream | The [counter](../examples/csharp-counter) passes; 929 KB stripped. No SDK, chat room or numbers from `bench/run.sh`; every tool is preview (see [C#](#c-spike)) |
+| **C# / .NET** | Experimental (spike; embedded runtime) | N | [componentize-dotnet](https://github.com/bytecodealliance/componentize-dotnet) 0.8.0-preview with NativeAOT-LLVM, straight on its bindings | In progress upstream | The [counter](../examples/csharp-counter) passes; 929 KB stripped. No SDK or chat room, and no published numbers yet (`bench/run.sh` measures it as `wasmkeep-csharp` when .NET is installed); every tool is preview (see [C#](#c-spike)) |
 
 ### WASI 0.3
 
@@ -420,8 +420,18 @@ What works:
   the app implements two generated interfaces (`IActorWorldExports` for
   the five hooks, `IIncomingHandlerExports` for requests) and calls the
   imports as static methods (`IStorageImports.Exec`, ...).
-- **One build command.** `dotnet build` restores the compiler and the
-  tools it needs and writes a WASI 0.2 component directly; no adapter.
+- **One build command.** `build.sh` runs `dotnet build`, which restores
+  the compiler and the tools it needs and writes a WASI 0.2 component
+  directly; no adapter.
+- **Pinned inputs.** `packages.lock.json` pins every NuGet package by
+  content hash, and CI restores in locked mode. `build.sh` hands the
+  compiler the wasi-sdk 29 that `scripts/install-wasi-sdk.sh` checks by
+  SHA-256 (or `WASI_SDK`); a bare `dotnet build` would let
+  componentize-dotnet download one with no checksum.
+- **Memory per actor.** `Counter.csproj` sets a smaller GC segment
+  (`--runtimeopt:GCSegmentSize`): at the default, the garbage collector's
+  first segment stays resident in every instance, and each resident actor
+  held several times the memory. `bench/compare` showed no throughput cost.
 - **Errors as exceptions.** A WIT error result is thrown as a
   `WitException`; a hook fails its event by throwing
   `WitException<string>`.
@@ -442,7 +452,8 @@ What is missing:
 - **No SDK.** The code names generated types in full
   (`ActorWorld.wit.Imports.wasi.http.v0_2_12.ITypesImports.OutgoingResponse`)
   and does its own HTTP plumbing; an SDK on the bindings, the chat room
-  and numbers from `bench/run.sh` come before a tier above experimental.
+  and published numbers from `bench/run.sh` come before a tier above
+  experimental.
 - **Size.** 2.5 MB as built, 929 KB with its debug sections stripped
   (`wasm-tools strip --all`, which `build.sh` runs): NativeAOT compiles
   the runtime and the garbage collector in.

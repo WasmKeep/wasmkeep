@@ -156,6 +156,21 @@ The text under a version's heading is its GitHub release text
   any of them, not read by each. A record read too young to be due is not read again
   before it can be. No new format and no gate: 0.16 nodes are
   unaffected.
+- **The C# counter (Experimental)** uses much less memory per resident
+  actor, has a `bench/compare` target, and builds from pinned inputs.
+  - **Memory:** `examples/csharp-counter/Counter.csproj` sets a smaller
+    GC segment (`--runtimeopt:GCSegmentSize=400000`). At the default, the
+    GC's first segment stayed resident in every instance. `bench/compare`
+    showed no throughput cost.
+  - **Benchmarks:** `bench/compare` takes `wasmkeep-csharp`, and
+    `bench/run.sh` adds it when `examples/csharp-counter/build.sh`
+    succeeds (it needs the .NET 10 SDK).
+  - **Supply chain:** `build.sh` hands componentize-dotnet a wasi-sdk 29
+    checked by SHA-256 (`WASI_SDK`, or `scripts/install-wasi-sdk.sh`
+    into `~/.wasi-sdk`), where it used to download one with no checksum.
+    `packages.lock.json` pins every NuGet package by content hash; CI
+    restores in locked mode and installs exactly .NET SDK 10.0.405, whose
+    runtime patch the lock file records.
 
 ### Fixed
 

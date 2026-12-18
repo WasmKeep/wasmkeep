@@ -12,10 +12,21 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <SelfContained>true</SelfContained>
     <AssemblyName>counter</AssemblyName>
+    <!-- packages.lock.json pins every package by content hash; CI (CI=true)
+         restores in locked mode, so a changed package fails the build. -->
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="BytecodeAlliance.Componentize.DotNet.Wasm.SDK" Version="0.8.0-preview00011" />
     <PackageReference Include="runtime.linux-x64.microsoft.dotnet.ilcompiler.llvm" Version="10.0.0-rc.1.26306.1" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- A smaller GC segment (the value is hex bytes). At the default, the
+         GC's first segment stays resident in every instance, so each
+         resident actor held several times the memory; bench/compare showed
+         no throughput cost for the smaller one. -->
+    <IlcArg Include="--runtimeopt:GCSegmentSize=400000" />
   </ItemGroup>
   <ItemGroup>
     <!-- The bindings come from the actor world, generated on every build. -->
