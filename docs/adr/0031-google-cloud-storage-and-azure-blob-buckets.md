@@ -290,6 +290,10 @@ safety reads (1 GET/s together); it also omitted the actor-restore intent
 LIST (one a minute), the minute file-usage GETs and collector maintenance.
 Including the empty hourly file passes, over 30 days the corrected totals
 are about **2.593 million PUTs, 0.952 million LISTs and 26.052 million GETs**.
+Since 0.10 the lease remover, the lowest-id live node of each app, also
+lists the keys of `nodes/` every 15 s (ADR 0020, amendment of 2026-11-27):
+0.067 LIST/s on that node, 0.173 million LISTs a month, so about 1.125
+million LISTs in all. The table below predates it and leaves it out.
 
 The 0.6.0 ten-minute loopback measurement on `14f7ea2` reported
 3.1–3.3 GET/s. The source-attributed repeat and its raw key/status counts
