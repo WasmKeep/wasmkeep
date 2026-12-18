@@ -1114,19 +1114,45 @@ fn write_locally(data: &Path, name: &str) {
         .unwrap();
 }
 
-/// Raises the app's generation floor to `generation`, as removals would.
+/// Raises the app's generation floor to `generation`, as removals would:
+/// upward only, by conditional writes, keeping `markers none` (#732: a
+/// blind write of `markers kept` over it is a downgrade no writer makes
+/// of an existing floor, and a node then refuses, by design, to seed a
+/// new actor).
 async fn raise_floor(store: &Arc<dyn ObjectStore>, generation: u64) {
+    use wasmkeep_cluster::generation_floor::{self as gf, GenerationFloor, Markers};
     let root = StateRoot::new("", "default", "default");
-    let key = object_store::path::Path::from(format!(
-        "{}{}",
-        root.prefix(),
-        wasmkeep_cluster::generation_floor::key(&root)
-    ));
-    let floor = wasmkeep_cluster::generation_floor::GenerationFloor {
+    let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(Arc::clone(store), "");
+    let to = GenerationFloor {
         generation,
-        markers: wasmkeep_cluster::generation_floor::Markers::Kept,
+        markers: Markers::None,
     };
-    store.put(&key, floor.encode().into()).await.unwrap();
+    assert_eq!(gf::raise(&bucket, &gf::key(&root), to).await.unwrap(), to);
+}
+
+/// #732: an app whose generation floor is far above any history (many
+/// removals raise it: 311 after a 24 h soak) gives a new actor its first
+/// record just above the floor, and the actor wakes on another node above
+/// that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_actor_starts_just_above_a_floor_far_above_any_history() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = removing("a", da.path(), &store, unplaced).await;
+    let b = removing("b", db.path(), &store, unplaced).await;
+    settle().await;
+    // The first acquisition of the app gives it its floor, `markers none`.
+    create_at(&a, "first").await;
+    raise_floor(&store, 1_000).await;
+    create_at(&a, "fresh").await;
+    assert_eq!(record_generation(&store, "fresh").await, Some(1_001));
+    released(&store, "fresh").await;
+    assert!(!keeps_files_of(db.path(), "fresh"));
+    let r = send(b.addr, "POST", "/actor/t/fresh/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+    let woken = record_generation(&store, "fresh").await.unwrap();
+    assert!(woken > 1_001, "woken on b at {woken}, not above 1001");
+    assert!(keeps_files_of(db.path(), "fresh"), "b did not wake t/fresh");
 }
 
 /// #719, the job's guards: `b` held four actors. `t/hist` lost its record
