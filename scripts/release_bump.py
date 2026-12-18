@@ -262,6 +262,28 @@ def bump(root, old, new, date):
     return sorted(edits)
 
 
+def covered_transition(read_parent, old, new):
+    """None when the parent's CI already ran its code as `new` could
+    behave: the next patch (formats are gated on the minor version), or the
+    minor version scripts/next-release-suites.sh ran the parent's cluster
+    suites as (its default: the next minor, never below its floor). Else
+    the reason: a major release, a skipped version, or no such script."""
+    o, n = parse_version(old), parse_version(new)
+    if n == (o[0], o[1], o[2] + 1):
+        return None
+    if n[0] != o[0] or n[1] != o[1] + 1 or n[2] != 0:
+        return f'{old} to {new} is neither the next patch nor the next minor release'
+    try:
+        text = read_parent('scripts/next-release-suites.sh')
+    except BumpError:
+        return f'the parent has no scripts/next-release-suites.sh: its CI never ran as {new}'
+    floor = re.findall(r'^\s*default_next=([0-9]+\.[0-9]+\.[0-9]+)\s*$', text, re.M)
+    ran = n if not floor else max(n, parse_version(floor[0]))
+    if len(floor) > 1 or ran != n:
+        return f"the parent's CI ran its cluster suites as {'.'.join(map(str, ran))}, not as {new}"
+    return None
+
+
 # A commit's diff from its parent may hold these and be a release's version
 # bump: what `planned` writes, Cargo.lock files that check_lock accepts, and
 # CHANGELOG.md, which no build or test reads (the release text comes from
@@ -280,6 +302,9 @@ def release_only(read_parent, read_commit, parent_files, changes, version):
         check_order(old, version)
     except (AttributeError, BumpError) as error:
         return [f'the parent has no version this bumps to {version}: {error}']
+    reason = covered_transition(read_parent, old, version)
+    if reason:
+        return [reason]
     try:
         heading = re.search(r'^## ' + re.escape(version) + r' \((\d{4}-\d\d-\d\d)\)[ \t]*$',
                             read_commit('CHANGELOG.md'), re.M)

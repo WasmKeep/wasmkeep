@@ -557,6 +557,27 @@ class ReleaseOnly(ReleaseCommits):
         self.write({'CHANGELOG.md': '## 0.13.1 (2026-12-09)\n\nFixed, again.\n'})
         self.assertTrue(self.reasons(self.commit('a later edit'), '0.13.1'))
 
+    def test_covered_transitions(self):
+        script = '  default_next=0.17.0\n'
+
+        def read(files):
+            def read(path):
+                if path not in files:
+                    raise rb.BumpError('not in the commit')
+                return files[path]
+            return read
+        with_script = read({'scripts/next-release-suites.sh': script})
+        self.assertIsNone(rb.covered_transition(with_script, '0.16.3', '0.16.4'))
+        self.assertIsNone(rb.covered_transition(read({}), '0.16.3', '0.16.4'))
+        self.assertIsNone(rb.covered_transition(with_script, '0.16.3', '0.17.0'))
+        self.assertIsNone(rb.covered_transition(with_script, '0.17.2', '0.18.0'))
+        for old, new, files in (('0.15.1', '0.16.0', with_script),   # ran as 0.17.0
+                                ('0.16.3', '0.17.0', read({})),      # no such script
+                                ('0.16.3', '0.16.5', with_script), ('0.16.3', '0.18.0', with_script),
+                                ('0.16.3', '0.17.1', with_script), ('0.16.3', '1.0.0', with_script)):
+            with self.subTest(old=old, new=new):
+                self.assertIsNotNone(rb.covered_transition(files, old, new))
+
     def test_a_merge_commit(self):
         commit = self.release()
         self.git('switch', '-q', '-c', 'other', self.parent)
@@ -588,14 +609,17 @@ args = sys.argv[1:]
 runs = json.loads(os.environ['GATE_RUNS'])
 if args[:2] == ['run', 'list'] and 'ci.yml' in args:
     sha = args[args.index('--commit') + 1]
-    print(json.dumps([{'databaseId': r['id'], 'status': r['status'], 'headBranch': r['branch']}
-                      for r in runs.get(sha, [])]))
+    print(json.dumps([{'databaseId': r['id'], 'status': r['status'], 'headBranch': r['branch'],
+                       'event': r.get('event', 'push')} for r in runs.get(sha, [])]))
 elif args[:1] == ['api'] and '/actions/runs/' in args[1]:
     run_id = int(args[1].split('/actions/runs/')[1].split('/')[0])
     for rs in runs.values():
         for r in rs:
             if r['id'] == run_id:
-                for name, conclusion in r['jobs'].items():
+                if r.get('unreadable'):
+                    sys.exit('fake gh: HTTP 502')
+                jobs = r['jobs'].items() if isinstance(r['jobs'], dict) else r['jobs']
+                for name, conclusion in jobs:
                     print(f'{conclusion or "none"}\t{name}')
 else:
     sys.exit('fake gh: unexpected call: ' + ' '.join(args))
@@ -689,6 +713,45 @@ class Gate(ReleaseCommits):
         result = self.refused(commit, {commit: [self.run_(2, full='failure')], self.parent: [self.run_(1)]},
                               'has a full suite that passed')
         self.assertIn("the commit's own full suite concluded failure", result.stdout)
+
+    def test_a_release_commit_whose_own_full_suite_was_skipped_or_cancelled(self):
+        commit = self.release()
+        for full in ('skipped', 'cancelled'):
+            with self.subTest(full=full):
+                self.refused(commit, {commit: [self.run_(2, status='in_progress', full=None),
+                                               self.run_(3, full=full)],
+                                      self.parent: [self.run_(1)]}, 'still running after 2 looks')
+
+    def test_an_unreadable_run_of_the_commit_blocks_rule_2(self):
+        commit = self.release()
+        unreadable = dict(self.run_(3, full='failure'), unreadable=True)
+        for runs in ([self.run_(2, status='in_progress', full=None), unreadable],
+                     [unreadable, self.run_(2, status='in_progress', full=None)]):
+            with self.subTest(first=runs[0]['id']):
+                self.refused(commit, {commit: runs, self.parent: [self.run_(1)]}, 'still running after 2 looks')
+
+    def test_duplicate_job_names_count_as_neither(self):
+        commit = self.release(lambda: self.write({'crates/x/src/lib.rs': 'pub fn g() {}\n'}))
+        for jobs in ([('full suite', 'failure'), ('full suite', 'success')],
+                     [('full suite', 'success'), ('full suite', 'failure')]):
+            with self.subTest(jobs=jobs):
+                self.refused(commit, {commit: [{'id': 2, 'status': 'completed', 'branch': 'main', 'jobs': jobs}]},
+                             'has a full suite that passed')
+        release = self.release()
+        run = self.run_(2, status='in_progress', full=None)
+        run['jobs'] = list(run['jobs'].items()) + [('rustfmt', 'failure')]
+        self.refused(release, {release: [run], self.parent: [self.run_(1)]}, 'still running after 2 looks')
+
+    def test_a_pull_request_run_never_counts(self):
+        commit = self.release()
+        for event in ('pull_request', 'merge_group'):
+            with self.subTest(event=event):
+                result = self.gate(commit, {commit: [dict(self.run_(2), event=event)], self.parent: [self.run_(1)]},
+                                   '--tries', '3')
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f'no CI run for {commit} on main', result.stderr)
+                self.refused(commit, {commit: [self.run_(2, status='in_progress', full=None)],
+                                      self.parent: [dict(self.run_(1), event=event)]}, 'still running after 2 looks')
 
     def test_not_a_release_commit(self):
         commit = self.release(lambda: self.write({'crates/x/src/lib.rs': 'pub fn g() {}\n'}))

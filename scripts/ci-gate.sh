@@ -20,7 +20,10 @@
 #      release commit changes (versions, lockfiles, CHANGELOG.md, docs).
 #      The parent's full suite tested the same code but for the versions.
 #      A full suite of the commit's own that concluded anything but
-#      success (a failure, a cancellation) turns rule 2 off.
+#      success (a failure, a cancellation, a skip) turns rule 2 off, and
+#      rule 2 waits while a run of the commit cannot be read. A job name
+#      that two jobs of a run share counts as neither passed nor running.
+#      A pull request's or merge queue entry's run never counts.
 #
 # While a run that could still decide is queued or in progress, it waits
 # (--pause seconds between looks, 60 by default; at most --tries looks, 0
@@ -71,12 +74,15 @@ if [ -z "$branch" ] && [ -z "$line" ]; then usage; fi
 
 # The runs of ci.yml for a commit on the branches that count, one line
 # "id status" each.
+# A pull request's or a merge queue entry's run never counts, whatever its
+# branch is called.
 runs_of() {
-  gh run list --workflow ci.yml --commit "$1" --limit 100 --json databaseId,status,headBranch \
+  gh run list --workflow ci.yml --commit "$1" --limit 100 --json databaseId,status,headBranch,event \
     | jq -r --arg b "$branch" --arg line "$line" '.[]
+        | select(.event != "pull_request" and .event != "pull_request_target" and .event != "merge_group")
         | select(if $b != "" then .headBranch == $b
                  else .headBranch == "main" or .headBranch == "release/\($line)"
-                      or (.headBranch | startswith("release/\($line).")) end)
+                      or (.headBranch | test("^release/\($line | gsub("\\."; "\\."))\\.[0-9]+$")) end)
         | "\(.databaseId) \(.status)"'
 }
 
@@ -86,9 +92,12 @@ jobs_of() {
     --jq '.jobs[] | "\(.conclusion // "none")\t\(.name)"'
 }
 
-# The conclusion of the job named $2 in the job lines $1, or "none".
+# The conclusion of the one job named $2 in the job lines $1: "none" while
+# it has none (not run yet, or running), "duplicate" when two jobs have the
+# name (neither counts).
 conclusion() {
-  awk -F'\t' -v name="$2" '$2 == name { c = $1 } END { print (c == "" ? "none" : c) }' <<<"$1"
+  awk -F'\t' -v name="$2" '$2 == name { n++; c = $1 }
+    END { print (n > 1 ? "duplicate" : (c == "" ? "none" : c)) }' <<<"$1"
 }
 
 # Rule 2 applies to a release-only commit only.
@@ -105,7 +114,9 @@ fi
 try=0 empty=0
 while :; do
   try=$((try + 1))
-  waiting=0 light_ok="" parent_ok="" listed=0
+  # unread: a run of the commit whose jobs could not be read this look,
+  # which could hold a full suite that failed; rule 2 waits for it.
+  waiting=0 light_ok="" parent_ok="" listed=0 unread=0
   if runs=$(runs_of "$sha"); then
     while read -r id status; do
       [ -n "$id" ] || continue
@@ -113,6 +124,7 @@ while :; do
       if ! jobs=$(jobs_of "$id"); then
         echo "    run $id: its jobs could not be read; looking again"
         waiting=$((waiting + 1))
+        unread=$((unread + 1))
         continue
       fi
       full=$(conclusion "$jobs" "full suite")
@@ -123,7 +135,7 @@ while :; do
       fi
       # A full suite of the commit's own that did not pass says something
       # its parent's cannot: rule 2 is off from then on.
-      if [ -n "$parent" ] && [ "$full" != none ] && [ "$full" != skipped ]; then
+      if [ -n "$parent" ] && [ "$full" != none ]; then
         echo "    run $id: the commit's own full suite concluded $full: its parent's no longer counts"
         parent=""
       fi
@@ -143,6 +155,7 @@ while :; do
   else
     echo "    the CI runs for $sha could not be listed; looking again"
     waiting=$((waiting + 1))
+    unread=$((unread + 1))
     listed=-1
   fi
   if [ -n "$parent" ]; then
@@ -164,7 +177,7 @@ while :; do
     else
       waiting=$((waiting + 1))
     fi
-    if [ -n "$light_ok" ] && [ -n "$parent_ok" ]; then
+    if [ -n "$light_ok" ] && [ -n "$parent_ok" ] && [ "$unread" -eq 0 ]; then
       echo "CI passed on $sha: a release-only commit, its light jobs in run $light_ok, its parent $parent's full suite in run $parent_ok"
       exit 0
     fi

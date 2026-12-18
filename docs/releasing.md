@@ -41,14 +41,20 @@ holds only modified text files, each exactly as the bump from the parent's
 version writes it (the manifests, the SDK versions, the release-pinned
 links in the docs), `Cargo.lock` files in which only WasmKeep's own
 package versions moved, and `CHANGELOG.md`; every copy of the version
-says the release's. Such a commit passes when its parent has a run whose
+says the release's. The bump must be one the parent's CI already ran its
+code as: the next patch (formats are gated on the minor version), or the
+next minor version when that is the one `scripts/next-release-suites.sh`
+ran the parent's cluster suites as; a major release or a skipped version
+gets the rule above. Such a commit passes when its parent has a run whose
 `full suite` passed (the same code, but for the versions) and one run of
 the commit itself has each of these jobs concluded success, not skipped:
 `rustfmt`, `clippy`, `script tests`, `benchmark publication paths` (the
 CHANGELOG section and the versions), `docs site`, `dependency licenses`,
 `cargo-deny (advisories, licenses, sources)`, `MSRV` and `examples` (the
-lockfiles, the packaged Rust SDK). A full suite of the commit's own that
-fails or is cancelled turns this off, and so does a parent whose run was
+lockfiles, the packaged Rust SDK). Pull request and merge queue runs never
+count, a job name two jobs share counts as not passed, and a run of the
+commit that cannot be read is waited for. A full suite of the commit's own
+that fails, is cancelled or is skipped turns this off, and so does a parent whose run was
 cancelled by a later merge: the commit's own full suite is waited for
 then. Any other change, a single line of code or a hand edit beside the
 bump, gets the rule above. The push still runs the commit's full suite;

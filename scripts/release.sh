@@ -143,7 +143,7 @@ prepare() {
     git push --quiet -u origin "$branch"
   fi
   pr=$(gh pr create --repo "$REPO" --base "$base" --head "$branch" --title "$title" \
-    --body "Release $version: the version bump of \`scripts/release.sh prepare\`. Its section in CHANGELOG.md is the release text. Once this is merged, \`scripts/release.sh tag $version\` waits for the full suite on the merge commit.") \
+    --body "Release $version: the version bump of \`scripts/release.sh prepare\`. Its section in CHANGELOG.md is the release text. Once this is merged, \`scripts/release.sh tag $version\` waits for CI on the merge commit (scripts/ci-gate.sh).") \
     || die "cannot open the pull request"
   say "opened $pr: merge it once its checks pass, then scripts/release.sh tag $version"
 }
