@@ -8667,19 +8667,109 @@ async fn a_release_superseded_by_a_later_record_queues_nothing() {
     assert!(a.pending.local_head(&key).is_some(), "the local head went");
 }
 
-/// #718: the read back of a superseded release gets no answer: the
-/// release stays pending, and the pending pass sends it and reads again;
-/// that read answers, so its entry is queued and its erase taken. Before,
-/// a read with no answer gave it up as superseded.
+/// #724, item 1: a release that conflicts reads the record once, and that
+/// read is what judges it: no second read of the record follows. Here
+/// the first read goes through and a second would fail: none is sent, so
+/// the release is handled as landed at once, its entry queued and its
+/// erase taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_release_reads_its_record_once() {
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    let gate = quiet_gate();
+    let (a, key, generation) = shaped_hold_released_over_in(&gate, "once", |generation| {
+        let seq = std::sync::atomic::Ordering::SeqCst;
+        gate.owner_reads_passed.store(1, seq);
+        gate.owner_reads_failed.store(1, seq);
+        OwnerRecord {
+            holder: None,
+            generation,
+            recorded: None,
+        }
+    })
+    .await;
+    assert_eq!(
+        gate.owner_reads_failed
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the record was read a second time"
+    );
+    let entry = format!("{generation:020}");
+    assert!(
+        a.queued_ended_entries().iter().any(|k| k.ends_with(&entry)),
+        "no entry at {generation}: {:?}",
+        a.queued_ended_entries()
+    );
+    assert!(!a.idle_passes.owes(&key), "the owed erase was not taken");
+}
+
+/// #724, item 3: the release of an earlier hold of an actor, handled
+/// after a later hold of it noted its shape or was judged (the earlier
+/// release's answer late, or read back), leaves the later hold's notes:
+/// the later release writes the entry its own shape calls for, and none
+/// once judged not ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_holds_release_leaves_a_later_holds_notes() {
+    use wasmkeep_cluster::hold_cell::HoldHead;
+    use wasmkeep_cluster::lease::Version;
+    use wasmkeep_cluster::node_lease::Hold;
+    use wasmkeep_cluster::recorded_head::Position;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let a = fast_node("a", &store);
+    let reset = Position::Known {
+        generation: 5,
+        txid: 9,
+        checksum: 1,
+    };
+    let hold = |key: &str, generation: u64, acknowledged: Option<Position>| Hold {
+        key: key.to_owned(),
+        generation,
+        version: Version(format!("v{generation}")),
+        previous: None,
+        head: HoldHead {
+            acknowledged,
+            ..HoldHead::default()
+        },
+    };
+    let entry_at_5 = |name: &str| {
+        a.queued_ended_entries()
+            .iter()
+            .any(|k| k.contains(&format!("/{name}/")) && k.ends_with(&format!("{:020}", 5)))
+    };
+    // Its shape noted by the later hold: its entry is written.
+    let shaped = a.owner_key(&ActorAddress::new("t", "c", "shaped").unwrap());
+    a.note_ended_shape(&shaped, 5, reset);
+    a.ended_after_release(&hold(&shaped, 4, None));
+    a.ended_after_release(&hold(&shaped, 5, Some(reset)));
+    assert!(
+        entry_at_5("shaped"),
+        "the later hold's shape was taken: {:?}",
+        a.queued_ended_entries()
+    );
+    // Judged not ended under the later hold: no entry.
+    let judged = a.owner_key(&ActorAddress::new("t", "c", "judged").unwrap());
+    a.judged_not_ended(&judged, 5);
+    a.ended_after_release(&hold(&judged, 4, None));
+    a.note_ended_shape(&judged, 5, reset);
+    a.ended_after_release(&hold(&judged, 5, Some(reset)));
+    assert!(
+        !entry_at_5("judged"),
+        "the later hold's judgement was taken: {:?}",
+        a.queued_ended_entries()
+    );
+}
+
+/// #718: the read of a superseded release gets no answer: the release
+/// stays pending, and the pending pass sends it and reads again; that
+/// read answers, so its entry is queued and its erase taken. Before, a
+/// read with no answer gave it up as superseded.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_back_with_no_answer_is_read_again_by_the_pending_pass() {
     use wasmkeep_cluster::node_lease::OwnerRecord;
     let gate = quiet_gate();
     let (a, key, generation) = shaped_hold_released_over_in(&gate, "unread", |generation| {
-        // From the release on: the conflict's own read goes through,
-        // the read back fails once.
+        // From the release on: the conflict's read fails once.
         let seq = std::sync::atomic::Ordering::SeqCst;
-        gate.owner_reads_passed.store(1, seq);
+        gate.owner_reads_passed.store(0, seq);
         gate.owner_reads_failed.store(1, seq);
         OwnerRecord {
             holder: None,

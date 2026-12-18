@@ -2454,6 +2454,59 @@ pub enum Released {
     Unchanged,
 }
 
+/// What the read after a release's conflict found, when it judged the
+/// release [`Released::Superseded`] (#724): the caller judges on it, with
+/// no second read of the record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadBack {
+    /// The record names nobody at the hold's generation, as
+    /// [`Owners::released_at`] gives it: its version. Within one
+    /// incarnation of the app, a release of this instance landed there.
+    ReleasedAt(Version),
+    /// Any other record, a removal's mark, or none.
+    Other,
+    /// A record this version cannot decode.
+    Unreadable,
+}
+
+/// A release's outcome ([`Owners::release_answer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAnswer {
+    /// What the release did.
+    pub released: Released,
+    /// The version the release wrote when this write's own answer says it
+    /// landed; `None` for every other outcome.
+    pub written: Option<Version>,
+    /// For [`Released::Superseded`]: what the read after the conflict
+    /// found.
+    pub read_back: Option<ReadBack>,
+}
+
+impl ReleaseAnswer {
+    /// An answer that is not known: keep the release pending.
+    pub const PENDING: Self = Self {
+        released: Released::Pending,
+        written: None,
+        read_back: None,
+    };
+
+    fn sent(released: Released, written: Option<Version>) -> Self {
+        Self {
+            released,
+            written,
+            read_back: None,
+        }
+    }
+
+    fn read(released: Released, read_back: Option<ReadBack>) -> Self {
+        Self {
+            released,
+            written: None,
+            read_back,
+        }
+    }
+}
+
 /// How long the resolver of an unresolved acquire waits for a record that
 /// has not changed, by default (ms): `object_store`'s own request timeout
 /// (30 s), so a write the client gave up on has as long again to land
@@ -3317,6 +3370,16 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// what an idle pass (ADR 0042, section 3) remembers, to take the
     /// record later only if it is still that one.
     pub async fn release_written(&self, hold: &Hold) -> (Released, Option<Version>) {
+        let answer = self.release_answer(hold).await;
+        (answer.released, answer.written)
+    }
+
+    /// [`Self::release_written`], with what the read after a conflict
+    /// found when it judged the release superseded
+    /// ([`ReleaseAnswer::read_back`]): a caller that tells a release
+    /// landed with its answer lost from a superseded one judges on that
+    /// read, and sends none of its own (#724).
+    pub async fn release_answer(&self, hold: &Hold) -> ReleaseAnswer {
         // ADR 0035, section 1: a hold acquired in version 2 releases with
         // what it froze (complete if verified, else what it inherited,
         // stamp unchanged) and its carried idle origin.
@@ -3326,12 +3389,12 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         // ADR 0046, rules 3, 5 and 7: the tail it keeps, in version 3 or
         // not written at all.
         let Ok(tail) = hold.head.peers.released_tail(hold.generation) else {
-            return (Released::Pending, None);
+            return ReleaseAnswer::PENDING;
         };
         if let Some(tail) = tail {
             match recorded.as_mut() {
                 Some(r) if self.witness_format() => r.tail = Some(tail),
-                _ => return (Released::Pending, None),
+                _ => return ReleaseAnswer::PENDING,
             }
         }
         // Never a record no reader could decode (a permanent refusal of
@@ -3342,15 +3405,15 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             generation: hold.generation,
             recorded,
         }) else {
-            return (Released::Pending, None);
+            return ReleaseAnswer::PENDING;
         };
         match self
             .bucket
             .replace(&hold.key, body.clone(), &hold.version)
             .await
         {
-            Ok(version) => (Released::Released, Some(version)),
-            Err(BucketError::Unavailable(_)) => (Released::Pending, None),
+            Ok(version) => ReleaseAnswer::sent(Released::Released, Some(version)),
+            Err(BucketError::Unavailable(_)) => ReleaseAnswer::PENDING,
             Err(BucketError::Conflict) => {
                 // The hold was writing its own record again, and that write
                 // landed with the hold not knowing: the record is exactly
@@ -3360,14 +3423,14 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                 // the attempt started.
                 if let Some(version) = self.attempt_landed(hold).await {
                     return match self.bucket.replace(&hold.key, body, &version).await {
-                        Ok(version) => (Released::Released, Some(version)),
-                        Err(BucketError::Unavailable(_)) => (Released::Pending, None),
+                        Ok(version) => ReleaseAnswer::sent(Released::Released, Some(version)),
+                        Err(BucketError::Unavailable(_)) => ReleaseAnswer::PENDING,
                         Err(BucketError::Conflict) => {
-                            (self.still_this_hold(&hold.key, hold.generation).await, None)
+                            self.still_this_hold(&hold.key, hold.generation).await
                         }
                     };
                 }
-                (self.still_this_hold(&hold.key, hold.generation).await, None)
+                self.still_this_hold(&hold.key, hold.generation).await
             }
         }
     }
@@ -3612,22 +3675,33 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     }
 
     /// After a conflict: `Superseded` unless the record still names this
-    /// instance at `generation` (then the release may still be needed).
-    async fn still_this_hold(&self, key: &str, generation: u64) -> Released {
+    /// instance at `generation` (then the release may still be needed),
+    /// with what the read found ([`ReadBack`]); `Pending` with no answer.
+    async fn still_this_hold(&self, key: &str, generation: u64) -> ReleaseAnswer {
+        let superseded = |read| ReleaseAnswer::read(Released::Superseded, Some(read));
         match self.bucket.get(key).await {
-            Ok(Some((body, _))) => match OwnerRecord::decode(&body) {
-                Some(r)
-                    if r.generation == generation
-                        && r.holder
-                            .as_ref()
-                            .is_some_and(|(n, i)| n == &self.node && i == &self.instance) =>
-                {
-                    Released::Pending
+            Ok(Some((body, version))) => {
+                if crate::removal::Mark::decode(&body).is_some() {
+                    return superseded(ReadBack::Other);
                 }
-                _ => Released::Superseded,
-            },
-            Ok(None) => Released::Superseded,
-            Err(_) => Released::Pending,
+                match OwnerRecord::decode(&body) {
+                    Some(r)
+                        if r.generation == generation
+                            && r.holder
+                                .as_ref()
+                                .is_some_and(|(n, i)| n == &self.node && i == &self.instance) =>
+                    {
+                        ReleaseAnswer::PENDING
+                    }
+                    Some(r) if r.generation == generation && r.holder.is_none() => {
+                        superseded(ReadBack::ReleasedAt(version))
+                    }
+                    Some(_) => superseded(ReadBack::Other),
+                    None => superseded(ReadBack::Unreadable),
+                }
+            }
+            Ok(None) => superseded(ReadBack::Other),
+            Err(_) => ReleaseAnswer::PENDING,
         }
     }
 
@@ -4201,6 +4275,67 @@ mod tests {
             Err(AcquireError::Changed),
             "the pass's own release changed the record"
         );
+    }
+
+    /// #724: a release that conflicts is judged on the read it made after
+    /// the conflict, given back with its answer: a record naming nobody
+    /// at the hold's generation (this release, landed with its answer
+    /// lost) gives its version; another record, none, or a body that is
+    /// not a record, superseded; no answer, pending.
+    #[test]
+    fn a_superseded_release_gives_back_what_its_read_found() {
+        use crate::lease::tests::{At, Mem, run};
+        use std::cell::Cell;
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let mut la = NodeLease::new(&mem, At(&t), "nodes/a", "i1", cfg());
+        run(la.start(None)).unwrap();
+        let a = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg());
+        let key = "owners/x";
+        let hold = run(a.acquire(key, || true, async || Ok(1))).unwrap();
+        let answer = run(a.release_answer(&hold));
+        assert_eq!(answer.released, Released::Released);
+        assert_eq!(answer.read_back, None);
+        let written = answer.written.unwrap();
+        // Sent again: it conflicts with itself, and its read shows it.
+        let answer = run(a.release_answer(&hold));
+        assert_eq!(
+            (answer.released, answer.written, answer.read_back),
+            (
+                Released::Superseded,
+                None,
+                Some(ReadBack::ReleasedAt(written.clone()))
+            )
+        );
+        // Another hold's record (this node's, a generation up).
+        let next = run(a.acquire_unchanged(key, |v| *v == written, || true)).unwrap();
+        assert_eq!(next.generation, hold.generation + 1);
+        let answer = run(a.release_answer(&hold));
+        assert_eq!(
+            (answer.released, answer.read_back),
+            (Released::Superseded, Some(ReadBack::Other))
+        );
+        // Released a generation up: not this release.
+        assert_eq!(run(a.release(&next)), Released::Released);
+        assert_eq!(
+            run(a.release_answer(&hold)).read_back,
+            Some(ReadBack::Other)
+        );
+        mem.overwrite(
+            key,
+            Some(b"wasmkeep-owner moved\nstate/t/default/owners/x\n"),
+        );
+        assert_eq!(
+            run(a.release_answer(&hold)).read_back,
+            Some(ReadBack::Unreadable)
+        );
+        mem.overwrite(key, None);
+        assert_eq!(
+            run(a.release_answer(&hold)).read_back,
+            Some(ReadBack::Other)
+        );
+        mem.fail_get_after.set(Some(0));
+        assert_eq!(run(a.release_answer(&hold)), ReleaseAnswer::PENDING);
     }
 
     /// ADR 0042: the read-back after a superseded release. Only a record

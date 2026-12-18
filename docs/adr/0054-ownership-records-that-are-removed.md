@@ -858,8 +858,10 @@ What the build found, and what it changed in the record above.
       Only a release that landed wrote the entry (section 3) and owed the
       delete's second erase (#472), so a delete's release ending this way
       did neither, and nothing was logged. Now a release that comes back
-      `Superseded` reads the record back (`Owners::released_at`, bounded
-      by the release's attempt). A record naming nobody at the
+      `Superseded` is judged on the read of the record that found it
+      superseded, made after its conflict within the release's attempt
+      (`Owners::release_answer`; as built first, a second read,
+      `Owners::released_at`, followed: #724). A record naming nobody at the
       hold's generation is that release: within one incarnation of the
       app only this instance writes that state, since another node's
       acquisition writes a higher generation and a removal writes its
@@ -877,9 +879,11 @@ What the build found, and what it changed in the record above.
       checks the app's incarnation before it deletes. Another hold's
       record, a mark or no record is superseded, as before. A read with
       no answer keeps the release pending, and the pending pass sends it
-      and reads again, up to 10 passes in a row, then gives it up as
-      superseded (logged at INFO). The cost is one GET per superseded
-      release (after a lapse, one per actor taken over). Each release
+      again, as any pending release, for as long as reads go unanswered.
+      A record that cannot be decoded keeps it pending too, read again
+      up to 10 passes in a row, then given up as superseded (logged at
+      INFO). The cost is the conflict's one GET, no more (after a lapse,
+      a PUT and a GET per actor taken over). Each release
       read back as landed is logged at INFO.
       **Left:** a release whose answer was lost, after which another node
       acquires and releases the actor without writing before the read

@@ -347,14 +347,17 @@ impl Queue {
     }
 
     /// Whether the release of `hold` finishes an erase owed for it: the
-    /// owed entry of its key is taken either way.
+    /// owed entry of its key is taken either way, unless a later hold owes
+    /// it (#724: this release handled late, its answer slow or read back).
     pub(crate) fn take_owed(&self, hold: &Hold) -> bool {
-        let Some(snapshot) = self
-            .owed
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&hold.key)
-        else {
+        let snapshot = {
+            let mut owed = self.owed.lock().unwrap_or_else(|p| p.into_inner());
+            match owed.get(&hold.key) {
+                Some(s) if s.generation <= hold.generation => owed.remove(&hold.key),
+                _ => None,
+            }
+        };
+        let Some(snapshot) = snapshot else {
             return false;
         };
         snapshot.generation == hold.generation
@@ -1733,6 +1736,24 @@ mod tests {
             },
         );
         assert!(q.take_owed(&hold_at("k", 4, 9)), "the newest reset stays");
+    }
+
+    /// #724, item 3: the release of an earlier hold, handled after a later
+    /// hold of the same actor owed its erase (its answer late, or read
+    /// back), leaves the later one's owed erase for its own release.
+    #[test]
+    fn an_earlier_holds_release_leaves_a_later_holds_owed_erase() {
+        let q = Queue::default();
+        q.owe_erase(
+            "k",
+            SegmentId {
+                generation: 5,
+                txid: 9,
+            },
+        );
+        assert!(!q.take_owed(&hold_at("k", 4, 9)), "another hold");
+        assert!(q.owes("k"), "taken by an earlier hold's release");
+        assert!(q.take_owed(&hold_at("k", 5, 9)));
     }
 
     #[test]
