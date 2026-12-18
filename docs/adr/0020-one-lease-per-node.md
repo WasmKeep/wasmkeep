@@ -3277,10 +3277,16 @@ done once per runtime.
 
 ### Measured
 
-`nodes/*` reads per process with two apps on three processes: from
-apps² × nodes a round to apps × nodes, 4.0 to 2.0 GET/s with 3 s
-periods (the unit test counts 4 reads a round where two runtimes read 8;
-the simulation counts each round's reads of process P).
+`nodes/*` reads per process with two apps on three processes go from
+apps² × nodes a round to apps × nodes: 4.0 to 2.0 GET/s with 3 s
+periods, by the model of [the requests at rest](../benchmarks.md#bucket-requests-at-rest).
+The unit test below counts 88 reads of `nodes/` in 20 rounds of two
+runtimes of one process with four nodes (80 for the rounds, 8 for one
+listing), against 176 before. The simulation counts 3.2 reads a round
+for process P's four nodes, against 7.9 when its runtimes read apart.
+The fence and failover tests of the cluster suite (`node_leases`,
+`failover`, `failover_wait`) take the same time as before, within 0.2 s
+each.
 
 ### Tests
 
