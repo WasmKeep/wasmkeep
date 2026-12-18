@@ -146,4 +146,5 @@ are designs, not available capabilities. -->
 - [0053 A component loaded at run time (proposed, not built)](adr/0053-a-component-loaded-at-run-time.md)
 - [0054 Removing the ownership records of ended actors](adr/0054-ownership-records-that-are-removed.md)
 - [0055 Pool limits for a whole cluster (proposed, not built)](adr/0055-pool-limits-for-a-whole-cluster.md)
+- [0056 Storage efficiency: objects and bucket requests (accepted for 0.17, not built)](adr/0056-storage-efficiency.md)
 
