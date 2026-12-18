@@ -1121,6 +1121,25 @@ pub const FORMATS: &[Format] = &[
         Rule::Extend,
         "a_later_actor_database_format_refuses_the_open",
     ),
+    // The reclaim of a removed actor's local files (ADR 0054, amendment
+    // 25; #719), new in 0.16.1. The marker in the app's folder of
+    // databases is this node's own: one it cannot read is written again,
+    // so nothing written before it is reclaimed.
+    row(
+        "wasmkeep-reclaim 1",
+        m(0, 16),
+        Rule::Local,
+        "a_reclaim_marker_of_a_later_form_is_written_again",
+    ),
+    // The bucket root's id, written once, create-only, without a gate:
+    // only 0.16.1 and later nodes read it, and a node that cannot read it
+    // reclaims nothing.
+    row(
+        "wasmkeep-reclaim-root 1",
+        m(0, 16),
+        Rule::Frozen,
+        "a_reclaim_root_of_a_later_form_is_refused",
+    ),
 ];
 
 /// The row of [`FORMATS`] named `name`.

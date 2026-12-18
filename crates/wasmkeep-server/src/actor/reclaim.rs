@@ -534,13 +534,7 @@ async fn root_name(cluster: &Cluster) -> Result<String, String> {
             return Ok(None);
         };
         let text = String::from_utf8(body).map_err(|_| "the root's id is not text".to_owned())?;
-        match text.split_once('\n') {
-            Some((ROOT_ID_HEADER, rest)) => match rest.strip_suffix('\n') {
-                Some(id) if !id.is_empty() && !id.contains('\n') => Ok(Some(id.to_owned())),
-                _ => Err("the root's id cannot be read".into()),
-            },
-            _ => Err("the root's id cannot be read".into()),
-        }
+        root_id_of(&text).map(Some)
     };
     let id = match read().await? {
         Some(id) => id,
@@ -568,6 +562,18 @@ async fn root_name(cluster: &Cluster) -> Result<String, String> {
         }
     };
     Ok(format!("{} {id}", place_of(cluster)))
+}
+
+/// The id in a body of [`ROOT_ID`]. `Err` for any other form, a later one
+/// included: the pass reclaims nothing then.
+fn root_id_of(text: &str) -> Result<String, String> {
+    match text.split_once('\n') {
+        Some((ROOT_ID_HEADER, rest)) => match rest.strip_suffix('\n') {
+            Some(id) if !id.is_empty() && !id.contains('\n') => Ok(id.to_owned()),
+            _ => Err("the root's id cannot be read".into()),
+        },
+        _ => Err("the root's id cannot be read".into()),
+    }
 }
 
 /// Where this node is configured to replicate the app: the store, the
@@ -988,6 +994,34 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(marker_since(d, "s q/a", 3).unwrap(), None);
         assert!(marker_since(d, "s q/a", 3).unwrap().unwrap() > other);
+    }
+
+    /// ADR 0043, section 2: a marker this node cannot read (a later form,
+    /// left by a newer binary) is written again, so nothing written
+    /// before it is reclaimed.
+    #[test]
+    fn a_reclaim_marker_of_a_later_form_is_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join(MARKER), "wasmkeep-reclaim 2\n1\n4\ns p/a\n").unwrap();
+        assert_eq!(marker_since(d, "s p/a", 4).unwrap(), None);
+        let text = std::fs::read_to_string(d.join(MARKER)).unwrap();
+        assert!(text.starts_with("wasmkeep-reclaim 1\n"), "{text}");
+        assert!(marker_since(d, "s p/a", 4).unwrap().unwrap() > 1);
+    }
+
+    /// ADR 0043, section 2: a root id of any other form, a later one
+    /// included, is refused: the pass reclaims nothing.
+    #[test]
+    fn a_reclaim_root_of_a_later_form_is_refused() {
+        assert_eq!(
+            root_id_of("wasmkeep-reclaim-root 1\nabc\n"),
+            Ok("abc".to_owned())
+        );
+        assert!(root_id_of("wasmkeep-reclaim-root 2\nabc\n").is_err());
+        assert!(root_id_of("wasmkeep-reclaim-root 1\nabc\nmore\n").is_err());
+        assert!(root_id_of("wasmkeep-reclaim-root 1\n\n").is_err());
+        assert!(root_id_of("").is_err());
     }
 
     #[test]
