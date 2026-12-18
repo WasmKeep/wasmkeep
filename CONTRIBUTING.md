@@ -57,7 +57,7 @@ Actions) is split so that a pull request waits about a quarter of an hour:
 - **On a pull request**: format, clippy, MSRV, the simulations, the
   examples, dependency and licence checks, the docs site, the
   publication backstop described below, and the workspace tests on Linux
-  x86_64 in six shards (`test (ubuntu-latest)` passes when every shard
+  x86_64 in ten shards (`test (ubuntu-latest)` passes when every shard
   did; a test that fails once is run again and reported as flaky). The
   dependency check reads the security advisories only when the pull
   request changes a `Cargo.lock` or `deny.toml`. A pull request that
