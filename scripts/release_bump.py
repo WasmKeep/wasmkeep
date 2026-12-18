@@ -24,6 +24,16 @@
         manifests check-versions.py lists, the Python SDK's __version__),
         read at <commit> with git show: each must say <version>.
 
+    python3 -I scripts/release_bump.py release-only <commit> <version>
+        Whether <commit> is a release commit and nothing else: one parent,
+        and a diff from it that changes only modified text files, each
+        exactly as the bump from the parent's version to <version> writes
+        it (the CHANGELOG date read from the commit), Cargo.lock files that
+        check-locks accepts, and CHANGELOG.md; every copy of the version at
+        <commit> says <version>. Prints the parent and exits 0, or says why
+        not and exits 1 (scripts/ci-gate.sh then asks for the commit's own
+        full suite).
+
 Nothing here builds, runs cargo or touches the network.
 """
 import ast
@@ -199,8 +209,9 @@ def tracked(root, *patterns):
     return [path for path in out.split('\0') if path]
 
 
-def bump(root, old, new, date):
-    """Writes every change; returns the files changed."""
+def planned(read, files, old, new, date):
+    """Every file the bump from old to new changes, as {path: new text}:
+    `read(path)` gives a file's text, `files` the tracked paths."""
     parse_version(old)
     check_order(old, new)
     edits = {}
@@ -208,41 +219,104 @@ def bump(root, old, new, date):
     def edit(path, change):
         text = edits.get(path)
         if text is None:
-            text = (root / path).read_text()
+            text = read(path)
         try:
             edits[path] = change(text)
         except BumpError as error:
             raise BumpError(f'{path}: {error}') from None
 
     edit('Cargo.toml', lambda t: bump_cargo_toml(t, old, new))
-    for path, kind, keys in manifests(root):
+    listed = manifests_in(read('scripts/check-versions.py'))
+    for path, kind, keys in listed:
         edit(path, lambda t, kind=kind, keys=keys: bump_manifest(t, kind, tuple(keys), old, new))
     # Every other copy of the TypeScript SDK in a lockfile (examples, test
     # guests, the bench apps), so none is left behind.
-    listed = {(path, tuple(keys)) for path, kind, keys in manifests(root) if kind == 'json'}
-    for path in tracked(root, '*package-lock.json'):
-        data = json.loads((root / path).read_text())
+    listed_json = {(path, tuple(keys)) for path, kind, keys in listed if kind == 'json'}
+    for path in files:
+        if not path.endswith('package-lock.json'):
+            continue
+        data = json.loads(read(path))
         for key in ts_sdk_entries(data):
             keys = ('packages', key, 'version')
-            if (path, keys) in listed or data['packages'][key].get('version') != old:
+            if (path, keys) in listed_json or data['packages'][key].get('version') != old:
                 continue
             edit(path, lambda t, keys=keys: set_json(t, keys, old, new))
     path, pattern = PYTHON_VERSION
     edit(path, lambda t: set_line(t, pattern, old, new, '__version__'))
     edit('CHANGELOG.md', lambda t: bump_changelog(t, new, date))
-    for path in tracked(root, '*.md'):
-        if PINNED_SKIP.match(path):
+    for path in files:
+        if not path.endswith('.md') or PINNED_SKIP.match(path):
             continue
-        text = edits.get(path, (root / path).read_text())
+        text = edits[path] if path in edits else read(path)
         changed = bump_pinned(text, old, new)
         if changed != text:
             edits[path] = changed
-    written = []
+    return {path: text for path, text in edits.items() if read(path) != text}
+
+
+def bump(root, old, new, date):
+    """Writes every change; returns the files changed."""
+    edits = planned(lambda path: (root / path).read_text(), tracked(root), old, new, date)
     for path, text in edits.items():
-        if (root / path).read_text() != text:
-            (root / path).write_text(text)
-            written.append(path)
-    return sorted(written)
+        (root / path).write_text(text)
+    return sorted(edits)
+
+
+# A commit's diff from its parent may hold these and be a release's version
+# bump: what `planned` writes, Cargo.lock files that check_lock accepts, and
+# CHANGELOG.md, which no build or test reads (the release text comes from
+# it, and CI checks its section).
+def release_only(read_parent, read_commit, parent_files, changes, version):
+    """The reasons, if any, why a commit is not the version bump to
+    `version` of its parent and nothing else. `changes` lists the diff as
+    (status, old mode, new mode, path) tuples; `read_*` give a file's text
+    at either side, `parent_files` the parent's tracked paths."""
+    reasons = []
+    try:
+        old = re.search(r'^version = "([^"]*)"$',
+                        re.search(r'^\[workspace\.package\]\n(.*?)(?=^\[|\Z)', read_parent('Cargo.toml'),
+                                  re.M | re.S).group(1), re.M).group(1)
+        parse_version(old)
+        check_order(old, version)
+    except (AttributeError, BumpError) as error:
+        return [f'the parent has no version this bumps to {version}: {error}']
+    try:
+        heading = re.search(r'^## ' + re.escape(version) + r' \((\d{4}-\d\d-\d\d)\)[ \t]*$',
+                            read_commit('CHANGELOG.md'), re.M)
+        if not heading:
+            return [f'CHANGELOG.md has no dated section for {version}']
+        datetime.date.fromisoformat(heading.group(1))
+        # CHANGELOG.md may change freely: plan from the commit's own.
+        expected = planned(lambda path: read_commit(path) if path == 'CHANGELOG.md' else read_parent(path),
+                           parent_files, old, version, heading.group(1))
+    except (BumpError, ValueError, KeyError, TypeError) as error:
+        return [f'the bump of the parent cannot be planned: {error}']
+    reasons += [f'at the commit, {error}' for error in check_versions(read_commit, version)]
+    if not changes:
+        return reasons + ['the commit changes nothing']
+    for status, old_mode, new_mode, path in changes:
+        if status != 'M':
+            reasons.append(f'{path}: {status}, not a modified file')
+            continue
+        if old_mode != new_mode or new_mode not in ('100644', '100755'):
+            reasons.append(f'{path}: mode {old_mode} to {new_mode}')
+            continue
+        try:
+            after = read_commit(path)
+            before = read_parent(path)
+        except (BumpError, UnicodeDecodeError) as error:
+            reasons.append(f'{path}: not readable as text: {error}')
+            continue
+        if path == 'CHANGELOG.md':
+            continue
+        if path == 'Cargo.lock' or path.endswith('/Cargo.lock'):
+            reasons += [f'{path}: {error}' for error in check_lock(before, after, old, version)]
+        elif path in expected:
+            if after != expected[path]:
+                reasons.append(f'{path}: not what the bump from {old} writes')
+        else:
+            reasons.append(f'{path}: not a file the version bump changes')
+    return reasons
 
 
 def own_package(block):
@@ -356,7 +430,41 @@ def head_text(root, path):
     return result.stdout.decode()
 
 
+def git_out(root, *args):
+    result = subprocess.run(['git', *args], cwd=root, capture_output=True)
+    if result.returncode != 0:
+        raise BumpError(f'git {" ".join(args)}: {result.stderr.decode(errors="replace").strip()}')
+    return result.stdout.decode()
+
+
+def commit_release_only(root, commit, version):
+    """release_only() for a commit of the repository at `root`: (its
+    parent, the reasons it is not a release-only commit)."""
+    parse_version(version)
+    parents = git_out(root, 'rev-list', '--parents', '-n', '1', f'{commit}^{{commit}}', '--').split()
+    if len(parents) != 2:
+        return None, [f'{commit} has {len(parents) - 1} parents, not one']
+    commit, parent = parents
+    raw = git_out(root, 'diff-tree', '-r', '-z', '--no-renames', '--no-commit-id', parent, commit).split('\0')
+    changes = []
+    for meta, path in zip(raw[0::2], raw[1::2]):
+        old_mode, new_mode, _, _, status = meta.lstrip(':').split(' ')
+        changes.append((status, old_mode, new_mode, path))
+    files = [path for path in git_out(root, 'ls-tree', '-r', '-z', '--name-only', parent).split('\0') if path]
+    return parent, release_only(lambda path: rev_text(root, parent, path), lambda path: rev_text(root, commit, path),
+                                files, changes, version)
+
+
 def main(argv):
+    if len(argv) == 3 and argv[0] == 'release-only':
+        commit, version = argv[1:]
+        parent, reasons = commit_release_only(ROOT, commit, version)
+        if reasons:
+            print(f'{commit} is not a release-only commit:', file=sys.stderr)
+            print('\n'.join(f'  {reason}' for reason in reasons), file=sys.stderr)
+            return 1
+        print(parent)
+        return 0
     if len(argv) == 4 and argv[0] == 'bump':
         old, new, date = argv[1:]
         datetime.date.fromisoformat(date)

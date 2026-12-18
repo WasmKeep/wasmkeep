@@ -1,7 +1,7 @@
 # Releasing
 
 For maintainers. A release is a signed tag on a commit of `main`, or of a
-release branch for a patch, whose CI `full suite` passed; two workflows do
+release branch for a patch, that passed CI (see "What CI must pass"); two workflows do
 the rest, and a person approves each step that cannot be undone.
 `scripts/release.sh` runs the steps below in three commands, and nobody
 starts a CI run by hand for a release.
@@ -27,12 +27,32 @@ Every push to `main` or to a `release/**` branch runs the full suite but
 macOS: the tests on Linux x86_64 (six shards) and arm64 (four shards), the
 advisories, every language, the S3 suites and the PostgreSQL suites. The
 CI job `full suite` passes when every one of those jobs passed (a skipped
-job counts against it). `release.yml` and `publish.yml` apply one rule:
-among the CI runs for the tagged commit on `main` or on the release branch
-of its minor version, of any event, one has a `full suite` that passed.
-They wait while such a run is still queued or in progress, and fail
-otherwise. A run on any other branch, a pull request's included, does not
-count.
+job counts against it). `release.yml`, `publish.yml` and
+`scripts/release.sh tag` apply one rule, `scripts/ci-gate.sh`: among the
+CI runs for the tagged commit on `main` or on the release branch of its
+minor version, of any event, one has a `full suite` that passed. They wait
+while such a run is still queued or in progress, and fail otherwise. A run
+on any other branch, a pull request's included, does not count.
+
+A release commit that is the version bump and nothing else does not wait
+for a second full suite. `scripts/release_bump.py release-only` decides,
+by path and by content: the commit has one parent, and its diff from it
+holds only modified text files, each exactly as the bump from the parent's
+version writes it (the manifests, the SDK versions, the release-pinned
+links in the docs), `Cargo.lock` files in which only WasmKeep's own
+package versions moved, and `CHANGELOG.md`; every copy of the version
+says the release's. Such a commit passes when its parent has a run whose
+`full suite` passed (the same code, but for the versions) and one run of
+the commit itself has each of these jobs concluded success, not skipped:
+`rustfmt`, `clippy`, `script tests`, `benchmark publication paths` (the
+CHANGELOG section and the versions), `docs site`, `dependency licenses`,
+`cargo-deny (advisories, licenses, sources)`, `MSRV` and `examples` (the
+lockfiles, the packaged Rust SDK). A full suite of the commit's own that
+fails or is cancelled turns this off, and so does a parent whose run was
+cancelled by a later merge: the commit's own full suite is waited for
+then. Any other change, a single line of code or a hand edit beside the
+bump, gets the rule above. The push still runs the commit's full suite;
+nothing waits for it.
 
 The tests on macOS run nightly and when CI is started by hand. They are
 not part of `full suite` and do not gate a release: macOS is no release
@@ -77,8 +97,10 @@ and goes on from there.
    Its push to `main` runs the full suite.
 4. **Tag.** `scripts/release.sh tag X.Y.Z` takes the merge commit of the
    merged pull request `release: X.Y.Z` from `origin/main` (never the local
-   `HEAD`), waits for that commit's `full suite` to pass, then creates two
-   annotated, signed tags on it with `git tag -s`: `vX.Y.Z` ("WasmKeep
+   `HEAD`), waits for CI to pass on that commit (the rule above: its own
+   `full suite`, or for the version bump alone its parent's `full suite`
+   and its own light jobs, about ten minutes after the merge), then
+   creates two annotated, signed tags on it with `git tag -s`: `vX.Y.Z` ("WasmKeep
    X.Y.Z") and `sdks/go/vX.Y.Z` ("WasmKeep Go SDK X.Y.Z"), with a signing
    key added to your GitHub account. It verifies both and pushes them
    together (`git push --atomic`). `release.yml` checks that `vX.Y.Z` is

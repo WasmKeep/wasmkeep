@@ -333,7 +333,7 @@ if args[:2] == ['pr', 'list'] and 'merged' in args:
 elif args[:2] == ['run', 'list'] and 'ci.yml' in args:
     print(json.dumps([{'databaseId': 1, 'event': 'push', 'status': 'completed', 'headBranch': 'main'}]))
 elif args[:1] == ['api'] and args[1].endswith('/actions/runs/1/jobs?per_page=100'):
-    print(os.environ['FULL_SUITE'])
+    print(os.environ['FULL_SUITE'] + '\tfull suite')
 else:
     sys.exit('fake gh: unexpected call: ' + ' '.join(args))
 '''
@@ -379,12 +379,14 @@ class TagAt(unittest.TestCase):
         self.git('init', '-q', '--bare', str(self.origin), cwd=root)
         self.git('init', '-q', '-b', 'main', str(self.work), cwd=root)
         self.git('remote', 'add', 'origin', str(self.origin))
-        scripts = {f'scripts/{name}': (HERE / name).read_text() for name in ('release.sh', 'release_bump.py')}
+        scripts = {f'scripts/{name}': (HERE / name).read_text()
+                   for name in ('release.sh', 'release_bump.py', 'ci-gate.sh')}
         scripts['scripts/check-versions.py'] = VersionsAt.FILES['scripts/check-versions.py']
         for path, text in scripts.items():
             (self.work / path).parent.mkdir(parents=True, exist_ok=True)
             (self.work / path).write_text(text)
         (self.work / 'scripts/release.sh').chmod(0o755)
+        (self.work / 'scripts/ci-gate.sh').chmod(0o755)
         self.before = self.commit('before', self.versions('0.13.0'))
         self.release = self.commit('release: 0.13.1', self.versions('0.13.1'))
         self.fix = self.commit('a fix after the release commit', {'fix.txt': 'fixed\n'})
@@ -435,6 +437,299 @@ class TagAt(unittest.TestCase):
 
     def test_unknown_commit(self):
         self.refused('0123456789abcdef0123456789abcdef01234567', 'no such commit on origin/main')
+
+
+class ReleaseCommits(unittest.TestCase):
+    """A small repository: a parent at 0.13.0, and commits on it that are,
+    or are not, the release commit of 0.13.1 alone."""
+    FILES = {
+        'scripts/check-versions.py': "MANIFESTS = [\n    ('sdks/typescript/package.json', 'json', ('version',)),\n"
+                                     "    ('sdks/c/wasmkeep.h', 'c', ('WASMKEEP_SDK_VERSION',)),\n]\n",
+        'Cargo.toml': '[workspace.package]\nversion = "0.13.0"\n',
+        'Cargo.lock': LOCK,
+        'sdks/typescript/package.json': '{\n  "name": "@wasmkeep/sdk",\n  "version": "0.13.0"\n}\n',
+        'sdks/c/wasmkeep.h': '#define WASMKEEP_SDK_VERSION "0.13.0"\n',
+        'sdks/python/wasmkeep/__init__.py': '__version__ = "0.13.0"\n',
+        'examples/ts-x/package-lock.json': json.dumps({'packages': {
+            '../../sdks/typescript': {'version': '0.13.0'}, 'node_modules/y': {'version': '0.13.0'}}}, indent=2) + '\n',
+        'CHANGELOG.md': '## 0.13.1 (unreleased)\n\nFixed.\n\n## 0.13.0 (2026-12-08)\n',
+        'README.md': 'go get github.com/wasmkeep/wasmkeep/sdks/go@v0.13.0\n',
+        'docs/reference/api.md': 'the API\n',
+        'crates/x/src/lib.rs': 'pub fn f() {}\n',
+    }
+
+    def git(self, *args):
+        return subprocess.run(['git', *args], cwd=self.root, env=self.env, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / 'repo'
+        self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                        GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.invalid',
+                        GIT_COMMITTER_NAME='t', GIT_COMMITTER_EMAIL='t@example.invalid')
+        self.root.mkdir()
+        self.git('init', '-q', '-b', 'main')
+        self.write(self.FILES)
+        self.parent = self.commit('before')
+
+    def write(self, files):
+        for path, text in files.items():
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_text(text)
+
+    def commit(self, message):
+        self.git('add', '-A')
+        self.git('commit', '-q', '--allow-empty', '-m', message)
+        return self.git('rev-parse', 'HEAD')
+
+    def release(self, then=None, lock=True):
+        """The release commit of 0.13.1 on the parent, with `then` done
+        after the bump; returns its id."""
+        self.git('switch', '-q', '--detach', self.parent)
+        rb.bump(self.root, '0.13.0', '0.13.1', '2026-12-09')
+        if lock:
+            self.write({'Cargo.lock': bumped_lock()})
+        if then:
+            then()
+        return self.commit('release: 0.13.1')
+
+    def reasons(self, commit, version='0.13.1'):
+        return rb.commit_release_only(self.root, commit, version)[1]
+
+
+class ReleaseOnly(ReleaseCommits):
+    def test_the_release_commit(self):
+        commit = self.release()
+        self.assertEqual(rb.commit_release_only(self.root, commit, '0.13.1'), (self.parent, []))
+        self.assertEqual(self.git('diff', '--name-only', self.parent, commit).split(),
+                         ['CHANGELOG.md', 'Cargo.lock', 'Cargo.toml', 'README.md', 'examples/ts-x/package-lock.json',
+                          'sdks/c/wasmkeep.h', 'sdks/python/wasmkeep/__init__.py', 'sdks/typescript/package.json'])
+
+    def test_more_changelog_text_and_no_lockfile(self):
+        changelog = lambda: self.write({'CHANGELOG.md': '## 0.13.1 (2026-12-09)\n\nFixed, and more.\n'})  # noqa: E731
+        self.assertEqual(self.reasons(self.release(changelog, lock=False)), [])
+
+    def test_code(self):
+        self.assertEqual(self.reasons(self.release(lambda: self.write({'crates/x/src/lib.rs': 'pub fn g() {}\n'}))),
+                         ['crates/x/src/lib.rs: not a file the version bump changes'])
+
+    def test_a_doc_a_test_reads(self):
+        self.assertEqual(self.reasons(self.release(lambda: self.write({'docs/reference/api.md': 'v0.13.1\n'}))),
+                         ['docs/reference/api.md: not a file the version bump changes'])
+
+    def test_more_than_the_bump_in_a_bumped_file(self):
+        for path, text in (('README.md', 'go get github.com/wasmkeep/wasmkeep/sdks/go@v0.13.1\nmore\n'),
+                           ('Cargo.toml', '[workspace.package]\nversion = "0.13.1"\nedition = "2024"\n'),
+                           ('sdks/c/wasmkeep.h', '#define WASMKEEP_SDK_VERSION "0.13.1"\nint x;\n')):
+            with self.subTest(path=path):
+                reasons = self.reasons(self.release(lambda: self.write({path: text})))
+                self.assertIn(f'{path}: not what the bump from 0.13.0 writes', reasons)
+
+    def test_a_lockfile_that_drifted(self):
+        drifted = bumped_lock().replace('checksum = "aaaa"', 'checksum = "cccc"')
+        reasons = self.reasons(self.release(lambda: self.write({'Cargo.lock': drifted})))
+        self.assertEqual(len(reasons), 1, reasons)
+        self.assertTrue(reasons[0].startswith('Cargo.lock: line '), reasons)
+
+    def test_a_new_or_deleted_file(self):
+        self.assertEqual(self.reasons(self.release(lambda: self.write({'docs/new.md': 'new\n'}))),
+                         ['docs/new.md: A, not a modified file'])
+        self.assertEqual(self.reasons(self.release(lambda: (self.root / 'crates/x/src/lib.rs').unlink())),
+                         ['crates/x/src/lib.rs: D, not a modified file'])
+
+    def test_a_mode_change(self):
+        reasons = self.reasons(self.release(lambda: (self.root / 'Cargo.toml').chmod(0o755)))
+        self.assertEqual(reasons, ['Cargo.toml: mode 100644 to 100755'])
+
+    def test_no_version_bump(self):
+        self.write({'CHANGELOG.md': '## 0.13.1 (2026-12-09)\n\nFixed.\n'})
+        reasons = self.reasons(self.commit('only the changelog'))
+        self.assertTrue(reasons, reasons)
+        self.assertTrue(any(reason.startswith('at the commit, Cargo.toml:') for reason in reasons), reasons)
+
+    def test_another_version(self):
+        commit = self.release()
+        self.assertTrue(self.reasons(commit, '0.13.2'))
+        self.assertTrue(self.reasons(commit, '0.14.0'))
+        # The commit after it at the same version: not a bump.
+        self.write({'CHANGELOG.md': '## 0.13.1 (2026-12-09)\n\nFixed, again.\n'})
+        self.assertTrue(self.reasons(self.commit('a later edit'), '0.13.1'))
+
+    def test_a_merge_commit(self):
+        commit = self.release()
+        self.git('switch', '-q', '-c', 'other', self.parent)
+        self.write({'docs/x.md': 'x\n'})
+        self.commit('other')
+        self.git('switch', '-q', '--detach', commit)
+        self.git('merge', '-q', '--no-ff', '-m', 'merge', 'other')
+        self.assertEqual(self.reasons(self.git('rev-parse', 'HEAD')), [f'{self.git("rev-parse", "HEAD")} has 2 parents, not one'])
+
+    def test_the_command(self):
+        commit = self.release()
+        script = self.root / 'scripts/release_bump.py'
+        script.write_text((HERE / 'release_bump.py').read_text())
+        self.git('add', '-A')
+        ok = subprocess.run([sys.executable, '-I', str(script), 'release-only', commit, '0.13.1'],
+                            capture_output=True, text=True, env=self.env)
+        self.assertEqual((ok.returncode, ok.stdout), (0, self.parent + '\n'), ok.stderr)
+        no = subprocess.run([sys.executable, '-I', str(script), 'release-only', self.parent, '0.13.1'],
+                            capture_output=True, text=True, env=self.env)
+        self.assertEqual(no.returncode, 1)
+        self.assertIn('is not a release-only commit', no.stderr)
+
+
+# A stand-in for gh for scripts/ci-gate.sh: $GATE_RUNS maps a commit to its
+# CI runs, each {"id", "status", "branch", "jobs": {name: conclusion}}.
+FAKE_GATE_GH = r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+runs = json.loads(os.environ['GATE_RUNS'])
+if args[:2] == ['run', 'list'] and 'ci.yml' in args:
+    sha = args[args.index('--commit') + 1]
+    print(json.dumps([{'databaseId': r['id'], 'status': r['status'], 'headBranch': r['branch']}
+                      for r in runs.get(sha, [])]))
+elif args[:1] == ['api'] and '/actions/runs/' in args[1]:
+    run_id = int(args[1].split('/actions/runs/')[1].split('/')[0])
+    for rs in runs.values():
+        for r in rs:
+            if r['id'] == run_id:
+                for name, conclusion in r['jobs'].items():
+                    print(f'{conclusion or "none"}\t{name}')
+else:
+    sys.exit('fake gh: unexpected call: ' + ' '.join(args))
+'''
+
+
+def light_jobs():
+    text = (HERE / 'ci-gate.sh').read_text()
+    block = re.search(r'^LIGHT=\(\n(.*?)^\)', text, re.M | re.S).group(1)
+    return re.findall(r'"([^"]+)"', block)
+
+
+class Gate(ReleaseCommits):
+    """scripts/ci-gate.sh with gh stood in for."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ('ci-gate.sh', 'release_bump.py'):
+            (self.root / 'scripts' / name).write_text((HERE / name).read_text())
+        (self.root / 'scripts/ci-gate.sh').chmod(0o755)
+        self.parent = self.commit('the scripts')
+        bin_dir = self.root.parent / 'bin'
+        bin_dir.mkdir()
+        (bin_dir / 'gh').write_text(FAKE_GATE_GH)
+        (bin_dir / 'gh').chmod(0o755)
+        self.env.update(PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}', GH_REPO='o/r')
+
+    def gate(self, sha, runs, *args):
+        self.env['GATE_RUNS'] = json.dumps(runs)
+        return subprocess.run([str(self.root / 'scripts/ci-gate.sh'), sha, '0.13.1', '--branch', 'main',
+                               '--pause', '0', '--tries', '2', *args],
+                              cwd=self.root, env=self.env, capture_output=True, text=True, timeout=60)
+
+    @staticmethod
+    def run_(run_id, status='completed', branch='main', full='success', light='success'):
+        jobs = {name: light for name in light_jobs()}
+        jobs['full suite'] = full
+        jobs['test (ubuntu-latest)'] = None if status != 'completed' else full
+        return {'id': run_id, 'status': status, 'branch': branch, 'jobs': jobs}
+
+    def passes(self, sha, runs, message):
+        result = self.gate(sha, runs)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(message, result.stdout)
+        self.assertNotIn('fake gh: unexpected call', result.stderr)
+
+    def refused(self, sha, runs, message):
+        result = self.gate(sha, runs)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertNotIn('fake gh: unexpected call', result.stderr)
+        return result
+
+    def test_the_light_jobs_are_jobs_of_ci(self):
+        names = set(re.findall(r'^    name: (.*)$', (HERE.parent / '.github/workflows/ci.yml').read_text(), re.M))
+        self.assertTrue(light_jobs())
+        for name in light_jobs():
+            with self.subTest(name=name):
+                self.assertIn(name, names)
+        self.assertNotIn('full suite', light_jobs())
+
+    def test_its_own_full_suite(self):
+        commit = self.release(lambda: self.write({'crates/x/src/lib.rs': 'pub fn g() {}\n'}))
+        self.passes(commit, {commit: [self.run_(2)]}, 'full suite in run 2')
+
+    def test_a_release_commit_with_its_light_jobs_and_its_parents_full_suite(self):
+        commit = self.release()
+        self.passes(commit, {commit: [self.run_(2, status='in_progress', full=None)],
+                             self.parent: [self.run_(1)]},
+                    f'its light jobs in run 2, its parent {self.parent}\'s full suite in run 1')
+
+    def test_a_release_commit_whose_light_jobs_have_not_passed(self):
+        commit = self.release()
+        for light in ('failure', 'skipped', None):
+            with self.subTest(light=light):
+                self.refused(commit, {commit: [self.run_(2, full='failure', light=light)],
+                                      self.parent: [self.run_(1)]}, 'has a full suite that passed')
+                self.refused(commit, {commit: [self.run_(2, status='in_progress', full=None, light=light)],
+                                      self.parent: [self.run_(1)]}, 'still running after 2 looks')
+
+    def test_a_release_commit_whose_parent_has_no_full_suite(self):
+        commit = self.release()
+        for parent_runs in ([], [self.run_(1, full='failure')], [self.run_(1, full='cancelled')],
+                            [self.run_(1, branch='feature')], [self.run_(1, status='in_progress', full=None)]):
+            with self.subTest(parent_runs=parent_runs):
+                self.refused(commit, {commit: [self.run_(2, status='in_progress', full=None)],
+                                      self.parent: parent_runs}, 'still running after 2 looks')
+
+    def test_a_release_commit_whose_own_full_suite_failed(self):
+        commit = self.release()
+        result = self.refused(commit, {commit: [self.run_(2, full='failure')], self.parent: [self.run_(1)]},
+                              'has a full suite that passed')
+        self.assertIn("the commit's own full suite concluded failure", result.stdout)
+
+    def test_not_a_release_commit(self):
+        commit = self.release(lambda: self.write({'crates/x/src/lib.rs': 'pub fn g() {}\n'}))
+        result = self.refused(commit, {commit: [self.run_(2, status='in_progress', full=None)],
+                                       self.parent: [self.run_(1)]}, 'still running after 2 looks')
+        self.assertIn('needs a full suite of its own', result.stdout)
+        self.refused(commit, {commit: [self.run_(2, full='failure')], self.parent: [self.run_(1)]},
+                     'has a full suite that passed')
+
+    def test_runs_on_another_branch_do_not_count(self):
+        commit = self.release()
+        result = self.gate(commit, {commit: [self.run_(2, branch='feature')], self.parent: [self.run_(1)]},
+                           '--tries', '3')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f'no CI run for {commit} on main', result.stderr)
+        # Its own light jobs on main, its parent's full suite elsewhere.
+        self.refused(commit, {commit: [self.run_(2, status='in_progress', full=None)],
+                              self.parent: [self.run_(1, branch='release/0.13')]}, 'still running after 2 looks')
+
+    def test_line(self):
+        commit = self.release()
+        self.env['GATE_RUNS'] = json.dumps({commit: [self.run_(2, status='in_progress', full=None,
+                                                                branch='release/0.13.1')],
+                                            self.parent: [self.run_(1, branch='main')]})
+        result = subprocess.run([str(self.root / 'scripts/ci-gate.sh'), commit, '0.13.1', '--line', '0.13',
+                                 '--pause', '0', '--tries', '1'], cwd=self.root, env=self.env,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = subprocess.run([str(self.root / 'scripts/ci-gate.sh'), commit, '0.13.1', '--line', '0.12',
+                                 '--pause', '0', '--tries', '1'], cwd=self.root, env=self.env,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1)
+
+    def test_usage(self):
+        commit = self.release()
+        for args in ([], [commit], [commit, '0.13.1'], [commit[:12], '0.13.1', '--branch', 'main'],
+                     [commit, '0.13.1', '--line', 'main'], [commit, '0.13.1', '--branch', 'main', '--tries', 'x']):
+            with self.subTest(args=args):
+                result = subprocess.run([str(self.root / 'scripts/ci-gate.sh'), *args], cwd=self.root,
+                                        env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
 
 class Script(unittest.TestCase):
