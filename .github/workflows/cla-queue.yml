@@ -1,0 +1,60 @@
+name: CLA (merge queue)
+
+# The CLA check for an entry of main's merge queue (ADR 0004; cla.yml does
+# it for a pull request). The queue reads the required checks, the commit
+# status `cla/verified` among them, on the entry's own commit, never on the
+# pull request's head. This runs `cla.sh queue`, which evaluates the queued
+# pull request as `cla.sh check` does and publishes each status on the
+# entry's commit too; an entry whose pull request's head is not the one
+# queued, or is not open, fails.
+#
+# A file of its own: GitHub refuses to start cla.yml for `merge_group`
+# ("Event 'merge_group' is not allowed to trigger Actions workflows"; it
+# also runs on `pull_request_target` and `issue_comment`), and a startup
+# failure publishes nothing, so the entry waits until the queue's timeout.
+#
+# This file comes from the entry's commit (GitHub runs `merge_group` that
+# way, as it runs `pull_request`), so a change to it reaches it before it
+# is merged; code-owner review of .github/workflows/ guards that. The
+# script comes from the entry's base, main, through the API, and never
+# runs the pull request's code. Event fields reach it only through env.
+
+on:
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+env:
+  SIGNATURES_BRANCH: cla-signatures
+  SIGNATURES_PATH: signatures/cla.json
+  CLA_PATH: CLA.md
+  # The same exempt account ids as cla.yml: jturbide (4306188), the
+  # maintainer, and dependabot[bot] (49699333).
+  EXEMPT_IDS: "4306188 49699333"
+  PHRASE: I have read the CLA Document and I hereby sign the CLA
+
+jobs:
+  queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - name: Evaluate the queued pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # The entry's base, on main: the script and CLA.md as merged.
+          SCRIPT_REF: ${{ github.event.merge_group.base_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+          QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          set -euo pipefail
+          gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/$REPO/contents/.github/cla/cla.sh?ref=$SCRIPT_REF" > "$RUNNER_TEMP/cla.sh"
+          bash "$RUNNER_TEMP/cla.sh" queue
