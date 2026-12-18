@@ -7673,6 +7673,93 @@ async fn a_fence_another_app_read_reaches_this_apps_failover_wait() {
     );
 }
 
+/// The runtimes of one process read each node's heartbeat once a round
+/// between them, not once each (ADR 0020, amendment of 2026-12-18): one
+/// task of the process reads, and every runtime applies each read as it
+/// lands, so each keeps its own view at the age it had when it read
+/// alone. The runtime whose cluster made the process's transport stopping
+/// does not stop those reads: the other's trust keeps being renewed.
+#[tokio::test]
+async fn the_runtimes_of_a_process_share_one_read_of_each_heartbeat() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let store = Arc::new(SlowNodeReads::default());
+    let process = super::process::NodeProcess::new();
+    let runtime = |id: &str, app: &str| {
+        let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        config.heartbeat = Duration::from_millis(100);
+        config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+        config.process = Some(Arc::clone(&process));
+        Cluster::new(&config, &StateRoot::new("", "t", app)).unwrap()
+    };
+    // Two peers of another process, renewing every 100 ms.
+    let writer = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            loop {
+                for (id, instance) in [("c", "f00d"), ("d", "d00d")] {
+                    let body = node_lease_body(id, "live", instance, now_ms());
+                    store
+                        .inner
+                        .put(
+                            &StorePath::from(format!("nodes/{id}")),
+                            body.into_bytes().into(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
+    let shop = runtime("shop-1", "shop");
+    let blog = runtime("blog-1", "blog");
+    for c in [&shop, &blog] {
+        let mut identity = c.identity.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            identity.wait_for(|s| *s == super::identity::Identity::Unique),
+        )
+        .await
+        .expect("a runtime never started")
+        .unwrap();
+    }
+    let trusts = |c: &Cluster, id: &str| c.trust_ends.lock().unwrap().get(id).map(|t| t.0);
+    let settled = std::time::Instant::now();
+    while [&shop, &blog]
+        .iter()
+        .any(|c| trusts(c, "c").is_none() || trusts(c, "d").is_none())
+    {
+        assert!(settled.elapsed() < Duration::from_secs(5), "no view");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Four nodes (shop-1, blog-1, c, d) for 20 rounds: 80 reads shared,
+    // 160 read apart, and each runtime's listing (every ten rounds) reads
+    // every body as well.
+    let before = store.node_gets.load(SeqCst);
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    let gets = store.node_gets.load(SeqCst) - before;
+    assert!(
+        gets <= 120,
+        "{gets} reads of nodes/ in 20 rounds of two runtimes of one process"
+    );
+    // The runtime that made the transport stops: the other's trust in c
+    // is still renewed each round.
+    shop.leave_process();
+    drop(shop);
+    let stopped = now_ms();
+    let renewed = std::time::Instant::now();
+    while trusts(&blog, "c").is_none_or(|w| w <= stopped + 200) {
+        assert!(
+            renewed.elapsed() < Duration::from_millis(1_000),
+            "blog's view stopped with shop"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    writer.abort();
+}
+
 /// Past the cap on reads in flight, hung reads do not queue behind one
 /// another: with three reads that never answer spread over 70 peers
 /// (more than 32 apart), the round ends in about one attempt, and the
