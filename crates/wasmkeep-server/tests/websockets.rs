@@ -529,6 +529,13 @@ async fn a_silent_client_is_pinged() {
 /// their 250 ms ran out (#716): requests go first now. The sockets must
 /// still be served while requests keep the slots busy: they get a slot in
 /// four.
+///
+/// An upgrade's admission check, before the `101`, waits 250 ms like a
+/// request: with 192 opens at once on two slots, a slow machine refuses
+/// some with a `503` to retry. That is not what this test is about, so a
+/// refused open retries, as a client should, and the storm is measured
+/// once every socket is open: a socket that ends after that was refused
+/// a wake.
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_are_admitted_through_a_storm_of_socket_wakes() {
     use std::sync::Arc;
@@ -538,15 +545,29 @@ async fn requests_are_admitted_through_a_storm_of_socket_wakes() {
     let (addr, _dir, _service) = start_with_limits(2, 256).await;
     let stop = Arc::new(AtomicBool::new(false));
     let echoed = Arc::new(AtomicUsize::new(0));
+    let connected = Arc::new(AtomicUsize::new(0));
+    let opens_by = tokio::time::Instant::now() + Duration::from_secs(30);
     let sockets: Vec<_> = (0..SOCKETS)
         .map(|i| {
-            let (stop, echoed) = (Arc::clone(&stop), Arc::clone(&echoed));
+            let (stop, echoed, connected) = (
+                Arc::clone(&stop),
+                Arc::clone(&echoed),
+                Arc::clone(&connected),
+            );
             tokio::spawn(async move {
-                let Ok((mut ws, _)) =
-                    tokio_tungstenite::connect_async(format!("ws://{addr}/actor/t/sock-{i}")).await
-                else {
-                    return;
+                let url = format!("ws://{addr}/actor/t/sock-{i}");
+                let mut ws = loop {
+                    match tokio_tungstenite::connect_async(&url).await {
+                        Ok((ws, _)) => break ws,
+                        Err(tokio_tungstenite::tungstenite::Error::Http(r))
+                            if r.status() == 503 && tokio::time::Instant::now() < opens_by =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        Err(_) => return,
+                    }
                 };
+                connected.fetch_add(1, Ordering::SeqCst);
                 while !stop.load(Ordering::SeqCst) {
                     if ws.send(Message::text("wake")).await.is_err() {
                         return;
@@ -561,6 +582,14 @@ async fn requests_are_admitted_through_a_storm_of_socket_wakes() {
             })
         })
         .collect();
+    while connected.load(Ordering::SeqCst) < SOCKETS {
+        assert!(
+            tokio::time::Instant::now() < opens_by,
+            "only {} of {SOCKETS} sockets opened",
+            connected.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     // The storm is on: most sockets wait for a slot. Then requests to new
     // names, several at a time, so some always wait for a slot too.
     tokio::time::sleep(Duration::from_secs(1)).await;
