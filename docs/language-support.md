@@ -171,7 +171,7 @@ Rules:
 - **Licences.** A WasmKeep release lists the adapter it bundles and that adapter's licence. A component that embeds a runtime carries that runtime's licence; the language page names each runtime so you can check its terms before distributing a component.
 - **Measurements.** For each language with numbers, the docs publish component size, cold start, CPU per request (median and tail), memory per resident actor and peak memory, as far as `bench/run.sh` measures them, with the machine, the versions and the command to reproduce them. They are measured values, not thresholds or budgets: no tier requires a number to be below a limit, and limits are a property of the node, not of the tier.
 
-## 10. Placement (2026-12-15)
+## 10. Placement (2026-12-18)
 
 | Language | Class | Tier | WASI 0.3 | Reason and stated limits |
 |---|---|---|---|---|
@@ -182,7 +182,7 @@ Rules:
 | Python | T | **Supported, by exception until 0.18** (criterion 4; embedded runtime) | Upstream (componentize-py 0.26) | No outbound HTTP in the SDK yet. Ends by: `fetch` and the batch helper. The largest component |
 | C / C++ | N | **Supported, by exception until 0.18** (criterion 4) | Limited (wasi-sdk has a `wasm32-wasip3` target; C async bindings in progress) | No outbound HTTP in the SDK yet. Ends by: `fetch` and the batch helper. Built with wasi-sdk's `wasm32-wasip2` target, with no adapter |
 | Zig | W | **Supported, by exception until 0.18** (criterion 4) | None (its bindings have no async) | No outbound HTTP in the SDK yet (it sits over the C SDK). Ends by: the same helpers |
-| Go (standard) | T | **Experimental** (embedded runtime) | Limited (componentize-go builds async worlds only with a patched Go, for `runtime.wasiOnIdle`, golang/go#76775, not in a Go release; the 0.2 world builds with a released Go) | Criteria 1 to 4 and 6 hold; missing 90 days of green nightly (criterion 5): its chat room and jobs app entered CI on 2026-12-10, so 2027-03-10 at the earliest |
+| Go (standard) | T | **Supported, by exception until 2027-03-10** (criterion 5; embedded runtime) | Limited (componentize-go builds async worlds only with a patched Go, for `runtime.wasiOnIdle`, golang/go#76775, not in a Go release; the 0.2 world builds with a released Go) | Maintained tool, core list complete (alarms included, on both Go paths), numbers, tools pinned by digest. Its chat room and jobs app entered nightly CI on 2026-12-10, so the 90 days of green nightly end on 2027-03-10; ends by: that window passing green; otherwise Experimental. Its component carries Go's runtime: about 2.7 MB, against 162 KB on TinyGo |
 | D | W | **Experimental** | Unknown | Missing the batch helper (criterion 4) and numbers (criterion 6); `-betterC` only |
 | MoonBit | M | **Experimental** | In progress (its bindings model `future` and `stream`; untried) | Missing the batch helper and numbers; a breaking upstream change in 2026 (criterion 3) |
 | C# / .NET | N | **Experimental** (embedded runtime) | In progress | A counter on the raw bindings; no SDK, and every upstream release is a preview (criteria 3 to 6) |
@@ -205,7 +205,7 @@ No language is Partial / community today.
 | 2026-12-15 | Go (TinyGo) | Supported by exception until 0.18 | Bindings generator marked unmaintained upstream (criterion 2) |
 | 2026-12-18 | Go (TinyGo) | Supported (exception ended) | The SDK moved to `wit-bindgen go`, maintained upstream, and carries the patched runtime support it needs on TinyGo (criterion 2 met) |
 | 2026-12-18 | C / C++ | Build class W to N; tier unchanged | The SDK links with wasi-sdk's `wasm32-wasip2` target, so the toolchain writes the component and no adapter is involved |
-| 2026-12-18 | Go (standard) | Reviewed for Supported; stays Experimental | Numbers measured and toolchain pinned by digest; 90 days of green nightly missing (criterion 5) |
+| 2026-12-18 | Go (standard) | Supported by owner exception: 90-day nightly window ends 2027-03-10 | Every other criterion holds: numbers measured, tools pinned by digest, alarms in the shared tests (criterion 5 excepted) |
 
 ## 12. Review of this policy
 
