@@ -130,6 +130,12 @@
   stop's `released` write, or a lost lease) runs no twin check: a
   heartbeat under its id is then its successor's. See "Amendment of
   2026-12-15: a stopped runtime judges no successor" at the end.
+- Amended 2026-12-18: the runtimes of one process share one read of each
+  node's heartbeat a round, instead of each reading every node (apps² ×
+  nodes reads a round become apps × nodes). Each runtime still applies
+  every read as it lands and keeps its own verdicts; a runtime that
+  stops does not stop the reads. See "Amendment of 2026-12-18: peer
+  bodies read once per process" at the end.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a hold of a batched actor ends only through a barrier, dropped at once (lapse, lost lease, failure) or flushed first (hibernation, park, drain, move, clean stop); a clean stop flushes within its limit and counts what it drops (this record's sections 3 and 4; that record's sections 6 and 10).
 - Date: 2026-11-07
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
@@ -3203,3 +3209,96 @@ In `cluster::tests`: `a_stopped_runtime_does_not_judge_its_successor_a_twin`
 (a runtime stopped cleanly, its cluster kept alive, reads the successor's
 first write under its id: not a twin, and the successor stays unique;
 before, the stopped runtime took it for a twin).
+
+## Amendment of 2026-12-18: peer bodies read once per process
+
+A process that serves several apps (ADR 0038) runs one runtime per app,
+each with its own node id. Each runtime read every node's heartbeat once
+a period, its own app's nodes and the others' alike, so the reads of a
+round grew with the square of the apps: with two apps on three
+processes, 4 GET/s of `nodes/*` per process instead of 1, and about 9
+with three apps. The newest-reads rule was already stated per process
+(the newest body "this process has already read"), and the heartbeats
+as last read were already the process's table: only the reading was
+done once per runtime.
+
+### The rule
+
+- **One reader per process.** A task of the process's transport, held
+  by no runtime, reads each node that may still write (the nodes as last
+  read, less those `released` or `fenced`) and each runtime's own object
+  once a round, all at once, each within one read attempt, as a
+  runtime's round did. The round's period is the shortest of its
+  runtimes' heartbeat periods, so no runtime is read for less often than
+  when it read alone.
+- **A runtime joins after its first round.** Its start check and its
+  first round (a listing, or one read by key of each node the process
+  already holds) are its own, as before. From its second period on, it
+  reads no node itself in a round.
+- **Every read of the process is applied to every runtime as it lands**,
+  under the lock of the table of heartbeats as last read: a round's
+  reads, an early read, a read for a node that called first, a listing,
+  whichever runtime or task issued it. Each runtime applies the same
+  bodies, with the same reads marked as just read, to its own view, its
+  own trust, its own fence watch and its own failover wait. So each
+  verdict is still a runtime's own, and it is taken on the table as the
+  process holds it then: a read issued before one already applied
+  changes nothing, so **no runtime judges a body older than the newest
+  the process has**.
+- **A runtime that stops leaves the reads**, and they go on for the
+  others: a runtime is dropped from them when its cluster is gone, when
+  it left the process, or when another process was found running as its
+  node. With no runtime joined, the reader waits for one.
+- **Early reads once per heartbeat for the process.** A runtime whose
+  trust in a peer would end before the process's next round could land
+  reads it early, as before (amendment of 2026-11-20), planned against
+  the process's next round. A peer already read early by another runtime
+  of the process for the same heartbeat is not read again: that read is
+  applied to every runtime as it lands.
+- **Listings.** Each runtime keeps its listing task (discovery, and the
+  listings asked by a hello or an unknown pin). A scheduled listing is
+  skipped when another runtime of the process listed within the
+  scheduled interval, since that listing was applied to it too; the next
+  is counted from it.
+
+### What does not change
+
+- **Ages.** A body is applied to every runtime when it lands, as a
+  runtime's own read was: the trust horizon, the fence watch's window,
+  the failover wait and ADR 0046's standing of a witness's node (the
+  words its node announces, and the 120 s a witness may stay away or
+  silent before another is named) are judged from bodies of the same age
+  as before. The fence watch and the failover times in the cluster tests
+  are unchanged.
+- **Formats and protocol.** Nothing new is written, read or announced.
+  A process with one app reads exactly as before.
+- **What reads judge ownership.** The reads an acquisition makes of a
+  record holder's lease are the acquisition's own, unchanged.
+
+### Measured
+
+`nodes/*` reads per process with two apps on three processes: from
+apps² × nodes a round to apps × nodes, 4.0 to 2.0 GET/s with 3 s
+periods (the unit test counts 4 reads a round where two runtimes read 8;
+the simulation counts each round's reads of process P).
+
+### Tests
+
+- In `cluster::tests`:
+  `the_runtimes_of_a_process_share_one_read_of_each_heartbeat` (two
+  runtimes of one process read each of four nodes once a round between
+  them; the runtime whose cluster made the transport stops, and the
+  other's trust is still renewed each round).
+- In `membership`: `one_round_reads_each_node_once_for_every_runtime`,
+  `a_node_is_read_early_once_a_heartbeat_for_the_process`,
+  `the_broken_reader_ends_with_its_first_runtime`.
+- `sim/tests/madsim_shared_process.rs` runs both processes on one reader
+  each (`ProcessReads` in `sim/src/node.rs`, on the same
+  `SharedReads` as the server): never two owners, each app's records
+  only its own node ids, and no running runtime more than 600 ms (a
+  period and most of an attempt) without a round of peer reads, when a
+  process dies, when one runtime stops and starts again, and when the
+  runtime that joined first stops for good. One more test counts process
+  P's reads of `nodes/` against its runtimes reading apart. The broken
+  variant whose reads end with the first runtime that joined
+  (`ReaderFault::EndsWithFirst`) is caught by the round check.

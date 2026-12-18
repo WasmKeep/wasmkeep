@@ -1212,6 +1212,195 @@ impl FirstSeen {
     }
 }
 
+/// The rounds of heartbeat reads a process shares between its runtimes
+/// (ADR 0020, amendment of 2026-12-18; ADR 0038): a runtime joins once
+/// past its start check, and one task of the process reads each node once
+/// a round, whatever the number of runtimes, where each runtime used to
+/// read every node itself (apps² × nodes reads a round). Each runtime
+/// applies every read as it lands and keeps its own verdicts; the reads
+/// belong to the process, so a runtime that stops (or never joined) stops
+/// none of them. Bookkeeping only, no I/O: the caller reads and delivers.
+///
+/// `H` is the caller's handle on a runtime (a weak reference): a runtime
+/// whose handle `alive` refuses is dropped at the next round, as if it
+/// had left.
+#[derive(Debug)]
+pub struct SharedReads<H> {
+    inner: std::sync::Mutex<Rounds<H>>,
+    fault: ReaderFault,
+}
+
+/// A rule [`SharedReads`] may break, for the simulations' broken variants
+/// (`None`: the server's rule).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReaderFault {
+    /// None.
+    #[default]
+    None,
+    /// The reads end once the first runtime that joined has gone, as if
+    /// that runtime owned the reading task.
+    EndsWithFirst,
+}
+
+#[derive(Debug)]
+struct Rounds<H> {
+    /// The runtimes joined, by token, in the order they joined.
+    joined: std::collections::BTreeMap<u64, Joiner<H>>,
+    next: u64,
+    /// The token of the first runtime that ever joined.
+    first: Option<u64>,
+    /// [`ReaderFault::EndsWithFirst`] fired.
+    ended: bool,
+    /// Each node read early, with the `written_at` it was read early for.
+    early: std::collections::HashMap<String, u64>,
+}
+
+#[derive(Debug)]
+struct Joiner<H> {
+    node: String,
+    period_ms: u64,
+    handle: H,
+}
+
+/// One round to read ([`SharedReads::round`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Round<H> {
+    /// Each node to read once, sorted: every node that may still write
+    /// (`writers`), and every runtime's own node id (the twin check reads
+    /// it).
+    pub ids: Vec<String>,
+    /// Until the next round: the shortest period of the runtimes joined,
+    /// so no runtime reads less often than it did alone.
+    pub period_ms: u64,
+    /// The runtimes to apply every read to, in the order they joined.
+    pub runtimes: Vec<H>,
+}
+
+/// What the process's reader does next ([`SharedReads::round`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Next<H> {
+    /// Read this round.
+    Read(Round<H>),
+    /// No runtime is joined: read nothing until one joins.
+    Idle,
+    /// The reads ended ([`ReaderFault::EndsWithFirst`] only).
+    Ended,
+}
+
+impl<H: Clone> Default for SharedReads<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<H: Clone> SharedReads<H> {
+    /// No runtime joined yet.
+    pub fn new() -> Self {
+        Self::with_fault(ReaderFault::None)
+    }
+
+    /// [`Self::new`], breaking `fault` (simulations).
+    pub fn with_fault(fault: ReaderFault) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(Rounds {
+                joined: std::collections::BTreeMap::new(),
+                next: 0,
+                first: None,
+                ended: false,
+                early: std::collections::HashMap::new(),
+            }),
+            fault,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Rounds<H>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Node `node`'s runtime joins, read for every `period_ms`: from the
+    /// next round on, every read is applied to it. The token to leave with.
+    pub fn join(&self, node: &str, period_ms: u64, handle: H) -> u64 {
+        let mut r = self.lock();
+        let token = r.next;
+        r.next += 1;
+        r.first.get_or_insert(token);
+        r.joined.insert(
+            token,
+            Joiner {
+                node: node.to_owned(),
+                period_ms: period_ms.max(1),
+                handle,
+            },
+        );
+        token
+    }
+
+    /// The runtime of `token` leaves (it stopped): nothing more is applied
+    /// to it, and the reads go on for the others.
+    pub fn leave(&self, token: u64) {
+        self.lock().joined.remove(&token);
+    }
+
+    /// The runtimes joined that `alive` keeps, in the order they joined;
+    /// the others leave.
+    pub fn runtimes(&self, alive: impl Fn(&H) -> bool) -> Vec<H> {
+        let mut r = self.lock();
+        r.joined.retain(|_, j| alive(&j.handle));
+        r.joined.values().map(|j| j.handle.clone()).collect()
+    }
+
+    /// The next round: the runtimes `alive` keeps (the others leave), and
+    /// each node to read once for all of them.
+    pub fn round(
+        &self,
+        writers: impl IntoIterator<Item = String>,
+        alive: impl Fn(&H) -> bool,
+    ) -> Next<H> {
+        let mut r = self.lock();
+        r.joined.retain(|_, j| alive(&j.handle));
+        if self.fault == ReaderFault::EndsWithFirst
+            && r.first.is_some_and(|first| !r.joined.contains_key(&first))
+        {
+            r.ended = true;
+        }
+        if r.ended {
+            return Next::Ended;
+        }
+        let Some(period_ms) = r.joined.values().map(|j| j.period_ms).min() else {
+            return Next::Idle;
+        };
+        let mut ids: Vec<String> = writers
+            .into_iter()
+            .chain(r.joined.values().map(|j| j.node.clone()))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        r.early.retain(|id, _| ids.binary_search(id).is_ok());
+        let runtimes = r.joined.values().map(|j| j.handle.clone()).collect();
+        Next::Read(Round {
+            ids,
+            period_ms,
+            runtimes,
+        })
+    }
+
+    /// Of the nodes a runtime would read early (each with the `written_at`
+    /// of the heartbeat its trust ends with, [`early_reads`]), those no
+    /// runtime of the process has read early for that heartbeat yet, noted
+    /// as read now: one early read per heartbeat for the process, applied
+    /// to every runtime as it lands.
+    pub fn read_early(&self, due: impl IntoIterator<Item = (String, u64)>) -> Vec<String> {
+        let mut r = self.lock();
+        due.into_iter()
+            .filter_map(|(id, written_at)| {
+                (r.early.insert(id.clone(), written_at) != Some(written_at)).then_some(id)
+            })
+            .collect()
+    }
+}
+
 /// Hex of a pin, as heartbeats publish it.
 pub fn pin_hex(pin: &[u8; 32]) -> String {
     hex(pin)
@@ -1292,6 +1481,76 @@ mod pool_claim_tests {
         fn now_ms(&self) -> u64 {
             self.0
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_reads_tests {
+    use super::*;
+
+    fn ids(n: &Next<&'static str>) -> Vec<String> {
+        match n {
+            Next::Read(r) => r.ids.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Each node once a round for every runtime of the process: the nodes
+    /// that may still write and each runtime's own id, at the shortest
+    /// period; nothing while no runtime is joined.
+    #[test]
+    fn one_round_reads_each_node_once_for_every_runtime() {
+        let s: SharedReads<&'static str> = SharedReads::new();
+        assert_eq!(s.round(["c".to_owned()], |_| true), Next::Idle);
+        let shop = s.join("shop-1", 3_000, "shop");
+        s.join("blog-1", 1_000, "blog");
+        let writers = || ["blog-1", "c", "shop-1", "d"].map(str::to_owned);
+        let Next::Read(r) = s.round(writers(), |_| true) else {
+            panic!()
+        };
+        assert_eq!(r.ids, ["blog-1", "c", "d", "shop-1"]);
+        assert_eq!(r.period_ms, 1_000);
+        assert_eq!(r.runtimes, ["shop", "blog"]);
+        // The first runtime leaves: the reads go on for the other.
+        s.leave(shop);
+        assert_eq!(
+            ids(&s.round(writers(), |_| true)),
+            ["blog-1", "c", "d", "shop-1"]
+        );
+        // A runtime `alive` refuses is dropped as if it had left.
+        assert_eq!(s.round(writers(), |h| *h != "blog"), Next::Idle);
+        assert!(s.runtimes(|_| true).is_empty());
+        // One joins again: the reads resume.
+        s.join("shop-1", 3_000, "shop");
+        assert_eq!(ids(&s.round(["c".to_owned()], |_| true)), ["c", "shop-1"]);
+    }
+
+    /// The broken variant the simulations check: the reads end with the
+    /// first runtime that joined, whoever else is joined.
+    #[test]
+    fn the_broken_reader_ends_with_its_first_runtime() {
+        let s: SharedReads<&'static str> = SharedReads::with_fault(ReaderFault::EndsWithFirst);
+        let shop = s.join("shop-1", 1_000, "shop");
+        s.join("blog-1", 1_000, "blog");
+        assert!(matches!(s.round(Vec::new(), |_| true), Next::Read(_)));
+        s.leave(shop);
+        assert_eq!(s.round(Vec::new(), |_| true), Next::Ended);
+    }
+
+    /// One early read per heartbeat for the process: a second runtime due
+    /// to read the same node early for the same heartbeat does not, and a
+    /// newer heartbeat may be read early again.
+    #[test]
+    fn a_node_is_read_early_once_a_heartbeat_for_the_process() {
+        let s: SharedReads<&'static str> = SharedReads::new();
+        s.join("shop-1", 1_000, "shop");
+        let due = |w: u64| [("c".to_owned(), w), ("d".to_owned(), 7)];
+        assert_eq!(s.read_early(due(5)), ["c", "d"]);
+        assert!(s.read_early(due(5)).is_empty());
+        assert_eq!(s.read_early(due(6)), ["c"]);
+        // A node no longer read by the rounds is forgotten.
+        let _ = s.round(["c".to_owned()], |_| true);
+        assert_eq!(s.read_early(due(6)), ["d"]);
     }
 }
 

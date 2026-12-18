@@ -14,8 +14,19 @@
 //!   started again in place (a new token) acquires only at a newer
 //!   generation.
 //!
-//! Checked throughout: never two owners of one record at once, and each
-//! app's records name only its own node ids.
+//! - **the first runtime stops** (the one that joined the process's reads
+//!   first, never started again): its sibling's peers are still read every
+//!   round.
+//!
+//! Each process reads its peers' lease objects once a round for both of
+//! its runtimes (ADR 0020, amendment of 2026-12-18: [`ProcessReads`]),
+//! and each runtime keeps its own fence watch. Checked throughout: never
+//! two owners of one record at once, each app's records name only its own
+//! node ids, and no running runtime goes longer than [`ROUND_GAP_MS`]
+//! without a round of peer reads (as long as when each read alone). One
+//! more test counts the process's reads of `nodes/`: once a round per
+//! node, against twice for runtimes reading apart; and the broken reader,
+//! which ends with the runtime that joined first, is caught.
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --test madsim_shared_process --target-dir target/madsim`
 
@@ -24,17 +35,21 @@
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use madsim::runtime::Handle;
 use madsim::time::{Instant, sleep};
-use wasmkeep_cluster::lease::{Clock, LeaseConfig};
+use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
+use wasmkeep_cluster::membership::ReaderFault;
 use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_sim::check::double_ownership;
 use wasmkeep_sim::driver::{Claim, Env};
-use wasmkeep_sim::node::{Breaks, Held, LeaseNode, NodeBuckets, NodeSetup, take_fences};
+use wasmkeep_sim::node::{
+    Breaks, Held, LeaseNode, NodeBuckets, NodeSetup, ProcessReads, take_fences,
+};
 use wasmkeep_sim::rng::Rng;
 
 #[path = "support/runtime.rs"]
@@ -53,6 +68,11 @@ const TAILS: [&str; 2] = ["chat/a", "chat/b"];
 const RECORD_WAIT: Duration = Duration::from_millis(300);
 const TICK_MS: u64 = 10;
 const RUN_MS: u64 = 16_000;
+/// The lease period: a third of the ttl.
+const PERIOD_MS: u64 = 333;
+/// The longest a running runtime may go without a round of peer reads:
+/// a period and most of a read attempt, as when each runtime read alone.
+const ROUND_GAP_MS: u64 = 600;
 
 fn record_key(node: usize, tail: &str) -> String {
     StateRoot::new("", "acme", APPS[node]).key(Family::Owners, tail)
@@ -80,7 +100,62 @@ impl Env for SimEnv {
     }
 }
 
-type Node = LeaseNode<EpBucket, SimClock>;
+/// A bucket client that counts its reads of `nodes/` into `gets`, if any.
+struct Counted {
+    inner: EpBucket,
+    gets: Option<Arc<AtomicU64>>,
+}
+
+impl Counted {
+    async fn connect(timeout: Duration, gets: Option<&Arc<AtomicU64>>) -> Self {
+        Self {
+            inner: EpBucket::connect_with_timeout(timeout).await,
+            gets: gets.cloned(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Counted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Counted")
+    }
+}
+
+impl Bucket for Counted {
+    async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, Version)>, BucketError> {
+        if let Some(g) = &self.gets
+            && key.starts_with(NODES)
+        {
+            g.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.get(key).await
+    }
+
+    async fn create(&self, key: &str, body: Vec<u8>) -> Result<Version, BucketError> {
+        self.inner.create(key, body).await
+    }
+
+    async fn replace(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        expected: &Version,
+    ) -> Result<Version, BucketError> {
+        self.inner.replace(key, body, expected).await
+    }
+}
+
+type Node = LeaseNode<Counted, SimClock>;
+type Reads = Arc<ProcessReads<Counted, SimClock>>;
+
+/// How a process's runtimes read their peers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Each runtime reads every peer itself (before 0.17).
+    Apart,
+    /// One reader for the process, breaking `fault` (`None`: the rule).
+    Shared(ReaderFault),
+}
 
 fn config() -> LeaseConfig {
     LeaseConfig::new(1_000, 500, 200, 300).unwrap()
@@ -92,6 +167,9 @@ struct State {
     /// Node, its start (0 first, 1 after an in-place restart), key,
     /// generation.
     acquired: Vec<(usize, u32, String, u64)>,
+    /// Each runtime's (node, start) longest time without a round of peer
+    /// reads while its lease was valid.
+    round_gaps: BTreeMap<(usize, u32), u64>,
 }
 
 struct World {
@@ -133,9 +211,13 @@ impl World {
 
 /// Node id `me`'s lease, started (its task spawned on the current
 /// simulated process); the task's handle, to stop this runtime alone.
-async fn start_node(start: Instant, me: usize) -> (Rc<Node>, madsim::task::JoinHandle<()>) {
+async fn start_node(
+    start: Instant,
+    me: usize,
+    process: (Option<&Reads>, &Arc<AtomicU64>),
+) -> (Rc<Node>, madsim::task::JoinHandle<()>) {
     let config = config();
-    let attempt = Duration::from_millis((config.ttl_ms() - config.safety_ms()) / 3);
+    let attempt = attempt();
     let setup = NodeSetup {
         id: NAMES[me].to_owned(),
         peers: (0..NAMES.len())
@@ -147,25 +229,52 @@ async fn start_node(start: Instant, me: usize) -> (Rc<Node>, madsim::task::JoinH
         attempt_ms: u64::try_from(attempt.as_millis()).unwrap(),
         breaks: Breaks::default(),
     };
+    let (reads, gets) = process;
     let buckets = NodeBuckets {
-        lease: EpBucket::connect_with_timeout(attempt).await,
-        task_records: EpBucket::connect_with_timeout(RECORD_WAIT).await,
-        peers: EpBucket::connect_with_timeout(attempt).await,
-        records: EpBucket::connect_with_timeout(RECORD_WAIT).await,
+        lease: Counted::connect(attempt, None).await,
+        task_records: Counted::connect(RECORD_WAIT, None).await,
+        peers: Counted::connect(attempt, Some(gets)).await,
+        records: Counted::connect(RECORD_WAIT, None).await,
     };
     // A fresh token at every start of a runtime (ADR 0038, section 3).
     let instance = format!("{:08x}", madsim::rand::random::<u32>());
-    let (node, task) = LeaseNode::start(
+    let (node, task) = LeaseNode::try_start_in(
         setup,
         &instance,
         SimClock(start),
         buckets,
         format!("{}\n{}\n", NAMES[me], APPS[me]).into_bytes(),
         &SimEnv(start),
+        reads,
     )
-    .await;
+    .await
+    .expect("a start check that ended");
     let handle = madsim::task::spawn_local(task.run(SimEnv(start)));
     (Rc::new(node), handle)
+}
+
+fn attempt() -> Duration {
+    let config = config();
+    Duration::from_millis((config.ttl_ms() - config.safety_ms()) / 3)
+}
+
+/// A process's reads of its peers in `mode`: its reader, spawned on the
+/// current simulated process (none apart), and its count of reads of
+/// `nodes/`.
+async fn process_reads(start: Instant, mode: Mode) -> (Option<Reads>, Arc<AtomicU64>) {
+    let gets = Arc::new(AtomicU64::new(0));
+    let Mode::Shared(fault) = mode else {
+        return (None, gets);
+    };
+    let reads = ProcessReads::new(
+        Counted::connect(attempt(), Some(&gets)).await,
+        SimClock(start),
+        config(),
+        PERIOD_MS,
+        fault,
+    );
+    madsim::task::spawn_local(Arc::clone(&reads).run(SimEnv(start)));
+    (Some(reads), gets)
 }
 
 /// Aborts its task when dropped: a runtime stopped takes its lease task
@@ -180,8 +289,13 @@ impl Drop for Owned {
 
 /// A runtime of node id `node` (its `start`-th): takes both of its app's
 /// actors (retrying until the run ends) and keeps them while it may act.
-async fn runtime(world: Arc<World>, node: usize, start: u32) {
-    let (lease, task) = start_node(world.start, node).await;
+async fn runtime(
+    world: Arc<World>,
+    node: usize,
+    start: u32,
+    process: (Option<Reads>, Arc<AtomicU64>),
+) {
+    let (lease, task) = start_node(world.start, node, (process.0.as_ref(), &process.1)).await;
     let _task = Owned(task);
     let mut held: Vec<(String, Held)> = Vec::new();
     let mut wanted: Vec<String> = TAILS.iter().map(|t| record_key(node, t)).collect();
@@ -208,6 +322,14 @@ async fn runtime(world: Arc<World>, node: usize, start: u32) {
                 world.claim(node, start, key, h, &lease);
             }
         }
+        if lease.lease_valid()
+            && let Some(at) = lease.last_round_ms()
+        {
+            let gap = world.now().saturating_sub(at);
+            let mut st = world.st.lock().unwrap();
+            let longest = st.round_gaps.entry((node, start)).or_default();
+            *longest = (*longest).max(gap);
+        }
         sleep(Duration::from_millis(TICK_MS.max(if wanted.is_empty() {
             0
         } else {
@@ -221,15 +343,23 @@ async fn runtime(world: Arc<World>, node: usize, start: u32) {
 enum Scenario {
     ProcessDies,
     OneRuntimeStops,
+    FirstRuntimeStops,
 }
 
 struct Outcome {
     records: BTreeMap<String, OwnerRecord>,
     st: State,
     stopped_at: u64,
+    /// Process P's reads of `nodes/` from 1 s in until `stopped_at`, both
+    /// its runtimes running, and over how long.
+    p_gets: (u64, u64),
 }
 
 fn simulate(seed: u64, scenario: Scenario) -> Outcome {
+    simulate_in(seed, scenario, Mode::Shared(ReaderFault::None))
+}
+
+fn simulate_in(seed: u64, scenario: Scenario, mode: Mode) -> Outcome {
     let runtime_ = Runtime::with_seed_and_config(seed, madsim::Config::default());
     let _ = take_fences();
     let mut rng = Rng::new(seed);
@@ -251,26 +381,49 @@ fn simulate(seed: u64, scenario: Scenario) -> Outcome {
             start: Instant::now(),
             st: Mutex::new(State::default()),
         });
+        let p_gets: Arc<Mutex<Option<Arc<AtomicU64>>>> = Arc::default();
         // Process P: shop-1 and blog-1. In the second scenario blog-1's
         // runtime is stopped at `stop_ms` and started again a while after.
         let p = {
             let world = Arc::clone(&world);
+            let p_gets = Arc::clone(&p_gets);
             handle
                 .create_node()
                 .name("p")
                 .ip("10.0.1.1".parse().unwrap())
                 .init(move || {
                     let world = Arc::clone(&world);
+                    let p_gets = Arc::clone(&p_gets);
                     async move {
-                        let shop = madsim::task::spawn_local(runtime(Arc::clone(&world), 0, 0));
-                        let blog = madsim::task::spawn_local(runtime(Arc::clone(&world), 1, 0));
+                        let reads = process_reads(world.start, mode).await;
+                        *p_gets.lock().unwrap() = Some(Arc::clone(&reads.1));
+                        let shop = madsim::task::spawn_local(runtime(
+                            Arc::clone(&world),
+                            0,
+                            0,
+                            reads.clone(),
+                        ));
+                        let blog = madsim::task::spawn_local(runtime(
+                            Arc::clone(&world),
+                            1,
+                            0,
+                            reads.clone(),
+                        ));
+                        if scenario == Scenario::FirstRuntimeStops {
+                            sleep(Duration::from_millis(stop_ms)).await;
+                            // The runtime that joined the reads first, alone,
+                            // for good.
+                            shop.abort();
+                            let _ = blog.await;
+                            return;
+                        }
                         if scenario == Scenario::OneRuntimeStops {
                             sleep(Duration::from_millis(stop_ms)).await;
                             // This runtime alone: its lease task and its
                             // actors end, without a release.
                             blog.abort();
                             sleep(Duration::from_millis(3_000)).await;
-                            madsim::task::spawn_local(runtime(Arc::clone(&world), 1, 1));
+                            madsim::task::spawn_local(runtime(Arc::clone(&world), 1, 1, reads));
                         }
                         let _ = shop.await;
                     }
@@ -284,13 +437,25 @@ fn simulate(seed: u64, scenario: Scenario) -> Outcome {
             move || {
                 let world = Arc::clone(&world);
                 async move {
-                    let shop = madsim::task::spawn_local(runtime(Arc::clone(&world), 2, 0));
-                    let blog = madsim::task::spawn_local(runtime(Arc::clone(&world), 3, 0));
+                    let reads = process_reads(world.start, mode).await;
+                    let shop =
+                        madsim::task::spawn_local(runtime(Arc::clone(&world), 2, 0, reads.clone()));
+                    let blog = madsim::task::spawn_local(runtime(Arc::clone(&world), 3, 0, reads));
                     let _ = (shop.await, blog.await);
                 }
             }
         };
-        sleep(Duration::from_millis(stop_ms)).await;
+        sleep(Duration::from_millis(1_000)).await;
+        let counted = || {
+            p_gets
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map_or(0, |g| g.load(Ordering::Relaxed))
+        };
+        let from = counted();
+        sleep(Duration::from_millis(stop_ms - 1_000)).await;
+        let p_gets = (counted() - from, stop_ms - 1_000);
         if scenario == Scenario::ProcessDies {
             handle.kill(p);
         }
@@ -318,6 +483,7 @@ fn simulate(seed: u64, scenario: Scenario) -> Outcome {
             records,
             st,
             stopped_at,
+            p_gets,
         }
     })
 }
@@ -334,6 +500,14 @@ fn first_by(o: &Outcome, node: usize, start: u32, key: &str) -> Option<u64> {
 }
 
 fn common_checks(seed: u64, o: &Outcome) {
+    for (runtime, gap) in &o.st.round_gaps {
+        assert!(
+            *gap <= ROUND_GAP_MS,
+            "seed {seed}: {} (start {}) went {gap} ms without a round of peer reads",
+            NAMES[runtime.0],
+            runtime.1
+        );
+    }
     for (key, claims) in &o.st.claims {
         if let Some(v) = double_ownership(claims) {
             panic!("seed {seed}: two owners of {key}: {v:?}");
@@ -411,6 +585,75 @@ fn one_runtime_stopping_leaves_its_sibling_and_restarts_at_a_newer_generation() 
             );
         }
     }
+}
+
+#[test]
+fn the_first_runtime_stopping_leaves_the_process_reads_to_its_sibling() {
+    for seed in 0..seeds() {
+        let o = simulate(seed, Scenario::FirstRuntimeStops);
+        common_checks(seed, &o);
+        assert!(
+            o.st.round_gaps.contains_key(&(1, 0)),
+            "seed {seed}: blog-1 never saw a round"
+        );
+        // Its actors were taken over by its own app's other node, at a
+        // newer generation.
+        for tail in TAILS {
+            let key = record_key(0, tail);
+            let (Some(a), Some(b)) = (first_by(&o, 0, 0, &key), first_by(&o, 2, 0, &key)) else {
+                panic!("seed {seed}: {key} not taken over by shop-2");
+            };
+            assert!(b > a, "seed {seed}: {key}");
+        }
+    }
+}
+
+/// The process reads each node once a round for both its runtimes: four
+/// nodes (its own two, read as each other's peer, and two of process Q),
+/// where its runtimes reading apart read three each. Counted while both
+/// run, before process Q starts.
+#[test]
+fn the_process_reads_each_peer_once_a_round() {
+    let per_round = |o: &Outcome| o.p_gets.0 as f64 / (o.p_gets.1 as f64 / PERIOD_MS as f64);
+    let (mut shared, mut apart) = (0.0, 0.0);
+    let runs = seeds().min(20);
+    for seed in 0..runs {
+        let o = simulate(seed, Scenario::OneRuntimeStops);
+        let rounds = o.p_gets.1 / PERIOD_MS + 1;
+        assert!(
+            o.p_gets.0 <= 4 * rounds,
+            "seed {seed}: {} reads of nodes/ in {} ms",
+            o.p_gets.0,
+            o.p_gets.1
+        );
+        shared += per_round(&o);
+        let o = simulate_in(seed, Scenario::OneRuntimeStops, Mode::Apart);
+        common_checks(seed, &o);
+        assert!(o.p_gets.0 > 4 * rounds, "seed {seed}: apart {:?}", o.p_gets);
+        apart += per_round(&o);
+    }
+    eprintln!(
+        "reads of nodes/ per round by process P: {:.2} shared, {:.2} apart",
+        shared / runs as f64,
+        apart / runs as f64
+    );
+}
+
+/// The broken reader, whose rounds end with the runtime that joined them
+/// first: its sibling goes without peer reads, and the check catches it.
+#[test]
+fn a_reader_that_ends_with_its_first_runtime_is_caught() {
+    let caught = (0..seeds().min(20)).find(|&seed| {
+        let o = simulate_in(
+            seed,
+            Scenario::FirstRuntimeStops,
+            Mode::Shared(ReaderFault::EndsWithFirst),
+        );
+        o.st.round_gaps
+            .get(&(1, 0))
+            .is_some_and(|g| *g > ROUND_GAP_MS)
+    });
+    assert!(caught.is_some(), "the broken reader was never caught");
 }
 
 #[test]

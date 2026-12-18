@@ -7740,6 +7740,7 @@ async fn the_runtimes_of_a_process_share_one_read_of_each_heartbeat() {
     let before = store.node_gets.load(SeqCst);
     tokio::time::sleep(Duration::from_millis(2_000)).await;
     let gets = store.node_gets.load(SeqCst) - before;
+    eprintln!("{gets} reads of nodes/ in 20 rounds of two runtimes of one process");
     assert!(
         gets <= 120,
         "{gets} reads of nodes/ in 20 rounds of two runtimes of one process"

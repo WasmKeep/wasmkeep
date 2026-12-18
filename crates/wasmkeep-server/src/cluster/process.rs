@@ -16,7 +16,7 @@ use wasmkeep_cluster::lease::BucketError;
 use wasmkeep_cluster::membership::NodeInfo;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 
-use super::{Clients, ClusterConfig, ClusterPlaintext};
+use super::{Clients, Cluster, ClusterConfig, ClusterPlaintext};
 use crate::cluster_tls::{ClusterConnector, ClusterTls};
 
 /// A node process: what its apps share. Made with [`NodeProcess::new`]
@@ -191,7 +191,14 @@ impl NodeProcess {
                             .with_report(report_lease_read),
                     ),
                     instances: Mutex::default(),
+                    rounds: wasmkeep_cluster::membership::SharedReads::new(),
+                    round_joined: Arc::new(tokio::sync::Notify::new()),
+                    round: Mutex::default(),
+                    listed: Mutex::default(),
                 });
+                // The process's rounds of heartbeat reads: its own task,
+                // held by no runtime (ADR 0020, amendment of 2026-12-18).
+                tokio::spawn(super::view::round_loop(Arc::downgrade(&t)));
                 *slot = Some(Arc::clone(&t));
                 t
             }
@@ -225,6 +232,17 @@ pub(crate) struct Joined {
 }
 
 impl Joined {
+    /// Whether this place is still the node id's in the process: false
+    /// once it left (a stopped runtime).
+    pub(crate) fn current(&self) -> bool {
+        self.process
+            .joined
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&self.node)
+            == Some(&self.place)
+    }
+
     /// The process.
     pub(crate) fn process(&self) -> &Arc<NodeProcess> {
         &self.process
@@ -294,6 +312,27 @@ pub(crate) struct Transport {
     /// after another ([`Transport::note_instance`]): a heartbeat of an
     /// earlier one is a stopped predecessor's, never a twin's.
     instances: Mutex<std::collections::HashMap<String, Vec<String>>>,
+    /// The runtimes the process's rounds of heartbeat reads apply to
+    /// (ADR 0020, amendment of 2026-12-18): one task of the process
+    /// ([`super::view::round_loop`]) reads each node once a round for all
+    /// of them, and every read of the process is applied to each.
+    pub(super) rounds: wasmkeep_cluster::membership::SharedReads<std::sync::Weak<Cluster>>,
+    /// Wakes the rounds when a runtime joins.
+    pub(super) round_joined: Arc<tokio::sync::Notify>,
+    /// The rounds as they go ([`RoundState`]).
+    round: Mutex<RoundState>,
+    /// When the last listing of `nodes/` that landed was issued, by any
+    /// runtime of the process.
+    listed: Mutex<Option<tokio::time::Instant>>,
+}
+
+/// The process's rounds of heartbeat reads as they go.
+#[derive(Debug, Default)]
+struct RoundState {
+    /// When the next round is issued.
+    next: Option<tokio::time::Instant>,
+    /// Whether the last round's reads all answered.
+    failed: bool,
 }
 
 /// Counts what the process's newest lease reads report, and warns, at most
@@ -369,6 +408,41 @@ pub(super) enum Heartbeats {
 }
 
 impl Transport {
+    /// When the process's next round of heartbeat reads is issued, if it
+    /// is still to come.
+    pub(super) fn next_round(&self) -> Option<tokio::time::Instant> {
+        let next = self.round.lock().unwrap_or_else(|p| p.into_inner()).next;
+        next.filter(|n| *n > tokio::time::Instant::now())
+    }
+
+    /// A round issued now, the next one at `next`.
+    pub(super) fn round_issued(&self, next: tokio::time::Instant) {
+        self.round.lock().unwrap_or_else(|p| p.into_inner()).next = Some(next);
+    }
+
+    /// The round landed; `ok` if every read answered.
+    pub(super) fn round_landed(&self, ok: bool) {
+        self.round.lock().unwrap_or_else(|p| p.into_inner()).failed = !ok;
+    }
+
+    /// Whether the last round's reads all answered (true before any).
+    pub(super) fn last_round_ok(&self) -> bool {
+        !self.round.lock().unwrap_or_else(|p| p.into_inner()).failed
+    }
+
+    /// A listing issued at `issued` landed.
+    pub(super) fn note_listed(&self, issued: tokio::time::Instant) {
+        let mut listed = self.listed.lock().unwrap_or_else(|p| p.into_inner());
+        if listed.is_none_or(|l| l < issued) {
+            *listed = Some(issued);
+        }
+    }
+
+    /// When the newest listing that landed was issued, by any runtime.
+    pub(super) fn last_listed(&self) -> Option<tokio::time::Instant> {
+        *self.listed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Notes that a runtime of node `id` runs under `instance` in this
     /// process. Its runtimes run one at a time (a node id joins the process
     /// once), so every earlier instance noted for `id` has stopped.

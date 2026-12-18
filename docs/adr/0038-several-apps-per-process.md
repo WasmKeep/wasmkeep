@@ -797,3 +797,17 @@ one's app at its own cap) gives its turn to the other.
   taken: a caller that took it while others were ahead of it gives it
   back, and the return wakes them. Before, a new caller could take it
   ahead of older ones of its own class.
+
+## Amendment (2026-12-18): the nodes read once per process
+
+Section 2 puts the reads of `nodes/` among what the process shares
+("one per period for the process, not one per app"). As built until
+0.16, only the table of heartbeats as last read and the trust built
+from it were shared: each runtime still read every node each period,
+so a process with two apps on three processes read 4 GET/s of
+`nodes/*` instead of 2. One task of the process now reads each node
+once a round for all its runtimes, and every runtime applies each read
+as it lands and keeps its own verdicts; a runtime that stops (section
+3) leaves the reads, which go on for the others. The rule, and why no
+runtime judges a body older than the newest the process has, are in
+[ADR 0020, amendment of 2026-12-18](0020-one-lease-per-node.md#amendment-of-2026-12-18-peer-bodies-read-once-per-process).

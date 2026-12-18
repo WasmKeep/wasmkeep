@@ -27,6 +27,8 @@ use wasmkeep_cluster::node_lease::{
     NodeState, Owners, ReadEvent, ReadFault, Released, Renewals, fence,
 };
 
+use wasmkeep_cluster::membership::{Next, ReaderFault, SharedReads};
+
 use crate::driver::Env;
 
 /// What a node is set up with.
@@ -159,7 +161,120 @@ struct Shared {
     /// The lease task has ended.
     stopped: bool,
     fences: u64,
+    /// Peers' lease objects the process's reader read for this node since
+    /// its lease task last looked ([`ProcessReads`]): each peer, what its
+    /// read found (`None`: absent), and when it landed.
+    inbox: Vec<(String, Option<NodeLeaseObject>, u64)>,
+    /// When a round of peer reads last landed for this node.
+    round_at: Option<u64>,
 }
+
+/// A runtime of a process, as [`ProcessReads`] knows it: its shared state
+/// and the peers it watches.
+type Reader = (std::sync::Weak<Mutex<Shared>>, Arc<[String]>);
+
+/// The process's one reader of peers' lease objects (ADR 0020, amendment
+/// of 2026-12-18), as the server's process runs it for its runtimes: a
+/// node started with [`LeaseNode::try_start_in`] joins it, and from then
+/// on its lease task reads no peer itself. Each round reads each node once
+/// for every runtime of the process, raises the process's newest reads,
+/// and leaves each read in the inbox of every runtime watching that peer,
+/// whose own fence watch judges it ([`SharedReads`]). A runtime that stops
+/// leaves the rounds; they go on for the others. Spawn [`Self::run`] once
+/// per process.
+#[derive(Debug)]
+pub struct ProcessReads<B, C> {
+    rounds: SharedReads<Reader>,
+    reads: Arc<NewestReads>,
+    bucket: B,
+    clock: C,
+    config: LeaseConfig,
+    period_ms: u64,
+}
+
+impl<B: Bucket, C: Clock + Copy> ProcessReads<B, C> {
+    /// A process reading through `bucket` every `period_ms`, breaking
+    /// `fault` (`ReaderFault::None`: the server's rule).
+    pub fn new(
+        bucket: B,
+        clock: C,
+        config: LeaseConfig,
+        period_ms: u64,
+        fault: ReaderFault,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            rounds: SharedReads::with_fault(fault),
+            reads: Arc::new(NewestReads::new().with_report(|e| {
+                if matches!(e, ReadEvent::Unpinned { .. }) {
+                    UNPINS.with(|u| u.borrow_mut().push(e.clone()));
+                }
+            })),
+            bucket,
+            clock,
+            config,
+            period_ms,
+        })
+    }
+
+    /// The process's table of newest lease reads.
+    pub fn reads(&self) -> &Arc<NewestReads> {
+        &self.reads
+    }
+
+    /// The rounds, until they end ([`ReaderFault::EndsWithFirst`] only):
+    /// with no runtime joined, a period's wait and look again.
+    pub async fn run(self: Arc<Self>, env: impl Env) {
+        let alive = |(shared, _): &Reader| shared.upgrade().is_some_and(|s| !lock(&s).stopped);
+        loop {
+            let started = self.clock.now_ms();
+            let watched: Vec<String> = self
+                .rounds
+                .runtimes(alive)
+                .iter()
+                .flat_map(|(_, peers)| peers.iter().cloned())
+                .collect();
+            let round = match self.rounds.round(watched, alive) {
+                Next::Read(round) => round,
+                Next::Idle => {
+                    env.sleep_ms(self.period_ms).await;
+                    continue;
+                }
+                Next::Ended => return,
+            };
+            for id in &round.ids {
+                let key = format!("{NODES_PREFIX}{id}");
+                let Ok(read) = self.bucket.get(&key).await else {
+                    // No answer: each runtime keeps what it last had.
+                    continue;
+                };
+                let now = self.clock.now_ms();
+                let seen = read.and_then(|(body, _)| NodeLeaseObject::decode(&body));
+                match &seen {
+                    Some(o) => self.reads.observe_at(id, o, Some(now), &self.config),
+                    None => self.reads.gone_at(id, now, &self.config),
+                }
+                for (shared, peers) in &round.runtimes {
+                    if let Some(s) = shared.upgrade()
+                        && peers.contains(id)
+                    {
+                        lock(&s).inbox.push((id.clone(), seen.clone(), now));
+                    }
+                }
+            }
+            let now = self.clock.now_ms();
+            for (shared, _) in &round.runtimes {
+                if let Some(s) = shared.upgrade() {
+                    lock(&s).round_at = Some(now);
+                }
+            }
+            let next = started.saturating_add(round.period_ms.min(self.period_ms));
+            env.sleep_ms(next.saturating_sub(self.clock.now_ms())).await;
+        }
+    }
+}
+
+/// The nodes' lease objects' prefix in [`ProcessReads`]'s bucket.
+const NODES_PREFIX: &str = "nodes/";
 
 thread_local! {
     /// Fences written by any node in this simulation (a simulation runs on
@@ -224,6 +339,9 @@ pub struct LeaseTask<B, C> {
     peers_bucket: B,
     watch: FenceWatch,
     shared: Arc<Mutex<Shared>>,
+    /// Its place in its process's reads, if it joined them
+    /// ([`LeaseNode::try_start_in`]): its peers are read there.
+    in_process: Option<(Arc<ProcessReads<B, C>>, u64)>,
 }
 
 /// The buckets a node uses, one client each: its lease's, the lease
@@ -292,6 +410,22 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
         payload: Vec<u8>,
         env: &impl Env,
     ) -> Option<(Self, LeaseTask<B, C>)> {
+        Self::try_start_in(setup, instance, clock, buckets, payload, env, None).await
+    }
+
+    /// [`Self::try_start`] in a process whose one reader reads its peers
+    /// (`process`, [`ProcessReads`]): once started, its lease task reads
+    /// no peer itself, and its ownership records are judged against the
+    /// process's newest reads.
+    pub async fn try_start_in(
+        setup: NodeSetup,
+        instance: &str,
+        clock: C,
+        buckets: NodeBuckets<B>,
+        payload: Vec<u8>,
+        env: &impl Env,
+        process: Option<&Arc<ProcessReads<B, C>>>,
+    ) -> Option<(Self, LeaseTask<B, C>)> {
         let key = format!("{}{}", setup.nodes_prefix, setup.id);
         let cfg = setup.config;
         let mut lease = NodeLease::new(buckets.lease, clock, &key, instance, cfg);
@@ -353,13 +487,16 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
         // are timed by `std::time::Instant`, which madsim serves as the
         // simulation's global time: neither skewed nor stepped back with
         // the node's clock, as a monotonic clock is.
-        let reads = Arc::new(
-            NewestReads::with_fault(setup.breaks.read_fault).with_report(|e| {
-                if matches!(e, ReadEvent::Unpinned { .. }) {
-                    UNPINS.with(|u| u.borrow_mut().push(e.clone()));
-                }
-            }),
-        );
+        let reads = match process {
+            Some(p) => Arc::clone(p.reads()),
+            None => Arc::new(
+                NewestReads::with_fault(setup.breaks.read_fault).with_report(|e| {
+                    if matches!(e, ReadEvent::Unpinned { .. }) {
+                        UNPINS.with(|u| u.borrow_mut().push(e.clone()));
+                    }
+                }),
+            ),
+        };
         let owners = |b| {
             Owners::new(b, clock, &setup.id, instance, &setup.nodes_prefix, cfg)
                 .with_unresolved_wait_ms(wait)
@@ -370,7 +507,18 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             .validity
             .publish(lease.valid_until_ms(), clock.now_ms());
         let shared = Arc::new(Mutex::new(shared));
+        // Past its first write, as the server's runtime joins once its
+        // start check passed.
+        let in_process = process.map(|p| {
+            let token = p.rounds.join(
+                &setup.id,
+                cfg.ttl_ms() / 3,
+                (Arc::downgrade(&shared), setup.peers.clone().into()),
+            );
+            (Arc::clone(p), token)
+        });
         let task = LeaseTask {
+            in_process,
             setup: setup.clone(),
             clock,
             watch: FenceWatch::new(&cfg, setup.attempt_ms),
@@ -386,6 +534,12 @@ impl<B: Bucket, C: Clock + Copy> LeaseNode<B, C> {
             shared,
         };
         Some((node, task))
+    }
+
+    /// When a round of peer reads last landed for this node (its own, or
+    /// its process's).
+    pub fn last_round_ms(&self) -> Option<u64> {
+        lock(&self.shared).round_at
     }
 
     /// This node's id.
@@ -811,6 +965,7 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
             }
             let renewed = self.lease.renew().await;
             if matches!(renewed, Err(NodeLeaseError::Lost(_))) {
+                self.leave_process();
                 let mut s = lock(&self.shared);
                 s.validity.invalidate();
                 s.holds.clear();
@@ -848,7 +1003,15 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
         }
     }
 
+    /// Leaves the process's reads, if it joined them.
+    fn leave_process(&mut self) {
+        if let Some((p, token)) = self.in_process.take() {
+            p.rounds.leave(token);
+        }
+    }
+
     async fn stop(mut self) {
+        self.leave_process();
         {
             let mut s = lock(&self.shared);
             s.validity.invalidate();
@@ -866,64 +1029,86 @@ impl<B: Bucket, C: Clock + Copy> LeaseTask<B, C> {
         let cfg = self.setup.config;
         let until = lock(&self.shared).validity.until_ms;
         self.watch.own_lease(until, self.clock.now_ms());
+        // Joined to its process's reads: what the process's reader read for
+        // it since (which raised the process's newest reads already), each
+        // judged by this node's own watch.
+        if self.in_process.is_some() {
+            let reads = std::mem::take(&mut lock(&self.shared).inbox);
+            for (peer, seen, seen_at) in reads {
+                self.judge(env, &peer, seen, seen_at).await;
+            }
+            return;
+        }
         for peer in self.setup.peers.clone() {
             let key = format!("{}{peer}", self.setup.nodes_prefix);
             let read = self.peers_bucket.get(&key).await;
+            let now = self.clock.now_ms();
             // As the server's heartbeat rounds do: every lease body read
             // raises the process's newest reads, and an absent one (or one
             // they cannot read) is a current answer.
             if matches!(read, Ok(None)) {
-                self.owners
-                    .reads()
-                    .gone_at(&peer, self.clock.now_ms(), &cfg);
+                self.owners.reads().gone_at(&peer, now, &cfg);
             }
             let seen = read
                 .ok()
                 .flatten()
                 .and_then(|(body, _)| NodeLeaseObject::decode(&body));
             if let Some(o) = &seen {
-                self.owners
-                    .reads()
-                    .observe_at(&peer, o, Some(self.clock.now_ms()), &cfg);
+                self.owners.reads().observe_at(&peer, o, Some(now), &cfg);
             }
-            match seen.filter(|o| o.state == NodeState::Live) {
-                Some(o) => {
-                    let Some(instance) = o.instance.clone() else {
-                        continue;
+            self.judge(env, &peer, seen, now).await;
+        }
+        lock(&self.shared).round_at = Some(self.clock.now_ms());
+    }
+
+    /// `peer`'s lease object as a read at `seen_at` found it (`None`:
+    /// absent or unreadable), to this node's fence watch: fenced when due.
+    async fn judge(
+        &mut self,
+        env: &impl Env,
+        peer: &str,
+        seen: Option<NodeLeaseObject>,
+        seen_at: u64,
+    ) {
+        let cfg = self.setup.config;
+        let key = format!("{}{peer}", self.setup.nodes_prefix);
+        match seen.filter(|o| o.state == NodeState::Live) {
+            Some(o) => {
+                let Some(instance) = o.instance.clone() else {
+                    return;
+                };
+                let due = self
+                    .watch
+                    .observe(peer, &instance, o.written_at_ms, seen_at);
+                // Only with room left in this node's own lease for the
+                // fence's read and write (the server's rule).
+                let now = self.clock.now_ms();
+                let room = lock(&self.shared)
+                    .validity
+                    .until_ms
+                    .is_some_and(|u| u.saturating_sub(now) >= self.setup.attempt_ms);
+                let fenced = due
+                    && room
+                    && if self.setup.breaks.unconditional_fence {
+                        self.overwrite_fenced(env, &key, &o).await
+                    } else {
+                        fence(
+                            &self.peers_bucket,
+                            &self.clock,
+                            &cfg,
+                            &key,
+                            &instance,
+                            o.written_at_ms,
+                        )
+                        .await
+                            == Fence::Fenced
                     };
-                    let due =
-                        self.watch
-                            .observe(&peer, &instance, o.written_at_ms, self.clock.now_ms());
-                    // Only with room left in this node's own lease for the
-                    // fence's read and write (the server's rule).
-                    let now = self.clock.now_ms();
-                    let room = lock(&self.shared)
-                        .validity
-                        .until_ms
-                        .is_some_and(|u| u.saturating_sub(now) >= self.setup.attempt_ms);
-                    let fenced = due
-                        && room
-                        && if self.setup.breaks.unconditional_fence {
-                            self.overwrite_fenced(env, &key, &o).await
-                        } else {
-                            fence(
-                                &self.peers_bucket,
-                                &self.clock,
-                                &cfg,
-                                &key,
-                                &instance,
-                                o.written_at_ms,
-                            )
-                            .await
-                                == Fence::Fenced
-                        };
-                    if fenced {
-                        lock(&self.shared).fences += 1;
-                        FENCES.with(|f| f.set(f.get() + 1));
-                    }
+                if fenced {
+                    lock(&self.shared).fences += 1;
+                    FENCES.with(|f| f.set(f.get() + 1));
                 }
-                None => self.watch.forget(&peer),
             }
+            None => self.watch.forget(peer),
         }
     }
 
