@@ -63,6 +63,31 @@ class IdleAccounting(unittest.TestCase):
             self.assertAlmostEqual(sum(rates.values()), total / 120)
             self.assertEqual(sum(c for (_, _, status), c in counts.items() if status == 404), missing)
 
+    def test_a_minute_read_is_caught_once_to_three_times_by_phase(self):
+        # A read once a minute falls once, twice or three times in a
+        # 120 s window, by where the window starts: one event either way
+        # per key, not a rate miss.
+        for apps in (1, 2):
+            for caught in (1, 3):
+                counts = self.fixture(apps)
+                for app in range(apps):
+                    counts['get', f'state/idle/app{app}/blob-usage', 404] = caught
+                bench.check_get_model(counts, apps, 120)
+
+    def test_a_minute_read_is_checked_per_key(self):
+        # Two apps: one app's minute read missing is not made up by the
+        # other's extra reads.
+        for other in (3, 4):
+            counts = self.fixture(2)
+            counts['get', 'state/idle/app0/blob-usage', 404] = 0
+            counts['get', 'state/idle/app1/blob-usage', 404] = other
+            with self.assertRaisesRegex(AssertionError, 'app0/blob-usage'):
+                bench.check_get_model(counts, 2, 120)
+        counts = self.fixture(1)
+        counts['get', 'state/idle/app0/blob-usage', 404] = 4
+        with self.assertRaisesRegex(AssertionError, 'blob-usage'):
+            bench.check_get_model(counts, 1, 120)
+
     def test_omitted_safety_reads_fail(self):
         for key in ('restoring', 'recreated', 'restored'):
             counts = self.fixture(1)

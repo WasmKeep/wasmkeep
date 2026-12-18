@@ -7,7 +7,8 @@ Run: python3 bench/idle-requests.py --endpoint http://127.0.0.1:5055 \
   --wasm examples/counter/target/wasm32-wasip2/release/counter.wasm \
   --output bench/results/DATE-COMMIT-idle-bucket-requests.csv
 No remote endpoints or credentials are accepted. No actor traffic is generated.
-Each GET source must be within 10% of the model (unknown keys fail).
+Each GET source must be within 10% of the model (unknown keys fail); a read
+once a minute, within one read per key of its share of the window.
 Peer bodies (`nodes/*`) are read once a period, and again at each listing of
 `nodes/` (every ten periods), either by each app's runtime or once by the
 process: the harness accepts both, the same number of reads for every body,
@@ -143,14 +144,23 @@ def peer_reads_per_period(counts, apps, elapsed):
                          f'expected each {PEER_READS:.2f} or {apps * PEER_READS:.2f}')
 
 
+# Reads made once a minute per app, by key. A window of a few minutes
+# catches each once more or once fewer by where it starts (its phase), far
+# more than 10%: each key is checked within one read of the window's
+# share instead.
+MINUTE_READS = {'blob-usage': lambda apps: [f'state/idle/app{i}/blob-usage' for i in range(apps)]}
+
+
 def check_get_model(counts, apps, elapsed):
-    """Fail on an unaccounted GET or a source outside 10% of its cadence."""
+    """Fail on an unaccounted GET or a source outside 10% of its cadence
+    (a minute read: outside one read of its window, per key)."""
     peers = peer_reads_per_period(counts, apps, elapsed)
     expected = {'nodes': peers * PEER_READS * 3 * apps / PERIOD, 'control/changed': apps / PERIOD,
                 'blob-usage': apps / 60}
     expected.update({key: apps / PERIOD for key in
                      ('current', 'deleted', 'restoring', 'recreated', 'restored', 'secrets/current')})
     measured = Counter()
+    by_key = Counter()
     for (op, key, status), count in counts.items():
         if op != 'get':
             continue
@@ -167,7 +177,16 @@ def check_get_model(counts, apps, elapsed):
         if source not in expected:
             raise AssertionError(f'unmodeled GET: {key}')
         measured[source] += count / elapsed
+        by_key[key] += count
+    for source, keys in MINUTE_READS.items():
+        share = round(elapsed / 60)
+        for key in keys(apps):
+            if abs(by_key[key] - share) > 1:
+                raise AssertionError(f'{key}: {by_key[key]} reads in {elapsed:.0f} s, '
+                                     f'model {share} (one more or fewer by phase)')
     for source, rate in expected.items():
+        if source in MINUTE_READS:
+            continue
         if abs(measured[source] / rate - 1) > .10:
             raise AssertionError(f'{source}: measured {measured[source]:.6f}, model {rate:.6f}')
     return measured
