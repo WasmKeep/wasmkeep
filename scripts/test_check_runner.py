@@ -639,6 +639,13 @@ exit 0
         for name in ('cargo-nextest', 'wasm32-wasip2', 'Rust 1.97', 'cargo-deny'):
             self.assertEqual(result.stderr.count('missing: ' + name), 1)
 
+    def test_doctor_asks_for_tinygo_with_pinner(self):
+        # TinyGo before 0.45 has no runtime.Pinner, which the Go SDK uses.
+        for version, missing in (('0.43.0', 1), ('0.44.1', 1), ('0.45.0', 0), ('0.46.2', 0), ('1.0.0', 0)):
+            self.write('bin/tinygo', '#!/bin/sh\necho "tinygo version %s linux/amd64"\n' % version, executable=True)
+            result = subprocess.run(['bash', 'scripts/doctor.sh'], cwd=self.root, env=self.env, text=True, capture_output=True)
+            self.assertEqual(result.stderr.count('missing: TinyGo 0.45 or newer'), missing, (version, result.stderr))
+
 
 class LightDocs(unittest.TestCase):
     def test_links_and_private_untracked_content(self):

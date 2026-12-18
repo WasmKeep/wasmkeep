@@ -33,6 +33,15 @@ if [ "$mode" = --full ]; then
         need "$tool for the examples in every language (see .github/workflows/ci.yml, job languages, for versions), or set CHECK_SKIP_LANGS=1."
       fi
     done
+    # The Go SDK's TinyGo bindings use runtime.Pinner, new in TinyGo 0.45.
+    # shellcheck disable=SC2086 # TINYGO may hold a command
+    tinygo_version=$(${TINYGO:-tinygo} version 2>/dev/null | sed -n 's/^tinygo version \([0-9][0-9]*\)\.\([0-9][0-9]*\)\..*/\1 \2/p' || true)
+    if [ -n "$tinygo_version" ]; then
+      read -r tinygo_major tinygo_minor <<<"$tinygo_version"
+      if [ "$tinygo_major" -eq 0 ] && [ "$tinygo_minor" -lt 45 ]; then
+        need "TinyGo 0.45 or newer (${TINYGO:-tinygo} is 0.$tinygo_minor: it has no runtime.Pinner, which the Go SDK uses), or set CHECK_SKIP_LANGS=1."
+      fi
+    fi
     # Zig as the examples' build.sh run it: $ZIG (default zig), or the
     # ziglang Python package (ZIG="python3 -m ziglang").
     # shellcheck disable=SC2086 # ZIG may hold a command and its arguments
