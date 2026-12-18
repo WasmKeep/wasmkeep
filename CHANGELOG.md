@@ -7,6 +7,38 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## Unreleased
+
+### Changed
+
+- **Bucket requests by key family** (ADR 0056, option 1).
+  `wasmkeep_bucket_requests_total` has a third label, `family`: what the
+  key holds. Its values are `nodes`, `control`, `formats`, `apps`,
+  `assets`, `wal`, `snapshot`, `history`, `owners`, `leases`, `alarms`,
+  `moves`, `deletes`, `restores`, `ended`, `blobs` and `other`, the fixed
+  set the `bucket` trace span already used. Two changes to that set:
+  `control/` (drain intents and `control/changed`) now has its own
+  `control` family, and the file sweep records are counted under `blobs`;
+  both used to fall under `other`. The counter is seeded with every
+  combination at 0, so it goes from 32 series to 544.
+  - **What to update:** a query that sums by operation or status reads
+    the same as before. A scrape, script or rule that matches the exact
+    labels `{operation,status}` must now sum over `family`.
+  - `wasmkeep_bucket_request_seconds` keeps `operation` and `status` only.
+- **`bench/idle-requests.py` reads by family.** For each operation,
+  family and status, it compares the server's count with the family of
+  each key seen on the wire. It fails when they differ, and when any
+  request falls under `other`.
+  - **Peer bodies are counted per process.** Each `nodes/` body must be
+    read the same number of times: once a period, plus once at each
+    scheduled listing. That count may be once per app's runtime or once
+    per process; both pass. The CSV names which one it measured and
+    gains a `family` column.
+  - **The soak** keeps each node's metrics page when its kills start, and
+    the killed node's page just before each kill.
+    `bench/soak_samples.py --requests DIR` sums the run's bucket requests
+    by operation, family and status, across restarts.
+
 ## 0.16.1 (unreleased)
 
 ### Added
