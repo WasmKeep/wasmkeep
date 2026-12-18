@@ -16,6 +16,7 @@
 package wasi_random_insecure_seed
 
 import (
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -26,6 +27,8 @@ import (
 func wasm_import_insecure_seed(arg0 uintptr)
 
 func InsecureSeed() (uint64, uint64) {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

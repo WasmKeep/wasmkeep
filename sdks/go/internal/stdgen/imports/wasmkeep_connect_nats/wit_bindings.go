@@ -17,6 +17,7 @@ package wasmkeep_connect_nats
 
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasmkeep_connect_types"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -128,6 +129,8 @@ func MakeErrorConnect(value wasmkeep_connect_types.ConnectError) Error {
 func wasm_import_publish(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 uintptr, arg5 uint32, arg6 uintptr, arg7 uint32, arg8 int32, arg9 int32, arg10 int32, arg11 uintptr)
 
 func Publish(binding string, subject string, headers []Header, payload []uint8, options PublishOptions) witTypes.Result[witTypes.Option[Ack], Error] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -259,6 +262,8 @@ func Publish(binding string, subject string, headers []Header, payload []uint8, 
 func wasm_import_request(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 uintptr, arg5 uint32, arg6 uintptr, arg7 uint32, arg8 int32, arg9 int32, arg10 uintptr)
 
 func Request(binding string, subject string, headers []Header, payload []uint8, options RequestOptions) witTypes.Result[Reply, Error] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

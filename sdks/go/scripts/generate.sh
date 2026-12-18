@@ -19,6 +19,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 WIT=../../crates/wasmkeep-wit/wit
 COMPONENTIZE_GO=${COMPONENTIZE_GO:-componentize-go}
+liftfree=$(mktemp -d)/liftfree
+trap 'rm -rf "$(dirname "$liftfree")"' EXIT
+go build -o "$liftfree" scripts/liftfree.go
 rm -rf wit
 cp -r "$WIT" wit
 cat > wit/tinygo.wit <<'WIT'
@@ -52,6 +55,11 @@ bindings() {
 # Standard Go for wasip1 only: TinyGo and the host (`go vet`, `go test`)
 # never see them.
 bindings stdgen 'wasip1 && !tinygo'
+# Upstream's cabi_realloc pins what the host writes until an export with
+# parameters unpins it: unpin after each lift instead (internal/stdpin).
+find internal/stdgen/imports internal/stdgen/exports/wit_exports -type f -name '*.go' -print0 |
+  sort -z | xargs -0 "$liftfree" -std
+gofmt -w internal/stdgen
 
 # TinyGo, and the host for `go test` (the exports only for TinyGo), on the
 # patched copy of the runtime and types packages: upstream's do not build
@@ -60,8 +68,22 @@ bindings gen '!wasip1 || tinygo' 'tinygo.wasm'
 find internal/gen/imports internal/gen/exports/wit_exports -type f -name '*.go' -exec sed -i \
   -e 's#"go.bytecodealliance.org/pkg/wit/runtime"#"github.com/wasmkeep/wasmkeep/sdks/go/internal/wit/runtime"#' \
   -e 's#"go.bytecodealliance.org/pkg/wit/types"#"github.com/wasmkeep/wasmkeep/sdks/go/internal/wit/types"#' {} +
+# TinyGo's cabi_realloc keeps what the host writes into the guest until it is
+# freed: lift into Go memory and free (scripts/liftfree.go).
+find internal/gen/imports internal/gen/exports/wit_exports -type f -name '*.go' -print0 |
+  sort -z | xargs -0 "$liftfree"
 gofmt -w internal/gen
 if grep -rq '"go\.bytecodealliance\.org/' internal/gen internal/wit; then
   echo "internal/gen or internal/wit still imports go.bytecodealliance.org" >&2
+  exit 1
+fi
+if grep -rqE '\bunsafe\.(String|Slice)\(' internal/gen; then
+  echo "internal/gen still lifts into memory it never frees (unsafe.String or unsafe.Slice)" >&2
+  exit 1
+fi
+loops=$(grep -rcE '^\s*for index := 0; index < int\(' internal/gen | awk -F: '{s+=$2} END {print s+0}')
+frees=$(grep -rcE '^\s*witRuntime\.FreeList\(' internal/gen | awk -F: '{s+=$2} END {print s+0}')
+if [ "$loops" != "$frees" ]; then
+  echo "internal/gen has $loops list-lifting loops but $frees frees" >&2
   exit 1
 fi

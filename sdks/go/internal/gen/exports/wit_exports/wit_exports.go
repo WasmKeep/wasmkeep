@@ -96,7 +96,7 @@ func wasm_export_post_return_wit_world_on_alarm(result uintptr) {
 func wasm_export_wit_world_on_websocket_open(arg0 int64, arg1 uintptr, arg2 uint32) uintptr {
 
 	pinner := &syncExportPinner
-	value := unsafe.String((*uint8)(unsafe.Pointer(arg1)), arg2)
+	value := witRuntime.LiftString((*uint8)(unsafe.Pointer(arg1)), arg2)
 	witRuntime.Unpin()
 	result := export_wit_world.OnWebsocketOpen(uint64(arg0), value)
 
@@ -131,12 +131,12 @@ func wasm_export_wit_world_on_websocket_message(arg0 int64, arg1 int32, arg2 uin
 	var variant wasmkeep_actor_websockets.Message
 	switch arg1 {
 	case 0:
-		value := unsafe.String((*uint8)(unsafe.Pointer(arg2)), arg3)
+		value := witRuntime.LiftString((*uint8)(unsafe.Pointer(arg2)), arg3)
 
 		variant = wasmkeep_actor_websockets.MakeMessageText(value)
 
 	case 1:
-		value0 := unsafe.Slice((*uint8)(unsafe.Pointer(arg2)), arg3)
+		value0 := witRuntime.LiftSlice((*uint8)(unsafe.Pointer(arg2)), arg3)
 
 		variant = wasmkeep_actor_websockets.MakeMessageBinary(value0)
 
@@ -151,7 +151,7 @@ func wasm_export_wit_world_on_websocket_message(arg0 int64, arg1 int32, arg2 uin
 //go:wasmexport on-websocket-close
 func wasm_export_wit_world_on_websocket_close(arg0 int64, arg1 int32, arg2 uintptr, arg3 uint32) {
 
-	value := unsafe.String((*uint8)(unsafe.Pointer(arg2)), arg3)
+	value := witRuntime.LiftString((*uint8)(unsafe.Pointer(arg2)), arg3)
 	witRuntime.Unpin()
 	export_wit_world.OnWebsocketClose(uint64(arg0), uint16(arg1), value)
 

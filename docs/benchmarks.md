@@ -473,7 +473,7 @@ of the tables above: compare ratios within this table, not across them.
 Go 1.27.4, componentize-go 0.5.4 and TinyGo 0.45.0, installed as CI
 installs them (`scripts/install-standard-go.sh`). The TinyGo column is the
 SDK on its earlier `wit-bindgen-go` bindings, before it moved to
-`wit-bindgen go` (185 KB since).
+`wit-bindgen go` (185 KB then, 192 KB since it frees what the host writes).
 
 | Counter | Rust | Go (TinyGo) | Go (standard) |
 | --- | --- | --- | --- |

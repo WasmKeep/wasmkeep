@@ -17,6 +17,7 @@ package wasi_cli_terminal_stderr
 
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasi_cli_terminal_output"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -29,6 +30,8 @@ type TerminalOutput = wasi_cli_terminal_output.TerminalOutput
 func wasm_import_get_terminal_stderr(arg0 uintptr)
 
 func GetTerminalStderr() witTypes.Option[*wasi_cli_terminal_output.TerminalOutput] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

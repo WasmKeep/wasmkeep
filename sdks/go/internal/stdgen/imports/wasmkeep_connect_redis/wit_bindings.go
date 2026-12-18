@@ -17,6 +17,7 @@ package wasmkeep_connect_redis
 
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasmkeep_connect_types"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -193,6 +194,8 @@ type Options struct {
 func wasm_import_command(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 int32, arg5 int32, arg6 uintptr)
 
 func Command(binding string, args [][]uint8, options Options) witTypes.Result[Reply, Error] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -339,6 +342,8 @@ func Command(binding string, args [][]uint8, options Options) witTypes.Result[Re
 func wasm_import_pipeline(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 int32, arg5 int32, arg6 uintptr)
 
 func Pipeline(binding string, commands [][][]uint8, options Options) witTypes.Result[[]witTypes.Result[Reply, string], wasmkeep_connect_types.ConnectError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -499,6 +504,8 @@ func Pipeline(binding string, commands [][][]uint8, options Options) witTypes.Re
 func wasm_import_atomic(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 int32, arg5 int32, arg6 uintptr)
 
 func Atomic(binding string, commands [][][]uint8, options Options) witTypes.Result[[]witTypes.Result[Reply, string], wasmkeep_connect_types.ConnectError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

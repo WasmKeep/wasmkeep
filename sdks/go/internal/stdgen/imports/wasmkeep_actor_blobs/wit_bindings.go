@@ -17,6 +17,7 @@ package wasmkeep_actor_blobs
 
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasi_io_streams"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -249,6 +250,8 @@ func UploadFromBorrowHandle(handleValue int32) *Upload {
 func wasm_import_head(arg0 uintptr, arg1 uint32, arg2 uintptr)
 
 func Head(key string) witTypes.Result[witTypes.Option[BlobInfo], BlobError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -322,6 +325,8 @@ func Head(key string) witTypes.Result[witTypes.Option[BlobInfo], BlobError] {
 func wasm_import_get(arg0 uintptr, arg1 uint32, arg2 uintptr)
 
 func Get(key string) witTypes.Result[witTypes.Option[witTypes.Tuple2[BlobInfo, []uint8]], BlobError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -396,6 +401,8 @@ func Get(key string) witTypes.Result[witTypes.Option[witTypes.Tuple2[BlobInfo, [
 func wasm_import_put(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 int32, arg5 uintptr, arg6 uint32, arg7 int32, arg8 uintptr, arg9 uint32, arg10 uintptr)
 
 func Put(key string, body []uint8, options WriteOptions) witTypes.Result[BlobInfo, BlobError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -508,6 +515,8 @@ func Put(key string, body []uint8, options WriteOptions) witTypes.Result[BlobInf
 func wasm_import_open_read(arg0 uintptr, arg1 uint32, arg2 int32, arg3 int64, arg4 int64, arg5 uintptr)
 
 func OpenRead(key string, range_ witTypes.Option[witTypes.Tuple2[uint64, uint64]]) witTypes.Result[witTypes.Option[witTypes.Tuple2[BlobInfo, *wasi_io_streams.InputStream]], BlobError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -599,6 +608,8 @@ func OpenRead(key string, range_ witTypes.Option[witTypes.Tuple2[uint64, uint64]
 func wasm_import_open_write(arg0 uintptr, arg1 uint32, arg2 int32, arg3 uintptr, arg4 uint32, arg5 int32, arg6 uintptr, arg7 uint32, arg8 uintptr)
 
 func OpenWrite(key string, options WriteOptions) witTypes.Result[*Upload, BlobError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -706,6 +717,8 @@ func OpenWrite(key string, options WriteOptions) witTypes.Result[*Upload, BlobEr
 func wasm_import_method_upload_body(arg0 int32, arg1 uintptr)
 
 func (self *Upload) Body() witTypes.Result[*wasi_io_streams.OutputStream, BlobError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -763,6 +776,8 @@ func (self *Upload) Body() witTypes.Result[*wasi_io_streams.OutputStream, BlobEr
 func wasm_import_static_upload_finish(arg0 int32, arg1 uintptr)
 
 func UploadFinish(this *Upload) witTypes.Result[BlobInfo, BlobError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -823,6 +838,8 @@ func UploadFinish(this *Upload) witTypes.Result[BlobInfo, BlobError] {
 func wasm_import_delete(arg0 uintptr, arg1 uint32, arg2 uintptr)
 
 func Delete(key string) witTypes.Result[witTypes.Unit, BlobError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -882,6 +899,8 @@ func Delete(key string) witTypes.Result[witTypes.Unit, BlobError] {
 func wasm_import_list(arg0 uintptr, arg1 uint32, arg2 int32, arg3 uintptr, arg4 uint32, arg5 int32, arg6 uintptr)
 
 func List(prefix string, after witTypes.Option[string], limit uint32) witTypes.Result[Listing, BlobError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -983,6 +1002,8 @@ func List(prefix string, after witTypes.Option[string], limit uint32) witTypes.R
 func wasm_import_link_download(arg0 uintptr, arg1 uint32, arg2 int32, arg3 int32, arg4 int32, arg5 int32, arg6 uintptr, arg7 uint32, arg8 uintptr)
 
 func LinkDownload(key string, options DownloadOptions) witTypes.Result[string, BlobError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1101,6 +1122,8 @@ func LinkDownload(key string, options DownloadOptions) witTypes.Result[string, B
 func wasm_import_link_upload(arg0 uintptr, arg1 uint32, arg2 int64, arg3 uintptr, arg4 uint32, arg5 int32, arg6 int32, arg7 uintptr)
 
 func LinkUpload(key string, options UploadOptions) witTypes.Result[UploadLink, BlobError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

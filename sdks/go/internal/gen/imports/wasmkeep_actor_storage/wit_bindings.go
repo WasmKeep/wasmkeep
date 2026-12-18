@@ -87,7 +87,7 @@ func Exec(sql string, params []wasmkeep_actor_types.Value) witTypes.Result[uint6
 
 		result1 = witTypes.Ok[uint64, wasmkeep_actor_types.SqlError](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(returnArea), 8))))
 	case 1:
-		value := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (8 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (8 + 2*4))))
+		value := witRuntime.LiftString((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (8 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (8 + 2*4))))
 
 		result1 = witTypes.Err[uint64, wasmkeep_actor_types.SqlError](wasmkeep_actor_types.SqlError{Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 8)))), Message: value})
 	default:
@@ -158,7 +158,7 @@ func ExecDurable(sql string, params []wasmkeep_actor_types.Value) witTypes.Resul
 
 		result1 = witTypes.Ok[uint64, wasmkeep_actor_types.SqlError](uint64(*(*int64)(unsafe.Add(unsafe.Pointer(returnArea), 8))))
 	case 1:
-		value := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (8 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (8 + 2*4))))
+		value := witRuntime.LiftString((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (8 + 1*4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (8 + 2*4))))
 
 		result1 = witTypes.Err[uint64, wasmkeep_actor_types.SqlError](wasmkeep_actor_types.SqlError{Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 8)))), Message: value})
 	default:
@@ -229,10 +229,11 @@ func Query(sql string, params []wasmkeep_actor_types.Value) witTypes.Result[wasm
 		result1 := make([]string, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))
 		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))); index++ {
 			base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))), index*(2*4))
-			value := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+			value := witRuntime.LiftString((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
 
 			result1 = append(result1, value)
 		}
+		witRuntime.FreeList(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4))))
 
 		result5 := make([][]wasmkeep_actor_types.Value, 0, *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (4 * 4))))
 		for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (4 * 4)))); index++ {
@@ -255,12 +256,12 @@ func Query(sql string, params []wasmkeep_actor_types.Value) witTypes.Result[wasm
 					variant = wasmkeep_actor_types.MakeValueReal(*(*float64)(unsafe.Add(unsafe.Pointer(base), 8)))
 
 				case 3:
-					value2 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (8 + 1*4))))
+					value2 := witRuntime.LiftString((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (8 + 1*4))))
 
 					variant = wasmkeep_actor_types.MakeValueText(value2)
 
 				case 4:
-					value3 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (8 + 1*4))))
+					value3 := witRuntime.LiftSlice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 8))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (8 + 1*4))))
 
 					variant = wasmkeep_actor_types.MakeValueBlob(value3)
 
@@ -270,13 +271,15 @@ func Query(sql string, params []wasmkeep_actor_types.Value) witTypes.Result[wasm
 
 				result4 = append(result4, variant)
 			}
+			witRuntime.FreeList(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0)))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
 
 			result5 = append(result5, result4)
 		}
+		witRuntime.FreeList(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (4 * 4))))
 
 		result7 = witTypes.Ok[wasmkeep_actor_types.Rows, wasmkeep_actor_types.SqlError](wasmkeep_actor_types.Rows{Columns: result1, Values: result5})
 	case 1:
-		value6 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
+		value6 := witRuntime.LiftString((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
 
 		result7 = witTypes.Err[wasmkeep_actor_types.Rows, wasmkeep_actor_types.SqlError](wasmkeep_actor_types.SqlError{Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))), Message: value6})
 	default:
@@ -311,7 +314,7 @@ func DeleteSelfDurable() witTypes.Result[witTypes.Unit, wasmkeep_actor_types.Sql
 
 		result = witTypes.Ok[witTypes.Unit, wasmkeep_actor_types.SqlError](witTypes.Unit{})
 	case 1:
-		value := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
+		value := witRuntime.LiftString((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
 
 		result = witTypes.Err[witTypes.Unit, wasmkeep_actor_types.SqlError](wasmkeep_actor_types.SqlError{Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))), Message: value})
 	default:
@@ -337,7 +340,7 @@ func Flush() witTypes.Result[witTypes.Unit, wasmkeep_actor_types.SqlError] {
 
 		result = witTypes.Ok[witTypes.Unit, wasmkeep_actor_types.SqlError](witTypes.Unit{})
 	case 1:
-		value := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
+		value := witRuntime.LiftString((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), (3 * 4))))
 
 		result = witTypes.Err[witTypes.Unit, wasmkeep_actor_types.SqlError](wasmkeep_actor_types.SqlError{Kind: uint8(uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))), Message: value})
 	default:

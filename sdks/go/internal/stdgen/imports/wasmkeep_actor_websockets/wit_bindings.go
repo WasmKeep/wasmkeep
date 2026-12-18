@@ -16,6 +16,7 @@
 package wasmkeep_actor_websockets
 
 import (
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -85,6 +86,8 @@ func MakeSendErrorBackpressure() SendError {
 func wasm_import_send(arg0 int64, arg1 int32, arg2 uintptr, arg3 uint32, arg4 uintptr)
 
 func Send(conn uint64, msg Message) witTypes.Result[witTypes.Unit, SendError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -161,6 +164,8 @@ func Close(conn uint64, code uint16, reason string) {
 func wasm_import_connections(arg0 uintptr)
 
 func Connections() []uint64 {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

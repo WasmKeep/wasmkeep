@@ -20,6 +20,7 @@ import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/exports/export_wit_world"
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasi_http_types"
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasmkeep_actor_websockets"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -94,10 +95,11 @@ func wasm_export_post_return_wit_world_on_alarm(result uintptr) {
 
 //go:wasmexport on-websocket-open
 func wasm_export_wit_world_on_websocket_open(arg0 int64, arg1 uintptr, arg2 uint32) uintptr {
+	witPin.Enter()
 
 	pinner := &syncExportPinner
 	value := unsafe.String((*uint8)(unsafe.Pointer(arg1)), arg2)
-	witRuntime.Unpin()
+	witPin.Leave()
 	result := export_wit_world.OnWebsocketOpen(uint64(arg0), value)
 
 	switch result.Tag() {
@@ -127,6 +129,7 @@ func wasm_export_post_return_wit_world_on_websocket_open(result uintptr) {
 
 //go:wasmexport on-websocket-message
 func wasm_export_wit_world_on_websocket_message(arg0 int64, arg1 int32, arg2 uintptr, arg3 uint32) {
+	witPin.Enter()
 
 	var variant wasmkeep_actor_websockets.Message
 	switch arg1 {
@@ -143,16 +146,17 @@ func wasm_export_wit_world_on_websocket_message(arg0 int64, arg1 int32, arg2 uin
 	default:
 		panic("unreachable")
 	}
-	witRuntime.Unpin()
+	witPin.Leave()
 	export_wit_world.OnWebsocketMessage(uint64(arg0), variant)
 
 }
 
 //go:wasmexport on-websocket-close
 func wasm_export_wit_world_on_websocket_close(arg0 int64, arg1 int32, arg2 uintptr, arg3 uint32) {
+	witPin.Enter()
 
 	value := unsafe.String((*uint8)(unsafe.Pointer(arg2)), arg3)
-	witRuntime.Unpin()
+	witPin.Leave()
 	export_wit_world.OnWebsocketClose(uint64(arg0), uint16(arg1), value)
 
 }

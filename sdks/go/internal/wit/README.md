@@ -51,12 +51,36 @@ Parameters passed to the host stay pinned by the generated code's own
 move objects. A collection inside a host call, in TinyGo's `cabi_realloc`,
 leaves them in place.
 
-A known limit, shared with the bindings used before (wit-bindgen-go and
-`go.bytecodealliance.org/cm`): TinyGo's `cabi_realloc` allocations are freed
-only by `free`, which the bindings never call. Each result the host writes
-into the guest (strings, lists, rows) stays allocated for the life of the
-instance. An instance that reads a lot of data runs out of memory and is
-restarted.
+## Freeing what the host writes
+
+TinyGo's `cabi_realloc` allocations are freed only by `free`. The lifting
+code `wit-bindgen go` generates (like wit-bindgen-go's before it) aliases
+them with `unsafe.String` and `unsafe.Slice` and never frees them, so each
+string, list and row the host wrote into the guest stayed allocated for
+the life of the instance, until it ran out of memory and was restarted.
+`generate.sh` runs `scripts/liftfree.go` over `internal/gen` to rewrite the
+lifting: `runtime/lift.go`'s `LiftString` and `LiftSlice` copy a string or
+a list of numbers into Go memory and free the host's allocation, and
+`FreeList` frees a list of records (or of strings, lists, variants) after
+the loop that lifts its elements. Every allocation is freed once, after
+its last read; no lifted value points into it. A lift that panics (an
+invalid discriminant) stops the program after freeing what it lifted so
+far; the rest goes with the instance. Empty strings and lists have no
+allocation and free nothing. `free` is TinyGo's, declared with
+`//export free` (`runtime/free_tinygo.go`); with the default collector
+(and `-gc=precise`) it releases the memory at once and stops the program
+on a pointer it did not allocate. With `-gc=leaking` it releases nothing;
+`-gc=boehm` replaces TinyGo's allocator and is not supported.
+`generate.sh` fails if an `unsafe.String` or `unsafe.Slice` is left in
+`internal/gen`, if a counted loop is not a list lift it knows, or if a
+lifting loop has no free.
+
+Standard Go's bindings keep upstream's lifting, but upstream's
+`cabi_realloc` pins every allocation until an export that lifts parameters
+calls `Unpin`, which an HTTP request, init or an alarm never does: the
+same leak. `liftfree.go -std` runs each import and export that lifts
+between `internal/stdpin`'s `Enter` and `Leave`, which unpins once nothing
+is left to lift. The lifted values then hold their memory as Go pointers.
 
 ## Updating, and dropping this copy
 
@@ -69,4 +93,6 @@ directly.
 This copy can be deleted once upstream builds with TinyGo, either because
 `wit/runtime` supports it (no `cabi_realloc` export, no `procPin` link and
 no adapter import under TinyGo) or because TinyGo provides what it links.
-Then remove the two `sed` rewrites in `generate.sh` and regenerate.
+Then remove the two `sed` rewrites in `generate.sh` and regenerate, keeping
+the `liftfree.go` rewrites (and `runtime/lift.go` and `free_*.go` with
+them) until the generated lifting frees what it lifts.

@@ -16,6 +16,7 @@
 package wasmkeep_actor_alarms
 
 import (
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -35,6 +36,8 @@ func SetAlarm(at uint64) {
 func wasm_import_get_alarm(arg0 uintptr)
 
 func GetAlarm() witTypes.Option[uint64] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

@@ -16,6 +16,7 @@
 package wasi_io_poll
 
 import (
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	"runtime"
 	"unsafe"
@@ -88,6 +89,8 @@ func (self *Pollable) Block() {
 func wasm_import_poll(arg0 uintptr, arg1 uint32, arg2 uintptr)
 
 func Poll(in []*Pollable) []uint32 {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

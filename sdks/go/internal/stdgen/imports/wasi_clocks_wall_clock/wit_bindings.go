@@ -16,6 +16,7 @@
 package wasi_clocks_wall_clock
 
 import (
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	"runtime"
 	"unsafe"
@@ -31,6 +32,8 @@ type Datetime struct {
 func wasm_import_now(arg0 uintptr)
 
 func Now() Datetime {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -45,6 +48,8 @@ func Now() Datetime {
 func wasm_import_resolution(arg0 uintptr)
 
 func Resolution() Datetime {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

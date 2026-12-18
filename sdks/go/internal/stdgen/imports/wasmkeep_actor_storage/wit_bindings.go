@@ -17,6 +17,7 @@ package wasmkeep_actor_storage
 
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasmkeep_actor_types"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -31,6 +32,8 @@ type SqlError = wasmkeep_actor_types.SqlError
 func wasm_import_exec(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 uintptr)
 
 func Exec(sql string, params []wasmkeep_actor_types.Value) witTypes.Result[uint64, wasmkeep_actor_types.SqlError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -102,6 +105,8 @@ func Exec(sql string, params []wasmkeep_actor_types.Value) witTypes.Result[uint6
 func wasm_import_exec_durable(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 uintptr)
 
 func ExecDurable(sql string, params []wasmkeep_actor_types.Value) witTypes.Result[uint64, wasmkeep_actor_types.SqlError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -173,6 +178,8 @@ func ExecDurable(sql string, params []wasmkeep_actor_types.Value) witTypes.Resul
 func wasm_import_query(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 uintptr)
 
 func Query(sql string, params []wasmkeep_actor_types.Value) witTypes.Result[wasmkeep_actor_types.Rows, wasmkeep_actor_types.SqlError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -300,6 +307,8 @@ func DeleteSelf() {
 func wasm_import_delete_self_durable(arg0 uintptr)
 
 func DeleteSelfDurable() witTypes.Result[witTypes.Unit, wasmkeep_actor_types.SqlError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -326,6 +335,8 @@ func DeleteSelfDurable() witTypes.Result[witTypes.Unit, wasmkeep_actor_types.Sql
 func wasm_import_flush(arg0 uintptr)
 
 func Flush() witTypes.Result[witTypes.Unit, wasmkeep_actor_types.SqlError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

@@ -17,6 +17,7 @@ package wasi_http_outgoing_handler
 
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasi_http_types"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -32,6 +33,8 @@ type ErrorCode = wasi_http_types.ErrorCode
 func wasm_import_handle(arg0 int32, arg1 int32, arg2 int32, arg3 uintptr)
 
 func Handle(request *wasi_http_types.OutgoingRequest, options witTypes.Option[*wasi_http_types.RequestOptions]) witTypes.Result[*wasi_http_types.FutureIncomingResponse, wasi_http_types.ErrorCode] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

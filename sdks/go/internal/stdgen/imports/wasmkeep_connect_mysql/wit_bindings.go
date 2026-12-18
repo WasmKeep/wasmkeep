@@ -17,6 +17,7 @@ package wasmkeep_connect_mysql
 
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasmkeep_connect_types"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -298,6 +299,8 @@ type Options struct {
 func wasm_import_query(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 uintptr, arg5 uint32, arg6 int32, arg7 int32, arg8 uintptr)
 
 func Query(binding string, sql string, params []Value, options Options) witTypes.Result[Rows, Error] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -569,6 +572,8 @@ func Query(binding string, sql string, params []Value, options Options) witTypes
 func wasm_import_exec(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 uintptr, arg5 uint32, arg6 int32, arg7 int32, arg8 uintptr)
 
 func Exec(binding string, sql string, params []Value, options Options) witTypes.Result[Changed, Error] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -771,6 +776,8 @@ func Exec(binding string, sql string, params []Value, options Options) witTypes.
 func wasm_import_batch(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 int32, arg5 int32, arg6 uintptr)
 
 func Batch(binding string, statements []Statement, options Options) witTypes.Result[[]Outcome, Error] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

@@ -16,6 +16,7 @@
 package wasi_io_error
 
 import (
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	"runtime"
 	"unsafe"
@@ -85,6 +86,8 @@ func ErrorFromBorrowHandle(handleValue int32) *Error {
 func wasm_import_method_error_to_debug_string(arg0 int32, arg1 uintptr)
 
 func (self *Error) ToDebugString() string {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
