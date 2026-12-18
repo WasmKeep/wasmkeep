@@ -1372,10 +1372,18 @@ async fn a_kept_earlier_entry_still_brings_the_alarm_to_another_node() {
 }
 
 /// The window's edge on the real code: with a window of 1 s, an alarm
-/// moved 999 ms later than its entry keeps it, 1,000 ms later gets a new
-/// one, and one moved earlier always does.
+/// moved 999 ms later than its entry keeps it, also through mid-event
+/// uploads (`exec-durable`, `storage.flush`) that leave it alone; moved
+/// 1,000 ms later it gets a new entry, and moved earlier always does.
+/// Strict and batched (each upload path of `host.rs`).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_alarm_keeps_its_entry_up_to_the_window_and_not_at_it() {
+    for batched in [false, true] {
+        window_edge(batched).await;
+    }
+}
+
+async fn window_edge(batched: bool) {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let data = tempfile::tempdir().unwrap();
     let a = node_configured(
@@ -1387,28 +1395,39 @@ async fn an_alarm_keeps_its_entry_up_to_the_window_and_not_at_it() {
         test_actor_wasm(),
         Duration::from_secs(30),
         "",
-        one_second_window,
+        |c| {
+            one_second_window(c);
+            if batched {
+                c.batched.insert("t".into());
+            }
+        },
     )
     .await;
     settle().await;
-    let name = "edge";
-    let set = |at: u128| {
-        let path = format!("/actor/t/{name}/alarm?at={at}");
-        async move {
-            let r = send(a.addr, "POST", &path, "").await;
-            assert_eq!(r.status, 200, "{}", r.body);
-        }
+    let name = if batched { "edge-batched" } else { "edge" };
+    let post = |path: String| async move {
+        let r = send(a.addr, "POST", &format!("/actor/t/{name}{path}"), "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        r.body
     };
     // Far out, so nothing fires during the test.
     let e = epoch_ms() + 600_000;
-    set(e).await;
+    post(format!("/alarm?at={e}")).await;
     wait_dues(&shared, name, &[e]).await;
-    set(e + 999).await;
+    post(format!("/alarm?at={}", e + 999)).await;
+    // Mid-event uploads that leave the alarm alone keep the entry too.
+    post("/durable".into()).await;
+    let flushed = post("/flush?n=1".into()).await;
+    assert!(flushed.starts_with("ok"), "{flushed}");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(entry_dues(&shared, name).await, vec![e], "kept at 999 ms");
-    set(e + 1_000).await;
+    assert_eq!(
+        entry_dues(&shared, name).await,
+        vec![e],
+        "kept at 999 ms (batched: {batched})"
+    );
+    post(format!("/alarm?at={}", e + 1_000)).await;
     wait_dues(&shared, name, &[e + 1_000]).await;
-    set(e + 999).await;
+    post(format!("/alarm?at={}", e + 999)).await;
     wait_dues(&shared, name, &[e + 999]).await;
     drop(a);
 }
@@ -1445,17 +1464,17 @@ async fn a_delivery_that_finds_a_kept_entry_early_writes_the_true_one() {
     let r = send(a.addr, "POST", &format!("/actor/t/{name}/alarm?at={e}"), "").await;
     assert_eq!(r.status, 200, "{}", r.body);
     wait_dues(&shared, name, &[e]).await;
-    // 300 ms before it is due, an event sets the alarm 2 s later and stays
-    // in the guest for 700 ms: the timer's delivery for `e` waits behind it.
+    // 700 ms before it is due, an event sets the alarm 2 s later and stays
+    // in the guest for 1.2 s: the timer's delivery for `e` waits behind it.
     tokio::time::sleep(Duration::from_millis(
-        u64::try_from((e - 300).saturating_sub(epoch_ms())).unwrap(),
+        u64::try_from((e - 700).saturating_sub(epoch_ms())).unwrap(),
     ))
     .await;
     let later = 2_000 + u64::try_from(e - epoch_ms()).unwrap_or(0);
     let r = send(
         a.addr,
         "POST",
-        &format!("/actor/t/{name}/flush?alarm={later}&sleep=700"),
+        &format!("/actor/t/{name}/flush?alarm={later}&sleep=1200"),
         "",
     )
     .await;

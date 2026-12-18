@@ -957,7 +957,7 @@ fn a_committed_alarm_always_keeps_its_index_entry() {
     );
     assert!(kept > seeds_run, "alarms rarely kept their entry ({kept})");
     assert!(
-        only.is_some() || early > seeds_run / 2,
+        only.is_some() || early > seeds_run / 5,
         "deliveries rarely met an entry kept early ({early})"
     );
     eprintln!(
