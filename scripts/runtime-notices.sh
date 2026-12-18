@@ -63,10 +63,10 @@ tinygo_version=$("$TINYGO" version | awk '{print $3}')
 goroot=$("$GO" env GOROOT)
 adapter=$(sed -n 's/^ADAPTER_VERSION=\([0-9.]*\).*/\1/p' scripts/componentize-core.sh)
 go_version=$("$GO" env GOVERSION)
-# The one module go-counter links besides the SDK (Apache-2.0 WITH
-# LLVM-exception), from the module cache its build filled.
-cm_dir=$(cd examples/go-counter && "$GO" list -m -f '{{.Dir}}' go.bytecodealliance.org/cm)
-cm_version=$(cd examples/go-counter && "$GO" list -m -f '{{.Version}}' go.bytecodealliance.org/cm)
+# The one third-party module go-counter links, as the SDK's patched copy
+# (Apache-2.0 WITH LLVM-exception): sdks/go/internal/wit.
+wit_pkg=$(sed -n 's/^Upstream: \(go\.bytecodealliance\.org\/pkg v[0-9.]*\).*/\1/p' sdks/go/internal/wit/README.md)
+[ -n "$wit_pkg" ] || fail "sdks/go/internal/wit/README.md names no upstream version"
 # Assignments, so that a failed check stops the script (set -e).
 quickjs=$(vendored quickjs-ng.txt "componentize-qjs $qjs_version")
 cpython=$(vendored cpython.txt "componentize-py $cpy_version")
@@ -127,10 +127,10 @@ sections=(
   "$wasm_tools"
   "$wasi_libc"
   --
-  "Go (counter-go.wasm): TinyGo $tinygo_version, the Go standard library ($go_version), go.bytecodealliance.org/cm $cm_version, wasi-libc"
+  "Go (counter-go.wasm): TinyGo $tinygo_version, the Go standard library ($go_version), $wit_pkg (the Go SDK's patched copy), wasi-libc"
   "$tinygo"
   "$goroot/LICENSE"
-  "$cm_dir/LICENSE"
+  sdks/go/internal/wit/LICENSE
   "$wasi_libc"
   --
   "C (counter-c.wasm): wasi-libc, the WASI adapter"

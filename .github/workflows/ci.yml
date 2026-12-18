@@ -807,7 +807,6 @@ jobs:
           echo "a8557e525b8b125b02ca52b6ece5ec3bd9bda8e6d9a04321a3b3a9c5c82bc8a8  $RUNNER_TEMP/tinygo.tar.gz" | sha256sum -c
           tar xzf "$RUNNER_TEMP/tinygo.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/tinygo/bin" >> "$GITHUB_PATH"
-          go install go.bytecodealliance.org/cmd/wit-bindgen-go@v0.7.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: toolchains (D)
         run: |
@@ -863,7 +862,11 @@ jobs:
       - name: Go SDK (vet, unit tests)
         working-directory: sdks/go
         run: |
-          go vet ./...
+          # The generated bindings read the host's pointers out of linear
+          # memory, which vet's unsafeptr check flags by design.
+          # shellcheck disable=SC2046 # package paths, one word each
+          go vet $(go list ./... | grep -v /internal/gen/)
+          go vet -unsafeptr=false ./internal/gen/...
           GOOS=wasip1 GOARCH=wasm go vet ./wasmkeep   # the standard-Go side
           go test ./...
       - name: build every example

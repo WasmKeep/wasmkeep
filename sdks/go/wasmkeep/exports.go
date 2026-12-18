@@ -1,100 +1,43 @@
-//go:build tinygo.wasm || (wasm && !wasip1)
+//go:build tinygo.wasm
 
 package wasmkeep
 
-// The component's exports, registered only when built for Wasm (TinyGo's
-// wasip2 target), and reading a request's body: on the host, `go test`
-// links without the host's functions.
-import (
-	"go.bytecodealliance.org/cm"
+// The component's exports on the bindings `wit-bindgen go` generates
+// (internal/gen), registered only when TinyGo builds for Wasm: on the
+// host, `go test` links without them.
 
-	incominghandler "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/wasi/http/incoming-handler"
-	httptypes "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/wasi/http/types"
-	"github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/wasmkeep/actor/actor"
-	actorbase "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/wasmkeep/actor/actor-base"
+import (
+	"github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/exports/export_wasi_http_incoming_handler"
+	"github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/exports/export_wit_world"
+	_ "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/exports/wit_exports" // the exports themselves
+	http "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasi_http_types"
+	"github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasmkeep_actor_websockets"
+	witTypes "github.com/wasmkeep/wasmkeep/sdks/go/internal/wit/types"
 )
 
-type hookResult = cm.Result[string, struct{}, string]
-
-func hook(err error) hookResult {
+func hook(err error) export_wit_world.Hook {
 	if err != nil {
-		return cm.Err[hookResult](hookMessage(err))
+		return witTypes.Err[witTypes.Unit](hookMessage(err))
 	}
-	return cm.OK[hookResult](struct{}{})
+	return witTypes.Ok[witTypes.Unit, string](witTypes.Unit{})
 }
 
 func init() {
-	readIncoming = readBody
-	actor.Exports.OnInit = func() hookResult { return hook(onInit()) }
-	actor.Exports.OnAlarm = func() hookResult { return hook(onAlarm()) }
-	actor.Exports.OnWebsocketOpen = func(conn uint64, path string) hookResult {
+	export_wit_world.Exports.OnInit = func() export_wit_world.Hook { return hook(onInit()) }
+	export_wit_world.Exports.OnAlarm = func() export_wit_world.Hook { return hook(onAlarm()) }
+	export_wit_world.Exports.OnWebsocketOpen = func(conn uint64, path string) export_wit_world.Hook {
 		return hook(onOpen(conn, path))
 	}
-	actor.Exports.OnWebsocketMessage = func(conn uint64, msg actorbase.Message) {
-		if t := msg.Text(); t != nil {
-			onMessage(conn, []byte(*t), false)
-		} else if b := msg.Binary(); b != nil {
-			onMessage(conn, b.Slice(), true)
+	export_wit_world.Exports.OnWebsocketMessage = func(conn uint64, msg wasmkeep_actor_websockets.Message) {
+		switch msg.Tag() {
+		case wasmkeep_actor_websockets.Message_Text:
+			onMessage(conn, []byte(msg.Text()), false)
+		case wasmkeep_actor_websockets.Message_Binary:
+			onMessage(conn, msg.Binary(), true)
 		}
 	}
-	actor.Exports.OnWebsocketClose = onClose
-	incominghandler.Exports.Handle = func(req httptypes.IncomingRequest, out httptypes.ResponseOutparam) {
+	export_wit_world.Exports.OnWebsocketClose = onClose
+	export_wasi_http_incoming_handler.Exports.Handle = func(req *http.IncomingRequest, out *http.ResponseOutparam) {
 		respond(out, serve(incoming(req)))
 	}
-}
-
-// readBody reads a request's whole body: nil and errIncomplete if it
-// broke off, whether its stream failed or its trailers report an error.
-func readBody(req httptypes.IncomingRequest) ([]byte, error) {
-	consumed := req.Consume()
-	body := consumed.OK()
-	if body == nil {
-		return nil, errIncomplete
-	}
-	streamResult := body.Stream()
-	stream := streamResult.OK()
-	if stream == nil {
-		body.ResourceDrop()
-		return nil, errIncomplete
-	}
-	out := []byte{}
-	var err error
-	for {
-		chunk := stream.BlockingRead(65536)
-		if e := chunk.Err(); e != nil {
-			if !e.Closed() { // closed is the stream's end
-				err = errIncomplete
-			}
-			// The error's handle is released, or the host keeps it.
-			if f := e.LastOperationFailed(); f != nil {
-				f.ResourceDrop()
-			}
-			break
-		}
-		out = append(out, chunk.OK().Slice()...)
-	}
-	stream.ResourceDrop()
-	if err != nil {
-		body.ResourceDrop()
-		return nil, err
-	}
-	// The stream ended: the body is complete only if its trailers say so.
-	trailers := httptypes.IncomingBodyFinish(*body)
-	got := trailers.Get()
-	if got.None() {
-		ready := trailers.Subscribe()
-		ready.Block()
-		ready.ResourceDrop()
-		got = trailers.Get()
-	}
-	received, err := bodyCompletion(got)
-	// Trailers received are the future's child: dropped first.
-	if received != nil {
-		received.ResourceDrop()
-	}
-	trailers.ResourceDrop()
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }

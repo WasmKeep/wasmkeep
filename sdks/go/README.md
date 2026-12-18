@@ -61,8 +61,10 @@ wasmkeep serve --actor hits=actor.wasm
 
 The module needs Go 1.27.1 or newer: TinyGo 0.45 (with Go 1.27) is what
 CI builds with, and 0.43 builds the examples too.
-Nothing else is needed: the bindings `wit-bindgen-go` generates are
-committed in `internal/gen`. The `actor-tinygo` world is the actor world
+Nothing else is needed: the bindings `wit-bindgen go` generates are
+committed in `internal/gen`, on a patched copy of their runtime support
+([internal/wit](internal/wit/README.md): upstream's does not build with
+TinyGo). The `actor-tinygo` world is the actor world
 plus the `wasi:filesystem` imports TinyGo's runtime makes whether or not a
 program uses them (the host provides them inert: no directories).
 
@@ -232,16 +234,16 @@ They pass the same black-box tests as the Rust examples
 
 ```bash
 go test ./...   # value conversion, rows, requests, URLs; the clients' golden bytes, shard choices and read cache
-go vet ./...
+go vet $(go list ./... | grep -v /internal/gen/)
+go vet -unsafeptr=false ./internal/gen/...   # generated: reads the host's pointers out of memory
 GOOS=wasip1 GOARCH=wasm go vet ./wasmkeep   # the standard-Go side
 ./scripts/generate.sh   # regenerate internal/gen, internal/stdgen and wit after a change to crates/wasmkeep-wit (CI checks they match)
 ```
 
-`scripts/generate.sh` needs `wit-bindgen-go` v0.7.0
-(`go install go.bytecodealliance.org/cmd/wit-bindgen-go@v0.7.0`) and
-componentize-go v0.5.4.
+`scripts/generate.sh` needs componentize-go v0.5.4, whose `wit-bindgen go`
+writes both sets of bindings.
 
 The `wasmkeep` package keeps to packages TinyGo handles well (no `fmt` or
-reflection). The module's two dependencies are the runtime packages of
-the generated bindings: `go.bytecodealliance.org/cm` (TinyGo's) and
-`go.bytecodealliance.org/pkg` (componentize-go's, which needs Go 1.27.1).
+reflection). The module's one dependency is the runtime package of
+the generated bindings, `go.bytecodealliance.org/pkg` (standard Go's, which
+needs Go 1.27.1); TinyGo builds use the patched copy in `internal/wit`.
