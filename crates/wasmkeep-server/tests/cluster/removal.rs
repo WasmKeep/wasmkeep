@@ -1363,3 +1363,280 @@ async fn a_copy_written_on_a_root_never_confirmed_is_kept_back_on_the_first() {
     })
     .await;
 }
+
+/// #669: more ended actors than one pass takes (2,400 against its 1,000),
+/// most in class `t` and three in class `v`, which sorts after it. The
+/// passes take the classes in turn, so `v`'s actors go in the first round
+/// instead of after `t`'s whole backlog; a pass cut short by its cap is
+/// followed by the next at once, so the backlog falls with no pause of a
+/// pass period while it lasts; and the generation floor is read and
+/// written once per round of removals, not once per removal (the records
+/// are at many generations, so a removal of its own would raise it often).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backlog_larger_than_a_pass_falls_class_by_class_with_no_pause() {
+    const T: usize = 2_400;
+    const PERIOD: Duration = Duration::from_secs(8);
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (store, log) = super::generation_floor::counting(&shared);
+    shared
+        .put(
+            &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
+                "default", "default",
+            )),
+            wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE).into(),
+        )
+        .await
+        .unwrap();
+    markers_cleaned(&shared, "default", "default").await;
+    // Released records that never wrote (an empty history), each with its
+    // entry: ended, and removable once their records are old enough.
+    let seed = |class: &'static str, name: String, generation: u64| {
+        let shared = Arc::clone(&shared);
+        async move {
+            let owner = object_store::path::Path::from(test_key(
+                Family::Owners,
+                &format!("{class}/{name}"),
+            ));
+            let entry = object_store::path::Path::from(test_key(
+                Family::Ended,
+                &format!("{class}/{name}/{generation:020}"),
+            ));
+            let released = format!("wasmkeep-owner 1\n- -\n{generation}\n");
+            shared
+                .put(&owner, released.into_bytes().into())
+                .await
+                .unwrap();
+            shared.put(&entry, Vec::new().into()).await.unwrap();
+        }
+    };
+    // `v`'s first, so they are never younger than `t`'s.
+    for i in 0..3 {
+        seed("v", format!("w{i}"), 4).await;
+    }
+    let mut puts = Vec::new();
+    for i in 0..T {
+        puts.push(seed("t", format!("n{i:05}"), 4 + (i as u64 % 97)));
+    }
+    futures_util::future::join_all(puts).await;
+    let data = tempfile::tempdir().unwrap();
+    // A pass every 8 s (the age, shorter than the expiry's period).
+    let _a = removing("a", data.path(), &store, |config| {
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.expiry_every = Duration::from_secs(600);
+        cluster.ended_record_age = PERIOD;
+    })
+    .await;
+    let left = async |class: &str| {
+        keys_under(&shared, &format!("{}/", test_key(Family::Owners, class)))
+            .await
+            .len()
+    };
+    // Sampled every 100 ms until the backlog is gone.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(240);
+    let mut last = (T, tokio::time::Instant::now());
+    let mut longest_stall = Duration::ZERO;
+    loop {
+        let (t, v) = (left("t").await, left("v").await);
+        let now = tokio::time::Instant::now();
+        if t < last.0 {
+            last = (t, now);
+        } else if t < T {
+            // Removals started: no progress for how long.
+            longest_stall = longest_stall.max(now - last.1);
+        }
+        if t == 0 && v == 0 {
+            break;
+        }
+        assert!(
+            now < deadline,
+            "the backlog never fell: {t} of t and {v} of v left"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        longest_stall < PERIOD / 2,
+        "the backlog stood still for {longest_stall:?} while it lasted: a pause between passes"
+    );
+    let seen = log.take();
+    // In the order the records were deleted: how many of `t`'s went
+    // before the last of `v`'s.
+    let (t_owners, v_owners) = (
+        format!("{}/", test_key(Family::Owners, "t")),
+        format!("{}/", test_key(Family::Owners, "v")),
+    );
+    let deleted: Vec<&String> = seen
+        .iter()
+        .filter(|(method, _)| *method == "DELETE")
+        .map(|(_, key)| key)
+        .collect();
+    let last_v = deleted
+        .iter()
+        .rposition(|key| key.starts_with(&v_owners))
+        .expect("v's records were deleted");
+    let t_before = deleted[..last_v]
+        .iter()
+        .filter(|key| key.starts_with(&t_owners))
+        .count();
+    assert!(
+        t_before < 1_000,
+        "v's actors went only once {t_before} of t's had gone: not in turn"
+    );
+    let floor = seen
+        .iter()
+        .filter(|(_, key)| key.ends_with("/generation-floor"))
+        .count();
+    assert!(
+        floor < T / 4,
+        "{floor} requests of the generation floor for {T} removals"
+    );
+}
+
+/// Amendment 26: a round of the removal pass never makes the first raise
+/// of an app's generation floor, since a floor above 0 turns off the
+/// adoption of a local database over an empty history (ADR 0054, section
+/// 4). An actor that never wrote to the bucket but has a database on the
+/// collecting node that was never uploaded, in an app whose floor is 0,
+/// keeps its record: its restore adopts that database and the removal
+/// judges it not ended, as before 0.17.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_leaves_a_never_uploaded_local_database_to_be_adopted() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    store
+        .put(
+            &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
+                "default", "default",
+            )),
+            wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE).into(),
+        )
+        .await
+        .unwrap();
+    markers_cleaned(&store, "default", "default").await;
+    let owner = object_store::path::Path::from(test_key(Family::Owners, "t/x"));
+    store
+        .put(&owner, b"wasmkeep-owner 1\n- -\n4\n".to_vec().into())
+        .await
+        .unwrap();
+    let entry = object_store::path::Path::from(test_key(Family::Ended, &format!("t/x/{:020}", 4)));
+    store.put(&entry, Vec::new().into()).await.unwrap();
+    let data = tempfile::tempdir().unwrap();
+    write_locally(data.path(), "x");
+    // The record old enough for the removal before the node starts.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let _a = removing("a", data.path(), &store, |_| {}).await;
+    // Many passes (every 300 ms, a second's age).
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(
+        owners_key(&store, "t", "x").await.is_some(),
+        "t/x was removed although its never-uploaded database was on the node"
+    );
+    assert_eq!(generation_floor(&store).await, 0);
+}
+
+/// The app's state as a node of 0.15 left it, its generation floor at
+/// `floor`, and the ended actors `t/<name>` (records released at their
+/// generation, never written, each with its entry).
+async fn ended_actors(store: &Arc<dyn ObjectStore>, floor: u64, names: &[(&str, u64)]) {
+    store
+        .put(
+            &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
+                "default", "default",
+            )),
+            wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE).into(),
+        )
+        .await
+        .unwrap();
+    let root = StateRoot::new("", "default", "default");
+    let key = object_store::path::Path::from(wasmkeep_cluster::generation_floor::key(&root));
+    let floor = wasmkeep_cluster::generation_floor::GenerationFloor {
+        generation: floor,
+        markers: wasmkeep_cluster::generation_floor::Markers::None,
+    };
+    store.put(&key, floor.encode().into()).await.unwrap();
+    for (name, generation) in names {
+        let owner = object_store::path::Path::from(test_key(Family::Owners, &format!("t/{name}")));
+        store
+            .put(
+                &owner,
+                format!("wasmkeep-owner 1\n- -\n{generation}\n")
+                    .into_bytes()
+                    .into(),
+            )
+            .await
+            .unwrap();
+        let entry = object_store::path::Path::from(test_key(
+            Family::Ended,
+            &format!("t/{name}/{generation:020}"),
+        ));
+        store.put(&entry, Vec::new().into()).await.unwrap();
+    }
+}
+
+/// The generation of `t/<name>`'s record, if it is a record.
+async fn record_generation(store: &Arc<dyn ObjectStore>, name: &str) -> Option<u64> {
+    match owners_key(store, "t", name).await {
+        Some(OwnerObject::Record(r)) => Some(r.generation),
+        _ => None,
+    }
+}
+
+/// Amendment 26: an app recreated since the collecting node started (its
+/// `recreated` marker written then) is another incarnation, whose floor
+/// this node's removals must not rest on: neither the round's raise nor a
+/// removal is made, and its ended actors keep their records.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_removal_runs_once_the_app_was_recreated_since_the_node_started() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    ended_actors(&store, 3, &[("x", 4), ("y", 6)]).await;
+    // Written before the node starts, its runtime at the app's epoch from
+    // before (as the harness's config gives it).
+    store
+        .put(
+            &object_store::path::Path::from("apps/default/default/recreated"),
+            b"recreated by the test".to_vec().into(),
+        )
+        .await
+        .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let _a = removing("a", data.path(), &store, |_| {}).await;
+    // Many passes (every 300 ms, a second's age).
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    for name in ["x", "y"] {
+        assert!(
+            owners_key(&store, "t", name).await.is_some(),
+            "t/{name} was removed by a node of the app's earlier incarnation"
+        );
+    }
+    assert_eq!(generation_floor(&store).await, 3, "the floor was raised");
+}
+
+/// Amendment 26: a round whose raise of the floor got no answer (here the
+/// floor reads absent) starts none of its jobs. Each would acquire its
+/// actor, fail at its own raise and release it, which writes the record
+/// again and puts its removal off by a whole `ended_record_age`. Once the
+/// floor reads again, the actors are removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_whose_raise_failed_starts_no_job() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    ended_actors(&shared, 3, &[]).await;
+    let (store, hide) = super::generation_floor::floor_hiding(&shared);
+    let data = tempfile::tempdir().unwrap();
+    let _a = removing("a", data.path(), &store, |_| {}).await;
+    hide.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    // The actors ended once the floor reads absent.
+    ended_actors(&shared, 3, &[("x", 4), ("y", 6)]).await;
+    // Many passes (every 300 ms, a second's age).
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    for (name, generation) in [("x", 4), ("y", 6)] {
+        assert_eq!(
+            record_generation(&shared, name).await,
+            Some(generation),
+            "t/{name} was acquired though its round's raise failed"
+        );
+    }
+    hide.store(0, std::sync::atomic::Ordering::SeqCst);
+    within("x and y removed", Duration::from_secs(30), async || {
+        owners_key(&shared, "t", "x").await.is_none()
+            && owners_key(&shared, "t", "y").await.is_none()
+    })
+    .await;
+}

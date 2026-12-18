@@ -31,9 +31,44 @@ const ENTRIES_EVERY: Duration = Duration::from_secs(1);
 /// least a minute of rounds.
 const ENTRY_TRIES: u32 = 60;
 
+/// The app's generation floor as a round of the removal pass raised it,
+/// answered, in this node's lease `epoch` (ADR 0054, amendment 26): given
+/// to that round's jobs only, never stored, and trusted by each only in
+/// the epoch it was raised in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FloorCovered {
+    pub(crate) epoch: u64,
+    pub(crate) floor: u64,
+}
+
+/// What a round's raise of the generation floor came to
+/// ([`Cluster::cover_floor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cover {
+    /// At least the round's generation, by an answered read or write.
+    Covered(FloorCovered),
+    /// The floor is 0: left for the first removal to raise, each job
+    /// raising it itself.
+    Zero,
+    /// Refused or failed (the app's markers, this node's lease, the
+    /// bucket): the round starts no job, as each would fail at its own
+    /// raise after taking its actor, which writes the record again.
+    Failed,
+}
+
 /// What this node keeps for the removal of ended actors' records.
 #[derive(Debug, Default)]
 pub(crate) struct Removals {
+    /// The refusal of an app recreated or restored since this node started
+    /// was logged (once a node: its runtime's epoch never changes).
+    other_epoch_logged: std::sync::atomic::AtomicBool,
+    /// The pass's rounds are stalled, their raise refused or failed:
+    /// logged when it starts, and when it clears.
+    rounds_stalled: std::sync::atomic::AtomicBool,
+    /// This runtime's app epoch (ADR 0030, section 2), set once when the
+    /// node starts its removal tasks: the pass's raise and a job's removal
+    /// are refused once the app was recreated or restored since.
+    epoch: std::sync::OnceLock<String>,
     /// The gate as last read: when, and open or not.
     gate: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// The app's upgrade floor was read at 0.15 or later: an empty
@@ -286,20 +321,108 @@ impl Cluster {
         }
     }
 
+    /// The app's generation floor raised to at least `g` for a round of
+    /// the removal pass, before any removal of the round begins (ADR 0054,
+    /// amendment 26): under the same fence as a removal's own raise in
+    /// step 3 (this node's lease valid in its current epoch with an attempt
+    /// to spare, the app's tombstone not seen, a floor never created,
+    /// `markers` kept), after the app's markers are read as a removal
+    /// reads them before its own, and refused once the app was recreated
+    /// or restored since this node started. Only a floor already above 0
+    /// is raised ([`removal::raise_floor_above_zero`]).
+    pub(crate) async fn cover_floor(self: &Arc<Self>, g: u64) -> Cover {
+        if let Err(why) = self.removal_app_epoch_ok().await {
+            if why == Self::OTHER_EPOCH {
+                if !self
+                    .removals
+                    .other_epoch_logged
+                    .swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    tracing::warn!(tenant = %self.root.tenant(), app = %self.root.app(), "removal pass: the app was recreated or restored since this node started, so no ended actor is removed here; restart the node to resume removals");
+                }
+                tracing::debug!(%why, "removal pass: no round now");
+            } else {
+                self.round_stalled(&why);
+            }
+            return Cover::Failed;
+        }
+        let epoch = self.validity.epoch();
+        let may_send = self.removal_may_send(epoch);
+        if !may_send() {
+            self.round_stalled(
+                "this node's lease is not valid with a request's time to spare, or the app's tombstone was seen",
+            );
+            return Cover::Failed;
+        }
+        let key = wasmkeep_cluster::generation_floor::key(&self.root);
+        match removal::raise_floor_above_zero(
+            &self.control_keys,
+            &key,
+            g,
+            &may_send,
+            &self.removal_attempt(),
+        )
+        .await
+        {
+            Ok(true) => {
+                self.round_cleared();
+                Cover::Covered(FloorCovered { epoch, floor: g })
+            }
+            Ok(false) => {
+                self.round_cleared();
+                Cover::Zero
+            }
+            Err(e) => {
+                self.round_stalled(&format!(
+                    "raising the generation floor for a round failed: {e}"
+                ));
+                Cover::Failed
+            }
+        }
+    }
+
+    /// A round's raise was refused or failed: no removal runs until one
+    /// answers. At WARN when the stall starts, at debug while it lasts.
+    fn round_stalled(&self, why: &str) {
+        if self
+            .removals
+            .rounds_stalled
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::debug!(%why, "removal pass: no round now");
+        } else {
+            tracing::warn!(tenant = %self.root.tenant(), app = %self.root.app(), %why, "removal pass: stalled; no ended actor is removed until a round's raise of the generation floor answers");
+        }
+    }
+
+    /// A round's raise answered: a stall, if any, cleared (at INFO).
+    fn round_cleared(&self) {
+        if self
+            .removals
+            .rounds_stalled
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::info!(tenant = %self.root.tenant(), app = %self.root.app(), "removal pass: resumed, a round's raise of the generation floor answered");
+        }
+    }
+
     /// Steps 3 to 7 of a removal (ADR 0054, section 4) of `address`, under
     /// `hold` taken out of its cell in lease `epoch`
     /// ([`LeaseHold::take_for_removal`]), over `history` as its judgment
-    /// listed it.
+    /// listed it. `covered`: what the pass's round raised the floor to
+    /// ([`Self::cover_floor`]), trusted only in the epoch it was raised in.
     pub(crate) async fn run_removal(
         self: &Arc<Self>,
         address: &ActorAddress,
         hold: &Hold,
         epoch: u64,
         history: &[String],
+        covered: Option<FloorCovered>,
     ) -> Result<Removed, removal::RemovalError> {
         let keys = self.removal_keys(address);
         let may_send = self.removal_may_send(epoch);
         let give_up = self.removal_give_up();
+        let covered = covered.filter(|c| c.epoch == epoch).map_or(0, |c| c.floor);
         removal::remove(
             &self.control_keys,
             &SystemClock,
@@ -307,6 +430,7 @@ impl Cluster {
             hold.generation,
             &hold.version,
             history,
+            covered,
             may_send,
             give_up,
             self.removal_attempt(),
@@ -314,15 +438,17 @@ impl Cluster {
         .await
     }
 
-    /// Lists a page of the app's ended index after `after` (a key
-    /// relative to the bucket prefix): each entry's class, record segment,
-    /// generation and key, and where the next page starts.
-    pub(crate) async fn list_ended_page(
+    /// Lists a page of `class`'s folder of the ended index after `after`
+    /// (a key relative to the bucket prefix, or the folder's start): each
+    /// entry's record segment and generation, and where the next page
+    /// starts (`None`: the folder's end).
+    pub(crate) async fn list_ended_class_page(
         &self,
+        class: &str,
         after: Option<&str>,
-    ) -> Result<(Vec<Ended>, Option<String>), String> {
+    ) -> Result<(Vec<(String, u64)>, Option<String>), String> {
         use wasmkeep_cluster::store::Store as _;
-        let folder = format!("{}/", self.root.base(Family::Ended));
+        let folder = removal::ended_class(&self.root, class);
         let page = tokio::time::timeout(
             self.lease_attempt.saturating_mul(2),
             self.control_keys
@@ -336,13 +462,8 @@ impl Cluster {
             .into_iter()
             .filter_map(|m| {
                 let rest = m.key.strip_prefix(&folder)?;
-                let (class, rest) = rest.split_once('/')?;
                 let (record, generation) = removal::parse_entry(rest)?;
-                Some(Ended {
-                    class: class.to_owned(),
-                    record: record.to_owned(),
-                    generation,
-                })
+                Some((record.to_owned(), generation))
             })
             .collect();
         Ok((entries, page.next))
@@ -431,6 +552,24 @@ impl Cluster {
             ),
         )
         .await;
+    }
+
+    /// Notes this runtime's app epoch for the removal pass and the
+    /// removals of idle expiry ([`Self::removal_app_epoch_ok`]).
+    pub(crate) fn set_removal_epoch(&self, epoch: &str) {
+        let _ = self.removals.epoch.set(epoch.to_owned());
+    }
+
+    /// Whether the app is neither deleted nor restoring and, once this
+    /// runtime's epoch is noted ([`Self::set_removal_epoch`]), still at
+    /// it, read now from its markers: a removal rests on the floor and
+    /// the records of the app's incarnation this node serves, never on
+    /// those of an app recreated or restored since.
+    pub(crate) async fn removal_app_epoch_ok(&self) -> Result<(), String> {
+        match self.removals.epoch.get() {
+            Some(epoch) => self.app_epoch_is(epoch).await,
+            None => self.app_markers_open().await,
+        }
     }
 
     /// Whether the app is neither deleted nor restoring, read now from
@@ -817,17 +956,6 @@ impl Cluster {
         let room = ENTRIES_MAX.saturating_sub(queued.len());
         queued.splice(0..0, clears.into_iter().take(room));
     }
-}
-
-/// One entry of the ended index, as listed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Ended {
-    /// The actor's class.
-    pub(crate) class: String,
-    /// Its ownership record's key segment (as `owners/<class>/` lists it).
-    pub(crate) record: String,
-    /// The generation of the hold whose release wrote it.
-    pub(crate) generation: u64,
 }
 
 /// Whether two positions are the same place in a history (the checksum

@@ -31,7 +31,7 @@ use super::*;
 
 /// Every request a node sends, as `(method, key or prefix)`.
 #[derive(Debug, Default)]
-struct Counted(Mutex<Vec<(&'static str, String)>>);
+pub(super) struct Counted(Mutex<Vec<(&'static str, String)>>);
 
 impl Counted {
     fn note(&self, method: &'static str, key: &str) {
@@ -39,7 +39,7 @@ impl Counted {
     }
 
     /// Clears the log and gives what it held.
-    fn take(&self) -> Vec<(&'static str, String)> {
+    pub(super) fn take(&self) -> Vec<(&'static str, String)> {
         std::mem::take(&mut *self.0.lock().unwrap())
     }
 
@@ -229,7 +229,21 @@ fn generation_floor_key() -> String {
     gf::key(&StateRoot::new("", "default", "default"))
 }
 
-fn counting(shared: &Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Arc<Counted>) {
+/// A store over `shared` whose GETs of a generation floor answer "not
+/// found" while the counter it gives is above 0, one per GET.
+pub(super) fn floor_hiding(
+    shared: &Arc<dyn ObjectStore>,
+) -> (Arc<dyn ObjectStore>, Arc<std::sync::atomic::AtomicUsize>) {
+    let hide = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let store: Arc<dyn ObjectStore> = Arc::new(Counting {
+        inner: Arc::clone(shared),
+        log: Arc::default(),
+        hide_floor: Arc::clone(&hide),
+    });
+    (store, hide)
+}
+
+pub(super) fn counting(shared: &Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Arc<Counted>) {
     let log = Arc::new(Counted::default());
     let store: Arc<dyn ObjectStore> = Arc::new(Counting {
         inner: Arc::clone(shared),

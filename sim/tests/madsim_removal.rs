@@ -12,6 +12,13 @@
 //!   now and then it is paused right after its mark, past its lease and
 //!   the mark's age, and comes back; now and then it dies after a few
 //!   requests and starts again as a new process.
+//!   As the pass's rounds do (amendment 26), half its removals are
+//!   preceded by a raise of the floor to the generation the removal will
+//!   hold, read from the record, which the removal then does not repeat;
+//!   the other half rely on an earlier round's raise, below their own
+//!   generation once the actor was taken since, and raise it themselves.
+//!   Now and then the process stops right after a round's raise and starts
+//!   again, remembering none.
 //! - Two **acquirers** (`a`, `b`) wake the actor as an event does
 //!   (`Owners::acquire`, seeding a first record from the history's keys
 //!   and the generation floor as the server does), finish a stale mark
@@ -39,8 +46,9 @@
 //! after a takeover, and leave marks unfinished. Each broken variant must
 //! be caught on some seed: the floor raised after the mark (once it is
 //! deleted), a finisher that deletes without claiming the mark, a remover
-//! that sends past its lease and its deadline, and today's adoption of a
-//! local file over an empty history.
+//! that sends past its lease and its deadline, today's adoption of a
+//! local file over an empty history, and a remover that trusts any raise
+//! of its round, even one below its generation.
 //!
 //! Timings: ttl 6 s, grace 2 s, safety 1 s, 200 ms of skew. A mark's
 //! delete is given up 5.3 s after the timer made before its write, and a
@@ -146,6 +154,7 @@ enum Variant {
     Unclaimed,
     Unfenced,
     AdoptsLocal,
+    CoverTrusted,
 }
 
 impl Variant {
@@ -154,6 +163,7 @@ impl Variant {
             Self::FloorAfterMark => Fault::FloorAfterMark,
             Self::Unclaimed => Fault::Unclaimed,
             Self::Unfenced => Fault::Unfenced,
+            Self::CoverTrusted => Fault::CoverTrusted,
             Self::Correct | Self::AdoptsLocal => Fault::None,
         }
     }
@@ -333,6 +343,12 @@ struct Outcome {
     /// Releases that came back superseded and were read back as landed,
     /// their answer lost (#718).
     read_back: u64,
+    /// Removals done whose round had raised the floor to their
+    /// generation, so they sent no request for it (amendment 26).
+    covered: u64,
+    /// Processes of the remover that stopped inside a round, after its
+    /// raise of the floor.
+    round_restarts: u64,
     /// The holds of `a`, `b` and `l` in their tenure: from the acquisition
     /// until their release is sent. Another acquisition then means their
     /// record was deleted or written over under them.
@@ -698,6 +714,10 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
             NODES,
             config(),
         );
+        // What this process's last round raised the floor to, answered
+        // (0: none): in its memory only, so a new process starts without
+        // it, as a restarted collector does (amendment 26).
+        let mut covered = 0u64;
         // Rounds while this process lives and may act.
         while !frozen.load(Ordering::SeqCst) {
             sleep(Duration::from_millis(200 + rng.below(1_500))).await;
@@ -716,6 +736,37 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
             };
             if env.now() <= EPOCH_MS + modified + AGE_MS {
                 continue;
+            }
+            // As the pass's round: the record read, and half the time the
+            // floor raised to the generation its removal would hold, before
+            // the acquisition. Otherwise the last round's raise stands,
+            // below this removal's generation once the actor was taken
+            // since: the removal must raise the floor itself.
+            if rng.below(2) == 0 {
+                let Ok(Some((body, _))) = client.ep.get(RECORD).await else {
+                    continue;
+                };
+                let Some(record) = OwnerRecord::decode(&body) else {
+                    continue;
+                };
+                let Some(g) = removal::round_floor([record.generation]) else {
+                    continue;
+                };
+                // Only a floor already above 0, as the server's round.
+                let raised = removal::raise_floor_above_zero(&client, FLOOR, g, &valid, &|| {
+                    sleep(REQUEST_BOUND)
+                })
+                .await;
+                if raised == Ok(true) {
+                    covered = g;
+                }
+                // A restart inside the round: the floor raised, nothing of
+                // the removal sent; the next process remembers no raise.
+                if rng.below(8) == 0 {
+                    out.lock().unwrap().round_restarts += 1;
+                    frozen.store(true, Ordering::SeqCst);
+                    break;
+                }
             }
             let hold = match owners
                 .acquire_unchanged(RECORD, |v| v.0 == version, &valid)
@@ -763,6 +814,7 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
             let may_send = valid.clone();
             let give_up = sleep(Duration::from_millis(removal::delete_bound_ms(&config())));
             client.removing.store(hold.generation, Ordering::SeqCst);
+            let covers = hold.generation <= covered;
             let done = removal::remove(
                 &client,
                 &clock,
@@ -770,6 +822,7 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
                 hold.generation,
                 &hold.version,
                 &history,
+                covered,
                 may_send,
                 give_up,
                 || sleep(REQUEST_BOUND),
@@ -778,6 +831,9 @@ async fn remover(seed: u64, skew: i64, env: SimEnv, fault: Fault, out: Arc<Mutex
             .await;
             let fenced = {
                 let mut o = out.lock().unwrap();
+                if covers && done == Ok(Removed::Done) {
+                    o.covered += 1;
+                }
                 match done {
                     Ok(Removed::Done) => o.removed += 1,
                     Ok(Removed::Unfinished) => o.unfinished += 1,
@@ -1003,6 +1059,8 @@ fn removals_never_reuse_a_generation_or_lose_a_hold() {
         total.local_checked += o.local_checked;
         total.cleared += o.cleared;
         total.read_back += o.read_back;
+        total.covered += o.covered;
+        total.round_restarts += o.round_restarts;
     }
     eprintln!("totals: {total:?}");
     if only_seed().is_none() {
@@ -1033,6 +1091,14 @@ fn removals_never_reuse_a_generation_or_lose_a_hold() {
             total.read_back > 0,
             "no release was read back after its answer was lost: {total:?}"
         );
+        assert!(
+            total.covered > 0,
+            "no removal relied on its round's raise of the floor: {total:?}"
+        );
+        assert!(
+            total.round_restarts > 0,
+            "the remover never restarted inside a round: {total:?}"
+        );
     }
 }
 
@@ -1043,6 +1109,7 @@ fn each_broken_removal_rule_is_caught() {
         Variant::Unclaimed,
         Variant::Unfenced,
         Variant::AdoptsLocal,
+        Variant::CoverTrusted,
     ] {
         let caught = (0..seeds().max(200)).find_map(|seed| {
             broken(&simulate(seed, variant, Duration::from_secs(150))).map(|why| (seed, why))

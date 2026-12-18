@@ -8702,3 +8702,53 @@ async fn a_read_back_with_no_answer_is_read_again_by_the_pending_pass() {
     );
     assert!(!a.idle_passes.owes(&key), "the owed erase was not taken");
 }
+
+/// ADR 0054, amendment 26: the floor a round raised is trusted by its
+/// jobs only in the lease epoch it was raised in. Here the floor reads
+/// lower again after a lapse (anything that could lower it would run
+/// while this node was not live), and two actors of the round are held
+/// in the new epoch: each removal raises the floor itself before its mark,
+/// so no mark at G is written while the floor is below G.
+#[tokio::test]
+async fn a_round_floor_is_not_trusted_after_a_lapse() {
+    use crate::cluster::removing::Cover;
+    use wasmkeep_cluster::generation_floor::{self, GenerationFloor, Markers};
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let a = fast_node("a", &store);
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    let key = StorePath::from(generation_floor::key(a.state_root()));
+    let put_floor = async |generation: u64| {
+        let floor = GenerationFloor {
+            generation,
+            markers: Markers::None,
+        };
+        store.put(&key, floor.encode().into()).await.unwrap();
+    };
+    let read_floor = async || {
+        let body = store.get(&key).await.unwrap().bytes().await.unwrap();
+        generation_floor::decode(Some(&body)).unwrap().generation
+    };
+    put_floor(1).await;
+    let Cover::Covered(covered) = a.cover_floor(5).await else {
+        panic!("the round's raise failed");
+    };
+    assert_eq!(read_floor().await, 5);
+    a.validity.bump_epoch();
+    wait_lease_valid(&a).await;
+    put_floor(1).await;
+    for name in ["x", "y"] {
+        let address = ActorAddress::new("t", "c", name).unwrap();
+        let hold = LeaseHold::acquire(&a, &address).await.unwrap();
+        let (hold, epoch) = hold.take_for_removal().unwrap();
+        assert!(hold.generation <= 5);
+        a.run_removal(&address, &hold, epoch, &[], Some(covered))
+            .await
+            .unwrap();
+        assert!(
+            read_floor().await >= hold.generation,
+            "{name}'s mark at {} over a floor below it",
+            hold.generation
+        );
+    }
+}

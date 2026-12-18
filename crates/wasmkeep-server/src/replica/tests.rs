@@ -2281,3 +2281,11 @@ async fn a_slow_restore_ends_with_a_warning() {
     assert_eq!(slowly.len(), 1, "{slowly:?}");
     assert!(slowly[0].contains(" WARN "), "{slowly:?}");
 }
+
+/// ADR 0054, amendment 26: the removal pass's jobs, each of which may
+/// restore a deleted actor's snapshot, take at most half of the restore
+/// reads, so a request's restore is never queued behind them alone.
+#[test]
+fn removal_jobs_leave_half_the_restore_reads() {
+    const { assert!(wasmkeep_cluster::removal::JOBS_MAX <= RESTORE_READS / 2) };
+}

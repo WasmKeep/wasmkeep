@@ -11,6 +11,18 @@ The text under a version's heading is its GitHub release text
 
 ### Changed
 
+- **The removal of ended actors keeps up with a backlog** (#669; ADR
+  0054, amendment 26). The collecting node's pass takes the classes of
+  the ended index in turn, so one class's backlog no longer holds back
+  the classes that sort after it. It runs from 4 to 16 removals at once
+  as many are due, above 4 only into the resident room the node has to
+  spare. A pass cut short while it removed is followed by the next at
+  once instead of after a pass period, until every class was listed to
+  its end since the last pause. Once the app's generation floor
+  is above 0, it is raised once per round of up to 64 removals, before
+  any of them, not read by each. A record read too young to be due is not read again
+  before it can be. No new format and no gate: 0.16 nodes are
+  unaffected.
 - **Bucket requests by key family** (ADR 0056, option 1).
   `wasmkeep_bucket_requests_total` has a third label, `family`: what the
   key holds. Its values are `nodes`, `control`, `formats`, `apps`,
