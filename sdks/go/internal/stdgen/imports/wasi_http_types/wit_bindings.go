@@ -19,6 +19,7 @@ import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasi_io_error"
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasi_io_poll"
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasi_io_streams"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -1035,6 +1036,8 @@ func MakeFields() *Fields {
 func wasm_import_static_fields_from_list(arg0 uintptr, arg1 uint32, arg2 uintptr)
 
 func FieldsFromList(entries []witTypes.Tuple2[string, []uint8]) witTypes.Result[*Fields, HeaderError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1093,6 +1096,8 @@ func FieldsFromList(entries []witTypes.Tuple2[string, []uint8]) witTypes.Result[
 func wasm_import_method_fields_get(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr)
 
 func (self *Fields) Get(name string) [][]uint8 {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1131,6 +1136,8 @@ func (self *Fields) Has(name string) bool {
 func wasm_import_method_fields_set(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr, arg4 uint32, arg5 uintptr)
 
 func (self *Fields) Set(name string, value [][]uint8) witTypes.Result[witTypes.Unit, HeaderError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1187,6 +1194,8 @@ func (self *Fields) Set(name string, value [][]uint8) witTypes.Result[witTypes.U
 func wasm_import_method_fields_delete(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr)
 
 func (self *Fields) Delete(name string) witTypes.Result[witTypes.Unit, HeaderError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1231,6 +1240,8 @@ func (self *Fields) Delete(name string) witTypes.Result[witTypes.Unit, HeaderErr
 func wasm_import_method_fields_append(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr, arg4 uint32, arg5 uintptr)
 
 func (self *Fields) Append(name string, value []uint8) witTypes.Result[witTypes.Unit, HeaderError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1277,6 +1288,8 @@ func (self *Fields) Append(name string, value []uint8) witTypes.Result[witTypes.
 func wasm_import_method_fields_entries(arg0 int32, arg1 uintptr)
 
 func (self *Fields) Entries() []witTypes.Tuple2[string, []uint8] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1310,6 +1323,8 @@ func (self *Fields) Clone() *Fields {
 func wasm_import_method_incoming_request_method(arg0 int32, arg1 uintptr)
 
 func (self *IncomingRequest) Method() Method {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1370,6 +1385,8 @@ func (self *IncomingRequest) Method() Method {
 func wasm_import_method_incoming_request_path_with_query(arg0 int32, arg1 uintptr)
 
 func (self *IncomingRequest) PathWithQuery() witTypes.Option[string] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1396,6 +1413,8 @@ func (self *IncomingRequest) PathWithQuery() witTypes.Option[string] {
 func wasm_import_method_incoming_request_scheme(arg0 int32, arg1 uintptr)
 
 func (self *IncomingRequest) Scheme() witTypes.Option[Scheme] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1439,6 +1458,8 @@ func (self *IncomingRequest) Scheme() witTypes.Option[Scheme] {
 func wasm_import_method_incoming_request_authority(arg0 int32, arg1 uintptr)
 
 func (self *IncomingRequest) Authority() witTypes.Option[string] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1475,6 +1496,8 @@ func (self *IncomingRequest) Headers() *Fields {
 func wasm_import_method_incoming_request_consume(arg0 int32, arg1 uintptr)
 
 func (self *IncomingRequest) Consume() witTypes.Result[*IncomingBody, witTypes.Unit] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1510,6 +1533,8 @@ func MakeOutgoingRequest(headers *Fields) *OutgoingRequest {
 func wasm_import_method_outgoing_request_body(arg0 int32, arg1 uintptr)
 
 func (self *OutgoingRequest) Body() witTypes.Result[*OutgoingBody, witTypes.Unit] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1535,6 +1560,8 @@ func (self *OutgoingRequest) Body() witTypes.Result[*OutgoingBody, witTypes.Unit
 func wasm_import_method_outgoing_request_method(arg0 int32, arg1 uintptr)
 
 func (self *OutgoingRequest) Method() Method {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1688,6 +1715,8 @@ func (self *OutgoingRequest) SetMethod(method Method) witTypes.Result[witTypes.U
 func wasm_import_method_outgoing_request_path_with_query(arg0 int32, arg1 uintptr)
 
 func (self *OutgoingRequest) PathWithQuery() witTypes.Option[string] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1757,6 +1786,8 @@ func (self *OutgoingRequest) SetPathWithQuery(pathWithQuery witTypes.Option[stri
 func wasm_import_method_outgoing_request_scheme(arg0 int32, arg1 uintptr)
 
 func (self *OutgoingRequest) Scheme() witTypes.Option[Scheme] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1872,6 +1903,8 @@ func (self *OutgoingRequest) SetScheme(scheme witTypes.Option[Scheme]) witTypes.
 func wasm_import_method_outgoing_request_authority(arg0 int32, arg1 uintptr)
 
 func (self *OutgoingRequest) Authority() witTypes.Option[string] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -1961,6 +1994,8 @@ func MakeRequestOptions() *RequestOptions {
 func wasm_import_method_request_options_connect_timeout(arg0 int32, arg1 uintptr)
 
 func (self *RequestOptions) ConnectTimeout() witTypes.Option[uint64] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -2022,6 +2057,8 @@ func (self *RequestOptions) SetConnectTimeout(duration witTypes.Option[uint64]) 
 func wasm_import_method_request_options_first_byte_timeout(arg0 int32, arg1 uintptr)
 
 func (self *RequestOptions) FirstByteTimeout() witTypes.Option[uint64] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -2083,6 +2120,8 @@ func (self *RequestOptions) SetFirstByteTimeout(duration witTypes.Option[uint64]
 func wasm_import_method_request_options_between_bytes_timeout(arg0 int32, arg1 uintptr)
 
 func (self *RequestOptions) BetweenBytesTimeout() witTypes.Option[uint64] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -3012,6 +3051,8 @@ func (self *IncomingResponse) Headers() *Fields {
 func wasm_import_method_incoming_response_consume(arg0 int32, arg1 uintptr)
 
 func (self *IncomingResponse) Consume() witTypes.Result[*IncomingBody, witTypes.Unit] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -3037,6 +3078,8 @@ func (self *IncomingResponse) Consume() witTypes.Result[*IncomingBody, witTypes.
 func wasm_import_method_incoming_body_stream(arg0 int32, arg1 uintptr)
 
 func (self *IncomingBody) Stream() witTypes.Result[*wasi_io_streams.InputStream, witTypes.Unit] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -3082,6 +3125,8 @@ func (self *FutureTrailers) Subscribe() *wasi_io_poll.Pollable {
 func wasm_import_method_future_trailers_get(arg0 int32, arg1 uintptr)
 
 func (self *FutureTrailers) Get() witTypes.Option[witTypes.Result[witTypes.Result[witTypes.Option[*Fields], ErrorCode], witTypes.Unit]] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -3603,6 +3648,8 @@ func (self *OutgoingResponse) Headers() *Fields {
 func wasm_import_method_outgoing_response_body(arg0 int32, arg1 uintptr)
 
 func (self *OutgoingResponse) Body() witTypes.Result[*OutgoingBody, witTypes.Unit] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -3628,6 +3675,8 @@ func (self *OutgoingResponse) Body() witTypes.Result[*OutgoingBody, witTypes.Uni
 func wasm_import_method_outgoing_body_write(arg0 int32, arg1 uintptr)
 
 func (self *OutgoingBody) Write() witTypes.Result[*wasi_io_streams.OutputStream, witTypes.Unit] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -3653,6 +3702,8 @@ func (self *OutgoingBody) Write() witTypes.Result[*wasi_io_streams.OutputStream,
 func wasm_import_static_outgoing_body_finish(arg0 int32, arg1 int32, arg2 int32, arg3 uintptr)
 
 func OutgoingBodyFinish(this *OutgoingBody, trailers witTypes.Option[*Fields]) witTypes.Result[witTypes.Unit, ErrorCode] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -4115,6 +4166,8 @@ func (self *FutureIncomingResponse) Subscribe() *wasi_io_poll.Pollable {
 func wasm_import_method_future_incoming_response_get(arg0 int32, arg1 uintptr)
 
 func (self *FutureIncomingResponse) Get() witTypes.Option[witTypes.Result[witTypes.Result[*IncomingResponse, ErrorCode], witTypes.Unit]] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -4574,6 +4627,8 @@ func (self *FutureIncomingResponse) Get() witTypes.Option[witTypes.Result[witTyp
 func wasm_import_http_error_code(arg0 int32, arg1 uintptr)
 
 func HttpErrorCode(err *wasi_io_error.Error) witTypes.Option[ErrorCode] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

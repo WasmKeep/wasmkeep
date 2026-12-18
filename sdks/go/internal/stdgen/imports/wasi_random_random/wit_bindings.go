@@ -16,6 +16,7 @@
 package wasi_random_random
 
 import (
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	"runtime"
 	"unsafe"
@@ -25,6 +26,8 @@ import (
 func wasm_import_get_random_bytes(arg0 int64, arg1 uintptr)
 
 func GetRandomBytes(len uint64) []uint8 {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

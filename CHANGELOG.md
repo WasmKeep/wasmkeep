@@ -105,6 +105,21 @@ The text under a version's heading is its GitHub release text
   `wasmkeep_local_reclaimed_total`, `wasmkeep_local_reclaimed_bytes_total`.
   ADR 0054, amendment 25.
 
+- **A Go actor no longer keeps everything the host wrote into it.** On
+  TinyGo, every string, list and row the host returned (query results,
+  request bodies, fetched bodies, call replies) stayed allocated for the
+  instance's life: the generated bindings never freed TinyGo's
+  `cabi_realloc` allocations. A Go actor's heap grew by about 10.7 MB per
+  40 reads of 260 KB, collection or not, until its instance ran out of
+  memory and was restarted. `scripts/generate.sh` now rewrites the lifting
+  to copy each value into memory the collector owns and free the host's
+  allocation; the same reads leave the heap flat at about 5 MB. Standard
+  Go had the same leak another way (upstream's `cabi_realloc` keeps every
+  allocation pinned until an export with parameters unpins it, which an
+  HTTP request never does); its bindings now unpin once each lift ends.
+  Rebuild a Go actor to pick it up. The TinyGo counter grows from 185 KB
+  to 192 KB.
+
 ## 0.16.0 (2026-12-18)
 
 Aggregation trees keep "preview": on TypeScript nodes a root stops

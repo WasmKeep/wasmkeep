@@ -16,6 +16,7 @@
 package wasmkeep_actor_actors
 
 import (
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -107,6 +108,8 @@ type ActorAddress struct {
 func wasm_import_call(arg0 uintptr, arg1 uint32, arg2 uintptr, arg3 uint32, arg4 uintptr, arg5 uint32, arg6 uintptr, arg7 uint32, arg8 uintptr, arg9 uint32, arg10 uintptr)
 
 func Call(address string, request Request) witTypes.Result[Response, CallError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -193,6 +196,8 @@ func Call(address string, request Request) witTypes.Result[Response, CallError] 
 func wasm_import_self_address(arg0 uintptr)
 
 func SelfAddress() ActorAddress {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

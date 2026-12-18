@@ -16,6 +16,7 @@
 package wasi_cli_environment
 
 import (
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -26,6 +27,8 @@ import (
 func wasm_import_get_environment(arg0 uintptr)
 
 func GetEnvironment() []witTypes.Tuple2[string, string] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -49,6 +52,8 @@ func GetEnvironment() []witTypes.Tuple2[string, string] {
 func wasm_import_get_arguments(arg0 uintptr)
 
 func GetArguments() []string {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -71,6 +76,8 @@ func GetArguments() []string {
 func wasm_import_initial_cwd(arg0 uintptr)
 
 func InitialCwd() witTypes.Option[string] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

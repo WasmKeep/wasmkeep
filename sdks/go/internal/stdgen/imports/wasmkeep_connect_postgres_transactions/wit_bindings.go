@@ -18,6 +18,7 @@ package wasmkeep_connect_postgres_transactions
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasmkeep_connect_postgres"
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasmkeep_connect_types"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -81,6 +82,8 @@ func TransactionFromBorrowHandle(handleValue int32) *Transaction {
 func wasm_import_method_transaction_query(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr, arg4 uint32, arg5 int32, arg6 int32, arg7 uintptr)
 
 func (self *Transaction) Query(sql string, params []wasmkeep_connect_postgres.Value, options wasmkeep_connect_postgres.Options) witTypes.Result[wasmkeep_connect_postgres.Rows, wasmkeep_connect_postgres.Error] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -422,6 +425,8 @@ func (self *Transaction) Query(sql string, params []wasmkeep_connect_postgres.Va
 func wasm_import_method_transaction_exec(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr, arg4 uint32, arg5 int32, arg6 int32, arg7 uintptr)
 
 func (self *Transaction) Exec(sql string, params []wasmkeep_connect_postgres.Value, options wasmkeep_connect_postgres.Options) witTypes.Result[uint64, wasmkeep_connect_postgres.Error] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -661,6 +666,8 @@ func (self *Transaction) Exec(sql string, params []wasmkeep_connect_postgres.Val
 func wasm_import_method_transaction_commit(arg0 int32, arg1 uintptr)
 
 func (self *Transaction) Commit() witTypes.Result[witTypes.Unit, wasmkeep_connect_postgres.Error] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -752,6 +759,8 @@ func (self *Transaction) Commit() witTypes.Result[witTypes.Unit, wasmkeep_connec
 func wasm_import_method_transaction_rollback(arg0 int32, arg1 uintptr)
 
 func (self *Transaction) Rollback() witTypes.Result[witTypes.Unit, wasmkeep_connect_postgres.Error] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -843,6 +852,8 @@ func (self *Transaction) Rollback() witTypes.Result[witTypes.Unit, wasmkeep_conn
 func wasm_import_begin(arg0 uintptr, arg1 uint32, arg2 int32, arg3 int32, arg4 uintptr)
 
 func Begin(binding string, options wasmkeep_connect_postgres.Options) witTypes.Result[*Transaction, wasmkeep_connect_postgres.Error] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

@@ -18,6 +18,7 @@ package wasi_io_streams
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasi_io_error"
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasi_io_poll"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -175,6 +176,8 @@ func OutputStreamFromBorrowHandle(handleValue int32) *OutputStream {
 func wasm_import_method_input_stream_read(arg0 int32, arg1 int64, arg2 uintptr)
 
 func (self *InputStream) Read(len uint64) witTypes.Result[[]uint8, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -214,6 +217,8 @@ func (self *InputStream) Read(len uint64) witTypes.Result[[]uint8, StreamError] 
 func wasm_import_method_input_stream_blocking_read(arg0 int32, arg1 int64, arg2 uintptr)
 
 func (self *InputStream) BlockingRead(len uint64) witTypes.Result[[]uint8, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -253,6 +258,8 @@ func (self *InputStream) BlockingRead(len uint64) witTypes.Result[[]uint8, Strea
 func wasm_import_method_input_stream_skip(arg0 int32, arg1 int64, arg2 uintptr)
 
 func (self *InputStream) Skip(len uint64) witTypes.Result[uint64, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -291,6 +298,8 @@ func (self *InputStream) Skip(len uint64) witTypes.Result[uint64, StreamError] {
 func wasm_import_method_input_stream_blocking_skip(arg0 int32, arg1 int64, arg2 uintptr)
 
 func (self *InputStream) BlockingSkip(len uint64) witTypes.Result[uint64, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -339,6 +348,8 @@ func (self *InputStream) Subscribe() *wasi_io_poll.Pollable {
 func wasm_import_method_output_stream_check_write(arg0 int32, arg1 uintptr)
 
 func (self *OutputStream) CheckWrite() witTypes.Result[uint64, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -377,6 +388,8 @@ func (self *OutputStream) CheckWrite() witTypes.Result[uint64, StreamError] {
 func wasm_import_method_output_stream_write(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr)
 
 func (self *OutputStream) Write(contents []uint8) witTypes.Result[witTypes.Unit, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -417,6 +430,8 @@ func (self *OutputStream) Write(contents []uint8) witTypes.Result[witTypes.Unit,
 func wasm_import_method_output_stream_blocking_write_and_flush(arg0 int32, arg1 uintptr, arg2 uint32, arg3 uintptr)
 
 func (self *OutputStream) BlockingWriteAndFlush(contents []uint8) witTypes.Result[witTypes.Unit, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -457,6 +472,8 @@ func (self *OutputStream) BlockingWriteAndFlush(contents []uint8) witTypes.Resul
 func wasm_import_method_output_stream_flush(arg0 int32, arg1 uintptr)
 
 func (self *OutputStream) Flush() witTypes.Result[witTypes.Unit, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -495,6 +512,8 @@ func (self *OutputStream) Flush() witTypes.Result[witTypes.Unit, StreamError] {
 func wasm_import_method_output_stream_blocking_flush(arg0 int32, arg1 uintptr)
 
 func (self *OutputStream) BlockingFlush() witTypes.Result[witTypes.Unit, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -543,6 +562,8 @@ func (self *OutputStream) Subscribe() *wasi_io_poll.Pollable {
 func wasm_import_method_output_stream_write_zeroes(arg0 int32, arg1 int64, arg2 uintptr)
 
 func (self *OutputStream) WriteZeroes(len uint64) witTypes.Result[witTypes.Unit, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -581,6 +602,8 @@ func (self *OutputStream) WriteZeroes(len uint64) witTypes.Result[witTypes.Unit,
 func wasm_import_method_output_stream_blocking_write_zeroes_and_flush(arg0 int32, arg1 int64, arg2 uintptr)
 
 func (self *OutputStream) BlockingWriteZeroesAndFlush(len uint64) witTypes.Result[witTypes.Unit, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -619,6 +642,8 @@ func (self *OutputStream) BlockingWriteZeroesAndFlush(len uint64) witTypes.Resul
 func wasm_import_method_output_stream_splice(arg0 int32, arg1 int32, arg2 int64, arg3 uintptr)
 
 func (self *OutputStream) Splice(src *InputStream, len uint64) witTypes.Result[uint64, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 
@@ -657,6 +682,8 @@ func (self *OutputStream) Splice(src *InputStream, len uint64) witTypes.Result[u
 func wasm_import_method_output_stream_blocking_splice(arg0 int32, arg1 int32, arg2 int64, arg3 uintptr)
 
 func (self *OutputStream) BlockingSplice(src *InputStream, len uint64) witTypes.Result[uint64, StreamError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

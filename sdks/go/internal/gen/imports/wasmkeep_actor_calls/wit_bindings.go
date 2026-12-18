@@ -87,20 +87,21 @@ func CallMany(calls []witTypes.Tuple2[string, wasmkeep_actor_actors.Request]) []
 			result8 := make([]witTypes.Tuple2[string, string], 0, *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
 			for index := 0; index < int(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4)))); index++ {
 				base := unsafe.Add(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4))))), index*(4*4))
-				value := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
-				value7 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
+				value := witRuntime.LiftString((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 0))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))
+				value7 := witRuntime.LiftString((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
 
 				result8 = append(result8, witTypes.Tuple2[string, string]{F0: value, F1: value7})
 			}
+			witRuntime.FreeList(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
 
-			value9 := unsafe.Slice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (5 * 4))))
+			value9 := witRuntime.LiftSlice((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (4 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (5 * 4))))
 
 			result12 = witTypes.Ok[wasmkeep_actor_actors.Response, wasmkeep_actor_actors.CallError](wasmkeep_actor_actors.Response{Status: uint16(uint16(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4)))), Headers: result8, Body: value9})
 		case 1:
 			var variant wasmkeep_actor_actors.CallError
 			switch uint8(*(*uint32)(unsafe.Add(unsafe.Pointer(base), 4))) {
 			case 0:
-				value10 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
+				value10 := witRuntime.LiftString((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
 
 				variant = wasmkeep_actor_actors.MakeCallErrorInvalidAddress(value10)
 
@@ -117,7 +118,7 @@ func CallMany(calls []witTypes.Tuple2[string, wasmkeep_actor_actors.Request]) []
 				variant = wasmkeep_actor_actors.MakeCallErrorTimeout()
 
 			case 4:
-				value11 := unsafe.String((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
+				value11 := witRuntime.LiftString((*uint8)(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(base), (2 * 4)))))), *(*uint32)(unsafe.Add(unsafe.Pointer(base), (3 * 4))))
 
 				variant = wasmkeep_actor_actors.MakeCallErrorFailed(value11)
 
@@ -132,6 +133,7 @@ func CallMany(calls []witTypes.Tuple2[string, wasmkeep_actor_actors.Request]) []
 
 		result13 = append(result13, result12)
 	}
+	witRuntime.FreeList(unsafe.Pointer(uintptr(*(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 0)))), *(*uint32)(unsafe.Add(unsafe.Pointer(returnArea), 4)))
 
 	result14 := result13
 	return result14

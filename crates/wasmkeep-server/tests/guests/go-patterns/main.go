@@ -25,10 +25,20 @@
 //   - `POST /hit/<page>`: adds 1 to `total` and `page:<page>`.
 //   - `POST /tree/setup?n=N`: grows the tree to N leaves.
 //   - `GET /tree/read`: `<count of total> <count of page:a>`.
+//
+// The memory the host writes into the guest (`POST /heap?n=N&kb=K`): reads
+// the body (every byte `i*7+3`), then N times reads a K KiB blob and a
+// K/64 KiB text back from SQLite and makes a query fail; the values lifted
+// by the previous call are kept and checked again after a collection.
+// Answers `<calls this instance served> <heap in use>`; a value that does
+// not read back answers 500.
 package main
 
 import (
+	"bytes"
 	"errors"
+	"hash/crc32"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -103,6 +113,8 @@ func route(req *wasmkeep.Request) wasmkeep.Response {
 			return text(502, err.Error()+"\n")
 		}
 		return text(200, "ok\n")
+	case path == "/heap" && req.Method == "POST":
+		return heap(req, query)
 	case path == "/tree/read":
 		ts, err := views.Read([]string{"total", "page:a"})
 		if err != nil {
@@ -224,6 +236,72 @@ func adminRoute(op, query string) wasmkeep.Response {
 		return text(404, "not found\n")
 	}
 	return text(502, err.Error()+"\n")
+}
+
+// What /heap lifted on its previous call, and its checksums.
+var (
+	heapCalls int
+	kept      *wasmkeep.Rows
+	keptBlob  []byte
+	keptSub   []byte
+	keptText  string
+	keptSums  [3]uint32
+)
+
+func heap(req *wasmkeep.Request, query string) wasmkeep.Response {
+	heapCalls++
+	if msg := checkKept(); msg != "" {
+		return text(500, msg)
+	}
+	for i, c := range req.Body() {
+		if c != byte(i*7+3) {
+			return text(500, "body differs at "+strconv.Itoa(i)+"\n")
+		}
+	}
+	n, _ := param(query, "n")
+	kb, _ := param(query, "kb")
+	for it := 0; it < int(n); it++ {
+		blob := make([]byte, kb*1024)
+		for i := range blob {
+			blob[i] = byte(i*31 + it + heapCalls)
+		}
+		txt := strings.Repeat(string(rune('a'+(it+heapCalls)%26)), int(kb)*16)
+		rows, err := wasmkeep.Query("SELECT ?1 AS b, ?2 AS t", blob, txt)
+		if err != nil {
+			return text(502, err.Error()+"\n")
+		}
+		if !bytes.Equal(rows.Bytes(0, 0), blob) || rows.String(0, 1) != txt || rows.Columns[1] != "t" {
+			return text(500, "a lifted value differs\n")
+		}
+		if _, err := wasmkeep.Query("SELECT * FROM missing_" + strings.Repeat("x", 1000)); err == nil ||
+			!strings.Contains(err.Error(), "missing_xxx") {
+			return text(500, "the failing query did not fail\n")
+		}
+		b := rows.Bytes(0, 0)
+		kept, keptBlob, keptSub, keptText = rows, b, b[len(b)/3:len(b)/2], rows.String(0, 1)[7:]
+		keptSums = [3]uint32{crc32.ChecksumIEEE(keptBlob), crc32.ChecksumIEEE(keptSub), crc32.ChecksumIEEE([]byte(keptText))}
+	}
+	runtime.GC()
+	if msg := checkKept(); msg != "" {
+		return text(500, msg)
+	}
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return text(200, strconv.Itoa(heapCalls)+" "+u(m.HeapInuse)+"\n")
+}
+
+// checkKept: the values lifted earlier still read back after the calls and
+// collections since.
+func checkKept() string {
+	if kept == nil {
+		return ""
+	}
+	runtime.GC()
+	if crc32.ChecksumIEEE(keptBlob) != keptSums[0] || crc32.ChecksumIEEE(keptSub) != keptSums[1] ||
+		crc32.ChecksumIEEE([]byte(keptText)) != keptSums[2] || crc32.ChecksumIEEE(kept.Bytes(0, 0)) != keptSums[0] {
+		return "a value lifted earlier changed\n"
+	}
+	return ""
 }
 
 func main() {}

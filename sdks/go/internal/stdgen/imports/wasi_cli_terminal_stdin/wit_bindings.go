@@ -17,6 +17,7 @@ package wasi_cli_terminal_stdin
 
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasi_cli_terminal_input"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -29,6 +30,8 @@ type TerminalInput = wasi_cli_terminal_input.TerminalInput
 func wasm_import_get_terminal_stdin(arg0 uintptr)
 
 func GetTerminalStdin() witTypes.Option[*wasi_cli_terminal_input.TerminalInput] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

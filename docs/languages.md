@@ -46,7 +46,7 @@ the component carries an interpreter or a managed runtime, and is larger.
 | --- | --- | --- | --- | --- | --- |
 | **Rust** | Supported (Recommended) | N | `cargo build --target wasm32-wasip2`, [`wasmkeep-sdk`](../crates/wasmkeep-sdk) | Verified: the [counter](../examples/counter-p3) passes the server's 0.3 tests ([below](#wasi-03)) | SDK, examples, [tutorial](tutorials/first-actor.md); 81 KB; 104 µs of CPU per request, 250 KB per resident actor ([measured](benchmarks.md#the-same-counter-in-every-language)); no adapter (WASI 0.2 directly) |
 | **TypeScript / JavaScript** | Supported (embedded runtime) | T | [`@wasmkeep/sdk`](../sdks/typescript): esbuild, then componentize-qjs (QuickJS embedded, pre-initialized); or [ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS) (StarlingMonkey) with `--engine starlingmonkey` ([below](#typescript-on-quickjs)) | QuickJS: upstream (componentize-qjs 0.6; WasmKeep pins 0.5, built sync). StarlingMonkey: in progress | Counter, chat room and [jobs app](../examples/ts-jobs) (KV and queue clients) pass on both engines. QuickJS, the default: 1.7 MB; 230 µs of CPU per request (2.2× Rust) and 741 KB per actor (3×) ([measured](benchmarks.md#the-same-counter-in-every-language)), few Web APIs. StarlingMonkey: Web APIs and 1.5× faster plain JavaScript, for 4.6× the memory per actor ([measured](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)) |
-| **Go (TinyGo)** | Supported | N | [Go SDK](../sdks/go); TinyGo (0.45 in CI) `-target=wasip2`, which writes a component directly | None | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 185 KB. 248 µs of CPU per request (2.4× Rust) with a p99 up to 40× its median (the garbage collector), 390 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), on the counter before the SDK: the same host calls without the wrapper); see [Go](#go) |
+| **Go (TinyGo)** | Supported | N | [Go SDK](../sdks/go); TinyGo (0.45 in CI) `-target=wasip2`, which writes a component directly | None | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 192 KB. 248 µs of CPU per request (2.4× Rust) with a p99 up to 40× its median (the garbage collector), 390 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), on the counter before the SDK: the same host calls without the wrapper); see [Go](#go) |
 | **Python** | Supported, by exception until 0.18 (embedded runtime) | T | [Python SDK](../sdks/python), [componentize-py](https://github.com/bytecodealliance/componentize-py) (CPython embedded) | Upstream (componentize-py 0.26); not tried in WasmKeep | Counter, chat room and [jobs app](../examples/py-jobs) (KV and queue clients) pass. 18.7 MB, the largest; 259 µs of CPU per request (2.5× Rust) and 7.8 MB per actor (31×) ([measured](benchmarks.md#the-same-counter-in-every-language)). Exception: no outbound HTTP in the SDK yet |
 | **C / C++** | Supported, by exception until 0.18 | W | [C SDK](../sdks/c) over `wit-bindgen c`; clang and wasi-libc from wasi-sdk's `wasm32-wasip2` target, no adapter | Limited upstream (a `wasm32-wasip3` target; C async bindings in progress) | Counter, [chat room](../examples/c-chat-room) and [jobs app](../examples/c-jobs) (KV and queue clients) pass; 63 KB. On the previous link (the WASI 0.1 adapter, 170 KB) it performed like Rust: 110 µs of CPU per request, 244 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language)); not measured again on this link. Exception: no outbound HTTP in the SDK yet |
 | **Zig** | Supported, by exception until 0.18 | W | [Zig SDK](../sdks/zig) over the C SDK; the WASI 0.1 adapter | None (its bindings have no async) | Counter, [chat room](../examples/zig-chat-room) and [jobs app](../examples/zig-jobs) (KV and queue clients) pass; 30 KB, the smallest. Performs like Rust: 107 µs of CPU per request, 242 KB per actor (with `--stack 1048576`; Zig's 16 MiB default stack takes megabytes more) ([measured](benchmarks.md#the-same-counter-in-every-language)). Exception: no outbound HTTP in the SDK yet |
@@ -196,7 +196,7 @@ The same counter, as built by each example's `build.sh` (sizes on disk; see
 | MoonBit | 49 KB |
 | Rust | 81 KB |
 | D | 88 KB |
-| Go (TinyGo) | 185 KB |
+| Go (TinyGo) | 192 KB |
 | C | 170 KB |
 | C# | 929 KB (NativeAOT, debug sections stripped) |
 | TypeScript | 1.7 MB (QuickJS engine, the default) |
@@ -297,15 +297,13 @@ Trade-offs:
 - **TinyGo, not Go.** TinyGo compiles most of the standard library, not
   all of it (its documentation lists which packages build); the SDK keeps
   to packages it handles well (no `fmt` or reflection).
-- **Size.** 185 KB for the counter, a little over twice Rust's;
+- **Size.** 192 KB for the counter, a little over twice Rust's;
   `strconv`'s number parsing alone adds about 50 KB, so the SDK reads
   integers from SQLite without it.
-- **Memory the host writes stays allocated.** Strings, lists and rows the
-  host returns are allocated by TinyGo's `cabi_realloc`, which the
-  generated bindings never free: each instance keeps them until it ends.
-  An actor that reads a lot of data in one instance's life (hundreds of
-  megabytes over many events) runs out of memory and its instance is
-  restarted.
+- **What the host writes is copied.** Strings, lists and rows the host
+  returns are copied into memory the collector owns, and the host's
+  allocation is freed (`sdks/go/internal/wit/README.md`): reading a large
+  result briefly takes twice its size.
 - **Not covered by the shared tests:** `ExecDurable` and `DeleteSelf`
   from Go (`Call` is, through the jobs app's clients; alarms and the
   `Alarm` hook are, on TinyGo and standard Go, by `fetch_langs`).
@@ -345,8 +343,8 @@ its earlier `wit-bindgen-go` bindings) and Rust
   shorter tail than TinyGo: reads at p99 in 1.0 ms against 1.9 ms.
 - **Size and start.** 2.75 MB, most of it Go's runtime (stripping custom
   sections saves under 3%), against 116 KB on TinyGo in the same run
-  (185 KB since the TinyGo SDK moved to `wit-bindgen go`); the node's
-  first compile of it takes about 1.4 s, a new actor's first request
+  (192 KB since the TinyGo SDK moved to `wit-bindgen go` and frees what
+  the host writes); the node's first compile of it takes about 1.4 s, a new actor's first request
   4.1 ms.
 - **Rough edges.** The build needs `-buildvcs=false` inside a git
   checkout. Installed with `go install`, componentize-go downloads its

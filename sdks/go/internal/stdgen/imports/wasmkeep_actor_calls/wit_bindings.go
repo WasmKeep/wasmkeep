@@ -17,6 +17,7 @@ package wasmkeep_actor_calls
 
 import (
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen/imports/wasmkeep_actor_actors"
+	witPin "github.com/wasmkeep/wasmkeep/sdks/go/internal/stdpin"
 	witRuntime "go.bytecodealliance.org/pkg/wit/runtime"
 	witTypes "go.bytecodealliance.org/pkg/wit/types"
 	"runtime"
@@ -31,6 +32,8 @@ type CallError = wasmkeep_actor_actors.CallError
 func wasm_import_call_many(arg0 uintptr, arg1 uint32, arg2 uintptr)
 
 func CallMany(calls []witTypes.Tuple2[string, wasmkeep_actor_actors.Request]) []witTypes.Result[wasmkeep_actor_actors.Response, wasmkeep_actor_actors.CallError] {
+	witPin.Enter()
+	defer witPin.Leave()
 	pinner := &runtime.Pinner{}
 	defer pinner.Unpin()
 

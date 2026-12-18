@@ -45,6 +45,9 @@ fn prebuilt(dir: &str, file: &str) -> Option<Vec<u8>> {
 async fn start(data: &std::path::Path, app: &[u8]) -> (SocketAddr, oneshot::Sender<()>) {
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 64,
+        // heap_stays_bounded's calls lift 10 MB each: more than the
+        // default 50 ms of CPU on standard Go.
+        cpu_budget: Duration::from_secs(5),
         ..RuntimeConfig::default()
     })
     .unwrap();
@@ -277,6 +280,31 @@ async fn tree_under_growth(engine: &str, addr: SocketAddr) {
     }
 }
 
+/// What the host writes into the guest (query results, an SQL error, the
+/// request body) is freed once lifted: 16 calls of 40 queries reading 260
+/// KiB each lift about 170 MB, more than the guest's 128 MiB heap, in one
+/// instance, whose heap stays flat; values lifted earlier still read back.
+async fn heap_stays_bounded(engine: &str, addr: SocketAddr) {
+    let c = client();
+    let url = format!("http://{addr}/actor/app/heap/heap?n=40&kb=256");
+    let body: Vec<u8> = (0..1u32 << 20).map(|i| (i * 7 + 3) as u8).collect();
+    let mut heaps = Vec::new();
+    for call in 1..=16 {
+        let r = c.post(&url).body(body.clone()).send().await.unwrap();
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap();
+        assert_eq!(status, 200, "{engine}: call {call}: {text}");
+        let (served, heap) = text.trim().split_once(' ').unwrap();
+        assert_eq!(served, call.to_string(), "{engine}: the instance restarted");
+        heaps.push(heap.parse::<u64>().unwrap());
+    }
+    let (early, last) = (heaps[1], heaps[15]);
+    assert!(
+        last <= early + (16 << 20) && last < 64 << 20,
+        "{engine}: the heap grows with what the host wrote: {heaps:?}"
+    );
+}
+
 /// Go on TinyGo (`tests/guests/go-patterns/build.sh`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn go() {
@@ -290,6 +318,7 @@ async fn go() {
     let (addr, stop) = start(data.path(), &app).await;
     map_under_split("tinygo", addr).await;
     tree_under_growth("tinygo", addr).await;
+    heap_stays_bounded("tinygo", addr).await;
     let _ = stop.send(());
 }
 
@@ -306,5 +335,6 @@ async fn go_standard() {
     let (addr, stop) = start(data.path(), &app).await;
     map_under_split("componentize-go", addr).await;
     tree_under_growth("componentize-go", addr).await;
+    heap_stays_bounded("componentize-go", addr).await;
     let _ = stop.send(());
 }
