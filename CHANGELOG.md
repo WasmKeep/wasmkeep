@@ -7,7 +7,7 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## 0.16.0 (unreleased)
+## 0.16.0 (2026-12-18)
 
 Aggregation trees keep "preview": on TypeScript nodes a root stops
 applying past about 150 new series per apply under the default 50 ms CPU
