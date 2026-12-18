@@ -41,8 +41,11 @@ use tokio::time::Instant;
 pub(crate) const TRIP_AFTER: u32 = 5;
 /// The first pause once open; doubled at each failed probe.
 pub(crate) const FIRST_PAUSE: Duration = Duration::from_secs(1);
-/// The longest pause: a backend back up is tried within this.
-pub(crate) const MAX_PAUSE: Duration = Duration::from_secs(30);
+/// The longest pause: a backend back up is tried within this. Short, so
+/// that calls are not held back long after an outage ends (#667: at 30 s
+/// a server down for 20 s was reached only 11 s after its return); one
+/// probe every 5 s to a server still down costs it one connect.
+pub(crate) const MAX_PAUSE: Duration = Duration::from_secs(5);
 /// A call whose server sent nothing back for this long after it was sent,
 /// then timed out, counts as a failure; one with a shorter timeout never
 /// does, so a guest's own short timeouts cannot open the breaker.
@@ -380,7 +383,47 @@ mod tests {
             pauses.push(next.as_secs());
             pause = next;
         }
-        assert_eq!(pauses, vec![2, 4, 8, 16, 30, 30, 30, 30]);
+        assert_eq!(pauses, vec![2, 4, 5, 5, 5, 5, 5, 5]);
+    }
+
+    /// #667: steady calls (one every 50 ms) through an outage of `down`,
+    /// each one the breaker lets through failing; then the server is back.
+    /// How long the first call that reaches it waits after its return.
+    fn wait_after(down: Duration) -> Duration {
+        let (b, _) = breaker();
+        let start = Instant::now();
+        let back = start + down;
+        let step = Duration::from_millis(50);
+        let mut now = start;
+        loop {
+            match b.admit(now) {
+                Admit::Refused => {}
+                Admit::Call | Admit::Probe(_) if now >= back => {
+                    b.success();
+                    return now - back;
+                }
+                Admit::Call | Admit::Probe(_) => {
+                    b.failure(now);
+                }
+            }
+            now += step;
+        }
+    }
+
+    /// #667: whatever the outage lasted, a server back up is reached
+    /// within [`MAX_PAUSE`] of its return, and that is at most 5 s: the
+    /// pause never grows to hold calls back for long after the outage.
+    #[test]
+    fn a_server_back_up_is_reached_within_the_longest_pause() {
+        // The outage of the report: about 20 s down.
+        let reported = wait_after(Duration::from_secs(20));
+        assert!(reported <= Duration::from_secs(5), "{reported:?}");
+        let mut worst = Duration::ZERO;
+        for tenths in 1..=1_200 {
+            worst = worst.max(wait_after(Duration::from_millis(100 * tenths)));
+        }
+        assert!(worst <= Duration::from_secs(5), "{worst:?}");
+        assert!(worst <= MAX_PAUSE, "{worst:?}");
     }
 
     #[test]

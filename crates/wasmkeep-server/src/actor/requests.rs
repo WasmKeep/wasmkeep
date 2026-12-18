@@ -813,7 +813,11 @@ impl ActorService {
                 ))
             }
             Ok(Outcome::Refused(why)) => {
-                tracing::debug!(app = %crate::logging::named(&self.inner.app_name), actor = %crate::logging::actor(&address), %why, "event refused");
+                // At the default level, with why (#663): every path that
+                // answers this 503 (a required value not set, the secrets,
+                // a deploy behind, an activation cut, the ownership not
+                // available now) is told apart in the log.
+                tracing::info!(app = %crate::logging::named(&self.inner.app_name), actor = %crate::logging::actor(&address), %why, "event not run: this node cannot run the actor now; retry");
                 crate::metrics::refused(crate::metrics::Refusal::Unavailable);
                 Ok(not_run(crate::cluster::unavailable(
                     "this node cannot run the actor now; retry\n",
@@ -859,5 +863,77 @@ impl ActorService {
                 )),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)] // test code
+
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// #663: a request the node refuses with "this node cannot run the
+    /// actor now" leaves a line at the default level (info) that says
+    /// why, whichever path refused it: here a value the class requires is
+    /// not set, a refusal that logs nothing on its own way.
+    #[tokio::test]
+    async fn a_refused_request_logs_why_at_info() {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let data = tempfile::tempdir().unwrap();
+        let wasm = super::super::admission_tests::guests::build_guest(
+            "tests/guests/test-actor",
+            "test_actor",
+        );
+        let runtime = crate::test_runtime();
+        let component = runtime.compile(&wasm).unwrap();
+        let mut config = ActorConfig::new(data.path());
+        config
+            .requires
+            .insert("test".into(), ["TOKEN".to_owned()].into_iter().collect());
+        let service =
+            ActorService::new(runtime, config, vec![("test".into(), component, wasm)]).unwrap();
+        let address = ActorAddress::new("default", "test", "refused").unwrap();
+        let req = Request::builder()
+            .uri("/fired")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let Ok(response) = service
+            .dispatch(address, req, Arc::from(Vec::new()), true)
+            .await
+        else {
+            panic!("handed back");
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.contains("this node cannot run the actor now"))
+            .unwrap_or_else(|| panic!("no line for the refusal in:\n{text}"));
+        assert!(line.contains("INFO"), "{line}");
+        assert!(line.contains("TOKEN is not set"), "{line}");
+        assert!(line.contains("test/refused"), "{line}");
     }
 }
