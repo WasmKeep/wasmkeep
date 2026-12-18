@@ -2650,3 +2650,24 @@ fn protected_asset_names_are_gated_on_the_floor_at_0_14() {
     ));
     assert_eq!(gate(row, Ok(Some(v(0, 14))), [&new]), Ok(()));
 }
+
+/// The change marker's row: new in 0.17, behind the floor, no word. A
+/// node relies on it only from the floor 0.17, which no writer older than
+/// 0.17 may write under: below it (no record, 0.16), a node reads the six
+/// keys every period, so a 0.16 CLI's delete is seen as before.
+#[test]
+fn a_node_relies_on_the_change_marker_only_from_its_floor() {
+    let row = format("keys: app change marker").expect("the marker has a row");
+    assert_eq!(*row, APP_CHANGE_MARKER);
+    assert_eq!(row.rule, Rule::Gate(&[]));
+    assert_eq!(row.since, v(0, 17));
+    assert_eq!(row.since, crate::app_changed::SINCE);
+    for floor in [None, Some(v(0, 8)), Some(v(0, 16))] {
+        assert!(!crate::app_changed::in_force(floor), "{floor:?}");
+    }
+    assert!(crate::app_changed::in_force(Some(v(0, 17))));
+    // The floor 0.17 shuts out a writer of 0.16: what the reader relies on.
+    let none = std::iter::empty::<&NodeInfo>;
+    assert!(writer(v(0, 16), Ok(Some(v(0, 17))), none()).is_err());
+    assert!(writer(v(0, 17), Ok(Some(v(0, 17))), none()).is_ok());
+}

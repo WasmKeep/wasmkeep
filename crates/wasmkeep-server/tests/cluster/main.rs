@@ -90,6 +90,8 @@ mod batched;
 mod blobs;
 #[path = "bucket.rs"]
 mod bucket;
+#[path = "change_marker.rs"]
+mod change_marker;
 #[path = "channels.rs"]
 mod channels;
 #[path = "connect.rs"]
