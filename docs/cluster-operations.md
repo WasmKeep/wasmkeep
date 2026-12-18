@@ -1103,8 +1103,10 @@ wasmkeep app delete --app acme/legacy --bucket s3://acme-wasmkeep/prod
    exists and no restore holds it (a few reads, whatever the app's size). From then `deploy` (and `--rollback`), `secrets
    set`, `actor move` and `actor delete` refuse the app, and a node
    refuses to start serving it. A node serving it reads the tombstone's
-   key every 3 s, also while it backs off from a deploy it could not
-   apply, and so sees it within about 3 s of the bucket answering it: it
+   key every 3 s (from the app's floor 0.17: at the first 3 s after the
+   app's change marker, which the command writes right after the
+   tombstone, changed), also while it backs off from a deploy it could
+   not apply, and so sees it within about 3 s of the bucket answering it: it
    stops taking events, closes the app's
    WebSockets with **1001 "app deleted"**, stops its alarms, releases its
    actors and its node lease, removes its local files of the app, and

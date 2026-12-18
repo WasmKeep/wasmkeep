@@ -1,5 +1,7 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use wasmkeep_cluster::app_changed::ChangeWatch;
 use wasmkeep_cluster::restore_fence::{marker_matches, start_allowed};
 use wasmkeep_runtime::Runtime;
 
@@ -20,6 +22,39 @@ pub(super) fn read_local_marker(path: &std::path::Path) -> Result<Option<Vec<u8>
             "reading {}: {e}",
             path.display()
         ))),
+    }
+}
+
+/// What an app's deploy follower tells its secrets follower
+/// ([`crate::secret_store::SecretStore::follow`]): whether the app's keys
+/// are read only when its change marker changed (its floor at 0.17), and
+/// a count of the reads of its keys, each made after a read of the marker.
+/// The secrets follower reads `secrets/current` at each new count, not
+/// every period.
+#[derive(Debug, Default)]
+pub struct AppReads {
+    on_marker: AtomicBool,
+    reads: AtomicU64,
+}
+
+impl AppReads {
+    /// Whether the follower relies on the change marker.
+    pub(crate) fn on_marker(&self) -> bool {
+        self.on_marker.load(Ordering::SeqCst)
+    }
+
+    /// The reads of the app's keys so far.
+    pub(crate) fn reads(&self) -> u64 {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    fn set_on_marker(&self) {
+        self.on_marker.store(true, Ordering::SeqCst);
+    }
+
+    /// The follower reads the app's keys now, after the marker.
+    pub(crate) fn read_now(&self) {
+        self.reads.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -47,6 +82,16 @@ impl AppRef {
             return;
         }
         let wake = service.deploy_wakeup();
+        let reads = service.app_reads();
+        // When the app's keys (`current`, the tombstone, the restore
+        // fence, `recreated`, `restored`, and through `reads`
+        // `secrets/current`) are read: every period below the floor 0.17;
+        // from it, when the app's change marker changed, and every minute
+        // (`wasmkeep_cluster::app_changed`).
+        let mut watch = ChangeWatch::new();
+        let origin = tokio::time::Instant::now();
+        let ms = || u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let name = self.name();
         // After a failure (a version this node cannot build, a bucket
         // outage), wait longer each time, wake-ups included: refused
         // actors would otherwise have it download and recompile in a loop.
@@ -57,6 +102,7 @@ impl AppRef {
         // Checks in a row that could not read this node's own marker files.
         let mut local_failures = 0_u32;
         loop {
+            let mut woken = false;
             match backoff {
                 Some(wait) => {
                     if !self.wait_watching_tombstone(&service, wait, every).await {
@@ -65,14 +111,45 @@ impl AppRef {
                 }
                 None => tokio::select! {
                     () = tokio::time::sleep(every) => {}
-                    () = wake.notified() => {}
+                    () = wake.notified() => woken = true,
                 },
             }
-            if service.app_unchecked() && !self.app_check(&service).await {
+            let unchecked = service.app_unchecked();
+            if unchecked && !self.app_check(&service).await {
                 return;
             }
+            let now = ms();
+            if watch.floor_due(now) {
+                let floor = if marker_hook::in_force(&name) {
+                    Some(Some(wasmkeep_cluster::app_changed::SINCE))
+                } else {
+                    self.upgrade_floor().await
+                };
+                watch.floor_read(now, floor);
+                if watch.in_force() {
+                    reads.set_on_marker();
+                }
+            }
+            // The marker before the keys: a writer writes its key, then the
+            // marker, so a new marker read here means the key is read
+            // below, and an old one is read again next period.
+            let marker = if watch.reads_marker() {
+                self.change_marker().await.map_err(|_| ())
+            } else {
+                Ok(None)
+            };
+            let due = woken
+                || unchecked
+                || backoff.is_some()
+                || watch
+                    .full_read_due(now, marker.as_ref().map(Option::as_deref).map_err(|&()| ()));
+            if !due {
+                continue;
+            }
+            reads.read_now();
             match self.update(&service).await {
                 Ok(_) => {
+                    watch.full_read(now, marker.ok().filter(|_| watch.reads_marker()));
                     backoff = None;
                     local_failures = 0;
                     service.set_deploy_behind(false);
@@ -82,6 +159,7 @@ impl AppRef {
                     return;
                 }
                 Err(e) => {
+                    watch.full_read_failed();
                     // Read but not applicable: this node would decide under
                     // rules the app no longer has. A bucket outage is every
                     // node's, and keeps them ready.
@@ -130,6 +208,9 @@ impl AppRef {
             if left <= every {
                 return true;
             }
+            // The app's keys are read every period here, whatever the
+            // change marker says: `secrets/current` with them.
+            service.app_reads().read_now();
             if matches!(self.still_ours(service.local_app_dir()).await, Ok(false)) {
                 self.stop(service).await;
                 return false;
@@ -367,4 +448,42 @@ mod slow_compile {
 #[doc(hidden)]
 pub fn slow_follower_compiles(app: &str, by: std::time::Duration) -> impl Drop + Send {
     slow_compile::set(app.to_owned(), by)
+}
+
+/// Apps whose deploy follower relies on the change marker whatever their
+/// floor says: what a test of this build, whose own minor version is below
+/// the marker's floor, needs to run nodes on the marker.
+mod marker_hook {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    static ON: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+    pub(super) fn in_force(app: &str) -> bool {
+        ON.lock().unwrap_or_else(|p| p.into_inner()).contains(app)
+    }
+
+    pub(super) struct On(pub(super) String);
+
+    impl Drop for On {
+        fn drop(&mut self) {
+            ON.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+        }
+    }
+
+    pub(super) fn set(app: String) -> On {
+        ON.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(app.clone());
+        On(app)
+    }
+}
+
+/// Test hook: until the guard drops, the deploy follower of `app`
+/// (`tenant/app`) relies on the app's change marker as on a floor of 0.17
+/// (it reads the app's keys when the marker changed, and every minute).
+/// Taken at the follower's first period.
+#[doc(hidden)]
+pub fn change_marker_in_force(app: &str) -> impl Drop + Send + use<> {
+    marker_hook::set(app.to_owned())
 }

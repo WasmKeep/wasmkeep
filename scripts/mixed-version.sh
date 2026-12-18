@@ -78,6 +78,11 @@
 #   after `cluster markers clean`, above the marker's seed (from a new
 #   side of 0.15, which has no such command: the refusal names 0.14, the
 #   new CLI has no `cluster markers`, and the old CLI cleans);
+# - one change marker per app (ADR 0028, amendment of 2026-12-18, from a
+#   new side of 0.17): in a side app deployed by the old CLI, whose floor
+#   is therefore the old minor version, node d of the new side serves; an
+#   `app delete` by the old CLI, which writes no marker, stops node d
+#   within a few seconds, as before the marker;
 # - CLI skew: the old CLI against the finalized cluster (`deploy`,
 #   `secrets set`, `cluster status`, `cluster drain`, `backup create`):
 #   each works and is read rightly, or is refused and changes nothing;
@@ -371,6 +376,10 @@ if [ $gated = 1 ] && minor_ge "$new_minor" 0.14 && ! minor_ge "$old_minor" 0.14;
 # The removal of ended actors' records (ADR 0054): from a floor of 0.15.
 gate_removed=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.15 && ! minor_ge "$old_minor" 0.15; then gate_removed=1; fi
+# One change marker per app (ADR 0028, amendment of 2026-12-18): nodes
+# rely on it from a floor of 0.17.
+gate_marker=0
+if [ $gated = 1 ] && minor_ge "$new_minor" 0.17 && ! minor_ge "$old_minor" 0.17; then gate_marker=1; fi
 # Then the old side is 0.12, which has `peer-held`: the counter's class is
 # deployed so on the old cluster and stays so through the roll. An older
 # old side keeps its path: the class turns `peer-held` after the finalize.
@@ -3035,6 +3044,44 @@ if [ $gated = 1 ]; then
   check_status
   check_counter
 
+fi
+
+if [ $gate_marker = 1 ]; then
+  # ---------------------------------------------------------------- a delete by the old CLI
+  # ADR 0028, amendment of 2026-12-18: a node of 0.17 reads an app's
+  # tombstone on its change marker only once the app's floor is 0.17. A
+  # side app deployed by the old CLI has its floor at $old_minor, so node
+  # d of the new side reads the tombstone every period, and a delete by
+  # the old CLI, which writes no marker, stops it within a few seconds.
+  phase=marker
+  begin marker-old-delete
+  SIDE_APP=mv/gone
+  run_cli gone-deploy old deploy --no-project --app "$SIDE_APP" --bucket "$BUCKET" --actor "t=$test_actor"
+  [ "$RC" = 0 ] || fail "$old_short CLI deploy of $SIDE_APP: exit $RC: $OUT"
+  start_side "$new_bin"
+  if wait_ready d 90; then
+    req POST d /actor/t/kept/durable
+    [ "$RS" = 200 ] || fail "t/kept on node d (new) in $SIDE_APP: $RS $RB"
+    if [ -z "$(s3obj "apps/$SIDE_APP/changed")" ]; then pass "$SIDE_APP has no change marker: only the $old_short CLI wrote to it"
+    else fail "$SIDE_APP has a change marker, though only the $old_short CLI wrote to it"; fi
+    old app delete --app "$SIDE_APP" --bucket "$BUCKET" --wait 60 > "$run/gone-delete.txt" 2>&1 &
+    del_pid=$!
+    t0=$SECONDS
+    while [ $((SECONDS - t0)) -lt 30 ] && kill -0 "${pid[d]}" 2>/dev/null; do sleep 0.2; done
+    took=$((SECONDS - t0))
+    if ! kill -0 "${pid[d]}" 2>/dev/null && [ "$took" -le 10 ]; then
+      pass "node d (new) stopped ${took}s after the $old_short CLI's app delete began, with no marker"
+    else fail "node d (new) still served $SIDE_APP ${took}s after the $old_short CLI's app delete began"; fi
+    wait "$del_pid"; RC=$?
+    if [ "$RC" = 0 ]; then pass "$old_short CLI app delete of $SIDE_APP: $(tail -n 1 "$run/gone-delete.txt")"
+    else fail "$old_short CLI app delete of $SIDE_APP: exit $RC: $(tr '\n' ' ' < "$run/gone-delete.txt" | cut -c1-400)"; fi
+  fi
+  if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
+  sleep 26
+  run_cli gone-forget new cluster forget d --bucket "$BUCKET"
+  [ "$RC" = 0 ] || { fail "cluster forget d: exit $RC: $OUT"; del_obj nodes/d; }
+  SIDE_APP=mv/side
+  check_status
 fi
 
 if [ $markers_required = 1 ]; then

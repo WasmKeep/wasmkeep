@@ -686,9 +686,10 @@ fn is_generated_id(id: &str) -> bool {
 /// empty string, a hand-edited value) is never used to build a path to
 /// delete under.
 fn is_version_id(id: &str) -> bool {
-    // `secrets` and `current` live beside the versions (ADR 0016): never
-    // a version to collect, whatever a manifest's `previous` says.
-    !matches!(id, "secrets" | "current")
+    // `secrets`, `current` and `changed` live beside the versions (ADR
+    // 0016; `wasmkeep_cluster::app_changed`): never a version to collect,
+    // whatever a manifest's `previous` says.
+    !matches!(id, "secrets" | "current" | "changed")
         && !id.is_empty()
         && id.len() <= 64
         && id
@@ -958,6 +959,7 @@ mod tests {
         for bad in [
             "secrets",
             "current",
+            "changed",
             "",
             "/",
             "a/b",

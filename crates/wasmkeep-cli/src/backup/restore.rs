@@ -72,6 +72,17 @@ pub(super) async fn same_or_create(
     }
 }
 
+/// Rewrites the app's change marker (`apps/<t>/<a>/changed`) after this
+/// restore wrote or removed its fence, `restored`, `current` or
+/// `secrets/current`: from the app's floor 0.17 nodes read those keys
+/// when the marker changed (or once a minute). A failure fails the
+/// restore, its fence kept for a retry.
+async fn announce(store: &Store, tp: &str, app: &(String, String)) -> anyhow::Result<()> {
+    apps::announce_change(store.as_ref(), tp, &app.0, &app.1)
+        .await
+        .context("writing the app's change marker")
+}
+
 // Conditional replacements prevent a timed-out request from landing late
 // and regressing the journal phase (or a newer restore's disk marker).
 async fn replace_conditional(store: &Store, path: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
@@ -602,6 +613,7 @@ pub(super) async fn execute_settled(
                 nodes(args, target, tp).await?;
             }
             target.delete(&Key::from(fence.as_str())).await?;
+            announce(target, tp, &args.app).await?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -856,6 +868,9 @@ pub(super) async fn execute_settled(
         // A distinct marker for every operation, stable across that operation's
         // retries. It is written before any state is removed or copied.
         replace_conditional(target, &key(&base, "restored"), text(&journal, "nonce")?.as_bytes().to_vec()).await?;
+        // The fence and `restored` are written: then the marker. The quiet
+        // wait below does not count on it (it waits on the node leases).
+        announce(target, tp, &args.app).await?;
         nodes(args, target, tp).await?;
         // The quiet wait (ADR 0033): until no write an old holder of the app
         // sent can still land. Every time is a bucket stamp, never a node's
@@ -1158,6 +1173,9 @@ pub(super) async fn execute_settled(
         verify_target(&run, &source_root, target, &state).await?;
         // Last: any failure above leaves the fence and journal for a retry.
         target.delete(&Key::from(fence.as_str())).await?;
+        // `current` and `secrets/current` were written above, and the fence
+        // is gone: then the marker, so nodes serve the app within a period.
+        announce(target, tp, &args.app).await?;
         println!("Restored {name} from {id}; each actor at its own moment. Due alarms may fire again; no ownership or intents restored.");
         println!("Start: wasmkeep serve --app {name} --bucket {}", args.bucket);
         Ok(())

@@ -83,6 +83,17 @@ from: they ship in the next release, not in 0.16.1.
   moves or hibernates. The witness simulation gains the case where a
   rewritten "no witness" differs from the acquired record in `set-at`
   alone, with its mutant.
+- **One change marker per app: a node at rest reads one key of its app a
+  period, not six** (ADR 0028, amendment of 2026-12-18). Every command
+  that writes `current`, the tombstone, a restore's fence, `recreated`,
+  `restored` or `secrets/current` then rewrites
+  `apps/<tenant>/<app>/changed`, and fails if it cannot. Once the app's
+  upgrade floor is 0.17, nodes read the six keys only when the marker
+  changed, at their start and once a minute: about 0.43 GET/s per app and
+  node at rest instead of 2, almost none of them answered "not found".
+  Before the finalize nothing changes, so a delete by a 0.16 `wasmkeep` is
+  still seen within a period
+  ([upgrading to 0.17](docs/deploy/upgrading-to-0.17.md#one-change-marker-per-app-fewer-reads-at-rest-after-the-finalize)).
 
 ### Fixed
 

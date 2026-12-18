@@ -498,6 +498,8 @@ struct ServiceInner {
     deploy_seq: std::sync::atomic::AtomicU64,
     /// Wakes the deploy follower when an actor needs a newer version.
     deploy_wakeup: Arc<tokio::sync::Notify>,
+    /// What the deploy follower tells the secrets follower (`AppReads`).
+    app_reads: Arc<crate::apps::AppReads>,
     /// This node's `--env` values, merged over each version's configuration.
     node_env: crate::env::ActorEnv,
     /// This node's `--front-env` values, merged over the front's

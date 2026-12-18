@@ -153,6 +153,9 @@ pub async fn delete_app(
             ));
         }
     } else {
+        // The run before may have stopped right after the tombstone,
+        // before its change marker: written again.
+        app.announce_change().await?;
         say(format!(
             "{shown}: already deleted (its tombstone is there); finishing"
         ));
@@ -173,7 +176,9 @@ pub async fn delete_app(
         ensure!(expected == id, "delete operation changed; nothing removed");
     }
     say(format!("Operation ID: {id}"));
-    // Then the data, once no live node of the app is left.
+    // Then the data, once no live node of the app is left. The wait counts
+    // from the change marker's write, made above after the tombstone: from
+    // the floor 0.17 nodes read the tombstone when the marker changed.
     let started = tokio::time::Instant::now();
     let wait = args.wait;
     loop {

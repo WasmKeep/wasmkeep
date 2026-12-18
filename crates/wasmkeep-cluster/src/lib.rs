@@ -36,6 +36,7 @@ mod version_tests {
 }
 
 pub mod alarm_index;
+pub mod app_changed;
 pub mod app_format;
 pub mod backlog;
 pub mod blob_sweep;

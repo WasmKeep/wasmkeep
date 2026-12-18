@@ -40,13 +40,25 @@ impl AppRef {
         .format();
         let body = PutPayload::from(body.into_bytes());
         match self.store.put_opts(&self.path("current"), body, opts).await {
-            Ok(_) => Ok(()),
+            Ok(_) => {}
             Err(
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
-            ) => Err(DeployError::Conflict),
-            Err(e) => Err(bucket(e)),
+            ) => return Err(DeployError::Conflict),
+            Err(e) => return Err(bucket(e)),
         }
+        // Then the change marker: nodes on it read `current` when it
+        // changes. The switch is done, which the error says (a rollback
+        // run again would go one more version back).
+        self.announce_change().await.map_err(|e| {
+            DeployError::Bucket(format!(
+                "{}: `current` was switched to {version} (seq {seq}); only the write of the \
+                 app's change marker failed ({e}), so its nodes may take up to a minute to \
+                 run it. Do not run a rollback again (it would go one more version back); a \
+                 deploy run again writes the marker",
+                self.name()
+            ))
+        })
     }
 
     /// The objects of the version directory `version` that `manifest` names
@@ -733,6 +745,10 @@ impl AppRef {
                 // (#577): an object a late delete took is written again
                 // from what this deploy was given.
                 self.repair_current(&current, held, &uploads).await?;
+                // A deploy run again after its marker's write failed
+                // writes it: its nodes then run the version within a
+                // period, not a minute.
+                self.announce_change().await?;
                 return Ok(Deployed {
                     previous: Some(current.version.clone()),
                     current,
