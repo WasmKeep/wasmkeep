@@ -72,7 +72,10 @@ pub(super) async fn fence_loop(
 /// fails or times out stays as last read. A peer whose trust would end
 /// before the process's next round could land is read again early, once
 /// per heartbeat of it for the whole process
-/// ([`wasmkeep_cluster::membership::early_reads`]). Discovery (new node
+/// ([`wasmkeep_cluster::membership::early_reads`]). Should the process's
+/// rounds go quiet for more than a period and a quarter (their task
+/// ended), it reads every node itself each period, as it did alone,
+/// until they resume. Discovery (new node
 /// ids, nodes whose object is gone, and the stopped nodes' objects) is the
 /// listing task's: a slow LIST never holds up a round.
 ///
@@ -98,6 +101,16 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
     // planned again from the trust each one renewed, as they were right
     // after this runtime's own round.
     let mut landed: Option<tokio::sync::watch::Receiver<u64>> = None;
+    // The process's early reads ending, once joined, and the peers due
+    // an early read that another runtime was making: planned again once
+    // it ended (it landed, or this runtime reads them).
+    let mut early_ended: Option<tokio::sync::watch::Receiver<u64>> = None;
+    let mut pending: Vec<String> = Vec::new();
+    // The process's rounds were quiet past this runtime's period: it
+    // reads the nodes itself.
+    let mut alone = false;
+    let mut joined_at = tokio::time::Instant::now();
+    let every_ms = u64::try_from(every.as_millis()).unwrap_or(u64::MAX);
     loop {
         // From the top: the period does not stretch by the bucket's latency.
         let next = tokio::time::Instant::now() + every;
@@ -140,9 +153,39 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
             }
             // From now on the process's rounds read for this runtime.
             landed = Some(c.transport.rounds_landed());
+            early_ended = Some(c.transport.early_reads_watch());
             joined = Some(InRounds::join(&c, &cluster, every));
+            joined_at = tokio::time::Instant::now();
             ok
+        } else if c.transport.rounds.rounds_stalled(
+            {
+                // Quiet since the last round, or since this runtime joined.
+                let joined_ms = u64::try_from(joined_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                Some(
+                    c.transport
+                        .rounds_quiet_ms()
+                        .map_or(joined_ms, |q| q.min(joined_ms)),
+                )
+            },
+            every_ms,
+        ) {
+            // No round issued or landed for more than a period: the task
+            // of the rounds ended (a panic in it) or is stuck. This
+            // runtime reads every node itself, as it did alone, each
+            // period until a round lands again.
+            if !alone {
+                tracing::warn!(
+                    node = %c.node_id,
+                    "the process's rounds of heartbeat reads stopped; this runtime reads the nodes itself each period"
+                );
+            }
+            alone = true;
+            c.refresh_view(false).await
         } else {
+            if alone {
+                tracing::info!(node = %c.node_id, "the process's rounds of heartbeat reads resumed");
+            }
+            alone = false;
             c.transport.last_round_ok()
         };
         if c.identity_taken() {
@@ -166,8 +209,12 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
                 return;
             };
             // Planned against the process's next round, which is what
-            // renews the trust next.
-            let round = c.transport.next_round().unwrap_or(next);
+            // renews the trust next (this runtime's own, read alone).
+            let round = if alone {
+                next
+            } else {
+                c.transport.next_round().unwrap_or(next)
+            };
             let due = c.early_reads_due(round, &read_early);
             drop(c);
             let early_at = due.as_ref().map_or(next, |(at, _)| *at);
@@ -177,7 +224,14 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
             let early = tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(next) => Planned::Tick,
-                () = round_landed(&mut landed) => Planned::Again,
+                () = watch_changed(&mut landed) => Planned::Again,
+                () = watch_changed(&mut early_ended), if !pending.is_empty() => {
+                    // Read again by this runtime unless that read landed.
+                    for id in pending.drain(..) {
+                        read_early.remove(&id);
+                    }
+                    Planned::Again
+                }
                 () = tokio::time::sleep_until(early_at), if due.is_some() => {
                     due.map_or(Planned::Tick, |(_, ids)| Planned::Read(ids))
                 }
@@ -190,7 +244,12 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
             let Some(c) = cluster.upgrade() else {
                 return;
             };
-            c.read_early(&ids, &mut read_early).await;
+            // Seen before asking: another runtime's read that ends from
+            // here on wakes this one.
+            if let Some(rx) = early_ended.as_mut() {
+                rx.borrow_and_update();
+            }
+            pending.extend(c.read_early(&ids, &mut read_early).await);
         }
     }
 }
@@ -205,10 +264,11 @@ enum Planned {
     Read(Vec<String>),
 }
 
-/// Resolves when a round of the process lands; never before this runtime
-/// joined the rounds.
-async fn round_landed(landed: &mut Option<tokio::sync::watch::Receiver<u64>>) {
-    match landed {
+/// Resolves when `watched` (a count of the process's rounds landed, or of
+/// its early reads ended) changes; never before this runtime joined the
+/// rounds.
+async fn watch_changed(watched: &mut Option<tokio::sync::watch::Receiver<u64>>) {
+    match watched {
         Some(rx) => {
             if rx.changed().await.is_err() {
                 // The transport is gone: nothing lands any more.
@@ -244,6 +304,20 @@ impl Drop for InRounds {
     }
 }
 
+/// How old each peer's heartbeat just read (`fresh`) was at `now`, by
+/// this node's clock, leaving out the node ids in `own`.
+pub(super) fn heartbeat_ages(
+    all: &[NodeInfo],
+    fresh: &[String],
+    own: &[&str],
+    now: u64,
+) -> Vec<u64> {
+    all.iter()
+        .filter(|n| !own.contains(&n.id.as_str()) && fresh.contains(&n.id))
+        .map(|n| now.saturating_sub(n.written_at_ms))
+        .collect()
+}
+
 /// Whether the process's reads still apply to runtime `c`: it is in the
 /// process (not stopped) and no other process runs as its node.
 fn reads_apply(c: &std::sync::Weak<Cluster>) -> bool {
@@ -256,10 +330,14 @@ fn reads_apply(c: &std::sync::Weak<Cluster>) -> bool {
 /// each period (the shortest of its runtimes'), one read of each node that
 /// may still write and of each runtime's own object, all at once, each
 /// within one read attempt, every read applied to every runtime joined as
-/// it lands ([`Cluster::apply_heartbeats`]). A runtime that stops leaves
-/// the rounds, which go on for the others; with no runtime joined they
-/// wait for one (a task that waits so holds no reference to the
-/// transport). Ends when the transport is gone at the top of a round.
+/// it lands ([`Cluster::apply_heartbeats`]), each round timed
+/// (`wasmkeep_listing_seconds`). A runtime with a shorter period that
+/// joins between two rounds brings the next one forward. A runtime that
+/// stops leaves the rounds, which go on for the others; with no runtime
+/// joined they wait for one (a task that waits so holds no reference to
+/// the transport). Ends with the transport. Should it end otherwise (a
+/// panic), each runtime finds the rounds quiet and reads the nodes itself
+/// ([`heartbeat_loop`]).
 pub(super) async fn round_loop(transport: std::sync::Weak<super::process::Transport>) {
     use wasmkeep_cluster::membership::Next;
     loop {
@@ -276,7 +354,8 @@ pub(super) async fn round_loop(transport: std::sync::Weak<super::process::Transp
                 continue;
             }
         };
-        let next = tokio::time::Instant::now() + Duration::from_millis(round.period_ms);
+        let issued = tokio::time::Instant::now();
+        let mut next = issued + Duration::from_millis(round.period_ms);
         t.round_issued(next);
         let runtimes: Vec<Arc<Cluster>> = round
             .runtimes
@@ -286,15 +365,36 @@ pub(super) async fn round_loop(transport: std::sync::Weak<super::process::Transp
         let Some(attempt) = runtimes.iter().map(|c| c.heartbeat_read_attempt).min() else {
             continue;
         };
-        let (ok, slowest) = runtimes[0].read_and_apply(&round.ids, attempt).await;
+        let (failed, slowest) = runtimes[0].read_and_apply(&round.ids, attempt).await;
+        crate::metrics::METRICS
+            .listing_seconds
+            .observe(issued.elapsed());
         let slowest = u64::try_from(slowest.as_millis()).unwrap_or(u64::MAX);
         for c in &runtimes {
             c.slowest_read_ms
                 .store(slowest, std::sync::atomic::Ordering::Relaxed);
         }
-        t.round_landed(ok);
+        t.round_landed(failed.is_empty());
+        let joins = Arc::clone(&t.round_joined);
         drop((t, runtimes));
-        tokio::time::sleep_until(next).await;
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(next) => break,
+                () = joins.notified() => {
+                    // A runtime joined: its period may be shorter.
+                    let Some(t) = transport.upgrade() else {
+                        return;
+                    };
+                    if let Some(period_ms) = t.rounds.period_ms() {
+                        let sooner = issued + Duration::from_millis(period_ms);
+                        if sooner < next {
+                            next = sooner;
+                            t.round_moved(next);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -355,17 +455,6 @@ pub(super) async fn listing_loop(cluster: std::sync::Weak<Cluster>, every: Durat
         };
         if c.identity_taken() {
             return;
-        }
-        // On schedule, after a listing of another runtime of the process
-        // landed: that one was applied here too, so the next is counted
-        // from it (ADR 0020, amendment of 2026-12-18).
-        if !wanted
-            && let Some(listed) = c.transport.last_listed()
-            && last.is_none_or(|l| listed > l)
-            && listed + scheduled > tokio::time::Instant::now()
-        {
-            next = listed + scheduled;
-            continue;
         }
         c.take_listing_wanted();
         let started = tokio::time::Instant::now();
@@ -1215,12 +1304,10 @@ impl Cluster {
     /// it. False if the bucket did not answer in time (nothing applied).
     pub(super) async fn list_heartbeats(&self, limit: Duration) -> bool {
         let issued = std::time::Instant::now();
-        let listed_at = tokio::time::Instant::now();
         let transport = Arc::clone(&self.transport);
         match tokio::time::timeout(limit, async move { transport.list_nodes().await }).await {
             Ok(Ok(all)) => {
                 self.apply_heartbeats(Heartbeats::Listed(all), issued);
-                self.transport.note_listed(listed_at);
                 true
             }
             Ok(Err(e)) => {
@@ -1241,14 +1328,21 @@ impl Cluster {
     /// whose read failed stays as last read. A round: its slowest read
     /// plans the early reads. True if every read answered.
     pub(super) async fn read_heartbeats(&self, ids: &[String]) -> bool {
-        let (ok, slowest) = self.read_and_apply(ids, self.heartbeat_read_attempt).await;
+        self.read_planning(ids).await.is_empty()
+    }
+
+    /// [`Self::read_heartbeats`]: the ids whose read failed or timed out.
+    async fn read_planning(&self, ids: &[String]) -> Vec<String> {
+        let (failed, slowest) = self.read_and_apply(ids, self.heartbeat_read_attempt).await;
         // The reads went out at once: the round took its slowest one (a
-        // timed-out read at the attempt).
+        // timed-out read at the attempt). This runtime's only: it plans
+        // the lead of its own early reads, and the process's rounds set
+        // every runtime's from theirs, which are most of the reads.
         self.slowest_read_ms.store(
             u64::try_from(slowest.as_millis()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
-        ok
+        failed
     }
 
     /// [`Self::read_heartbeats`] for join reads (a hello, a hop, the name
@@ -1258,22 +1352,23 @@ impl Cluster {
         self.read_and_apply(ids, self.heartbeat_read_attempt)
             .await
             .0
+            .is_empty()
     }
 
     /// Reads `ids`, each within `attempt`, applying what lands to every
-    /// runtime of the process ([`Self::apply_heartbeats`]): whether every
-    /// read answered, and the slowest.
+    /// runtime of the process ([`Self::apply_heartbeats`]): the ids whose
+    /// read failed or timed out, and the slowest read.
     pub(super) async fn read_and_apply(
         &self,
         ids: &[String],
         attempt: Duration,
-    ) -> (bool, Duration) {
+    ) -> (Vec<String>, Duration) {
         use futures_util::StreamExt as _;
         let mut landed = self
             .transport
             .read_stream(ids, attempt)
             .ready_chunks(super::process::HEARTBEAT_READ_CONCURRENCY);
-        let (mut failed, mut slowest) = (Vec::new(), Duration::ZERO);
+        let (mut failed, mut failed_ids, mut slowest) = (Vec::new(), Vec::new(), Duration::ZERO);
         while let Some(batch) = landed.next().await {
             let Some(issued) = batch.iter().map(|l| l.sent).min() else {
                 continue;
@@ -1284,6 +1379,7 @@ impl Cluster {
                 match l.read {
                     super::process::HeartbeatRead::Failed(e) => {
                         failed.push(format!("{}: {e}", l.id));
+                        failed_ids.push(l.id);
                     }
                     read => reads.push((l.id, read)),
                 }
@@ -1302,15 +1398,21 @@ impl Cluster {
                 "reading some nodes' heartbeats failed; each stays as last read, until its own horizon"
             );
         }
-        (failed.is_empty(), slowest)
+        (failed_ids, slowest)
     }
 
     /// Reads `ids` before the next round ([`Self::early_reads_due`]),
     /// noting the heartbeat each was read early for.
     /// Once per heartbeat for the whole process: a node another runtime
     /// already read early for the same heartbeat is not read again, its
-    /// read being applied to this runtime too as it lands.
-    pub(super) async fn read_early(&self, ids: &[String], read_early: &mut HashMap<String, u64>) {
+    /// read having been applied to this runtime too as it landed. Those
+    /// another runtime is reading now are returned: wait for that read
+    /// to end, then plan again (read them unless it landed).
+    pub(super) async fn read_early(
+        &self,
+        ids: &[String],
+        read_early: &mut HashMap<String, u64>,
+    ) -> Vec<String> {
         let mut unheld = Vec::new();
         let mut due = Vec::new();
         {
@@ -1324,17 +1426,21 @@ impl Cluster {
                 }
             }
         }
-        let mut ids = self.transport.rounds.read_early(due);
+        let early = self.transport.rounds.read_early(due);
+        let mut ids = early.read.clone();
         ids.extend(unheld);
         if ids.is_empty() {
-            return;
+            return early.pending;
         }
         crate::metrics::METRICS.heartbeat_early_reads.fetch_add(
             u64::try_from(ids.len()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
         tracing::debug!(peers = ?ids, "reading heartbeats early: their trust would end before the next round lands");
-        self.read_heartbeats(&ids).await;
+        let failed = self.read_planning(&ids).await;
+        // Applied by now: a runtime that waited for them plans again.
+        self.transport.early_reads_ended(&early.read, &failed);
+        early.pending
     }
 
     /// Drops from `read_early` the peers whose heartbeat changed since
@@ -1400,15 +1506,13 @@ impl Cluster {
             .filter(|c| !std::ptr::eq(Arc::as_ptr(c), self))
             .collect();
         transport.note_heartbeats(read, issued, &self.lease_config, |all, judged, fresh| {
-            // Once for the process, not once per runtime.
-            let now = now_ms();
-            for n in all
-                .iter()
-                .filter(|n| n.id != self.node_id && fresh.contains(&n.id))
-            {
-                crate::metrics::METRICS
-                    .heartbeat_age_ms
-                    .observe_ms(now.saturating_sub(n.written_at_ms));
+            // Once for the process, not once per runtime, and its own node
+            // ids left out, whichever runtime issued the read.
+            let own: Vec<&str> = std::iter::once(self.node_id.as_str())
+                .chain(others.iter().map(|c| c.node_id.as_str()))
+                .collect();
+            for age in heartbeat_ages(all, fresh, &own, now_ms()) {
+                crate::metrics::METRICS.heartbeat_age_ms.observe_ms(age);
             }
             self.apply_view(all, judged, fresh);
             for c in &others {

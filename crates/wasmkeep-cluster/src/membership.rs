@@ -1240,6 +1240,29 @@ pub enum ReaderFault {
     /// The reads end once the first runtime that joined has gone, as if
     /// that runtime owned the reading task.
     EndsWithFirst,
+    /// A runtime never reads the nodes itself, however long the rounds
+    /// are quiet ([`SharedReads::rounds_stalled`]): their task ending
+    /// stops every runtime's reads.
+    NoFallback,
+}
+
+/// An early read already under way for the process, or landed
+/// ([`SharedReads::read_early`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Early {
+    InFlight,
+    Landed,
+}
+
+/// What a runtime due to read nodes early does
+/// ([`SharedReads::read_early`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EarlyReads {
+    /// Read them now, then report with [`SharedReads::early_reads_ended`].
+    pub read: Vec<String>,
+    /// Another runtime of the process is reading them for the same
+    /// heartbeat: wait for that read to end, then plan again.
+    pub pending: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -1251,8 +1274,9 @@ struct Rounds<H> {
     first: Option<u64>,
     /// [`ReaderFault::EndsWithFirst`] fired.
     ended: bool,
-    /// Each node read early, with the `written_at` it was read early for.
-    early: std::collections::HashMap<String, u64>,
+    /// Each node read early, with the `written_at` it was read early for,
+    /// and whether that read is under way or landed.
+    early: std::collections::HashMap<String, (u64, Early)>,
 }
 
 #[derive(Debug)]
@@ -1387,17 +1411,64 @@ impl<H: Clone> SharedReads<H> {
     }
 
     /// Of the nodes a runtime would read early (each with the `written_at`
-    /// of the heartbeat its trust ends with, [`early_reads`]), those no
-    /// runtime of the process has read early for that heartbeat yet, noted
-    /// as read now: one early read per heartbeat for the process, applied
-    /// to every runtime as it lands.
-    pub fn read_early(&self, due: impl IntoIterator<Item = (String, u64)>) -> Vec<String> {
+    /// of the heartbeat its trust ends with, [`early_reads`]): those no
+    /// runtime of the process has read early for that heartbeat yet, to
+    /// read now (noted as under way), and those another runtime is reading
+    /// for it now, to wait for. One early read that lands per heartbeat
+    /// for the process, applied to every runtime as it lands; one that
+    /// failed is no read ([`Self::early_reads_ended`]).
+    pub fn read_early(&self, due: impl IntoIterator<Item = (String, u64)>) -> EarlyReads {
         let mut r = self.lock();
-        due.into_iter()
-            .filter_map(|(id, written_at)| {
-                (r.early.insert(id.clone(), written_at) != Some(written_at)).then_some(id)
-            })
-            .collect()
+        let mut out = EarlyReads::default();
+        for (id, written_at) in due {
+            match r.early.get(&id) {
+                Some((w, Early::InFlight)) if *w == written_at => out.pending.push(id),
+                Some((w, Early::Landed)) if *w == written_at => {}
+                _ => {
+                    r.early.insert(id.clone(), (written_at, Early::InFlight));
+                    out.read.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// The early reads of `read` ([`Self::read_early`]) ended: those in
+    /// `failed` (failed or timed out) may be read early again, by any
+    /// runtime; the others landed.
+    pub fn early_reads_ended(&self, read: &[String], failed: &[String]) {
+        let mut r = self.lock();
+        for id in read {
+            let Some((_, state)) = r.early.get_mut(id) else {
+                continue;
+            };
+            if *state != Early::InFlight {
+                continue;
+            }
+            if failed.contains(id) {
+                r.early.remove(id);
+            } else {
+                *state = Early::Landed;
+            }
+        }
+    }
+
+    /// The shortest period of the runtimes joined, if any.
+    pub fn period_ms(&self) -> Option<u64> {
+        self.lock().joined.values().map(|j| j.period_ms).min()
+    }
+
+    /// Whether a runtime read every `period_ms` reads the nodes itself
+    /// this period: the process's rounds have been quiet (no round issued
+    /// or landed, and the runtime joined) for `quiet_ms` (`None`: no round
+    /// ever was), more than its period and a quarter, as when their task ended (a panic). Its view,
+    /// failovers and twin check are then no later than when it read
+    /// alone (ADR 0038, section 3).
+    pub fn rounds_stalled(&self, quiet_ms: Option<u64>, period_ms: u64) -> bool {
+        if self.fault == ReaderFault::NoFallback {
+            return false;
+        }
+        quiet_ms.is_none_or(|q| q > period_ms.saturating_add(period_ms / 4))
     }
 }
 
@@ -1510,6 +1581,7 @@ mod shared_reads_tests {
         };
         assert_eq!(r.ids, ["blog-1", "c", "d", "shop-1"]);
         assert_eq!(r.period_ms, 1_000);
+        assert_eq!(s.period_ms(), Some(1_000));
         assert_eq!(r.runtimes, ["shop", "blog"]);
         // The first runtime leaves: the reads go on for the other.
         s.leave(shop);
@@ -1538,19 +1610,55 @@ mod shared_reads_tests {
     }
 
     /// One early read per heartbeat for the process: a second runtime due
-    /// to read the same node early for the same heartbeat does not, and a
-    /// newer heartbeat may be read early again.
+    /// to read the same node early for the same heartbeat waits for the
+    /// first one's read while it is under way, and does not read once it
+    /// landed; a newer heartbeat may be read early again.
     #[test]
     fn a_node_is_read_early_once_a_heartbeat_for_the_process() {
         let s: SharedReads<&'static str> = SharedReads::new();
         s.join("shop-1", 1_000, "shop");
         let due = |w: u64| [("c".to_owned(), w), ("d".to_owned(), 7)];
-        assert_eq!(s.read_early(due(5)), ["c", "d"]);
-        assert!(s.read_early(due(5)).is_empty());
-        assert_eq!(s.read_early(due(6)), ["c"]);
+        let reads = |read: &[&str], pending: &[&str]| EarlyReads {
+            read: read.iter().map(|id| (*id).to_owned()).collect(),
+            pending: pending.iter().map(|id| (*id).to_owned()).collect(),
+        };
+        assert_eq!(s.read_early(due(5)), reads(&["c", "d"], &[]));
+        assert_eq!(s.read_early(due(5)), reads(&[], &["c", "d"]));
+        s.early_reads_ended(&["c".to_owned(), "d".to_owned()], &[]);
+        assert_eq!(s.read_early(due(5)), reads(&[], &[]));
+        assert_eq!(s.read_early(due(6)), reads(&["c"], &[]));
         // A node no longer read by the rounds is forgotten.
         let _ = s.round(["c".to_owned()], |_| true);
-        assert_eq!(s.read_early(due(6)), ["d"]);
+        assert_eq!(s.read_early(due(6)), reads(&["d"], &["c"]));
+    }
+
+    /// An early read that failed or timed out was no read: another
+    /// runtime due to read that node early for the same heartbeat reads it
+    /// (the trust in a live peer must not lapse until the next round).
+    #[test]
+    fn an_early_read_that_failed_is_read_by_another_runtime() {
+        let s: SharedReads<&'static str> = SharedReads::new();
+        s.join("shop-1", 1_000, "shop");
+        let due = || [("c".to_owned(), 5)];
+        assert_eq!(s.read_early(due()).read, ["c"]);
+        assert_eq!(s.read_early(due()).pending, ["c"]);
+        s.early_reads_ended(&["c".to_owned()], &["c".to_owned()]);
+        assert_eq!(s.read_early(due()).read, ["c"]);
+    }
+
+    /// A runtime reads the nodes itself when the process's rounds have
+    /// been quiet (no round issued or landed) for more than its period and
+    /// a quarter, as when the task of the rounds ended; the broken variant
+    /// never does.
+    #[test]
+    fn a_runtime_reads_itself_once_the_rounds_are_quiet_past_its_period() {
+        let s: SharedReads<&'static str> = SharedReads::new();
+        assert!(!s.rounds_stalled(Some(1_000), 1_000));
+        assert!(!s.rounds_stalled(Some(1_250), 1_000));
+        assert!(s.rounds_stalled(Some(1_251), 1_000));
+        assert!(s.rounds_stalled(None, 1_000));
+        let broken: SharedReads<&'static str> = SharedReads::with_fault(ReaderFault::NoFallback);
+        assert!(!broken.rounds_stalled(Some(60_000), 1_000));
     }
 }
 
