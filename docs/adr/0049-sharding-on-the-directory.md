@@ -1456,18 +1456,36 @@ keeper put back alone after a later change is always caught, as
 `ungranted` or as `rewound` once that change's source recorded its
 end.
 
-This is not `check`. A keeper put back by a restore, when no shard it
-reads saw a later `op`, can have a next number below a shard that still
-serves, and will not see that shard. A keeper put back to a moment when
+This is not `check`, and some states it cannot see at all:
+
+- **A grant no source drives.** The keeper reads no shard while it holds
+  a grant (A6). A keeper put back with a grant, or a source put back to
+  before the `start` of the change the keeper granted, leaves a grant
+  that nothing ends: the policy answers `waiting`. Once the grant has
+  been held longer than the source's `give_up_after` and 15 minutes
+  more, it stops (`check`, line `grant`).
+- **A target put back behind a source past its commit.** The source
+  has cleaned its rows and goes on finishing; the target, put back to
+  before the change or into its copy, serves none of the range.
+  `check`'s analysis reads only a change in flight, so the map reads
+  clean. The policy waits under the grant and changes nothing. The
+  writes of that range are gone, which is why the hold comes before any
+  restore.
+- **A keeper put back** when no shard it reads saw a later `op` can have
+  a next number below a shard that still serves, and will not see that
+  shard.
+
+Beyond those: A keeper put back to a moment when
 the policy was `on`, after an operator turned it off, runs it again if
 no change was granted since. A rewound keeper's `plan` can also name as
 target a retired or never-read shard number and issue an `op` again;
 the target's first page refuses an `op` it has seen and the keeper's
 `holds` refuses a map that does not hold the change, so such a change
 never commits, and the policy stops `not committed`, after up to
-`give_up_after`. **After a restore that touched a
-map, hold it and run `check`, as section 9 says; the hold stops the
-policy.** The policy's own check exists so that a map that already
+`give_up_after`. **With a policy on, hold the map before any restore
+that touches it, `actor restore` of one shard included, then run
+`check`, as section 9 says. The hold stops the policy.** The rule rests
+on the hold, never on the policy's own check. The policy's own check exists so that a map that already
 disagrees with itself is never changed further by a decision nobody
 took.
 
@@ -1654,25 +1672,66 @@ from A1 to A10, it is here.
   taking that number: the keeper never numbers a shard at or past
   `max_numbers`, so a reading never asks more. A merge takes no number
   and goes on.
+- **A decision's mark.** `start` carries, after the reopen limit, a
+  mark of the reading's decision; the source sends it back after
+  `begin`'s ask, and the keeper grants a marked `begin` only while the
+  policy is `on` and that decision, from that source, is the one
+  pending. A `start` that outlived its reading (the next reading found
+  no change row and decided again, or the policy stopped or was turned
+  off) is refused at `begin`, and its source drops it. Just before
+  `start`, the keeper reads its grant again: one granted to an operator
+  during the reading drops the decision.
+- **More stops.** A grant held past `give_up_after` and 15 minutes
+  (`check`, line `grant`, A5); a shard that answers `middle` with 404 or
+  501 counts toward `refused`, and `Admin::auto` asks the first shard's
+  `middle` before it sets a policy. `init` of a keeper wakes a policy
+  left on (A3).
 - **The model** (`shard/model_auto.rs`) runs the policy with an interval
   shorter than a step, under kills, lost, late and duplicated calls, and
-  sets it again after each stop, as an operator would. It asserts that a
-  reading fell in every step of a change, on the source and on the
-  target; that a reading under a grant decides nothing; and that the
-  keeper's next number never passes `max_numbers`. It also puts each of
-  the source, the target, the keeper and the directory back to every
-  earlier point of an automatic split, with no hold and with a further
-  split due. It then runs every alarm until the policy stops, starts a
-  change, or 400 events. In that sweep no reading starts a change while
-  `check` would report the map unclean; the changes it does start are
-  listed, each from a clean map. A keeper put back alone, which `check`
-  finds clean, is stopped by `beyond` (a shard numbered past its
-  `next_shard`) or `rewound`. The model is synchronous: A6's crossing of
-  a reading and an operator's call is argued there, not run.
+  sets it again after each stop, as an operator would. It asserts:
+  - a reading in every step of a change, on either side (not
+    `cancelling`, which only an operator or the reopen limit reaches);
+  - a real reading while a source is `asked`, and while it is
+    `finishing` after the keeper's end, each deciding nothing;
+  - no shard read under a grant;
+  - no decision granted twice;
+  - the keeper's next number never past `max_numbers`.
+
+  Directed tests run each stop: `reopened` (the change reopened to its
+  limit, `cancelling`, every key settled), `not committed` after an
+  operator's `cancel` and after a repair's `abandon`, `refused`,
+  `rewound`, `one key`, `held`; and a `start` refused at `begin` after
+  `auto_off` and after the policy was set again.
+- **The restore sweep** takes two histories, an automatic split, and an
+  automatic split then a merge back. At four points of each, in flight
+  and at the end, it puts each of the source, the target, the keeper and
+  the directory back alone to every earlier frame, with no hold and a
+  further change due, then runs every alarm. It asserts:
+  - no reading starts a change while `check` reports the map unclean;
+  - on a map clean at the restore, one server per point after every
+    event, and once the policy is off and every change run out, every
+    key served by the shard the map names, with no row outside a range;
+  - every unclean case where the policy neither stops nor starts is a
+    grant no source drives, stopped later by the `grant` line;
+  - a map clean at the restore is stopped only by `beyond`, `rewound`,
+    `ungranted` (a source put back to before its `begin`, which the
+    keeper answers from its record with an op it ended), or a restored
+    automatic change that ends uncommitted.
+
+  The cases where a target was put back behind a committed source are
+  listed as `check`'s blind spot (A5): they never settle, and the
+  policy changes nothing there.
+- The model is synchronous: A6's crossing of a reading and an operator's
+  call is argued there, not run. Not built yet: a two-round model case
+  for #686 item 2.
 - **#686.** Items 2 (`ForgetAside` only when the map names the source
   for none of the range), 3 (a merge's `holds` compares the target) and
   4 (the `aside` call of A8) are built. Item 1, an older source round
   replacing a target's newer sealed copy, is not: it needs the round on
   `page` and `progress` and the target's refusal of an older one, with
-  model cases of its own.
+  model cases of its own, from in-flight restore bases. It is a gate
+  for the 0.17 tag. Until then the policy stays off by default, and the
+  hold comes before any restore. `clear_aside`'s `drop` also needs a
+  clean `check` and the shard the map names serving every part of the
+  range; `reopen` is refused when another shard serves any of it.
 - **Not built yet**: A9's node tests and cell M7.

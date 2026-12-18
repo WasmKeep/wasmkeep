@@ -66,6 +66,7 @@ fn automatic_changes_at_every_step_under_faults() {
     let mut stops = BTreeMap::<String, u64>::new();
     let mut steps = BTreeSet::<&'static str>::new();
     let mut busy_reads = 0u64;
+    let (mut read_asked, mut read_finishing) = (false, false);
     for seed in 0..seeds {
         let mut r = Run::new(20_000 + seed, small());
         r.w.set_auto(small_policy());
@@ -87,22 +88,58 @@ fn automatic_changes_at_every_step_under_faults() {
         let mut entries = r.w.map().entries.len();
         for _ in 0..3_000 {
             let keeper_next = r.w.next_alarm().is_some_and(|(_, n)| n == KEEPER);
-            let busy = keeper_next && r.w.keeper_busy();
+            let busy = r.w.keeper_busy();
+            let mut source_step = None;
             if keeper_next {
                 for n in 0..SHARDS {
                     if let Some(c) = r.w.change_row(&shard(n)) {
                         steps.insert(c.step.as_str());
+                        if c.side == change::Side::Source {
+                            source_step = Some(c.step);
+                        }
                     }
                 }
             }
             let before = r.w.auto().last_at;
+            let inspects = r.w.calls.borrow().get("inspect").copied().unwrap_or(0);
+            // A late call is one an earlier reading made, before the grant.
+            let no_late = r.w.late.borrow().is_empty();
             r.go(1, 3);
             let after = r.w.auto();
-            // The keeper read under a grant: it decided nothing.
-            if busy && after.last_at == before && r.w.keeper_busy() && after.found == "waiting" {
+            // Under a grant the keeper reads no shard (A6).
+            if busy && no_late {
+                assert_eq!(
+                    r.w.calls.borrow().get("inspect").copied().unwrap_or(0),
+                    inspects,
+                    "seed {seed}: a shard read under a grant"
+                );
+            }
+            // The keeper's alarm under a grant: it decided nothing.
+            if keeper_next
+                && busy
+                && after.last_at == before
+                && r.w.keeper_busy()
+                && after.found == "waiting"
+            {
                 busy_reads += 1;
             }
-            if busy && after.last_at != before {
+            // A real reading (no grant) while a source is asked, or
+            // finishing after the keeper's end: it waits on the change row.
+            if keeper_next && !busy && after.last_at > before {
+                match source_step {
+                    Some(change::Step::Asked) => read_asked = true,
+                    Some(change::Step::Finishing) => read_finishing = true,
+                    _ => {}
+                }
+                if source_step.is_some() && stopped(&after).is_none() {
+                    assert!(
+                        after.found == "waiting" || after.found.starts_with("missed"),
+                        "seed {seed}: decided {} with a change row",
+                        after.found
+                    );
+                }
+            }
+            if busy && after.last_at > before {
                 assert_eq!(
                     after.found, "waiting",
                     "seed {seed}: a reading under a grant decided"
@@ -153,6 +190,9 @@ fn automatic_changes_at_every_step_under_faults() {
         "automatic: {splits} splits, {merges} merges, stops {stops:?}, steps {steps:?}, {busy_reads} reads under a grant"
     );
     assert!(splits >= seeds, "{splits} splits in {seeds} seeds");
+    assert!(busy_reads > 0, "the keeper never read under a grant");
+    assert!(read_asked, "no reading while a source was asked");
+    assert!(read_finishing, "no reading while a source was finishing");
     assert!(merges >= seeds / 2, "{merges} merges in {seeds} seeds");
     // A reading fell in every step of a change, on either side. Not
     // `cancelling`: only an operator's `cancel` or the reopen limit cancels
@@ -394,123 +434,275 @@ fn a_policy_on_without_an_alarm_is_woken_by_any_keeper_event() {
     assert!(r.w.actors[KEEPER].borrow().alarm.is_some());
 }
 
-/// A5's promise, over restores: frames of one automatic split, then each of
-/// the source, the target, the keeper and the directory put back alone to
-/// each earlier frame, with no hold, the policy raised so that another
-/// split is due (`max_shards` the model's), and the world run on, every
-/// alarm, until the policy stops, a reading starts a change, or 400
-/// events. A reading that starts a change while `check` (with the whole
-/// inventory) reports the map unclean is a case A5 cannot see: none here.
-/// Every change the policy starts after a restore is listed, and each
-/// starts from a map `check` finds clean.
+/// A5's promise, over restores (M3). Two histories, each a sequence of
+/// frames: one automatic split; an automatic split then an automatic merge
+/// back. Bases are points of each history, in flight and at its end; each
+/// of the source, the target, the keeper and the directory is put back
+/// alone to every earlier frame of that base, with no hold, the policy
+/// raised so that a further change is due. The world then runs every alarm
+/// until the policy stops, starts a change, or 400 events.
+///
+/// - No reading starts a change while `check` (the whole inventory)
+///   reports the map unclean.
+/// - A map clean at the restore keeps one server per point after every
+///   event; with the policy then off and every change run out, it settles:
+///   each key served by the shard the map names, no row outside a range.
+/// - A map left unclean where the policy neither stops nor starts is
+///   exactly one whose keeper holds a grant no source drives (the keeper
+///   put back with it, or its source put back before it): the policy reads
+///   no shard under a grant, so this is A5's case it cannot see. Past the
+///   give-up and its margin, it stops on it (`check`, line `grant`).
+/// - A keeper put back between the two changes is stopped by `rewound`.
 #[test]
 fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
-    let (f, _) = auto_frames(34);
-    let end = f.len() - 1;
-    let actors = [
-        shard(0),
-        shard(1),
-        KEEPER.to_owned(),
-        "directory".to_owned(),
-    ];
-    let mut outcomes: BTreeMap<String, u64> = BTreeMap::new();
-    let mut unseen: Vec<String> = Vec::new();
-    let mut starts: Vec<String> = Vec::new();
-    for who in &actors {
-        for t in 0..end {
-            let w = restored(34, &f[end], &[(who.as_str(), &f[t])]);
-            auto::replace_policy(
-                &mut w.ctx(KEEPER, true),
-                Policy {
-                    split_above: 200,
-                    merge_below: 0,
-                    max_shards: SHARDS,
-                    max_numbers: SHARDS,
-                    ..small_policy()
-                },
-            )
-            .unwrap();
-            let unclean_at_restore = w.report(Some(SHARDS - 1)).lines.iter().any(|l| l.blocks());
-            w.actors[KEEPER].borrow_mut().alarm = Some(w.now.get());
-            let mut what = String::from("no change");
-            for _ in 0..400 {
-                let Some((at, name)) = w.next_alarm() else {
-                    break;
-                };
-                let blocking: Vec<String> = if name == KEEPER {
-                    w.report(Some(SHARDS - 1))
-                        .lines
-                        .iter()
-                        .filter(|l| l.blocks())
-                        .map(|l| format!("{l:?}"))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let before = w.auto().last_at;
-                w.now.set(w.now.get().max(at));
-                w.fire(&name);
-                if name != KEEPER {
-                    continue;
-                }
-                let st = w.auto();
-                if let AutoState::Stopped { reason, line, .. } = &st.state {
-                    what = format!(
-                        "stopped {reason} {}",
-                        line.split(' ').next().unwrap_or_default()
-                    );
-                    break;
-                }
-                if st.last_at != before
-                    && (st.found.starts_with("split") || st.found.starts_with("merge"))
-                {
-                    what = "started".into();
-                    let case = format!("{who} put back to frame {t}: {}", st.found);
-                    if blocking.is_empty() {
-                        starts.push(case);
-                    } else {
-                        unseen.push(format!("{case}, while {blocking:?}"));
-                    }
-                    break;
+    let mut total: BTreeMap<String, u64> = BTreeMap::new();
+    let mut starts = 0;
+    for (name, history) in [
+        ("split", auto_frames(34, false)),
+        ("split and merge", auto_frames(34, true)),
+    ] {
+        let (f, c) = history;
+        let end = f.len() - 1;
+        let bases: BTreeSet<usize> = [end / 4, end / 2, 3 * end / 4, end].into_iter().collect();
+        for &base in &bases {
+            for who in [
+                shard(0),
+                shard(1),
+                KEEPER.to_owned(),
+                "directory".to_owned(),
+            ] {
+                for t in 0..base {
+                    let case = format!("{name}, base {base}, {who} put back to frame {t}");
+                    let (what, started) = restore_case(&f[base], &c, &who, &f[t], &case);
+                    starts += usize::from(started);
+                    *total.entry(what).or_default() += 1;
                 }
             }
-            *outcomes
-                .entry(format!(
-                    "{} {what}",
-                    if unclean_at_restore {
-                        "unclean"
-                    } else {
-                        "clean"
-                    }
-                ))
-                .or_default() += 1;
         }
     }
-    eprintln!("restores: {outcomes:?}");
-    eprintln!("started from a clean map: {starts:#?}");
-    // A source, a target and the directory put back are seen by `check`; a
-    // keeper put back alone is stopped by `beyond` or `rewound`.
-    assert!(unseen.is_empty(), "{unseen:#?}");
-    // The split is live: the sweep is not answered by `at max`.
-    assert!(!starts.is_empty(), "{outcomes:?}");
-    assert!(
-        outcomes.keys().any(|k| k.starts_with("unclean stopped")),
-        "{outcomes:?}"
-    );
-    // A map `check` finds clean is stopped only by a keeper put back: a
-    // shard numbered past its `next_shard` (`beyond`, with the keeper's own
-    // highest) or an op past its `next_op` (`rewound`).
-    for k in outcomes.keys().filter(|k| k.starts_with("clean stopped")) {
+    eprintln!("restores ({starts} started from a clean map): {total:#?}");
+    assert!(starts > 0, "no change started: {total:?}");
+    assert!(total.keys().any(|k| k.contains("rewound")), "{total:?}");
+    assert!(total.keys().any(|k| k.contains("line grant")), "{total:?}");
+    for (k, n) in &total {
+        if k.contains("check blind") {
+            eprintln!("check's blind spot, {n} cases: {k}");
+        }
+    }
+    for k in total.keys() {
+        // A map `check` finds clean at the restore is stopped by:
+        // - a keeper put back: a shard numbered past its `next_shard`
+        //   (`beyond`) or an op past its `next_op` (`rewound`);
+        // - a source put back to before its `begin`: the keeper answers it
+        //   from its record, an op it ended long ago (`ungranted`);
+        // - a restored automatic change that then ends uncommitted.
+        if k.starts_with("clean stopped") {
+            assert!(
+                [
+                    "check beyond",
+                    "check rewound",
+                    "check ungranted",
+                    "not committed op"
+                ]
+                .iter()
+                .any(|e| k.ends_with(e)),
+                "{total:?}"
+            );
+        }
+    }
+}
+
+/// One restore: returns its outcome, and whether the policy started a
+/// change (from a clean map: anything else panics).
+fn restore_case(last: &Frame, c: &Clients, who: &str, back: &Frame, case: &str) -> (String, bool) {
+    let w = restored(34, last, &[(who, back)]);
+    auto::replace_policy(
+        &mut w.ctx(KEEPER, true),
+        Policy {
+            split_above: 200,
+            merge_below: 0,
+            max_shards: SHARDS,
+            max_numbers: SHARDS,
+            ..small_policy()
+        },
+    )
+    .unwrap();
+    let blocking = |w: &World| -> Vec<String> {
+        w.report(Some(SHARDS - 1))
+            .lines
+            .iter()
+            .filter(|l| l.blocks())
+            .map(|l| format!("{l:?}"))
+            .collect()
+    };
+    let clean = blocking(&w).is_empty();
+    let busy = w.keeper_busy();
+    w.actors[KEEPER].borrow_mut().alarm = Some(w.now.get());
+    let mut what = String::from("no change");
+    let mut started = false;
+    for _ in 0..400 {
+        let Some((at, name)) = w.next_alarm() else {
+            break;
+        };
+        let lines = if name == KEEPER {
+            blocking(&w)
+        } else {
+            Vec::new()
+        };
+        let before = w.auto().last_at;
+        w.now.set(w.now.get().max(at));
+        w.fire(&name);
+        if clean {
+            one_server(&w, c, case);
+        }
+        if name != KEEPER {
+            continue;
+        }
+        let st = w.auto();
+        if let AutoState::Stopped { reason, line, .. } = &st.state {
+            what = format!(
+                "stopped {reason} {}",
+                line.split(' ').next().unwrap_or_default()
+            );
+            break;
+        }
+        if st.last_at != before && (st.found.starts_with("split") || st.found.starts_with("merge"))
+        {
+            assert!(lines.is_empty(), "{case}: {} while {lines:?}", st.found);
+            what = "started".into();
+            started = true;
+            break;
+        }
+    }
+    if what == "no change" && !clean {
+        // Neither stopped nor started over an unclean map: the keeper holds a
+        // grant that no source drives (the keeper put back with it, or its
+        // source put back before it), and reads no shard under a grant.
         assert!(
-            k == "clean stopped check beyond" || k == "clean stopped check rewound",
-            "{outcomes:?}"
+            busy && w.keeper_busy(),
+            "{case}: unclean, the policy {:?}",
+            w.auto()
+        );
+        assert_eq!(w.auto().found, "waiting", "{case}");
+        // Past the give-up and its margin, it stops on the grant.
+        w.now
+            .set(w.now.get() + small().give_up_after_ms + auto::GRANT_MARGIN_MS + 1);
+        w.read_now();
+        let st = w.auto();
+        assert!(
+            matches!(&st.state, AutoState::Stopped { reason, line, .. } if reason == "check" && line.starts_with("grant")),
+            "{case}: {st:?}"
+        );
+        what = "stopped check, line grant".into();
+    }
+    if clean {
+        // The policy off, every change run out: one server throughout, and
+        // the map settles.
+        let off = w.deliver(DRIVER, KEEPER, "auto", &auto::encode_auto(None));
+        assert_eq!(off.map(|a| a.0), Ok(200), "{case}");
+        let mut n = 0;
+        while !w.quiescent() && n < 5_000 {
+            let Some((at, name)) = w.next_alarm() else {
+                break;
+            };
+            w.now.set(w.now.get().max(at));
+            w.fire(&name);
+            one_server(&w, c, case);
+            n += 1;
+        }
+        if w.quiescent() {
+            settled_after_restore(&w, c, case);
+        } else {
+            // `check`'s blind spot, not the policy's (the policy waits under
+            // the grant): a target put back behind a source past its commit
+            // (to before the change, or into its copy). The source's rows are
+            // cleaned, the target serves none of the range, and `check`
+            // reports only the change in flight.
+            let serves_none = |t: &str, p: u64| {
+                !node::ranges_in(&mut w.ctx(t, true))
+                    .unwrap()
+                    .0
+                    .iter()
+                    .any(|r| r.state == State::Serving && r.lo <= p && r.hi.is_none_or(|h| p < h))
+            };
+            let behind = (0..SHARDS).any(|s| {
+                w.change_row(&shard(s)).is_some_and(|row| {
+                    row.side == change::Side::Source
+                        && matches!(
+                            row.step,
+                            change::Step::Committed
+                                | change::Step::Cleaning
+                                | change::Step::Finishing
+                        )
+                        && row.peer.as_deref() == Some(who)
+                        && serves_none(who, row.lo)
+                })
+            });
+            assert!(
+                behind,
+                "{case}: not quiescent: {:?} {:?} keeper busy {}, report {:?}",
+                w.change_row(&shard(0)),
+                w.change_row(&shard(1)),
+                w.keeper_busy(),
+                w.report(Some(SHARDS - 1)).lines
+            );
+            what = format!("{what}; check blind: target behind a committed source");
+        }
+    }
+    let clean = if clean { "clean" } else { "unclean" };
+    (format!("{clean} {what}"), started)
+}
+
+/// After a restore and a run to the end: every client key served by
+/// exactly one shard, the one the map names; no row outside a shard's
+/// ranges, no `delta` left. (Not the values: a restore takes writes back.)
+fn settled_after_restore(w: &World, c: &Clients, case: &str) {
+    let map = w.map();
+    for key in &c.keys {
+        let served: Vec<u64> = (0..SHARDS)
+            .filter(|n| {
+                let r = mapped::key_request(&mut w.ctx(&shard(*n), true), key, KeyOp::Get).unwrap();
+                parse_refusal(r.0, &r.1).is_none()
+            })
+            .collect();
+        assert_eq!(served.len(), 1, "{key:?} served by {served:?} ({case})");
+        assert_eq!(
+            map.lookup(directory::point(key)).unwrap().target,
+            shard(served[0]),
+            "the map and the shards disagree on {key:?} ({case})"
+        );
+    }
+    for n in 0..SHARDS {
+        let mut ctx = w.ctx(&shard(n), true);
+        let (_, body) = mapped::list_request(&mut ctx, b"", None, 10_000).unwrap();
+        let (r, _) = crate::kv::decode_listing(&body).unwrap();
+        let (filter, params) = crate::kv::shard::in_ranges(&r, 1);
+        let outside = ctx
+            .query(
+                &format!("SELECT count(*) FROM wasmkeep_shard_kv WHERE NOT {filter}"),
+                &params,
+            )
+            .unwrap();
+        assert_eq!(
+            node::int(outside[0].first()),
+            Some(0),
+            "shard {n}: rows outside ({case})"
+        );
+        let delta = ctx
+            .query("SELECT count(*) FROM wasmkeep_shard_delta", &[])
+            .unwrap();
+        assert_eq!(
+            node::int(delta[0].first()),
+            Some(0),
+            "shard {n}: delta left ({case})"
         );
     }
 }
 
 /// Frames of one automatic split (max_shards 2), no faults: the world
-/// after every event from the policy's first reading to the split's end.
-fn auto_frames(seed: u64) -> (Vec<Frame>, Clients) {
+/// after every event from the policy's first reading to the split's end;
+/// with `back`, then an automatic merge back to one shard.
+fn auto_frames(seed: u64, back: bool) -> (Vec<Frame>, Clients) {
     let mut r = Run::new(seed, small());
     r.w.set_auto(Policy {
         split_above: 200,
@@ -519,16 +711,33 @@ fn auto_frames(seed: u64) -> (Vec<Frame>, Clients) {
         ..small_policy()
     });
     let mut out = vec![r.w.frame()];
-    let mut started = false;
-    for _ in 0..5_000 {
-        let done = r.go(1, 1);
-        out.push(r.w.frame());
-        started |= r.w.any_change_row();
-        if started && done && r.w.quiescent() && r.w.map().entries.len() == 2 {
-            break;
+    let run_until = |r: &mut Run, out: &mut Vec<Frame>, entries: usize| {
+        let mut started = false;
+        for _ in 0..5_000 {
+            let done = r.go(1, 1);
+            out.push(r.w.frame());
+            started |= r.w.any_change_row();
+            if started && done && r.w.quiescent() && r.w.map().entries.len() == entries {
+                return;
+            }
         }
+        panic!("not {entries} entries: {:?}", r.w.auto());
+    };
+    run_until(&mut r, &mut out, 2);
+    if back {
+        // Merged back: two shards together under `merge_below`.
+        auto::replace_policy(
+            &mut r.w.ctx(KEEPER, true),
+            Policy {
+                split_above: 1 << 20,
+                merge_below: 1 << 19,
+                max_shards: 2,
+                ..small_policy()
+            },
+        )
+        .unwrap();
+        run_until(&mut r, &mut out, 1);
     }
-    assert_eq!(r.w.map().entries.len(), 2, "{:?}", r.w.auto());
     (out, r.c)
 }
 

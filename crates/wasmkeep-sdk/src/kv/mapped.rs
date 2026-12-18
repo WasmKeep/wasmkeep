@@ -584,7 +584,7 @@ pub mod mapped {
         ) {
             // A missed reading is recorded by the policy and answers `Ok`:
             // the next one is at its interval, not in 250 ms.
-            let next = node::keeper_alarm_with(env, dir).map_err(store_error)?;
+            let next = node::keeper_alarm_with(env, dir, config).map_err(store_error)?;
             env.set_alarm(next);
             return Ok(());
         }

@@ -29,6 +29,9 @@ pub const MIN_SPLIT_ABOVE: u64 = 1 << 20;
 pub const MISSED_LIMIT: u64 = 3;
 /// How many `start`s in a row a shard may refuse before the policy stops.
 pub const REFUSED_LIMIT: u64 = 3;
+/// How long past the source's give-up a grant may stay held before the
+/// policy stops on it (`check`, line `grant`).
+pub const GRANT_MARGIN_MS: u64 = 15 * 60_000;
 
 /// The policy (A2). `min_shards` and `max_numbers` are resolved by the
 /// keeper when it records the policy: 0 asks for the default (the map's
@@ -894,7 +897,11 @@ fn finding(names: &Names, r: &Reading, keeper: &KeeperStatus, next_op: u64) -> O
 }
 /// The keeper's alarm with a policy (A3): one reading, and at most one
 /// `start`, as its last call. Returns when it wants the alarm next.
-pub(crate) fn alarm<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<Option<u64>, Error> {
+pub(crate) fn alarm<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    config: &super::node::Config,
+) -> Result<Option<u64>, Error> {
     let mut row = load(env)?;
     if row.state != "on" {
         return Ok(None);
@@ -921,8 +928,27 @@ pub(crate) fn alarm<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<Option<u
     let Some(k) = super::keeper::numbers(env)? else {
         return Ok(Some(next));
     };
-    // 2. A grant held: no shard is read (A6); the counts start again.
+    // 2. A grant held: no shard is read (A6); the counts start again. A
+    // grant held past the source's give-up and a margin is one no source
+    // drives (a keeper put back with a grant, a source lost): the policy
+    // cannot see why, and stops rather than wait forever.
     if k.current.is_some() {
+        if config.give_up_after_ms > 0
+            && let Some(g) = super::keeper::status_of(env)?.current
+            && now
+                > g.begun
+                    .saturating_add(config.give_up_after_ms)
+                    .saturating_add(GRANT_MARGIN_MS)
+        {
+            stop(
+                &mut row,
+                "check",
+                &format!("grant op {} held since {}", g.op, g.begun),
+                now,
+            );
+            save(env, &row)?;
+            return Ok(None);
+        }
         row.counts.clear();
         row.found = "waiting".into();
         save(env, &row)?;
@@ -1038,11 +1064,25 @@ pub(crate) fn alarm<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<Option<u
             return Ok(None);
         }
         Decision::Split { shard, lo, hi } => {
-            let mut w = Writer::default();
-            w.u64(*lo);
-            put_hi(&mut w, *hi);
-            let at = match env.call(shard, "middle", w.finish()) {
+            let at = match env.call(shard, "middle", encode_middle(*lo, *hi)) {
                 Ok((200, body)) => decode_middle(&body),
+                // A shard without the route (an SDK before 0.17) or a store
+                // that names no middle: it will not change by itself.
+                Ok((s @ (404 | 501), b)) => {
+                    row.refused += 1;
+                    row.found = format!(
+                        "refused: middle: {s} {}",
+                        String::from_utf8_lossy(&b).trim()
+                    );
+                    if row.refused >= REFUSED_LIMIT {
+                        let line = row.found.clone();
+                        stop(&mut row, "refused", &line, now);
+                        save(env, &row)?;
+                        return Ok(None);
+                    }
+                    save(env, &row)?;
+                    return Ok(Some(next));
+                }
                 Ok((s, b)) => Err(format!("{s} {}", String::from_utf8_lossy(&b).trim())),
                 Err(e) => Err(e),
             };
@@ -1081,6 +1121,15 @@ pub(crate) fn alarm<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<Option<u
             },
         ),
     };
+    // A6: an operator's change may have been granted while the shards were
+    // read. Read again just before `start`: a grant there, and this
+    // decision is dropped (the source would refuse or the keeper answer
+    // `busy`, but nothing is sent).
+    if super::keeper::numbers(env)?.is_some_and(|k| k.current.is_some()) {
+        row.found = "waiting".into();
+        save(env, &row)?;
+        return Ok(Some(next));
+    }
     // 6. Recorded before it is sent; `start` is the last call. The mark
     // names this decision: the source sends it back with `begin`, and the
     // keeper grants only the decision still pending.
@@ -1146,6 +1195,13 @@ fn get_hi(r: &mut Reader<'_>, lo: u64) -> Option<Option<u64>> {
         (1, hi) if hi > lo => Some(Some(hi)),
         _ => None,
     }
+}
+/// `middle`'s request: the entry `[lo, hi)`.
+pub(crate) fn encode_middle(lo: u64, hi: Option<u64>) -> Vec<u8> {
+    let mut w = Writer::default();
+    w.u64(lo);
+    put_hi(&mut w, hi);
+    w.finish()
 }
 fn decode_middle(body: &[u8]) -> Result<Option<u64>, String> {
     let mut r = Reader::new(body);

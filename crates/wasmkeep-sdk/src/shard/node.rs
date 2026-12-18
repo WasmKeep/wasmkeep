@@ -420,6 +420,9 @@ pub fn init_with(env: &mut impl Env) -> Result<(), Error> {
         Role::Shard { number, .. } => Some(number),
         Role::Keeper { .. } => {
             super::keeper::init(env)?;
+            // A3's wake rule at `init` too: a policy left `on` across a
+            // rollback finds its alarm set at the first run after.
+            super::auto::wake(env)?;
             None
         }
     };
@@ -631,8 +634,12 @@ pub fn serve_keeper_with<E: Env, D: Dir>(
 }
 /// The keeper's alarm: its policy's reading and decision (ADR 0049,
 /// amendment of 2026-12-18). Returns when it wants the alarm next.
-pub fn keeper_alarm_with<E: Env, D: Dir>(env: &mut E, dir: &mut D) -> Result<Option<u64>, Error> {
-    super::auto::alarm(env, dir)
+pub fn keeper_alarm_with<E: Env, D: Dir>(
+    env: &mut E,
+    dir: &mut D,
+    config: &Config,
+) -> Result<Option<u64>, Error> {
+    super::auto::alarm(env, dir, config)
 }
 /// [`serve_keeper_with`] on the host.
 pub fn serve_keeper(caller: &str, op: &str, body: &[u8]) -> Option<(u16, Vec<u8>)> {
