@@ -646,6 +646,10 @@ fn restore_case(last: &Frame, c: &Clients, who: &str, back: &Frame, case: &str) 
                 w.keeper_busy(),
                 w.report(Some(SHARDS - 1)).lines
             );
+            eprintln!(
+                "check blind: {case}: report {:?}",
+                w.report(Some(SHARDS - 1)).lines
+            );
             what = format!("{what}; check blind: target behind a committed source");
         }
     }

@@ -1470,7 +1470,9 @@ This is not `check`, and some states it cannot see at all:
   `check`'s analysis reads only a change in flight, so the map reads
   clean. The policy waits under the grant and changes nothing. The
   writes of that range are gone, which is why the hold comes before any
-  restore.
+  restore. This is a hole in `check` itself, for an operator's change as
+  much as an automatic one, and a gate for the 0.17 tag
+  ([#786](https://github.com/WasmKeep/wasmkeep/issues/786)).
 - **A keeper put back** when no shard it reads saw a later `op` can have
   a next number below a shard that still serves, and will not see that
   shard.
@@ -1719,8 +1721,9 @@ from A1 to A10, it is here.
     automatic change that ends uncommitted.
 
   The cases where a target was put back behind a committed source are
-  listed as `check`'s blind spot (A5): they never settle, and the
-  policy changes nothing there.
+  listed as `check`'s blind spot (A5,
+  [#786](https://github.com/WasmKeep/wasmkeep/issues/786)): they never
+  settle, and the policy changes nothing there.
 - The model is synchronous: A6's crossing of a reading and an operator's
   call is argued there, not run. Not built yet: a two-round model case
   for #686 item 2.
