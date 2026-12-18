@@ -1337,6 +1337,18 @@ can lower their rates; membership schedules from the start of its period.
 This is a local request-count measurement, not a remote-bucket latency or
 billing measurement (client retries and pagination can add wire calls).
 
+**The lease remover's listings, on `f717859` (0.16).** Since 0.10 the
+lowest-id live node of each app also removes released node leases: one
+LIST of the keys of `nodes/` every ttl plus grace (15 s), with no body
+reads at rest. The same harness, counting by key family
+([raw counts](../bench/results/2026-12-18-f717859-idle-bucket-requests-loopback-3nodes-2min.csv)),
+saw in 120 s, nodes a / b / c, LISTs of `nodes/`: 12 / 4 / 4 with one app
+and 24 / 8 / 8 with two. Node a, the lowest id, makes the 4 scheduled
+listings of each app (every ten periods) plus 8 remover rounds per app;
+b and c make only the scheduled ones. The GET model held on every node.
+[The idle model](cluster.md#what-an-idle-cluster-asks-of-the-bucket) now
+counts it: +0.067 LIST/s on the remover, per app.
+
 ## The change feed at 100,000 actors
 
 **Measured on `14f7ea2` (0.6.0).**

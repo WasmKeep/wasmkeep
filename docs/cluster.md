@@ -324,13 +324,17 @@ expiry. Startup, retries, changed deploys and lease lapses are excluded.
 | App restoration marker (`restored`) | 1 GET every deploy check | 0.333 GET/s |
 | Secrets pointer (`secrets/current`, unless `--no-secrets`) | 1 GET every secrets check | 0.333 GET/s |
 | File usage (`state/<tenant>/<app>/blob-usage`) | 1 GET per minute on every node, even without files | 0.017 GET/s |
+| Released node lease removal, on the remover only (the lowest-id live node of each app) | 1 LIST of `nodes/` a round, every ttl plus grace (15 s), keys and dates only; no GET while no lease is old enough to judge | +0.067 LIST/s on that node, per app it removes for |
 | File sweep records (`blob-sweeps/`), on the collecting node only | 1 LIST per minute, even with no records | +0.017 LIST/s on that node |
 | Hourly file epoch cleanup and usage count, on the collecting node only | With no files: 4 GETs (two fresh reads each of `recreated` and `restored`), 2 LISTs and 1 PUT | +0.0011 GET/s, +0.0006 LIST/s, +0.0003 PUT/s on that node; code-derived, outside the short measurement |
 | Readiness and the node file | Readiness uses local state; the node file is read locally at start | 0 bucket GET/s |
 | Idle expiry, on one node, for an app whose classes expire | 2 LISTs (`owners/<class>/`, `alarms/`) every 10 minutes for a small app; at most 10 pages of `alarms/` and 10 pages of `owners/<class>/` per class per pass | 0.003 LIST/s on that node |
 
 **Between hourly passes: 3.350 GET/s, 0.333 PUT/s and 0.117 LIST/s
-per process, plus 0.017 LIST/s on the collecting node.**
+per process, plus 0.017 LIST/s on the collecting node and 0.067 LIST/s on
+the lease remover.** Both are the lowest-id node, so in a two-minute window
+that node lists `nodes/` 12 times (4 scheduled listings, 8 remover rounds)
+and the others 4 times.
 The earlier 2.333 GET/s model omitted `restoring`, `recreated` and
 `restored`: together 1 GET/s. The intent table also omitted the fourth
 LIST, for actor restores, and file maintenance. The deletion, restore and
@@ -346,7 +350,8 @@ heartbeat period. Thus at default periods the GET rate per process is
 **A × (N × A + 7) / 3 + A / 60**: heartbeats plus control, five deploy/safety reads,
 and secrets, plus the minute file-usage reads. For three processes and
 two apps this is **8.700 GET/s**, about a 2.6× increase, with 0.667 PUT/s
-and about 0.233 LIST/s, plus 0.017 LIST/s per app collected there. Hourly
+and about 0.233 LIST/s, plus 0.017 LIST/s per app collected there and
+0.067 LIST/s per app whose leases it removes. Hourly
 passes add the small collector-only costs above. This is the build that
 was measured: each app's runtime reads its peers itself, over a shared
 transport. A build whose process reads each body once a period for all
@@ -369,8 +374,9 @@ counts both and checks every GET key against this model.
 
 About 0.117 LIST/s per process, down from 1.43 (1.1 in 0.4.1, before the
 app's delete requests were listed too), so about 907,000 LISTs a month
-for the three processes, plus 43,200 on the collector and 1,440 hourly
-maintenance LISTs: about 952,000 in total instead of 11 million. What got
+for the three processes, plus 43,200 on the collector, 172,800 on the
+lease remover and 1,440 hourly maintenance LISTs: about 1.125 million in
+total instead of 11 million. What got
 slower: a drain, an undrain or a move requested by a CLI of 0.4.1 or
 before is read within a minute instead of 3 s (one from the 0.4.2 CLI
 still within 3 s); a node of 0.4.1 that starts is seen by 0.4.2 peers
