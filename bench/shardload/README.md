@@ -87,9 +87,10 @@ in Unix seconds:
 shard that answered and the map version under which that shard served the
 key (the shard's own, not the caller's snapshot), when the app sends them.
 The checker fails when two shards answered one key under one map version,
-or when a key was answered under a lower version after a higher one. The
-example does not send them yet: they need the SDK's map client to say
-which shard answered.
+or when a key was answered under a lower version after a higher one.
+`examples/sharded-kv` sends them on every `PUT` and `GET` of a key (from
+0.16.1: `MapClient::last_answered`); a shard before 0.16.1 names no map
+version, and then the answer has no `x-shard-map`.
 
 ## The poller
 

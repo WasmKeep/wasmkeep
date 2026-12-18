@@ -1,6 +1,6 @@
 //! Shared with the cluster fixture so the HTTP API exercises the same client.
 use http::{IncomingRequest, Method, ResponseOutparam};
-use wasmkeep_sdk::{directory::Keep, env, http, kv, shard::Admin};
+use wasmkeep_sdk::{directory::Keep, env, headers::Headers, http, kv, shard::Admin};
 
 fn param<'a>(path: &'a str, name: &str) -> Option<&'a str> {
     path.split_once('?')?
@@ -21,7 +21,20 @@ fn authorized(r: &IncomingRequest) -> bool {
                 && v.iter().zip(token.bytes()).fold(0, |a, (x, y)| a | (x ^ y)) == 0
         })
 }
-fn route(r: &IncomingRequest) -> Result<(u16, Vec<u8>), String> {
+/// `x-shard` (the shard that served the key) and `x-shard-map` (the map
+/// version of the range it served under, as the shard's own rows hold it;
+/// absent from a shard before 0.16.1), which shardload logs and
+/// bench/shardcheck.py checks: no two shards for one key under one map
+/// version.
+fn name_shard(client: &kv::MapClient, headers: &mut Headers) {
+    if let Some(answered) = client.last_answered() {
+        headers.set("x-shard", answered.shard);
+        if let Some(version) = answered.version {
+            headers.set("x-shard-map", version.to_string());
+        }
+    }
+}
+fn route(r: &IncomingRequest, headers: &mut Headers) -> Result<(u16, Vec<u8>), String> {
     let path = r.path_with_query().unwrap_or_default();
     let route = path.split('?').next().unwrap_or_default();
     // The shape `admin/setup` makes and the route assumes: `SHARDS` in the
@@ -32,11 +45,6 @@ fn route(r: &IncomingRequest) -> Result<(u16, Vec<u8>), String> {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|n| *n >= 1)
         .unwrap_or(1);
-    // TODO(#727): answer with `x-shard` (the shard that served the key) and
-    // `x-shard-map` (the map version it served under), which shardload logs
-    // and bench/shardcheck.py checks (no two shards for one key under one
-    // map version). The SDK's map client does not say which shard answered
-    // yet; the headers come with that accessor.
     let client = kv::Client::on_map("kv", "users")
         .route(kv::Route::Shape(shards))
         .retry_for(500);
@@ -51,12 +59,12 @@ fn route(r: &IncomingRequest) -> Result<(u16, Vec<u8>), String> {
                 .setup(shards)
                 .map(|v| (200, format!("{v}\n").into_bytes()))
                 .map_err(|e| e.to_string()),
-            // TODO(#727): `Admin::source()` once it is in the SDK: the keeper,
-            // the map and the source's change, without the size of every
-            // shard that `status()` reads (a `count` on each), which a poller
-            // at 200 ms cannot afford under load. The line stays the same.
+            // `Admin::source`: the keeper, the map and the source's change,
+            // without the size of every shard that `status()` reads (a
+            // `count` on each), which a poller at 200 ms cannot afford under
+            // load.
             (Method::Get, "/admin/status") => {
-                let s = admin.status().map_err(|e| e.to_string())?;
+                let s = admin.source().map_err(|e| e.to_string())?;
                 text(match s.keeper.current {
                     Some(g) => {
                         let change = s.source.and_then(|s| s.change);
@@ -168,13 +176,14 @@ fn route(r: &IncomingRequest) -> Result<(u16, Vec<u8>), String> {
             let Some(value) = http::read_body(r, 1 << 20) else {
                 return Ok((413, b"value over 1 MiB\n".to_vec()));
             };
-            text(format!(
-                "{}\n",
-                client.put(key, value).map_err(|e| e.to_string())?
-            ))
+            let version = client.put(key, value).map_err(|e| e.to_string())?;
+            name_shard(&client, headers);
+            text(format!("{version}\n"))
         }
         (Method::Get, Some(key)) if !key.is_empty() => {
-            Ok(match client.get(key).map_err(|e| e.to_string())? {
+            let entry = client.get(key).map_err(|e| e.to_string())?;
+            name_shard(&client, headers);
+            Ok(match entry {
                 Some(entry) => (200, entry.value),
                 None => (404, b"no such key\n".to_vec()),
             })
@@ -197,6 +206,11 @@ fn route(r: &IncomingRequest) -> Result<(u16, Vec<u8>), String> {
     }
 }
 pub fn handle(r: IncomingRequest, out: ResponseOutparam) {
-    let (status, body) = route(&r).unwrap_or_else(|e| (503, format!("retry: {e}\n").into_bytes()));
-    http::respond(out, status, "text/plain", &body);
+    let mut headers = Headers::new();
+    let (status, body) = route(&r, &mut headers).unwrap_or_else(|e| {
+        headers = Headers::new();
+        (503, format!("retry: {e}\n").into_bytes())
+    });
+    headers.set("content-type", "text/plain");
+    http::respond_headers(out, status, &headers, &body);
 }
