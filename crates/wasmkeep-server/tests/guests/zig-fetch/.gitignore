@@ -1,0 +1,3 @@
+zig_fetch.wasm
+gen/
+.zig-cache/
