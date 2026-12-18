@@ -16,7 +16,8 @@
   60 s, not every period. See "Note of 2026-11-14: fewer listings" at the
   end.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a reset (every delete) is uploaded only at the acknowledged head with nothing in flight; a batched actor flushes first.
-- Amended 2026-12-18, for 0.17: from the app's floor 0.17 a node reads
+- Amended 2026-12-18, for 0.17 ([ADR 0056](0056-storage-efficiency.md),
+  option 3): from the app's floor 0.17 a node reads
   the tombstone and the app's other keys when its change marker changed,
   and every minute, not every period. See "Amendment of 2026-12-18" at
   the end.
@@ -640,7 +641,7 @@ its record is that old, and takes no actor with an entry.
 
 ## Amendment of 2026-12-18: one change marker per app (0.17)
 
-Section 5 says a running node "sees [the tombstone] at its next version
+Option 3 of [ADR 0056](0056-storage-efficiency.md), as built. Section 5 says a running node "sees [the tombstone] at its next version
 check (3 s)". From the app's upgrade floor 0.17 that check is made on a
 change marker. Every writer of one of the six keys that say whether and
 what a node serves (`current`, the tombstone `deleted`, a whole-app

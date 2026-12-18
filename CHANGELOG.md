@@ -84,8 +84,8 @@ from: they ship in the next release, not in 0.16.1.
   rewritten "no witness" differs from the acquired record in `set-at`
   alone, with its mutant.
 - **One change marker per app: a node at rest reads one key of its app a
-  period, not six** (ADR 0028, amendment of 2026-12-18). Every command
-  that writes `current`, the tombstone, a restore's fence, `recreated`,
+  period, not six** (ADR 0056, option 3; ADR 0028, amendment of
+  2026-12-18). Every command that writes `current`, the tombstone, a restore's fence, `recreated`,
   `restored` or `secrets/current` then rewrites
   `apps/<tenant>/<app>/changed`, and fails if it cannot. Once the app's
   upgrade floor is 0.17, nodes read the six keys only when the marker
