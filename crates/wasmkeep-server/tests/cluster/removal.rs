@@ -1047,15 +1047,18 @@ async fn a_removed_actors_files_on_a_node_that_held_it_before_are_reclaimed() {
     released(&store, "x").await;
     delete_at(&a, "x").await;
     let history = format!("{}/", test_key(Family::History, "t/x"));
+    // `b`'s files are read before the bucket: a removal never comes back,
+    // so files gone while the removal is not done went before it. Once it
+    // is done, `b`'s sweep (every PASS) may reclaim them at any time, even
+    // before this poll sees the removal.
     within("t/x removed", Duration::from_secs(40), async || {
-        owners_key(&store, "t", "x").await.is_none()
-            && keys_under(&store, &history).await.is_empty()
+        let kept = keeps_files_of(db.path(), "x");
+        let removed = owners_key(&store, "t", "x").await.is_none()
+            && keys_under(&store, &history).await.is_empty();
+        assert!(kept || removed, "b's files of t/x went before the removal");
+        removed
     })
     .await;
-    assert!(
-        keeps_files_of(db.path(), "x"),
-        "b's files of t/x went before the removal"
-    );
     within(
         "b's files of the removed t/x reclaimed",
         Duration::from_secs(20),
