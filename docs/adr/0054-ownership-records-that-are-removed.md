@@ -1321,6 +1321,15 @@ What the build found, and what it changed in the record above.
       `a_round_whose_raise_failed_starts_no_job`: with the floor
       unreadable, the ended actors' records are not written again, and
       they are removed once it reads.
+      `a_collector_killed_right_after_its_rounds_raise_breaks_no_order`,
+      `a_collector_killed_mid_round_after_two_marks_breaks_no_order` and
+      `a_collector_killed_at_its_first_mark_delete_breaks_no_order`: the
+      collector is killed in a round of eight actors (after the round's
+      raise, after its second mark, at its first mark's delete), another
+      node collects, and the collector starts again. The bucket checks, as
+      each request lands, that no mark at *G* is written or deleted over
+      a floor below *G* and that no generation is written again. A round
+      whose jobs run before its raise fails all three.
     - In `sim/tests/madsim_removal.rs`: half the remover's removals are
       preceded by a round's raise, the rest rely on an earlier one (below
       their generation once the actor was taken since). Now and then the

@@ -1536,6 +1536,16 @@ async fn a_round_leaves_a_never_uploaded_local_database_to_be_adopted() {
 /// `floor`, and the ended actors `t/<name>` (records released at their
 /// generation, never written, each with its entry).
 async fn ended_actors(store: &Arc<dyn ObjectStore>, floor: u64, names: &[(&str, u64)]) {
+    ended_actors_in(store, "t", floor, names).await;
+}
+
+/// [`ended_actors`], the actors of `class`.
+async fn ended_actors_in(
+    store: &Arc<dyn ObjectStore>,
+    class: &str,
+    floor: u64,
+    names: &[(&str, u64)],
+) {
     store
         .put(
             &object_store::path::Path::from(wasmkeep_cluster::app_format::floor::relative_key(
@@ -1553,7 +1563,8 @@ async fn ended_actors(store: &Arc<dyn ObjectStore>, floor: u64, names: &[(&str, 
     };
     store.put(&key, floor.encode().into()).await.unwrap();
     for (name, generation) in names {
-        let owner = object_store::path::Path::from(test_key(Family::Owners, &format!("t/{name}")));
+        let owner =
+            object_store::path::Path::from(test_key(Family::Owners, &format!("{class}/{name}")));
         store
             .put(
                 &owner,
@@ -1565,7 +1576,7 @@ async fn ended_actors(store: &Arc<dyn ObjectStore>, floor: u64, names: &[(&str, 
             .unwrap();
         let entry = object_store::path::Path::from(test_key(
             Family::Ended,
-            &format!("t/{name}/{generation:020}"),
+            &format!("{class}/{name}/{generation:020}"),
         ));
         store.put(&entry, Vec::new().into()).await.unwrap();
     }
@@ -1639,4 +1650,444 @@ async fn a_round_whose_raise_failed_starts_no_job() {
             && owners_key(&shared, "t", "y").await.is_none()
     })
     .await;
+}
+
+/// Where [`a_collector_killed_in_a_round`] kills the collecting node, in a
+/// round of its removal pass (ADR 0054, amendment 26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillAt {
+    /// Right after the round's raise of the generation floor answered,
+    /// before any job of the round sent a request.
+    RoundRaise,
+    /// Right after the round's second mark landed: mid-batch, with the
+    /// round's other jobs at their acquisition or their mark.
+    SecondMark,
+    /// At the round's first delete of a mark, which never lands.
+    MarkDelete,
+}
+
+/// What the order checks of [`Watched`] found, shared by every node.
+#[derive(Debug, Default)]
+struct Watch {
+    /// Per ownership key: the highest generation written to it, and
+    /// whether a mark wrote it.
+    highest: std::sync::Mutex<std::collections::HashMap<String, (u64, bool)>>,
+    /// Every break of the order seen, in words.
+    broken: std::sync::Mutex<Vec<String>>,
+}
+
+impl Watch {
+    fn broke(&self, what: String) {
+        self.broken.lock().unwrap().push(what);
+    }
+
+    fn broken(&self) -> Vec<String> {
+        self.broken.lock().unwrap().clone()
+    }
+
+    /// `object` landed at `key`: a record is above every generation the
+    /// key held before (or the same, not after a mark: a renewal or a
+    /// release), a mark at least the highest.
+    fn wrote(&self, key: &str, object: &OwnerObject) {
+        let (generation, mark) = match object {
+            OwnerObject::Record(r) => (r.generation, false),
+            OwnerObject::Removed(m) => (m.generation, true),
+        };
+        let mut highest = self.highest.lock().unwrap();
+        let before = highest.get(key).copied().unwrap_or((0, false));
+        let reused = generation < before.0 || (!mark && before.1 && generation == before.0);
+        if reused {
+            self.broke(format!(
+                "{key}: {} at {generation} written over {} at {}",
+                if mark { "a mark" } else { "a record" },
+                if before.1 { "a mark" } else { "a record" },
+                before.0
+            ));
+        }
+        if generation >= before.0 {
+            highest.insert(key.to_owned(), (generation, mark));
+        }
+    }
+}
+
+/// The node killed, once its trigger fired: every request it sends from
+/// then on fails, none lands.
+#[derive(Debug, Default)]
+struct Killed {
+    armed: AtomicBool,
+    dead: AtomicBool,
+    marks: AtomicUsize,
+}
+
+/// A store over the shared bucket that checks the order of a removal at
+/// the bucket, as each request lands: a mark at *G* is written, and a mark
+/// at *G* deleted, only while the app's generation floor is at least *G*
+/// (ADR 0054, section 4, step 3), and no generation of an actor of class
+/// `v` is written again after a removal ([`Watch::wrote`]). With `kill`,
+/// the node is killed at that point of a round.
+#[derive(Debug, Clone)]
+struct Watched {
+    inner: Arc<dyn ObjectStore>,
+    watch: Arc<Watch>,
+    kill: Option<(KillAt, Arc<Killed>)>,
+}
+
+impl std::fmt::Display for Watched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Watched({})", self.inner)
+    }
+}
+
+impl Watched {
+    fn over(
+        inner: &Arc<dyn ObjectStore>,
+        watch: &Arc<Watch>,
+        kill: Option<(KillAt, Arc<Killed>)>,
+    ) -> Arc<dyn ObjectStore> {
+        Arc::new(Self {
+            inner: Arc::clone(inner),
+            watch: Arc::clone(watch),
+            kill,
+        })
+    }
+
+    fn owners(key: &str) -> bool {
+        key.starts_with(&format!("{}/", test_key(Family::Owners, "v")))
+    }
+
+    fn dead(&self) -> bool {
+        self.kill
+            .as_ref()
+            .is_some_and(|(_, k)| k.dead.load(Ordering::SeqCst))
+    }
+
+    /// Whether the node dies at this request: `at` is its point, and the
+    /// trigger is armed.
+    fn dies_at(&self, at: KillAt) -> bool {
+        match &self.kill {
+            Some((kill, k)) if *kill == at && k.armed.load(Ordering::SeqCst) => {
+                if at == KillAt::SecondMark && k.marks.fetch_add(1, Ordering::SeqCst) + 1 < 2 {
+                    return false;
+                }
+                k.dead.store(true, Ordering::SeqCst);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn killed() -> object_store::Error {
+        object_store::Error::Generic {
+            store: "killed",
+            source: "the node was killed".into(),
+        }
+    }
+
+    /// The app's generation floor as the bucket holds it now (0: none).
+    async fn floor(&self) -> u64 {
+        let root = StateRoot::new("", "default", "default");
+        let key = object_store::path::Path::from(wasmkeep_cluster::generation_floor::key(&root));
+        match self.inner.get(&key).await {
+            Ok(got) => {
+                wasmkeep_cluster::generation_floor::decode(Some(&got.bytes().await.unwrap()))
+                    .unwrap()
+                    .generation
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// One delete of `location`, its order checked.
+    async fn delete_one(
+        self,
+        location: object_store::Result<object_store::path::Path>,
+    ) -> object_store::Result<object_store::path::Path> {
+        let location = location?;
+        if self.dead() {
+            return Err(Self::killed());
+        }
+        if Self::owners(location.as_ref()) {
+            if self.dies_at(KillAt::MarkDelete) {
+                return Err(Self::killed());
+            }
+            if let Ok(got) = self.inner.get(&location).await
+                && let Some(OwnerObject::Removed(mark)) =
+                    OwnerObject::decode(&got.bytes().await.unwrap())
+            {
+                let floor = self.floor().await;
+                if floor < mark.generation {
+                    self.watch.broke(format!(
+                        "{location}: its mark at {} deleted over a floor at {floor}",
+                        mark.generation
+                    ));
+                }
+            }
+        }
+        self.inner.delete(&location).await.map(|()| location)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Watched {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if self.dead() {
+            return Err(Self::killed());
+        }
+        let object = if Self::owners(location.as_ref()) {
+            OwnerObject::decode(&bytes::Bytes::from(payload.clone()))
+        } else {
+            None
+        };
+        if let Some(OwnerObject::Removed(mark)) = &object {
+            let floor = self.floor().await;
+            if floor < mark.generation {
+                self.watch.broke(format!(
+                    "{location}: a mark at {} written over a floor at {floor}",
+                    mark.generation
+                ));
+            }
+        }
+        let put = self.inner.put_opts(location, payload, opts).await;
+        if put.is_ok() {
+            if let Some(object) = &object {
+                self.watch.wrote(location.as_ref(), object);
+                if matches!(object, OwnerObject::Removed(_)) {
+                    self.dies_at(KillAt::SecondMark);
+                }
+            }
+            if location.as_ref().ends_with("/generation-floor") {
+                self.dies_at(KillAt::RoundRaise);
+            }
+        }
+        put
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        if self.dead() {
+            return Err(Self::killed());
+        }
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if self.dead() {
+            return Err(Self::killed());
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &object_store::path::Path,
+        ranges: &[std::ops::Range<u64>],
+    ) -> object_store::Result<Vec<bytes::Bytes>> {
+        if self.dead() {
+            return Err(Self::killed());
+        }
+        self.inner.get_ranges(location, ranges).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        use futures_util::StreamExt as _;
+        let this = self.clone();
+        locations
+            .then(move |location| this.clone().delete_one(location))
+            .boxed()
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        use futures_util::StreamExt as _;
+        if self.dead() {
+            return futures_util::stream::once(async { Err(Self::killed()) }).boxed();
+        }
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        if self.dead() {
+            return Err(Self::killed());
+        }
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        if self.dead() {
+            return Err(Self::killed());
+        }
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::RenameOptions,
+    ) -> object_store::Result<()> {
+        if self.dead() {
+            return Err(Self::killed());
+        }
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
+/// #669, amendment 26, the collector killed at the worst points of a
+/// round: eight ended actors of class `v`, at generations 4 to 11 over a
+/// floor at 3, all due in the same round of the collecting node `a`. `a`
+/// is killed at `kill` (every request it sends from then on fails, none
+/// lands); `b` collects while it is gone, the marks it left are aged past
+/// their staleness (as 41 s would), and `a` starts again on its data,
+/// with nothing of the round in memory. At the bucket, as each request
+/// lands, no mark at *G* is written or deleted while the floor is below
+/// *G*, and no generation of an actor is written again after its removal.
+/// Then each actor is woken on `b`, above every generation it had. A
+/// round whose jobs skipped their raise before its own had answered, or
+/// trusted a raise that never landed, writes a mark over a lower floor.
+async fn a_collector_killed_in_a_round(kill: KillAt) {
+    let names: Vec<(String, u64)> = (0..8u64).map(|i| (format!("k{i}"), 4 + i)).collect();
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let named: Vec<(&str, u64)> = names.iter().map(|(n, g)| (n.as_str(), *g)).collect();
+    ended_actors_in(&shared, "v", 3, &named).await;
+    let watch = Arc::new(Watch::default());
+    let killed = Arc::new(Killed::default());
+    let (data_a, data_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = removing(
+        "a",
+        data_a.path(),
+        &Watched::over(&shared, &watch, Some((kill, Arc::clone(&killed)))),
+        |_| {},
+    )
+    .await;
+    killed.armed.store(true, Ordering::SeqCst);
+    within(
+        "a killed in a round of its pass",
+        Duration::from_secs(30),
+        async || killed.dead.load(Ordering::SeqCst),
+    )
+    .await;
+    let b = removing(
+        "b",
+        data_b.path(),
+        &Watched::over(&shared, &watch, None),
+        |_| {},
+    )
+    .await;
+    drop(a);
+    // The marks `a` left: stale once 41 s passed (`stale_mark_ms`), aged
+    // here instead. Nothing of `a` can land any more.
+    let mut left = 0;
+    for (name, _) in &names {
+        if let Some(OwnerObject::Removed(mark)) = owners_key(&shared, "v", name).await {
+            left += 1;
+            let aged = Mark {
+                generation: mark.generation,
+                at_ms: now_ms() - 600_000,
+            };
+            let key =
+                object_store::path::Path::from(test_key(Family::Owners, &format!("v/{name}")));
+            shared.put(&key, aged.encode().into()).await.unwrap();
+        }
+    }
+    if kill != KillAt::RoundRaise {
+        assert!(left > 0, "no mark left by a killed at {kill:?}");
+    }
+    let _a = removing(
+        "a",
+        data_a.path(),
+        &Watched::over(&shared, &watch, None),
+        |_| {},
+    )
+    .await;
+    // Every mark finished and every released record removed; a record
+    // `a` acquired before it died stays, held, until a request.
+    within(
+        "the round's actors removed or held",
+        Duration::from_secs(60),
+        async || {
+            for (name, _) in &names {
+                match owners_key(&shared, "v", name).await {
+                    None => {}
+                    Some(OwnerObject::Record(r)) if r.holder.is_some() => {}
+                    Some(_) => return false,
+                }
+            }
+            true
+        },
+    )
+    .await;
+    let mut removed = 0;
+    for (name, _) in &names {
+        if owners_key(&shared, "v", name).await.is_none() {
+            removed += 1;
+        }
+    }
+    assert!(removed > 0, "no actor of the round was removed");
+    for (name, generation) in &names {
+        within(
+            &format!("v/{name} woken on b"),
+            Duration::from_secs(30),
+            async || {
+                send(b.addr, "POST", &format!("/actor/v/{name}/durable"), "")
+                    .await
+                    .status
+                    == 200
+            },
+        )
+        .await;
+        match owners_key(&shared, "v", name).await {
+            Some(OwnerObject::Record(r)) => assert!(
+                r.generation > *generation,
+                "v/{name} woken at {}, not above {generation}",
+                r.generation
+            ),
+            other => panic!("v/{name}: {other:?}"),
+        }
+    }
+    assert_eq!(watch.broken(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collector_killed_right_after_its_rounds_raise_breaks_no_order() {
+    a_collector_killed_in_a_round(KillAt::RoundRaise).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collector_killed_mid_round_after_two_marks_breaks_no_order() {
+    a_collector_killed_in_a_round(KillAt::SecondMark).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collector_killed_at_its_first_mark_delete_breaks_no_order() {
+    a_collector_killed_in_a_round(KillAt::MarkDelete).await;
 }
