@@ -5,8 +5,9 @@ name: CLA (merge queue)
 # status `cla/verified` among them, on the entry's own commit, never on the
 # pull request's head. This runs `cla.sh queue`, which evaluates the queued
 # pull request as `cla.sh check` does and publishes each status on the
-# entry's commit too; an entry whose pull request's head is not the one
-# queued, or is not open, fails.
+# entry's commit too; an entry whose pull request is not open fails. The
+# pull request's current head is the one evaluated: GitHub takes a pull
+# request out of the queue when its head changes.
 #
 # A file of its own: GitHub refuses to start cla.yml for `merge_group`
 # ("Event 'merge_group' is not allowed to trigger Actions workflows"; it
