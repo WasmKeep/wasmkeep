@@ -7825,9 +7825,10 @@ async fn a_trust_ending_between_two_rounds_is_read_early_in_time() {
     let second = round_ms + 300;
     tokio::time::sleep(Duration::from_millis(second.saturating_sub(now_ms()))).await;
     put_c(second).await;
-    // Renewed by the end of the first trust, give or take a loaded runner.
+    // Renewed by the end of the first trust, give or take a loaded runner
+    // (the next round is 1 s after the last).
     tokio::time::sleep(Duration::from_millis(
-        (first + 3_100 + 100).saturating_sub(now_ms()),
+        (first + 3_100 + 300).saturating_sub(now_ms()),
     ))
     .await;
     assert_eq!(

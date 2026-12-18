@@ -151,7 +151,8 @@ type Reads = Arc<ProcessReads<Counted, SimClock>>;
 /// How a process's runtimes read their peers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// Each runtime reads every peer itself (before 0.17).
+    /// Each runtime reads every peer itself (before ADR 0020's amendment
+    /// of 2026-12-18).
     Apart,
     /// One reader for the process, breaking `fault` (`None`: the rule).
     Shared(ReaderFault),
