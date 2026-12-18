@@ -94,6 +94,9 @@ async fn example_http_api_splits_and_merges() {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
+        // The shard that served the key and the map version it served
+        // under (bench/shardcheck.py reads them): one shard, users.0.
+        assert_eq!(shard_of(&r), Some(("kv/users.0".to_owned(), 1)), "k{i}");
         assert!(r.text().await.unwrap().trim().parse::<u64>().unwrap() > 0);
     }
     for path in ["split?lo=no&at=2", "split?lo=0", "merge?lo=0&keep=bad"] {
@@ -144,11 +147,21 @@ async fn example_http_api_splits_and_merges() {
             .unwrap();
         assert_eq!(r.status(), 200);
         assert_eq!(r.text().await.unwrap().lines().count(), entries);
+        let mut shards = std::collections::BTreeSet::new();
         for i in 0..16 {
             let r = c.get(format!("{api}/kv/k{i}")).send().await.unwrap();
             assert_eq!(r.status(), 200);
+            let (shard, version) = shard_of(&r).expect("x-shard and x-shard-map");
+            // Every change publishes a newer map version for the ranges it
+            // moved.
+            assert!(version >= 1, "{change}: k{i} under {version}");
+            shards.insert(shard);
             assert_eq!(r.text().await.unwrap(), format!("value-{i}"));
         }
+        assert!(
+            shards.len() <= entries,
+            "{change}: keys answered by {shards:?}"
+        );
     }
     // After the split and the merge back, both shards exist: `check` with
     // their highest number is clean (not held, which it reports); without
@@ -182,6 +195,15 @@ async fn example_http_api_splits_and_merges() {
         .expect("the server did not stop")
         .unwrap()
         .unwrap();
+}
+
+/// The answer's `x-shard` and `x-shard-map` headers, if both are there.
+fn shard_of(r: &reqwest::Response) -> Option<(String, u64)> {
+    let header = |name| r.headers().get(name)?.to_str().ok();
+    Some((
+        header("x-shard")?.to_owned(),
+        header("x-shard-map")?.parse().ok()?,
+    ))
 }
 
 /// The Python SDK's mapped client and admin (`examples/py-sharded-kv`, a
