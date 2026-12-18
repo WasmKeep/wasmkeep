@@ -71,6 +71,24 @@ The text under a version's heading is its GitHub release text
   componentize-go now, and `go vet` skips its unsafe-pointer check on the
   generated bindings.
 
+### Fixed
+
+- **Removal: every node now reclaims its own local files of an actor that
+  another node removed** (#719). A node keeps a database of an actor it
+  held as a cache, and the removal deleted only the collecting node's
+  copy, so short-lived actors left their databases on every other node
+  for good (about 1,200 per node in a 24 h soak). Each node now sweeps its
+  databases every 10 minutes, 1,000 a pass. It removes an actor's files
+  when the actor's record and history are gone from the bucket and the
+  file is an exact copy this node wrote to this bucket root (a marker in
+  the app's folder; a new write-once object
+  `apps/<tenant>/<app>/reclaim-root`). The removal runs in the actor's
+  mailbox, so no acquisition races it. Files with no sidecar or changed
+  since, copies set aside, copies from before 0.16.1 or from another
+  bucket root, and hashed long names are kept. New metrics:
+  `wasmkeep_local_reclaimed_total`, `wasmkeep_local_reclaimed_bytes_total`.
+  ADR 0054, amendment 25.
+
 ## 0.16.0 (2026-12-18)
 
 Aggregation trees keep "preview": on TypeScript nodes a root stops

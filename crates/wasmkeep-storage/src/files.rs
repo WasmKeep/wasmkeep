@@ -38,6 +38,8 @@ pub const RESTORE: &str = ".restore";
 /// it vouches for, and the database last: once it is gone the whole set
 /// is. A delete cut short (a crash, an error) leaves the files it had not
 /// reached; they stay until the same actor is deleted again on this node.
+/// The reclaim of a removed actor's copy goes the other way round, the
+/// sidecar last ([`ActorFiles::reclaim`]).
 /// No suffix ends in `.db`, so no file of the set is another actor's
 /// database.
 pub const DELETE_ORDER: [&str; 9] = [
@@ -254,6 +256,64 @@ impl ActorFiles {
         }
         self.set_aside()?;
         Ok(MadeWay::SetAside)
+    }
+
+    /// Removes a removed actor's copy (ADR 0054, amendment 25), whose
+    /// database the caller found to be an exact copy with no copy set
+    /// aside beside it: a restore's temporary file, the sidecar's, the
+    /// WAL, the shared memory and the database, the directory fsynced,
+    /// then the sidecar last, fsynced again. A reclaim cut short leaves
+    /// either the database with its sidecar (an exact copy still, which the
+    /// next reclaim removes) or the sidecar alone, which vouches for no
+    /// database ([`Self::reclaim_sidecar`]); never a database without the
+    /// sidecar that tells it is a copy. Absent files are not an error. What
+    /// it removed, in bytes.
+    pub fn reclaim(&self) -> Result<u64, StorageError> {
+        let io = |path: PathBuf| move |source| StorageError::Io { path, source };
+        let mut bytes = 0;
+        for suffix in [RESTORE, SIDECAR_TMP, WAL, SHM, ""] {
+            bytes += self.remove_counted(suffix).map_err(io(self.with(suffix)))?;
+        }
+        self.sync_own_dir().map_err(io(self.db.clone()))?;
+        Ok(bytes + self.reclaim_sidecar()?)
+    }
+
+    /// Removes a sidecar left without its database (a reclaim cut short),
+    /// then fsyncs the directory; the database must be absent. Its bytes.
+    pub fn reclaim_sidecar(&self) -> Result<u64, StorageError> {
+        let io = |path: PathBuf| move |source| StorageError::Io { path, source };
+        if std::fs::symlink_metadata(&self.db).is_ok() {
+            return Err(StorageError::Io {
+                path: self.db.clone(),
+                source: std::io::Error::other("the database is there: its sidecar stays"),
+            });
+        }
+        let mut bytes = 0;
+        for suffix in [SIDECAR_TMP, SIDECAR] {
+            bytes += self.remove_counted(suffix).map_err(io(self.with(suffix)))?;
+        }
+        self.sync_own_dir().map_err(io(self.db.clone()))?;
+        Ok(bytes)
+    }
+
+    /// Removes the file of the set with `suffix` if present: its size.
+    fn remove_counted(&self, suffix: &str) -> std::io::Result<u64> {
+        let path = self.with(suffix);
+        let len = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        remove_if_present(&path)?;
+        Ok(len)
+    }
+
+    /// Fsyncs the directory of the database.
+    fn sync_own_dir(&self) -> std::io::Result<()> {
+        match self.db.parent() {
+            Some(p) if !p.as_os_str().is_empty() => sync_dir(p),
+            _ => sync_dir(Path::new(".")),
+        }
     }
 
     /// The copies restores set aside, oldest first: [`REPLACED`] then

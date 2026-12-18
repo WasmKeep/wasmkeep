@@ -233,7 +233,9 @@ rule, so it is part of the gate of
 [section 7](#7-the-gate-and-mixed-versions): no removal runs until every
 live node is a `0.15` node at the floor, and a `0.14` node cannot start
 after it. ADR 0028's `recreated` marker covers the same hazard for a
-whole app.
+whole app. *(Since 0.16.1, a node that never wakes the actor again
+removes its copy with a sweep of its own:
+[amendment 25](#amendment-of-0161-2026-12-17).)*
 
 **A mark met by others.** An acquisition that reads a mark younger than
 `stale_mark_ms` (`lease_removal.rs`) answers unavailable and is retried,
@@ -467,7 +469,7 @@ shipped by the build stays on its issue.
 | The node stops after step 3 | Nothing else changed; a later pass or the expiry finds the actor again |
 | The node stops after step 4 or 5 | The mark stays; after `stale_mark_ms` the pass or an acquirer finishes it |
 | A remover's or a finisher's mark DELETE sent before its deadline and applied by the bucket more than the late-request bound (40 s) after it was sent, after the actor was created again (as amended: a mark is claimed only once older than the delete's deadline plus that bound plus the skew, so a DELETE applied within the bound never meets a claimed mark nor a new record) | It deletes the new record. That is worse than a node lease's mark: a holder never writes its ownership record again, so the holder of the new record keeps serving and acknowledging without one, and a second node can route to nobody, seed above the first one's keys and serve too, until the first one's next write of its record fails. Acknowledged writes of the first can then be lost. The record takes this outside its assumption, as it takes a late upload past the same bound; it goes when the client gains a conditional delete |
-| A node that held the actor before its delete wakes it after the removal | The history is empty and the generation floor above 0 (raised by the removal before its deletes): its old local database is set aside, not adopted ([amendment 1](#amendments-from-the-build-2026-12-12)) |
+| A node that held the actor before its delete wakes it after the removal | The history is empty and the generation floor above 0 (raised by the removal before its deletes): its old local database is set aside, not adopted ([amendment 1](#amendments-from-the-build-2026-12-12)). If it never wakes it, its own sweep removes the copy ([amendment 25](#amendment-of-0161-2026-12-17)) |
 | A remover paused between steps | Its lease lapses, and it sends nothing more; a finisher claims the mark after `stale_mark_ms`. Its deletes, if any landed late, name only keys at or below *G* |
 | A late upload of an earlier holder landing after the removal | Impossible under the late-write bound with *A* at 24 hours. If it happened, the seed takes its key's generation into account, and the new actor restores that segment as it would after an erase that ran too early (ADR 0012) |
 | An alarm index entry left behind by the delete | Delivered to a new, empty actor, which runs nothing (`er04`); that wake writes a record again, which is removed *A* later |
@@ -906,3 +908,215 @@ What the build found, and what it changed in the record above.
     and no entry. On a cluster that has such actors already,
     `wasmkeep cluster records backfill` writes their entries; in a class
     with an idle limit, the next visit of a 0.16 collector does too.
+
+## Amendment of 0.16.1 (2026-12-17)
+
+25. **Every node reclaims its own copies of a removed actor** (#719).
+    The removal deletes the bucket's objects and the collecting node's
+    own files of the actor (step 5). Every other node that held the actor
+    before kept its copy (the database, its WAL, its sidecar) until it
+    woke the actor again, when the empty history set the copy aside
+    ([section 4](#4-the-removal), "Local files on other nodes",
+    [amendment 1](#amendments-from-the-build-2026-12-12)). An actor that
+    was removed is seldom woken again, so these copies stayed for good. A
+    24 h soak of `0.15.0` left about 1,200 databases on each node that was
+    not the collector, mostly of the shortest-lived class.
+
+    **Who.** Each node, for its own app folder, by a sweep against the
+    bucket (`actor/reclaim.rs`). These alternatives were rejected:
+    - A sweep at a node's start only: a node that runs for weeks would
+      keep every copy until its next start.
+    - The removal entries: a removal deletes its entries, so a node that
+      lists `ended/` afterwards learns nothing, and listing it before
+      would race the removal.
+    - A later acquire: that already sets the copy aside, and the actors
+      that leak are the ones never acquired again.
+
+    **This bucket root only.** A sidecar records a position (generation,
+    txid, checksum), not the bucket it is a position of. The app folder
+    is the same whatever bucket or prefix the node is given. A node can
+    keep databases written to one root and be given another: a supported
+    case while that root's generation floor is 0, when they are adopted.
+    It can also see its bucket rolled back outside `backup restore`. In
+    both cases the new root has no record and no history for those
+    actors, and its removals raise its floor past their sidecars. Without
+    a root check the sweep would delete the only copy, where before a
+    wake set it aside, which an operator could recover.
+
+    So the root is named and bound locally:
+    - The app's control folder gets one new object,
+      `apps/<tenant>/<app>/reclaim-root`. A `0.16.1` node that finds it
+      absent writes it (create-only) with a random id:
+      `wasmkeep-reclaim-root 1`, a newline, the id, a newline. It is
+      reset, and so written again with another id, by an app delete and
+      by a restore's abort or undo. A bucket cloned outside WasmKeep
+      carries the same id: there only the rule on a floor gone down
+      (below) protects.
+    - The node names its root as its place (the store, the prefix, the
+      app: known without a request) and that id. It keeps a marker
+      `.reclaim` in its folder of databases, written through a temporary
+      file and fsynced. The marker holds that name, a time, and the
+      highest generation floor the node has read there.
+    - A copy is reclaimed only if its sidecar was written after the
+      marker's time, that is, by this node replicating to this root.
+    - A node whose marker names another root, or a root whose generation
+      floor went down (a rollback), writes the marker again, its time
+      after every file in the folder then (the later of now and the
+      newest file's time, plus a millisecond, so a clock stepped back
+      cannot date an older file after it). No copy written before is
+      ever reclaimed: such copies stay as before, until a wake sets them
+      aside.
+    - A marker must never outlive a stay on another root: back on the
+      first root, the sidecars written meanwhile would be newer than its
+      time. So, with no request:
+      - at the node's start, before it serves, and at every pass, a
+        marker whose place is not this node's is removed;
+      - a pass that finds the app below the upgrade floor of `0.15` (no
+        removal runs there) removes the marker, and reads and writes
+        nothing else for the reclaim: neither the object nor the
+        generation floor.
+      What is left: a node given another root at the same place (the
+      same store, prefix and app, as a bucket replaced under the same
+      name) that leaves it before a pass there removed or rewrote the
+      marker (none confirmed the root, or the node stopped before its
+      first pass read the upgrade floor). Its sidecars written there are
+      dated after the old marker's time.
+    - The marker is written at the first pass that confirms the root,
+      which runs at the node's start, beside its first events: a sidecar
+      written before that pass is older than the marker's time, and kept.
+    - Copies written before a node first ran `0.16.1` are not reclaimed
+      either, since nothing tells which root they belong to. An operator
+      may remove them.
+
+    **The pass.** It runs every expiry period (10 minutes) on every node.
+    The node lease and the app's markers are checked before the root's id
+    is read or written, so a fenced node, or an app deleted or restoring,
+    never creates it. A pass goes on to the files only while all of the
+    following hold:
+    - the node lease is valid;
+    - the app is neither deleted nor restoring, and still at this
+      runtime's epoch (its `recreated` and `restored` markers, read as the
+      idle pass reads them);
+    - the app is at the removal's floors: its upgrade floor at `0.15` and
+      its generation floor *F* above 0.
+
+    Each cycle takes one listing of the app folder, sorted, and walks it
+    1,000 files a pass. Within that slice, a database is a candidate only
+    if all of these hold, checked from the listing in hand and two `stat`s
+    per file:
+    - its name can be told back (a long name shortened with a hash
+      cannot);
+    - it is unmodified for `ended_record_age` plus the skew bound;
+    - its sidecar parses at a generation at or below *F* and was written
+      after the marker's time;
+    - no copy set aside by a restore is beside it.
+
+    A sidecar left without its database is a candidate too. A candidate
+    costs one HEAD of its record, and only an absent record goes on to a
+    job. A job is started only while the node has two resident slots to
+    spare, since a job never makes room by evicting a resident actor.
+
+    A verdict that keeps a file is remembered by the file's sizes and
+    times. If only the file can change the verdict (changed since its
+    sidecar), it holds until the file changes. If the bucket can change it
+    (a record, a history), it holds for 6 passes.
+
+    **The job.** It runs in *X*'s mailbox. It runs no guest code and
+    acquires nothing, so no acquisition, restore, delete or move of *X* on
+    this node runs beside it. It removes the files only if all of these
+    still hold:
+    - *X* is not resident, held, parked or open here, and has no socket;
+    - its record is absent;
+    - its history lists empty;
+    - the node lease is valid and the app's markers are as above;
+    - the database is the exact copy its sidecar records (no WAL pending,
+      the recorded checksum: `wasmkeep_storage::local_is_at`), still
+      within the bounds above;
+    - there is no copy set aside beside it.
+
+    Then the set goes in this order: the restore's temporary file, the
+    sidecar's temporary file, the WAL, the shared memory, the database,
+    an fsync, and the sidecar last, fsynced (`ActorFiles::reclaim`). A
+    reclaim cut short leaves either an exact copy with its sidecar or a
+    sidecar alone, both of which the next pass reclaims. It never leaves a
+    database without the sidecar that tells it is a copy: such a database
+    would be kept for good. An accepted job runs to its end even if the
+    pass stops waiting, so the mailbox takes no other job of *X* before
+    its blocking delete returns. The mailbox is hibernated afterwards
+    unless a request is waiting.
+
+    **Why it is safe.** The copy holds what this node's replication last
+    recorded at its sidecar's position. For a strict or batched class, the
+    bucket's history held that. For a `peer-held` class (ADR 0046), the
+    sidecar is written at the witness's answer, before the bucket has the
+    segment, so only the ownership record, which names the witness's tail
+    until it is uploaded, protects those writes. A record absent with an
+    empty history therefore means nothing holds *X*: there is no head for
+    a copy to be reused at (reuse needs that exact head), and no tail on a
+    witness. A restore over an empty history at these floors would set the
+    copy aside, never adopt it. A file changed since its sidecar holds
+    writes that were never recorded, so it is kept.
+
+    The generation floor is not what keeps a newer incarnation's copy
+    safe: such a copy has a record, or a history, or both. The floor check
+    only keeps copies newer than what the root knows, as after a rollback.
+    The marker, not the floor, binds a copy to this root. The race with an
+    acquisition on the same node is closed by the mailbox. Another node
+    seeding *X* again between the reads leaves this node's file stale, not
+    needed.
+
+    A whole-app restore in place leaves an actor created after the backup
+    with no record and no history. The restore stops the app's nodes, and
+    each removes its whole app folder before it serves the restored app
+    (`AppRef::prepare_local`, `tests/cluster/restore.rs`). So the sweep
+    never meets a file from before the restore.
+
+    **Bounded.** A pass costs:
+    - the floors, the app's four markers and the marker file;
+    - at most 1,000 entries, each two `stat`s and a sidecar read;
+    - one HEAD per candidate without a standing verdict;
+    - for an absent record: one more HEAD, a LIST, the four markers again,
+      and a read of the whole database for its checksum.
+
+    Four jobs run at once, each waited for 60 s at most. A removed actor's
+    copy on a node with *L* local databases is reclaimed within *L*/1,000
+    passes (rounded up), plus 6 passes if a verdict was standing. This
+    counts from its removal, which itself waits `ended_record_age` after
+    the last write. A node with 10,000 local databases makes at most
+    10,000 HEADs every 100 minutes, fewer with the remembered verdicts: the
+    cost follows the databases a node keeps, not the actors ever created.
+
+    **Counted** as `wasmkeep_local_reclaimed_total` and
+    `wasmkeep_local_reclaimed_bytes_total`, and logged at INFO per actor.
+
+    **No gate.** The one new object is written and read by `0.16.1` nodes
+    only; older nodes do not read it. A `0.16.1` node beside older ones
+    reclaims its own copies; theirs stay, as before.
+
+    **Left.** These keep their files, as before, and an operator may
+    remove them:
+    - a copy whose sidecar was lost;
+    - a copy changed since its sidecar (a WAL pending, or another
+      checksum);
+    - a copy set aside by a restore;
+    - a copy written before this node bound itself to the root;
+    - an actor whose name is shortened with a hash;
+    - files of a class no longer deployed (the job runs in the class's
+      mailbox).
+
+    **Not modelled in `sim/`.** The rule's safety rests on the mailbox's
+    order on one node and on exact-head reuse. The removal simulation
+    already checks the other side: `l` never serves its old file.
+
+    **Tests.** In `removal.rs`:
+    - `a_removed_actors_files_on_a_node_that_held_it_before_are_reclaimed`
+      (with the counter);
+    - `a_live_actors_stale_copy_on_another_node_is_kept`;
+    - `a_copy_with_a_history_or_writes_never_uploaded_is_kept` (a
+      history, a record, a write never uploaded);
+    - `a_copy_written_to_another_bucket_root_is_kept`;
+    - `a_copy_written_on_a_root_below_0_15_is_kept_back_on_the_first`;
+    - `a_copy_written_on_a_root_never_confirmed_is_kept_back_on_the_first`.
+
+    In `witness_takeover.rs`: `a_peer_held_backlog_is_not_reclaimed`.
+    `actor/reclaim.rs` has the unit tests.

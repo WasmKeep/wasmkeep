@@ -980,3 +980,383 @@ async fn an_actor_with_a_hashed_record_name_is_removed_by_the_pass() {
     ));
     assert!(!keys_under(&store, &folder(&bare)).await.is_empty());
 }
+
+/// Whether node data directory `data` keeps any file of actor `t/<name>`
+/// (its database, WAL, sidecar or a copy set aside).
+fn keeps_files_of(data: &Path, name: &str) -> bool {
+    let dir = data.join(test_dir("t"));
+    let prefix = format!("{name}.db");
+    std::fs::read_dir(&dir).is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+    })
+}
+
+/// No placement at wake-up: an actor nobody holds wakes on the node its
+/// request reached, so each test says which node holds what.
+fn unplaced(config: &mut ActorConfig) {
+    config.cluster.as_mut().unwrap().placement = false;
+}
+
+/// Creates `t/<name>` through node `at` and writes it once there.
+async fn create_at(at: &Node, name: &str) {
+    let r = send(
+        at.addr,
+        "POST",
+        &format!("/actor/v/maker-{name}/call?to=t/{name}&path=%2Fdurable"),
+        "",
+    )
+    .await;
+    assert_eq!((r.status, r.body.trim()), (200, "200:1"), "{}", r.body);
+}
+
+/// Deletes `t/<name>` through node `at` (`delete-self`), so that node
+/// carries out the delete; the node that held it before keeps its file.
+async fn delete_at(at: &Node, name: &str) {
+    let r = send(at.addr, "POST", &format!("/actor/t/{name}/delete"), "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// Waits until `t/<name>`'s record names nobody.
+async fn released(store: &Arc<dyn ObjectStore>, name: &str) {
+    within(
+        &format!("t/{name} released"),
+        Duration::from_secs(20),
+        async || {
+            matches!(owners_key(store, "t", name).await, Some(OwnerObject::Record(r)) if r.holder.is_none())
+        },
+    )
+    .await;
+}
+
+/// #719: node `b` held `t/x` earlier, then the actor was deleted on `a`
+/// (the collecting node, lowest id) and removed there. `b` never acquires
+/// it again, so no restore of `b`'s sets its old database aside: `b`'s
+/// own sweep reclaims every file of it within a few passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_actors_files_on_a_node_that_held_it_before_are_reclaimed() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = removing("a", da.path(), &store, unplaced).await;
+    let b = removing("b", db.path(), &store, unplaced).await;
+    settle().await;
+    create_at(&b, "x").await;
+    assert!(keeps_files_of(db.path(), "x"), "b holds no file of t/x");
+    // Released by `b` once idle, then deleted on `a`.
+    released(&store, "x").await;
+    delete_at(&a, "x").await;
+    let history = format!("{}/", test_key(Family::History, "t/x"));
+    within("t/x removed", Duration::from_secs(40), async || {
+        owners_key(&store, "t", "x").await.is_none()
+            && keys_under(&store, &history).await.is_empty()
+    })
+    .await;
+    assert!(
+        keeps_files_of(db.path(), "x"),
+        "b's files of t/x went before the removal"
+    );
+    within(
+        "b's files of the removed t/x reclaimed",
+        Duration::from_secs(20),
+        async || !keeps_files_of(db.path(), "x"),
+    )
+    .await;
+    // Counted once (the nodes share the process: `a` removed its own files
+    // with the removal, not by a reclaim).
+    let page = metrics_page().await;
+    assert_eq!(metric(&page, "wasmkeep_local_reclaimed_total"), 1, "{page}");
+    assert!(metric(&page, "wasmkeep_local_reclaimed_bytes_total") > 0);
+}
+
+/// This process's metrics page.
+async fn metrics_page() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(wasmkeep_server::serve_metrics(
+        listener,
+        None,
+        std::future::pending(),
+    ));
+    get_raw(addr, "/metrics").await.1
+}
+
+/// The value of the unlabelled series `name` on `page`.
+fn metric(page: &str, name: &str) -> u64 {
+    page.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+        .unwrap_or_else(|| panic!("no {name}"))
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+/// Writes to `t/<name>`'s database on the node whose data directory is
+/// `data`, outside replication (a write the bucket never had, as a batched
+/// class's plain write left by a crash): its sidecar no longer matches.
+fn write_locally(data: &Path, name: &str) {
+    let root = StateRoot::new("", "default", "default");
+    let storage = wasmkeep_storage::Storage::new(
+        wasmkeep_storage::StorageConfig::new(data),
+        wasmkeep_storage::StateDir {
+            dir: root.local(wasmkeep_storage::encode_segment),
+            scratch: root.scratch(wasmkeep_storage::encode_segment),
+            tenant: "default".into(),
+        },
+    );
+    let mut db = storage.open("t", name).unwrap();
+    db.exec("CREATE TABLE IF NOT EXISTS never_uploaded (x)", &[])
+        .unwrap();
+    db.exec("INSERT INTO never_uploaded VALUES (1)", &[])
+        .unwrap();
+}
+
+/// Raises the app's generation floor to `generation`, as removals would.
+async fn raise_floor(store: &Arc<dyn ObjectStore>, generation: u64) {
+    let root = StateRoot::new("", "default", "default");
+    let key = object_store::path::Path::from(format!(
+        "{}{}",
+        root.prefix(),
+        wasmkeep_cluster::generation_floor::key(&root)
+    ));
+    let floor = wasmkeep_cluster::generation_floor::GenerationFloor {
+        generation,
+        markers: wasmkeep_cluster::generation_floor::Markers::Kept,
+    };
+    store.put(&key, floor.encode().into()).await.unwrap();
+}
+
+/// #719, the job's guards: `b` held four actors. `t/hist` lost its record
+/// but still has its history (its record deleted alone, as no removal
+/// leaves it); `t/rec` lost its history but still has its record;
+/// `t/dirty` was written on `b` after its last upload
+/// (a write the bucket never had), then deleted and removed; `t/gone` was
+/// deleted and removed. Once `b` reclaimed `t/gone`'s files, and a few
+/// passes more, the other two are still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_with_a_history_or_writes_never_uploaded_is_kept() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = removing("a", da.path(), &store, unplaced).await;
+    let b = removing("b", db.path(), &store, unplaced).await;
+    settle().await;
+    for name in ["hist", "rec", "dirty", "gone"] {
+        create_at(&b, name).await;
+    }
+    for name in ["hist", "rec", "dirty", "gone"] {
+        released(&store, name).await;
+    }
+    // `t/rec`: its history deleted, its record kept.
+    let rec_history = format!("{}/", test_key(Family::History, "t/rec"));
+    for key in keys_under(&store, &rec_history).await {
+        store.delete(&key.as_str().into()).await.unwrap();
+    }
+    write_locally(db.path(), "dirty");
+    delete_at(&a, "dirty").await;
+    delete_at(&a, "gone").await;
+    let record = object_store::path::Path::from(test_key(Family::Owners, "t/hist"));
+    store.delete(&record).await.unwrap();
+    let history = format!("{}/", test_key(Family::History, "t/hist"));
+    assert!(!keys_under(&store, &history).await.is_empty());
+    within(
+        "b's files of the removed t/gone reclaimed",
+        Duration::from_secs(60),
+        async || !keeps_files_of(db.path(), "gone"),
+    )
+    .await;
+    let dirty = format!("{}/", test_key(Family::History, "t/dirty"));
+    within("t/dirty removed", Duration::from_secs(40), async || {
+        owners_key(&store, "t", "dirty").await.is_none()
+            && keys_under(&store, &dirty).await.is_empty()
+    })
+    .await;
+    tokio::time::sleep(PASS * 8).await;
+    assert!(
+        keeps_files_of(db.path(), "hist"),
+        "b's copy of t/hist, whose history is still in the bucket, was removed"
+    );
+    assert!(
+        keeps_files_of(db.path(), "dirty"),
+        "b's copy of t/dirty, with a write the bucket never had, was removed"
+    );
+    assert!(
+        keeps_files_of(db.path(), "rec"),
+        "b's copy of t/rec, whose record is still in the bucket, was removed"
+    );
+}
+
+/// #719, the root: `b` replicated `t/x` to one bucket, then was given
+/// another (its data directory kept). There `t/x` has no record and no
+/// history, and the generation floor is far above `b`'s copy: still the
+/// copy is not this root's, so it is kept, while `t/gone`, written to the
+/// new root and removed there, is reclaimed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_written_to_another_bucket_root_is_kept() {
+    let first: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    {
+        let b = removing("b", db.path(), &first, unplaced).await;
+        settle().await;
+        create_at(&b, "x").await;
+        released(&first, "x").await;
+    }
+    assert!(keeps_files_of(db.path(), "x"));
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let a = removing("a", da.path(), &store, unplaced).await;
+    let b = removing("b", db.path(), &store, unplaced).await;
+    settle().await;
+    create_at(&b, "gone").await;
+    released(&store, "gone").await;
+    // Far above `b`'s copy of `t/x`, as many removals there would raise it.
+    raise_floor(&store, 1_000).await;
+    delete_at(&a, "gone").await;
+    within(
+        "b's files of the removed t/gone reclaimed",
+        Duration::from_secs(60),
+        async || !keeps_files_of(db.path(), "gone"),
+    )
+    .await;
+    tokio::time::sleep(PASS * 8).await;
+    assert!(owners_key(&store, "t", "x").await.is_none());
+    assert!(
+        keeps_files_of(db.path(), "x"),
+        "b's copy of t/x, written to another bucket root, was removed"
+    );
+}
+
+/// #719, the other side: `b` keeps a stale copy of `t/live`, an actor
+/// still live (written on `a` since). A removal raises the app's
+/// generation floor above `b`'s copy, as the removal of `t/gone` (held by
+/// `b` too) does here: once `b` reclaimed `t/gone`'s files, so its sweep
+/// passed over both, `t/live`'s copy is still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_actors_stale_copy_on_another_node_is_kept() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = removing("a", da.path(), &store, unplaced).await;
+    let b = removing("b", db.path(), &store, unplaced).await;
+    settle().await;
+    create_at(&b, "live").await;
+    create_at(&b, "gone").await;
+    assert!(
+        keeps_files_of(db.path(), "live"),
+        "b holds no file of t/live"
+    );
+    assert!(
+        keeps_files_of(db.path(), "gone"),
+        "b holds no file of t/gone"
+    );
+    released(&store, "live").await;
+    released(&store, "gone").await;
+    let b_generation = match owners_key(&store, "t", "live").await {
+        Some(OwnerObject::Record(r)) => r.generation,
+        other => panic!("{other:?}"),
+    };
+    // Written on `a` since: `b`'s copy is behind the bucket's head.
+    let r = send(a.addr, "POST", "/actor/t/live/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+    delete_at(&a, "gone").await;
+    within(
+        "b's files of the removed t/gone reclaimed",
+        Duration::from_secs(60),
+        async || !keeps_files_of(db.path(), "gone"),
+    )
+    .await;
+    // A few passes more, over `t/live`'s copy too.
+    tokio::time::sleep(PASS * 5).await;
+    assert!(
+        generation_floor(&store).await > b_generation,
+        "the floor never rose above b's copy of t/live"
+    );
+    assert!(
+        keeps_files_of(db.path(), "live"),
+        "b's copy of the live t/live was removed"
+    );
+    // And it still answers, from the bucket, on the node that kept it.
+    let r = send(b.addr, "GET", "/actor/t/live/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+}
+
+/// The marker of the bucket root in `data`'s folder of databases.
+fn marker_of(data: &Path) -> std::path::PathBuf {
+    data.join(StateRoot::new("", "default", "default").local(wasmkeep_storage::encode_segment))
+        .join(".reclaim")
+}
+
+/// #719, a stay on another root: `b` ran on the first root (its marker
+/// written), then on `second` (started by `on_second`), where it wrote
+/// `t/x`, then on the first root again. There `t/x` has no record and no
+/// history and the floor is far above it, but its copy was written on the
+/// other root: kept, while `t/gone`, written back on the first root and
+/// removed there, is reclaimed.
+async fn back_on_the_first_root(on_second: impl AsyncFnOnce(&Path) -> Node) {
+    let first: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = removing("a", da.path(), &first, unplaced).await;
+    {
+        let _b = removing("b", db.path(), &first, unplaced).await;
+        settle().await;
+        within("b's marker", Duration::from_secs(10), async || {
+            marker_of(db.path()).exists()
+        })
+        .await;
+    }
+    {
+        let b = on_second(db.path()).await;
+        settle().await;
+        create_at(&b, "x").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(keeps_files_of(db.path(), "x"));
+    let b = removing("b", db.path(), &first, unplaced).await;
+    settle().await;
+    create_at(&b, "gone").await;
+    released(&first, "gone").await;
+    raise_floor(&first, 1_000).await;
+    delete_at(&a, "gone").await;
+    within(
+        "b's files of the removed t/gone reclaimed",
+        Duration::from_secs(60),
+        async || !keeps_files_of(db.path(), "gone"),
+    )
+    .await;
+    tokio::time::sleep(PASS * 8).await;
+    assert!(owners_key(&first, "t", "x").await.is_none());
+    assert!(
+        keeps_files_of(db.path(), "x"),
+        "b's copy of t/x, written while on another root, was removed back on the first"
+    );
+}
+
+/// [`back_on_the_first_root`], the second root an app below the upgrade
+/// floor of 0.15 (its nodes of 0.14), where the sweep reads nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_written_on_a_root_below_0_15_is_kept_back_on_the_first() {
+    back_on_the_first_root(async |data: &Path| {
+        let second: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        removing("b", data, &second, |config| {
+            unplaced(config);
+            config.cluster.as_mut().unwrap().version = Some("0.14.0".to_owned());
+        })
+        .await
+    })
+    .await;
+}
+
+/// [`back_on_the_first_root`], the second root another prefix whose id
+/// object cannot be read, so no pass there ever confirms the root.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_written_on_a_root_never_confirmed_is_kept_back_on_the_first() {
+    back_on_the_first_root(async |data: &Path| {
+        let second: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        second
+            .put(
+                &object_store::path::Path::from("other/apps/default/default/reclaim-root"),
+                b"not an id".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        removing_under("b", data, &second, "other", unplaced).await
+    })
+    .await;
+}
