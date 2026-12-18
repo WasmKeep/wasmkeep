@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
 # Regenerates what the module ships from crates/wasmkeep-wit/wit:
-#   internal/gen     the wit-bindgen-go bindings the wasmkeep package wraps
-#                    on TinyGo
-#   internal/stdgen  the componentize-go bindings it wraps on standard Go
-#                    (imports/ and exports/wit_exports; the two other
-#                    packages in exports/ are written by hand and kept)
+#   internal/gen     the bindings the wasmkeep package wraps on TinyGo (and
+#                    on the host, for `go test`): `wit-bindgen go`'s, as
+#                    componentize-go writes them, on the patched runtime
+#                    support in internal/wit (see internal/wit/README.md)
+#   internal/stdgen  the same bindings it wraps on standard Go, on the
+#                    upstream go.bytecodealliance.org/pkg
+#                    (imports/ and exports/wit_exports in both; the two
+#                    other packages in exports/ are written by hand and kept)
 #   wit              the WIT both encode the component against: the actor
 #                    world plus, for TinyGo, the wasi:filesystem imports its
 #                    runtime makes whether or not a program uses them (the
 #                    host provides them inert: no directories)
 # All are committed, so an app needs only its compiler (and componentize-go
 # for standard Go) to build; CI runs this and fails on a difference.
-#   go install go.bytecodealliance.org/cmd/wit-bindgen-go@v0.7.0
 #   go install github.com/bytecodealliance/componentize-go@v0.5.4
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WIT=../../crates/wasmkeep-wit/wit
-WIT_BINDGEN_GO=${WIT_BINDGEN_GO:-wit-bindgen-go}
 COMPONENTIZE_GO=${COMPONENTIZE_GO:-componentize-go}
-rm -rf internal/gen wit
-mkdir -p internal/gen
+rm -rf wit
 cp -r "$WIT" wit
 cat > wit/tinygo.wit <<'WIT'
 package wasmkeep:actor@0.2.0;
@@ -31,15 +31,37 @@ world actor-tinygo {
     import wasi:filesystem/preopens@0.2.12;
 }
 WIT
-"$WIT_BINDGEN_GO" generate --world actor --out internal/gen "$WIT" >/dev/null
 
-rm -rf internal/stdgen/imports internal/stdgen/exports/wit_exports
-"$COMPONENTIZE_GO" -d wit -w wasmkeep:actor/actor@0.2.0 --ignore-toml-files --quiet \
-  bindings --pkg-name github.com/wasmkeep/wasmkeep/sdks/go/internal/stdgen --format -o internal/stdgen
-# Built only by standard Go for wasip1: TinyGo and the host (`go vet`,
-# `go test`) never see them.
-find internal/stdgen/imports internal/stdgen/exports/wit_exports -type f \( -name '*.go' -o -name '*.s' \) |
-  while read -r f; do
-    { printf '//go:build wasip1 && !tinygo\n\n'; cat "$f"; } > "$f.tmp"
-    mv "$f.tmp" "$f"
-  done
+# bindings TREE TAG [EXPORTS_TAG]: the actor world's bindings into
+# internal/TREE, every file behind the build constraint TAG (the exports
+# behind EXPORTS_TAG).
+bindings() {
+  local tree=internal/$1 tag=$2 exports_tag=${3:-$2}
+  rm -rf "$tree/imports" "$tree/exports/wit_exports"
+  "$COMPONENTIZE_GO" -d wit -w wasmkeep:actor/actor@0.2.0 --ignore-toml-files --quiet \
+    bindings --pkg-name "github.com/wasmkeep/wasmkeep/sdks/go/$tree" --format -o "$tree"
+  find "$tree/imports" "$tree/exports/wit_exports" -type f \( -name '*.go' -o -name '*.s' \) |
+    while read -r f; do
+      local t=$tag
+      case $f in "$tree"/exports/wit_exports/*) t=$exports_tag ;; esac
+      { printf '//go:build %s\n\n' "$t"; cat "$f"; } > "$f.tmp"
+      mv "$f.tmp" "$f"
+    done
+}
+
+# Standard Go for wasip1 only: TinyGo and the host (`go vet`, `go test`)
+# never see them.
+bindings stdgen 'wasip1 && !tinygo'
+
+# TinyGo, and the host for `go test` (the exports only for TinyGo), on the
+# patched copy of the runtime and types packages: upstream's do not build
+# with TinyGo.
+bindings gen '!wasip1 || tinygo' 'tinygo.wasm'
+find internal/gen/imports internal/gen/exports/wit_exports -type f -name '*.go' -exec sed -i \
+  -e 's#"go.bytecodealliance.org/pkg/wit/runtime"#"github.com/wasmkeep/wasmkeep/sdks/go/internal/wit/runtime"#' \
+  -e 's#"go.bytecodealliance.org/pkg/wit/types"#"github.com/wasmkeep/wasmkeep/sdks/go/internal/wit/types"#' {} +
+gofmt -w internal/gen
+if grep -rq '"go\.bytecodealliance\.org/' internal/gen internal/wit; then
+  echo "internal/gen or internal/wit still imports go.bytecodealliance.org" >&2
+  exit 1
+fi

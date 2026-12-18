@@ -52,7 +52,7 @@ esac
         # The tools scripts/doctor.sh asks of --full's languages step, so the
         # runner's tests pass on a machine without them (CI's script tests).
         for name in ('cargo', 'rustup', 'rustc', 'mdbook', 'python3', 'go', 'npm', 'wasm-tools', 'wit-bindgen',
-                     'clang', 'node', 'tinygo', 'wit-bindgen-go', 'componentize-py', 'ldc2'):
+                     'clang', 'node', 'tinygo', 'componentize-py', 'ldc2'):
             self.write('bin/' + name, stub, executable=True)
         # No container runtime unless a test gives one: the real docker or
         # podman further on PATH is never reached.
@@ -520,7 +520,7 @@ exit 0
                          'cargo +1.97 check --workspace --all-targets --locked',
                          'cargo deny check', 'licenses.sh', 'cli-reference.sh', 'docs-site.sh',
                          'npm test --silent', 'python-sdk-tests', 'c-sdk-tests', 'c-sdk-body-tests',
-                         'd-sdk-body-tests', 'go vet ./...', 'go test ./...',
+                         'd-sdk-body-tests', 'go vet -unsafeptr=false ./internal/gen/...', 'go test ./...',
                          'next-release-suites.sh'):
             self.assertIn(expected, calls)
         # No MoonBit core bundled (MOON_HOME below): listed as not run.

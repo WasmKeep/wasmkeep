@@ -178,7 +178,7 @@ Rules:
 | Rust | N | **Supported (Recommended)** | Verified (the server's 0.3 tests; not yet the shared language tests) | Native target, in-repo bindings, the reference SDK |
 | TypeScript / JavaScript on QuickJS (default) | T | **Supported** (embedded runtime) | Upstream (componentize-qjs 0.6 has an async runtime; WasmKeep pins 0.5, built sync) | Maintained tool, core list complete, numbers; few Web APIs |
 | TypeScript / JavaScript on StarlingMonkey | T | **Supported** (embedded runtime) | In progress | Maintained tool, core list complete, numbers; the largest JavaScript component |
-| Go (TinyGo) | N | **Supported, by exception until 0.18** (criterion 2) | None | Native target and full core list, but its bindings generator is marked unmaintained. Ends by: moving to `wit-bindgen go`, or WasmKeep owning the generated bindings; otherwise Experimental. Garbage-collector pauses show in the tail CPU numbers |
+| Go (TinyGo) | N | **Supported** | None | Native target and full core list. Bindings by `wit-bindgen go` (the generator standard Go uses), on a patched copy of their runtime support that the SDK carries, since upstream's does not build with TinyGo. Garbage-collector pauses show in the tail CPU numbers |
 | Python | T | **Supported, by exception until 0.18** (criterion 4; embedded runtime) | Upstream (componentize-py 0.26) | No outbound HTTP in the SDK yet. Ends by: `fetch` and the batch helper. The largest component |
 | C / C++ | W (N available) | **Supported, by exception until 0.18** (criterion 4) | Limited (wasi-sdk has a `wasm32-wasip3` target; C async bindings in progress) | No outbound HTTP in the SDK yet. Ends by: `fetch` and the batch helper. Switching the link to `wasm32-wasip2` makes it class N |
 | Zig | W | **Supported, by exception until 0.18** (criterion 4) | None (its bindings have no async) | No outbound HTTP in the SDK yet (it sits over the C SDK). Ends by: the same helpers |
@@ -203,6 +203,7 @@ No language is Partial / community today.
 | 2026-12-15 | Zig, C / C++ | "Recommended once it has a guide" dropped | One language carries the label |
 | 2026-12-15 | Python, C / C++, Zig | Supported by exception until 0.18 | Outbound HTTP missing from the SDK (criterion 4) |
 | 2026-12-15 | Go (TinyGo) | Supported by exception until 0.18 | Bindings generator marked unmaintained upstream (criterion 2) |
+| 2026-12-18 | Go (TinyGo) | Supported (exception ended) | The SDK moved to `wit-bindgen go`, maintained upstream, and carries the patched runtime support it needs on TinyGo (criterion 2 met) |
 
 ## 12. Review of this policy
 

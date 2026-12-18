@@ -265,7 +265,10 @@ if $full || $sdk_ts || $sdk_py || $sdk_go || $sdk_c || $sdk_zig || $sdk_d || $sd
     else skip 'the MoonBit SDK body tests (moon with its core bundled for wasm, wit-bindgen, wasm-tools and node)'; fi
   fi
   if $full || $sdk_go; then
-    if command -v go >/dev/null 2>&1; then (cd sdks/go && go vet ./... && GOOS=wasip1 GOARCH=wasm go vet ./wasmkeep && go test ./...)
+    # The generated bindings (internal/gen) read the host's pointers out of
+    # linear memory, which vet's unsafeptr check flags by design.
+    # shellcheck disable=SC2046 # package paths, one word each
+    if command -v go >/dev/null 2>&1; then (cd sdks/go && go vet $(go list ./... | grep -v /internal/gen/) && go vet -unsafeptr=false ./internal/gen/... && GOOS=wasip1 GOARCH=wasm go vet ./wasmkeep && go test ./...)
     else skip 'Go (go not installed)'; fi
   fi
 fi

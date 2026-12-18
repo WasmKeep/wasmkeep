@@ -22,7 +22,7 @@ v=0.14.1   # the version your nodes run, 0.4.2 or later
 | Rust | Rust 1.99.1 (the repository's `rust-toolchain.toml`), the `wasm32-wasip2` target, rustfmt, clippy |
 | TypeScript | Node.js 26 and npm; `@wasmkeep/sdk` brings jco, componentize-qjs and esbuild at its own pins with `npm install` |
 | Python | Python 3.13, componentize-py 0.25.1 |
-| Go | Go 1.27.4, TinyGo 0.45.0 (for `wasip2`: its microcontroller files are left out), wit-bindgen-go 0.7.0 |
+| Go | Go 1.27.4, TinyGo 0.45.0 (for `wasip2`: its microcontroller files are left out) |
 | C, Zig | clang, lld and wasi-libc from Debian 13 (clang 19; CI's Ubuntu has 18), Zig 0.17.1 (the `ziglang` package) |
 | Every one | `wasmkeep`, wasm-tools 1.264.0, wit-bindgen 0.64.0, git, curl |
 

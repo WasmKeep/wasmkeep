@@ -12,7 +12,7 @@
 # | Rust       | Rust (rust-toolchain.toml) with wasm32-wasip2, rustfmt, clippy |
 # | TypeScript | Node.js 26 and npm (jco, componentize-qjs and esbuild come with @wasmkeep/sdk) |
 # | Python     | Python 3.13, componentize-py                                  |
-# | Go         | Go 1.27 and TinyGo, wit-bindgen-go                            |
+# | Go         | Go 1.27 and TinyGo                                            |
 # | C, Zig     | clang, lld and wasi-libc (Debian's), Zig (the ziglang package) |
 # | all        | wasm-tools, wit-bindgen                                       |
 #
@@ -66,7 +66,6 @@ ARG WASM_TOOLS_SHA256_ARM64=1646cc35fb7c740c466595608588ee82e98b09f46b3976c6c793
 ARG WIT_BINDGEN_VERSION=0.64.0
 ARG WIT_BINDGEN_SHA256_AMD64=ae58fb92f6ceecff1d602105f18ef6e7c4f2f9f4e27125467057e8b9fe6c22d4
 ARG WIT_BINDGEN_SHA256_ARM64=c32aa86a34146e68ab3585eb95ed6eee3c7ceb94b60849ee08ffb1c80ec88adf
-ARG WIT_BINDGEN_GO_VERSION=0.7.0
 ARG COMPONENTIZE_PY_VERSION=0.25.1
 ARG ZIGLANG_VERSION=0.17.1
 
@@ -112,10 +111,6 @@ RUN case "$TARGETARCH" in \
  && rm -rf /opt/tinygo/lib/nrfx /opt/tinygo/lib/mingw-w64 /opt/tinygo/lib/macos-minimal-sdk
 
 ENV PATH=/opt/node/bin:/opt/go/bin:/opt/tinygo/bin:/opt/python/bin:$PATH
-# Module downloads verified against the Go checksum database (go.sum).
-RUN GOBIN=/usr/local/bin GOPATH=/tmp/go GOCACHE=/tmp/go-cache \
-      go install "go.bytecodealliance.org/cmd/wit-bindgen-go@v${WIT_BINDGEN_GO_VERSION}" \
- && rm -rf /tmp/go /tmp/go-cache
 
 # componentize-py and Zig (the ziglang package, as in CI), in a venv of
 # Debian's Python 3.13; `zig` runs it.
@@ -139,7 +134,7 @@ COPY --from=notices / /usr/share/doc/wasmkeep/
 RUN wasmkeep --version && rustc --version && cargo clippy --version \
  && node --version && npm --version && go version && tinygo version \
  && componentize-py --version && zig version \
- && wasm-tools --version && wit-bindgen --version && wit-bindgen-go --version \
+ && wasm-tools --version && wit-bindgen --version \
  && clang --version | head -1
 
 WORKDIR /src

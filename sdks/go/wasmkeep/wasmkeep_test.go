@@ -3,7 +3,7 @@
 package wasmkeep
 
 // Host tests of what runs without the host: value conversion, rows,
-// requests, responses and URL splitting, with wit-bindgen-go's types. The host calls themselves are
+// requests, responses and URL splitting, with the TinyGo bindings' types. The host calls themselves are
 // covered by the black-box tests in crates/wasmkeep-server/tests
 // (languages, chat, jobs_langs, workflows_langs, fetch_langs).
 
@@ -12,10 +12,9 @@ import (
 	"errors"
 	"testing"
 
-	"go.bytecodealliance.org/cm"
-
-	httptypes "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/wasi/http/types"
-	"github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/wasmkeep/actor/types"
+	httptypes "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasi_http_types"
+	types "github.com/wasmkeep/wasmkeep/sdks/go/internal/gen/imports/wasmkeep_actor_types"
+	witTypes "github.com/wasmkeep/wasmkeep/sdks/go/internal/wit/types"
 )
 
 func TestParams(t *testing.T) {
@@ -23,26 +22,26 @@ func TestParams(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := p.Slice()
-	if !got[0].Null() {
+	got := p
+	if got[0].Tag() != types.Value_Null {
 		t.Error("nil is NULL")
 	}
 	ints := map[int]int64{1: 1, 2: 0, 3: 7, 4: -3, 5: 9, 6: 1 << 62}
 	for i, want := range ints {
-		if v := got[i].Integer(); v == nil || *v != want {
+		if got[i].Tag() != types.Value_Integer || got[i].Integer() != want {
 			t.Errorf("param %d: got %v, want %d", i, got[i], want)
 		}
 	}
-	if v := got[7].Real(); v == nil || *v != 1.5 {
+	if got[7].Tag() != types.Value_Real || got[7].Real() != 1.5 {
 		t.Error("float64")
 	}
-	if v := got[8].Real(); v == nil || *v != 2 {
+	if got[8].Tag() != types.Value_Real || got[8].Real() != 2 {
 		t.Error("float32")
 	}
-	if v := got[9].Text(); v == nil || *v != "hi" {
+	if got[9].Tag() != types.Value_Text || got[9].Text() != "hi" {
 		t.Error("string")
 	}
-	if v := got[10].Blob(); v == nil || !bytes.Equal(v.Slice(), []byte{1, 2}) {
+	if got[10].Tag() != types.Value_Blob || !bytes.Equal(got[10].Blob(), []byte{1, 2}) {
 		t.Error("blob")
 	}
 }
@@ -58,7 +57,7 @@ func TestParamsRefused(t *testing.T) {
 }
 
 func TestRows(t *testing.T) {
-	r := fromRows(&types.Rows{})
+	r := fromRows(types.Rows{})
 	if r.Len() != 0 || r.Get(0, 0) != nil || r.Int(0, 0) != 0 {
 		t.Error("empty rows")
 	}
@@ -91,10 +90,10 @@ func TestValuesBack(t *testing.T) {
 		v    types.Value
 		want any
 	}{
-		{types.ValueNull(), nil},
-		{types.ValueInteger(-5), int64(-5)},
-		{types.ValueReal(0.25), 0.25},
-		{types.ValueText("t"), "t"},
+		{types.MakeValueNull(), nil},
+		{types.MakeValueInteger(-5), int64(-5)},
+		{types.MakeValueReal(0.25), 0.25},
+		{types.MakeValueText("t"), "t"},
 	}
 	for _, c := range cases {
 		if got := fromValue(c.v); got != c.want {
@@ -143,19 +142,20 @@ func TestBrokenBodyIsNeverPartial(t *testing.T) {
 }
 
 func TestBodyCompletion(t *testing.T) {
-	type inner = cm.Result[httptypes.ErrorCodeShape, cm.Option[httptypes.Trailers], httptypes.ErrorCode]
-	type outer = cm.Result[inner, inner, struct{}]
-	if _, err := bodyCompletion(cm.Some(cm.OK[outer](cm.OK[inner](cm.None[httptypes.Trailers]())))); err != nil {
+	type inner = witTypes.Result[witTypes.Option[*httptypes.Fields], httptypes.ErrorCode]
+	type outer = witTypes.Result[inner, witTypes.Unit]
+	if _, err := bodyCompletion(witTypes.Some(witTypes.Ok[inner, witTypes.Unit](witTypes.Ok[witTypes.Option[*httptypes.Fields], httptypes.ErrorCode](witTypes.None[*httptypes.Fields]())))); err != nil {
 		t.Errorf("no trailers, no error: %v", err)
 	}
-	got, err := bodyCompletion(cm.Some(cm.OK[outer](cm.OK[inner](cm.Some(httptypes.Trailers(7))))))
-	if err != nil || got == nil || *got != 7 {
+	trailers := &httptypes.Fields{}
+	got, err := bodyCompletion(witTypes.Some(witTypes.Ok[inner, witTypes.Unit](witTypes.Ok[witTypes.Option[*httptypes.Fields], httptypes.ErrorCode](witTypes.Some(trailers)))))
+	if err != nil || got != trailers {
 		t.Errorf("trailers received: %v, %v", got, err)
 	}
 	for name, c := range map[string]bodyTrailers{
-		"failed":        cm.Some(cm.OK[outer](cm.Err[inner](httptypes.ErrorCodeHTTPProtocolError()))),
-		"already taken": cm.Some(cm.Err[outer](struct{}{})),
-		"never came":    cm.None[outer](),
+		"failed":        witTypes.Some(witTypes.Ok[inner, witTypes.Unit](witTypes.Err[witTypes.Option[*httptypes.Fields]](httptypes.MakeErrorCodeHttpProtocolError()))),
+		"already taken": witTypes.Some(witTypes.Err[inner](witTypes.Unit{})),
+		"never came":    witTypes.None[outer](),
 	} {
 		if got, err := bodyCompletion(c); got != nil || !errors.Is(err, errIncomplete) {
 			t.Errorf("%s: %v, %v; want the incomplete-body error", name, got, err)

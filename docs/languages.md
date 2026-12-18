@@ -46,7 +46,7 @@ the component carries an interpreter or a managed runtime, and is larger.
 | --- | --- | --- | --- | --- | --- |
 | **Rust** | Supported (Recommended) | N | `cargo build --target wasm32-wasip2`, [`wasmkeep-sdk`](../crates/wasmkeep-sdk) | Verified: the [counter](../examples/counter-p3) passes the server's 0.3 tests ([below](#wasi-03)) | SDK, examples, [tutorial](tutorials/first-actor.md); 81 KB; 104 µs of CPU per request, 250 KB per resident actor ([measured](benchmarks.md#the-same-counter-in-every-language)); no adapter (WASI 0.2 directly) |
 | **TypeScript / JavaScript** | Supported (embedded runtime) | T | [`@wasmkeep/sdk`](../sdks/typescript): esbuild, then componentize-qjs (QuickJS embedded, pre-initialized); or [ComponentizeJS](https://github.com/bytecodealliance/ComponentizeJS) (StarlingMonkey) with `--engine starlingmonkey` ([below](#typescript-on-quickjs)) | QuickJS: upstream (componentize-qjs 0.6; WasmKeep pins 0.5, built sync). StarlingMonkey: in progress | Counter, chat room and [jobs app](../examples/ts-jobs) (KV and queue clients) pass on both engines. QuickJS, the default: 1.7 MB; 230 µs of CPU per request (2.2× Rust) and 741 KB per actor (3×) ([measured](benchmarks.md#the-same-counter-in-every-language)), few Web APIs. StarlingMonkey: Web APIs and 1.5× faster plain JavaScript, for 4.6× the memory per actor ([measured](benchmarks.md#typescript-on-quickjs-against-starlingmonkey)) |
-| **Go (TinyGo)** | Supported, by exception until 0.18 | N | [Go SDK](../sdks/go); TinyGo (0.45 in CI) `-target=wasip2`, which writes a component directly | None | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 162 KB. 248 µs of CPU per request (2.4× Rust) with a p99 up to 40× its median (the garbage collector), 390 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), on the counter before the SDK: the same host calls without the wrapper); see [Go](#go). Exception: its bindings generator (`wit-bindgen-go`) is marked unmaintained upstream |
+| **Go (TinyGo)** | Supported | N | [Go SDK](../sdks/go); TinyGo (0.45 in CI) `-target=wasip2`, which writes a component directly | None | Counter, [chat room](../examples/go-chat-room) and [jobs app](../examples/go-jobs) (KV, queue and workflow clients) pass; 185 KB. 248 µs of CPU per request (2.4× Rust) with a p99 up to 40× its median (the garbage collector), 390 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language), on the counter before the SDK: the same host calls without the wrapper); see [Go](#go) |
 | **Python** | Supported, by exception until 0.18 (embedded runtime) | T | [Python SDK](../sdks/python), [componentize-py](https://github.com/bytecodealliance/componentize-py) (CPython embedded) | Upstream (componentize-py 0.26); not tried in WasmKeep | Counter, chat room and [jobs app](../examples/py-jobs) (KV and queue clients) pass. 18.7 MB, the largest; 259 µs of CPU per request (2.5× Rust) and 7.8 MB per actor (31×) ([measured](benchmarks.md#the-same-counter-in-every-language)). Exception: no outbound HTTP in the SDK yet |
 | **C / C++** | Supported, by exception until 0.18 | W | [C SDK](../sdks/c) over `wit-bindgen c`; clang + wasi-libc, the WASI 0.1 adapter | Limited upstream (a `wasm32-wasip3` target; C async bindings in progress) | Counter, [chat room](../examples/c-chat-room) and [jobs app](../examples/c-jobs) (KV and queue clients) pass; 170 KB. Performs like Rust: 110 µs of CPU per request, 244 KB per actor ([measured](benchmarks.md#the-same-counter-in-every-language)). Exception: no outbound HTTP in the SDK yet |
 | **Zig** | Supported, by exception until 0.18 | W | [Zig SDK](../sdks/zig) over the C SDK; the WASI 0.1 adapter | None (its bindings have no async) | Counter, [chat room](../examples/zig-chat-room) and [jobs app](../examples/zig-jobs) (KV and queue clients) pass; 30 KB, the smallest. Performs like Rust: 107 µs of CPU per request, 242 KB per actor (with `--stack 1048576`; Zig's 16 MiB default stack takes megabytes more) ([measured](benchmarks.md#the-same-counter-in-every-language)). Exception: no outbound HTTP in the SDK yet |
@@ -196,7 +196,7 @@ The same counter, as built by each example's `build.sh` (sizes on disk; see
 | MoonBit | 49 KB |
 | Rust | 81 KB |
 | D | 88 KB |
-| Go (TinyGo) | 162 KB |
+| Go (TinyGo) | 185 KB |
 | C | 170 KB |
 | C# | 929 KB (NativeAOT, debug sections stripped) |
 | TypeScript | 1.7 MB (QuickJS engine, the default) |
@@ -267,8 +267,10 @@ What does not work, or works differently, on QuickJS:
 
 TinyGo's `wasip2` target writes a component directly, against a WIT world
 it is given. The [Go SDK](../sdks/go) is a `wasmkeep` package over the
-bindings `wit-bindgen-go` generates (committed in the module, so an app
-needs only TinyGo): an `Actor` of optional hooks, `Exec`, `Query` and
+bindings `wit-bindgen go` generates, the same generator standard Go's
+build uses (committed in the module, so an app needs only TinyGo; their
+runtime support is a patched copy the module carries, since upstream's
+does not build with TinyGo): an `Actor` of optional hooks, `Exec`, `Query` and
 `Rows`, alarms, `Call`, WebSockets, `Env`, `Self` and a synchronous
 `Fetch` (and `FetchAll`, several at once), plus the [key-value, queue](kv-and-queues.md#go) and
 [workflow](workflows.md#go) clients. TinyGo's runtime imports
@@ -295,9 +297,15 @@ Trade-offs:
 - **TinyGo, not Go.** TinyGo compiles most of the standard library, not
   all of it (its documentation lists which packages build); the SDK keeps
   to packages it handles well (no `fmt` or reflection).
-- **Size.** 162 KB for the counter, about twice Rust's; `strconv`'s number
-  parsing alone adds about 50 KB, so the SDK reads integers from SQLite
-  without it.
+- **Size.** 185 KB for the counter, a little over twice Rust's;
+  `strconv`'s number parsing alone adds about 50 KB, so the SDK reads
+  integers from SQLite without it.
+- **Memory the host writes stays allocated.** Strings, lists and rows the
+  host returns are allocated by TinyGo's `cabi_realloc`, which the
+  generated bindings never free: each instance keeps them until it ends.
+  An actor that reads a lot of data in one instance's life (hundreds of
+  megabytes over many events) runs out of memory and its instance is
+  restarted.
 - **Not covered by the shared tests:** `SetAlarm` and the `Alarm` hook,
   `ExecDurable` and `DeleteSelf` from Go (`Call` is, through the jobs
   app's clients).
@@ -330,7 +338,7 @@ What works:
 What is missing:
 
 - **Numbers.** 2.7 MB, most of it Go's runtime (stripping custom sections
-  saves under 3%), against 162 KB on TinyGo; no numbers from
+  saves under 3%), against 185 KB on TinyGo; no numbers from
   `bench/run.sh` for CPU or memory per actor yet, so the path stays
   Experimental.
 - **Rough edges.** The build needs `-buildvcs=false` inside a git

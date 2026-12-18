@@ -22,13 +22,12 @@ PINS = {
     'WIT_BINDGEN_VERSION': r'wit-bindgen-cli@([0-9][^,\s]*)',
     'GO_VERSION': r'go-version: "([0-9.]+)"',
     'TINYGO_VERSION': r'tinygo/releases/download/v([0-9.]+)/',
-    'WIT_BINDGEN_GO_VERSION': r'wit-bindgen-go@v([0-9.]+)',
     'COMPONENTIZE_PY_VERSION': r'componentize-py==([0-9.]+)',
     'ZIGLANG_VERSION': r'ziglang==([0-9.]+)',
 }
 # Tools the release's counters do not need (their builds do not run them):
 # checked only when release.yml names them.
-OPTIONAL_IN_RELEASE = {'WIT_BINDGEN_GO_VERSION'}
+OPTIONAL_IN_RELEASE = set()
 
 
 def args(text):

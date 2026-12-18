@@ -36,6 +36,18 @@ The text under a version's heading is its GitHub release text
   alarm's own time. No format changes; nodes of earlier versions read
   such state and simply write a new entry.
 
+- **Go on TinyGo is Supported, its exception ended.** The Go SDK's TinyGo
+  side now wraps the bindings `wit-bindgen go` generates, the same
+  generator as its standard-Go side, instead of wit-bindgen-go and
+  `go.bytecodealliance.org/cm`, which are unmaintained upstream. Their
+  runtime support (`go.bytecodealliance.org/pkg`) does not build with
+  TinyGo, so the module carries a patched copy in `internal/wit`; its
+  README says what differs and when it can go. The `wasmkeep` package's API
+  is unchanged; apps rebuild with no change to their code. The counter
+  grows from 116 KB to 185 KB. `scripts/generate.sh` needs only
+  componentize-go now, and `go vet` skips its unsafe-pointer check on the
+  generated bindings.
+
 ## 0.16.0 (2026-12-18)
 
 Aggregation trees keep "preview": on TypeScript nodes a root stops
