@@ -1269,6 +1269,7 @@ rule, as the other admin calls are.
 | `max_shards` | 64 *(chosen)* | No split while the map has this many entries |
 | `min_shards` | the map's entry count when the policy is set | No merge while the map has this many entries or fewer |
 | `reopen_limit` | 3 | An automatic change whose closed window was reopened this many times is cancelled (A4) |
+| `max_numbers` | four times `max_shards` | No reading once the keeper's next shard number passes this: each reading asks every number below it (A3). `auto` is refused if it is below the keeper's next number |
 
 Sizes are bytes of the app's rows in `serving` ranges, as `inspect`
 reports them (`Store::size`). A store that reports no size (`None`)
@@ -1333,8 +1334,9 @@ At each `interval`, in `on-alarm`:
    retires one without reuse, and each reading wakes every retired
    shard. Each `inspect` counts the shard's rows (the cost `summary`
    was built to avoid), and `middle` is another scan. A keeper whose
-   next number passes four times `max_shards` stops, reason
-   `too many shards`; cell M7 reports the stall of a reading.
+   next number passes `max_numbers` stops, reason `too many shards`;
+   the operator raises `max_numbers` with `auto` to go on, knowing a
+   reading's cost. Cell M7 reports the stall of a reading.
 4. **Check what was read** (A5). Anything reported: stop, reason
    `check`, with the first line.
 5. **Decide**, if `gap` has passed since the last change ended, and
@@ -1397,8 +1399,8 @@ The reasons of a stop:
 | `silent` | Three readings in a row missed a shard |
 | `one key` | A shard is above `split_above` and every row of its largest entry is at one point |
 | `refused` | The shard refused the keeper's `start` three readings in a row |
-| `too many shards` | The keeper's next shard number passed four times `max_shards` (A3) |
-| `reopened` | An automatic change reopened its closed window `reopen_limit` times. The source cancels it itself at that reopening, as `give_up_after` cancels a change that does not converge. The keeper's `start` carries the limit after `start`'s `v1` fields; the source keeps it in a row of a table of its own (A8), keyed by the change row's `request` and written in the same transaction as the change row. A row whose request is not the change row's is ignored and deleted, so a row left by a rollback (a 0.16 shard finishes the change and deletes its change row, not this one) never limits a later operator's change. Not a value of the change row's `kind`: a shard reads an unknown `kind` as a corrupt row. A 0.16 shard ignores bytes after `start`'s fields and runs the change with no limit; the stop `not committed` still follows its give-up |
+| `too many shards` | The keeper's next shard number passed `max_numbers` (A3) |
+| `reopened` | An automatic change reopened its closed window `reopen_limit` times. The source cancels it itself at that reopening, as `give_up_after` cancels a change that does not converge. The keeper's `start` carries the limit after `start`'s `v1` fields; the source keeps it in a row of a table of its own (A8), keyed by the change row's `request` and written in the same transaction as the change row. A row whose request is not the change row's is ignored and deleted, so a row left by a rollback (a 0.16 shard finishes the change and deletes its change row, not this one) never limits a later operator's change. Not a value of the change row's `kind`: a shard reads an unknown `kind` as a corrupt row. A 0.16 shard ignores bytes after `start`'s fields, runs the change with no limit and sends no mark at `begin`, so the keeper lists that change as an operator's and no stop follows it; only a merge can reach such a shard, since it has no `middle` |
 | `not committed` | An automatic change ended any other way than committed: cancelled by a caller, given up as `stalled`, refused by the directory. An operator who cancels an automatic change does not want the next reading to start it again |
 
 So every automatic change that does not commit stops the policy. The
