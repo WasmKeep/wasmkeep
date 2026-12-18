@@ -514,7 +514,19 @@ or with a range's rows on a shard that no longer serves it
 The same holds for `actor restore` of one shard. Restoring to a point where
 no change was in progress avoids it: the keeper's `status` lists the begin
 and end times of its last 64 changes. Whatever the point, check the map
-before the app takes requests again:
+before the app takes requests again.
+
+**A map with a policy (`Admin::auto`, 0.17) is held before the restore,
+not after.** It starts changes by itself, so a change may be in flight
+that nobody started, and a restore of any of its actors, `actor restore`
+of one shard included, can put one side of it back. Until a source put
+back in the middle of a change is refused by its target (issue #686,
+item 1), it can replace rows of the target's newer copy. Hold the map
+first (step 1), then restore, then run `check` and `repair`. The policy
+stops on a `check` line when it can see one, but that is not the
+safeguard. Only the hold is. Once the map is clean and the hold is
+lifted, call `Admin::auto` again: the policy stays stopped (`held`) until
+you do.
 
 1. **Hold the map.** Deploy the shard class with the configuration value
    `WASMKEEP_SHARD_HOLD` naming the map (map names separated by commas, or
@@ -562,9 +574,11 @@ before the app takes requests again:
      there: a change without the directory's step, the only one that runs
      while the map is held.
    - Of two shards serving one range, the one the directory does not name
-     sets the range `aside`: refused, kept, never deleted by the module,
+     sets the range `aside`: refused, kept, never deleted by `repair`,
      and listed by `check` for you to export (`wasmkeep actor export`).
-     No rule can choose between two copies that both took writes.
+     No rule can choose between two copies that both took writes. Once
+     exported, `Admin::clear_aside` (0.17, map held) drops it if another
+     shard serves all of it, or reopens it on the shard the map names.
    - An `incoming` range no change brings is never dropped: it can be the
      only copy left. Sealed by its last page and named by the directory,
      it is opened; otherwise it is set aside.

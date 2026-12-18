@@ -174,7 +174,13 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   map, a `check` line, a single key above `split_above`, a change not
   committed); `admin.summary().auto` says why, and only `auto` starts it
   again. `admin.auto_off()` turns it off; a change it started finishes.
-  The keeper must be built with the Rust SDK of 0.17 or later.
+  The keeper must be built with the Rust SDK of 0.17 or later. After an
+  upgrade or a rollback of the keeper's class, call `admin.summary()`:
+  the keeper's next event wakes a policy left on, and the summary shows
+  whether it runs.
+  **With a policy on, hold the map before any restore**, `actor restore`
+  of one shard included: a change may be in flight that nobody started
+  ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 - **An `aside` range** left by a `repair` is reopened or dropped with
   `admin.clear_aside(highest, shard, lo, how)` while the map is held.
 - **After restoring an app with a sharded store, hold the map and run `check`**
