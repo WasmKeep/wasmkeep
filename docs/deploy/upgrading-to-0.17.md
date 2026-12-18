@@ -36,10 +36,9 @@ minute: about 0.43 GET/s per app and node instead of 2.
   seen within a minute, not a period.
 - **If the marker's write fails, the command fails**, and says that its
   object was written: `current` was switched, the tombstone written, the
-  secrets set made current. Nodes then see it within a minute. Run the
-  command again (a deploy of the same components, a resumed `app delete`)
-  to write the marker; do not run a rollback again, which would go one
-  more version back.
+  secrets set made current. Nodes then see it within a minute. A resumed
+  `app delete` writes the marker again. Do not run a rollback again: it
+  would go one more version back.
 - **`app delete` waits for the nodes from the marker's write**, made
   right after the tombstone (also on a run resumed with `--resume`): the
   nodes stop within a period or two of it, as before.

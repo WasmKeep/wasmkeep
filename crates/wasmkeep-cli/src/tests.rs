@@ -1179,8 +1179,10 @@ fn app_delete_removes_both_prefixes_and_keeps_the_tombstone() {
         (out, said)
     };
     let (out, said) = run("acme", "legacy");
+    // The five above, and the app's change marker the command wrote after
+    // its tombstone.
     assert!(
-        out.as_ref().unwrap().contains("5 object(s) removed"),
+        out.as_ref().unwrap().contains("6 object(s) removed"),
         "{out:?}"
     );
     assert!(said[0].contains("tombstone written"), "{said:?}");
@@ -1201,8 +1203,10 @@ fn app_delete_removes_both_prefixes_and_keeps_the_tombstone() {
             "p/state/acme/other/owners/c/n",
         ]
     );
+    // Run again: only the change marker it writes again after the
+    // tombstone, then removes.
     let (out, said) = run("acme", "legacy");
-    assert!(out.unwrap().contains("0 object(s) removed"));
+    assert!(out.unwrap().contains("1 object(s) removed"));
     assert!(said[0].contains("already deleted"), "{said:?}");
     assert!(run("acme", "none").0.is_err(), "no such app");
     assert!(run("default", "default").0.is_err(), "the implicit app");

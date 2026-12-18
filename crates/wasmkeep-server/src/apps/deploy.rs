@@ -54,8 +54,7 @@ impl AppRef {
             DeployError::Bucket(format!(
                 "{}: `current` was switched to {version} (seq {seq}); only the write of the \
                  app's change marker failed ({e}), so its nodes may take up to a minute to \
-                 run it. Do not run a rollback again (it would go one more version back); a \
-                 deploy run again writes the marker",
+                 run it. Do not run a rollback again (it would go one more version back)",
                 self.name()
             ))
         })
@@ -745,10 +744,6 @@ impl AppRef {
                 // (#577): an object a late delete took is written again
                 // from what this deploy was given.
                 self.repair_current(&current, held, &uploads).await?;
-                // A deploy run again after its marker's write failed
-                // writes it: its nodes then run the version within a
-                // period, not a minute.
-                self.announce_change().await?;
                 return Ok(Deployed {
                     previous: Some(current.version.clone()),
                     current,
