@@ -65,6 +65,7 @@ wasmkeep serve --actor hits=actor.wasm
 | `wk_alarm_set(ms)`, `wk_alarm_get(&ms)`, `wk_alarm_clear()` | The actor's single alarm, ms since the Unix epoch |
 | `wk_call(address, method, path, body, len, &resp)` | Calls another actor; `resp.status`, `resp.body`, then `wk_call_response_free` |
 | `wk_call_with_headers(address, method, path, headers, count, body, len, &resp)` | The same with request headers (`wk_header` name/value pairs) |
+| `wk_http_fetch(&req, &resp)`, `wk_http_fetch_all(reqs, count, resps)` | Outbound HTTP, one request or several at once ([below](#outbound-http)); then `wk_http_response_free` |
 | `wk_send`, `wk_send_n`, `wk_send_binary`, `wk_broadcast`, `wk_broadcast_n`, `wk_close`, `wk_connections` | WebSockets |
 | `wk_request_body_read(req, &body)`, `wk_request_header(req, "name")` | The request (`req->method`, `req->path`); body reads return false on failure (`wk_error()`, kind `body`) |
 | `wk_reply(status, fmt, ...)`, `wk_reply_copy`, `wk_reply_static` | Responses |
@@ -85,8 +86,44 @@ reported as failed. The compatibility helper
 `wk_request_body(req)` aborts on failure. Use `wk_request_body_read` to
 handle stream and allocation errors explicitly.
 
-Not in the C SDK yet: outbound HTTP, one request or
-[several at once](../../docs/languages.md#several-outbound-requests-at-once).
+## Outbound HTTP
+
+`wk_http_fetch` sends one request and waits for its response;
+`wk_http_fetch_all` sends several
+[at once](../../docs/languages.md#several-outbound-requests-at-once) and
+waits for all of them. Both behave as the Rust SDK's `http::fetch` and
+`http::fetch_all` do, and pass the same shared tests.
+
+```c
+wk_header accept[] = {{"accept", "application/json"}};
+wk_http_request req = {.url = "https://api.example.com/price", .headers = accept, .header_count = 1,
+                       .timeout_ms = 2000};
+wk_http_response r;
+if (wk_http_fetch(&req, &r)) {
+  /* r.status, r.body (wk_bytes), wk_http_header(&r, "content-type") */
+} else {
+  /* r.error, also wk_error() (kind "fetch") */
+}
+wk_http_response_free(&r);
+```
+
+`wk_http_request` fields, all but `url` optional (zero them): `method`
+(GET), `headers` and `header_count`, `body` and `body_len` (sent with its
+`content-length`), `timeout_ms` (bounds connecting, the first byte and
+each gap between bytes; 10 s), `limit` (body bytes kept, the rest dropped
+unread and not an error; 16 MiB). A status, 404 or 500 included, is never
+an error. There is no response, `ok` false and `error` set, when the
+request fails (refused, timed out, an unsupported scheme, the host's
+egress rules) and when the body breaks before its end: the error then says
+`incomplete body`, and the bytes that came are not returned.
+
+`wk_http_fetch_all(requests, count, out)` fills `out[i]` for
+`requests[i]`; one failing does not fail the others. The requests are open
+together, so the batch takes about as long as its slowest request; past
+the host's 16 open requests per actor, the rest start as earlier ones
+finish. Free every result with `wk_http_response_free`. The event waits
+meanwhile; waiting does not count against its CPU budget, but does against
+its wall-clock limit (30 s by default).
 
 ## Key-value and queues
 

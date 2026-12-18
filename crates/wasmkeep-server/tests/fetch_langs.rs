@@ -4,13 +4,15 @@
 //! built by its `build.sh`) and the TypeScript SDK's `http.fetch`
 //! (tests/guests/ts-fetch, `npm run build` and `npm run
 //! build:starlingmonkey` there), the Python SDK's `http.fetch`
-//! (tests/guests/py-fetch, built by its `build.sh`), the D SDK's `fetchUrl`
-//! and the MoonBit SDK's `fetch_url` (tests/guests/d-fetch and
-//! moonbit-fetch, each built by its `build.sh`), against a local server,
-//! must give the same answers. Each SDK's batch helper
+//! (tests/guests/py-fetch), the C SDK's `wk_http_fetch` and the Zig SDK's
+//! `fetch` over it (tests/guests/c-fetch and zig-fetch), the D SDK's
+//! `fetchUrl` and the MoonBit SDK's `fetch_url` (tests/guests/d-fetch and
+//! moonbit-fetch; each guest built by its `build.sh`), against a local
+//! server, must give the same answers. Each SDK's batch helper
 //! (`http::fetch_all`, `FetchAll`, `http.fetchAll` on both engines,
-//! `http.fetch_all`) gives those answers too, in order, and keeps its
-//! requests open at once: the server sees them in flight together.
+//! `http.fetch_all`, `wk_http_fetch_all`, `fetchAll`) gives those answers
+//! too, in order, and keeps its requests open at once: the server sees them
+//! in flight together.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -976,5 +978,58 @@ async fn python_batches() {
 async fn python_timeout() {
     if let Some(wasm) = python_guest() {
         stalled_body("python", &wasm).await;
+    }
+}
+
+/// The C SDK's `wk_http_fetch` and the Zig SDK's `fetch` over it
+/// (tests/guests/c-fetch and zig-fetch, each built by its `build.sh`): the
+/// same answers as Rust's, alone, in a batch (`wk_http_fetch_all`,
+/// `fetchAll`) and when a body stalls.
+async fn c_family(lang: &str, wasm: &[u8]) {
+    let got = answers(wasm).await;
+    check(lang, &got);
+    let rust = answers(&rust_guest()).await;
+    assert_eq!(got[..3], rust[..3], "{lang}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn c() {
+    if let Some(wasm) = prebuilt("c-fetch", "c_fetch.wasm") {
+        c_family("c", &wasm).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn c_batches() {
+    if let Some(wasm) = prebuilt("c-fetch", "c_fetch.wasm") {
+        check_batches("c", &wasm).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn c_timeout() {
+    if let Some(wasm) = prebuilt("c-fetch", "c_fetch.wasm") {
+        stalled_body("c", &wasm).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zig() {
+    if let Some(wasm) = prebuilt("zig-fetch", "zig_fetch.wasm") {
+        c_family("zig", &wasm).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zig_batches() {
+    if let Some(wasm) = prebuilt("zig-fetch", "zig_fetch.wasm") {
+        check_batches("zig", &wasm).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zig_timeout() {
+    if let Some(wasm) = prebuilt("zig-fetch", "zig_fetch.wasm") {
+        stalled_body("zig", &wasm).await;
     }
 }

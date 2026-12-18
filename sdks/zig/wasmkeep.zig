@@ -39,7 +39,7 @@ pub const version = "0.16.0";
 /// The C SDK (`wasmkeep.h`), translated.
 pub const c = @import("wasmkeep_c");
 
-pub const Error = error{ Sql, Call, Body };
+pub const Error = error{ Sql, Call, Body, Fetch };
 
 /// A blob parameter (a plain `[]const u8` binds as text).
 pub const Blob = struct { bytes: []const u8 };
@@ -332,6 +332,111 @@ pub fn replyBytes(status: u16, content_type: ?[*:0]const u8, body: []const u8) R
 /// value are copied.
 pub fn setHeader(response: *Response, name: [*:0]const u8, value: []const u8) void {
     c.wk_response_header_n(response, name, value.ptr, value.len);
+}
+
+// ------------------------------------------------------- outbound HTTP
+
+/// What `fetch` sends beside the URL. Every field is optional.
+pub const FetchOptions = struct {
+    /// GET unless given.
+    method: ?[*:0]const u8 = null,
+    headers: []const c.wk_header = &.{},
+    /// Sent with its content-length.
+    body: []const u8 = "",
+    /// Bounds connecting, the first byte of the response and each gap
+    /// between bytes; 0: 10 s.
+    timeout_ms: u32 = 0,
+    /// Bytes of the response body kept (the rest is dropped unread, and
+    /// that is not an error); 0: 16 MiB.
+    limit: usize = 0,
+};
+
+/// One request of a `fetchAll` batch.
+pub const FetchRequest = struct {
+    url: [*:0]const u8,
+    options: FetchOptions = .{},
+};
+
+/// What one request gave: a response, or why there is none (`err`). Call
+/// `deinit` when done, in both cases.
+pub const Fetched = struct {
+    raw: c.wk_http_response,
+
+    /// Whether there is a response (a status, 404 or 500 included).
+    pub fn ok(self: *const Fetched) bool {
+        return self.raw.ok;
+    }
+
+    pub fn status(self: *const Fetched) u16 {
+        return self.raw.status;
+    }
+
+    /// The whole body, or its first `limit` bytes.
+    pub fn body(self: *const Fetched) []const u8 {
+        return self.raw.body.ptr[0..self.raw.body.len];
+    }
+
+    /// The first value of a response header (any case), or null.
+    pub fn header(self: *const Fetched, name: [*:0]const u8) ?[]const u8 {
+        const v = c.wk_http_header(&self.raw, name) orelse return null;
+        return std.mem.span(v);
+    }
+
+    /// Why there is no response: `<url>: connection-refused`, or
+    /// `<url>: incomplete body: ...` for a body that broke before its end.
+    pub fn err(self: *const Fetched) ?[]const u8 {
+        const e = self.raw.@"error" orelse return null;
+        return std.mem.span(e);
+    }
+
+    pub fn deinit(self: *Fetched) void {
+        c.wk_http_response_free(&self.raw);
+    }
+};
+
+fn toRequest(url: [*:0]const u8, o: FetchOptions) c.wk_http_request {
+    return .{
+        .url = url,
+        .method = o.method,
+        .headers = o.headers.ptr,
+        .header_count = o.headers.len,
+        .body = o.body.ptr,
+        .body_len = o.body.len,
+        .timeout_ms = o.timeout_ms,
+        .limit = o.limit,
+    };
+}
+
+/// Sends a request to `url` (`http://` or `https://`) and waits for its
+/// response, as the C SDK's `wk_http_fetch` does. `error.Fetch` when there
+/// is none, or when its body breaks before its end: `lastError()` says why.
+/// The actor's event waits meanwhile; the host's egress rules apply.
+pub fn fetch(url: [*:0]const u8, options: FetchOptions) Error!Fetched {
+    var r: Fetched = undefined;
+    const request = toRequest(url, options);
+    if (!c.wk_http_fetch(&request, &r.raw)) {
+        r.deinit();
+        return error.Fetch;
+    }
+    return r;
+}
+
+/// Sends every request at once and waits for all of them: `out[i]` (which
+/// must be as long as `requests`) is what `fetch` gives for `requests[i]`,
+/// its error kept in `err()`. One failing does not fail the others. The
+/// requests are open together; past the host's 16 per actor, the rest
+/// start as earlier ones finish. `deinit` each result.
+pub fn fetchAll(requests: []const FetchRequest, out: []Fetched) void {
+    std.debug.assert(out.len == requests.len);
+    if (requests.len == 0) return;
+    const alloc = std.heap.c_allocator;
+    const raw = alloc.alloc(c.wk_http_request, requests.len) catch @panic("out of memory");
+    defer alloc.free(raw);
+    const got = alloc.alloc(c.wk_http_response, requests.len) catch @panic("out of memory");
+    defer alloc.free(got);
+    for (requests, raw) |r, *into| into.* = toRequest(r.url, r.options);
+    c.wk_http_fetch_all(raw.ptr, raw.len, got.ptr);
+    for (got, out) |g, *into| into.* = .{ .raw = g };
 }
 
 // ------------------------------------------------- key-value and queues

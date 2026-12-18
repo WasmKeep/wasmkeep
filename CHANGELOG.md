@@ -47,6 +47,20 @@ The text under a version's heading is its GitHub release text
   timeout case added for Rust and Python. This ends Python's language
   support exception (criterion 4): Python is plainly Supported. The
   counter component grows by 41 KB (18.81 to 18.85 MB).
+- **Outbound HTTP in the C and Zig SDKs**: `wk_http_fetch(&request,
+  &response)` sends one request (`wk_http_request`: `url`, `method`,
+  `headers`, `body`, `timeout_ms`, `limit`) and returns false when there is
+  no response or its body breaks before its end (`response.error`, and
+  `wk_error()` with kind `fetch`); `wk_http_fetch_all(requests, count,
+  responses)` sends several at once (at most 16 open) and fills one
+  response per request, in order; free each with `wk_http_response_free`.
+  Zig wraps them as `wk.fetch(url, options)` (`error.Fetch`) and
+  `wk.fetchAll(requests, out)`. Both pass the same `fetch_langs` cases as
+  the other SDKs (new guests `tests/guests/c-fetch` and `zig-fetch`),
+  timeouts included. This ends the C / C++ and Zig language support
+  exceptions (criterion 4): both are plainly Supported. The C counter
+  component does not change in size (the linker drops what it does not
+  call); the Zig counter grows by 8 bytes.
 
 ### Changed
 

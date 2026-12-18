@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <strings.h>
 #include <time.h>
 
 #include "actor.h"
@@ -693,4 +694,599 @@ void exports_actor_on_websocket_close(uint64_t conn, uint16_t code, actor_string
   wk_ws_close(conn, code, r ? r : "");
   free(r);
   actor_string_free(reason);
+}
+
+/* ------------------------------------------------------ outbound HTTP */
+
+/* The batch driver of the Rust, TypeScript, Go and Python SDKs: each
+ * request of a batch is a state machine moved on as far as it goes without
+ * waiting, and the batch waits on all their pollables at once. */
+
+/* Requests a batch keeps open at once: the host's limit per actor
+ * (PER_ACTOR_REQUESTS in the server's egress rules). */
+#define FETCH_MAX_OPEN 16
+/* Times a request the host refused for having too many open is tried
+ * again, FETCH_RETRY_WAIT_NS apart: the host frees a finished request's
+ * place a moment after its body ends. */
+#define FETCH_RETRIES 100
+#define FETCH_RETRY_WAIT_NS 1000000ull
+#define FETCH_DEFAULT_TIMEOUT_MS 10000u
+#define FETCH_DEFAULT_LIMIT ((size_t)16 << 20)
+
+enum fetch_phase { PHASE_QUEUED, PHASE_HEAD, PHASE_BODY, PHASE_TRAILERS, PHASE_DONE };
+
+typedef struct fetch_item {
+  const wk_http_request *request;
+  wk_http_response *out;
+  enum fetch_phase phase;
+  int tries;     /* refusals for having too many open */
+  char *sending; /* why writing the request body failed, if it did */
+  bool has_outgoing, has_future, has_response, has_body, has_stream, has_trailers;
+  wasi_http_types_own_outgoing_body_t outgoing;
+  wasi_http_types_own_future_incoming_response_t future;
+  wasi_http_types_own_incoming_response_t response;
+  wasi_http_types_own_incoming_body_t body;
+  wasi_http_types_own_input_stream_t stream;
+  wasi_http_types_own_future_trailers_t trailers;
+  wk_header *headers;
+  size_t header_count;
+  uint16_t status;
+  char *data; /* the body read so far */
+  size_t len, cap, limit;
+} fetch_item;
+
+/* wasi:http's error-code cases, as the WIT names them. */
+static const char *const error_code_names[] = {
+    "DNS-timeout", "DNS-error", "destination-not-found", "destination-unavailable",
+    "destination-IP-prohibited", "destination-IP-unroutable", "connection-refused",
+    "connection-terminated", "connection-timeout", "connection-read-timeout",
+    "connection-write-timeout", "connection-limit-reached", "TLS-protocol-error",
+    "TLS-certificate-error", "TLS-alert-received", "HTTP-request-denied",
+    "HTTP-request-length-required", "HTTP-request-body-size", "HTTP-request-method-invalid",
+    "HTTP-request-URI-invalid", "HTTP-request-URI-too-long", "HTTP-request-header-section-size",
+    "HTTP-request-header-size", "HTTP-request-trailer-section-size", "HTTP-request-trailer-size",
+    "HTTP-response-incomplete", "HTTP-response-header-section-size", "HTTP-response-header-size",
+    "HTTP-response-body-size", "HTTP-response-trailer-section-size", "HTTP-response-trailer-size",
+    "HTTP-response-transfer-coding", "HTTP-response-content-coding", "HTTP-response-timeout",
+    "HTTP-upgrade-failed", "HTTP-protocol-error", "loop-detected", "configuration-error",
+    "internal-error",
+};
+
+/* The name of `code`, which is freed. */
+static const char *error_code_name(wasi_http_types_error_code_t *code) {
+  const char *name = code->tag < sizeof error_code_names / sizeof *error_code_names
+                         ? error_code_names[code->tag]
+                         : "internal-error";
+  wasi_http_types_error_code_free(code);
+  return name;
+}
+
+static char *xstrdup(const char *s) {
+  char *out = dup_n((const uint8_t *)s, strlen(s));
+  if (!out) abort();
+  return out;
+}
+
+/* A broken stream's cause, as a heap string: its HTTP error code when the
+ * host gives one, else its debug text. Releases the error. */
+static char *stream_error_text(wasi_io_streams_stream_error_t *err) {
+  char *why;
+  if (err->tag == WASI_IO_STREAMS_STREAM_ERROR_LAST_OPERATION_FAILED) {
+    wasi_io_error_borrow_error_t borrowed = wasi_io_error_borrow_error(err->val.last_operation_failed);
+    wasi_http_types_error_code_t code;
+    if (wasi_http_types_http_error_code(borrowed, &code)) {
+      why = xstrdup(error_code_name(&code));
+    } else {
+      actor_string_t text;
+      wasi_io_error_method_error_to_debug_string(borrowed, &text);
+      why = dup_n(text.ptr, text.len);
+      if (!why) abort();
+      actor_string_free(&text);
+    }
+  } else {
+    why = xstrdup("closed");
+  }
+  release_stream_error(err);
+  return why;
+}
+
+static bool fetch_open(const fetch_item *it) {
+  return it->phase == PHASE_HEAD || it->phase == PHASE_BODY || it->phase == PHASE_TRAILERS;
+}
+
+/* Ends the request: drops what it still holds, each resource before the
+ * one it came from, and fills its response, or its error (`<url>: a b`). */
+static void fetch_end(fetch_item *it, const char *a, const char *b) {
+  if (it->has_stream) wasi_io_streams_input_stream_drop_own(it->stream);
+  if (it->has_body) wasi_http_types_incoming_body_drop_own(it->body);
+  if (it->has_trailers) wasi_http_types_future_trailers_drop_own(it->trailers);
+  if (it->has_response) wasi_http_types_incoming_response_drop_own(it->response);
+  if (it->has_future) wasi_http_types_future_incoming_response_drop_own(it->future);
+  if (it->has_outgoing) wasi_http_types_outgoing_body_drop_own(it->outgoing);
+  it->has_stream = it->has_body = it->has_trailers = it->has_response = it->has_future = it->has_outgoing = false;
+  free(it->sending);
+  it->sending = NULL;
+  it->phase = PHASE_DONE;
+  wk_http_response *out = it->out;
+  if (a == NULL) {
+    /* The body is always the response's own allocation, even empty. */
+    if (!it->data) {
+      it->data = malloc(1);
+      if (!it->data) abort();
+      it->data[0] = 0;
+    }
+    out->ok = true;
+    out->status = it->status;
+    out->body = (wk_bytes){it->data ? it->data : "", it->len};
+    out->headers = it->headers;
+    out->header_count = it->header_count;
+    out->error = NULL;
+  } else {
+    for (size_t i = 0; i < it->header_count; i++) {
+      free((char *)it->headers[i].name);
+      free((char *)it->headers[i].value);
+    }
+    free(it->headers);
+    free(it->data);
+    const char *url = it->request->url ? it->request->url : "";
+    size_t n = strlen(url) + strlen(a) + strlen(b) + 3;
+    char *m = malloc(n);
+    if (!m) abort();
+    snprintf(m, n, "%s: %s%s", url, a, b);
+    *out = (wk_http_response){0};
+    out->body = (wk_bytes){"", 0};
+    out->error = m;
+  }
+  it->headers = NULL;
+  it->header_count = 0;
+  it->data = NULL;
+}
+
+/* `url` split into scheme, authority and path with query (pointers into
+ * scratch, which it fills); the error, or NULL. */
+static const char *split_url(const char *url, char *scratch, bool *https, char **authority, char **path) {
+  const char *sep = strstr(url, "://");
+  if (!sep || sep == url) return "not an absolute URL";
+  size_t scheme_len = (size_t)(sep - url);
+  if (scheme_len == 4 && strncasecmp(url, "http", 4) == 0) {
+    *https = false;
+  } else if (scheme_len == 5 && strncasecmp(url, "https", 5) == 0) {
+    *https = true;
+  } else {
+    return "unsupported scheme";
+  }
+  const char *rest = sep + 3;
+  size_t end = strcspn(rest, "#");
+  size_t cut = strcspn(rest, "/?#");
+  if (cut > end) cut = end;
+  if (cut == 0) return "no host";
+  memcpy(scratch, rest, cut);
+  scratch[cut] = 0;
+  *authority = scratch;
+  char *p = scratch + cut + 1;
+  size_t path_len = end - cut;
+  if (path_len == 0) {
+    strcpy(p, "/");
+  } else if (rest[cut] != '/') {
+    p[0] = '/';
+    memcpy(p + 1, rest + cut, path_len);
+    p[path_len + 1] = 0;
+  } else {
+    memcpy(p, rest + cut, path_len);
+    p[path_len] = 0;
+  }
+  *path = p;
+  return NULL;
+}
+
+static wasi_http_types_method_t outgoing_method(const char *m) {
+  static const struct { const char *name; uint8_t tag; } known[] = {
+      {"GET", WASI_HTTP_TYPES_METHOD_GET},       {"HEAD", WASI_HTTP_TYPES_METHOD_HEAD},
+      {"POST", WASI_HTTP_TYPES_METHOD_POST},     {"PUT", WASI_HTTP_TYPES_METHOD_PUT},
+      {"DELETE", WASI_HTTP_TYPES_METHOD_DELETE}, {"PATCH", WASI_HTTP_TYPES_METHOD_PATCH},
+      {"OPTIONS", WASI_HTTP_TYPES_METHOD_OPTIONS},
+  };
+  wasi_http_types_method_t out = {0};
+  if (!m || !*m) {
+    out.tag = WASI_HTTP_TYPES_METHOD_GET;
+    return out;
+  }
+  for (size_t i = 0; i < sizeof known / sizeof *known; i++) {
+    if (strcasecmp(m, known[i].name) == 0) {
+      out.tag = known[i].tag;
+      return out;
+    }
+  }
+  out.tag = WASI_HTTP_TYPES_METHOD_OTHER;
+  out.val.other.ptr = (uint8_t *)m;
+  out.val.other.len = strlen(m);
+  return out;
+}
+
+/* Builds the request and hands it to the host; false (and done) if it
+ * could not. */
+static bool fetch_start(fetch_item *it) {
+  const wk_http_request *r = it->request;
+  const char *url = r->url ? r->url : "";
+  size_t url_len = strlen(url);
+  char *scratch = malloc(url_len * 2 + 4);
+  if (!scratch) abort();
+  bool https = false;
+  char *authority = NULL, *path = NULL;
+  const char *bad = split_url(url, scratch, &https, &authority, &path);
+  if (bad) {
+    if (strcmp(bad, "unsupported scheme") == 0) {
+      size_t n = (size_t)(strstr(url, "://") - url);
+      char scheme[32];
+      if (n >= sizeof scheme) n = sizeof scheme - 1;
+      memcpy(scheme, url, n);
+      scheme[n] = 0;
+      fetch_end(it, "unsupported scheme ", scheme);
+    } else {
+      fetch_end(it, bad, "");
+    }
+    free(scratch);
+    return false;
+  }
+  it->limit = r->limit ? r->limit : FETCH_DEFAULT_LIMIT;
+
+  /* The headers, then a known length rather than a chunked body: some
+   * servers refuse requests without one. */
+  bool sized = false;
+  for (size_t i = 0; i < r->header_count; i++) sized = sized || strcasecmp(r->headers[i].name, "content-length") == 0;
+  size_t count = r->header_count + (r->body_len > 0 && !sized ? 1 : 0);
+  wasi_http_types_tuple2_field_name_field_value_t *pairs = calloc(count ? count : 1, sizeof *pairs);
+  if (!pairs) abort();
+  char length[24];
+  for (size_t i = 0; i < r->header_count; i++) {
+    pairs[i].f0 = (actor_string_t){(uint8_t *)r->headers[i].name, strlen(r->headers[i].name)};
+    pairs[i].f1 = (wasi_http_types_field_value_t){(uint8_t *)r->headers[i].value, strlen(r->headers[i].value)};
+  }
+  if (count > r->header_count) {
+    snprintf(length, sizeof length, "%zu", r->body_len);
+    pairs[count - 1].f0 = (actor_string_t){(uint8_t *)"content-length", 14};
+    pairs[count - 1].f1 = (wasi_http_types_field_value_t){(uint8_t *)length, strlen(length)};
+  }
+  wasi_http_types_list_tuple2_field_name_field_value_t list = {pairs, count};
+  wasi_http_types_own_fields_t fields;
+  wasi_http_types_header_error_t herr;
+  bool fields_ok = wasi_http_types_static_fields_from_list(&list, &fields, &herr);
+  free(pairs);
+  if (!fields_ok) {
+    free(scratch);
+    fetch_end(it, "invalid headers", "");
+    return false;
+  }
+  /* Takes `fields`. */
+  wasi_http_types_own_outgoing_request_t request = wasi_http_types_constructor_outgoing_request(fields);
+  wasi_http_types_borrow_outgoing_request_t borrowed = wasi_http_types_borrow_outgoing_request(request);
+  wasi_http_types_method_t method = outgoing_method(r->method);
+  wasi_http_types_scheme_t scheme = {https ? WASI_HTTP_TYPES_SCHEME_HTTPS : WASI_HTTP_TYPES_SCHEME_HTTP, {{0}}};
+  actor_string_t auth = {(uint8_t *)authority, strlen(authority)};
+  actor_string_t pq = {(uint8_t *)path, strlen(path)};
+  bool set = wasi_http_types_method_outgoing_request_set_method(borrowed, &method) &&
+             wasi_http_types_method_outgoing_request_set_scheme(borrowed, &scheme) &&
+             wasi_http_types_method_outgoing_request_set_authority(borrowed, &auth) &&
+             wasi_http_types_method_outgoing_request_set_path_with_query(borrowed, &pq);
+  free(scratch);
+  wasi_http_types_own_outgoing_body_t outgoing;
+  if (!set || !wasi_http_types_method_outgoing_request_body(borrowed, &outgoing)) {
+    wasi_http_types_outgoing_request_drop_own(request);
+    fetch_end(it, "invalid request", "");
+    return false;
+  }
+
+  wasi_http_types_own_request_options_t options = wasi_http_types_constructor_request_options();
+  wasi_http_types_borrow_request_options_t opts = wasi_http_types_borrow_request_options(options);
+  wasi_http_types_duration_t timeout =
+      (wasi_http_types_duration_t)(r->timeout_ms ? r->timeout_ms : FETCH_DEFAULT_TIMEOUT_MS) * 1000000ull;
+  /* A host without one of these keeps its own default. */
+  (void)wasi_http_types_method_request_options_set_connect_timeout(opts, &timeout);
+  (void)wasi_http_types_method_request_options_set_first_byte_timeout(opts, &timeout);
+  (void)wasi_http_types_method_request_options_set_between_bytes_timeout(opts, &timeout);
+
+  /* Takes `request` and `options`. */
+  wasi_http_types_error_code_t err;
+  if (!wasi_http_outgoing_handler_handle(request, &options, &it->future, &err)) {
+    wasi_http_types_outgoing_body_drop_own(outgoing);
+    fetch_end(it, error_code_name(&err), "");
+    return false;
+  }
+  it->has_future = true;
+  it->outgoing = outgoing;
+  it->has_outgoing = true;
+  it->phase = PHASE_HEAD;
+  return true;
+}
+
+/* Writes the request body and finishes it. */
+static void fetch_send_body(fetch_item *it) {
+  wasi_http_types_own_outgoing_body_t outgoing = it->outgoing;
+  it->has_outgoing = false;
+  const wk_http_request *r = it->request;
+  if (r->body_len > 0) {
+    wasi_http_types_own_output_stream_t stream;
+    char *failure = NULL;
+    if (!wasi_http_types_method_outgoing_body_write(wasi_http_types_borrow_outgoing_body(outgoing), &stream)) {
+      failure = xstrdup("request body unavailable");
+    } else {
+      const uint8_t *body = r->body;
+      for (size_t at = 0; at < r->body_len && !failure; at += 4096) {
+        size_t n = r->body_len - at < 4096 ? r->body_len - at : 4096;
+        actor_list_u8_t chunk = {(uint8_t *)body + at, n};
+        wasi_io_streams_stream_error_t err;
+        if (!wasi_io_streams_method_output_stream_blocking_write_and_flush(
+                wasi_io_streams_borrow_output_stream(stream), &chunk, &err))
+          failure = stream_error_text(&err);
+      }
+      wasi_io_streams_output_stream_drop_own(stream);
+    }
+    if (failure) {
+      /* The body's stream closes when the request ends before the guest
+       * is done with it: either it failed, and the response says why, or
+       * the server already answered and closed, and that answer is the
+       * result. */
+      wasi_http_types_outgoing_body_drop_own(outgoing);
+      it->sending = failure;
+      return;
+    }
+  }
+  /* Takes `outgoing`. */
+  wasi_http_types_error_code_t err;
+  if (!wasi_http_types_static_outgoing_body_finish(outgoing, NULL, &err))
+    fetch_end(it, "sending the body: ", error_code_name(&err));
+}
+
+static void fetch_append(fetch_item *it, const uint8_t *p, size_t n) {
+  if (it->len + n > it->cap) {
+    size_t cap = it->cap ? it->cap * 2 : 4096;
+    while (cap < it->len + n) cap *= 2;
+    char *grown = realloc(it->data, cap + 1);
+    if (!grown) abort();
+    it->data = grown;
+    it->cap = cap;
+  }
+  memcpy(it->data + it->len, p, n);
+  it->len += n;
+  it->data[it->len] = 0;
+}
+
+/* Moves the request on as far as it goes without waiting. */
+static void fetch_advance(fetch_item *it) {
+  for (;;) {
+    if (it->phase == PHASE_HEAD) {
+      wasi_http_types_result_result_own_incoming_response_error_code_void_t got;
+      if (!wasi_http_types_method_future_incoming_response_get(
+              wasi_http_types_borrow_future_incoming_response(it->future), &got))
+        return;
+      if (got.is_err) {
+        if (it->sending) {
+          char *why = it->sending;
+          it->sending = NULL;
+          fetch_end(it, "sending the body: ", why);
+          free(why);
+        } else {
+          fetch_end(it, "response already taken", "");
+        }
+        continue;
+      }
+      if (got.val.ok.is_err) {
+        wasi_http_types_error_code_t *code = &got.val.ok.val.err;
+        if (code->tag == WASI_HTTP_TYPES_ERROR_CODE_CONNECTION_LIMIT_REACHED && it->tries < FETCH_RETRIES) {
+          wasi_http_types_error_code_free(code);
+          wasi_http_types_future_incoming_response_drop_own(it->future);
+          it->has_future = false;
+          free(it->sending);
+          it->sending = NULL;
+          it->tries++;
+          it->phase = PHASE_QUEUED;
+          return;
+        }
+        fetch_end(it, error_code_name(code), "");
+        continue;
+      }
+      it->response = got.val.ok.val.ok;
+      it->has_response = true;
+      wasi_http_types_borrow_incoming_response_t response = wasi_http_types_borrow_incoming_response(it->response);
+      it->status = wasi_http_types_method_incoming_response_status(response);
+      wasi_http_types_own_headers_t headers = wasi_http_types_method_incoming_response_headers(response);
+      wasi_http_types_list_tuple2_field_name_field_value_t entries;
+      wasi_http_types_method_fields_entries(wasi_http_types_borrow_fields(headers), &entries);
+      wasi_http_types_fields_drop_own(headers);
+      it->headers = calloc(entries.len ? entries.len : 1, sizeof *it->headers);
+      if (!it->headers) abort();
+      for (size_t i = 0; i < entries.len; i++) {
+        it->headers[i].name = dup_n(entries.ptr[i].f0.ptr, entries.ptr[i].f0.len);
+        it->headers[i].value = dup_n(entries.ptr[i].f1.ptr, entries.ptr[i].f1.len);
+        if (!it->headers[i].name || !it->headers[i].value) abort();
+      }
+      it->header_count = entries.len;
+      wasi_http_types_list_tuple2_field_name_field_value_free(&entries);
+      if (!wasi_http_types_method_incoming_response_consume(response, &it->body)) {
+        fetch_end(it, "response body already taken", "");
+        continue;
+      }
+      it->has_body = true;
+      if (!wasi_http_types_method_incoming_body_stream(wasi_http_types_borrow_incoming_body(it->body), &it->stream)) {
+        fetch_end(it, "incomplete body: ", "its stream was already taken");
+        continue;
+      }
+      it->has_stream = true;
+      it->phase = PHASE_BODY;
+    } else if (it->phase == PHASE_BODY) {
+      bool ended = false;
+      while (it->len < it->limit) {
+        size_t want = it->limit - it->len < 65536 ? it->limit - it->len : 65536;
+        actor_list_u8_t chunk;
+        wasi_io_streams_stream_error_t err;
+        if (!wasi_io_streams_method_input_stream_read(wasi_io_streams_borrow_input_stream(it->stream), want, &chunk,
+                                                       &err)) {
+          /* `closed` is the body's own end; a failed operation is a broken
+           * one (a reset, a close short of the Content-Length or inside a
+           * chunk, a timeout between bytes). */
+          if (err.tag == WASI_IO_STREAMS_STREAM_ERROR_CLOSED) {
+            release_stream_error(&err);
+            ended = true;
+            break;
+          }
+          char *why = stream_error_text(&err);
+          fetch_end(it, "incomplete body: ", why);
+          free(why);
+          return;
+        }
+        size_t n = chunk.len;
+        if (n) fetch_append(it, chunk.ptr, n);
+        actor_list_u8_free(&chunk);
+        if (n == 0) return; /* nothing yet */
+      }
+      if (!ended) {
+        /* At the limit: the rest is dropped unread (and not checked). */
+        fetch_end(it, NULL, NULL);
+        return;
+      }
+      /* Closed before the limit: the end, unless the trailers carry an error. */
+      wasi_io_streams_input_stream_drop_own(it->stream);
+      it->has_stream = false;
+      it->has_body = false;
+      /* Takes the body. */
+      it->trailers = wasi_http_types_static_incoming_body_finish(it->body);
+      it->has_trailers = true;
+      it->phase = PHASE_TRAILERS;
+    } else if (it->phase == PHASE_TRAILERS) {
+      wasi_http_types_result_result_option_own_trailers_error_code_void_t got;
+      if (!wasi_http_types_method_future_trailers_get(wasi_http_types_borrow_future_trailers(it->trailers), &got))
+        return;
+      if (got.is_err) {
+        fetch_end(it, "incomplete body: ", "its trailers were already taken");
+      } else if (got.val.ok.is_err) {
+        fetch_end(it, "incomplete body: ", error_code_name(&got.val.ok.val.err));
+      } else {
+        /* Trailers received are the future's child: dropped first. */
+        if (got.val.ok.val.ok.is_some) wasi_http_types_fields_drop_own(got.val.ok.val.ok.val);
+        fetch_end(it, NULL, NULL);
+      }
+      return;
+    } else {
+      return;
+    }
+  }
+}
+
+void wk_http_fetch_all(const wk_http_request *requests, size_t count, wk_http_response *out) {
+  if (count == 0) return;
+  fetch_item *items = calloc(count, sizeof *items);
+  wasi_io_poll_borrow_pollable_t *borrowed = calloc(count + 1, sizeof *borrowed);
+  wasi_io_poll_own_pollable_t *owned = calloc(count + 1, sizeof *owned);
+  if (!items || !borrowed || !owned) abort();
+  for (size_t i = 0; i < count; i++) {
+    items[i].request = &requests[i];
+    items[i].out = &out[i];
+    out[i] = (wk_http_response){0};
+  }
+  /* A refused request is started again only once a retry wait has passed. */
+  bool waited = false;
+  for (;;) {
+    /* Start what fits: every `handle` first, then the bodies. */
+    size_t open = 0;
+    for (size_t i = 0; i < count; i++) open += fetch_open(&items[i]);
+    size_t first_started = count, started = 0;
+    bool *just = calloc(count, sizeof *just);
+    if (!just) abort();
+    for (size_t i = 0; i < count && open < FETCH_MAX_OPEN; i++) {
+      fetch_item *it = &items[i];
+      if (it->phase != PHASE_QUEUED || (it->tries > 0 && !waited)) continue;
+      if (fetch_start(it)) {
+        open++;
+        started++;
+        just[i] = true;
+        if (first_started == count) first_started = i;
+      }
+    }
+    for (size_t i = first_started; started && i < count; i++)
+      if (just[i]) fetch_send_body(&items[i]);
+    free(just);
+
+    /* Advance each as far as it goes without waiting. */
+    bool retrying = false, pending = false;
+    for (size_t i = 0; i < count; i++) {
+      fetch_advance(&items[i]);
+      if (items[i].phase == PHASE_QUEUED && items[i].tries > 0) retrying = true;
+      if (items[i].phase != PHASE_DONE) pending = true;
+    }
+    if (!pending) break;
+    /* Places freed and a request waiting that may start now: start it
+     * before waiting, or it waits behind the slowest open one. (One the
+     * host just refused waits for its retry instead.) */
+    size_t still_open = 0;
+    bool startable = false;
+    for (size_t i = 0; i < count; i++) {
+      still_open += fetch_open(&items[i]);
+      startable = startable || (items[i].phase == PHASE_QUEUED && items[i].tries == 0);
+    }
+    if (still_open < FETCH_MAX_OPEN && startable) {
+      waited = false;
+      continue;
+    }
+    /* Wait for any of them, and for a moment when one is to be retried
+     * (then something is always waited for: polling nothing traps). */
+    size_t n = 0;
+    for (size_t i = 0; i < count; i++) {
+      fetch_item *it = &items[i];
+      if (it->phase == PHASE_HEAD)
+        owned[n++] = wasi_http_types_method_future_incoming_response_subscribe(
+            wasi_http_types_borrow_future_incoming_response(it->future));
+      else if (it->phase == PHASE_BODY)
+        owned[n++] = wasi_io_streams_method_input_stream_subscribe(wasi_io_streams_borrow_input_stream(it->stream));
+      else if (it->phase == PHASE_TRAILERS)
+        owned[n++] = wasi_http_types_method_future_trailers_subscribe(
+            wasi_http_types_borrow_future_trailers(it->trailers));
+    }
+    if (n == 0 && !retrying) {
+      /* Every request that was open is done, and others are still to
+       * start: there is nothing to wait for, so start them. */
+      waited = false;
+      continue;
+    }
+    size_t clock = (size_t)-1;
+    if (retrying) {
+      owned[n] = wasi_clocks_monotonic_clock_subscribe_duration(FETCH_RETRY_WAIT_NS);
+      clock = n++;
+    }
+    for (size_t i = 0; i < n; i++) borrowed[i] = wasi_io_poll_borrow_pollable(owned[i]);
+    wasi_io_poll_list_borrow_pollable_t list = {borrowed, n};
+    actor_list_u32_t ready;
+    wasi_io_poll_poll(&list, &ready);
+    waited = false;
+    for (size_t i = 0; i < ready.len; i++) waited = waited || ready.ptr[i] == clock;
+    actor_list_u32_free(&ready);
+    /* Pollables are their resources' children: dropped before any of
+     * those changes. */
+    for (size_t i = 0; i < n; i++) wasi_io_poll_pollable_drop_own(owned[i]);
+  }
+  free(items);
+  free(borrowed);
+  free(owned);
+}
+
+bool wk_http_fetch(const wk_http_request *request, wk_http_response *out) {
+  wk_http_fetch_all(request, 1, out);
+  if (!out->ok) set_error("fetch", (const uint8_t *)out->error, strlen(out->error));
+  return out->ok;
+}
+
+const char *wk_http_header(const wk_http_response *response, const char *name) {
+  for (size_t i = 0; i < response->header_count; i++)
+    if (strcasecmp(response->headers[i].name, name) == 0) return response->headers[i].value;
+  return NULL;
+}
+
+void wk_http_response_free(wk_http_response *response) {
+  for (size_t i = 0; i < response->header_count; i++) {
+    free((char *)response->headers[i].name);
+    free((char *)response->headers[i].value);
+  }
+  free((wk_header *)response->headers);
+  if (response->ok) free((char *)response->body.ptr);
+  free((char *)response->error);
+  *response = (wk_http_response){0};
 }

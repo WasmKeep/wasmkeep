@@ -131,6 +131,8 @@ for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm 
     exit 1
   fi
 done
+echo '-- crates/wasmkeep-server/tests/guests/c-fetch'
+crates/wasmkeep-server/tests/guests/c-fetch/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/py-fetch'
 crates/wasmkeep-server/tests/guests/py-fetch/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/go-fetch'
@@ -184,6 +186,8 @@ for ex in examples/zig-*/; do
   echo "-- $ex"
   ZIG="${ZIG:-zig}" "$ex/build.sh"
 done
+echo '-- crates/wasmkeep-server/tests/guests/zig-fetch'
+ZIG="${ZIG:-zig}" crates/wasmkeep-server/tests/guests/zig-fetch/build.sh
 
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \

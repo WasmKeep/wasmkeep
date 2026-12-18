@@ -59,6 +59,7 @@ of 0.57 MB, measured with huge pages on).
 | Parameters | integers, floats, bools, `null`, optionals, strings (`[]const u8`, bound as text), `wk.Blob{ .bytes = b }` |
 | `wk.setAlarm(ms)`, `wk.getAlarm()`, `wk.clearAlarm()` | The actor's single alarm, ms since the Unix epoch |
 | `wk.call(address, method, path, body)` | `CallResponse`: `status()`, `body()`, `deinit()`; `error.Call` |
+| `wk.fetch(url, options)`, `wk.fetchAll(requests, out)` | Outbound HTTP, one request or several at once ([below](#outbound-http)); `Fetched`: `status()`, `body()`, `header(name)`, `err()`, `deinit()`; `error.Fetch` |
 | `wk.send`, `wk.sendBinary`, `wk.broadcast`, `wk.close`, `wk.connectionCount`, `wk.connections` | WebSockets |
 | `req.method`, `req.path`, `req.readBody()`, `req.header("name")` | The request; `readBody` returns `error.Body` on failure (`lastError()` has the detail) |
 | `wk.reply(status, fmt, args)`, `wk.replyBytes(status, content_type, body)` | Responses |
@@ -73,8 +74,34 @@ reported as failed. The compatibility helper `req.body()`
 panics on failure; use `try req.readBody()` to propagate it or `catch` to
 handle it explicitly.
 
-Not in the Zig SDK yet: outbound HTTP, one request or
-[several at once](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#several-outbound-requests-at-once).
+## Outbound HTTP
+
+`wk.fetch` sends one request and waits for its response; `wk.fetchAll`
+sends several
+[at once](https://github.com/WasmKeep/wasmkeep/blob/main/docs/languages.md#several-outbound-requests-at-once)
+and waits for all of them. They wrap the C SDK's `wk_http_fetch` and
+`wk_http_fetch_all`, and pass the same shared tests.
+
+```zig
+var r = wk.fetch("https://api.example.com/price", .{ .timeout_ms = 2000 }) catch
+    return wk.reply(502, "{s}\n", .{wk.lastError()});
+defer r.deinit();
+return wk.reply(200, "{d}: {s}\n", .{ r.status(), r.body() });
+```
+
+`FetchOptions`, all optional: `method` (GET), `headers` (`[]const
+wk.c.wk_header`), `body` (sent with its `content-length`), `timeout_ms`
+(connecting, the first byte and each gap between bytes; 10 s), `limit`
+(body bytes kept, the rest dropped unread and not an error; 16 MiB). A
+status, 404 or 500 included, is never an error; `error.Fetch` is returned
+when the request fails or its body breaks before its end, and
+`wk.lastError()` says why (`incomplete body` for the latter).
+
+`wk.fetchAll(requests, out)` takes `[]const wk.FetchRequest` (`url`,
+`options`) and fills `out` (as long): `ok()`, `status()`, `body()`,
+`header(name)`, or `err()` for a request with no response; `deinit()`
+each. The requests are open together; past the host's 16 per actor, the
+rest start as earlier ones finish.
 
 ## Key-value and queues
 

@@ -79,7 +79,8 @@ static inline wk_value wk_blob(const void *p, size_t n) { wk_value v = {WK_BLOB,
 const char *wk_error(void);
 /* SQL failures: syntax, constraint, bind, multiple-statements,
  * quota-exceeded, not-allowed, internal. Calls: invalid-address, reentrant,
- * too-large, timeout, failed. Request body reads: body. */
+ * too-large, timeout, failed. Request body reads: body. Outbound HTTP
+ * (wk_http_fetch): fetch. */
 const char *wk_error_kind(void);
 
 /* Runs a statement that returns no rows. Returns the rows changed, or -1
@@ -240,6 +241,66 @@ static inline void wk_response_header(wk_response *r, const char *name, const ch
 /* Fails the current init or alarm event (it is retried); the message shows
  * in the host's logs. */
 void wk_fail(const char *message);
+
+/* ------------------------------------------------------ outbound HTTP */
+
+/* An outbound request: what wk_http_fetch sends. Zero every field you do
+ * not set ({0} or `= {.url = ...}`). */
+typedef struct wk_http_request {
+  const char *url;           /* http:// or https:// */
+  const char *method;        /* NULL: GET */
+  const wk_header *headers;  /* `header_count` request headers */
+  size_t header_count;
+  const void *body;          /* `body_len` bytes; sent with its content-length */
+  size_t body_len;
+  /* Bounds connecting, the first byte of the response and each gap
+   * between bytes; 0: 10 s. */
+  uint32_t timeout_ms;
+  /* Bytes of the response body kept (the rest is dropped unread, and that
+   * is not an error); 0: 16 MiB. */
+  size_t limit;
+} wk_http_request;
+
+/* What one request gave: a response (ok), or why there is none. Free with
+ * wk_http_response_free. */
+typedef struct wk_http_response {
+  bool ok;
+  uint16_t status;
+  /* The whole body, or its first `limit` bytes. */
+  wk_bytes body;
+  /* Every header in the order received, names in lower case (NUL-terminated
+   * strings). */
+  const wk_header *headers;
+  size_t header_count;
+  /* When !ok, why (NUL-terminated): `<url>: connection-refused`, or
+   * `<url>: incomplete body: ...` for a body that broke before its end.
+   * NULL when ok. */
+  const char *error;
+} wk_http_response;
+
+/* Sends a request and waits for its response, as the Rust SDK's
+ * `http::fetch` does. Returns false when there is no response, or when its
+ * body breaks before its end (a reset, a close short of its Content-Length
+ * or inside a chunk, a timeout between bytes): out->error says why, and so
+ * does wk_error() (kind "fetch"). A status, 404 or 500 included, is not an
+ * error. The actor's event waits meanwhile; waiting does not count against
+ * its CPU budget, but does against its wall-clock limit (30 s by default).
+ * The host's egress rules apply. Free out with wk_http_response_free, in
+ * both cases. */
+bool wk_http_fetch(const wk_http_request *request, wk_http_response *out);
+
+/* Sends `count` requests at once and waits for all of them: out[i] is what
+ * wk_http_fetch would give for requests[i]. One failing does not fail the
+ * others. The requests are open together, so the batch takes about as long
+ * as its slowest request; past the host's 16 open requests per actor, the
+ * rest start as earlier ones finish. Request bodies are written one after
+ * the other. Free each out[i] with wk_http_response_free. */
+void wk_http_fetch_all(const wk_http_request *requests, size_t count, wk_http_response *out);
+
+/* The first value of a response header (any case), NUL-terminated, or NULL. */
+const char *wk_http_header(const wk_http_response *response, const char *name);
+
+void wk_http_response_free(wk_http_response *response);
 
 /* -------------------------------------------------------------- hooks */
 
