@@ -286,7 +286,15 @@ async fn on_the_marker_a_node_reads_the_apps_keys_only_when_it_changed() {
 async fn below_the_floor_a_tombstone_with_no_marker_is_seen_within_a_few_periods() {
     use object_store::ObjectStoreExt as _;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    deploy(&store).await.unwrap();
+    // Deployed by a 0.16 `wasmkeep`: the app's floor is 0.16, whatever
+    // this build's version (the suites also run as the next release).
+    let v16 = wasmkeep_cluster::app_format::floor::Minor {
+        major: 0,
+        minor: 16,
+    };
+    super::app_delete::deploy_as(&store, Some(v16))
+        .await
+        .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (a, _follows) = app_node_following("a", dir.path(), &store).await.unwrap();
     settle().await;
