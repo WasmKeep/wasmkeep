@@ -791,6 +791,9 @@ pub(crate) struct Metrics {
     /// Requests, WebSocket upgrades and actor calls refused before their
     /// event ran, by [`Refusal`].
     pub(crate) admission_refused: [AtomicU64; Refusal::ALL.len()],
+    /// Of those, the events the node could not run now, by
+    /// [`Unavailable`] cause (#663).
+    pub(crate) admission_unavailable: [AtomicU64; Unavailable::ALL.len()],
     /// Connector calls (ADR 0032, section 11), by binding, kind and
     /// outcome ([`CONNECT_CALL_OUTCOMES`]), under their app's labels.
     pub(crate) connect_calls: Family<AtomicU64>,
@@ -1078,6 +1081,63 @@ impl Refusal {
 pub(crate) fn refused(why: Refusal) {
     if let Some(i) = Refusal::ALL.iter().position(|r| *r == why) {
         inc(&METRICS.admission_refused[i]);
+    }
+}
+
+/// Why the node could not run an actor's event now (503 "this node cannot
+/// run the actor now", or an `actors.call` failed with why): the fixed
+/// `cause` label of `wasmkeep_admission_unavailable_total`, and the key of
+/// its rate-limited log line (#663).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unavailable {
+    /// The class requires a value this node does not have (ADR 0016).
+    Unconfigured,
+    /// The existence check of an `existing` class did not answer.
+    Existence,
+    /// The actor's ownership could not be settled now: the bucket did not
+    /// answer, this node's lease is not valid, the actor's record is being
+    /// removed (ADR 0054), a cooldown after a failed acquisition.
+    Ownership,
+    /// This node may take no actor of the app now: it cannot open the
+    /// app's secrets (ADR 0016), the app was deleted (ADR 0028), or live
+    /// nodes do not support the app's ownership format.
+    Refused,
+    /// The actor already ran a newer deploy than this node has applied.
+    Deploy,
+    /// The actor's activation was cut (its wall clock, a lease lapse, a
+    /// stop) before it was ready.
+    Activation,
+}
+
+impl Unavailable {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Unconfigured,
+        Self::Existence,
+        Self::Ownership,
+        Self::Refused,
+        Self::Deploy,
+        Self::Activation,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Unconfigured => "unconfigured",
+            Self::Existence => "existence",
+            Self::Ownership => "ownership",
+            Self::Refused => "refused",
+            Self::Deploy => "deploy",
+            Self::Activation => "activation",
+        }
+    }
+}
+
+/// Counts one event the node could not run now, as
+/// `wasmkeep_admission_refused_total{reason="unavailable"}` and by cause
+/// ([`Metrics::admission_unavailable`]).
+pub(crate) fn unavailable(cause: Unavailable) {
+    refused(Refusal::Unavailable);
+    if let Some(i) = Unavailable::ALL.iter().position(|c| *c == cause) {
+        inc(&METRICS.admission_unavailable[i]);
     }
 }
 

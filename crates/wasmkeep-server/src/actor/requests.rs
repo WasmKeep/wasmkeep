@@ -24,6 +24,26 @@ fn not_run(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingB
     response
 }
 
+impl ServiceInner {
+    /// Counts an event this node cannot run now, by cause, and logs why
+    /// at WARN with the actor: the first of each cause in a minute, then
+    /// one line with how many more (#663). `kind`: `request` or `call`.
+    pub(super) fn not_now(&self, address: &ActorAddress, refused: &NotNow, kind: &'static str) {
+        crate::metrics::unavailable(refused.cause);
+        let cause = refused.cause.label();
+        if self.not_now_warns.allow(&self.app_labels, cause) {
+            crate::traces::warn!(
+                app = %crate::logging::named(&self.app_name),
+                actor = %crate::logging::actor(address),
+                kind = %kind,
+                cause = %cause,
+                why = %crate::logging::text(&refused.why),
+                "this node cannot run the actor now; refused, retryable"
+            );
+        }
+    }
+}
+
 /// Whether a mailbox error means the event never reached the actor: the
 /// node stopping (`Closed`), no resident slot (`Capacity`), or the actor's
 /// state could not be created (`Init`). `Gone` is not among them: the
@@ -812,13 +832,8 @@ impl ActorService {
                     "actor error\n",
                 ))
             }
-            Ok(Outcome::Refused(why)) => {
-                // At the default level, with why (#663): every path that
-                // answers this 503 (a required value not set, the secrets,
-                // a deploy behind, an activation cut, the ownership not
-                // available now) is told apart in the log.
-                tracing::info!(app = %crate::logging::named(&self.inner.app_name), actor = %crate::logging::actor(&address), %why, "event not run: this node cannot run the actor now; retry");
-                crate::metrics::refused(crate::metrics::Refusal::Unavailable);
+            Ok(Outcome::Refused(refused)) => {
+                self.inner.not_now(&address, &refused, "request");
                 Ok(not_run(crate::cluster::unavailable(
                     "this node cannot run the actor now; retry\n",
                 )))
@@ -888,11 +903,11 @@ mod tests {
     }
 
     /// #663: a request the node refuses with "this node cannot run the
-    /// actor now" leaves a line at the default level (info) that says
+    /// actor now" leaves a line at the default level (a warning) that says
     /// why, whichever path refused it: here a value the class requires is
     /// not set, a refusal that logs nothing on its own way.
     #[tokio::test]
-    async fn a_refused_request_logs_why_at_info() {
+    async fn a_refused_request_logs_why_at_the_default_level() {
         let logs = Logs::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -932,7 +947,7 @@ mod tests {
             .lines()
             .find(|l| l.contains("this node cannot run the actor now"))
             .unwrap_or_else(|| panic!("no line for the refusal in:\n{text}"));
-        assert!(line.contains("INFO"), "{line}");
+        assert!(line.contains("WARN"), "{line}");
         assert!(line.contains("TOKEN is not set"), "{line}");
         assert!(line.contains("test/refused"), "{line}");
     }

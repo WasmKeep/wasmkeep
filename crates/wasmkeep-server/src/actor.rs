@@ -509,6 +509,9 @@ struct ServiceInner {
     assets: std::sync::RwLock<Arc<crate::assets::State>>,
     limits: std::sync::RwLock<crate::apps::limits::Policies>,
     rate_limiter: crate::rate_limit::Limiter,
+    /// The log lines of events this node cannot run now, one per cause a
+    /// minute (#663).
+    not_now_warns: Arc<crate::warn_limit::WarnLimit>,
     rate_limits_pending: std::sync::atomic::AtomicBool,
     /// The rules given at start, for classes `replace_class` adds.
     start_rules: Arc<crate::access::AccessRules>,

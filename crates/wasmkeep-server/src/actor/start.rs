@@ -395,6 +395,9 @@ impl ActorService {
                 front: front_slot,
                 limits: std::sync::RwLock::new(config.limits),
                 rate_limiter: Default::default(),
+                not_now_warns: crate::warn_limit::WarnLimit::once(
+                    "this node cannot run the actor now",
+                ),
                 rate_limits_pending: std::sync::atomic::AtomicBool::new(false),
                 start_rules: rules,
                 flag_access: config.flag_access,

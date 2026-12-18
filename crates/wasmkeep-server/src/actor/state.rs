@@ -44,9 +44,10 @@ pub(super) enum Outcome<B> {
     /// Another node owns the actor; the request is handed back untouched so
     /// the caller can forward it there.
     NotOwner(String, Request<B>),
-    /// This node may not run the actor now (it cannot open the app's
-    /// secrets, ADR 0016): 503 with `Retry-After`.
-    Refused(String),
+    /// This node may not run the actor now: 503 with `Retry-After` ("this
+    /// node cannot run the actor now"), or an `actors.call` failed with
+    /// why. Logged and counted by cause where it is answered (#663).
+    Refused(NotNow),
     /// This node is draining: the request is handed back for the chosen
     /// peer, which does not own the actor yet, so it is no owner hint
     /// (ADR 0014).
@@ -57,6 +58,23 @@ pub(super) enum Outcome<B> {
     /// An outside request to an internal class
     /// ([`crate::access::Access::Internal`]).
     Forbidden,
+}
+
+/// Why this node cannot run an actor's event now: a fixed cause (the
+/// metric's label and the log's rate-limit key) and the text.
+#[derive(Debug)]
+pub(super) struct NotNow {
+    pub(super) cause: crate::metrics::Unavailable,
+    pub(super) why: String,
+}
+
+impl NotNow {
+    pub(super) fn new(cause: crate::metrics::Unavailable, why: impl Into<String>) -> Self {
+        Self {
+            cause,
+            why: why.into(),
+        }
+    }
 }
 
 /// A request `dispatch` hands back to be sent to another node: its owner,
@@ -652,70 +670,81 @@ impl ActorState {
             );
             trace.attribute("outcome", "not_run");
         }
-        trace.run(async {
-        if self.abandoned(&response_tx) {
-            return;
-        }
-        let admission = self.admit(outside).await;
-        match admission {
-            Ok(Admitted::Yes) => {}
-            Ok(Admitted::Missing) => {
-                let _ = response_tx.send(Outcome::Missing);
-                return;
-            }
-            Ok(Admitted::Unconfigured(name)) => {
-                let _ = response_tx.send(Outcome::Refused(format!("{name} is not set")));
-                return;
-            }
-            Ok(Admitted::Forbidden) => {
-                let _ = response_tx.send(Outcome::Forbidden);
-                return;
-            }
-            Ok(Admitted::Unavailable(why)) => {
-                tracing::info!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), %why, "event refused for now; retry");
-                let _ = response_tx.send(Outcome::Refused(why));
-                return;
-            }
-            Err(e) => {
-                let _ = response_tx.send(Outcome::Failed(e));
-                return;
-            }
-        }
-        // `apart`: a wake-up of this node's own, of an actor nobody holds
-        // (ADR 0041, amendment of 2026-11-22); any other is acquired here.
-        let ownership = self.ensure_owner_with(None, apart).await;
-        match ownership {
-            // Asked again after the wait for ownership (a takeover's restore
-            // can be long): whoever sent it may have gone meanwhile.
-            Ok(()) if self.abandoned(&response_tx) => {}
-            // Boxed: the engine's asynchronous support (WASI 0.3) makes
-            // the guest call's future larger than clippy's bound.
-            Ok(()) => Box::pin(self.request(req, response_tx, chain)).await,
-            Err(OwnershipError::NotOwner { owner, .. }) => {
-                let _ = response_tx.send(Outcome::NotOwner(owner, req));
-            }
-            // Sent to the peer like to an owner: it claims (or, if the
-            // request was already forwarded, answers 503).
-            Err(OwnershipError::Elsewhere { peer }) => {
-                let _ = response_tx.send(Outcome::Elsewhere(peer, req));
-            }
-            // Not now (the bucket did not answer, say): temporary, like a
-            // refusal (503 with Retry-After), not the actor's error (review
-            // finding D4). Logged above debug: an outage shows in the log.
-            Err(OwnershipError::Unavailable(e)) => {
-                tracing::info!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), why = %e, "event refused for now; retry");
-                let _ = response_tx.send(Outcome::Refused(e));
-            }
-            // A fault a retry will not fix: the actor's error (500).
-            Err(OwnershipError::Broken(e)) => {
-                let _ = response_tx.send(Outcome::Failed(e));
-            }
-            Err(OwnershipError::Refused(why)) => {
-                let _ = response_tx.send(Outcome::Refused(why));
-            }
-        }
-
-        }).await;
+        trace
+            .run(async {
+                if self.abandoned(&response_tx) {
+                    return;
+                }
+                let admission = self.admit(outside).await;
+                match admission {
+                    Ok(Admitted::Yes) => {}
+                    Ok(Admitted::Missing) => {
+                        let _ = response_tx.send(Outcome::Missing);
+                        return;
+                    }
+                    Ok(Admitted::Unconfigured(name)) => {
+                        let _ = response_tx.send(Outcome::Refused(NotNow::new(
+                            crate::metrics::Unavailable::Unconfigured,
+                            format!("{name} is not set"),
+                        )));
+                        return;
+                    }
+                    Ok(Admitted::Forbidden) => {
+                        let _ = response_tx.send(Outcome::Forbidden);
+                        return;
+                    }
+                    Ok(Admitted::Unavailable(why)) => {
+                        let _ = response_tx.send(Outcome::Refused(NotNow::new(
+                            crate::metrics::Unavailable::Existence,
+                            why,
+                        )));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = response_tx.send(Outcome::Failed(e));
+                        return;
+                    }
+                }
+                // `apart`: a wake-up of this node's own, of an actor nobody holds
+                // (ADR 0041, amendment of 2026-11-22); any other is acquired here.
+                let ownership = self.ensure_owner_with(None, apart).await;
+                match ownership {
+                    // Asked again after the wait for ownership (a takeover's restore
+                    // can be long): whoever sent it may have gone meanwhile.
+                    Ok(()) if self.abandoned(&response_tx) => {}
+                    // Boxed: the engine's asynchronous support (WASI 0.3) makes
+                    // the guest call's future larger than clippy's bound.
+                    Ok(()) => Box::pin(self.request(req, response_tx, chain)).await,
+                    Err(OwnershipError::NotOwner { owner, .. }) => {
+                        let _ = response_tx.send(Outcome::NotOwner(owner, req));
+                    }
+                    // Sent to the peer like to an owner: it claims (or, if the
+                    // request was already forwarded, answers 503).
+                    Err(OwnershipError::Elsewhere { peer }) => {
+                        let _ = response_tx.send(Outcome::Elsewhere(peer, req));
+                    }
+                    // Not now (the bucket did not answer, say): temporary, like a
+                    // refusal (503 with Retry-After), not the actor's error (review
+                    // finding D4). Logged where it is answered, rate-limited (#663).
+                    Err(OwnershipError::Unavailable(e)) => {
+                        let _ = response_tx.send(Outcome::Refused(NotNow::new(
+                            crate::metrics::Unavailable::Ownership,
+                            e,
+                        )));
+                    }
+                    // A fault a retry will not fix: the actor's error (500).
+                    Err(OwnershipError::Broken(e)) => {
+                        let _ = response_tx.send(Outcome::Failed(e));
+                    }
+                    Err(OwnershipError::Refused(why)) => {
+                        let _ = response_tx.send(Outcome::Refused(NotNow::new(
+                            crate::metrics::Unavailable::Refused,
+                            why,
+                        )));
+                    }
+                }
+            })
+            .await;
     }
 
     /// Starts an event: takes the class (with its sequence, rules and
@@ -1140,9 +1169,10 @@ impl ActorState {
         if let Err(e) = self.ensure_ready().await {
             // A newer deploy or an interrupted activation is temporary:
             // retry (503), rather than reporting an actor error.
-            let outcome = if std::mem::take(&mut self.behind_deploy) || self.activation_interrupted
-            {
-                Outcome::Refused(e)
+            let outcome = if std::mem::take(&mut self.behind_deploy) {
+                Outcome::Refused(NotNow::new(crate::metrics::Unavailable::Deploy, e))
+            } else if self.activation_interrupted {
+                Outcome::Refused(NotNow::new(crate::metrics::Unavailable::Activation, e))
             } else {
                 Outcome::Failed(e)
             };

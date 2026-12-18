@@ -449,6 +449,24 @@ fn the_alert_rules_use_only_metrics_that_exist() {
         ("wasmkeep_admission_refused_total", "reason=\"wrong_app\""),
         ("wasmkeep_admission_refused_total", "reason=\"unavailable\""),
         ("wasmkeep_admission_refused_total", "reason=\"moving\""),
+        (
+            "wasmkeep_admission_unavailable_total",
+            "cause=\"unconfigured\"",
+        ),
+        (
+            "wasmkeep_admission_unavailable_total",
+            "cause=\"existence\"",
+        ),
+        (
+            "wasmkeep_admission_unavailable_total",
+            "cause=\"ownership\"",
+        ),
+        ("wasmkeep_admission_unavailable_total", "cause=\"refused\""),
+        ("wasmkeep_admission_unavailable_total", "cause=\"deploy\""),
+        (
+            "wasmkeep_admission_unavailable_total",
+            "cause=\"activation\"",
+        ),
     ] {
         assert!(
             page.lines()
