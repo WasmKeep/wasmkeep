@@ -3252,7 +3252,8 @@ done once per runtime.
 - **Early reads once per heartbeat for the process.** A runtime whose
   trust in a peer would end before the process's next round could land
   reads it early, as before (amendment of 2026-11-20), planned against
-  the process's next round. A peer already read early by another runtime
+  the process's next round each time a round lands, as a runtime planned
+  them after its own round. A peer already read early by another runtime
   of the process for the same heartbeat is not read again: that read is
   applied to every runtime as it lands.
 - **Listings.** Each runtime keeps its listing task (discovery, and the
@@ -3285,8 +3286,7 @@ runtimes of one process with four nodes (80 for the rounds, 8 for one
 listing), against 176 before. The simulation counts 3.2 reads a round
 for process P's four nodes, against 7.9 when its runtimes read apart.
 The fence and failover tests of the cluster suite (`node_leases`,
-`failover`, `failover_wait`) take the same time as before, within 0.2 s
-each.
+`failover`, `failover_wait`) pass with their timing bounds unchanged.
 
 ### Tests
 
@@ -3294,7 +3294,13 @@ each.
   `the_runtimes_of_a_process_share_one_read_of_each_heartbeat` (two
   runtimes of one process read each of four nodes once a round between
   them; the runtime whose cluster made the transport stops, and the
-  other's trust is still renewed each round).
+  other's trust is still renewed each round);
+  `a_read_of_one_runtime_reaches_the_others_and_an_older_one_none` (a
+  read applied by one runtime renews the other's trust, and a read issued
+  before it, landing later through either runtime, moves neither back);
+  `a_trust_ending_between_two_rounds_is_read_early_in_time` (a trust
+  that ends half a period after a round is renewed by an early read
+  before it ends).
 - In `membership`: `one_round_reads_each_node_once_for_every_runtime`,
   `a_node_is_read_early_once_a_heartbeat_for_the_process`,
   `the_broken_reader_ends_with_its_first_runtime`.
