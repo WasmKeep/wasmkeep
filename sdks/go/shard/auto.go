@@ -173,6 +173,21 @@ func (a *Admin) Auto(p Policy) (AutoStatus, error) {
 		if _, _, ok := v.Size(); !ok {
 			return AutoStatus{}, errorOf(Refused, first+" reports no size: a map whose store counts no bytes cannot have a policy")
 		}
+		// And names where to cut: a shard before 0.17 has no middle route.
+		e := m.Entries[0]
+		w := new(wire.Writer).U64(e.Lo)
+		if e.Unbounded {
+			w.U64(0).U64(0)
+		} else {
+			w.U64(1).U64(e.Hi)
+		}
+		status, _, err := a.call(first, "POST", Prefix+"middle", [][2]string{}, w.Finish())
+		if err != nil {
+			return AutoStatus{}, errorOf(Call, err.Error())
+		}
+		if status == 404 || status == 501 {
+			return AutoStatus{}, errorOf(Refused, first+" names no middle: its class runs an SDK before 0.17, or its store cannot split")
+		}
 	}
 	return a.sendAuto("auto", EncodeAuto(&p))
 }

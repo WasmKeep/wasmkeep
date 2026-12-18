@@ -771,6 +771,18 @@ impl Admin {
                 e.target
             )));
         }
+        // And names where to cut: a shard of an SDK before 0.17 has no
+        // `middle` route, a store may name none.
+        if let Some(e) = map.entries.first() {
+            let (status, body) = self.call(&e.target, "middle", auto::encode_middle(e.lo, e.hi))?;
+            if status == 404 || status == 501 {
+                return Err(Error::Refused(format!(
+                    "{} names no middle ({status} {}): its class runs an SDK before 0.17, or its store cannot split",
+                    e.target,
+                    String::from_utf8_lossy(&body).trim()
+                )));
+            }
+        }
         self.send_auto(Some(&policy))
     }
     /// Turns the policy off. A change it started finishes, unless cancelled.
@@ -829,8 +841,27 @@ impl Admin {
             .iter()
             .filter(|e| e.lo < hi.unwrap_or(u64::MAX) && lo < e.hi.unwrap_or(u64::MAX))
             .collect();
-        let overlaps =
-            |a: u64, b: Option<u64>| a < hi.unwrap_or(u64::MAX) && lo < b.unwrap_or(u64::MAX);
+        let end = |h: Option<u64>| h.map_or(u128::from(u64::MAX) + 1, u128::from);
+        let overlaps = |a: u64, b: Option<u64>| u128::from(a) < end(hi) && u128::from(lo) < end(b);
+        // Whether shard `n` serves all of `[a, b)`, by its own ranges.
+        let serves = |n: u64, a: u64, b: Option<u64>| -> bool {
+            let Some(Some(v)) = report.shards.get(n as usize) else {
+                return false;
+            };
+            let mut ranges: Vec<&restore::RangeView> = v
+                .ranges
+                .iter()
+                .filter(|r| r.state == State::Serving)
+                .collect();
+            ranges.sort_by_key(|r| r.lo);
+            let mut at = u128::from(a);
+            for r in ranges {
+                if u128::from(r.lo) <= at && at < end(r.hi) {
+                    at = end(r.hi);
+                }
+            }
+            at >= end(b)
+        };
         let how = match how {
             auto::AsideHow::Reopen => {
                 if !over.iter().all(|e| e.target == me) {
@@ -838,18 +869,46 @@ impl Admin {
                         "the map does not name that shard for all of the range".into(),
                     ));
                 }
+                // Nobody else serves any of it: reopened, it is served once.
+                let elsewhere = report.shards.iter().enumerate().any(|(n, v)| {
+                    n as u64 != shard
+                        && v.as_ref().is_some_and(|v| {
+                            v.ranges
+                                .iter()
+                                .any(|r| r.state == State::Serving && overlaps(r.lo, r.hi))
+                        })
+                });
+                if elsewhere {
+                    return Err(Error::Refused(
+                        "another shard already serves part of the range".into(),
+                    ));
+                }
                 auto::AsideHow::Reopen
             }
             auto::AsideHow::Drop { .. } => {
-                let served = report.lines.iter().any(|l| match l {
-                    Line::Unserved { lo: a, hi: b } | Line::Two { lo: a, hi: b, .. } => {
-                        overlaps(*a, *b)
-                    }
-                    _ => false,
-                });
-                if over.iter().any(|e| e.target == me) || served {
+                // No line that blocks, and every part of the range served
+                // by the shard the map names there.
+                if !report.clean() {
                     return Err(Error::Refused(
-                        "another shard does not serve all of the range once".into(),
+                        "check is not clean: drop an aside range only from a clean map".into(),
+                    ));
+                }
+                let covered = over.iter().all(|e| {
+                    let a = e.lo.max(lo);
+                    let b = match (e.hi, hi) {
+                        (Some(x), Some(y)) => Some(x.min(y)),
+                        (x, None) => x,
+                        (None, y) => y,
+                    };
+                    e.target != me
+                        && self
+                            .names
+                            .shard_number(&e.target)
+                            .is_some_and(|n| serves(n, a, b))
+                });
+                if over.is_empty() || !covered {
+                    return Err(Error::Refused(
+                        "another shard does not serve all of the range".into(),
                     ));
                 }
                 auto::AsideHow::Drop {

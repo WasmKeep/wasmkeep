@@ -789,7 +789,6 @@ pub(crate) fn drive<E: Env, S: Store>(
             Action::Finish => finish(env, &mut row, now),
             Action::Cancel => {
                 let why = if row.cancel { "cancelled" } else { "gave up" };
-                super::auto::set_why(env, &row.request, why)?;
                 cancel_now(env, &mut row, now, why).map(|()| Next::Continue)
             }
             Action::Drop => drop_target(env, &mut row, now),
@@ -1233,7 +1232,6 @@ fn reopen<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Er
     // An automatic change reopened its window as often as its limit says:
     // cancelled instead (A4).
     if super::auto::limit_of(env, &row.request)?.is_some_and(|l| row.reopenings + 1 >= l) {
-        super::auto::set_why(env, &row.request, "reopened")?;
         cancel_now(env, row, now, "reopened")?;
         return Ok(Next::Continue);
     }
@@ -1263,9 +1261,12 @@ pub(crate) fn cancel_now(
     db: &mut dyn Db,
     row: &mut ChangeRow,
     now: u64,
-    _why: &str,
+    why: &str,
 ) -> Result<(), Error> {
     transaction(db, false, |db| {
+        // Why an automatic change ends uncommitted, for `end`'s outcome: in
+        // the transaction of the step.
+        super::auto::set_why(db, &row.request, why)?;
         if matches!(row.step, Step::Closed | Step::Sealed) {
             set_range(db, row.lo, State::Serving, true)?;
             row.closed_ms += now.saturating_sub(row.closed_at.unwrap_or(now));

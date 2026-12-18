@@ -1069,6 +1069,16 @@ class Admin:
             first = m.entries[0].target
             if self._inspect(first).size() is None:
                 raise ShardError("refused", f"{first} reports no size: a map whose store counts no bytes cannot have a policy")
+            # And names where to cut: a shard before 0.17 has no `middle`.
+            e = m.entries[0]
+            w = Writer().u64(e.lo)
+            w = w.u64(0).u64(0) if e.hi is None else w.u64(1).u64(e.hi)
+            try:
+                status, _ = call(first, "POST", PREFIX + "middle", {}, w.finish())
+            except CallFailed as err:
+                raise ShardError("call", str(err)) from None
+            if status in (404, 501):
+                raise ShardError("refused", f"{first} names no middle: its class runs an SDK before 0.17, or its store cannot split")
         return self._send_auto("auto", encode_auto(policy))
 
     def auto_off(self) -> AutoStatus:

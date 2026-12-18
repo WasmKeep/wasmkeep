@@ -9,7 +9,7 @@ import { Reader, Writer, toBytes } from './wire';
 import { analyze, decodeShardView, reportClean, shardViewSize, type Line, type ShardView } from './shard-restore';
 import { repairRun, encodeStep, encodeRaise, stepShard } from './shard-repair';
 import { autoOff, checkPolicy, decodeAutoStatus, encodeAuto, type AutoStatus, type Policy } from './shard-auto';
-import { Names, ShardError, invalid, PREFIX, RETRY_FOR_MS, shapeShard, checkShape, widestCut, encodeAsk, decodeKeeperStatus, decodeShardStatus, followsHint, num, bytes, end, eq, type Answer, type Route, type Kind, type KeeperStatus, type ShardStatus } from './shard-state';
+import { putHi, Names, ShardError, invalid, PREFIX, RETRY_FOR_MS, shapeShard, checkShape, widestCut, encodeAsk, decodeKeeperStatus, decodeShardStatus, followsHint, num, bytes, end, eq, type Answer, type Route, type Kind, type KeeperStatus, type ShardStatus } from './shard-state';
 export interface Io {
     nowMs(): number;
     sleepMs(ms: number): void;
@@ -258,6 +258,14 @@ export class Admin {
         const first = this.entries().entries[0];
         if (first && shardViewSize(this.inspect(first.target)) === undefined)
             throw new ShardError('refused', `${first.target} reports no size: a map whose store counts no bytes cannot have a policy`);
+        if (first) {
+            // And names where to cut: a shard before 0.17 has no `middle`.
+            const m = call(first.target, 'POST', PREFIX + 'middle', [], putHi(new Writer().u64(first.lo), first.hi).finish());
+            if ('error' in m)
+                throw new ShardError('call', m.error);
+            if (m.reply.status === 404 || m.reply.status === 501)
+                throw new ShardError('refused', `${first.target} names no middle (${m.reply.status}): its class runs an SDK before 0.17, or its store cannot split`);
+        }
         return this.sendAuto(policy);
     }
     /** Turns the policy off. A change it started finishes, unless cancelled. */
