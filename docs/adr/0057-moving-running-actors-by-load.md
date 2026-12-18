@@ -50,19 +50,23 @@ rule, by name: they return to their home (ADR 0040, section 14).
 Everything a move needs exists. An owner can move an actor it holds
 from memory, with no move key: close its sockets, flush, record the
 move, release, send the target a signed take call. That sequence is what
-the rebalance after a rejoin runs for a spread actor, and it takes an
-address and a target, not a class *(inferred: `move_home` in
-`actor/rebalancing.rs` is called only for spread classes today, and has
-nothing in it that is theirs alone)*. What is missing is a rule that
+the rebalance after a rejoin runs for a spread actor, and nothing in it
+is a spread class's own: read in the code, `move_resident`
+(`actor/moving.rs`) takes an address, a target and a key for the attempt,
+and reads neither the class nor the home; the rebalance's `move_home`
+adds only a log line and its metric. On the target, a take of an actor
+of a class that does not spread already records when it arrived
+(`take_here`), which is the rest time of section 3. What is missing is a rule that
 says **when a node should give actors away because of its load, which
 ones, to whom, and how slowly**. This record is that rule and nothing
 else.
 
 ## Decision
 
-With the setting on, a node whose resident fill has stayed more than
-25 % above the app's fill over the cluster for five minutes moves actors
-it holds to nodes that are at or under the cluster's fill: at most 20 a
+With the setting on, a node whose resident fill has stayed above the
+app's fill over the cluster, and more than 25 % above a peer's, for five
+minutes moves actors it holds to peers that stay at or under the
+cluster's fill and at 80 % of its own or less: at most 20 a
 minute, none twice within ten minutes, never one that is in an event,
 has a transaction lent or is otherwise held, and nothing while any node
 of the app joins, drains, is suspected or is away. A move is the
@@ -107,7 +111,17 @@ cluster fill `m`. It is **above** when both hold:
 
 1. **Floor.** `s >= 200`: a node under a fifth of its capacity gives
    nothing away, as it places nothing (ADR 0041, section 5, rule 1).
-2. **Margin.** `s * 4 > m * 5`: more than 25 % above the cluster's fill.
+2. **Above the mean.** `s > m`.
+3. **Margin.** Some peer that counts has a fill `c` with
+   `s * 4 > c * 5`: this node is more than 25 % above it, placement's
+   band (ADR 0041, section 5, rule 3).
+
+The margin is against a peer, not against the mean, because of what the
+mean hides. With `N - 1` equal nodes at fill `s` and one that just
+joined at 0, `m` is `s (N - 1) / N`: no node is 25 % above the mean once
+there are five nodes or more, and the empty one would never be filled.
+Against the lightest peer, each of the others is above, whatever `N`.
+The mean keeps its part: a node at or under it never gives.
 
 The node may move by load only once it has been above **without a break
 for 300 s** *(chosen)* on its own monotonic clock. Any period in which it
@@ -119,7 +133,7 @@ Moves go on, at the pace of section 4, for as long as the node stays
 above. They stop at the first period in which it is not; a new start
 needs a new 300 s.
 
-So the margin is where moves stop, and the time is what keeps a burst of
+So the band is where moves stop, and the time is what keeps a burst of
 wake-ups, a deploy or a restart from starting any. A node that joins
 changes `m` at its first heartbeat; the others, if that puts them above,
 start five minutes later, when the joiner has long settled.
@@ -162,12 +176,13 @@ others by socket count, each group in the order of their addresses.
 - its load is fresh, it has resident room, and its socket fill is below
   800 (ADR 0041, section 4);
 - it is not backed off after a failed take;
-- **it stays at or under the cluster's fill with this actor**: with
-  `actors` and `actor_room` from its heartbeat and `k` the moves by load
-  this node has started toward it since that heartbeat was first seen,
-  `(actors + k + 1) * 1000 <= m * (actors + actor_room)`;
+- **it stays at or under the cluster's fill, and at 80 % of this node's
+  fill or less, with this actor**: with `actors` and `actor_room` from
+  its heartbeat, `k` the moves by load this node has started toward it
+  since that heartbeat was first seen, and `g = min(m, s * 4 / 5)`,
+  `(actors + k + 1) * 1000 <= g * (actors + actor_room)`;
 - **this node's share of its gap is not used up**: with
-  `t = m * (actors + actor_room) / 1000`, rounded down, this node starts
+  `t = g * (actors + actor_room) / 1000`, rounded down, this node starts
   at most `(t - actors) / (N - 1)` moves toward it per heartbeat of it,
   rounded down, `N` being the nodes that count. A share of 0 moves
   nothing: there is no minimum of one, as in ADR 0041;
@@ -180,10 +195,12 @@ weights for the actor's address among those peers, then the lower
 estimated fill, then the higher weight. With no such peer the actor
 stays, and the pass looks at the next one.
 
-**Direction.** Every move by load leaves a node that is more than 25 %
-above the cluster's fill and goes to a node that, by the sender's
-estimate, stays at or under it. Between the two lies the band in which
-a node neither gives nor receives.
+**Direction.** Every move by load leaves a node above the cluster's
+fill and goes to a node that, by the sender's estimate, stays at or
+under it, across a gap of more than 25 %. A node at or under the mean
+never gives; a node above it never receives. Moves end when no node
+above the mean is more than 25 % above a node under it: the band
+placement narrows a gap to, reached here for actors that do not wake.
 
 ### 4. The limits, with their numbers
 
@@ -203,12 +220,14 @@ app in the whole cluster: a node above is never a target, and at least
 one node is at or under the mean. The values are constants in the first
 build, not settings.
 
-**How long it takes.** A node above by `e` residents (its count less the
-count at which it stands at 125 % of `m`, as `m` settles) needs about
-`300 s + e / 20` minutes. Three nodes of equal capacity, one holding all
-3,000 residents: `m` is a third of that node's fill, it stops at 1,250,
-so 1,750 moves, 88 minutes after the first five *(derived)*. This is
-slow on purpose: every move restarts an actor's instance and costs its
+**How long it takes.** A node that must give `e` residents to reach the
+band needs about `300 s + e / 20` minutes. Three nodes of equal
+capacity, one holding all 3,000 residents: it gives until the two others
+stand at 80 % of it, at about 1,154 against 923 each, so about 1,846
+moves, 92 minutes after the first five *(derived)*. Five nodes of 1,000
+residents each and a sixth that joins empty: each gives about 138, the
+joiner ends near 690 against 862, about 7 minutes after the first five,
+since five nodes give at once *(derived)*. This is slow on purpose: every move restarts an actor's instance and costs its
 callers a wait (section 5).
 
 **What the limits do not bound.** The take call carries no load and the
@@ -216,11 +235,11 @@ target does not judge it ([Alternatives](#alternatives)), so a target
 can pass the cluster's fill when senders hold different heartbeats of it
 or wake-ups reach it meanwhile. It passes it by at most what the senders
 start within one freshness horizon: `3 (N - 1)` actors at the default
-periods. A node must stand 25 % above `m` for five minutes before it
-gives anything back, so that overshoot is not a move in the other
-direction, except for capacities so small that a few residents are 25 %;
-there the rest time is what bounds it, to one move per actor per ten
-minutes.
+periods. To give anything back, a node must stand above `m` and 25 %
+above a peer for five minutes, so that overshoot is not a move in the
+other direction, except for capacities so small that a few residents are
+25 %; there the rest time is what bounds it, to one move per actor per
+ten minutes.
 
 ### 5. What a client sees
 
@@ -318,10 +337,10 @@ kept the other classes' actors start giving them to the restarted ones,
 Both rules read the same fill and only send from fuller to emptier.
 
 - Placement sends a wake-up when the waking node is more than 25 % above
-  **one peer**, and the receiver checks its own count on arrival. This
-  rule moves a resident when the node is more than 25 % above **the
-  cluster**, to a peer at or under it. Where both apply they push the
-  same way.
+  a peer, and the receiver checks its own count on arrival. This rule
+  moves a resident across the same band, and only from above the
+  cluster's fill to at or under it. Where both apply they push the same
+  way, and both stop at the same gap.
 - A moved actor is not pinned. Once it hibernates, its next wake-up is
   placed like any other, from wherever the event lands. Placement would
   send it back toward the old node only if that node were by then the
@@ -411,7 +430,7 @@ set so that 3,000 residents on one node is a fill of 600.
 
 | Cell | What runs | Passes when |
 |---|---|---|
-| L1 | 3,000 actors under steady calls, each often enough never to hibernate. The two other nodes are restarted together, so one node holds all 3,000. The setting is on | Within **120 minutes** of the last node serving, the fullest node's fill is at most 125 % of the cluster's, and stays so for 30 minutes more. Never more than 20 moves by load started in a minute on a node. No actor taken twice within 600 s. 0 acknowledged writes lost. The callers' p99 over the moving period at most twice the p99 of the 30 steady minutes after it. No move starts in the first 300 s |
+| L1 | 3,000 actors under steady calls, each often enough never to hibernate. The two other nodes are restarted together, so one node holds all 3,000. The setting is on | Within **120 minutes** of the last node serving, no node's fill is more than 25 % above another's (plus one resident per node for the shares' rounding), and it stays so for 30 minutes more. Never more than 20 moves by load started in a minute on a node. No actor taken twice within 600 s. 0 acknowledged writes lost. The callers' p99 over the moving period at most twice the p99 of the 30 steady minutes after it. No move starts in the first 300 s |
 | L2 | L1 with the setting off | 0 moves by load. Reported: how uneven the nodes are after the same time, by placement alone |
 | L3 | L1, and during the moves one node is asked to drain, then the drain withdrawn; then one node is killed | No move by load starts from the drain request until 300 s after the node serves again, nor within ten minutes of the kill plus 300 s; the invariants of L1 |
 | L4 | L1 with 20 sockets on each of 500 of the actors | Each client closed at most once per move of its actor; every client connected again; the sockets closed per period within the budget |
@@ -425,9 +444,10 @@ The rebalance's moves cannot cycle by construction: every move raises a
 weight that depends only on the actor and the node. A rule on load has
 no such order, since load changes. What bounds it instead:
 
-1. **Direction** (section 3): from above 125 % of the cluster's fill to
-   at or under 100 %, on the sender's estimate. A node in between does
-   nothing.
+1. **Direction** (section 3): from above the cluster's fill to at or
+   under it, across a gap of more than 25 %, on the sender's estimate. A
+   node that received stands at or under the mean; it gives nothing
+   until it is above the mean and 25 % above a peer.
 2. **Time.** A node gives only after 300 s above, so a node that
    received cannot give back sooner, whatever the views say.
 3. **Rest.** An actor is taken at most once per 600 s. Without it, two
@@ -456,8 +476,8 @@ a release and a conditional acquisition under the node leases, as today.
 - Each move costs the bucket what an operator's move costs: a release,
   an acquisition, a restore's reads. At rest it costs nothing: the rule
   reads heartbeats the node already reads.
-- Evenness is by count, to within 25 % of the cluster's fill. A node
-  with few, very busy actors is not relieved.
+- Evenness is by count and to the band: nodes can stay up to 25 % apart
+  for good. A node with few, very busy actors is not relieved.
 - Rooms with more than 100 sockets, spread classes and pairs kept apart
   are never moved by load.
 - One more automatic actor of change in a cluster. It is off unless
@@ -510,7 +530,8 @@ a release and a conditional acquisition under the node leases, as today.
 ## Tests
 
 - **Unit**, the pure rule in `wasmkeep-cluster` beside `rebalance::decide`:
-  the floor and the margin at their integer edges; `m` over unequal
+  the floor, the mean and the margin at their integer edges; `m` over
+  unequal
   capacities; unknown with one stale peer; the 300 s broken by one
   period; each condition of section 3 on the actor and on the target;
   the share rounded down and a share of 0; the estimate with `k`; each
@@ -520,17 +541,20 @@ a release and a conditional acquisition under the node leases, as today.
   times, actors that wake, hibernate and are placed meanwhile. For every
   seed:
   1. one holder at a time, with the moves among the events;
-  2. direction: every move started leaves a node above and names a
-     target at or under `m` on the sender's view;
+  2. direction: every move started leaves a node above `m` and names a
+     target that stays at or under `m` and at 80 % of the sender's fill
+     or less, on the sender's view;
   3. no actor is taken by a move by load twice within the rest time;
   4. no move starts under a pause, nor before 300 s above;
   5. pace: never more than 20 a minute per node, the shared two in
      flight;
   6. overshoot: a target passes `m` by at most `3 (N - 1)` residents
      through moves by load;
-  7. once quiet with fills fixed, every node is at or under 125 % of
-     `m`, or no eligible actor or target is left, within section 4's
-     time; then no move starts;
+  7. once quiet with fills fixed, no node above `m` is more than 25 %
+     above a node under it (plus the shares' rounding), or no eligible
+     actor or target is left, within section 4's time; then no move
+     starts; with one node joining `N - 1` equal ones, for `N` from 2 to
+     8, the joiner is filled to the band;
   8. spread classes and pairs kept apart are never chosen; an actor in
      an event or with a transaction lent is never chosen.
 
@@ -573,12 +597,16 @@ that ships it.
 
 ## Not verified by this record
 
-- That the owner's move from memory runs unchanged for a class that does
-  not spread, and that nothing in it reads the actor's home.
+- The owner's move was read (`move_resident`, `move_home`, `take_here`)
+  and reads neither class nor home; it was not run for a class that does
+  not spread, and the rest of `actor/moving.rs` was not read line by
+  line.
 - That a node can tell, from memory, that an actor has no event running
   or waiting, has no transaction lent, and when it was acquired.
 - That a `peer-held` class's move by this path is the drain's.
 - The wait of section 5 and the time of section 4: derived, not
   measured.
-- That 125 % of the cluster's fill is reachable at small capacities
-  without the shares stopping short of it (ADR 0041's `N - 2` effect).
+- That the band is reached at small capacities without the shares
+  stopping short of it (ADR 0041's `N - 2` effect).
+- The trigger's arithmetic for unequal capacities and for several nodes
+  above at once: worked by hand for the cases of section 4 only.
