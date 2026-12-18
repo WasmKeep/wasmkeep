@@ -115,11 +115,12 @@ struct Grant {
     state: String,
     change: Option<directory::Change>,
     version: Option<u64>,
+    target: Option<String>,
 }
 fn grant_where(db: &mut dyn Db, filter: &str, key: &[Value]) -> Result<Option<Grant>, Error> {
     let rows = db
         .query(
-            &format!("SELECT seq, caller, args, status, answer, op, state, change, version FROM wasmkeep_shard_grants WHERE {filter}"),
+            &format!("SELECT seq, caller, args, status, answer, op, state, change, version, target FROM wasmkeep_shard_grants WHERE {filter}"),
             key,
         )
         .map_err(sql)?;
@@ -136,6 +137,7 @@ fn grant_where(db: &mut dyn Db, filter: &str, key: &[Value]) -> Result<Option<Gr
         state: text(r.get(6)).ok_or_else(corrupt)?,
         change: blob(r.get(7)).map(|b| decode_change(&b)).transpose()?,
         version: int(r.get(8)),
+        target: text(r.get(9)),
     }))
 }
 fn encode_change(c: &directory::Change) -> Vec<u8> {
@@ -659,7 +661,9 @@ fn commit<E: Env, D: Dir>(
         // The map the directory answers must hold the change: a directory
         // put back by a restore can remember this `op` from a change a
         // keeper put back issued before.
-        Ok(map) if !holds(&map, &change) => ("failed", None, reply(409, "failed")),
+        Ok(map) if !holds(&map, &change, g.target.as_deref().unwrap_or_default()) => {
+            ("failed", None, reply(409, "failed"))
+        }
         Ok(map) => ("committed", Some(map.version), version_answer(map.version)),
         Err(directory::Error::Conflict(_)) => ("failed", None, reply(409, "failed")),
         Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
@@ -675,14 +679,81 @@ fn commit<E: Env, D: Dir>(
     .map_err(sql)?;
     flushed(env, answer)
 }
-/// Whether `map` holds `change`: a split's new entry, a merge's entry gone.
-fn holds(map: &Map, change: &directory::Change) -> bool {
+/// Whether `map` holds `change`: a split's new entry; a merge's entry gone
+/// and its range given to the change's `target` (#686: a map without the
+/// entry, whose range some other change gave elsewhere, does not hold it).
+fn holds(map: &Map, change: &directory::Change, target: &str) -> bool {
     match change {
         directory::Change::Split { at, target, .. } => map
             .entries
             .iter()
             .any(|e| e.lo == *at && e.target == *target),
-        directory::Change::Merge { lo, .. } => !map.entries.iter().any(|e| e.lo == *lo),
+        directory::Change::Merge { lo, .. } => {
+            !map.entries.iter().any(|e| e.lo == *lo)
+                && map.lookup(*lo).is_some_and(|e| e.target == target)
+        }
+    }
+}
+
+#[cfg(test)]
+mod holds_tests {
+    use super::*;
+
+    fn entry(lo: u64, hi: Option<u64>, target: &str) -> directory::Entry {
+        directory::Entry {
+            lo,
+            hi,
+            target: target.into(),
+            version: 1,
+            meta: Vec::new(),
+        }
+    }
+    fn map(entries: Vec<directory::Entry>) -> Map {
+        Map {
+            version: 3,
+            entries,
+        }
+    }
+
+    /// #686: a merge's map must give the merged range to the change's
+    /// target, not only have lost the right entry's `lo`.
+    #[test]
+    fn a_merge_holds_only_when_the_target_has_the_range() {
+        let merge = directory::Change::Merge {
+            lo: 100,
+            keep: directory::Keep::Left,
+            expect: 2,
+            op: "7".into(),
+        };
+        let merged = map(vec![entry(0, None, "kv/m.0")]);
+        assert!(holds(&merged, &merge, "kv/m.0"));
+        // The entry at 100 is gone, but the range went to another shard:
+        // a map some other change made, not this one.
+        let other = map(vec![
+            entry(0, Some(50), "kv/m.0"),
+            entry(50, None, "kv/m.4"),
+        ]);
+        assert!(!holds(&other, &merge, "kv/m.0"));
+        assert!(!holds(&merged, &merge, "kv/m.2"));
+    }
+
+    #[test]
+    fn a_split_holds_its_new_entry() {
+        let split = directory::Change::Split {
+            lo: 0,
+            at: 100,
+            target: "kv/m.1".into(),
+            meta: Vec::new(),
+            expect: 1,
+            op: "3".into(),
+        };
+        let m = map(vec![
+            entry(0, Some(100), "kv/m.0"),
+            entry(100, None, "kv/m.1"),
+        ]);
+        assert!(holds(&m, &split, "kv/m.1"));
+        let m = map(vec![entry(0, None, "kv/m.0")]);
+        assert!(!holds(&m, &split, "kv/m.1"));
     }
 }
 /// Releases the grant once committed, failed, or cancelled before any
