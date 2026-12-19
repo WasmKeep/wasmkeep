@@ -297,6 +297,15 @@ The text under a version's heading is its GitHub release text
   `--app`, its prefix removed by hand while the node ran), carried the
   old incarnation's floor into the new record. It now carries nothing,
   as on an absent record.
+- **A crashed node that ownership records still name no longer costs a
+  sweep of every record each ten minutes** (#600, ADR 0054, amendment
+  29). The lease remover kept such a node's lease, as it must, but swept
+  the records of the whole prefix again at each hold-back, for good:
+  about one listing request per 1,000 records every ten minutes per such
+  node. It now reads only the record that named the node: while that
+  record still names it, the lease is held back again with that one
+  read; once it no longer does, a full sweep judges the lease again, as
+  before. Nothing is removed on that read alone.
 
 ## 0.16.1 (2026-12-19)
 

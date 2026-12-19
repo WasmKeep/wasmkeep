@@ -219,6 +219,13 @@ async fn a_record_naming_the_node_keeps_its_lease() {
     let done = round(&mut r, &b, now).await;
     assert!(done.removed.is_empty(), "{done:?}");
     assert_eq!(done.named, ["free", "held"]);
+    // "held" was kept by the record that named it, read alone (#600);
+    // "free" went through a sweep. Next time both are kept by a read of
+    // what blocked them alone, the unreadable object for "free".
+    assert_eq!(done.blocker_reads, 1, "{done:?}");
+    let next = round(&mut r, &b, now + HOLD_BACK_MS).await;
+    assert_eq!(next.named, ["free", "held"], "{next:?}");
+    assert_eq!((next.pages, next.blocker_reads), (0, 2), "{next:?}");
 }
 
 /// A record that names the node as the witness or the tail of acknowledged
@@ -626,6 +633,7 @@ fn small(page: usize, pages: usize, parallel: usize) -> Settings {
             pages,
             parallel,
             judged_max: JUDGED_MAX,
+            blocker_reads: BLOCKER_READS,
         },
         ..settings()
     }
@@ -995,7 +1003,10 @@ async fn with_100000_records_each_round_stays_inside_its_budget() {
     clock.set(clock.get() + HOLD_BACK_MS + 1);
     let gets = b.gets.get();
     let second = sweep(&mut r, &b, &clock, &s).await;
-    assert_eq!(b.gets.get() - gets, 1);
+    // The record that named the node, read alone first (#600), then the
+    // sweep its change starts, which reads only that record again.
+    assert_eq!(second[0].blocker_reads, 1, "{:?}", second[0]);
+    assert_eq!(b.gets.get() - gets, 2);
     let last = second.last().unwrap();
     assert!(last.named.is_empty(), "{last:?}");
     assert_eq!(last.removed, ["n"], "{last:?}");
@@ -1016,4 +1027,452 @@ fn judgments_are_kept_by_128_bit_hashes() {
     distinct.sort_unstable();
     distinct.dedup();
     assert_eq!(distinct.len(), keys.len());
+}
+
+/// #600, item 2: a node that crashed and that a record still names is not
+/// swept for again at each hold-back. The record that named it is read
+/// alone: while it still names the node, the lease is held back again with
+/// no listing of `owners/` and one read; once it no longer does, a full
+/// sweep judges the lease again, which removes it when nothing else names
+/// it.
+#[tokio::test]
+async fn an_unchanged_blocker_is_read_alone_not_swept_again() {
+    let inner = bucket();
+    let start = now();
+    finalized(&inner).await;
+    released(&inner, "n", start - 2 * DAY).await;
+    for i in 0..30 {
+        put(
+            &inner,
+            &format!("state/acme/shop/owners/c/r{i:02}"),
+            free_record(),
+        )
+        .await;
+    }
+    put(&inner, "state/acme/shop/owners/c/z", record_naming("n")).await;
+    let clock = std::cell::Cell::new(start);
+    let b = Timed::new(inner, &clock);
+    let s = small(10, 10, 4);
+    let mut r = Remover::new();
+    let first = sweep(&mut r, &b, &clock, &s).await;
+    assert_eq!(first.last().unwrap().named, ["n"]);
+    for _ in 0..3 {
+        clock.set(clock.get() + HOLD_BACK_MS + 1);
+        let gets = b.gets.get();
+        let again = timed_round_with(&mut r, &b, &s).await;
+        assert_eq!(again.named, ["n"], "{again:?}");
+        assert_eq!(again.kept, ["n"], "{again:?}");
+        assert_eq!(again.pages, 0, "no listing of owners/: {again:?}");
+        assert_eq!(again.record_reads, 0, "{again:?}");
+        assert_eq!(again.blocker_reads, 1, "{again:?}");
+        assert_eq!(b.gets.get() - gets, 1);
+        assert!(!again.swept);
+        // Held back between: nothing read.
+        let gets = b.gets.get();
+        let quiet = timed_round_with(&mut r, &b, &s).await;
+        assert_eq!(quiet, Round::default());
+        assert_eq!(b.gets.get(), gets);
+    }
+    // Freed: the next hold-back sweeps, and removes the lease.
+    put(&b.inner, "state/acme/shop/owners/c/z", free_record()).await;
+    clock.set(clock.get() + HOLD_BACK_MS + 1);
+    let last = sweep(&mut r, &b, &clock, &s).await;
+    assert_eq!(last[0].blocker_reads, 1, "{:?}", last[0]);
+    assert!(last[0].pages > 0, "{:?}", last[0]);
+    assert_eq!(last.last().unwrap().removed, ["n"], "{last:?}");
+}
+
+async fn timed_round_with(r: &mut Remover, b: &Timed<'_>, s: &Settings) -> Round {
+    r.round(
+        b,
+        &crate::lease::tests::At(b.clock),
+        "acme/shop",
+        s,
+        std::future::pending,
+        || true,
+    )
+    .await
+    .unwrap()
+}
+
+/// Two records name the node; the one that blocked it is freed. That frees
+/// nothing by itself: a full sweep follows, finds the other, and keeps the
+/// lease, which the other then blocks. Cleared on the freed blocker alone
+/// (the broken variant), the lease is removed while a record names its
+/// node.
+#[tokio::test]
+async fn a_freed_blocker_starts_a_sweep_and_never_clears_by_itself() {
+    async fn run(fault: Fault) -> (Round, Round) {
+        let b = bucket();
+        let now = now();
+        finalized(&b).await;
+        released(&b, "n", now - 2 * DAY).await;
+        put(&b, "state/acme/blog/owners/c/x", record_naming("n")).await;
+        put(&b, "state/acme/shop/owners/c/y", record_naming("n")).await;
+        let mut r = Remover::with_fault(fault);
+        let first = round(&mut r, &b, now).await;
+        assert_eq!(first.named, ["n"], "{first:?}");
+        put(&b, "state/acme/blog/owners/c/x", free_record()).await;
+        let second = round(&mut r, &b, now + HOLD_BACK_MS).await;
+        put(&b, "state/acme/shop/owners/c/y", free_record()).await;
+        let third = round(&mut r, &b, now + 2 * HOLD_BACK_MS).await;
+        (second, third)
+    }
+    let (second, third) = run(Fault::None).await;
+    assert_eq!(second.named, ["n"], "{second:?}");
+    assert_eq!(second.blocker_reads, 1, "{second:?}");
+    assert!(second.swept, "the freed blocker starts a sweep: {second:?}");
+    assert!(second.removed.is_empty(), "{second:?}");
+    // Now blocked by `y`: read alone, found freed, swept, removed.
+    assert_eq!(third.blocker_reads, 1, "{third:?}");
+    assert!(third.swept, "{third:?}");
+    assert_eq!(third.removed, ["n"], "{third:?}");
+    let (broken, _) = run(Fault::BlockerFreedClears).await;
+    assert_eq!(broken.removed, ["n"], "the broken variant: {broken:?}");
+}
+
+/// A blocker taken as unchanged whatever it holds (the broken variant)
+/// keeps the lease for good once the record is gone: the read must judge
+/// what it finds.
+#[tokio::test]
+async fn a_blocker_kept_whatever_it_holds_never_frees_the_lease() {
+    async fn removed(fault: Fault) -> Vec<String> {
+        let b = bucket();
+        let now = now();
+        finalized(&b).await;
+        released(&b, "n", now - 2 * DAY).await;
+        put(&b, "state/acme/shop/owners/c/x", record_naming("n")).await;
+        let mut r = Remover::with_fault(fault);
+        let first = round(&mut r, &b, now).await;
+        assert_eq!(first.named, ["n"], "{first:?}");
+        Keys::delete(&b, "state/acme/shop/owners/c/x")
+            .await
+            .unwrap();
+        let mut removed = Vec::new();
+        for i in 1..4 {
+            removed.extend(round(&mut r, &b, now + i * HOLD_BACK_MS).await.removed);
+        }
+        removed
+    }
+    assert_eq!(removed(Fault::None).await, ["n"], "a blocker gone frees");
+    assert!(removed(Fault::BlockerKept).await.is_empty());
+}
+
+/// The blocker is remembered for the lease's version: a lease written
+/// again (a node that started under the id and was released again) is
+/// judged by a full sweep, as any lease at a new version.
+#[tokio::test]
+async fn a_lease_written_again_is_swept_again() {
+    let b = bucket();
+    let now = now();
+    finalized(&b).await;
+    released(&b, "n", now - 2 * DAY).await;
+    put(&b, "state/acme/shop/owners/c/x", record_naming("n")).await;
+    let mut r = Remover::new();
+    assert_eq!(round(&mut r, &b, now).await.named, ["n"]);
+    // Listed as written later: a remover reads again a key whose time
+    // changed (in milliseconds).
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    released(&b, "n", now - 2 * DAY + 1).await;
+    let again = round(&mut r, &b, now + HOLD_BACK_MS).await;
+    assert_eq!(again.blocker_reads, 0, "{again:?}");
+    assert!(again.swept && again.pages > 0, "{again:?}");
+    assert_eq!(again.named, ["n"], "{again:?}");
+}
+
+/// More blockers than the bound, each still naming its node at every
+/// hold-back: the keys are read longest-unread first, so the highest key
+/// is read too. Freed, its lease reaches a sweep and is removed within a
+/// bounded number of rounds. Read lowest key first, the lowest blockers'
+/// leases come due again before the highest is ever read, and it waits
+/// for good.
+#[tokio::test]
+async fn blockers_past_the_bound_are_read_in_turn() {
+    let b = bucket();
+    let now = now();
+    finalized(&b).await;
+    let ids = ["n1", "n2", "n3"];
+    for id in ids {
+        released(&b, id, now - 2 * DAY).await;
+        put(
+            &b,
+            &format!("state/acme/shop/owners/c/{id}"),
+            record_naming(id),
+        )
+        .await;
+    }
+    let s = Settings {
+        scan: Scan {
+            blocker_reads: 2,
+            parallel: 1,
+            ..Scan::default()
+        },
+        ..settings()
+    };
+    let mut r = Remover::new();
+    let first = round_with(&mut r, &b, now, &s).await;
+    assert_eq!(first.named, ids, "{first:?}");
+    // The highest key's record freed: only a read of it starts the sweep
+    // that removes its lease.
+    put(&b, "state/acme/shop/owners/c/n3", free_record()).await;
+    let mut removed = Vec::new();
+    for k in 1..=4 {
+        let done = round_with(&mut r, &b, now + k * HOLD_BACK_MS, &s).await;
+        assert!(done.blocker_reads <= 2, "{done:?}");
+        removed.extend(done.removed);
+        if !removed.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(removed, ["n3"], "the highest blocker was never read");
+}
+
+/// A bound of 0 reads one key a round, as a page of 0 lists one key: the
+/// remembered leases never wait for good.
+#[tokio::test]
+async fn a_bound_of_zero_still_reads_one_blocker() {
+    let b = bucket();
+    let now = now();
+    finalized(&b).await;
+    released(&b, "n", now - 2 * DAY).await;
+    put(&b, "state/acme/shop/owners/c/x", record_naming("n")).await;
+    let s = Settings {
+        scan: Scan {
+            blocker_reads: 0,
+            ..Scan::default()
+        },
+        ..settings()
+    };
+    let mut r = Remover::new();
+    assert_eq!(round_with(&mut r, &b, now, &s).await.named, ["n"]);
+    put(&b, "state/acme/shop/owners/c/x", free_record()).await;
+    let next = round_with(&mut r, &b, now + HOLD_BACK_MS, &s).await;
+    assert_eq!(next.blocker_reads, 1, "{next:?}");
+    assert_eq!(next.removed, ["n"], "{next:?}");
+}
+
+/// A blocker rewritten to name another node no longer keeps the lease: a
+/// sweep judges it again (and finds nothing else naming it).
+#[tokio::test]
+async fn a_blocker_naming_another_node_sends_the_lease_to_a_sweep() {
+    let b = bucket();
+    let now = now();
+    finalized(&b).await;
+    released(&b, "n", now - 2 * DAY).await;
+    put(&b, "state/acme/shop/owners/c/x", record_naming("n")).await;
+    let mut r = Remover::new();
+    assert_eq!(round(&mut r, &b, now).await.named, ["n"]);
+    put(&b, "state/acme/shop/owners/c/x", record_naming("other")).await;
+    let next = round(&mut r, &b, now + HOLD_BACK_MS).await;
+    assert_eq!(next.blocker_reads, 1, "{next:?}");
+    assert!(next.kept.is_empty() && next.swept, "{next:?}");
+    assert_eq!(next.removed, ["n"], "{next:?}");
+}
+
+/// An object that was not a record and is now one naming nobody frees
+/// what it blocked: those leases go to a sweep.
+#[tokio::test]
+async fn an_unreadable_blocker_that_becomes_a_record_frees_its_leases() {
+    let b = bucket();
+    let now = now();
+    finalized(&b).await;
+    released(&b, "n", now - 2 * DAY).await;
+    put(&b, "state/acme/shop/owners/c/junk", b"junk".to_vec()).await;
+    let mut r = Remover::new();
+    assert_eq!(round(&mut r, &b, now).await.named, ["n"]);
+    put(&b, "state/acme/shop/owners/c/junk", free_record()).await;
+    let next = round(&mut r, &b, now + HOLD_BACK_MS).await;
+    assert_eq!(next.blocker_reads, 1, "{next:?}");
+    assert_eq!(next.removed, ["n"], "{next:?}");
+}
+
+/// Two leases one key blocks cost one read between them.
+#[tokio::test]
+async fn leases_sharing_a_blocker_share_its_read() {
+    let b = bucket();
+    let now = now();
+    finalized(&b).await;
+    for id in ["n1", "n2"] {
+        released(&b, id, now - 2 * DAY).await;
+    }
+    put(&b, "state/acme/shop/owners/c/junk", b"junk".to_vec()).await;
+    let mut r = Remover::new();
+    assert_eq!(round(&mut r, &b, now).await.named, ["n1", "n2"]);
+    let next = round(&mut r, &b, now + HOLD_BACK_MS).await;
+    assert_eq!(next.blocker_reads, 1, "{next:?}");
+    assert_eq!(next.kept, ["n1", "n2"], "{next:?}");
+    assert_eq!(next.pages, 0, "{next:?}");
+}
+
+/// At most [`Scan::blocker_reads`] blockers are read a round. A lease
+/// whose blocker is not read this round waits for a later one: it starts
+/// no sweep.
+#[tokio::test]
+async fn blocker_reads_are_bounded_and_the_rest_wait() {
+    let b = bucket();
+    let now = now();
+    finalized(&b).await;
+    for id in ["n1", "n2"] {
+        released(&b, id, now - 2 * DAY).await;
+        put(
+            &b,
+            &format!("state/acme/shop/owners/c/{id}"),
+            record_naming(id),
+        )
+        .await;
+    }
+    let s = Settings {
+        scan: Scan {
+            blocker_reads: 1,
+            ..Scan::default()
+        },
+        ..settings()
+    };
+    let mut r = Remover::new();
+    let first = round_with(&mut r, &b, now, &s).await;
+    assert_eq!(first.named, ["n1", "n2"], "{first:?}");
+    let t = now + HOLD_BACK_MS;
+    let second = round_with(&mut r, &b, t, &s).await;
+    assert_eq!(second.blocker_reads, 1, "{second:?}");
+    assert_eq!(second.named, ["n1"], "{second:?}");
+    assert_eq!(second.pages, 0, "the other waits, unswept: {second:?}");
+    let third = round_with(&mut r, &b, t + 1, &s).await;
+    assert_eq!(third.blocker_reads, 1, "{third:?}");
+    assert_eq!(third.named, ["n2"], "{third:?}");
+    assert_eq!(third.pages, 0, "{third:?}");
+    assert_eq!(round_with(&mut r, &b, t + 2, &s).await, Round::default());
+}
+
+/// A failed read of a blocker stops the round: never taken for a record
+/// that names the node, nor for one that does not.
+#[tokio::test]
+async fn a_failed_blocker_read_stops_the_round() {
+    let inner = bucket();
+    let start = now();
+    finalized(&inner).await;
+    released(&inner, "n", start - 2 * DAY).await;
+    put(&inner, "state/acme/shop/owners/c/x", record_naming("n")).await;
+    let clock = std::cell::Cell::new(start);
+    let b = Failing {
+        timed: Timed::new(inner, &clock),
+        fail: std::cell::Cell::new(false),
+    };
+    let s = settings();
+    let mut r = Remover::new();
+    let first = failing_round(&mut r, &b, &clock, &s).await;
+    assert_eq!(first.named, ["n"], "{first:?}");
+    clock.set(clock.get() + HOLD_BACK_MS + 1);
+    b.fail.set(true);
+    let failed = failing_round(&mut r, &b, &clock, &s).await;
+    assert!(failed.failed.is_some(), "{failed:?}");
+    assert!(failed.named.is_empty(), "{failed:?}");
+    assert!(failed.removed.is_empty(), "{failed:?}");
+    assert_eq!(failed.pages, 0, "{failed:?}");
+    assert!(present(&b.timed.inner, "nodes/n").await);
+    // Answering again after the pause: read alone again, still named.
+    b.fail.set(false);
+    clock.set(clock.get() + HOLD_BACK_MS + 1);
+    let next = failing_round(&mut r, &b, &clock, &s).await;
+    assert_eq!(next.named, ["n"], "{next:?}");
+    assert_eq!((next.pages, next.blocker_reads), (0, 1), "{next:?}");
+}
+
+async fn failing_round(
+    r: &mut Remover,
+    b: &Failing<'_>,
+    clock: &std::cell::Cell<u64>,
+    s: &Settings,
+) -> Round {
+    r.round(
+        b,
+        &crate::lease::tests::At(clock),
+        "acme/shop",
+        s,
+        std::future::pending,
+        || true,
+    )
+    .await
+    .unwrap()
+}
+
+/// [`Timed`], whose reads under `owners/` fail while `fail` is set.
+struct Failing<'a> {
+    timed: Timed<'a>,
+    fail: std::cell::Cell<bool>,
+}
+
+impl Bucket for Failing<'_> {
+    async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, Version)>, BucketError> {
+        if self.fail.get() && key.contains("/owners/") {
+            return Err(BucketError::Unavailable("down".into()));
+        }
+        self.timed.get(key).await
+    }
+    async fn create(&self, key: &str, body: Vec<u8>) -> Result<Version, BucketError> {
+        self.timed.create(key, body).await
+    }
+    async fn replace(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        expected: &Version,
+    ) -> Result<Version, BucketError> {
+        self.timed.replace(key, body, expected).await
+    }
+}
+
+impl Keys for Failing<'_> {
+    async fn list_keys(&self, prefix: &str) -> Result<Vec<(String, u64)>, BucketError> {
+        self.timed.list_keys(prefix).await
+    }
+    async fn put_empty(&self, key: &str) -> Result<(), BucketError> {
+        self.timed.put_empty(key).await
+    }
+    async fn put_body(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError> {
+        self.timed.put_body(key, body).await
+    }
+    async fn get_body(&self, key: &str) -> Result<Option<Vec<u8>>, BucketError> {
+        self.timed.get_body(key).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), BucketError> {
+        Keys::delete(&self.timed, key).await
+    }
+}
+
+impl Directory for Failing<'_> {
+    async fn put(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError> {
+        Directory::put(&self.timed, key, body).await
+    }
+    async fn list(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, BucketError> {
+        Directory::list(&self.timed, prefix).await
+    }
+    async fn read(&self, keys: &[String]) -> Result<Vec<(String, Vec<u8>)>, BucketError> {
+        self.timed.read(keys).await
+    }
+}
+
+impl Store for Failing<'_> {
+    async fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>, BucketError> {
+        Store::list(&self.timed, prefix).await
+    }
+    async fn list_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        max: usize,
+    ) -> Result<crate::store::Page, BucketError> {
+        self.timed.list_page(prefix, after, max).await
+    }
+    async fn list_dirs(&self, prefix: &str) -> Result<Vec<String>, BucketError> {
+        self.timed.list_dirs(prefix).await
+    }
+    async fn copy(&self, from: &str, to: &str) -> Result<(), BucketError> {
+        self.timed.copy(from, to).await
+    }
+    async fn put(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError> {
+        Store::put(&self.timed, key, body).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), BucketError> {
+        Store::delete(&self.timed, key).await
+    }
 }

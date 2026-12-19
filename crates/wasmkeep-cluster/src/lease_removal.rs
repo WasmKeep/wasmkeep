@@ -68,6 +68,19 @@
 //! answers only for leases read before its first page: a record it passed
 //! may have been written before a later lease's read.
 //!
+//! A lease a sweep found named keeps the key of what named it (the first
+//! record naming its node, or the first object that is not a record) for
+//! the version that sweep answered for (#600). Due again at that version,
+//! that key alone is read, [`BLOCKER_READS`] keys a round at most, the
+//! longest unread first (none waits for good past the bound): while
+//! it still names the node, or is still not a record, the lease is held
+//! back again and begins no sweep. A crashed node that records still name
+//! thus costs one read per hold-back, not a sweep of the prefix. Gone, or
+//! naming the node no longer, the key is forgotten and the lease goes to
+//! a sweep as any due lease: that read never clears a lease, as another
+//! record may name its node. The keys are lost with a restart or a change
+//! of remover, which then sweeps once again.
+//!
 //! Two removers at once (two nodes that each take themselves for the
 //! lowest, for a heartbeat period) are safe through the conditional write
 //! alone: the second one's write fails on the version the first one
@@ -125,6 +138,13 @@ pub const SCAN_PARALLEL: usize = 8;
 /// Each costs its key, two hashes and the names (most records name
 /// nobody once released).
 pub const JUDGED_MAX: usize = 1_000_000;
+
+/// Records read per round, at most, to see whether the record that kept a
+/// lease at its last sweep still names its node ([`Remover`], #600), at
+/// least one. The keys read longest ago (or never) go first: the leases
+/// of the keys past it come first in the next rounds, so with *K* such
+/// keys each is read within *K* / 64 rounds of its lease being due.
+pub const BLOCKER_READS: usize = 64;
 
 /// How often the remover runs a round: a lease's ttl plus grace (15 s at
 /// the defaults). A round with nothing to do is one listing of `nodes/`,
@@ -197,6 +217,9 @@ pub struct Scan {
     pub parallel: usize,
     /// Judgments kept, at most: [`JUDGED_MAX`].
     pub judged_max: usize,
+    /// Records that kept a lease read again per round, at most:
+    /// [`BLOCKER_READS`] (0 reads one).
+    pub blocker_reads: usize,
 }
 
 impl Default for Scan {
@@ -206,6 +229,7 @@ impl Default for Scan {
             pages: SCAN_PAGES,
             parallel: SCAN_PARALLEL,
             judged_max: JUDGED_MAX,
+            blocker_reads: BLOCKER_READS,
         }
     }
 }
@@ -231,6 +255,12 @@ pub enum Fault {
     JudgmentsKept,
     /// A lease that became due while a sweep ran is cleared by that sweep.
     JoinsSweep,
+    /// A lease whose blocking record no longer names its node is cleared
+    /// on that read alone, with no sweep.
+    BlockerFreedClears,
+    /// A lease's blocking record is taken to name its node whatever the
+    /// read finds.
+    BlockerKept,
 }
 
 /// What a key held when it was read.
@@ -312,6 +342,12 @@ pub struct Round {
     pub pages: usize,
     /// Whether a sweep of the records reached its end this round.
     pub swept: bool,
+    /// Records read alone, each the one that kept a lease at its last
+    /// sweep, to see whether it still names the node (#600).
+    pub blocker_reads: usize,
+    /// Of [`Round::named`], the leases kept by those reads alone, with no
+    /// sweep.
+    pub kept: Vec<String>,
 }
 
 impl Round {
@@ -377,6 +413,21 @@ struct Judged {
     sweep: u64,
 }
 
+/// What a sweep found naming a lease's node, kept for the lease's version
+/// (#600).
+#[derive(Debug, Clone)]
+struct Blocked {
+    /// The lease's version that sweep answered for.
+    version: Version,
+    /// The key of what named the node: a record, or an object that is not
+    /// one.
+    by: String,
+    /// When it was recorded or last read, in [`Remover::turns`]: past the
+    /// bound of a round, the longest unread keys are read first, so none
+    /// waits for good.
+    turn: u64,
+}
+
 /// A sweep of the records under way.
 #[derive(Debug, Clone)]
 struct Sweep {
@@ -391,6 +442,10 @@ struct Sweep {
     named: BTreeSet<String>,
     /// A record could not be read as one: it may name any node.
     any: bool,
+    /// For each node of `nodes` a record named, the first such record's
+    /// key; and the first object that could not be read as a record.
+    blockers: BTreeMap<String, String>,
+    unreadable: Option<String>,
     /// Where it stands: the app (`tenant`, `app`) it lists and the last key
     /// judged there; `None` before its first page.
     at: Option<(String, String, Option<String>)>,
@@ -546,6 +601,7 @@ async fn sweep_on<B: Store>(
                 let Some(names) = names else {
                     // Not a record: it may name any node, and is never kept.
                     sweep.any = true;
+                    sweep.unreadable.get_or_insert_with(|| meta.key.clone());
                     judged.remove(&key);
                     after = Some(meta.key);
                     continue;
@@ -553,6 +609,10 @@ async fn sweep_on<B: Store>(
                 for node in &names {
                     if sweep.nodes.contains(node) {
                         sweep.named.insert(node.clone());
+                        sweep
+                            .blockers
+                            .entry(node.clone())
+                            .or_insert_with(|| meta.key.clone());
                     }
                 }
                 match version {
@@ -612,6 +672,14 @@ pub struct Remover {
     /// name a process that rewrote the lease first, so the conditional
     /// removal fails for it: no sweep is needed again for that version.
     cleared: HashMap<String, Version>,
+    /// Leases a sweep found named, at the version read before that sweep
+    /// began, with the key of what named them (a record naming the node,
+    /// or an object that is not a record). When the lease is due again at
+    /// that version, that key alone is read: while it still names the
+    /// node, the lease is held back again with no sweep (#600).
+    blocked_by: HashMap<String, Blocked>,
+    /// Turns given out to [`Blocked::turn`], one per key recorded or read.
+    turns: u64,
     /// The sweep under way, if any.
     sweep: Option<Sweep>,
     /// Sweeps begun so far.
@@ -665,6 +733,114 @@ impl Remover {
         self.failures = self.failures.saturating_add(1);
         self.paused_until = now_ms.saturating_add(pause);
         round.failed = Some(why);
+    }
+
+    /// Reads what named each lease of `due` at its last sweep, if that
+    /// sweep answered for the lease's version, at most
+    /// [`Scan::blocker_reads`] keys a round, [`Scan::parallel`] at once
+    /// and while `in_time`; one read for the leases one key named. Returns
+    /// the leases still named (what named them still names the node, or
+    /// is still not a record), and those whose key was not read this
+    /// round: neither goes to a sweep this round. A lease whose key no
+    /// longer names its node, or is gone, is in neither and forgets the
+    /// key: a sweep judges it again.
+    ///
+    /// # Errors
+    /// A read failed: nothing was changed by this batch.
+    async fn read_blockers<B: Bucket>(
+        &mut self,
+        bucket: &B,
+        due: &[(u64, String, Version)],
+        settings: &Settings,
+        round: &mut Round,
+        in_time: &impl Fn() -> bool,
+    ) -> Result<(BTreeSet<String>, HashSet<String>), BucketError> {
+        // By key: the longest unread turn of its leases, and the leases.
+        type Leases = Vec<(String, Version)>;
+        let mut by_key: BTreeMap<String, (u64, Leases)> = BTreeMap::new();
+        for (_, lease, version) in due {
+            let Some(blocked) = self.blocked_by.get(lease) else {
+                continue;
+            };
+            if &blocked.version == version {
+                let entry = by_key
+                    .entry(blocked.by.clone())
+                    .or_insert((blocked.turn, Vec::new()));
+                entry.0 = entry.0.min(blocked.turn);
+                entry.1.push((lease.clone(), version.clone()));
+            } else {
+                // Written since that sweep: judged by a sweep again.
+                self.blocked_by.remove(lease);
+            }
+        }
+        // The longest unread first: past the bound, the keys not read
+        // this round are read first in the next ones (a lowest-key order
+        // would leave the highest keys unread for good).
+        let mut by_key: Vec<(String, (u64, Leases))> = by_key.into_iter().collect();
+        by_key.sort_by(|a, b| (a.1.0, &a.0).cmp(&(b.1.0, &b.0)));
+        let by_key: Vec<(String, Leases)> = by_key
+            .into_iter()
+            .map(|(key, (_, leases))| (key, leases))
+            .collect();
+        let mut kept = BTreeSet::new();
+        let mut at = 0;
+        while at < by_key.len() {
+            let n = settings
+                .scan
+                .parallel
+                .max(1)
+                .min(
+                    settings
+                        .scan
+                        .blocker_reads
+                        .max(1)
+                        .saturating_sub(round.blocker_reads),
+                )
+                .min(by_key.len() - at);
+            if n == 0 || !in_time() {
+                break;
+            }
+            let batch = &by_key[at..at + n];
+            let answers =
+                futures_util::future::join_all(batch.iter().map(|(by, _)| bucket.get(by))).await;
+            round.blocker_reads += n;
+            let mut bodies = Vec::with_capacity(n);
+            for answer in answers {
+                bodies.push(answer?.map(|(body, _)| body));
+            }
+            for ((_, leases), body) in batch.iter().zip(bodies) {
+                // `None`: gone; `Some(None)`: not a record, it may name any
+                // node.
+                let names = body.as_deref().map(names_of);
+                for (lease, version) in leases {
+                    let node = lease.strip_prefix(NODES_PREFIX).unwrap_or(lease);
+                    let still = self.fault == Fault::BlockerKept
+                        || match &names {
+                            None => false,
+                            Some(None) => true,
+                            Some(Some(names)) => names.iter().any(|n| n == node),
+                        };
+                    if still {
+                        self.turns += 1;
+                        if let Some(blocked) = self.blocked_by.get_mut(lease) {
+                            blocked.turn = self.turns;
+                        }
+                        kept.insert(lease.clone());
+                    } else {
+                        self.blocked_by.remove(lease);
+                        if self.fault == Fault::BlockerFreedClears {
+                            self.cleared.insert(lease.clone(), version.clone());
+                        }
+                    }
+                }
+            }
+            at += n;
+        }
+        let unread = by_key[at..]
+            .iter()
+            .flat_map(|(_, leases)| leases.iter().map(|(lease, _)| lease.clone()))
+            .collect();
+        Ok((kept, unread))
     }
 
     /// One round for the app `app` (`tenant/app`), this node being its
@@ -726,6 +902,7 @@ impl Remover {
         self.held
             .retain(|key, until| keys.contains(key.as_str()) && *until > started);
         self.cleared.retain(|key, _| keys.contains(key.as_str()));
+        self.blocked_by.retain(|key, _| keys.contains(key.as_str()));
         let recent = stale_mark_ms(&settings.config);
 
         // The keys to read: not read at their listed time, and not written
@@ -905,12 +1082,44 @@ impl Remover {
             }
         }
 
+        // Leases a sweep found named, due again at the version it answered
+        // for: what named them is read alone (#600). While it still names
+        // the node, the lease is held back again and begins no sweep; gone
+        // or naming it no longer, the lease goes to a sweep as any due
+        // lease does. A read never clears a lease: another record may
+        // name its node.
+        let mut waiting: HashSet<String> = HashSet::new();
+        if self.fault != Fault::RecordsUnchecked {
+            match self
+                .read_blockers(bucket, &due, settings, &mut round, &in_time)
+                .await
+            {
+                Ok((kept, unread)) => {
+                    // Held back from the end of the reads.
+                    let until = clock.now_ms().saturating_add(settings.hold_back_ms);
+                    for key in kept {
+                        round.named.push(id(&key));
+                        round.kept.push(id(&key));
+                        self.held.insert(key.clone(), until);
+                        waiting.insert(key);
+                    }
+                    waiting.extend(unread);
+                }
+                Err(e) => {
+                    let why = format!("reading the records that kept leases: {e:?}");
+                    self.failed(&mut round, why, clock.now_ms(), settings);
+                    return Ok(round);
+                }
+            }
+        }
+
         // The records, after the versions: a sweep for the due leases not
         // cleared at their version yet, begun when none is under way. A
         // record written since names a process that wrote its lease first,
         // which fails the condition.
         let unscanned: BTreeMap<String, Version> = due
             .iter()
+            .filter(|(_, key, _)| !waiting.contains(key))
             .filter(|(_, key, version)| self.cleared.get(key) != Some(version))
             .map(|(_, key, version)| (key.clone(), version.clone()))
             .collect();
@@ -937,6 +1146,8 @@ impl Remover {
                         targets: unscanned,
                         named: BTreeSet::new(),
                         any: false,
+                        blockers: BTreeMap::new(),
+                        unreadable: None,
                         at: None,
                     }
                 }
@@ -972,12 +1183,29 @@ impl Remover {
             for (key, version) in sweep.targets {
                 let node = id(&key);
                 if sweep.any || sweep.named.contains(&node) {
+                    // What named it, read alone when it is due again.
+                    match sweep.blockers.get(&node).or(sweep.unreadable.as_ref()) {
+                        Some(by) => {
+                            self.turns += 1;
+                            let blocked = Blocked {
+                                version,
+                                by: by.clone(),
+                                turn: self.turns,
+                            };
+                            self.blocked_by.insert(key.clone(), blocked);
+                        }
+                        None => {
+                            self.blocked_by.remove(&key);
+                        }
+                    }
                     round.named.push(node);
                     self.held.insert(key, until);
                 } else {
+                    self.blocked_by.remove(&key);
                     self.cleared.insert(key, version);
                 }
             }
+            round.named.sort();
             // A record this sweep did not meet is gone, or was never kept:
             // forgotten.
             self.judged.retain(|_, j| j.sweep >= sweep.number);

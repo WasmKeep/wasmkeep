@@ -21,7 +21,8 @@
   [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
   (witnesses and tails in a record).
 - Issues: #478, #479 (the paged passes), #473 (item 2), #483 (the
-  ended-actor residue and fenced node leases), #521 (the durable marker).
+  ended-actor residue and fenced node leases), #521 (the durable marker),
+  #600 (the lease remover: judgments, re-sweeps, `list_page`).
 - Amends, when built:
   - ADR 0028, section 1, "What stays": the reset segment, its snapshot
     and the ownership record stay until the removal of
@@ -1399,3 +1400,29 @@ What the build found, and what it changed in the record above.
     restarted, remembering none of them, still reaches the actors behind
     them in the same pass. A pass whose alarm cap is spent stops, and
     the next pass goes on from its cursor.
+
+## Amendment of 2026-12-19 (unreleased)
+
+29. **A crashed node that records still name is not swept for again**
+    (#600; section 8, amendment 23). A lease kept because a record names
+    its node was swept for again at each hold-back (ten minutes), for
+    good: with judgments kept by `ETag`, about *N*/1,000 listing requests
+    each time per such node. The remover now keeps, for the lease's
+    version that sweep answered for, the key of what named it (the first
+    record naming the node, or the first object that is not a record).
+    Due again at that version, that key alone is read, 64 keys a round
+    at most (at least one), with the sweep's parallelism. The key read
+    longest ago (or never) goes first, so the keys past the bound are the
+    first read in the next rounds: with *K* such keys each is read within
+    about *K* / 64 rounds of its lease being due (a lowest-key order would
+    leave the highest keys unread for good once more than about 64 times
+    a hold-back's rounds still name their nodes). While
+    it still names the node (holder, witness or tail), or is still not a
+    record, the lease is held back again and no sweep is begun for it.
+    Gone, or naming the node no longer, the key is forgotten and the lease
+    goes to the next sweep, as any due lease: that read never clears a
+    lease, since another record may name the node. It judges the body
+    read, not its `ETag`, so a record rewritten that still names the node
+    keeps the lease too. A read that fails stops the round, as any failed
+    request. A lease written since gets a full sweep. The keys are kept
+    in memory only: a restart or a change of remover sweeps once more.

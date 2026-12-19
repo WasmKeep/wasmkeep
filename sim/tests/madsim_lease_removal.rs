@@ -33,6 +33,29 @@
 //! judgment kept whatever the record's `ETag` and a lease joined to a
 //! sweep under way.
 //!
+//! A third run frees `b` (#600): a second record names it, the one a sweep
+//! meets first; it is freed during the run and `x` later
+//! (`a_crashed_node_is_kept_by_one_read_and_removed_once_freed`). A remover
+//! keeps `b`'s lease by reading what named it alone, with no sweep, and
+//! `b`'s lease must be removed by the end, with the bucket calm (no random
+//! faults) from the end of the run. It catches a lease cleared on that
+//! read alone. A read taken as unchanged whatever it finds is caught by
+//! the unit tests only: here the last remover starts with no memory, so
+//! it sweeps.
+//!
+//! The paged runs are also made with a node `c` that every 5 to 15 s
+//! writes its lease live, writes its own record naming it, frees it (for
+//! the first 30 to 50 s) or leaves it, and releases its lease: each
+//! released version is due for a sweep, and the record is judged naming
+//! nobody first, then names `c` for good. Since #600 a node that a record keeps is not
+//! swept for again, so these sweeps are what keep judgments from the
+//! sweeps before, and a judgment kept whatever its `ETag` frees `c`'s
+//! lease while its record names it. These runs have a gentler bucket (one
+//! request in 40 slow, one in 100 answered late) and removers that do not
+//! die, so sweeps end and a remover keeps its judgments from one to the
+//! next. They are checked for the rules only: the sweeps for `c` take the
+//! short window in which `a`'s lease is released.
+//!
 //! Two fixed scenarios beside the seeded runs: a remover held between its
 //! read of a mark and its delete while another ends it and the node starts
 //! again (`a_held_remover_never_deletes_a_lease_a_node_wrote_after_the_mark`,
@@ -86,6 +109,12 @@ const HORIZON_MS: u64 = 3_200;
 const ATTEMPT_MS: u64 = 833;
 /// Versions of the objects written before the run: far above the bucket's.
 const SEEDED: u64 = 1 << 40;
+/// The record naming `b` that a sweep meets first, when the run frees
+/// `b` ([`Workload::frees_b`]).
+const B_FIRST: &str = "state/acme/blog/owners/c/w";
+/// The record node `c` writes, when its lease churns
+/// ([`Workload::churn`]).
+const C_RECORD: &str = "state/acme/blog/owners/c/zc";
 
 /// The remover's settings: no period beyond the window of `cluster
 /// forget`, and the hold-back scaled to these timings (40 s).
@@ -107,6 +136,19 @@ struct Workload {
     records: usize,
     /// The sweep's bounds.
     scan: Scan,
+    /// A second record names `b` (`state/acme/blog/owners/c/w`, met first
+    /// by a sweep, so what blocks `b`); it is freed during the run, and
+    /// `x` some time later: `b`'s lease must then be removed (#600).
+    frees_b: bool,
+    /// Node `c`, every 5 to 15 s: its lease written live, its record
+    /// ([`C_RECORD`]) written naming it then freed (for the first 30 to
+    /// 50 s) or left naming it, and its lease released. Each released
+    /// version needs a sweep, with judgments kept from the sweeps before
+    /// (since #600 a node that a record keeps is no longer swept for
+    /// again), and a judgment of the record kept whatever its `ETag` frees
+    /// `c`'s lease while the record names it. With it, a gentler bucket
+    /// and removers that do not die.
+    churn: bool,
 }
 
 impl Workload {
@@ -118,7 +160,10 @@ impl Workload {
             pages: wasmkeep_cluster::lease_removal::SCAN_PAGES,
             parallel: wasmkeep_cluster::lease_removal::SCAN_PARALLEL,
             judged_max: wasmkeep_cluster::lease_removal::JUDGED_MAX,
+            blocker_reads: wasmkeep_cluster::lease_removal::BLOCKER_READS,
         },
+        frees_b: false,
+        churn: false,
     };
 
     /// Records `a` holds, and pages of two keys, two a round: a sweep
@@ -131,7 +176,23 @@ impl Workload {
             pages: 2,
             parallel: 3,
             judged_max: 1_000,
+            blocker_reads: 2,
         },
+        frees_b: false,
+        churn: false,
+    };
+
+    /// [`Self::PAGED`], with `c`'s lease written again and again.
+    const CHURNED: Self = Self {
+        churn: true,
+        ..Self::PAGED
+    };
+
+    /// [`Self::PAGED`], with two records naming `b` that are freed one
+    /// after the other.
+    const FREES_B: Self = Self {
+        frees_b: true,
+        ..Self::PAGED
     };
 }
 
@@ -173,6 +234,7 @@ enum Variant {
     MarksKept,
     JudgmentsKept,
     JoinsSweep,
+    BlockerFreedClears,
 }
 
 impl Variant {
@@ -183,6 +245,7 @@ impl Variant {
             Self::MarksKept => Fault::MarksKept,
             Self::JudgmentsKept => Fault::JudgmentsKept,
             Self::JoinsSweep => Fault::JoinsSweep,
+            Self::BlockerFreedClears => Fault::BlockerFreedClears,
             Self::Correct | Self::StartOverMark => Fault::None,
         }
     }
@@ -347,6 +410,8 @@ struct Outcome {
     lost: u64,
     starts: u64,
     removed: u64,
+    /// Of them, leases of `a` (the paged runs also remove `c`'s).
+    removed_a: u64,
     ended: u64,
     deaths: u64,
     /// Marks left at the end.
@@ -363,6 +428,13 @@ struct Outcome {
     /// Rounds that listed records and left the sweep for a later round.
     sweeps_carried: u64,
     marks_stayed: u64,
+    /// Rounds that kept `b`'s lease by reading what named it alone, with
+    /// no sweep (#600).
+    kept_alone: u64,
+    /// Every record naming `b` was freed during the run, and `b`'s lease
+    /// was still there at the end ([`Workload::frees_b`]).
+    b_freed: bool,
+    b_stayed: bool,
 }
 
 fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration) -> Outcome {
@@ -402,6 +474,9 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
                 "state/acme/shop/owners/c/x".into(),
                 (record.encode(), SEEDED + 2),
             );
+            if workload.frees_b {
+                s.insert(B_FIRST.into(), (record.encode(), SEEDED + 900));
+            }
             let free = OwnerRecord {
                 holder: None,
                 generation: 1,
@@ -421,8 +496,8 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
                     bucket_node_with(
                         Arc::clone(&store),
                         bucket::Faults {
-                            slow_one_in: 8,
-                            late_reply_one_in: 20,
+                            slow_one_in: if workload.churn { 40 } else { 8 },
+                            late_reply_one_in: if workload.churn { 100 } else { 20 },
                         },
                     )
                 }
@@ -527,6 +602,77 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
             })
             .build();
 
+        // Node `c`: again and again, its lease written live, its record
+        // (`C_RECORD`) written naming it, then freed (for the first 30 to
+        // 50 s) or left naming it (a release whose answer was lost), and
+        // its lease released, each released version due for a sweep. The record is
+        // written while the lease is live, as a node does, and the lease
+        // released only once a late write of the record has landed (the
+        // bucket applies a slow request within 2.5 s): a record naming `c`
+        // is never written after its release. Never over a removal's mark.
+        let c_restarting = Arc::clone(&restarting);
+        let _c = workload.churn.then(|| {
+            handle
+                .create_node()
+                .name("c")
+                .ip("10.0.1.2".parse().unwrap())
+                .init(move || {
+                    let restarting = Arc::clone(&c_restarting);
+                    async move {
+                        let bucket =
+                            EpBucket::connect_with_timeout(Duration::from_millis(1_000)).await;
+                        let key = format!("{NODES}c");
+                        let lease = |state, i: u64, at| {
+                            NodeLeaseObject {
+                                state,
+                                instance: Some(format!("c{i}")),
+                                written_at_ms: at,
+                            }
+                            .encode_with(&payload("c"))
+                        };
+                        let put = async |key: &str, body: Vec<u8>| match bucket.get(key).await {
+                            Ok(Some((old, v))) if forgotten(&old).is_none() => {
+                                bucket.replace(key, body, &v).await.ok()
+                            }
+                            Ok(None) => bucket.create(key, body).await.ok(),
+                            _ => None,
+                        };
+                        // Until then each hold of `c`'s record is released;
+                        // from then on it stays (its answer lost).
+                        let frees_until =
+                            env.now() + 30_000 + madsim::rand::random::<u64>() % 20_000;
+                        let mut i = 0u64;
+                        while restarting.load(Ordering::SeqCst) {
+                            i += 1;
+                            let live = lease(NodeState::Live, i, env.now());
+                            if let Some(v) = put(&key, live).await {
+                                let record = |holder: bool| {
+                                    OwnerRecord {
+                                        holder: holder.then(|| ("c".into(), format!("c{i}"))),
+                                        generation: i,
+                                        recorded: None,
+                                    }
+                                    .encode()
+                                };
+                                let _ = put(C_RECORD, record(true)).await;
+                                if env.now() < frees_until {
+                                    let _ = put(C_RECORD, record(false)).await;
+                                }
+                                sleep(Duration::from_millis(3_000)).await;
+                                let released =
+                                    lease(NodeState::Released, i, env.now().saturating_sub(60_000));
+                                let _ = bucket.replace(&key, released, &v).await;
+                            }
+                            sleep(Duration::from_millis(
+                                5_000 + madsim::rand::random::<u64>() % 10_000,
+                            ))
+                            .await;
+                        }
+                    }
+                })
+                .build()
+        });
+
         // Removers: one at a time mostly, now and then two; one may die
         // right after its mark landed.
         let after = Settings {
@@ -577,8 +723,11 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
                             };
                             let mut o = out.lock().unwrap();
                             o.removed += round.removed.len() as u64;
+                            o.removed_a +=
+                                round.removed.iter().filter(|n| *n == "a").count() as u64;
                             o.ended += round.ended.len() as u64;
                             o.sweeps_carried += u64::from(round.pages > 0 && !round.swept);
+                            o.kept_alone += u64::from(round.kept.iter().any(|n| n == "b"));
                         }
                     }
                 })
@@ -586,14 +735,44 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
                 .id()
         };
         let started = Instant::now();
+        // When the records naming `b` are freed: the one a sweep meets
+        // first, after `b` was kept by a read of it alone at least once
+        // most often, then `x`.
+        let mut frees: Vec<(Duration, &str)> = Vec::new();
+        if workload.frees_b {
+            let first = Duration::from_millis(70_000 + rng.below(30_000));
+            let then = first + Duration::from_millis(10_000 + rng.below(30_000));
+            frees = vec![(then, "state/acme/shop/owners/c/x"), (first, B_FIRST)];
+        }
         let mut n = 0u64;
         let mut current = None;
         let mut second = None;
         while started.elapsed() < duration {
+            if let Some((at, key)) = frees.last().copied()
+                && started.elapsed() >= at
+            {
+                frees.pop();
+                let free = OwnerRecord {
+                    holder: None,
+                    generation: 5,
+                    recorded: None,
+                };
+                let version = SEEDED + 1_000 + frees.len() as u64;
+                store
+                    .lock()
+                    .unwrap()
+                    .insert(key.into(), (free.encode(), version));
+                if frees.is_empty() {
+                    shared.lock().unwrap().b_freed = true;
+                }
+            }
+            // With `c` churning, removers keep what they judged: the run is
+            // about judgments kept from sweep to sweep.
+            let die_one_in = if workload.churn { 0 } else { 3 };
             if current.is_none() {
                 n += 1;
                 let dies = Arc::new(AtomicBool::new(false));
-                current = Some((start_remover(n, 3, Arc::clone(&dies)), dies));
+                current = Some((start_remover(n, die_one_in, Arc::clone(&dies)), dies));
             }
             if let Some((id, dies)) = &current
                 && dies.load(Ordering::SeqCst)
@@ -624,6 +803,10 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
         // The end: `a` stops restarting, one remover runs alone and never
         // dies.
         restarting.store(false, Ordering::SeqCst);
+        if workload.frees_b {
+            // Only liveness is checked from here: `b`'s lease removed.
+            bucket::calm(true);
+        }
         if let Some((id, _)) = current.take() {
             handle.kill(id);
         }
@@ -641,9 +824,13 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
                 .values()
                 .any(|(body, _)| forgotten(body).is_some())
         };
+        // And, once no record names `b`, its lease removed: a hold-back,
+        // then a sweep.
+        let b_freed = shared.lock().unwrap().b_freed;
+        let b_left = || b_freed && store.lock().unwrap().contains_key(&format!("{NODES}b"));
         let quiet = Instant::now();
         sleep(Duration::from_secs(10)).await;
-        while marked() && quiet.elapsed() < Duration::from_secs(300) {
+        while (marked() || b_left()) && quiet.elapsed() < Duration::from_secs(300) {
             sleep(Duration::from_secs(1)).await;
         }
         if let Some(orphan) = orphaned(&store) {
@@ -657,7 +844,11 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
             .values()
             .filter(|(body, _)| forgotten(body).is_some())
             .count() as u64;
-        o.named_removed = !s.contains_key(&format!("{NODES}b"));
+        // While a record names `b` (all run long, unless it frees them):
+        // a removal then is also caught as an orphaned record.
+        let b_present = s.contains_key(&format!("{NODES}b"));
+        o.named_removed = !o.b_freed && !b_present;
+        o.b_stayed = o.b_freed && b_present;
         o.marks_stayed = take_marks_stayed();
     });
     std::mem::take(&mut *out.lock().unwrap())
@@ -720,6 +911,9 @@ fn broken(o: &Outcome) -> Option<String> {
     }
     if o.marks_left > 0 {
         return Some(format!("{} marks left at the end", o.marks_left));
+    }
+    if o.b_stayed {
+        return Some("b's lease stayed once no record named it".into());
     }
     None
 }
@@ -802,9 +996,11 @@ fn each_broken_removal_rule_is_caught() {
 /// names it once its lease is released. Checked besides the rules above:
 /// no record ever names a node whose lease key is absent (nothing would
 /// free it). Leases must still be removed on some seeds, and sweeps must
-/// span rounds. Broken on purpose, each is caught on some seed: a judgment
-/// kept whatever `ETag` the record is listed with, and a lease that became
-/// due during a sweep cleared by it.
+/// span rounds. The same runs with `c`'s lease written again and again
+/// ([`Workload::CHURNED`]) are checked for the rules. Broken on purpose,
+/// each is caught on some seed: a judgment kept whatever `ETag` the record
+/// is listed with (with `c`'s churn), and a lease that became due during a
+/// sweep cleared by it.
 #[test]
 fn paged_sweeps_never_remove_a_lease_a_record_names() {
     let range = only_seed().map_or(0..seeds(), |s| s..s + 1);
@@ -819,13 +1015,13 @@ fn paged_sweeps_never_remove_a_lease_a_record_names() {
         if let Some(why) = broken(&o) {
             panic!("seed {seed}: {why}: {o:?}");
         }
-        removing += u64::from(o.removed > 0);
-        removed += o.removed;
+        removing += u64::from(o.removed_a > 0);
+        removed += o.removed_a;
         left_held += o.left_held;
         carried += o.sweeps_carried;
     }
     eprintln!(
-        "{} seeds, paged: {removed} leases removed (in {removing} seeds), \
+        "{} seeds, paged: {removed} leases of a removed (in {removing} seeds), \
          {left_held} releases whose answer was lost, {carried} rounds left a sweep for the next",
         seeds()
     );
@@ -835,25 +1031,84 @@ fn paged_sweeps_never_remove_a_lease_a_record_names() {
         // failed request stops the round and pauses the next ones.
         assert!(
             removing * 20 >= seeds(),
-            "{removing} of {} seeds removed a lease",
+            "{removing} of {} seeds removed a lease of a",
             seeds()
         );
         assert!(left_held > 0, "no release lost its answer");
         assert!(carried > 0, "no sweep spanned rounds");
     }
-    for variant in [Variant::JudgmentsKept, Variant::JoinsSweep] {
+    for seed in only_seed().map_or(0..seeds(), |s| s..s + 1) {
+        let o = simulate(
+            seed,
+            Variant::Correct,
+            Workload::CHURNED,
+            Duration::from_secs(120),
+        );
+        if let Some(why) = broken(&o) {
+            panic!("seed {seed}, churned: {why}: {o:?}");
+        }
+    }
+    for (variant, workload) in [
+        (Variant::JudgmentsKept, Workload::CHURNED),
+        (Variant::JoinsSweep, Workload::PAGED),
+    ] {
         let caught = (0..seeds().max(500)).find_map(|seed| {
-            broken(&simulate(
-                seed,
-                variant,
-                Workload::PAGED,
-                Duration::from_secs(120),
-            ))
-            .map(|why| (seed, why))
+            broken(&simulate(seed, variant, workload, Duration::from_secs(120)))
+                .map(|why| (seed, why))
         });
         eprintln!("{variant:?}: caught at {caught:?}");
         assert!(caught.is_some(), "{variant:?} was never caught");
     }
+}
+
+/// A crashed node that records still name (#600): `b` is named by two
+/// records, of two apps, under the paged sweep of
+/// [`paged_sweeps_never_remove_a_lease_a_record_names`]. A remover that
+/// found `b` named reads what named it alone at each hold-back, with no
+/// sweep, until that record is freed; then a sweep finds the other and
+/// keeps the lease; once both are freed `b`'s lease is removed. Checked
+/// besides the rules above: `b`'s lease is never removed while a record
+/// names it (an orphaned record), and it is removed by the end. Rounds
+/// must keep a lease by that one read. Broken on purpose, caught on some
+/// seed: a lease cleared because what named it no longer does, with no
+/// sweep. (What named it taken as unchanged whatever the read finds,
+/// `Fault::BlockerKept`, is caught by the unit tests: the last remover
+/// here starts with no memory and sweeps.)
+#[test]
+fn a_crashed_node_is_kept_by_one_read_and_removed_once_freed() {
+    let range = only_seed().map_or(0..seeds(), |s| s..s + 1);
+    let mut kept_alone = 0;
+    for seed in range {
+        let o = simulate(
+            seed,
+            Variant::Correct,
+            Workload::FREES_B,
+            Duration::from_secs(150),
+        );
+        if let Some(why) = broken(&o) {
+            panic!("seed {seed}: {why}: {o:?}");
+        }
+        assert!(o.b_freed, "seed {seed}: the run never freed b: {o:?}");
+        kept_alone += o.kept_alone;
+    }
+    eprintln!(
+        "{} seeds, freeing b: {kept_alone} rounds kept a lease by one read",
+        seeds()
+    );
+    if only_seed().is_none() {
+        assert!(kept_alone > 0, "no round kept a lease by one read");
+    }
+    let caught = (0..seeds().max(500)).find_map(|seed| {
+        broken(&simulate(
+            seed,
+            Variant::BlockerFreedClears,
+            Workload::FREES_B,
+            Duration::from_secs(150),
+        ))
+        .map(|why| (seed, why))
+    });
+    eprintln!("BlockerFreedClears: caught at {caught:?}");
+    assert!(caught.is_some(), "BlockerFreedClears was never caught");
 }
 
 /// A fixed scenario (ADR 0020, amendment of 2026-11-27): two removers end
