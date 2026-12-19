@@ -5088,7 +5088,7 @@ async fn a_re_acquire_inherits_the_head_its_predecessor_froze() {
     use wasmkeep_cluster::recorded_head::Completeness;
     use wasmkeep_storage::{Storage, StorageConfig};
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -5805,7 +5805,7 @@ async fn a_floor_collected_away_is_proven_by_a_later_generation() {
         )
         .await
         .unwrap();
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -5902,7 +5902,7 @@ async fn a_floor_collected_away_is_proven_by_a_later_generation() {
         .await
         .unwrap();
     // A fresh node, no local evidence: it activates from P.
-    let c = fast_node("c", &store);
+    let c = stall_tolerant_node("c", &store);
     c.identity().await.unwrap();
     wait_lease_valid(&c).await;
     let hold = LeaseHold::acquire(&c, &x).await.unwrap();
