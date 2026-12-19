@@ -1671,6 +1671,37 @@ async fn a_take_refused_at_the_handshake_is_sent_again_once_the_mover_is_live() 
     visits.settled(a.addr).await;
 }
 
+/// Issue #642: the first handshake alone can outlast the retry window.
+/// Advance the mover's timer while its take is pending, without aging the
+/// wall-clock heartbeats or depending on a slow runner.
+#[tokio::test]
+async fn a_slow_handshake_refusal_still_gives_the_mover_time_to_retry() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b, visits) = refused_takes(&store, da.path(), db.path()).await;
+
+    let take = b
+        .service
+        .move_take_for_tests("a", "t", "on-a", TAKE_RETRY_FOR);
+    tokio::pin!(take);
+    tokio::time::pause();
+    assert!(futures_util::poll!(&mut take).is_pending());
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+
+    // Keep b out through the first refusal, then let a read its heartbeat.
+    if let Ok(answer) = tokio::time::timeout(TAKE_RETRY_PAUSE, &mut take).await {
+        panic!(
+            "take ended before retry: {answer}, doubts: {:?}",
+            b.service.doubts_for_tests("a")
+        );
+    }
+    b.gate.beats.store(true, Ordering::SeqCst);
+    assert_eq!(take.await, "Held");
+    assert_eq!(b.service.doubts_for_tests("a"), (false, false));
+    visits.settled(a.addr).await;
+}
+
 /// As above, with `b`'s heartbeat kept out of the bucket: every try is
 /// refused at the handshake, for the take's retries (about two seconds),
 /// and the take ends `Unavailable`. `a` is backed off as a move's target

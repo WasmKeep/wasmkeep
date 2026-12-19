@@ -2301,7 +2301,8 @@ impl Cluster {
     /// `retry_for` lasts, then answered [`TakeAnswer::Unavailable`]. A take
     /// the node refused at the TLS handshake (it does not see this node's
     /// heartbeat live yet, as just after either restarted), or that a new
-    /// connection gave back unsent, is retried the same way: the node never
+    /// connection gave back unsent, gets its retry window from the first
+    /// refusal if that was the first try: the node never
     /// read it, so it is not ready, not failed (ADR 0040, section 14,
     /// amendment of 2026-12-15). Every try ends within the take's
     /// [`TAKE_TIMEOUT`] from the first; one sent after such a refusal that
@@ -2319,15 +2320,28 @@ impl Cluster {
     ) -> TakeAnswer {
         let started = tokio::time::Instant::now();
         let deadline = started + TAKE_TIMEOUT;
-        let retries_end = started + retry_for.min(TAKE_TIMEOUT);
+        let retry_for = retry_for.min(TAKE_TIMEOUT);
+        let mut retries_end = started + retry_for;
         let mut tries = 0u32;
         let mut last = String::new();
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
             match self.take_once(peer, address, left).await {
-                Err(why) => {
-                    tries += 1;
+                Err(reason) => {
                     let now = tokio::time::Instant::now();
+                    let why = match reason {
+                        TakeRetry::HandshakeRefused => {
+                            // A stall can consume the whole retry window before
+                            // the first handshake answers (#642). Allow time for
+                            // a heartbeat refresh, without moving the deadline.
+                            if tries == 0 {
+                                retries_end = (now + retry_for).min(deadline);
+                            }
+                            CallFailure::HandshakeRefused.message(peer)
+                        }
+                        TakeRetry::ServiceUnavailable => format!("node {peer} answered 503"),
+                    };
+                    tries += 1;
                     // No try sent with less than a second left: it could
                     // only time out.
                     if now + TAKE_RETRY_PAUSE > retries_end
@@ -2361,7 +2375,7 @@ impl Cluster {
         peer: &str,
         address: &ActorAddress,
         left: Duration,
-    ) -> Result<TakeAnswer, String> {
+    ) -> Result<TakeAnswer, TakeRetry> {
         let req = Request::builder()
             .method(hyper::Method::POST)
             .uri("/")
@@ -2383,9 +2397,7 @@ impl Cluster {
                 // Never read by the node (it refused this node's certificate,
                 // or the new connection gave the take back unsent): not ready,
                 // not failed. Sent again as after a `503` (issue #655).
-                Ok(Err(CallFailure::HandshakeRefused)) => {
-                    return Err(CallFailure::HandshakeRefused.message(peer));
-                }
+                Ok(Err(CallFailure::HandshakeRefused)) => return Err(TakeRetry::HandshakeRefused),
                 Ok(Err(e)) => return Ok(TakeAnswer::Failed(e.message(peer))),
                 Err(_) => {
                     return Ok(TakeAnswer::Failed(format!(
@@ -2403,9 +2415,7 @@ impl Cluster {
                 }
             }
             StatusCode::NOT_FOUND => TakeAnswer::NoSuchActor,
-            StatusCode::SERVICE_UNAVAILABLE => {
-                return Err(format!("node {peer} answered 503"));
-            }
+            StatusCode::SERVICE_UNAVAILABLE => return Err(TakeRetry::ServiceUnavailable),
             status => TakeAnswer::Failed(format!("node {peer} answered {status}")),
         })
     }
