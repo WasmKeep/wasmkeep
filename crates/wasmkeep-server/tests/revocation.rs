@@ -223,6 +223,25 @@ struct Node {
     _stop: oneshot::Sender<()>,
 }
 
+impl Node {
+    /// Keep the heartbeat out until the first send was refused. A fixed
+    /// sleep can end before the request even starts (#643). An expired
+    /// lease or a reset can also finish the request without a retry.
+    async fn restore_on_retry<T>(&self, request: impl Future<Output = T>) -> (T, bool) {
+        tokio::pin!(request);
+        tokio::select! {
+            () = self.service.retry_wait_for_tests() => {
+                self.gate.beats.store(true, Ordering::SeqCst);
+                (request.await, true)
+            }
+            reply = &mut request => {
+                self.gate.beats.store(true, Ordering::SeqCst);
+                (reply, false)
+            }
+        }
+    }
+}
+
 /// A node serving class `t`, with a cluster listener, publishing a plain
 /// address where nothing listens: peers reach it over TLS or not at all.
 async fn node(id: &str, data: &Path, shared: &Arc<dyn ObjectStore>) -> Node {
@@ -1297,12 +1316,10 @@ async fn a_call_refused_at_the_handshake_is_sent_again_once_the_caller_is_live()
         // The call goes out while a refuses b; b's heartbeat lands right
         // after.
         let asked = Instant::now();
-        let call = tokio::spawn(async move { send(b_addr, "POST", CALL).await });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        b.gate.beats.store(true, Ordering::SeqCst);
-        let r = call.await.unwrap();
+        let (r, retried) = b.restore_on_retry(send(b_addr, "POST", CALL)).await;
         let took = asked.elapsed();
         if r.body.starts_with("200:") {
+            assert!(retried, "call succeeded without a refusal");
             break took;
         }
         assert_eq!(
@@ -1407,6 +1424,29 @@ async fn a_call_refused_at_the_handshake_is_sent_again_once_the_caller_is_live()
     visits.settled(a.addr).await;
 }
 
+fn upgrade_hop(status: u16, body: &str, waited: Duration) -> Hop {
+    match (status, body) {
+        // Let in, its 101 withheld if b's pin lapsed while a
+        // opened the WebSocket.
+        (101, _) | (503, WITHHELD) => Hop::Admitted,
+        (403, NOT_THE_SENDER) => Hop::Held,
+        // A held 403 leaves the connection open for one more request.
+        (503, NOT_LIVE) => Hop::KeptAlive,
+        (503, UNREAD) if waited >= 2 * PERIOD => Hop::Handshake,
+        // The 503 at once: a refusal b could not recognise, most
+        // likely, which the answer does not say.
+        _ => Hop::Other,
+    }
+}
+
+#[test]
+fn a_held_upgrade_can_leave_a_connection_for_one_more_refusal() {
+    assert_eq!(upgrade_hop(403, NOT_THE_SENDER, HELD), Hop::Held);
+    assert_eq!(upgrade_hop(503, NOT_LIVE, Duration::ZERO), Hop::KeptAlive);
+    assert_eq!(upgrade_hop(503, UNREAD, Duration::ZERO), Hop::Other);
+    assert_eq!(upgrade_hop(503, UNREAD, 2 * PERIOD), Hop::Handshake);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_upgrade_refused_at_the_handshake_is_sent_again_once_the_relay_is_live() {
     // As for the call above: `b`'s heartbeat ages out in `a`'s view for a
@@ -1468,16 +1508,16 @@ async fn an_upgrade_refused_at_the_handshake_is_sent_again_once_the_relay_is_liv
         // The upgrade goes out while a refuses b; b's heartbeat lands
         // right after.
         let asked = Instant::now();
-        let relayed = tokio::spawn(async move { upgrade(b_addr, "/actor/t/on-a/ws").await });
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        b.gate.beats.store(true, Ordering::SeqCst);
-        let (status, body) = relayed.await.unwrap();
+        let ((status, body), retried) = b
+            .restore_on_retry(upgrade(b_addr, "/actor/t/on-a/ws"))
+            .await;
         let took = asked.elapsed();
         answers
             .lock()
             .unwrap()
             .push(format!("{status} {body} after {took:?} (try {tries})"));
         if status == 101 {
+            assert!(retried, "upgrade succeeded without a refusal");
             let_in.fetch_add(1, Ordering::SeqCst);
             break took;
         }
@@ -1508,8 +1548,8 @@ async fn an_upgrade_refused_at_the_handshake_is_sent_again_once_the_relay_is_liv
     // that reached b as a reset is a 503 at once: so each try is timed,
     // and the stage ends on a 503 that took the two periods. (That b then
     // gives up without sending the upgrade again is not seen from here:
-    // a would refuse it too.) Every upgrade opens a connection: one that
-    // carried a WebSocket never goes back to b's pool. And a handshake a
+    // a would refuse it too.) A connection that carried a WebSocket
+    // never goes back to b's pool. But a handshake a
     // accepted just before b's pin lapsed carries an upgrade a then
     // holds and refuses with its 403: timed from when it was sent, like
     // the rest.
@@ -1526,16 +1566,7 @@ async fn an_upgrade_refused_at_the_handshake_is_sent_again_once_the_relay_is_liv
                 let asked = Instant::now();
                 let (status, body) = upgrade(b_addr, "/actor/t/on-a/ws").await;
                 let waited = asked.elapsed();
-                let hop = match (status, body.as_str()) {
-                    // Let in, its 101 withheld if b's pin lapsed while a
-                    // opened the WebSocket.
-                    (101, _) | (503, WITHHELD) => Hop::Admitted,
-                    (403, NOT_THE_SENDER) => Hop::Held,
-                    (503, UNREAD) if waited >= 2 * PERIOD => Hop::Handshake,
-                    // The 503 at once: a refusal b could not recognise, most
-                    // likely, which the answer does not say.
-                    _ => Hop::Other,
-                };
+                let hop = upgrade_hop(status, &body, waited);
                 let said = format!("{status} {body} after {waited:?}");
                 if hop == Hop::Admitted {
                     let_in.fetch_add(1, Ordering::SeqCst);
