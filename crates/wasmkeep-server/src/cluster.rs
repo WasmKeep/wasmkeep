@@ -293,6 +293,13 @@ pub struct ClusterConfig {
     /// The rebalance pass's settle delay, stay and moves in flight; `None`
     /// for the defaults of the heartbeat period. Tests shorten them.
     pub rebalance_settings: Option<wasmkeep_cluster::rebalance::Settings>,
+    /// Moves running actors by load (ADR 0057): off by default; `serve
+    /// --rebalance-by-load` or `[process] rebalance-by-load = true`. Needs
+    /// placement and rebalancing on; announces `load-moves`.
+    pub rebalance_by_load: bool,
+    /// The constants of moves by load; `None` for the record's. Tests
+    /// shorten them.
+    pub load_move_settings: Option<wasmkeep_cluster::rebalance::by_load::Settings>,
     /// Withhold the capability word `witness` (ADR 0046): `serve
     /// --no-witness` and `[process] witness = false`. A node with a cluster
     /// listener announces it otherwise, opens its witness store and answers
@@ -387,6 +394,8 @@ impl ClusterConfig {
             wasi3: false,
             rebalance: true,
             rebalance_settings: None,
+            rebalance_by_load: false,
+            load_move_settings: None,
             withhold_witness: false,
         }
     }
@@ -657,6 +666,11 @@ pub(crate) struct Cluster {
     rebalance: bool,
     /// The rebalance pass's constants.
     rebalance_settings: wasmkeep_cluster::rebalance::Settings,
+    /// Moves by load are on ([`ClusterConfig::rebalance_by_load`], with
+    /// placement and rebalancing).
+    load_moves: bool,
+    /// Their constants.
+    load_move_settings: wasmkeep_cluster::rebalance::by_load::Settings,
     /// Placement's own state (ADR 0041): credits, backoff, no return.
     placing: placing::Placing,
     /// The lease timing (ttl, grace, safety, skew).
@@ -816,6 +830,11 @@ pub(crate) struct Peer {
     /// It may receive a placed wake-up (heartbeat line 11, `place`, ADR
     /// 0041, section 9).
     pub(crate) can_place: bool,
+    /// It has moves by load on (heartbeat line 11, `load-moves`, ADR 0057,
+    /// section 10).
+    pub(crate) can_load_moves: bool,
+    /// Its pool claims (ADR 0055, section 2), by binding.
+    pub(crate) pool_claims: std::collections::BTreeMap<String, u32>,
     /// It has tracing on and sets `traceparent` itself on the hops it
     /// sends (heartbeat line 11, `traces`, ADR 0044, section 4).
     pub(crate) traces: bool,
@@ -862,6 +881,14 @@ impl Seen {
     /// [`FRESH_PERIODS`] periods ago: stale means keep it.
     pub(crate) fn fresh(&self, period: Duration) -> Option<&wasmkeep_cluster::membership::Load> {
         (self.at.elapsed() < period.saturating_mul(FRESH_PERIODS)).then_some(&self.load)
+    }
+
+    /// The load, if this heartbeat was first seen less than
+    /// [`wasmkeep_cluster::rebalance::by_load::TRIGGER_PERIODS`] periods
+    /// ago: usable for the trigger of moves by load (ADR 0057, section 1).
+    pub(crate) fn usable(&self, period: Duration) -> Option<&wasmkeep_cluster::membership::Load> {
+        let periods = wasmkeep_cluster::rebalance::by_load::TRIGGER_PERIODS;
+        (self.at.elapsed() < period.saturating_mul(periods)).then_some(&self.load)
     }
 }
 
@@ -910,6 +937,8 @@ impl Peer {
             can_blobs: node.can_blobs,
             instance: node.instance.clone(),
             can_place: node.can_place,
+            can_load_moves: node.can_load_moves,
+            pool_claims: node.pool_claims.clone(),
             traces: node.can_trace,
             seen: node.load.map(|load| Seen {
                 load,
@@ -1019,6 +1048,7 @@ impl Cluster {
         .with_app(serves)
         .with_reads_secrets(config.reads_secrets)
         .with_place(config.placement)
+        .with_load_moves(config.placement && config.rebalance && config.rebalance_by_load)
         .with_wasi3(config.wasi3)
         // Tracing is set for the process before any node of it starts.
         .with_traces(crate::traces::enabled());
@@ -1118,6 +1148,8 @@ impl Cluster {
             rebalance_settings: config.rebalance_settings.unwrap_or_else(|| {
                 wasmkeep_cluster::rebalance::Settings::for_period(config.heartbeat)
             }),
+            load_moves: config.placement && config.rebalance && config.rebalance_by_load,
+            load_move_settings: config.load_move_settings.unwrap_or_default(),
             placing: placing::Placing::default(),
             conflict_logged_ms: std::sync::atomic::AtomicU64::new(0),
             refuse_plaintext,

@@ -735,7 +735,8 @@ mod tests {
         let held = [held("t/a/k/x")];
         let (rs, ls) = (rsettings(), Settings::default());
         static AWAY: [(&str, Duration); 1] = [("c", Duration::from_secs(5))];
-        let cases: [(&str, fn(&mut Local<'static>, &mut Peer<'static>)); 5] = [
+        type Change = fn(&mut Local<'static>, &mut Peer<'static>);
+        let cases: [(&str, Change); 5] = [
             ("off", |l, _| l.node.on = false),
             ("draining", |_, p| p.node.drain_requested = true),
             ("not_serving", |_, p| {

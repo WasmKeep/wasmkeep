@@ -1048,6 +1048,42 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
             "1 for the reason the rebalance pass is paused, by tenant, app and reason.",
             &m.rebalance_paused,
         ),
+        (
+            "wasmkeep_load_moves_started_total",
+            "counter",
+            "Moves by load started (ADR 0057), by tenant and app.",
+            &m.load_moves_started,
+        ),
+        (
+            "wasmkeep_load_moves_total",
+            "counter",
+            "Moves by load that ended, by tenant, app and outcome.",
+            &m.load_moves,
+        ),
+        (
+            "wasmkeep_load_moves_kept_total",
+            "counter",
+            "Passes above in which an actor or the node was held back, by tenant, app and reason.",
+            &m.load_moves_kept,
+        ),
+        (
+            "wasmkeep_load_moves_paused",
+            "gauge",
+            "1 for the reason moves by load are paused, by tenant, app and reason.",
+            &m.load_moves_paused,
+        ),
+        (
+            "wasmkeep_load_moves_above_seconds",
+            "gauge",
+            "For how long this node has been above for moves by load, in seconds, by tenant and app.",
+            &m.load_moves_above_seconds,
+        ),
+        (
+            "wasmkeep_load_moves_sockets_closed_total",
+            "counter",
+            "Sockets closed with 1012 by moves by load, by tenant and app.",
+            &m.load_moves_sockets_closed,
+        ),
     ] {
         head(&mut out, name, kind, help);
         family.each(|labels, value| {

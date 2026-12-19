@@ -871,6 +871,27 @@ impl<S> Mailboxes<S> {
             .map_or(0, |entry| entry.tx.max_capacity() - entry.tx.capacity())
     }
 
+    /// Whether a job of `address` runs now or waits in its queue (false
+    /// without a mailbox). Advisory: an event may arrive right after.
+    pub fn busy(&self, address: &ActorAddress) -> bool {
+        lock(&self.inner).get(address).is_some_and(|entry| {
+            entry
+                .activity
+                .last
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == u64::MAX
+                || entry.tx.max_capacity() > entry.tx.capacity()
+        })
+    }
+
+    /// How long `address` has been resident here (its mailbox registered),
+    /// if it is.
+    pub fn resident_for(&self, address: &ActorAddress) -> Option<Duration> {
+        lock(&self.inner)
+            .get(address)
+            .map(|entry| Duration::from_millis(clock_ms().saturating_sub(entry.activity.since)))
+    }
+
     /// Whether this address has a registered mailbox that still accepts events.
     pub fn contains(&self, address: &ActorAddress) -> bool {
         lock(&self.inner)
@@ -962,6 +983,8 @@ impl<S> Clone for Entry<S> {
 /// how to ask it to hibernate.
 struct Activity {
     last: std::sync::atomic::AtomicU64,
+    /// When the actor became resident ([`clock_ms`]).
+    since: u64,
     evict: tokio::sync::Notify,
     /// Asked to hibernate to make room (it finishes queued events first).
     evicting: std::sync::atomic::AtomicBool,
@@ -1028,6 +1051,7 @@ impl Default for Activity {
     fn default() -> Self {
         Self {
             last: std::sync::atomic::AtomicU64::new(clock_ms()),
+            since: clock_ms(),
             evict: tokio::sync::Notify::new(),
             evicting: std::sync::atomic::AtomicBool::new(false),
             pins: std::sync::atomic::AtomicUsize::new(0),

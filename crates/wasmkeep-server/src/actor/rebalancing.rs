@@ -18,6 +18,15 @@
 //! does not finish for a cause of this node's backs that actor off (10 s,
 //! doubling); one the target refused or did not answer backs the target
 //! off, for moves and for cold sockets alike.
+//!
+//! With `--rebalance-by-load` ([ADR
+//! 0057](../../../../docs/adr/0057-moving-running-actors-by-load.md)), the
+//! same pass also asks [`wasmkeep_cluster::rebalance::by_load::decide`]
+//! whether this node has stayed above the app's fill long enough to give
+//! ordinary actors away, and starts at most one such move a pass, one per
+//! 3 s at most, sharing the two moves in flight and the socket budget with
+//! the moves home, which go first. A move by load is the same owner's move,
+//! keyed `rebalance/load/<address>`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -26,6 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::moving::{Awaiting, MoveEnd};
 use super::*;
 use wasmkeep_cluster::rebalance;
+use wasmkeep_cluster::rebalance::by_load;
 
 /// The first backoff, of an actor or a target; it doubles on each failure
 /// in a row, up to [`BACKOFF_MAX`].
@@ -136,6 +146,14 @@ pub(super) struct State {
     targets: Mutex<HashMap<String, (Backoff, Option<String>)>>,
     /// Cold takes under way, one per actor.
     cold: ColdTakes,
+    /// The origin of the clock moves by load read (ADR 0057, section 2).
+    epoch: tokio::time::Instant,
+    /// For how long this node has been above, in seconds, as of the last
+    /// pass; `u64::MAX` when it is not or cannot tell (`above=-`).
+    above: AtomicU64,
+    /// Moves by load started here (test hooks).
+    #[cfg(feature = "test-hooks")]
+    load_starts: AtomicU64,
 }
 
 impl Default for State {
@@ -163,11 +181,20 @@ impl Default for State {
                 sockets_left: rebalance::SOCKETS_PER_PERIOD,
                 backoff: HashMap::new(),
                 paused: None,
+                load_in_flight: HashSet::new(),
+                trigger: by_load::Trigger::default(),
+                load_started: None,
+                load_k: wasmkeep_cluster::placement::Budget::default(),
+                load_paused: None,
             }),
             active: Arc::default(),
             closing: Marks::default(),
             targets: Mutex::default(),
             cold: Arc::default(),
+            epoch: tokio::time::Instant::now(),
+            above: AtomicU64::new(u64::MAX),
+            #[cfg(feature = "test-hooks")]
+            load_starts: AtomicU64::new(0),
         }
     }
 }
@@ -212,6 +239,18 @@ struct Pass {
     backoff: HashMap<ActorAddress, Backoff>,
     /// The last pause logged.
     paused: Option<rebalance::Pause>,
+    /// Moves by load under way (also in `in_flight`, whose two slots they
+    /// share with the moves home).
+    load_in_flight: HashSet<ActorAddress>,
+    /// The time above (ADR 0057, section 2), kept in memory.
+    trigger: by_load::Trigger,
+    /// When the last move by load started.
+    load_started: Option<tokio::time::Instant>,
+    /// Moves by load started toward each peer since its heartbeat was
+    /// first seen (`k`).
+    load_k: wasmkeep_cluster::placement::Budget,
+    /// The last pause of moves by load logged.
+    load_paused: Option<by_load::Pause>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -227,6 +266,19 @@ impl State {
     /// its home in its own view.
     pub(super) fn taken(&self, address: &ActorAddress) {
         lock(&self.taken).insert(address.clone(), tokio::time::Instant::now());
+    }
+
+    /// The load key `above` (ADR 0057, section 10): for how long this node
+    /// has been above, in seconds, `None` for `-`.
+    pub(super) fn above(&self) -> Option<u64> {
+        let n = self.above.load(Ordering::Relaxed);
+        (n != u64::MAX).then_some(n)
+    }
+
+    /// Moves by load this node started so far.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn load_starts(&self) -> u64 {
+        self.load_starts.load(Ordering::Relaxed)
     }
 
     /// The load key `misplaced` (ADR 0040, section 14): unknown until
@@ -443,8 +495,10 @@ pub(super) fn tick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: 
         pass.backoff
             .retain(|_, b| b.until + BACKOFF_MAX > tokio::time::Instant::now());
     }
-    // A take older than the stay no longer counts.
-    lock(&inner.rebalance.taken).retain(|_, at| at.elapsed() < settings.stay);
+    // A take older than the stay and the rest time no longer counts: each
+    // rule checks its own (ADR 0057, section 3).
+    let keep = settings.stay.max(cluster.load_move_settings().rest);
+    lock(&inner.rebalance.taken).retain(|_, at| at.elapsed() < keep);
     kick(inner, cluster, awaiting);
 }
 
@@ -471,6 +525,12 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
         .iter()
         .map(|h| crate::cluster::encode_address(&h.address))
         .collect();
+    // Read before the pass's lock, as the spread actors are.
+    let ordinary = if cluster.load_moves_on() {
+        held_ordinary(inner, cluster)
+    } else {
+        Vec::new()
+    };
     let mut pass = inner.rebalance.pass();
     let view: Vec<rebalance::Peer<'_>> = peers
         .iter()
@@ -532,6 +592,11 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
         }
         pass.paused = verdict.paused;
     }
+    let homing_now = !verdict.moves.is_empty()
+        || verdict
+            .skipped
+            .iter()
+            .any(|(_, why)| *why == rebalance::Skip::Budget);
     for m in &verdict.moves {
         let Some(i) = keys.iter().position(|k| k == m.key) else {
             continue;
@@ -563,7 +628,7 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
                     MoveEnd::Moved | MoveEnd::Elsewhere => {
                         pass.backoff.remove(&address);
                     }
-                    MoveEnd::Busy | MoveEnd::Unavailable => {
+                    MoveEnd::Busy | MoveEnd::Unavailable | MoveEnd::Gone => {
                         let before = pass.backoff.get(&address).copied();
                         pass.backoff
                             .insert(address.clone(), Backoff::after(before, BACKOFF_MIN));
@@ -575,6 +640,313 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
             // Closed loop: the next move starts when one ends.
             kick(&inner, &cluster, &awaiting);
         });
+    }
+    // Moves home first (ADR 0057, section 7): one to start now, or one in
+    // flight, holds moves by load.
+    let homing = homing_now || pass.in_flight.len() > pass.load_in_flight.len();
+    let rlocal = rebalance::Local {
+        on: cluster.load_moves_on(),
+        ..local
+    };
+    by_load_pass(
+        inner, cluster, awaiting, &mut pass, &peers, rlocal, homing, ordinary,
+    );
+}
+
+/// One pass of moves by load (ADR 0057), under the pass's lock: at most one
+/// move started.
+#[allow(clippy::too_many_arguments)]
+fn by_load_pass(
+    inner: &Arc<ServiceInner>,
+    cluster: &Arc<Cluster>,
+    awaiting: &Awaiting,
+    pass: &mut Pass,
+    peers: &[crate::cluster::RebalancePeer],
+    local: rebalance::Local<'_>,
+    homing: bool,
+    held: Vec<Ordinary>,
+) {
+    if !cluster.rebalance_on() {
+        return;
+    }
+    let settings = cluster.load_move_settings();
+    let now = inner.rebalance.epoch.elapsed();
+    let room = super::load::rooms(inner);
+    let keys: Vec<String> = held
+        .iter()
+        .map(|h| crate::cluster::encode_address(&h.address))
+        .collect();
+    let claims: Vec<Vec<(&str, u32)>> = peers
+        .iter()
+        .map(|p| {
+            p.pool_claims
+                .iter()
+                .map(|(b, c)| (b.as_str(), *c))
+                .collect()
+        })
+        .collect();
+    let view: Vec<by_load::Peer<'_>> = peers
+        .iter()
+        .zip(&claims)
+        .map(|(p, claims)| by_load::Peer {
+            node: rebalance::Peer {
+                node: &p.node,
+                version: &p.version,
+                drain: p.drain,
+                drain_requested: p.drain_requested,
+                reachable: p.reachable,
+                serving_for: p.serving_for,
+                can_take: p.can_take,
+                load: p.load,
+                failed: p.suspected
+                    || inner
+                        .rebalance
+                        .target_backed_off(&p.node, p.instance.as_deref()),
+            },
+            usable: p.usable,
+            word: p.load_moves,
+            sent: pass.load_k.sent(&p.node, &p.beat),
+            claims,
+        })
+        .collect();
+    let pools: Vec<Vec<&str>> = held
+        .iter()
+        .map(|h| h.pools.iter().map(String::as_str).collect())
+        .collect();
+    let mine: Vec<by_load::Held<'_>> = held
+        .iter()
+        .zip(&keys)
+        .zip(&pools)
+        .map(|((h, key), pools)| by_load::Held {
+            key,
+            resident_for: h.resident_for,
+            taken: h.taken,
+            fixed: h.fixed,
+            busy: h.busy
+                || pass.in_flight.contains(&h.address)
+                || pass.backoff.get(&h.address).is_some_and(Backoff::active),
+            in_event: h.in_event,
+            sockets: h.sockets,
+            pools,
+        })
+        .collect();
+    let budget = by_load::Budget {
+        in_flight: pass.in_flight.len(),
+        in_flight_max: cluster.rebalance_settings().in_flight,
+        sockets_left: pass.sockets_left,
+        since_start: pass.load_started.map(|t| t.elapsed()),
+    };
+    let verdict = by_load::decide(
+        by_load::Local {
+            node: local,
+            actors: room.actors,
+            actor_room: room.actor_room,
+            homing,
+        },
+        &view,
+        &mine,
+        budget,
+        &mut pass.trigger,
+        now,
+        cluster.rebalance_settings(),
+        settings,
+    );
+    inner.rebalance.above.store(
+        verdict.above_for.map_or(u64::MAX, |a| a.as_secs()),
+        Ordering::Relaxed,
+    );
+    if !local.on {
+        return;
+    }
+    crate::metrics::load_moves_state(
+        &inner.app_labels,
+        verdict.paused,
+        verdict.above_for,
+        &verdict.kept,
+    );
+    if verdict.paused != pass.load_paused {
+        if verdict.above_for.is_some() || pass.load_paused.is_some() {
+            match verdict.paused {
+                Some(why) => {
+                    tracing::info!(app = %crate::logging::named(&inner.app_name), reason = why.as_str(), "moves by load paused");
+                }
+                None => {
+                    tracing::info!(app = %crate::logging::named(&inner.app_name), "moves by load resumed");
+                }
+            }
+        }
+        pass.load_paused = verdict.paused;
+    }
+    let Some(m) = verdict.start else {
+        return;
+    };
+    let Some(i) = keys.iter().position(|k| k == m.key) else {
+        return;
+    };
+    let h = &held[i];
+    if !cluster.holds_here(&h.address) {
+        return;
+    }
+    let beat = peers
+        .iter()
+        .find(|p| p.node == m.target)
+        .map(|p| p.beat.clone())
+        .unwrap_or_default();
+    pass.load_k.charge(m.target, &beat);
+    pass.load_started = Some(tokio::time::Instant::now());
+    pass.in_flight.insert(h.address.clone());
+    pass.load_in_flight.insert(h.address.clone());
+    let charged = i64::try_from(h.sockets).unwrap_or(i64::MAX);
+    pass.sockets_left = pass.sockets_left.saturating_sub(charged);
+    crate::metrics::load_move_started(&inner.app_labels);
+    #[cfg(feature = "test-hooks")]
+    inner.rebalance.load_starts.fetch_add(1, Ordering::Relaxed);
+    tracing::info!(
+        app = %crate::logging::app(&h.address),
+        actor = %crate::logging::actor(&h.address),
+        target = m.target,
+        fill = verdict.s.unwrap_or(0),
+        cluster_fill = verdict.m.unwrap_or(0),
+        target_fill = m.target_fill,
+        sockets = h.sockets,
+        "moving an actor by load"
+    );
+    let (inner, cluster, awaiting) = (Arc::clone(inner), Arc::clone(cluster), Arc::clone(awaiting));
+    let (address, target) = (h.address.clone(), m.target.to_owned());
+    tokio::spawn(async move {
+        let (end, closed) = move_by_load(&inner, &cluster, &address, &target).await;
+        {
+            let mut pass = inner.rebalance.pass();
+            pass.in_flight.remove(&address);
+            pass.load_in_flight.remove(&address);
+            let closed = i64::try_from(closed).unwrap_or(i64::MAX);
+            pass.sockets_left = pass
+                .sockets_left
+                .saturating_add(charged)
+                .saturating_sub(closed);
+            match end {
+                MoveEnd::Moved | MoveEnd::Elsewhere => {
+                    pass.backoff.remove(&address);
+                }
+                MoveEnd::Busy | MoveEnd::Unavailable | MoveEnd::Gone => {
+                    let before = pass.backoff.get(&address).copied();
+                    pass.backoff
+                        .insert(address.clone(), Backoff::after(before, BACKOFF_MIN));
+                }
+                MoveEnd::Refused => {}
+            }
+        }
+        judge_target(&inner, &cluster, &target, end);
+        kick(&inner, &cluster, &awaiting);
+    });
+}
+
+/// One ordinary actor this node holds resident, as moves by load read it.
+struct Ordinary {
+    address: ActorAddress,
+    resident_for: Duration,
+    taken: Option<Duration>,
+    fixed: bool,
+    busy: bool,
+    in_event: bool,
+    sockets: u64,
+    pools: Vec<String>,
+}
+
+/// The actors this node holds resident, under a valid hold, with what moves
+/// by load read of each (ADR 0057, section 3). Parked holds are not
+/// resident, and are left out.
+fn held_ordinary(inner: &ServiceInner, cluster: &Cluster) -> Vec<Ordinary> {
+    let addresses: Vec<ActorAddress> = inner
+        .mailboxes
+        .addresses()
+        .into_iter()
+        .filter(|a| a.class() != super::FRONT_CLASS && cluster.holds_here(a))
+        .collect();
+    if addresses.is_empty() {
+        return Vec::new();
+    }
+    let requested: HashSet<(String, String)> = cluster
+        .moves()
+        .into_iter()
+        .map(|m| (m.class, m.name))
+        .collect();
+    let deleting: HashSet<(String, String)> = cluster
+        .deletes()
+        .into_iter()
+        .map(|d| (d.class, d.name))
+        .collect();
+    let app_deleted = inner.tombstone_seen.load(Ordering::Acquire);
+    // Whether each class spreads or is kept apart: never moved by load.
+    let fixed: HashMap<String, bool> = read(&inner.classes)
+        .iter()
+        .map(|(name, c)| (name.clone(), c.spread || c.apart.is_some()))
+        .collect();
+    let moving = lock(&inner.moves);
+    let restoring = lock(&inner.restoring);
+    let taken = lock(&inner.rebalance.taken);
+    let taking = lock(&inner.rebalance.taking);
+    addresses
+        .into_iter()
+        .filter_map(|address| {
+            let fixed = *fixed.get(address.class())?;
+            let named = (address.class().to_owned(), address.name().to_owned());
+            Some(Ordinary {
+                resident_for: inner.mailboxes.resident_for(&address)?,
+                taken: taken.get(&address).map(|at| at.elapsed()),
+                fixed,
+                busy: app_deleted
+                    || moving.contains_key(&address)
+                    || restoring.contains_key(&address)
+                    || taking.contains_key(&address)
+                    || requested.contains(&named)
+                    || deleting.contains(&named)
+                    || cluster.is_parked(&address),
+                in_event: inner.mailboxes.busy(&address),
+                sockets: u64::try_from(inner.sockets.of(&address, None).len()).unwrap_or(u64::MAX),
+                pools: inner.connectors.totals_of(address.class()),
+                address,
+            })
+        })
+        .collect()
+}
+
+/// Moves `address` to `target` by load, as the rebalance moves a spread
+/// actor home: how it ended, and how many sockets it closed.
+async fn move_by_load(
+    inner: &Arc<ServiceInner>,
+    cluster: &Arc<Cluster>,
+    address: &ActorAddress,
+    target: &str,
+) -> (MoveEnd, u64) {
+    if !cluster.holds_here(address) {
+        return (MoveEnd::Busy, 0);
+    }
+    // `rebalance/` keeps the attempt wanted without an operator's request.
+    let key = format!("rebalance/load/{}", crate::cluster::encode_address(address));
+    let token = super::moving::ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    let active = &inner.rebalance.active;
+    lock(active).insert(key.clone(), token);
+    let (end, closed) =
+        super::moving::move_resident(inner, cluster, active, target, key.clone(), address, token)
+            .await;
+    {
+        let mut active = lock(active);
+        if active.get(&key) == Some(&token) {
+            active.remove(&key);
+        }
+    }
+    crate::metrics::load_move(&inner.app_labels, outcome(end), closed);
+    (end, closed)
+}
+
+/// `outcome` of the moves' metrics.
+fn outcome(end: MoveEnd) -> &'static str {
+    match end {
+        MoveEnd::Moved => "moved",
+        MoveEnd::Elsewhere => "taken_elsewhere",
+        MoveEnd::Busy | MoveEnd::Unavailable => "busy",
+        MoveEnd::Refused | MoveEnd::Gone => "failed",
     }
 }
 
@@ -604,7 +976,8 @@ pub(super) fn judge_target(
                 .rebalance
                 .target_failed(target, cluster.peer_instance(target), horizon);
         }
-        MoveEnd::Elsewhere | MoveEnd::Busy => {}
+        // A deleted actor's take refused says nothing of the target.
+        MoveEnd::Elsewhere | MoveEnd::Busy | MoveEnd::Gone => {}
     }
 }
 
@@ -703,14 +1076,7 @@ async fn move_home(
         }
         ended
     };
-    let outcome = match end {
-        MoveEnd::Moved => "moved",
-        MoveEnd::Elsewhere => "taken_elsewhere",
-        MoveEnd::Busy => "busy",
-        MoveEnd::Refused => "failed",
-        MoveEnd::Unavailable => "busy",
-    };
-    crate::metrics::rebalance_move(&inner.app_labels, outcome, closed);
+    crate::metrics::rebalance_move(&inner.app_labels, outcome(end), closed);
     (end, closed)
 }
 

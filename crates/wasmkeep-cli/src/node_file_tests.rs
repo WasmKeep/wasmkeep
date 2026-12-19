@@ -896,6 +896,35 @@ fn rebalance_is_a_process_switch_on_by_default() {
     assert!(!serve(&[]).unwrap().no_rebalance);
 }
 
+/// ADR 0057: `[process] rebalance-by-load = true` moves running actors by
+/// load for every app of the process, as `serve --rebalance-by-load` does;
+/// off by default, and a value that is not a boolean is refused.
+#[test]
+fn rebalance_by_load_is_a_process_switch_off_by_default() {
+    let off = parse(&format!("{LISTEN}{}", app("acme/shop", "shop-1", "")), at()).unwrap();
+    assert_eq!(off.process.rebalance_by_load, None);
+    assert!(!through_file(&off).rebalance_by_load);
+    let on = parse(
+        &format!(
+            "[process]\nrebalance-by-load = true\n{LISTEN}{}",
+            app("acme/shop", "shop-1", "")
+        ),
+        at(),
+    )
+    .unwrap();
+    assert_eq!(on.process.rebalance_by_load, Some(true));
+    let args = through_file(&on);
+    assert!(args.rebalance_by_load);
+    assert!(!args.no_rebalance, "rebalancing stays on");
+    let e = err(&format!(
+        "[process]\nrebalance-by-load = \"yes\"\n{LISTEN}{}",
+        app("acme/shop", "shop-1", "")
+    ));
+    assert!(e.contains("rebalance-by-load"), "{e}");
+    assert!(serve(&["--rebalance-by-load"]).unwrap().rebalance_by_load);
+    assert!(!serve(&[]).unwrap().rebalance_by_load);
+}
+
 /// ADR 0046: `[process] witness = false` withholds the capability word
 /// `witness` for every app of the process, as `serve --no-witness` does;
 /// announced by default, and a value that is not a boolean is refused.

@@ -38,6 +38,10 @@ pub(crate) struct Process {
     /// actors being moved home for every app of the process, as `serve
     /// --no-rebalance` does; `None`: on (off anyway with placement).
     pub(crate) rebalance: Option<bool>,
+    /// `rebalance-by-load` (ADR 0057): `Some(true)` moves running actors by
+    /// load for every app of the process, as `serve --rebalance-by-load`
+    /// does; `None`: off.
+    pub(crate) rebalance_by_load: Option<bool>,
     /// `witness` (ADR 0046): `Some(false)` withholds the capability word
     /// `witness` for every app of the process, as `serve --no-witness`
     /// does; `None`: announced with a cluster listener.
@@ -147,6 +151,7 @@ const PROCESS: &[&str] = &[
     "placement",
     "experimental-wasi-0-3",
     "rebalance",
+    "rebalance-by-load",
     "witness",
     "idle-compaction",
     "idle-sweep",
@@ -261,6 +266,10 @@ pub(crate) fn parse_any(text: &str, path: &Path) -> Result<NodeFile, String> {
         }
         if crate::project::get(t, "rebalance").is_some() {
             file.process.rebalance = Some(boolean(&src, t, "rebalance", "[process]")?);
+        }
+        if crate::project::get(t, "rebalance-by-load").is_some() {
+            file.process.rebalance_by_load =
+                Some(boolean(&src, t, "rebalance-by-load", "[process]")?);
         }
         if crate::project::get(t, "witness").is_some() {
             file.process.witness = Some(boolean(&src, t, "witness", "[process]")?);
@@ -895,6 +904,7 @@ impl NodeFile {
                 placement: args.no_placement.then_some(false),
                 experimental_wasi_0_3: args.experimental_wasi_0_3.then_some(true),
                 rebalance: args.no_rebalance.then_some(false),
+                rebalance_by_load: args.rebalance_by_load.then_some(true),
                 witness: args.no_witness.then_some(false),
                 idle_compaction: args.no_idle_compaction.then_some(false),
                 idle_sweep: args.no_idle_sweep.then_some(false),
@@ -1013,6 +1023,10 @@ impl NodeFile {
         // Rebalancing's switch (ADR 0040, section 14), the same way.
         if self.process.rebalance == Some(false) {
             args.no_rebalance = true;
+        }
+        // Moves by load's opt-in (ADR 0057), the same way.
+        if self.process.rebalance_by_load == Some(true) {
+            args.rebalance_by_load = true;
         }
         // The witness word's (ADR 0046), the same way.
         if self.process.witness == Some(false) {

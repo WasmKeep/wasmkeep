@@ -480,6 +480,20 @@ impl AppConnectors {
             .collect()
     }
 
+    /// The bindings with a pool total (ADR 0055) that `class` uses: a move
+    /// by load sends its actor only to a node with a claim for each (ADR
+    /// 0057, section 3).
+    pub(crate) fn totals_of(&self, class: &str) -> Vec<String> {
+        lock(&self.state)
+            .bindings
+            .iter()
+            .filter(|(_, c)| {
+                c.pool_total.is_some() && c.classes.iter().any(|k| k.as_str() == class)
+            })
+            .map(|(binding, _)| binding.clone())
+            .collect()
+    }
+
     /// The most this node holds for `c`: its `pool` within the node's
     /// per-binding limit.
     fn ceiling(&self, c: &Connection) -> u32 {
