@@ -420,6 +420,42 @@ fn a_sealed_incoming_range_the_map_names_is_opened() {
     lifted(&w, &c, "sealed incoming");
 }
 
+/// #830: the source put back to its copy's first page and the target to
+/// later in the copy, past rows the source's restore took back, the keeper
+/// at the end (the grant ended): the change is cancelled, and the target's
+/// copy, never opened, is set aside first instead of dropped. The map,
+/// past the commit, names the target: the source's range is then set
+/// aside too, and the range is served by none (neither copy is complete).
+#[test]
+fn a_cancelled_changes_target_copy_is_set_aside_not_dropped() {
+    let (f, c) = frames(83, false);
+    let w = restored(83, &f[15], &[(&shard(0), &f[2]), (&shard(1), &f[4])]);
+    let held = w.rows();
+    let (report, steps) = repair_held(&w, &c);
+    let aside = steps.iter().position(|s| s.starts_with("aside 1 "));
+    let cancel = steps
+        .iter()
+        .position(|s| s.starts_with("adopt 0 ") && s.ends_with(" cancel"));
+    assert!(
+        aside.is_some() && aside < cancel,
+        "the target's copy set aside before the cancel: {steps:?}"
+    );
+    let r1 = node::ranges_in(&mut w.ctx(&shard(1), true)).unwrap().0;
+    assert!(r1.iter().any(|r| r.state == State::Aside), "{r1:?}");
+    let r0 = node::ranges_in(&mut w.ctx(&shard(0), true)).unwrap().0;
+    assert!(r0.iter().any(|r| r.state == State::Aside), "{r0:?}");
+    // No row of either shard is gone.
+    assert!(held.is_subset(&w.rows()));
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|l| matches!(l, Line::Unserved { .. })),
+        "{:?}",
+        report.lines
+    );
+}
+
 /// Section 9: an incoming range no change brings and no rule can open (not
 /// sealed): kept `aside`, never dropped, with its rows; the range it was
 /// to bring is then served by none, which the report says.
@@ -631,7 +667,8 @@ fn a_key_deleted_during_the_copy_stays_deleted_when_the_target_is_put_back() {
 /// `check` reads as `lost` or `stale` at the restore (#786) is the
 /// operator's: repair refuses it whole, before any step, and names it.
 /// One history of each by default; `WASMKEEP_SHARD_SEEDS` runs more, as
-/// the TypeScript sweep does (N seeds: N / 60 + 1 histories of each).
+/// the TypeScript sweep does (N seeds: N / 60 + 1 histories of each); in
+/// release, since a debug run of 420 outlasts nextest's timeout.
 #[test]
 fn restores_of_each_actor_to_each_earlier_step() {
     let histories = std::env::var("WASMKEEP_SHARD_SEEDS")

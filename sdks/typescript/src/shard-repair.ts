@@ -11,7 +11,8 @@ import { cancelNow, holdsRange } from './shard-change';
 import { lineText, reportClean, type Line, type ShardView, type ChangeView } from './shard-restore';
 
 /** How a repair takes over a change the keeper does not hold: `cancel`
- * (before its seal, its target not activated: cancelled by the protocol),
+ * (before its seal, its target not activated: cancelled by the protocol; a
+ * copy the target has not opened is set aside first, #830),
  * `commit` (the map names its target, or it is past its commit: on from its
  * commit at the map's version), `forget` (its target activated under
  * another history, or it never had its grant: the row forgotten, its range

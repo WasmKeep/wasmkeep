@@ -1888,8 +1888,12 @@ it emitted alone until now.
   seeds it failed before this change (a target's copy of `key5` at
   version 39, the only row of the key, dropped by `adopt 0 1 cancel`)
   and passes after it. Over those 8 histories of each kind, 527 cases
-  in Rust and 411 in TypeScript that read clean before now end `none`:
-  the map names the target, as above.
+  in Rust and 411 in TypeScript that read clean before now end `none`,
+  the case above where the map names the target (checked on the directed
+  case `a_cancelled_changes_target_copy_is_set_aside_not_dropped`, from
+  that failure; the counts are not broken down further). The larger runs
+  take minutes: run them in release (`cargo nextest run --release`), as
+  the default nextest timeout ends a debug run.
 - **Not changed here.** A source put back while the keeper still grants
   its change is not the repair's: `check` reports it as a `change`, and
   once the hold is lifted the protocol's guard (#686 item 1) empties the

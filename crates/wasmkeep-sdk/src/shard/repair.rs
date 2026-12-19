@@ -9,7 +9,8 @@ use super::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Adopt {
     /// Before its seal and with its target not activated: cancelled by the
-    /// protocol (the target drops its incoming rows, the source serves).
+    /// protocol, the source serving. A copy the target has not opened is
+    /// set aside first (#830), so the cancel's drop deletes nothing there.
     Cancel,
     /// The map names its target (or it is past its commit): it goes on from
     /// its commit, at the map's version.
@@ -312,7 +313,8 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             }
             "closed" | "sealed" if serves => Some(forget),
             // Ungranted, or behind its target (`check`'s `behind`): cancelled
-            // by the protocol, under the hold.
+            // by the protocol, under the hold, the target's copy set aside
+            // first (below).
             "closed" | "sealed" if ungranted || behind => Some(Adopt::Cancel),
             "copying" if opened || serves => Some(forget),
             "copying" if ungranted => Some(Adopt::Cancel),
