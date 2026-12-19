@@ -88,7 +88,9 @@ fn list_reads_the_actors_of_a_class_from_a_real_bucket() {
         let encoded = wasmkeep_storage::encode_segment(name);
         let key = root.bucket_key(
             Family::History,
-            &format!("{class}/{encoded}/wal/0000000000000001-0000000000000001-0000000000000000.ltx"),
+            &format!(
+                "{class}/{encoded}/wal/0000000000000001-0000000000000001-0000000000000000.ltx"
+            ),
         );
         (Path::from(key), PutPayload::from_static(b"ltx"))
     };
@@ -123,7 +125,10 @@ fn list_reads_the_actors_of_a_class_from_a_real_bucket() {
     assert_eq!(before.len(), 9 + 1_001 + 3);
 
     // The class's actors, in name order, decoded.
-    let all = ["Room", "people.7", "users", "users.0", "users.02", "users.1", "users.10", "users.2", "users.x"];
+    let all = [
+        "Room", "people.7", "users", "users.0", "users.02", "users.1", "users.10", "users.2",
+        "users.x",
+    ];
     let out = list(&["acme/shop", "kv", "--bucket", &url]);
     assert_eq!(ok(&out).lines().collect::<Vec<_>>(), all);
     let j = json(&list(&["acme/shop", "kv", "--bucket", &url, "--json"]));
@@ -135,14 +140,33 @@ fn list_reads_the_actors_of_a_class_from_a_real_bucket() {
         ok(&out).lines().collect::<Vec<_>>(),
         ["users.0", "users.1", "users.2", "users.10", "highest: 10"]
     );
-    let j = json(&list(&["acme/shop", "kv", "--bucket", &url, "--map", "users", "--json"]));
+    let j = json(&list(&[
+        "acme/shop",
+        "kv",
+        "--bucket",
+        &url,
+        "--map",
+        "users",
+        "--json",
+    ]));
     assert_eq!(
         j,
         serde_json::json!({ "class": "kv", "map": "users", "shards": ["users.0", "users.1", "users.2", "users.10"], "highest": 10 })
     );
     let out = list(&["acme/shop", "kv", "--bucket", &url, "--map", "nothing"]);
-    assert_eq!(ok(&out), "highest: none (no shard of nothing in the bucket)\n");
-    let j = json(&list(&["acme/shop", "kv", "--bucket", &url, "--map", "nothing", "--json"]));
+    assert_eq!(
+        ok(&out),
+        "highest: none (no shard of nothing in the bucket)\n"
+    );
+    let j = json(&list(&[
+        "acme/shop",
+        "kv",
+        "--bucket",
+        &url,
+        "--map",
+        "nothing",
+        "--json",
+    ]));
     assert_eq!(j["shards"], serde_json::json!([]));
     assert!(j["highest"].is_null(), "{j}");
 
@@ -158,12 +182,19 @@ fn list_reads_the_actors_of_a_class_from_a_real_bucket() {
     let out = list(&["acme/shop", "empty", "--bucket", &url]);
     assert_eq!(ok(&out), "");
     let out = list(&["acme/shop", "empty", "--bucket", &url, "--map", "users"]);
-    assert_eq!(ok(&out), "highest: none (no shard of users in the bucket)\n");
+    assert_eq!(
+        ok(&out),
+        "highest: none (no shard of users in the bucket)\n"
+    );
 
     // A name shortened with a hash cannot be read back: an error, never a
     // shorter list.
     let out = list(&["acme/shop", "long", "--bucket", &url]);
-    assert!(!out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("shortened with a hash"), "{err}");
 
