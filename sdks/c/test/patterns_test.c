@@ -2088,15 +2088,14 @@ static void many_list_answer(int index, const call_seen *c, reply *r) {
   wk_writer keys = {0};
   uint32_t n = lst.per_page + (lst.mode == 1);
   wk_write_u64(&keys, n);
-  for (uint32_t j = 0; j < n; j++) {
+  /* Mode 3: the count says one more key than the page holds, after some decoded. */
+  for (uint32_t j = 0; j < n - (lst.mode == 3); j++) {
     char key[2048];
     size_t len = lst.mode == 2 ? WK_KV_MAX_KEY_LEN + 1 : lst.key_len;
     snprintf(key, sizeof key, "k%02u%d", j, shard);
     memset(key + strlen(key), 'z', len - strlen(key));
     wk_write_bytes(&keys, key, len);
   }
-  /* Mode 3: the count says more keys than the page holds, after some decoded. */
-  if (lst.mode == 3) keys.ptr[7] = (uint8_t)(n + 3);
   wk_write_bytes(&r->body, keys.ptr, keys.len);
   free(keys.ptr);
 }
