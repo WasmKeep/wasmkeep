@@ -115,18 +115,19 @@ fn a_snapshot_across_the_lock_page_matches_the_two_read_snapshot() {
     // Written after the capture took its checksums: it fails the snapshot
     // unless the lock page is skipped.
     overwrite(&path, at(lock), &test_page(9, page_size));
-    // The oracle first: its whole-file buffer is gone before the single
-    // read's pages arrive, so at most two copies are held at once.
-    let old = capture.snapshot_two_reads().unwrap();
-    let old_ltx = old.to_ltx(1, 1, 7).unwrap();
+    // The oracle first, kept only as its LTX bytes (small: the file is
+    // mostly zeros), so the two results' pages are never held together.
+    let old_ltx = capture
+        .snapshot_two_reads()
+        .unwrap()
+        .to_ltx(1, 1, 7)
+        .unwrap();
     let new = capture.snapshot().unwrap();
     assert_eq!(new.commit, commit);
     assert_eq!(new.pages.len(), commit as usize - 1);
     assert!(!new.pages.contains_key(&lock));
     assert_eq!(new.pages[&(lock + 1)], test_page(lock + 1, page_size));
     assert_eq!(new.post_apply, capture.checksum());
-    assert!(new == old);
-    drop(old);
     assert!(new.to_ltx(1, 1, 7).unwrap() == old_ltx);
 }
 
