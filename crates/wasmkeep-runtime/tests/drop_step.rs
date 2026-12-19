@@ -702,8 +702,8 @@ async fn an_event_during_an_idle_drop_waits_for_the_state_to_be_gone() {
     assert_eq!(mailboxes.leaving(), 0);
 }
 
-/// The same after a capacity eviction: the eviction stays pending, so the
-/// actor leaves after the event and the waiting name gets its slot.
+/// The same after a capacity eviction: the waiter retries when the
+/// actor goes idle after the event and the waiting name gets its slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_event_during_an_eviction_drop_waits_for_the_state_to_be_gone() {
     let hooks = Hooks::new();
@@ -727,11 +727,59 @@ async fn an_event_during_an_eviction_drop_waits_for_the_state_to_be_gone() {
     assert!(!mailboxes.contains(&a));
 }
 
-/// An actor whose idle drop is also asked to make room keeps that mark when
-/// an event races its drop: it still leaves after the event, so the slot
-/// counts as on its way back and no other actor is evicted for it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_eviction_mark_set_during_an_idle_step_survives_a_raced_event() {
+async fn raced_drop_releases_waiter(capacity: bool) {
+    let hooks = Hooks::new();
+    let m = held(
+        MailboxConfig {
+            max_resident: 2,
+            idle_timeout: Duration::from_secs(600),
+            ..MailboxConfig::default()
+        },
+        &hooks,
+    );
+    let (a, peer, new) = (addr("a"), addr("peer"), addr("new"));
+    m.submit(&a, noop).await.unwrap();
+    m.submit(&peer, noop).await.unwrap();
+    hooks.hold_drops_of("a");
+    let pin = m.pin(&peer).unwrap();
+    if capacity {
+        assert!(matches!(
+            m.submit(&new, noop).await,
+            Err(MailboxError::Capacity(_))
+        ));
+    } else {
+        m.hibernate(&a);
+    }
+    until("a dropping", || hooks.dropping.load(Ordering::SeqCst) > 0).await;
+    drop(pin);
+
+    // Register after unpinning so only withdrawing the departure can
+    // wake this waiter. Keep the rebuilt actor busy past admission.
+    let admission = m.submit_wait(&new, Duration::from_secs(2), noop);
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let rebuild = m.submit(&a, move |_| Box::pin(async move { blocked.await.unwrap() }));
+    hooks.release_drops();
+    admission.await.expect("idle peer should yield its slot");
+    assert!(m.contains(&a));
+    assert!(!m.contains(&peer));
+    release.send(()).unwrap();
+    rebuild.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raced_drop_wakes_waiter_after_hibernation() {
+    raced_drop_releases_waiter(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raced_drop_wakes_waiter_after_eviction() {
+    raced_drop_releases_waiter(true).await;
+}
+
+/// An eviction requested during an idle step is withdrawn when the
+/// rebuilding event takes the slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raced_drop_withdraws_eviction_set_during_idle_step() {
     let hooks = Hooks::new();
     let mailboxes = held(
         MailboxConfig {
@@ -767,7 +815,7 @@ async fn an_eviction_mark_set_during_an_idle_step_survives_a_raced_event() {
     hooks.step_gate.add_permits(1);
     let next = an_event_during_the_drop(&mailboxes, &hooks, &a).await;
     next.await.unwrap().unwrap();
-    assert_eq!(mailboxes.leaving(), 1, "a's eviction mark was lost");
+    assert_eq!(mailboxes.leaving(), 0, "a still counted as leaving");
     assert_eq!(hooks.most(), 2);
     hooks.step_gate.add_permits(1 << 10);
     go.send(()).unwrap();

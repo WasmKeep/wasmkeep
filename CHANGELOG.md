@@ -238,6 +238,8 @@ The text under a version's heading is its GitHub release text
   call it off (ADR 0057, section 6). It now checks both before the move's
   job is queued. A move that already closed sockets keeps waiting, within
   its window, for a target that blinks.
+- Concurrent admissions now respect other apps' resident floors and
+  can choose another idle actor when work interrupts an eviction.
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither
