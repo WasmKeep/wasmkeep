@@ -105,7 +105,10 @@ pub trait Store {
     fn row(&self, db: &mut dyn Db, key: &[u8]) -> Result<Option<Row>, Error>;
     /// Writes `rows` and removes `absent`, inside the caller's transaction.
     fn apply(&self, db: &mut dyn Db, rows: &[Row], absent: &[Vec<u8>]) -> Result<(), Error>;
-    /// Deletes up to `limit` rows of `[lo, hi)`; returns how many.
+    /// Deletes up to `limit` rows of `[lo, hi)`; returns how many. A
+    /// target's reset (section 9's guard) calls it inside the caller's
+    /// transaction, with the emptied copy's round: a custom store must not
+    /// open (or commit) a transaction of its own here.
     fn delete_range(
         &self,
         db: &mut dyn Db,
