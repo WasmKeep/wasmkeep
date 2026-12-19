@@ -146,11 +146,15 @@ from: they ship in the next release, not in 0.16.1.
   `open` of an older round, and a source empties a target whose copy is
   past the last page it sent or past its round, then copies again. A
   source records each attempt at a page (its seq and id) in its change
-  row before the page leaves, so a target holding another attempt at the
-  same page is emptied too. `reset` carries the new round, and a late
-  `reset` of a round the target already holds empties nothing. Rust and
-  TypeScript. A target of 0.15 refuses the new `page`, `progress` (the
-  round after its field) and `reset`; upgrade every shard before
+  row before the page leaves, and a mark of no page when the keeper grants
+  the change, so a target holding another attempt at the same page, or a
+  page the source never sent, is emptied too. `reset` carries the new
+  round, and a late `reset` of a round the target already holds empties
+  nothing. Rust and TypeScript. The protections need both the source and
+  the target on this version: a change granted before the upgrade
+  compares rounds alone until its next page. A target of 0.15 refuses the
+  new `page` and `progress` (the round after their fields), and has no
+  `reset` at all (0.16 added it); upgrade every shard before
   resharding.
 - **`check` reports a range lost when a restore puts its target back
   behind a committed source** (#786): its source has cleaned the rows and

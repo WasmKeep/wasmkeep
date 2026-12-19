@@ -1786,15 +1786,25 @@ from A1 to A10, it is here.
     writes, then its retry (the same seq, the rows the writes left)
     applied; a source put back between the two attempts would find the
     target at its mark and go on from its cursor, never sending those
-    rows. A target whose `have` is past the mark, or at it with another
-    page's `last_id`, or whose round is past the source's, holds a history
-    the source does not have (a lost answer still matches: `progress`
-    returns the id the target recorded).
+    rows. The grant sets a mark of no page (`seq` 0) in the same
+    transaction, so a source put back to before its first page (asked, or
+    granted with its first `progress` calls lost) does not take a target
+    that holds pages of its round for its own copy. A target whose `have`
+    is past the mark, or at it with another page's `last_id`, or whose
+    round is past the source's, holds a history the source does not have
+    (a lost answer still matches: `progress` returns the id the target
+    recorded). A row granted by a source before 0.17 has no mark and
+    compares rounds alone, as that version did, until its next page: the
+    protection needs both sides on 0.17.
+  - The cost: an attempt delivered late (after its retry left) also
+    reads as another history, and the source empties the target and
+    copies the range again. That costs a copy, never a row.
   - Either way, as for a target behind the copy (section 9), the source
     empties the target and copies again. Every reset takes a new round,
     past both the source's and the target's; `reset` carries it after the
-    op, and the target keeps it with the emptied range, in the same
-    transaction, so it refuses a late page of the emptied copy too. A
+    op, and the target keeps it with the emptied range: the last batch
+    of `delete_range` and the row's save are one transaction, so it
+    refuses a late page of the emptied copy too. A
     `reset` of a round the target already holds empties nothing: a late
     or repeated one would empty the copy that came after it (the random
     schedules found one emptying a sealed copy that then opened). A
@@ -1810,9 +1820,14 @@ from A1 to A10, it is here.
     Rust (79 of 1144 cases kept the later attempt with a mark of the seq
     alone), a walk page in TypeScript (8 of 8; its model fences right
     after the walk, so no page of `delta` leaves while clients write).
+    Another puts the source back to every frame before its first page,
+    its first `progress` calls lost, while the target holds pages of its
+    round: 1496 of 2379 cases in Rust and 16 of 16 in TypeScript failed
+    without the grant's mark.
 
   During a rollout, a target of 0.15 refuses a page with the round
-  (trailing bytes): the source retries until it runs 0.16 or later.
+  (trailing bytes), and has no `reset` (0.16 added it): the source
+  retries until it runs 0.16 or later.
   The policy stays off by default, and the hold comes before any
   restore. `clear_aside`'s `drop` also needs a
   clean `check` and the shard the map names serving every part of the
