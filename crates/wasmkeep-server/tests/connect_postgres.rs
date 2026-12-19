@@ -296,6 +296,14 @@ async fn sql_errors_carry_their_sqlstate_and_a_batch_rolls_back_whole() {
     );
     let dup = post(&node, "a", "exec", &format!("INSERT INTO {t} VALUES (1)")).await;
     assert!(dup.contains("sqlstate: \"23505\""), "{dup}");
+    // #608: the node's text and no detail, never the server's (which
+    // names the key and its value).
+    assert!(
+        dup.contains("message: \"unique violation (integrity constraint violation)")
+            && dup.contains("detail: None")
+            && !dup.contains("Key (id)"),
+        "{dup}"
+    );
     // The third statement fails: nothing of the batch is kept.
     let batch = post(
         &node,
@@ -1304,6 +1312,91 @@ async fn a_transaction_commits_visibly_and_rolls_back_invisibly() {
     assert!(answers[2].contains("23505"), "{answers:?}");
     assert!(answers[3].contains("25P02"), "{answers:?}");
     assert_eq!(count(&node, &t, 4).await, "Int64(0)");
+    post(&node, "a", "exec?b=admin", &format!("DROP TABLE {t}")).await;
+}
+
+/// Connections `main` opened, as this process's metrics count them.
+fn main_connects() -> u64 {
+    wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default())
+        .lines()
+        .filter(|l| {
+            l.starts_with("wasmkeep_connect_connects_total{")
+                && l.contains("binding=\"main\"")
+                && l.contains("outcome=\"ok\"")
+        })
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+        .sum()
+}
+
+/// #631: a `COMMIT` refused by a deferred constraint keeps nothing and
+/// says so (`23503`). Through a pooler in transaction mode the connection
+/// is then closed, not reused (no reset there); directly it is reset and
+/// reused. Either way the next transaction runs clean.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_refused_by_a_deferred_constraint_keeps_nothing() {
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let (node, t) = tx_node(&url, db, dir.path(), None, 1).await;
+    let parent = format!("{t}_p");
+    let child = format!("{t}_c");
+    for ddl in [
+        format!("CREATE TABLE {parent} (id bigint PRIMARY KEY)"),
+        format!(
+            "CREATE TABLE {child} (id bigint PRIMARY KEY, p bigint REFERENCES {parent} (id) \
+             DEFERRABLE INITIALLY DEFERRED)"
+        ),
+    ] {
+        assert_eq!(post(&node, "a", "exec?b=admin", &ddl).await, "changed 0");
+    }
+    let answers = tx(
+        &node,
+        "a",
+        "",
+        &[
+            "begin",
+            &format!("exec INSERT INTO {child} VALUES (1, 42)"),
+            "commit",
+        ],
+    )
+    .await;
+    assert_eq!(answers[..2], ["begun", "changed 1"], "{answers:?}");
+    assert!(answers[2].contains("23503"), "{answers:?}");
+    let opened = main_connects();
+    assert_eq!(opened, 1, "one connection so far");
+    let kept = post(
+        &node,
+        "counter",
+        "query?b=admin",
+        &format!("SELECT count(*) FROM {child}"),
+    )
+    .await;
+    assert_eq!(kept, "Int64(0)");
+    // The next transaction, on the binding's one connection.
+    let answers = tx(
+        &node,
+        "a",
+        "",
+        &[
+            "begin",
+            &format!("exec INSERT INTO {parent} VALUES (42)"),
+            &format!("exec INSERT INTO {child} VALUES (1, 42)"),
+            "commit",
+        ],
+    )
+    .await;
+    assert_eq!(
+        answers,
+        ["begun", "changed 1", "changed 1", "committed"],
+        "{answers:?}"
+    );
+    assert_eq!(
+        main_connects(),
+        if pooler() { 2 } else { 1 },
+        "closed after the refused COMMIT through a pooler, reused directly"
+    );
+    for drop in [&child, &parent] {
+        post(&node, "a", "exec?b=admin", &format!("DROP TABLE {drop}")).await;
+    }
     post(&node, "a", "exec?b=admin", &format!("DROP TABLE {t}")).await;
 }
 

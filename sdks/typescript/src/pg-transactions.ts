@@ -41,8 +41,13 @@ import * as wk from "wasmkeep:connect/postgres-transactions@0.1.0";
 import { type Options, type Param, type Rows, lifted, rowsOf, toValue, wireOptions } from "./pg";
 
 /** The symbol a host resource is let go by: `Symbol.dispose`, or, on an
- * engine without it, the one the bindings fall back on. */
-const disposeHandle: symbol = (Symbol as { dispose?: symbol }).dispose ?? Symbol.for("dispose");
+ * engine without it, the one the bindings fall back on. Exported for the
+ * tests, which cannot take `Symbol.dispose` away from node. */
+export function disposeSymbol(symbols: { dispose?: symbol } = Symbol as { dispose?: symbol }): symbol {
+  return symbols.dispose ?? Symbol.for("dispose");
+}
+
+const disposeHandle: symbol = disposeSymbol();
 
 function host<T>(f: () => T): T {
   try {
@@ -60,14 +65,17 @@ function host<T>(f: () => T): T {
  * `not-allowed` otherwise). */
 export class Transaction implements Disposable {
   #tx: wk.Transaction | undefined;
+  #handle: symbol;
 
-  /** @internal */
-  constructor(tx: wk.Transaction) {
+  /** @internal `handle`: the symbol host resources are let go by (the
+   * tests give the fallback's). */
+  constructor(tx: wk.Transaction, handle: symbol = disposeHandle) {
     this.#tx = tx;
+    this.#handle = handle;
     // On an engine without `Symbol.dispose`, the symbol the bindings use
     // instead lets go of this one too.
-    if (disposeHandle !== (Symbol as { dispose?: symbol }).dispose) {
-      Object.defineProperty(this, disposeHandle, { value: () => this.close() });
+    if (handle !== (Symbol as { dispose?: symbol }).dispose) {
+      Object.defineProperty(this, handle, { value: () => this.close() });
     }
   }
 
@@ -122,7 +130,7 @@ export class Transaction implements Disposable {
   close(): void {
     const tx = this.#tx;
     this.#tx = undefined;
-    (tx as unknown as Record<symbol, (() => void) | undefined> | undefined)?.[disposeHandle]?.();
+    (tx as unknown as Record<symbol, (() => void) | undefined> | undefined)?.[this.#handle]?.();
   }
 
   [Symbol.dispose](): void {

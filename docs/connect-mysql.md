@@ -177,6 +177,15 @@ key) beside the SQLSTATE (`23000`). Key a write with a unique key and
 `INSERT IGNORE` (or `INSERT ... ON DUPLICATE KEY UPDATE`), the key from
 the caller's request; [`examples/mysql`](../examples/mysql) does exactly
 that and reads the order's id by its key when the key was seen before.
+As with PostgreSQL, the server's own error text never reaches the
+guest: `sql` carries the error number, the SQLSTATE (`HY000` when the
+server's is not five characters of `0-9` and `A-Z`) and the node's text
+(`duplicate key (integrity constraint violation); the server's text is
+in the node's log`). The server's message, which names the user and the
+client's host and can quote row values, goes to the node's log at
+`info`, with the same escaping, 4,096-byte cut, password replacement and
+rate as PostgreSQL's ([errors](connect-postgres.md#what-an-error-tells-you)).
+Match on `code` and `sqlstate`.
 
 **A timeout** closes the session and ends its statement with `KILL QUERY`
 on a second connection to the same checked address, with the same login
@@ -193,7 +202,12 @@ that breaks once the execution left answers `unknown-outcome`. A batch
 cut before its `COMMIT` is rolled back by the server when the session
 closes; one whose `COMMIT` left and got no answer before the call's
 timeout answers `unknown-outcome`: it may have been kept. `KILL
-QUERY` names the session by the id its server gave at the handshake:
+QUERY` names the session by the id `CONNECTION_ID()` answered when it
+opened, in the round trip of its settings (the handshake's id is a
+32-bit field). The answer is used only when its low 32 bits are the
+handshake's id; a server that answers with an error, or with another id
+(a proxy's own session), keeps the handshake's id, and the node warns
+once:
 behind a proxy that shares one address between several servers it can
 reach another server's session of the same user, so point a binding at a
 server, or at a proxy that keeps a client's id to one server.

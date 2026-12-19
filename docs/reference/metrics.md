@@ -224,6 +224,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_connect_breaker_trips_total` | counter | app, `binding` | Times the binding's breaker opened. |
 | `wasmkeep_connect_lent_connections` | gauge | app, `binding` | PostgreSQL connections lent to open transactions. |
 | `wasmkeep_connect_begin_wait_seconds` | histogram | app, `binding` | How long a transaction's `begin` waited for its connection. |
+| `wasmkeep_connect_rollback_seconds` | histogram | app, `binding` | How long a transaction's rollback took, until its connection was given back or closed. |
 | `wasmkeep_connect_rollbacks_total` | counter | app, `binding`, `reason` (`rollback`, `timeout`, `event_end`, `dropped`, `commit_refused`, `broken`, `closed`) | Transactions across calls rolled back. |
 | `wasmkeep_connect_pool_total` | gauge | app, `binding` | A binding's `pool-total` in the version this node runs (ADR 0055). |
 | `wasmkeep_connect_pool_claim` | gauge | app, `binding`, `state` (`confirmed`, `asked`, `part`) | This node's claim for a binding with a total: its bound, what its lease shows, and what the split gives it. |

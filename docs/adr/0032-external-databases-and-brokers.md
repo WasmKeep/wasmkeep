@@ -28,6 +28,13 @@
   [ADR 0044](0044-traces.md) (traces) and
   [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
   (`peer-held` classes).
+- Amended 2026-12-18 (after 0.16.1): no text of a SQL server's error
+  reaches the guest, which gets its codes and the node's text; the
+  server's text goes to the node's log (section 9); see "Amendment of
+  2026-12-18: a SQL error carries the node's text" at the end; and a
+  rollback-duration histogram, and a transaction's calls counted and
+  traced as plain calls are ("Amendment of 2026-12-18: transactions'
+  follow-ups").
 - Amended 2026-12-15 (0.16.0): a binding may narrow where its
   credentials go (`allow-connection`); see "Amendment of 2026-12-15:
   where a binding's credentials may go" at the end.
@@ -823,7 +830,10 @@ per app, reserved at start.
   connector. It is not in `env.get`, in any log line, metric, trace
   attribute (ADR 0044: a connector span carries the binding, the kind,
   the outcome and the duration, never SQL, a parameter or a server
-  message), error, `wasmkeep secrets` output or export. A backup copies
+  message), error, `wasmkeep secrets` output or export (since
+  2026-12-18, a SQL server's error text is logged as the server wrote
+  it: one that reflects the password puts it in the log; see the
+  amendment of that date). A backup copies
   the sealed set, never the key (ADR 0033). An error while connecting
   reaches the guest as `unavailable` with one fixed text, whatever the
   cause, so a binding cannot be used to learn which internal names and
@@ -833,7 +843,9 @@ per app, reserved at start.
   SQL tells any client: its user, the database name and the server's
   address. A SQL error's message and detail go to the guest as the
   server sent them and are never logged by the host, since they quote
-  row values. Metrics carry a `binding` label only for bindings the
+  row values. (Since 2026-12-18 the reverse: the guest gets the codes
+  and the node's text, the node's log the server's text; see the
+  amendment of that date.) Metrics carry a `binding` label only for bindings the
   deployed version declares; a call naming any other is counted under
   one fixed label.
 - **SQL comes from code, never from a client**, as in ADR 0029: the
@@ -1476,3 +1488,88 @@ gated by a new row of `upgrade::FORMATS`, `connection allow`, since
 and every live node of the app runs 0.16 or later. No capability word of
 its own: every node of 0.16 reads the key and dials under it. The
 refusal names the older node first, then the floor.
+
+## Amendment of 2026-12-18: a SQL error carries the node's text
+
+Built after 0.16.1 (#608, item 4). Section 9 passed a SQL error's message
+and detail to the guest as the server sent them (MySQL's bounded to
+4 KiB), and never logged them. A server holds the binding's credentials,
+and one that is compromised can write them into an error's text, as a
+NATS server could (#618, in 0.16.0); the text also names the database
+user and the client's host (`'user'@'10.0.0.7'`).
+
+**What the guest gets.** The error's codes and the node's own text:
+
+- PostgreSQL: `sqlstate`, the node's `message`, `detail` always `none`,
+  and `statement` in a batch.
+- MySQL and MariaDB: `code` (the error number), `sqlstate`, the node's
+  `message`, and `statement`.
+- The SQLSTATE is the server's text too: it is passed only when it is
+  five characters of `0-9` and `A-Z`, and is otherwise `XX000`
+  (PostgreSQL) or `HY000` (MySQL). The error number is a number.
+- The `message` is a name from fixed tables (the SQLSTATE's class, and
+  for common codes the code's own name), then `the server's text is in
+  the node's log`: `unique violation (integrity constraint violation);
+  the server's text is in the node's log`. Code matches on `sqlstate`
+  and `code`, never on the message.
+- An error the node words itself (a `COMMIT` that rolled back an
+  aborted transaction, `25P02`) keeps its text.
+
+**What the operator's log gets.** One line at `info` per SQL error a
+call or a transaction's call answers, with the app, the binding's label,
+the SQLSTATE, the MySQL number and the server's message and detail,
+escaped as guest output is (`guest_log::clean`) and cut at 4,096 bytes
+once escaped. A guest chooses much of that text (`SELECT '...'::int`)
+and one event can fail many calls, so these lines have a rate of their
+own, as guest output has: 50 a second per app (bursts of 100) and 1,000
+for the process, dropped past it and counted in a warning logged with
+the next line that is. This reverses section 9's "never logged": the
+line can quote row values (a duplicate key's value, a constraint's
+row), which the operator, who holds the URL, can read in the database
+anyway, and the database user and the client's host. The binding's
+password, if the text quotes it verbatim, is replaced with `<password>`
+first, where the call ran: the password of the pool it ran on, a retired
+one included. A start of it that the 4 KiB cut left at the end is
+replaced too. A password under 8 bytes is not replaced: a guest that can
+read the log could otherwise test guesses (`SELECT 'guess'::int`) and
+see the marker. Other credentials a server writes into its text (or the
+password transformed) reach the log, which is the operator's, never the
+guest's.
+It is still in no metric, trace attribute or span (ADR 0044).
+
+**By construction.** The wire parsers return a `ServerError`, which
+holds the guest's record and the server's text apart; only the record
+leaves it, and the node's own checks (MySQL's `--read-only` refusal is
+told by its text) read the other half. A server's text can reach the
+guest only by a change to that type.
+
+**What it does not cover.** A server still chooses which valid SQLSTATE
+and error number to answer, and the rows, column names and command tags
+it returns are the guest's data. A Redis server's error (`server`) is
+still passed as sent.
+
+## Amendment of 2026-12-18: transactions' follow-ups
+
+Built after 0.16.1 (#631).
+
+- **A pool retired by a new URL or a deploy without the binding** still
+  lets a transaction it lent run to its end, as the amendment of
+  2026-12-15 says: at most `transaction-timeout-ms` (10 s) and the
+  `ROLLBACK`'s second. That stays, and is now pinned by a test and said
+  in the guide. Ending it at a rotation would turn every password
+  rotation into failed transactions, and the old URL's credentials stay
+  valid until the operator revokes them after the rotation (the guide's
+  order). A tombstone, which ends the app, still ends them at once.
+- **`wasmkeep_connect_rollback_seconds{binding}`**, a histogram: how long
+  each rollback the node ran took, from its `ROLLBACK` (or the close of a
+  connection it could not send one on) until the connection was given
+  back or closed. Its tail shows a server slow to roll back, at
+  `ROLLBACK_WAIT` (a second).
+- **A transaction's calls are counted and traced as plain calls are.**
+  `begin`, a statement and `commit` each count in
+  `wasmkeep_connect_calls_total` when they end and, dropped before they
+  answer (an event cut at its wall time), as `unknown_outcome`, which
+  they were not before; each runs in a `connect` span with the binding,
+  the kind and the outcome. A lent connection still shows as `in_use` in
+  `wasmkeep_connect_pool_connections`; `wasmkeep_connect_lent_connections`
+  is the count of those lent.

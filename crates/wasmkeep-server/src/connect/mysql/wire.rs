@@ -37,11 +37,10 @@ use std::io;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use wasmkeep_wit::wasmkeep::connect::mysql::{
-    Changed, Column, Outcome, Rows, SqlError, Statement, Value,
-};
+use wasmkeep_wit::wasmkeep::connect::mysql::{Changed, Column, Outcome, Rows, Statement, Value};
 
 use super::super::Failure;
+use super::super::MysqlError as SqlError;
 use super::super::policy::{Checked, ConnectFailure};
 use super::super::wire::{Io, ReadError, Role};
 
@@ -96,7 +95,8 @@ const MAX_CONTROL: usize = 1 << 20;
 /// The most one row may be, whatever the cap: within one call's answer to
 /// an actor. A packet of 16 MiB or more comes split, and is refused.
 const MAX_ROW: usize = (1 << 24) - 1;
-/// The most of a server's error text a guest gets, in bytes.
+/// The most of a server's error text read, in bytes: for the node's log
+/// and its own checks, never for the guest (#608).
 const MAX_MESSAGE: usize = 4096;
 /// The most columns a result may have: MySQL's own limit per table.
 pub(in crate::connect) const MAX_COLUMNS: usize = 4096;
@@ -140,7 +140,10 @@ const CACHING_SHA2: &str = "caching_sha2_password";
 fn read_only_error(e: &SqlError) -> bool {
     match e.code {
         1836 => true,
-        1290 => e.message.contains("read-only") || e.message.contains("read_only"),
+        1290 => {
+            let text = e.server_text();
+            text.contains("read-only") || text.contains("read_only")
+        }
         _ => false,
     }
 }
@@ -199,8 +202,10 @@ pub(in crate::connect) struct Conn {
     /// The next packet's sequence number.
     seq: u8,
     pub(in crate::connect) route: Route,
-    /// The server's connection id, for `KILL QUERY`.
-    pub(in crate::connect) thread: u32,
+    /// The server's connection id, for `KILL QUERY`: `CONNECTION_ID()`,
+    /// read after the login, since the handshake carries only its low 32
+    /// bits (MySQL 8 issues larger ids).
+    pub(in crate::connect) thread: u64,
     flavor: Flavor,
     startup: Startup,
     /// Whether the session runs over TLS.
@@ -397,7 +402,9 @@ fn nonce(data: &[u8]) -> &[u8] {
 }
 
 /// An ERR packet's body (after its `0xff`): the error number, the
-/// SQLSTATE, the message.
+/// SQLSTATE, the message. The guest gets the number, the SQLSTATE and
+/// the node's text; the message goes to the node's log only (#608,
+/// [`crate::connect::server_error`]).
 fn sql_error(body: &[u8]) -> Result<SqlError, ReadError> {
     let mut r = Reader::new(body);
     let code = r.u16()?;
@@ -406,16 +413,11 @@ fn sql_error(body: &[u8]) -> Result<SqlError, ReadError> {
         r.take(1)?;
         sqlstate = String::from_utf8_lossy(r.take(5)?).into_owned();
     }
-    // A server's text reaches the guest: bounded, whatever the packet
-    // held, and whichever command it answered.
+    // Bounded, whatever the packet held, and whichever command it
+    // answered.
     let rest = r.rest();
     let message = String::from_utf8_lossy(&rest[..rest.len().min(MAX_MESSAGE)]).into_owned();
-    Ok(SqlError {
-        code,
-        sqlstate,
-        message,
-        statement: None,
-    })
+    Ok(SqlError::mysql(code, &sqlstate, message))
 }
 
 /// An OK packet (after its `0x00`): rows matched, the id generated, the
@@ -737,6 +739,9 @@ impl Conn {
         let mut out = Vec::new();
         conn.settings(&mut out)
             .map_err(|_| ConnectFailure::Failed)?;
+        // The session's whole id, in the same round trip (#608, item 3).
+        command(&mut out, COM_QUERY, b"SELECT CONNECTION_ID()")
+            .map_err(|_| ConnectFailure::Failed)?;
         let probe = startup.probe;
         if probe {
             let sql = match conn.flavor {
@@ -749,6 +754,24 @@ impl Conn {
         conn.send(&out).await.map_err(|_| ConnectFailure::Failed)?;
         if !conn.settings_done().await {
             return Err(ConnectFailure::Failed);
+        }
+        // An error keeps the handshake's id (exact below 2^32); an answer
+        // that is not one number fails the session. Behind a proxy the
+        // answer can be another session's id: it is taken only if its low
+        // 32 bits are the handshake's, the one case it widens.
+        if let Some(id) = conn.read_id().await.map_err(|_| ConnectFailure::Failed)? {
+            if id & u64::from(u32::MAX) == conn.thread {
+                conn.thread = id;
+            } else {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        "a MySQL session's CONNECTION_ID() is not its handshake's id (a \
+                         proxy?): KILL QUERY uses the handshake's"
+                    );
+                }
+            }
         }
         if probe {
             let read_only = conn.read_role().await.map_err(|_| ConnectFailure::Failed)?;
@@ -796,7 +819,7 @@ impl Conn {
         {
             conn.flavor = Flavor::Mariadb;
         }
-        conn.thread = r.u32().map_err(failed)?;
+        conn.thread = u64::from(r.u32().map_err(failed)?);
         let mut challenge = r.take(8).map_err(failed)?.to_vec();
         r.u8().map_err(failed)?;
         let low = r.u16().map_err(failed)?;
@@ -982,6 +1005,38 @@ impl Conn {
     /// startup state.
     async fn reset_done(&mut self) -> bool {
         matches!(self.read_ok().await, Ok(Ok(_))) && self.settings_done().await
+    }
+
+    /// `CONNECTION_ID()`'s answer: the id, or `None` if the server answered
+    /// an error. A text result of one column and one row of decimal
+    /// digits, else a protocol error.
+    async fn read_id(&mut self) -> Result<Option<u64>, ReadError> {
+        self.seq = 1;
+        let head = self.read_packet(MAX_CONTROL).await?;
+        if head.first() == Some(&0xff) {
+            return Ok(None);
+        }
+        if Reader::new(&head).lenenc()? != 1 {
+            return Err(ReadError::Protocol);
+        }
+        self.read_packet(MAX_CONTROL).await?;
+        if !is_eof(&self.read_packet(MAX_CONTROL).await?) {
+            return Err(ReadError::Protocol);
+        }
+        let row = self.read_packet(MAX_CONTROL).await?;
+        let mut r = Reader::new(&row);
+        let digits = r.lenenc_bytes()?;
+        if !r.is_empty() || digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return Err(ReadError::Protocol);
+        }
+        let id = std::str::from_utf8(digits)
+            .ok()
+            .and_then(|d| d.parse().ok())
+            .ok_or(ReadError::Protocol)?;
+        if !is_eof(&self.read_packet(MAX_CONTROL).await?) {
+            return Err(ReadError::Protocol);
+        }
+        Ok(Some(id))
     }
 
     /// The role probe's one text row: whether the server takes no writes.
@@ -1327,7 +1382,7 @@ impl Conn {
                 }
                 Ok(Ok((outcome, _))) => outcomes.push(outcome),
                 Ok(Err(mut e)) => {
-                    e.statement = u32::try_from(i).ok();
+                    e.set_statement(u32::try_from(i).ok());
                     let e = Err(e);
                     self.refused_a_write(&e);
                     return Ok((e.map_err(Failure::Mysql), false));
@@ -1409,7 +1464,7 @@ impl Conn {
 /// with the same TLS and login, and
 /// waits for its answer: what tells the pool the kill was answered. `KILL
 /// QUERY` ends the statement, not the session (closed already).
-pub(in crate::connect) async fn kill(route: &Route, thread: u32) -> bool {
+pub(in crate::connect) async fn kill(route: &Route, thread: u64) -> bool {
     let Ok(tcp) = route.addr.dial().await else {
         return false;
     };
@@ -1643,6 +1698,86 @@ mod tests {
         drop(serve.await.unwrap());
     }
 
+    /// A text result of one column and one row holding `value`, as a
+    /// command's answer (sequence 1 on).
+    async fn one_value(server: &mut DuplexStream, value: &[u8]) {
+        write_packet(server, 1, &[1]).await;
+        let mut c = Vec::new();
+        for s in ["def", "", "", "", "CONNECTION_ID()", ""] {
+            c.push(u8::try_from(s.len()).unwrap());
+            c.extend_from_slice(s.as_bytes());
+        }
+        c.push(0x0c);
+        c.extend_from_slice(&63u16.to_le_bytes());
+        c.extend_from_slice(&21u32.to_le_bytes());
+        c.push(8);
+        c.extend_from_slice(&[0, 0, 0, 0, 0]);
+        write_packet(server, 2, &c).await;
+        write_packet(server, 3, &[0xfe, 0, 0, 2, 0]).await;
+        let mut row = Vec::new();
+        put_lenenc_bytes(&mut row, value);
+        write_packet(server, 4, &row).await;
+        write_packet(server, 5, &[0xfe, 0, 0, 2, 0]).await;
+    }
+
+    /// #608, item 3: the session's id is read with `CONNECTION_ID()` once
+    /// the login is accepted, since the handshake carries only its low 32
+    /// bits; `KILL QUERY` names the whole id.
+    #[tokio::test]
+    async fn the_session_id_is_read_whole_after_the_login() {
+        const WHOLE: u64 = (1 << 32) + 7;
+        let (client, mut server) = pipe();
+        let serve = tokio::spawn(async move {
+            write_packet(&mut server, 0, &greeting(CACHING_SHA2, false)).await;
+            read_packet(&mut server).await.unwrap();
+            write_packet(&mut server, 2, &[1, 3]).await;
+            write_packet(&mut server, 3, &ok()).await;
+            let (_, settings) = read_packet(&mut server).await.unwrap();
+            assert!(settings[1..].starts_with(b"SET NAMES"));
+            let (_, asked) = read_packet(&mut server).await.unwrap();
+            assert_eq!(&asked[..], b"\x03SELECT CONNECTION_ID()");
+            write_packet(&mut server, 1, &ok()).await;
+            one_value(&mut server, WHOLE.to_string().as_bytes()).await;
+            server
+        });
+        let conn = Conn::start(client, route(false), Startup::default())
+            .await
+            .unwrap();
+        assert_eq!(conn.thread, WHOLE, "not the handshake's 7");
+        drop(serve.await.unwrap());
+        // An error answer keeps the handshake's id, and so does another
+        // session's id (a proxy's own: its low 32 bits are not the
+        // handshake's); anything else that is not one number fails the
+        // session.
+        let other = ((1u64 << 32) + 8).to_string().into_bytes();
+        for (answer, kept) in [
+            (Ok(b"\xff\x28\x04#42000no".to_vec()), Some(7)),
+            (Ok(ok()), None),
+            (Err(b"7; DROP".to_vec()), None),
+            (Err(b"99".to_vec()), Some(7)),
+            (Err(other), Some(7)),
+        ] {
+            let (client, mut server) = pipe();
+            let serve = tokio::spawn(async move {
+                write_packet(&mut server, 0, &greeting(CACHING_SHA2, false)).await;
+                read_packet(&mut server).await.unwrap();
+                write_packet(&mut server, 2, &[1, 3]).await;
+                write_packet(&mut server, 3, &ok()).await;
+                read_packet(&mut server).await.unwrap();
+                read_packet(&mut server).await.unwrap();
+                write_packet(&mut server, 1, &ok()).await;
+                match answer {
+                    Ok(packet) => write_packet(&mut server, 1, &packet).await,
+                    Err(value) => one_value(&mut server, &value).await,
+                }
+                server
+            });
+            let conn = Conn::start(client, route(false), Startup::default()).await;
+            assert_eq!(conn.as_ref().ok().map(|c| c.thread), kept);
+            drop(serve.await.unwrap());
+        }
+    }
+
     /// Over plain TCP, `caching_sha2_password`'s full exchange is refused:
     /// the password is never sent.
     #[tokio::test]
@@ -1859,6 +1994,33 @@ mod tests {
         let mut budget = Budget::new(100, 8000);
         let e = conn.read_result(&mut budget, true).await.err();
         assert!(matches!(e, Some(ReadError::TooLarge)), "{e:?}");
+    }
+
+    #[test]
+    fn a_servers_error_text_never_reaches_the_guest() {
+        // #608: the server reflects the password in its message and its
+        // SQLSTATE; the guest gets the number, a checked SQLSTATE and the
+        // node's text. The node still reads the text for `--read-only`.
+        let mut body = 1062u16.to_le_bytes().to_vec();
+        body.extend_from_slice(b"#23000");
+        body.extend_from_slice(format!("Duplicate entry '{PASSWORD}' for key 'k'").as_bytes());
+        let e = sql_error(&body).unwrap();
+        assert!(e.server_text().contains(PASSWORD));
+        let g = e.into_guest();
+        assert_eq!((g.code, g.sqlstate.as_str()), (1062, "23000"));
+        assert_eq!(
+            g.message,
+            "duplicate key (integrity constraint violation); the server's text is in the node's \
+             log"
+        );
+        let mut body = 1290u16.to_le_bytes().to_vec();
+        body.extend_from_slice(b"#k2-s3");
+        body.extend_from_slice(b"The MySQL server is running with the --read-only option");
+        let e = sql_error(&body).unwrap();
+        assert!(read_only_error(&e));
+        let g = e.into_guest();
+        assert_eq!(g.sqlstate, "HY000", "a SQLSTATE of the server's text");
+        assert!(!g.message.contains("read-only option"));
     }
 
     #[test]

@@ -437,8 +437,12 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     body.extend(cstr("ERROR"));
                     body.push(b'C');
                     body.extend(cstr("23503"));
+                    // A server that reflects the binding's password, as
+                    // a compromised one could (#608).
                     body.push(b'M');
-                    body.extend(cstr("deferred"));
+                    body.extend(cstr(&format!("deferred password={REFLECTED}")));
+                    body.push(b'D');
+                    body.extend(cstr(&format!("Key (k)=({REFLECTED}) is not present.")));
                     body.push(0);
                     out.extend(msg(b'E', &body));
                 }
@@ -1067,6 +1071,160 @@ async fn a_plain_connection_never_gives_a_password_but_to_scram() {
         .await;
         assert_eq!(s.seen.passwords.load(Ordering::SeqCst), 0, "{mode:?}");
     }
+}
+
+/// The secret [`Mode::LateError`]'s server reflects in its error.
+const REFLECTED: &str = "reflected-pw-5e1";
+
+/// #608: a server's error text never reaches the guest, which gets the
+/// SQLSTATE and the node's text; the text goes to the node's log, with
+/// the app and the binding.
+#[tokio::test(flavor = "current_thread")]
+async fn a_servers_error_text_goes_to_the_log_not_the_guest() {
+    let s = server(Mode::LateError).await;
+    // A password the text does not quote: one it quotes is replaced
+    // (`the_bindings_password_is_replaced_in_a_logged_server_text`).
+    let url = format!(
+        "postgres://user:unquoted@{}:{}/db?sslmode=disable",
+        s.addr.ip(),
+        s.addr.port()
+    );
+    let c = connectors_for(opened(s.addr), &url, 2);
+    let (e, logs) = logged(c.call("c", far(), "main", select(), None)).await;
+    let wasmkeep_wit::wasmkeep::connect::postgres::Error::Sql(e) = e.unwrap_err().into_wit() else {
+        panic!("not a SQL error");
+    };
+    assert_eq!(e.sqlstate, "23503");
+    assert_eq!(e.detail, None);
+    assert_eq!(
+        e.message,
+        "foreign key violation (integrity constraint violation); the server's text is in the \
+         node's log"
+    );
+    let line = logs
+        .lines()
+        .find(|l| l.contains("the server answered an error"))
+        .unwrap_or_else(|| panic!("no line: {logs}"));
+    // Field names may come with colour codes: the values are checked.
+    for part in [REFLECTED, "\"23503\"", "\"main\""] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    // Nor in the failure's own `Debug`, which a log line could print, nor
+    // as `into_connect` passes it (a transaction's own error).
+    let f = c
+        .call("c", far(), "main", select(), None)
+        .await
+        .unwrap_err();
+    assert!(!format!("{f:?}").contains(REFLECTED), "{f:?}");
+    let e = f.into_connect();
+    assert!(!format!("{e:?}").contains(REFLECTED), "{e:?}");
+}
+
+/// #608 (review): a server error that quotes the binding's own password
+/// (a guest's `SELECT` of it in a cast) has it replaced before the node
+/// logs the text.
+#[tokio::test]
+async fn the_bindings_password_is_replaced_in_a_logged_server_text() {
+    let s = server(Mode::LateError).await;
+    let url = format!(
+        "postgres://user:{REFLECTED}@{}:{}/db?sslmode=disable",
+        s.addr.ip(),
+        s.addr.port()
+    );
+    let c = connectors_for(opened(s.addr), &url, 2);
+    let (e, logs) = logged(c.call("c", far(), "main", select(), None)).await;
+    assert!(e.is_err());
+    let line = logs
+        .lines()
+        .find(|l| l.contains("the server answered an error"))
+        .unwrap_or_else(|| panic!("no line: {logs}"));
+    assert!(!line.contains(REFLECTED), "{line}");
+    assert!(line.contains("deferred password=<password>"), "{line}");
+}
+
+/// #608 (review): a transaction's error is checked against the password
+/// of the pool it runs on, which a rotation retired, not the binding's
+/// new one.
+#[tokio::test]
+async fn a_retired_pools_error_has_its_own_password_replaced() {
+    let s = server(Mode::LateError).await;
+    let b = server(Mode::Answer).await;
+    let url = |password: &str, addr: SocketAddr| {
+        format!(
+            "postgres://user:{password}@{}:{}/db?sslmode=disable",
+            addr.ip(),
+            addr.port()
+        )
+    };
+    let c = sealed_tx(
+        "rotated-password",
+        opening(&[s.addr, b.addr]),
+        &url(REFLECTED, s.addr),
+        5_000,
+    );
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    c.set_sealed(BTreeMap::from([(
+        "main".to_owned(),
+        url("the-new-password", b.addr),
+    )]));
+    // The new pool, on the new URL.
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    let (e, logs) = logged(tx.run(far(), tx_insert(1), None)).await;
+    assert!(e.is_err());
+    let line = logs
+        .lines()
+        .find(|l| l.contains("the server answered an error"))
+        .unwrap_or_else(|| panic!("no line: {logs}"));
+    assert!(!line.contains(REFLECTED), "{line}");
+    assert!(line.contains("deferred password=<password>"), "{line}");
+}
+
+/// #608 (review): a guest chooses a server error's text (`SELECT
+/// '<4 KiB>'::int`) and one event can fail many calls, so the node's lines
+/// of that text are budgeted, per app and per process, with a count of
+/// those dropped, and cut at [`crate::guest_log::MAX_LINE`] bytes once
+/// escaped.
+#[tokio::test(flavor = "current_thread")]
+async fn server_error_lines_are_budgeted_and_cut_after_escaping() {
+    let c = connectors_for(opened(dead(1)), &plain_url(dead(1)), 2);
+    // A control character takes six bytes escaped (`\u0001`).
+    let f = Failure::Sql(super::PgError::postgres(
+        "22P02",
+        &"\u{1}".repeat(4000),
+        None,
+    ));
+    let ((), logs) = logged(async {
+        for _ in 0..1_000 {
+            c.log_server_error(&f, "main");
+        }
+    })
+    .await;
+    let lines: Vec<&str> = logs
+        .lines()
+        .filter(|l| l.contains("the server answered an error"))
+        .collect();
+    let burst = 2 * super::server_error::APP_RATE as usize;
+    assert!(
+        !lines.is_empty() && lines.len() <= burst + 1,
+        "{} lines of 1000",
+        lines.len()
+    );
+    for line in &lines {
+        let escaped = line.matches("\\u0001").count() * 6;
+        assert!(
+            escaped > crate::guest_log::MAX_LINE - 12 && escaped <= crate::guest_log::MAX_LINE,
+            "{escaped} bytes of escapes"
+        );
+    }
+    // Once the budget refills, the next line says how many were dropped.
+    std::thread::sleep(Duration::from_millis(200));
+    let ((), logs) = logged(async { c.log_server_error(&f, "main") }).await;
+    let dropped = 1_000 - lines.len();
+    assert!(
+        logs.contains("not logged: over the rate") && logs.contains(&dropped.to_string()),
+        "{logs}"
+    );
 }
 
 /// Captures what the node logs while `f` runs.
@@ -2949,6 +3107,14 @@ struct MysqlServer {
     addr: SocketAddr,
     kills: Arc<AtomicUsize>,
     release: Arc<AtomicBool>,
+    /// The ids `KILL QUERY` named.
+    killed: Arc<Mutex<Vec<String>>>,
+}
+
+/// The id [`mysql_server`] gives its `n`th session: past 32 bits, so the
+/// handshake carries only its low half (#608, item 3).
+fn whole_id(n: u32) -> u64 {
+    (1u64 << 32) + u64::from(n)
 }
 
 async fn my_write(io: &mut TcpStream, seq: u8, payload: &[u8]) -> std::io::Result<()> {
@@ -2981,12 +3147,17 @@ async fn mysql_server_cutting(cut: Option<u8>) -> MysqlServer {
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
     );
-    let (k, r) = (Arc::clone(&kills), Arc::clone(&release));
+    let killed = Arc::new(Mutex::new(Vec::new()));
+    let (k, r, named) = (
+        Arc::clone(&kills),
+        Arc::clone(&release),
+        Arc::clone(&killed),
+    );
     tokio::spawn(async move {
         let mut thread = 0u32;
         while let Ok((mut io, _)) = listener.accept().await {
             thread += 1;
-            let (k, r) = (Arc::clone(&k), Arc::clone(&r));
+            let (k, r, named) = (Arc::clone(&k), Arc::clone(&r), Arc::clone(&named));
             tokio::spawn(async move {
                 // The greeting: protocol 10, a version, the thread id, the
                 // nonce, the capabilities (4.1, secure connection, plugin
@@ -3017,7 +3188,32 @@ async fn mysql_server_cutting(cut: Option<u8>) -> MysqlServer {
                         return;
                     }
                     match command.first() {
+                        Some(0x03) if &command[1..] == b"SELECT CONNECTION_ID()" => {
+                            let mut c = Vec::new();
+                            for s in ["def", "", "", "", "id", ""] {
+                                c.push(u8::try_from(s.len()).unwrap());
+                                c.extend_from_slice(s.as_bytes());
+                            }
+                            c.push(0x0c);
+                            c.extend_from_slice(&63u16.to_le_bytes());
+                            c.extend_from_slice(&21u32.to_le_bytes());
+                            c.push(8);
+                            c.extend_from_slice(&[0, 0, 0, 0, 0]);
+                            let id = whole_id(thread).to_string();
+                            let mut row = vec![u8::try_from(id.len()).unwrap()];
+                            row.extend_from_slice(id.as_bytes());
+                            let eof = [0xfe, 0, 0, 2, 0];
+                            let _ = my_write(&mut io, 1, &[1]).await;
+                            let _ = my_write(&mut io, 2, &c).await;
+                            let _ = my_write(&mut io, 3, &eof).await;
+                            let _ = my_write(&mut io, 4, &row).await;
+                            let _ = my_write(&mut io, 5, &eof).await;
+                        }
                         Some(0x03) if command[1..].starts_with(b"KILL QUERY") => {
+                            named
+                                .lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&command[12..]).into_owned());
                             while !r.load(Ordering::SeqCst) {
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
@@ -3059,6 +3255,7 @@ async fn mysql_server_cutting(cut: Option<u8>) -> MysqlServer {
         addr,
         kills,
         release,
+        killed,
     }
 }
 
@@ -3100,6 +3297,8 @@ async fn a_mysql_timeout_kills_the_query_within_the_socket_budget() {
     assert_eq!(s.kills.load(Ordering::SeqCst), 0);
     s.release.store(true, Ordering::SeqCst);
     eventually("the kill answered", || s.kills.load(Ordering::SeqCst) == 1).await;
+    // The whole id of the first session, not the handshake's low half.
+    assert_eq!(*s.killed.lock().unwrap(), [whole_id(1).to_string()]);
     eventually("closing ends", || c.counts("main") == Some((0, 0, 0))).await;
     eventually("every socket back", || c.sockets_available() == sockets).await;
 }
@@ -3356,6 +3555,178 @@ async fn the_node_rolls_back_at_the_timeout_and_later_calls_time_out() {
         Failure::Timeout
     );
     eventually("cancelled", || s.seen.cancels.load(Ordering::SeqCst) == 1).await;
+}
+
+/// `main` on `url` for app `app` (pool 2, transactions `tx_ms` long), as
+/// an `Arc`, its URL a secret that a rotation can change.
+fn sealed_tx(app: &str, policy: ConnectPolicy, url: &str, tx_ms: u32) -> Arc<AppConnectors> {
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", app),
+        policy,
+        BTreeMap::new(),
+    );
+    let mut b = binding(2, &["c"]);
+    b.transaction_timeout_ms = Some(tx_ms);
+    c.set_bindings(BTreeMap::from([("main".to_owned(), b)]));
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url.to_owned())]));
+    Arc::new(c)
+}
+
+/// #631: how long each rollback the node sends takes, until its
+/// connection is given back or closed, is a histogram per binding.
+#[tokio::test]
+async fn each_rollback_is_timed() {
+    let s = server(Mode::Answer).await;
+    let c = sealed_tx("rollback-time", opened(s.addr), &plain_url(s.addr), 200);
+    let count = || {
+        series(
+            "wasmkeep_connect_rollback_seconds_count",
+            "rollback-time",
+            "binding=\"main\"",
+        )
+    };
+    assert_eq!(count(), None);
+    // The guest's own rollback.
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.rollback().await.unwrap();
+    assert_eq!(count().as_deref(), Some("1"));
+    drop(tx);
+    drop(ev);
+    // The node's, at the transaction's timeout.
+    let mut ev = EventTransactions::default();
+    let _tx = begun(&mut ev, &c).await;
+    eventually("timed at the timeout", || count().as_deref() == Some("2")).await;
+    assert_eq!(c.counts("main"), Some((1, 0, 0)), "given back");
+}
+
+/// #631: a pool retired by a new URL takes no new call, but a transaction
+/// it lent runs on there, to its commit or, at the latest, its timeout
+/// (`transaction-timeout-ms`, at most 10 s) and the rollback's second.
+#[tokio::test]
+async fn a_transaction_outlives_its_pools_rotation_until_its_timeout() {
+    let a = server(Mode::Answer).await;
+    let b = server(Mode::Answer).await;
+    let c = sealed_tx(
+        "rotated-tx",
+        opening(&[a.addr, b.addr]),
+        &plain_url(a.addr),
+        300,
+    );
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let started = std::time::Instant::now();
+    c.set_sealed(BTreeMap::from([("main".to_owned(), plain_url(b.addr))]));
+    // The lent connection, on the old URL's server, still serves it.
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    assert!(statements(&a).contains(&"INSERT INTO t VALUES (1)".to_owned()));
+    assert!(statements(&b).is_empty(), "{:?}", statements(&b));
+    // Left alone, it ends at its timeout, rolled back on the old server.
+    eventually("rolled back by the timer", || {
+        statements(&a).contains(&"ROLLBACK".to_owned())
+    })
+    .await;
+    // Not before its timeout: the rotation did not end it.
+    let took = started.elapsed();
+    assert!(took >= Duration::from_millis(250), "{took:?}");
+    assert_eq!(
+        tx.run(far(), tx_insert(2), None).await.unwrap_err(),
+        Failure::Timeout
+    );
+    drop(tx);
+    drop(ev);
+    // The next transaction begins on the new URL's server.
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.commit(far()).await.unwrap();
+    assert!(statements(&b).contains(&"COMMIT".to_owned()));
+    assert!(!statements(&a).contains(&"COMMIT".to_owned()));
+}
+
+/// #631: a call of a transaction dropped before it answered (its event
+/// cut at its wall time) is counted, as `unknown_outcome`, as a plain
+/// call is.
+#[tokio::test]
+async fn a_transaction_call_dropped_unanswered_is_counted() {
+    let s = server(Mode::StallInTransaction).await;
+    let c = sealed_tx("tx-dropped", opened(s.addr), &plain_url(s.addr), 5_000);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let calls = |outcome: &str| {
+        series(
+            "wasmkeep_connect_calls_total",
+            "tx-dropped",
+            &format!("outcome=\"{outcome}\""),
+        )
+    };
+    assert_eq!(calls("ok").as_deref(), Some("1"), "the begin");
+    let cut = tokio::time::timeout(
+        Duration::from_millis(100),
+        tx.run(far(), tx_insert(1), None),
+    )
+    .await;
+    assert!(cut.is_err(), "the server never answers");
+    assert_eq!(calls("unknown_outcome").as_deref(), Some("1"));
+}
+
+/// #631: transactions waiting to begin on a binding whose lendable
+/// connections are all lent are at most `4 x pool`: the next is refused
+/// at once, `pool busy`.
+#[tokio::test]
+async fn at_most_four_times_the_pool_wait_to_begin() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, Some(10_000));
+    // A pool of 2 lends one: held.
+    let mut held = EventTransactions::default();
+    let _tx = begun(&mut held, &c).await;
+    let waiters: Vec<_> = (0..8)
+        .map(|_| {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move {
+                let mut ev = EventTransactions::default();
+                begin(&mut ev, Some(c), "c", far(), "main", Some(10_000))
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .collect();
+    // The eight queue first (a ninth tried before them would take one's
+    // place, and that one would be the refused).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Then a ninth is refused at once. Should one of the eight not be
+    // queued yet, the ninth waits instead: given up after 50 ms (leaving
+    // the queue), and tried again.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    let e = loop {
+        assert!(std::time::Instant::now() < until, "never refused");
+        let mut ev = EventTransactions::default();
+        let tried = tokio::time::timeout(
+            Duration::from_millis(50),
+            begin(
+                &mut ev,
+                Some(Arc::clone(&c)),
+                "c",
+                far(),
+                "main",
+                Some(10_000),
+            ),
+        )
+        .await;
+        if let Ok(answer) = tried {
+            break answer.err().unwrap();
+        }
+    };
+    assert!(
+        matches!(&e, Failure::Unavailable(m) if m.starts_with("pool busy")),
+        "{e:?}"
+    );
+    assert!(
+        waiters.iter().all(|w| !w.is_finished()),
+        "the eight still wait"
+    );
+    for w in waiters {
+        w.abort();
+    }
 }
 
 #[tokio::test]

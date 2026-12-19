@@ -15,6 +15,9 @@ from: they ship in the next release, not in 0.16.1.
 
 ### Added
 
+- **`wasmkeep_connect_rollback_seconds{binding}`** (#631): how long each
+  rollback of a PostgreSQL transaction across calls took, until its
+  connection was given back or closed.
 - **A map can reshard itself, by size** (ADR 0049, amendment of
   2026-12-18). `Admin::auto(policy)` gives a map a policy: at each
   interval its keeper reads every shard's size and splits a shard above
@@ -63,6 +66,37 @@ from: they ship in the next release, not in 0.16.1.
 
 ### Changed
 
+- **A SQL server's error text no longer reaches the guest** (#608, ADR
+  0032, amendment of 2026-12-18). A PostgreSQL or MySQL error carries its
+  SQLSTATE (and MySQL's error number) and the node's own text, such as
+  `unique violation (integrity constraint violation); the server's text
+  is in the node's log`; PostgreSQL's `detail` is always empty. A
+  compromised server could have written the binding's credentials into
+  that text. The server's message and detail go to the node's log at
+  `info`, one line per error, with the app, the binding and the codes,
+  escaped, cut at 4,096 bytes once escaped, with the binding's password
+  replaced if it is 8 bytes or more (a shorter one would be confirmed by
+  the marker); a guest chooses much of that text, so these lines have their
+  own rate (50 a second per app, 1,000 per process), and those past it
+  are dropped and counted in a warning.
+
+  **Breaking for guests.** An error's `message` is the node's text, and
+  PostgreSQL's `detail` is always none: constraint names, `RAISE` and
+  `SIGNAL` messages no longer reach the guest. Code that read them uses
+  its own SQLSTATEs (`RAISE ... USING ERRCODE`, `SIGNAL SQLSTATE`) or
+  MySQL error numbers instead, and matches `sqlstate` or `code`, never
+  the text. The error strings of the Rust and TypeScript SDKs change with
+  it. A SQLSTATE that is not five characters of `0-9` and `A-Z` is given
+  as `XX000` (PostgreSQL) or `HY000` (MySQL). Where a SQL error is
+  given as `not-allowed` (the connect interface's own error), its text
+  is now `SQLSTATE 23505: unique violation (...)`, or `error 1062,
+  SQLSTATE 23000: ...` for MySQL, instead of the server's message.
+
+  **For operators.** The node's log now holds what those texts quote at
+  `info`: row values, and MySQL's `'user'@'host'`. A MySQL session sends
+  one more statement when it opens (`SELECT CONNECTION_ID()`, in the
+  round trip of its settings), and its connect now fails if the server
+  answers that with anything but one number or an error.
 - **A process with several apps reads each node's heartbeat once a round,
   not once per app** (ADR 0020, amendment of 2026-12-18; ADR 0038). One
   task of the process reads every node for all its runtimes, and each
@@ -86,6 +120,18 @@ from: they ship in the next release, not in 0.16.1.
 
 ### Fixed
 
+- **A PostgreSQL transaction's call dropped before it answered is
+  counted** (#631): as `unknown_outcome` in
+  `wasmkeep_connect_calls_total`, as a plain call is when its event is cut
+  at its wall time. A transaction's `begin`, statements and `commit` also
+  get a `connect` trace span each, as plain calls do.
+- **A MySQL `KILL QUERY` names the session's id as `CONNECTION_ID()`
+  answers it** (#608). A session reads `CONNECTION_ID()` when it opens, in
+  the round trip of its settings: the handshake's id is a 32-bit field,
+  and neither MySQL nor MariaDB documents that a session's id stays within
+  it. The answer is used only when its low 32 bits are the handshake's id;
+  otherwise (a proxy answering with its own session's id) the handshake's
+  id is kept and the node warns once.
 - **An early read of a peer's heartbeat that never ends no longer holds
   up the other apps of its process** (ADR 0020, amendment of
   2026-12-18). If such a read was cancelled or panicked, the read stayed

@@ -42,7 +42,12 @@ wasmkeep secrets unset --bucket s3://b/prod --app acme/shop --key k --connection
 ```
 
 `env.get` never returns it, in any class or the front, and it is in no
-log line, metric, trace or error. The URL is
+log line, metric, trace or error. A server's error text is logged
+([errors](#what-an-error-tells-you)), and a password of 8 bytes or more
+that it quotes verbatim is replaced with `<password>` first. A shorter
+password is not: the marker would confirm a guess to anyone who can make
+the server quote it and read the log. Give a binding a long, random
+password; the user, host or database the text names are not replaced. The URL is
 `postgres://` (or `postgresql://`) followed by `user:password@host:port/database`
 (the port optional), with only these
 parameters: `sslmode` (`disable`, `require`, `verify-ca`, `verify-full`),
@@ -311,7 +316,11 @@ What the node holds to, whatever the code does:
   closed (the app is deleted, or the node stops), an open transaction is
   rolled back at once, not at its timeout: a statement running in it is
   cancelled and answers `unknown-outcome` (nothing of the transaction is
-  kept), and its handle answers `not-allowed` from then on.
+  kept), and its handle answers `not-allowed` from then on. A new URL
+  ([rotating the URL](#rotating-the-url)) or a deploy without the binding
+  does not end it: it runs on its connection, to the old server, until
+  its `commit`, its `rollback` or its time limit (at most 10 s, and the
+  `ROLLBACK`'s second), and only then is that connection closed.
 - **`commit` reports what happened**: ok only on the server's own
   `COMMIT`; a `sql` error (a deferred constraint, or a transaction a
   statement's error had aborted: the server rolls those back) means
@@ -381,6 +390,25 @@ run twice.**
 | `timeout` | The deadline passed after the call was sent: what it changes may have been kept, and may still be | Only if keyed |
 | `unknown-outcome` | The connection broke once a byte may have left, or the server or a pooler ended the session with an error ([the pooler's own errors](#through-pgbouncer)): what it changes may have been kept | Only if keyed |
 | `too-large` | The request or the answer passed a limit. A request over a limit is not sent; after `batch`, nothing is kept; after `query` or `exec`, the statement ran and what it changed may have been kept | Only if keyed |
+
+A `sql` error carries the server's SQLSTATE (and, in a batch, the failed
+statement's index), with a text of the node's own that names it:
+`unique violation (integrity constraint violation); the server's text is
+in the node's log`. Its `detail` is always empty. The server's own
+message and detail, which a compromised server could fill with the
+binding's credentials, never reach the guest: they go to the node's log
+at `info`, one line per error, with the app, the binding and the
+SQLSTATE, the text escaped as guest output is and cut at 4,096 bytes
+once escaped, the binding's password (8 bytes or more, also its start
+where the text was cut) replaced with `<password>`. A
+guest chooses much of that text (`SELECT '...'::int`), so these lines
+have their own rate: 50 a second per app (bursts of 100) and 1,000 for
+the process; past it they are dropped, and the next line logged is a
+warning with how many were. They can quote row values and the user, and
+a server that reflected other credentials would put them there: the log
+is the operator's. Match on `sqlstate`, never on the
+text. An SQLSTATE that is not five characters of `0-9` and `A-Z` is
+given as `XX000`.
 
 The SDKs answer the two questions directly: Rust's
 `Error::is_safe_to_retry()` and `is_unknown_outcome()`, TypeScript's
@@ -502,7 +530,9 @@ host are the same operation:
 2. `wasmkeep secrets set --connection main` with the new URL. Each node
    follows within a few seconds: it builds a new pool, the old one takes
    no new call, closes its idle connections, finishes the calls it is
-   running and closes. Until then both pools are open.
+   running and closes. A transaction across calls the old pool lent runs
+   on there until it ends, within its `transaction-timeout-ms` (at most
+   10 s) and a second for its rollback. Until then both pools are open.
 3. Wait until every node connects with the new URL
    (`wasmkeep_connect_connects_total{outcome="ok"}` growing on each node,
    and no `auth` failures; a node opens connections on its first call
@@ -688,7 +718,11 @@ allowlist, `tls`, `auth`, `failed`). Also per binding:
 (`primary`: a new connection went to another host than the last, as
 after a [failover](#failover)), the [breaker](#when-the-server-is-down)'s
 state and trips, and for [transactions](#transactions-across-calls)
-`wasmkeep_connect_lent_connections`, `wasmkeep_connect_begin_wait_seconds`
+`wasmkeep_connect_lent_connections` (lent connections, which the pool
+counts as `in_use`), `wasmkeep_connect_begin_wait_seconds`,
+`wasmkeep_connect_rollback_seconds` (how long each rollback the node sent
+took, until its connection was given back or closed: at most about a
+second, `ROLLBACK`'s wait)
 and `wasmkeep_connect_rollbacks_total{reason}` (`rollback`, `timeout`,
 `event_end`, `dropped`, `commit_refused` for a `COMMIT` that rolled back
 (refused, or after an earlier error), `broken` for a call on it that broke, timed out or passed a

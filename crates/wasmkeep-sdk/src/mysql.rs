@@ -155,7 +155,9 @@ pub(crate) enum Call {
 pub enum Error {
     /// The server answered an error ([`SqlError::code`]: `1062` for a
     /// duplicate key; [`SqlError::sqlstate`]: `23000`). In a [`batch`],
-    /// nothing of it was kept.
+    /// nothing of it was kept. Its `message` is the node's name for the
+    /// codes; the server's own text goes to the node's log, never to the
+    /// guest. Match on the codes.
     Sql(SqlError),
     /// The binding does not exist, this class is not listed in its
     /// `classes`, it has no URL, or the statement was refused before

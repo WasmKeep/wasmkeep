@@ -336,6 +336,8 @@ pub(crate) struct AppConnectors {
     /// Set once by [`Self::close_all`]: the transactions the pools lent
     /// end at once ([`super::pg_tx`], #631).
     closed: tokio::sync::watch::Sender<bool>,
+    /// The app's budget of server error lines in the log (#608).
+    server_text: super::server_error::ServerTextLog,
     /// Called as `set_bindings` starts (tests: what holds the class lock
     /// then).
     #[cfg(test)]
@@ -446,6 +448,7 @@ impl AppConnectors {
             managed: AtomicBool::new(false),
             lease: Arc::default(),
             closed: tokio::sync::watch::Sender::new(false),
+            server_text: super::server_error::ServerTextLog::default(),
             #[cfg(test)]
             on_bindings: Mutex::default(),
         }
@@ -900,27 +903,50 @@ impl AppConnectors {
         drop(record);
         if let Err(f) = &result {
             crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
+            self.log_server_error(f, label);
         }
         result
     }
 
-    /// Counts one call of a transaction across calls, as [`Self::call`]
-    /// counts its own.
-    pub(super) fn record(
+    /// Runs one call of a transaction across calls (`begin`, a statement,
+    /// `commit`), counted as [`Self::call`] counts its own: when it ends,
+    /// or as `unknown_outcome` when it is dropped first (its event cut at
+    /// its wall time, #631), and inside a `connect` span.
+    pub(super) async fn counted<T>(
         &self,
         binding: &str,
-        result: Result<(), &Failure>,
-        started: std::time::Instant,
-    ) {
+        call: impl std::future::Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
         let (label, kind) = (self.label(binding), ConnectionKind::Postgres.name());
-        let outcome = match result {
-            Ok(()) => "ok",
-            Err(f) => {
-                crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
-                f.outcome()
-            }
+        let mut record = Recorded {
+            app: &self.app,
+            binding: label,
+            kind,
+            started: std::time::Instant::now(),
+            outcome: None,
         };
-        crate::metrics::connect_call(&self.app, label, kind, outcome, started.elapsed());
+        let mut span = crate::traces::connect(label, kind);
+        let result = span.run(call).await;
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(f) => f.outcome(),
+        };
+        span.attribute("outcome", outcome);
+        record.outcome = Some(outcome);
+        drop(record);
+        if let Err(f) = &result {
+            crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
+            self.log_server_error(f, label);
+        }
+        result
+    }
+
+    /// Logs a SQL server's error text for the operator, within the app's
+    /// budget and the process's (#608); `label` is the binding's metrics
+    /// label. The password was replaced where the call ran, with its own
+    /// pool's ([`Failure::redact`]).
+    pub(crate) fn log_server_error(&self, failure: &Failure, label: &str) {
+        self.server_text.log(failure, &self.app, label);
     }
 
     /// How long a `begin` on `binding` waited for its connection.
@@ -1292,7 +1318,10 @@ impl AppConnectors {
             .as_ref()
             .map(|c| (Arc::clone(&c.heard), c.heard.load(Ordering::Relaxed)));
         let since = Instant::now();
-        let ran = tokio::time::timeout_at(end, call.run(&work, caps)).await;
+        let mut ran = tokio::time::timeout_at(end, call.run(&work, caps)).await;
+        if let Ok(Ok((Err(f), _))) = &mut ran {
+            f.redact(&pool.url.password);
+        }
         match &ran {
             Ok(Ok(_)) => pool.answered(),
             Err(_) if own && call.sent && silent(heard.as_ref(), since) => pool.unanswered(),
@@ -1969,7 +1998,30 @@ pub(super) struct Lent {
     own_end: Instant,
 }
 
+/// What times a lent connection's rollback ([`Lent::timer`]).
+pub(super) struct RollbackTimer(Arc<Pool>);
+
+impl RollbackTimer {
+    /// A rollback of the lending pool's binding took `took`.
+    pub(super) fn rolled_back_in(&self, took: Duration) {
+        crate::metrics::connect_rollback_time(&self.0.app, &self.0.binding, took);
+    }
+}
+
 impl Lent {
+    /// What times this connection's rollback, once it is gone.
+    /// A SQL error of this connection's server, its pool's password
+    /// replaced in its text ([`Failure::redact`]).
+    pub(super) fn server_error(&self, e: super::PgError) -> Failure {
+        let mut f = Failure::Sql(e);
+        f.redact(&self.pool.url.password);
+        f
+    }
+
+    pub(super) fn timer(&self) -> RollbackTimer {
+        RollbackTimer(Arc::clone(&self.pool))
+    }
+
     /// The session.
     pub(super) fn wire(&mut self) -> Option<&mut wire::Conn> {
         match self.conn.as_mut().map(|c| &mut c.link) {

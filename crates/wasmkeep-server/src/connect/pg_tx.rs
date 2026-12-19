@@ -264,7 +264,16 @@ impl Shared {
 /// Rolls back the transaction on `lent` and ends the lend: the connection
 /// back to the pool once `ROLLBACK` and the reset answered (closed through
 /// a pooler in transaction mode), else closed.
-async fn roll_back(mut lent: Lent) {
+async fn roll_back(lent: Lent) {
+    // Timed until the connection is given back or closed (#631): the
+    // `ROLLBACK` is given up to `ROLLBACK_WAIT`.
+    let started = std::time::Instant::now();
+    let pool = lent.timer();
+    roll_back_untimed(lent).await;
+    pool.rolled_back_in(started.elapsed());
+}
+
+async fn roll_back_untimed(mut lent: Lent) {
     // Its pool revoked (#627): not another byte to a server the binding's
     // list may now leave out; closing it rolls the transaction back.
     if lent.busy || lent.revoked() {
@@ -309,15 +318,14 @@ impl TxHandle {
         statement: Statement,
         timeout_ms: Option<u32>,
     ) -> Result<Outcome, Failure> {
-        let started = std::time::Instant::now();
         let shared = &self.shared;
-        let result = self
-            .run_counted(event_deadline, statement, timeout_ms)
-            .await;
         shared
             .connectors
-            .record(&shared.binding, result.as_ref().map(|_| ()), started);
-        result
+            .counted(
+                &shared.binding,
+                self.run_counted(event_deadline, statement, timeout_ms),
+            )
+            .await
     }
 
     async fn run_counted(
@@ -400,8 +408,9 @@ impl TxHandle {
                 // The server no longer takes writes: the connection is
                 // closed when the transaction ends, never reused.
                 lent.poisoned |= poisoned;
+                let answer = answer.map_err(|e| lent.server_error(e));
                 *state = State::Open(Box::new(lent));
-                answer.map_err(Failure::Sql)
+                answer
             }
             Ok(Err(e)) => {
                 lent.abandon();
@@ -445,12 +454,10 @@ impl TxHandle {
     /// not read by the transaction's deadline, once `COMMIT` may have left,
     /// is `unknown-outcome`.
     pub(crate) async fn commit(&self, event_deadline: Instant) -> Result<(), Failure> {
-        let started = std::time::Instant::now();
-        let result = self.commit_counted(event_deadline).await;
         self.shared
             .connectors
-            .record(&self.shared.binding, result.as_ref().copied(), started);
-        result
+            .counted(&self.shared.binding, self.commit_counted(event_deadline))
+            .await
     }
 
     async fn commit_counted(&self, event_deadline: Instant) -> Result<(), Failure> {
@@ -477,6 +484,7 @@ impl TxHandle {
         match ended {
             Ok(Ok((answer, status))) => {
                 let kept = answer.is_ok();
+                let answer = answer.map_err(|e| lent.server_error(e));
                 let why = if kept {
                     Ended::Committed
                 } else {
@@ -501,7 +509,7 @@ impl TxHandle {
                     }
                     Err(_) => lent.abandon(),
                 }
-                answer.map_err(Failure::Sql)
+                answer
             }
             Ok(Err(_)) if committing => {
                 lent.abandon();
@@ -658,10 +666,12 @@ pub(crate) async fn begin(
             "no connection named {binding} in the deployed version"
         )));
     };
-    let started = std::time::Instant::now();
-    let result = begin_counted(event, &connectors, class, deadline, binding, timeout_ms).await;
-    connectors.record(binding, result.as_ref().map(|_| ()), started);
-    result
+    connectors
+        .counted(
+            binding,
+            begin_counted(event, &connectors, class, deadline, binding, timeout_ms),
+        )
+        .await
 }
 
 async fn begin_counted(
@@ -718,8 +728,9 @@ async fn begin_counted(
         Ok(Ok(Err(e))) => {
             // A session the server refused BEGIN on is not reused.
             lent.busy = false;
+            let failure = lent.server_error(e);
             lent.give_back(false);
-            return Err(Failure::Sql(e));
+            return Err(failure);
         }
         Ok(Err(_)) => {
             lent.abandon();

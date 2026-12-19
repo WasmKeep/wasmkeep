@@ -1327,6 +1327,11 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
             "How long transactions' begin waited for a connection, by tenant, app and binding.",
             &m.connect_begin_wait_seconds,
         ),
+        (
+            "wasmkeep_connect_rollback_seconds",
+            "How long transactions' rollbacks took, until the connection was given back or closed, by tenant, app and binding.",
+            &m.connect_rollback_seconds,
+        ),
     ] {
         head(&mut out, name, "histogram", help);
         family.each(|labels, h| {
