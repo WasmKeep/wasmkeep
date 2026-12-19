@@ -38,6 +38,7 @@ pub(crate) mod pg_tx;
 pub mod policy;
 pub(crate) mod pool;
 mod redis;
+pub(crate) mod server_error;
 mod sql;
 mod wire;
 
@@ -53,6 +54,11 @@ use wasmkeep_wit::wasmkeep::connect::postgres;
 use wasmkeep_wit::wasmkeep::connect::redis as wit_redis;
 use wasmkeep_wit::wasmkeep::connect::types::ConnectError;
 
+/// A PostgreSQL server's error ([`server_error`]).
+pub(crate) type PgError = server_error::ServerError<postgres::SqlError>;
+/// A MySQL server's error ([`server_error`]).
+pub(crate) type MysqlError = server_error::ServerError<wit_mysql::SqlError>;
+
 /// What a call ended with, before it is mapped to the WIT's error.
 #[derive(Debug, Clone)]
 pub(crate) enum Failure {
@@ -66,12 +72,13 @@ pub(crate) enum Failure {
     Unknown(String),
     /// The request or the answer passed a limit.
     TooLarge,
-    /// The server answered an error.
-    Sql(postgres::SqlError),
+    /// The server answered an error: the guest gets its codes and the
+    /// node's text, never the server's ([`server_error`]).
+    Sql(PgError),
     /// A Redis server answered an error.
     Server(String),
-    /// A MySQL server answered an error.
-    Mysql(wit_mysql::SqlError),
+    /// A MySQL server answered an error, as [`Self::Sql`].
+    Mysql(MysqlError),
     /// Nobody listens: no subscriber for a NATS request, or no stream for
     /// a publish that asked for its acknowledgement.
     NoResponders,
@@ -138,6 +145,29 @@ impl Failure {
         }
     }
 
+    /// Logs a SQL server's own text for the operator (#608): the guest
+    /// got the codes and the node's text. `binding` is the metrics'
+    /// label, a declared binding's name.
+    pub(crate) fn log_server_text(&self, app: &str, binding: &str) {
+        let (sqlstate, code, text) = match self {
+            Self::Sql(e) => (e.sqlstate.as_str(), None, e.server_text()),
+            Self::Mysql(e) => (e.sqlstate.as_str(), Some(e.code), e.server_text()),
+            _ => return,
+        };
+        if text.is_empty() {
+            return;
+        }
+        tracing::info!(
+            app = %crate::logging::named(app),
+            binding,
+            sqlstate,
+            code,
+            server = %crate::logging::text(text),
+            "connection {binding}: the server answered an error; the guest got its codes, \
+             its text is only here"
+        );
+    }
+
     /// The error every connector shares; a server's error, which only
     /// `postgres` and `redis` answer through their own case, as
     /// `not-allowed` with its text.
@@ -148,8 +178,13 @@ impl Failure {
             Self::Timeout => ConnectError::Timeout,
             Self::Unknown(m) => ConnectError::UnknownOutcome(m),
             Self::TooLarge => ConnectError::TooLarge,
-            Self::Sql(e) => ConnectError::NotAllowed(e.message),
-            Self::Mysql(e) => ConnectError::NotAllowed(e.message),
+            Self::Sql(e) => {
+                ConnectError::NotAllowed(format!("SQLSTATE {}: {}", e.sqlstate, e.message))
+            }
+            Self::Mysql(e) => ConnectError::NotAllowed(format!(
+                "error {}, SQLSTATE {}: {}",
+                e.code, e.sqlstate, e.message
+            )),
             Self::NoResponders => ConnectError::NotAllowed("no responders".into()),
             Self::Jetstream(e) => ConnectError::NotAllowed(e.description),
         }
@@ -166,7 +201,7 @@ impl Failure {
 
     pub(crate) fn into_mysql(self) -> wit_mysql::Error {
         match self {
-            Self::Mysql(e) => wit_mysql::Error::Sql(e),
+            Self::Mysql(e) => wit_mysql::Error::Sql(e.into_guest()),
             other => wit_mysql::Error::Connect(other.into_connect()),
         }
     }
@@ -185,7 +220,7 @@ impl Failure {
             Self::Timeout => postgres::Error::Connect(ConnectError::Timeout),
             Self::Unknown(m) => postgres::Error::Connect(ConnectError::UnknownOutcome(m)),
             Self::TooLarge => postgres::Error::Connect(ConnectError::TooLarge),
-            Self::Sql(e) => postgres::Error::Sql(e),
+            Self::Sql(e) => postgres::Error::Sql(e.into_guest()),
             other => postgres::Error::Connect(other.into_connect()),
         }
     }

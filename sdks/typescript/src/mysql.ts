@@ -103,7 +103,9 @@ type Call = "query" | "exec" | "batch";
 
 /** Why a call failed (ADR 0032, section 10).
  * - `sql`: the server answered an error (`code`: `1062` for a duplicate
- *   key; `sqlstate`: `23000`); in a `batch`, nothing of it was kept;
+ *   key; `sqlstate`: `23000`); in a `batch`, nothing of it was kept. Its
+ *   text is the node's name for the codes, never the server's message,
+ *   which goes to the node's log;
  * - `not-allowed`: the binding does not exist, this class is not listed,
  *   it has no URL, or the statement was refused before anything was sent;
  * - `unavailable`: no byte of the call can have reached the server

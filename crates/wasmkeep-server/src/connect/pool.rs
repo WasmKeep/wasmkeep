@@ -886,6 +886,7 @@ impl AppConnectors {
         drop(record);
         if let Err(f) = &result {
             crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
+            f.log_server_text(&self.app, label);
         }
         result
     }
@@ -903,6 +904,7 @@ impl AppConnectors {
             Ok(()) => "ok",
             Err(f) => {
                 crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
+                f.log_server_text(&self.app, label);
                 f.outcome()
             }
         };

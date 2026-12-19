@@ -437,8 +437,12 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     body.extend(cstr("ERROR"));
                     body.push(b'C');
                     body.extend(cstr("23503"));
+                    // A server that reflects the binding's password, as
+                    // a compromised one could (#608).
                     body.push(b'M');
-                    body.extend(cstr("deferred"));
+                    body.extend(cstr(&format!("deferred password={REFLECTED}")));
+                    body.push(b'D');
+                    body.extend(cstr(&format!("Key (k)=({REFLECTED}) is not present.")));
                     body.push(0);
                     out.extend(msg(b'E', &body));
                 }
@@ -1067,6 +1071,44 @@ async fn a_plain_connection_never_gives_a_password_but_to_scram() {
         .await;
         assert_eq!(s.seen.passwords.load(Ordering::SeqCst), 0, "{mode:?}");
     }
+}
+
+/// The secret [`Mode::LateError`]'s server reflects in its error.
+const REFLECTED: &str = "reflected-pw-5e1";
+
+/// #608: a server's error text never reaches the guest, which gets the
+/// SQLSTATE and the node's text; the text goes to the node's log, with
+/// the app and the binding.
+#[tokio::test(flavor = "current_thread")]
+async fn a_servers_error_text_goes_to_the_log_not_the_guest() {
+    let s = server(Mode::LateError).await;
+    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    let (e, logs) = logged(c.call("c", far(), "main", select(), None)).await;
+    let wasmkeep_wit::wasmkeep::connect::postgres::Error::Sql(e) = e.unwrap_err().into_wit() else {
+        panic!("not a SQL error");
+    };
+    assert_eq!(e.sqlstate, "23503");
+    assert_eq!(e.detail, None);
+    assert_eq!(
+        e.message,
+        "foreign key violation (integrity constraint violation); the server's text is in the \
+         node's log"
+    );
+    let line = logs
+        .lines()
+        .find(|l| l.contains("the server answered an error"))
+        .unwrap_or_else(|| panic!("no line: {logs}"));
+    // Field names may come with colour codes: the values are checked.
+    for part in [REFLECTED, "\"23503\"", "\"main\""] {
+        assert!(line.contains(part), "{part}: {line}");
+    }
+    // As `into_connect` passes it too (a transaction's own error).
+    let e = c
+        .call("c", far(), "main", select(), None)
+        .await
+        .unwrap_err()
+        .into_connect();
+    assert!(!format!("{e:?}").contains(REFLECTED), "{e:?}");
 }
 
 /// Captures what the node logs while `f` runs.

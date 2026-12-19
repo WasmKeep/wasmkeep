@@ -296,6 +296,14 @@ async fn sql_errors_carry_their_sqlstate_and_a_batch_rolls_back_whole() {
     );
     let dup = post(&node, "a", "exec", &format!("INSERT INTO {t} VALUES (1)")).await;
     assert!(dup.contains("sqlstate: \"23505\""), "{dup}");
+    // #608: the node's text and no detail, never the server's (which
+    // names the key and its value).
+    assert!(
+        dup.contains("message: \"unique violation (integrity constraint violation)")
+            && dup.contains("detail: None")
+            && !dup.contains("Key (id)"),
+        "{dup}"
+    );
     // The third statement fails: nothing of the batch is kept.
     let batch = post(
         &node,

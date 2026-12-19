@@ -30,9 +30,9 @@ use postgres_protocol::authentication::sasl::{ChannelBinding, SCRAM_SHA_256, Scr
 use postgres_protocol::message::backend::Message;
 use postgres_protocol::message::frontend;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use wasmkeep_wit::wasmkeep::connect::postgres::{
-    Column, Outcome, Rows, SqlError, Statement, Value,
-};
+use wasmkeep_wit::wasmkeep::connect::postgres::{Column, Outcome, Rows, Statement, Value};
+
+use super::PgError as SqlError;
 
 use super::policy::{Checked, ConnectFailure};
 use super::sql;
@@ -855,7 +855,7 @@ impl Conn {
                 Ok(outcome) => outcomes.push(outcome),
                 Err(mut e) => {
                     self.survived().await?;
-                    e.statement = u32::try_from(i).ok();
+                    e.set_statement(u32::try_from(i).ok());
                     // Nothing more is sent: the connection closes and the
                     // server rolls back.
                     let e = Err(e);
@@ -990,14 +990,11 @@ impl Conn {
             Ok(tag) if tag == end => Ok(()),
             // `COMMIT` of a transaction an earlier error aborted: the
             // server rolled it back.
-            Ok(tag) if commit && tag == "ROLLBACK" => Err(SqlError {
-                sqlstate: "25P02".into(),
-                message: "the transaction was aborted by an earlier error: COMMIT rolled it back, \
-                          nothing was kept"
-                    .into(),
-                detail: None,
-                statement: None,
-            }),
+            Ok(tag) if commit && tag == "ROLLBACK" => Err(SqlError::node(
+                "25P02",
+                "the transaction was aborted by an earlier error: COMMIT rolled it back, \
+                 nothing was kept",
+            )),
             Ok(_) => return Err(ReadError::Protocol),
             Err(e) => Err(e),
         };
@@ -1077,33 +1074,28 @@ fn error_code(body: &postgres_protocol::message::backend::ErrorResponseBody) -> 
     String::new()
 }
 
-/// The server's error as the guest gets it: SQLSTATE, message and detail,
-/// as the server sent them. Never logged by the host: they quote row
-/// values (ADR 0032, section 9).
+/// The server's error: its SQLSTATE, message and detail, read as the
+/// server sent them. The guest gets the SQLSTATE and the node's text; the
+/// message and detail go to the node's log only (#608, [`super::server_error`]).
 /// A field that is not UTF-8 (the session's encoding is) is a protocol
 /// error, never re-encoded.
 fn sql_error(
     body: &postgres_protocol::message::backend::ErrorResponseBody,
 ) -> Result<SqlError, ReadError> {
-    let mut e = SqlError {
-        sqlstate: String::new(),
-        message: String::new(),
-        detail: None,
-        statement: None,
-    };
+    let (mut sqlstate, mut message, mut detail) = (String::new(), String::new(), None);
     let mut fields = body.fields();
     while let Some(f) = fields.next().map_err(|_| ReadError::Protocol)? {
         let text = std::str::from_utf8(f.value_bytes())
             .map_err(|_| ReadError::Protocol)?
             .to_owned();
         match f.type_() {
-            b'C' => e.sqlstate = text,
-            b'M' => e.message = text,
-            b'D' => e.detail = Some(text),
+            b'C' => sqlstate = text,
+            b'M' => message = text,
+            b'D' => detail = Some(text),
             _ => {}
         }
     }
-    Ok(e)
+    Ok(SqlError::postgres(&sqlstate, &message, detail.as_deref()))
 }
 
 /// Sends a cancel request for the statement `key` names, on a new

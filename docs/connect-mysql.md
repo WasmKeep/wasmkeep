@@ -177,6 +177,13 @@ key) beside the SQLSTATE (`23000`). Key a write with a unique key and
 `INSERT IGNORE` (or `INSERT ... ON DUPLICATE KEY UPDATE`), the key from
 the caller's request; [`examples/mysql`](../examples/mysql) does exactly
 that and reads the order's id by its key when the key was seen before.
+As with PostgreSQL, the server's own error text never reaches the
+guest: `sql` carries the error number, the SQLSTATE (`HY000` when the
+server's is not five characters of `0-9` and `A-Z`) and the node's text
+(`duplicate key (integrity constraint violation); the server's text is
+in the node's log`). The server's message, which names the user and the
+client's host and can quote row values, goes to the node's log at
+`info`. Match on `code` and `sqlstate`.
 
 **A timeout** closes the session and ends its statement with `KILL QUERY`
 on a second connection to the same checked address, with the same login

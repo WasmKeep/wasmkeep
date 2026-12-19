@@ -9,6 +9,20 @@ The text under a version's heading is its GitHub release text
 
 ## Unreleased
 
+### Changed
+
+- **A SQL server's error text no longer reaches the guest** (#608, ADR
+  0032, amendment of 2026-12-18). A PostgreSQL or MySQL error carries its
+  SQLSTATE (and MySQL's error number) and the node's own text, such as
+  `unique violation (integrity constraint violation); the server's text
+  is in the node's log`; PostgreSQL's `detail` is always empty. A
+  compromised server could have written the binding's credentials into
+  that text. The server's message and detail go to the node's log at
+  `info`, one line per error, with the app, the binding and the codes;
+  they can quote row values. A SQLSTATE that is not five characters of
+  `0-9` and `A-Z` is given as `XX000` (PostgreSQL) or `HY000` (MySQL).
+  Code that matched the message text matches `sqlstate` or `code` now.
+
 ### Fixed
 
 - **An early read of a peer's heartbeat that never ends no longer holds

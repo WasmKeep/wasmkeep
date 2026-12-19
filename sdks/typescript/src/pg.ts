@@ -122,12 +122,16 @@ export class PgError extends Error {
   /** For `sql`: the SQLSTATE, and the failed statement's index in a batch. */
   readonly sqlstate?: string;
   readonly statement?: number;
-  /** For `sql`: the server's detail, if it sent one. */
+  /** For `sql`: the detail the host passed. A host after 0.16.1 passes
+   * none: the server's detail goes to the node's log, since it could carry
+   * the binding's credentials. */
   readonly sqlDetail?: string;
 
   constructor(
     readonly kind: string,
-    /** The host's text (for `sql`, the server's message). */
+    /** The host's text. For `sql`, the node's name for the SQLSTATE, never
+     * the server's message, which goes to the node's log: match on
+     * `sqlstate`. */
     readonly detail: string,
     /** What the call changes may have been kept: run it again only if it
      * is keyed. */

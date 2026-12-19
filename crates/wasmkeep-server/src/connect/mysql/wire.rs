@@ -37,11 +37,10 @@ use std::io;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use wasmkeep_wit::wasmkeep::connect::mysql::{
-    Changed, Column, Outcome, Rows, SqlError, Statement, Value,
-};
+use wasmkeep_wit::wasmkeep::connect::mysql::{Changed, Column, Outcome, Rows, Statement, Value};
 
 use super::super::Failure;
+use super::super::MysqlError as SqlError;
 use super::super::policy::{Checked, ConnectFailure};
 use super::super::wire::{Io, ReadError, Role};
 
@@ -96,7 +95,8 @@ const MAX_CONTROL: usize = 1 << 20;
 /// The most one row may be, whatever the cap: within one call's answer to
 /// an actor. A packet of 16 MiB or more comes split, and is refused.
 const MAX_ROW: usize = (1 << 24) - 1;
-/// The most of a server's error text a guest gets, in bytes.
+/// The most of a server's error text read, in bytes: for the node's log
+/// and its own checks, never for the guest (#608).
 const MAX_MESSAGE: usize = 4096;
 /// The most columns a result may have: MySQL's own limit per table.
 pub(in crate::connect) const MAX_COLUMNS: usize = 4096;
@@ -140,7 +140,10 @@ const CACHING_SHA2: &str = "caching_sha2_password";
 fn read_only_error(e: &SqlError) -> bool {
     match e.code {
         1836 => true,
-        1290 => e.message.contains("read-only") || e.message.contains("read_only"),
+        1290 => {
+            let text = e.server_text();
+            text.contains("read-only") || text.contains("read_only")
+        }
         _ => false,
     }
 }
@@ -397,7 +400,9 @@ fn nonce(data: &[u8]) -> &[u8] {
 }
 
 /// An ERR packet's body (after its `0xff`): the error number, the
-/// SQLSTATE, the message.
+/// SQLSTATE, the message. The guest gets the number, the SQLSTATE and
+/// the node's text; the message goes to the node's log only (#608,
+/// [`crate::connect::server_error`]).
 fn sql_error(body: &[u8]) -> Result<SqlError, ReadError> {
     let mut r = Reader::new(body);
     let code = r.u16()?;
@@ -406,16 +411,11 @@ fn sql_error(body: &[u8]) -> Result<SqlError, ReadError> {
         r.take(1)?;
         sqlstate = String::from_utf8_lossy(r.take(5)?).into_owned();
     }
-    // A server's text reaches the guest: bounded, whatever the packet
-    // held, and whichever command it answered.
+    // Bounded, whatever the packet held, and whichever command it
+    // answered.
     let rest = r.rest();
     let message = String::from_utf8_lossy(&rest[..rest.len().min(MAX_MESSAGE)]).into_owned();
-    Ok(SqlError {
-        code,
-        sqlstate,
-        message,
-        statement: None,
-    })
+    Ok(SqlError::mysql(code, &sqlstate, message))
 }
 
 /// An OK packet (after its `0x00`): rows matched, the id generated, the
@@ -1327,7 +1327,7 @@ impl Conn {
                 }
                 Ok(Ok((outcome, _))) => outcomes.push(outcome),
                 Ok(Err(mut e)) => {
-                    e.statement = u32::try_from(i).ok();
+                    e.set_statement(u32::try_from(i).ok());
                     let e = Err(e);
                     self.refused_a_write(&e);
                     return Ok((e.map_err(Failure::Mysql), false));
@@ -1859,6 +1859,33 @@ mod tests {
         let mut budget = Budget::new(100, 8000);
         let e = conn.read_result(&mut budget, true).await.err();
         assert!(matches!(e, Some(ReadError::TooLarge)), "{e:?}");
+    }
+
+    #[test]
+    fn a_servers_error_text_never_reaches_the_guest() {
+        // #608: the server reflects the password in its message and its
+        // SQLSTATE; the guest gets the number, a checked SQLSTATE and the
+        // node's text. The node still reads the text for `--read-only`.
+        let mut body = 1062u16.to_le_bytes().to_vec();
+        body.extend_from_slice(b"#23000");
+        body.extend_from_slice(format!("Duplicate entry '{PASSWORD}' for key 'k'").as_bytes());
+        let e = sql_error(&body).unwrap();
+        assert!(e.server_text().contains(PASSWORD));
+        let g = e.into_guest();
+        assert_eq!((g.code, g.sqlstate.as_str()), (1062, "23000"));
+        assert_eq!(
+            g.message,
+            "duplicate key (integrity constraint violation); the server's text is in the node's \
+             log"
+        );
+        let mut body = 1290u16.to_le_bytes().to_vec();
+        body.extend_from_slice(b"#k2-s3");
+        body.extend_from_slice(b"The MySQL server is running with the --read-only option");
+        let e = sql_error(&body).unwrap();
+        assert!(read_only_error(&e));
+        let g = e.into_guest();
+        assert_eq!(g.sqlstate, "HY000", "a SQLSTATE of the server's text");
+        assert!(!g.message.contains("read-only option"));
     }
 
     #[test]

@@ -382,6 +382,17 @@ run twice.**
 | `unknown-outcome` | The connection broke once a byte may have left, or the server or a pooler ended the session with an error ([the pooler's own errors](#through-pgbouncer)): what it changes may have been kept | Only if keyed |
 | `too-large` | The request or the answer passed a limit. A request over a limit is not sent; after `batch`, nothing is kept; after `query` or `exec`, the statement ran and what it changed may have been kept | Only if keyed |
 
+A `sql` error carries the server's SQLSTATE (and, in a batch, the failed
+statement's index), with a text of the node's own that names it:
+`unique violation (integrity constraint violation); the server's text is
+in the node's log`. Its `detail` is always empty. The server's own
+message and detail, which a compromised server could fill with the
+binding's credentials, never reach the guest: they go to the node's log
+at `info`, one line per error, with the app, the binding and the
+SQLSTATE, and can quote row values. Match on `sqlstate`, never on the
+text. An SQLSTATE that is not five characters of `0-9` and `A-Z` is
+given as `XX000`.
+
 The SDKs answer the two questions directly: Rust's
 `Error::is_safe_to_retry()` and `is_unknown_outcome()`, TypeScript's
 `err.safeToRetry` and `err.unknownOutcome`. The host never sends a

@@ -370,6 +370,12 @@ async fn sql_errors_carry_their_number_and_sqlstate_and_a_batch_rolls_back_whole
         dup.contains("code: 1062") && dup.contains("sqlstate: \"23000\""),
         "{dup}"
     );
+    // #608: the node's text, never the server's (which quotes the value).
+    assert!(
+        dup.contains("message: \"duplicate key (integrity constraint violation)")
+            && !dup.contains("Duplicate entry"),
+        "{dup}"
+    );
     // An UPDATE that sets a row to its own value counts it, as PostgreSQL
     // does.
     assert_eq!(

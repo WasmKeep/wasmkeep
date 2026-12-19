@@ -258,7 +258,10 @@ pub(crate) enum Call {
 pub enum Error {
     /// The server answered an error ([`SqlError::sqlstate`]: `23505` for a
     /// unique violation). The statement's transaction was rolled back:
-    /// nothing of the statement, or of the batch, was kept.
+    /// nothing of the statement, or of the batch, was kept. Its `message`
+    /// is the node's name for the SQLSTATE and its `detail` is `None`: the
+    /// server's own text goes to the node's log, never to the guest, since
+    /// it could carry the binding's credentials. Match on the SQLSTATE.
     Sql(SqlError),
     /// The binding does not exist, this class is not listed in its
     /// `classes`, it has no URL, or the statement was refused before
