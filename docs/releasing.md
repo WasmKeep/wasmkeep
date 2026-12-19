@@ -154,17 +154,27 @@ and goes on from there.
    `wasmkeep --version`. https://docs.wasmkeep.dev shows the new version's
    docs once `docs.yml` has run (it builds only from a verified signed
    release tag).
-7. **After the tag**, on a workstation: the
-   [mixed-version check](#the-mixed-version-check) against the previous
-   release. The release's upgrade guide says a rolling upgrade is
+7. **The mixed-version check**, on a workstation, against the previous
+   release (see [the mixed-version check](#the-mixed-version-check)). For
+   a release that changes how nodes behave in a cluster (the cluster
+   protocol, a format in the bucket, or the cluster code), it runs on the
+   release commit **before the tag** and must pass: it gates the tag. For
+   any other release (SDK, docs, tooling or local fixes alone) it runs
+   after the tag. The release's upgrade guide says a rolling upgrade is
    supported only once that check has passed for it; until then it gives
-   the stop-everything procedure. A failure becomes an issue for the next
-   patch.
+   the stop-everything procedure. A failure after the tag becomes an issue
+   for the next patch.
 
 ## A patch from a release branch
 
 When `main` already carries the next minor version, a patch is cut on a
-release branch instead:
+release branch instead. So is a release of a chosen commit of `main` that
+is not its tip: `release.sh prepare` has no `--at`, and it cuts its branch
+from `origin/main`, so the merge queue can land other pull requests under
+the release pull request before it merges, and the release commit then
+carries them. Cut `release/X.Y.Z` at the chosen commit and follow the
+steps below; `release.sh tag --at` only moves the tag to a later commit
+of the same branch.
 
 - Cut `release/X.Y` (or `release/X.Y.Z`) from the `vX.Y.0` tag. Both
   workflows match that name: they accept a `full suite` on `main` or on the
@@ -185,14 +195,15 @@ release branch instead:
 
 ## The mixed-version check
 
-It runs after the tag, against the previous release, on a workstation,
+It runs against the previous release, on a workstation,
 alone (nothing heavy beside it: it times node starts and deliveries), and
-never in CI or in `check.sh`. It does not gate the tag; it decides what the
+never in CI or in `check.sh`. It gates the tag of a release that changes
+how nodes behave in a cluster (step 7 above), and it decides what the
 release's upgrade guide may say (below):
 
 ```bash
-./scripts/mixed-version.sh            # from the previous release, v0.15.1 by default
-./scripts/mixed-version.sh v0.15.0    # or OLD_VERSION=v0.15.0
+./scripts/mixed-version.sh            # from the previous release, v0.16.0 by default
+./scripts/mixed-version.sh v0.15.1    # or OLD_VERSION=v0.15.1
 ```
 
 The old version must be 0.8.1 or later. It runs in one of two modes, by
@@ -344,7 +355,8 @@ mixed_version --run-ignored only --no-capture`.
 A passing run does not by itself make a rolling upgrade supported. A
 release's upgrading page says whether it can be installed one node at a
 time, from this check's result, and claims a rolling upgrade only once the
-check has passed after the tag. Without that statement the rule stays the
+check has passed for it (before the tag, or after it for a release that
+changes nothing in the cluster). Without that statement the rule stays the
 one in [Upgrading WasmKeep](cluster-upgrades.md#upgrading-wasmkeep): stop every
 node, upgrade them all, start them all. After a release, add its SHA-256
 to `PINNED_SHA256` at the top of the script and make it the default
