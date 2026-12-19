@@ -509,3 +509,86 @@ test('model: a source put back behind its target never keeps the copy the restor
     assert(cases > 4, `${cases} cases`);
     console.log(`#686: ${cases} restores of the source behind its target`);
 });
+/** #786: a target put back by a restore behind a source that has begun its
+ * cleaning, in a split whose first `open` calls are lost. The target is put
+ * back alone to each earlier copy of its bucket where it has not opened the
+ * range. Holding the copy sealed in the source's round, it is opened again
+ * and the change ends, every key reading that copy; any other, the source
+ * deletes no more of its rows and stays `cleaning`. */
+test('model: a source cleaning never deletes the last copy of a target put back before it opened (#786)', () => {
+    const value = (w: World, name: string, key: Uint8Array): string | undefined => {
+        const r = KvStore.row(w.env(name), key);
+        if (!r)
+            return;
+        const rd = new Reader(r.data);
+        rd.u64();
+        rd.u64();
+        return hex(rd.bytes()!);
+    };
+    const keys = Array.from({ length: 16 }, (_, i) => toBytes('k' + i));
+    const upper = keys.filter(k => point(k) >= HALF);
+    type Copy = { step?: string; sealed: bigint; snap: unknown };
+    const history = (): { copies: Copy[]; w: World; round: bigint } => {
+        const w = new World(11, 16);
+        w.config = { ...w.config, giveUpAfterMs: 0n };
+        const source = w.start(split);
+        let opens = 0;
+        w.script = (_f, _to, op) => {
+            if (op === 'open' && opens < 3) {
+                opens++;
+                return 'before';
+            }
+            return 'deliver';
+        };
+        const copies: Copy[] = [];
+        for (let i = 0; i < 400; i++) {
+            if (!w.step())
+                break;
+            if (i % 2 === 0)
+                w.put(keys[i % keys.length], toBytes(`h${i}`));
+            const t = loadChange(w.env('kv/m.1'));
+            copies.push({ step: t?.step, sealed: t?.sealed ?? 0n, snap: w.bucketOf('kv/m.1') });
+            const r = loadChange(w.env(source));
+            if (r?.step === 'cleaning')
+                return { copies, w, round: r.round };
+        }
+        throw new Error('the source never reached its cleaning');
+    };
+    const seen = { opened: 0, kept: 0 };
+    const probe = history();
+    probe.w.close();
+    for (let n = 0; n < probe.copies.length; n++) {
+        if (probe.copies[n].step === 'open')
+            continue;
+        const { copies, w, round } = history();
+        try {
+            const back = copies[n];
+            w.putBack('kv/m.1', back.snap as never);
+            const sealed = back.step === 'incoming' && back.sealed === round;
+            const onSource = upper.map(k => value(w, 'kv/m.0', k));
+            const onTarget = upper.map(k => value(w, 'kv/m.1', k));
+            for (let i = 0; i < 3000; i++) {
+                for (const [name] of w.actors)
+                    wakeIfLost(w.env(name));
+                if (!w.step())
+                    break;
+            }
+            if (sealed) {
+                for (const [name] of w.actors)
+                    assert.equal(loadChange(w.env(name)), undefined, `copy ${n}: ${name} still changing`);
+                upper.forEach((k, i) => assert.equal(value(w, 'kv/m.1', k), onTarget[i], `copy ${n}: key ${i}`));
+                seen.opened++;
+            }
+            else {
+                assert.equal(loadChange(w.env('kv/m.0'))?.step, 'cleaning', `copy ${n}`);
+                assert.deepEqual(upper.map(k => value(w, 'kv/m.0', k)), onSource, `copy ${n}: the source deleted rows`);
+                seen.kept++;
+            }
+        }
+        finally {
+            w.close();
+        }
+    }
+    assert(seen.opened > 0 && seen.kept > 0, JSON.stringify(seen));
+    console.log(`#786: ${JSON.stringify(seen)}`);
+});

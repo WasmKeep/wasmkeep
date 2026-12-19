@@ -267,6 +267,12 @@ export class World {
         }
     }
     step(): boolean {
+        // A kill the code swallowed (one at a `ROLLBACK`, which
+        // `transaction` ignores, under another error) killed the actor all
+        // the same: it comes back from its bucket.
+        for (const [name, a] of this.actors)
+            if (a.dead)
+                this.restart(name);
         const previous = this.faults;
         this.faults = false;
         for (const [name] of this.actors) {

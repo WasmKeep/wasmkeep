@@ -1429,7 +1429,8 @@ fn flushed_frames(seed: u64) -> (Vec<Frame>, Clients) {
 ///   and the source opens it again when `done` answers `not open`. Every
 ///   key then reads what the target's copy held.
 /// - The source `cleaning` or `finishing`, any other target: `check` reports
-///   `lost`, which blocks, and the source keeps the keeper's grant.
+///   `lost`, which blocks, and the source keeps the keeper's grant. A
+///   source `cleaning` deletes no more of its rows, every alarm run.
 #[test]
 fn a_target_put_back_behind_a_committed_source_recovers_or_is_lost() {
     let seed = 61;
@@ -1481,6 +1482,35 @@ fn a_target_put_back_behind_a_committed_source_recovers_or_is_lost() {
             if step != Step::Committed && !sealed {
                 assert_eq!(lost, [format!("lost 0 1 {HALF:x}-max")], "{case}");
                 assert!(!report.clean(), "{case}");
+                // The source deletes no row of the range while its target
+                // has not opened it: what is left is never lost too.
+                let rows_of = |w: &World| {
+                    w.ctx(&source, true)
+                        .query(
+                            "SELECT count(*) FROM wasmkeep_shard_kv WHERE point >= ?1",
+                            &[node::pt(HALF)],
+                        )
+                        .unwrap()[0][0]
+                        .clone()
+                };
+                let before = rows_of(&w);
+                for _ in 0..200 {
+                    let Some((at, name)) = w.next_alarm() else {
+                        break;
+                    };
+                    w.now.set(w.now.get().max(at));
+                    w.fire(&name);
+                }
+                assert_eq!(rows_of(&w), before, "{case}: the source deleted rows");
+                let again = w.report(Some(SHARDS - 1));
+                assert!(
+                    again
+                        .lines
+                        .iter()
+                        .any(|l| l.to_string().starts_with("lost ")),
+                    "{case}: {:?}",
+                    again.lines
+                );
                 *seen.entry(format!("{step:?} lost")).or_default() += 1;
                 continue;
             }
