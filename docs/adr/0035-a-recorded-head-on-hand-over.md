@@ -925,7 +925,8 @@ Follow-ups from the review of the build:
   keep the record. Only `app delete` then `--recreate` removes both the
   record and the history, and generations may start again from 1; no
   floor survives it (the record is gone, and local evidence is dropped
-  on an absent record).
+  on an absent record, or on a record below its generation: see
+  "Hardening (2026-12-18)" below).
 
 - **Case 10 scoped (2026-11-17): liveness, not built.** The structural
   route indeed compares no checksum at the floor, but a local file is used
@@ -954,3 +955,42 @@ Earlier questions:
   without treating an untested bucket as proven consistent.
 - Decide separately whether crash recovery on LIST-lagging stores is a
   supported goal. It requires another acknowledgement/publication protocol.
+
+## Hardening (2026-12-18): a record below the evidence's generation
+
+Local evidence was retired by a remote successor or an absent record; a
+record at a lower generation than the entry's proved nothing. A key's
+generations only rise while its record exists, so such a record was
+written after the record was removed: the app deleted and created again
+between two reads of a process that kept its entry. Carried into that
+acquisition, the entry's floor names another incarnation's history (the
+restore refuses the actor), and its `set-at` is at or above the new
+generation, which the witness's tenure rules assume never happens (ADR
+0046, amendment of 2026-12-18). `LocalHeads::prepare` now retires the
+entry on any record below its generation, whoever it names.
+
+On a node that follows its app (`serve --app`) this was already
+unreachable: no actor is acquired while the app was deleted or created
+again since the node prepared its files (ADR 0028, section 5). A node
+without `--app` serves the implicit app `default/default`, which `app
+delete` and a whole-app restore refuse; its record keys go only if an
+operator removes `state/default/default/` by hand, which the refusal
+says to do with the nodes stopped. Removed while one runs, its entries
+met an absent record (dropped) or, once a new record was written, a
+lower generation: this rule covers the second.
+
+The rule relies on the record's GET being current: strongly consistent
+GETs remain a requirement for ownership (see Decision). A stale read
+that returned a lower generation would drop the entry early. That fails
+open: the acquisition carries less evidence, never another
+incarnation's.
+
+Left open (#800): a recreated record that has reached the entry's
+generation or above is not told apart (a partial close: also retire on a
+record at the entry's generation naming another holder); and a stronger
+design would carry nothing on a lower read but drop the entry only once
+that acquisition's write lands or its hold registers.
+
+Tested in `local_heads::tests`: `a_record_below_the_entrys_generation_retires_it`,
+`a_reserved_entry_is_retired_by_a_record_below_it` and
+`the_new_incarnations_hold_registers_after_the_retire`.
