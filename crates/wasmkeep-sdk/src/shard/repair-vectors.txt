@@ -70,6 +70,11 @@
 # of this op: the target would refuse the copy, so the change is forgotten
 # and, the map not naming the source, its range set aside
 1|0-max:serving;8000000000000000-max:closed/src:9:closed:8000000000000000-max:0|0-max:0|-/8|raise op=9 shard=2;adopt 1 9 forget-aside
+# #686: the map names the source for part of the moving range only: the
+# change is forgotten and its range serves again, never all set aside;
+# the next round sets aside, on each shard, only what the map gives the
+# other
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:4:copying:8000000000000000-max:1;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-c000000000000000:0,c000000000000000-max:1|4:0/3|raise op=4 shard=2;adopt 0 4 forget
 # a fenced source whose target ended that op without serving the range
 # (it dropped a copy cancelled under another history): ended is a
 # watermark, not an activation, so the change is cancelled, never taken on

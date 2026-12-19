@@ -62,16 +62,20 @@ pub(crate) fn init(db: &mut dyn Db) -> Result<(), Error> {
     for t in PATTERN.tables {
         db.exec(t.ddl, &[]).map_err(sql)?;
     }
-    Ok(())
+    super::auto::init(db)
 }
 
-struct Keeper {
-    directory: String,
-    next_shard: u64,
-    next_op: u64,
+pub(crate) struct Keeper {
+    pub(crate) directory: String,
+    pub(crate) next_shard: u64,
+    pub(crate) next_op: u64,
     /// The `seq` of the grant in progress.
-    current: Option<u64>,
-    last_ended: u64,
+    pub(crate) current: Option<u64>,
+    pub(crate) last_ended: u64,
+}
+/// The keeper's counters, for the policy's alarm.
+pub(crate) fn numbers(db: &mut dyn Db) -> Result<Option<Keeper>, Error> {
+    load(db)
 }
 fn load(db: &mut dyn Db) -> Result<Option<Keeper>, Error> {
     let rows = db
@@ -115,11 +119,12 @@ struct Grant {
     state: String,
     change: Option<directory::Change>,
     version: Option<u64>,
+    target: Option<String>,
 }
 fn grant_where(db: &mut dyn Db, filter: &str, key: &[Value]) -> Result<Option<Grant>, Error> {
     let rows = db
         .query(
-            &format!("SELECT seq, caller, args, status, answer, op, state, change, version FROM wasmkeep_shard_grants WHERE {filter}"),
+            &format!("SELECT seq, caller, args, status, answer, op, state, change, version, target FROM wasmkeep_shard_grants WHERE {filter}"),
             key,
         )
         .map_err(sql)?;
@@ -136,6 +141,7 @@ fn grant_where(db: &mut dyn Db, filter: &str, key: &[Value]) -> Result<Option<Gr
         state: text(r.get(6)).ok_or_else(corrupt)?,
         change: blob(r.get(7)).map(|b| decode_change(&b)).transpose()?,
         version: int(r.get(8)),
+        target: text(r.get(9)),
     }))
 }
 fn encode_change(c: &directory::Change) -> Vec<u8> {
@@ -243,8 +249,12 @@ pub(crate) fn serve<E: Env, D: Dir>(
         "status" => status(env),
         "raise" => held(env, &map).and_then(|()| raise(env, body)),
         "abandon" => held(env, &map).and_then(|()| abandon(env, body)),
+        "auto" => super::auto::auto(env, dir, body),
+        "policy" => super::auto::policy(env),
         _ => return None,
     };
+    // A3: a policy `on` never stays without an alarm.
+    let result = result.and_then(|r| super::auto::wake(env).map(|()| r));
     Some(match result {
         Ok(r) => r,
         Err(Error::Forbidden) => reply(403, "forbidden"),
@@ -304,6 +314,7 @@ fn abandon<E: Env>(env: &mut E, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
                     &[i(now), i(g.seq)],
                 )
                 .map_err(sql)?;
+                super::auto::on_end(db, op, false, "abandoned by a repair", now)?;
                 save(db, &k)
             })?;
             flushed(env, reply(200, "ended"))
@@ -468,6 +479,9 @@ fn begin<E: Env, D: Dir>(
     let before = r.rest();
     let ask = Ask::decode(&mut r)?;
     let args = before[..before.len() - r.rest().len()].to_vec();
+    // After the ask: the source's mark of an automatic change (amendment of
+    // 2026-12-18, A1), outside the arguments a repeat must match.
+    let mark = r.u64().filter(|m| *m > 0);
     end(&r);
     if names.shard_number(caller).is_none() {
         return Err(Error::Forbidden);
@@ -544,6 +558,17 @@ fn begin<E: Env, D: Dir>(
         save(db, k)?;
         Ok(seq)
     };
+    // An automatic change the policy no longer stands behind (A3, step 5).
+    if let Some(m) = mark
+        && !super::auto::stands_behind(env, caller, m)?
+    {
+        let answer = b"refused: the policy no longer asks for this change\n".to_vec();
+        transaction(env, false, |db| {
+            record(db, &k, 409, &answer, None, "refused", None)?;
+            super::auto::on_begin(db, caller, mark, None, now)
+        })?;
+        return flushed(env, (409, answer));
+    }
     if let Some(current) = k.current {
         let busy = grant_where(env, "seq = ?1", &[i(current)])?
             .and_then(|g| g.op)
@@ -552,7 +577,8 @@ fn begin<E: Env, D: Dir>(
             });
         let answer = format!("{busy}\n").into_bytes();
         transaction(env, false, |db| {
-            record(db, &k, 409, &answer, None, "refused", None).map(drop)
+            record(db, &k, 409, &answer, None, "refused", None)?;
+            super::auto::on_begin(db, caller, mark, None, now)
         })?;
         return flushed(env, (409, answer));
     }
@@ -560,7 +586,8 @@ fn begin<E: Env, D: Dir>(
     if ask.kind == Kind::Move && held(env, names.map()).is_err() {
         let answer = b"refused: a move is granted only while the map is held\n".to_vec();
         transaction(env, false, |db| {
-            record(db, &k, 409, &answer, None, "refused", None).map(drop)
+            record(db, &k, 409, &answer, None, "refused", None)?;
+            super::auto::on_begin(db, caller, mark, None, now)
         })?;
         return flushed(env, (409, answer));
     }
@@ -573,7 +600,8 @@ fn begin<E: Env, D: Dir>(
         Err(why) => {
             let answer = format!("refused: {why}\n").into_bytes();
             transaction(env, false, |db| {
-                record(db, &k, 409, &answer, None, "refused", None).map(drop)
+                record(db, &k, 409, &answer, None, "refused", None)?;
+                super::auto::on_begin(db, caller, mark, None, now)
             })?;
             return flushed(env, (409, answer));
         }
@@ -600,6 +628,7 @@ fn begin<E: Env, D: Dir>(
             Some((change.as_ref(), &target)),
         )?;
         k.current = Some(seq);
+        super::auto::on_begin(db, caller, mark, Some(op), now)?;
         save(db, &k)
     })?;
     flushed(env, (200, answer))
@@ -659,7 +688,9 @@ fn commit<E: Env, D: Dir>(
         // The map the directory answers must hold the change: a directory
         // put back by a restore can remember this `op` from a change a
         // keeper put back issued before.
-        Ok(map) if !holds(&map, &change) => ("failed", None, reply(409, "failed")),
+        Ok(map) if !holds(&map, &change, g.target.as_deref().unwrap_or_default()) => {
+            ("failed", None, reply(409, "failed"))
+        }
         Ok(map) => ("committed", Some(map.version), version_answer(map.version)),
         Err(directory::Error::Conflict(_)) => ("failed", None, reply(409, "failed")),
         Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
@@ -675,20 +706,95 @@ fn commit<E: Env, D: Dir>(
     .map_err(sql)?;
     flushed(env, answer)
 }
-/// Whether `map` holds `change`: a split's new entry, a merge's entry gone.
-fn holds(map: &Map, change: &directory::Change) -> bool {
+/// Whether `map` holds `change`: a split's new entry; a merge's entry gone
+/// and its range given to the change's `target` (#686: a map without the
+/// entry, whose range some other change gave elsewhere, does not hold it).
+fn holds(map: &Map, change: &directory::Change, target: &str) -> bool {
     match change {
         directory::Change::Split { at, target, .. } => map
             .entries
             .iter()
             .any(|e| e.lo == *at && e.target == *target),
-        directory::Change::Merge { lo, .. } => !map.entries.iter().any(|e| e.lo == *lo),
+        directory::Change::Merge { lo, .. } => {
+            !map.entries.iter().any(|e| e.lo == *lo)
+                && map.lookup(*lo).is_some_and(|e| e.target == target)
+        }
+    }
+}
+
+#[cfg(test)]
+mod holds_tests {
+    use super::*;
+
+    fn entry(lo: u64, hi: Option<u64>, target: &str) -> directory::Entry {
+        directory::Entry {
+            lo,
+            hi,
+            target: target.into(),
+            version: 1,
+            meta: Vec::new(),
+        }
+    }
+    fn map(entries: Vec<directory::Entry>) -> Map {
+        Map {
+            version: 3,
+            entries,
+        }
+    }
+
+    /// #686: a merge's map must give the merged range to the change's
+    /// target, not only have lost the right entry's `lo`.
+    #[test]
+    fn a_merge_holds_only_when_the_target_has_the_range() {
+        let merge = directory::Change::Merge {
+            lo: 100,
+            keep: directory::Keep::Left,
+            expect: 2,
+            op: "7".into(),
+        };
+        let merged = map(vec![entry(0, None, "kv/m.0")]);
+        assert!(holds(&merged, &merge, "kv/m.0"));
+        // The entry at 100 is gone, but the range went to another shard:
+        // a map some other change made, not this one.
+        let other = map(vec![
+            entry(0, Some(50), "kv/m.0"),
+            entry(50, None, "kv/m.4"),
+        ]);
+        assert!(!holds(&other, &merge, "kv/m.0"));
+        assert!(!holds(&merged, &merge, "kv/m.2"));
+    }
+
+    #[test]
+    fn a_split_holds_its_new_entry() {
+        let split = directory::Change::Split {
+            lo: 0,
+            at: 100,
+            target: "kv/m.1".into(),
+            meta: Vec::new(),
+            expect: 1,
+            op: "3".into(),
+        };
+        let m = map(vec![
+            entry(0, Some(100), "kv/m.0"),
+            entry(100, None, "kv/m.1"),
+        ]);
+        assert!(holds(&m, &split, "kv/m.1"));
+        let m = map(vec![entry(0, None, "kv/m.0")]);
+        assert!(!holds(&m, &split, "kv/m.1"));
     }
 }
 /// Releases the grant once committed, failed, or cancelled before any
 /// commit. Any other `op` the keeper issued has ended already: `ok`.
 fn end_grant<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
     let op = op_body(body)?;
+    // After the op: an automatic change's outcome, for the stop's line.
+    let outcome = {
+        let mut r = Reader::new(body);
+        let _ = r.u64();
+        r.bytes()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .unwrap_or_default()
+    };
     let Some(mut k) = load(env)? else {
         return Ok(reply(409, "stale: no such change"));
     };
@@ -701,6 +807,7 @@ fn end_grant<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec
             if g.caller != caller {
                 return Ok(reply(409, "stale: not the change's source"));
             }
+            let committed = g.state == "committed";
             let now = env.now_ms();
             k.current = None;
             k.last_ended = k.last_ended.max(op);
@@ -710,6 +817,7 @@ fn end_grant<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec
                     &[i(now), i(g.seq)],
                 )
                 .map_err(sql)?;
+                super::auto::on_end(db, op, committed, &outcome, now)?;
                 save(db, &k)
             })?;
             flushed(env, reply(200, "ended"))
@@ -798,6 +906,10 @@ impl KeeperStatus {
     }
 }
 fn status<E: Env>(env: &mut E) -> Result<(u16, Vec<u8>), Error> {
+    Ok((200, status_of(env)?.encode()))
+}
+/// The keeper's status, as `status` answers it.
+pub(crate) fn status_of(env: &mut dyn Db) -> Result<KeeperStatus, Error> {
     let k = load(env)?;
     let rows = env
         .query(
@@ -824,10 +936,9 @@ fn status<E: Env>(env: &mut E) -> Result<(u16, Vec<u8>), Error> {
         }
         changes.push(g);
     }
-    let status = KeeperStatus {
+    Ok(KeeperStatus {
         current,
         last_ended: k.map_or(0, |k| k.last_ended),
         changes,
-    };
-    Ok((200, status.encode()))
+    })
 }

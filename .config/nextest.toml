@@ -46,6 +46,15 @@ test-group = 'big-room'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
 [[profile.default.overrides]]
+# The strict snapshot across SQLite's lock page needs a database past
+# 1 GiB: a sparse file, read, checksummed and encoded twice (the single
+# read and the old two reads it is checked against). About 25 s in a debug
+# build on an idle workstation; allowed five minutes on a loaded machine
+# or a small runner, and still ended if it hangs.
+filter = 'package(wasmkeep-storage) & test(=wal::snapshot_tests::a_snapshot_across_the_lock_page_matches_the_two_read_snapshot)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.default.overrides]]
 # The soak (bench/soak.sh) runs for its configured time, 30 minutes to 12
 # hours, and failover waits production lease timings: reported when slow,
 # never ended for it.

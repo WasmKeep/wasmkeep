@@ -85,8 +85,8 @@ let page = kv.list("user:", None, 100)?;    // keys with that prefix, in byte or
 From 0.12.0, a store can also spread its keys over a **map** of shards
 instead of a fixed count, and an operator or the app can split and merge
 the map's ranges while it serves
-([ADR 0049](adr/0049-sharding-on-the-directory.md)). Nothing reshards by
-itself. The map is published in a directory actor; each shard serves a
+([ADR 0049](adr/0049-sharding-on-the-directory.md)). From 0.17 a map
+can also reshard itself by size, once given a policy (below). The map is published in a directory actor; each shard serves a
 key only from a range its own database says it serves, and refuses
 otherwise, so a key is served by at most one shard at any time. A worked
 app, with an HTTP API and operator calls: [`examples/sharded-kv`](../examples/sharded-kv).
@@ -166,6 +166,23 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   A refusal may name the shard a range went to, and the 0.16 client then
   tries that shard first; a 0.16 shard names it only at the end of a
   change.
+- **By size, by itself** (0.17, off by default):
+  `admin.auto(Policy::default())?` has the keeper read every shard's size
+  every 5 minutes, split a shard above 64 MiB and merge two neighbours
+  under 16 MiB together for 6 readings, one change at a time, 10 minutes
+  apart at least, up to 64 shards. It stops rather than insist (a held
+  map, a `check` line, a single key above `split_above`, a change not
+  committed); `admin.summary().auto` says why, and only `auto` starts it
+  again. `admin.auto_off()` turns it off; a change it started finishes.
+  The keeper must be built with the Rust SDK of 0.17 or later. After an
+  upgrade or a rollback of the keeper's class, call `admin.summary()`:
+  the keeper's next event wakes a policy left on, and the summary shows
+  whether it runs.
+  **With a policy on, hold the map before any restore**, `actor restore`
+  of one shard included: a change may be in flight that nobody started
+  ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+- **An `aside` range** left by a `repair` is reopened or dropped with
+  `admin.clear_aside(highest, shard, lo, how)` while the map is held.
 - **After restoring an app with a sharded store, hold the map and run `check`**
   ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 

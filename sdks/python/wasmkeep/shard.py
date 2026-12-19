@@ -884,13 +884,116 @@ class Status:
     shards: List[ShardSize]
 
 
+# ------------------------------------------------------------- the policy
+# A map that reshards itself, by size (ADR 0049, amendment of 2026-12-18).
+# The keeper that runs the policy is the Rust SDK's; these are the
+# operator's calls on it.
+
+MIN_INTERVAL_MS = 60_000
+MAX_INTERVAL_MS = 3_600_000
+MIN_SPLIT_ABOVE = 1 << 20
+
+
+@dataclass
+class Policy:
+    """When the keeper splits or merges a shard. `min_shards` and
+    `max_numbers` 0 ask for the keeper's defaults: the map's entry count, and
+    four times `max_shards`."""
+
+    interval_ms: int = 300_000
+    split_above: int = 64 << 20
+    merge_below: int = 16 << 20
+    merge_after: int = 6
+    gap_ms: int = 600_000
+    max_shards: int = 64
+    min_shards: int = 0
+    reopen_limit: int = 3
+    max_numbers: int = 0
+
+    def _fields(self) -> List[int]:
+        return [self.interval_ms, self.split_above, self.merge_below, self.merge_after, self.gap_ms,
+                self.max_shards, self.min_shards, self.reopen_limit, self.max_numbers]
+
+    def shape(self) -> Optional[str]:
+        """Why the policy could flap or is out of shape, or None: none flaps
+        when `merge_below` is at most half of `split_above`."""
+        if self.split_above == 0 or self.merge_below > self.split_above // 2:
+            return "merge_below must be at most half of split_above"
+        if self.merge_after == 0 or self.reopen_limit == 0 or self.interval_ms == 0:
+            return "merge_after, reopen_limit and interval must be above 0"
+        if self.gap_ms < self.interval_ms:
+            return "gap must be at least one interval"
+        if self.max_shards == 0 or self.max_shards > 64:
+            return "max_shards must be 1 to 64"
+        if self.min_shards > self.max_shards:
+            return "min_shards must be at most max_shards"
+        if self.max_numbers != 0 and self.max_numbers < self.max_shards:
+            return "max_numbers must be at least max_shards"
+        return None
+
+    def check(self) -> Optional[str]:
+        """`shape` and the floors `Admin.auto` asks for."""
+        why = self.shape()
+        if why:
+            return why
+        if not MIN_INTERVAL_MS <= self.interval_ms <= MAX_INTERVAL_MS:
+            return "interval must be 1 min to 1 h"
+        if self.split_above < MIN_SPLIT_ABOVE:
+            return "split_above must be at least 1 MiB"
+        return None
+
+
+def encode_auto(policy: Optional[Policy]) -> bytes:
+    """`auto`'s request: a policy, or off (None)."""
+    w = Writer()
+    if policy is None:
+        return w.u64(0).finish()
+    w.u64(1)
+    for f in policy._fields():
+        check_u64(f)
+        w.u64(f)
+    return w.finish()
+
+
+@dataclass
+class AutoStatus:
+    """The keeper's policy: `state` "off", "on" or "stopped" (with the
+    `reason`, the check `line` that stopped it, and when), the policy, when
+    the last reading ran (0: never) and what it found."""
+
+    state: str = "off"
+    reason: str = ""
+    line: str = ""
+    stopped_at: int = 0
+    policy: Optional[Policy] = None
+    last_at: int = 0
+    found: str = ""
+
+
+def decode_auto_status(body: bytes) -> AutoStatus:
+    r = _R(body)
+    state = r.num()
+    reason, line, at = r.text(), r.text(), r.num()
+    if state not in (0, 1, 2):
+        raise _invalid()
+    has = r.num()
+    if has not in (0, 1):
+        raise _invalid()
+    policy = Policy(*[r.num() for _ in range(9)]) if has == 1 else None
+    return AutoStatus(("off", "on", "stopped")[state], reason, line, at, policy, r.num(), r.text())
+
+
+
 @dataclass
 class Summary:
     """What the keeper and the directory hold: the change in progress, the
-    last 64 changes, and the published map."""
+    last 64 changes, the published map, and the keeper's policy (off, on with
+    what its last reading found, or stopped with the reason; a keeper before
+    0.17 reads as off)."""
 
     keeper: KeeperStatus
     map: directory.Map
+    auto: AutoStatus = field(default_factory=AutoStatus)
 
 
 @dataclass
@@ -940,7 +1043,62 @@ class Admin:
         commit they can each be on either side of it. `source` adds the
         source's view, `status` that and every shard's size."""
         self.names.validate()
-        return Summary(self._keeper_status(), self.entries())
+        keeper, m = self._keeper_status(), self.entries()
+        return Summary(keeper, m, self._send_auto("policy", b""))
+
+    def policy(self) -> AutoStatus:
+        """The keeper's policy alone: one call, to the keeper. A keeper
+        before 0.17 has no `policy` route and is read as off."""
+        self.names.validate()
+        return self._send_auto("policy", b"")
+
+    def auto(self, policy: Policy) -> AutoStatus:
+        """Gives the map a policy: its keeper then reads every shard's size
+        at each interval and splits a shard above `split_above`, or merges two
+        small neighbours, one change at a time, as an operator would. It
+        stops, and `summary` says why, rather than insist; only this call
+        starts it again. "invalid" out of its bounds; "refused" when a shard
+        reports no size or the keeper has no policy (a class on an SDK
+        without one)."""
+        self.names.validate()
+        why = policy.check()
+        if why:
+            raise ShardError("invalid", why)
+        m = self.entries()
+        if m.entries:
+            first = m.entries[0].target
+            if self._inspect(first).size() is None:
+                raise ShardError("refused", f"{first} reports no size: a map whose store counts no bytes cannot have a policy")
+            # And names where to cut: a shard before 0.17 has no `middle`.
+            e = m.entries[0]
+            w = Writer().u64(e.lo)
+            w = w.u64(0).u64(0) if e.hi is None else w.u64(1).u64(e.hi)
+            try:
+                status, _ = call(first, "POST", PREFIX + "middle", {}, w.finish())
+            except CallFailed as err:
+                raise ShardError("call", str(err)) from None
+            if status in (404, 501):
+                raise ShardError("refused", f"{first} names no middle: its class runs an SDK before 0.17, or its store cannot split")
+        return self._send_auto("auto", encode_auto(policy))
+
+    def auto_off(self) -> AutoStatus:
+        """Turns the policy off. A change it started finishes, unless
+        cancelled."""
+        self.names.validate()
+        return self._send_auto("auto", encode_auto(None))
+
+    def _send_auto(self, op: str, body: bytes) -> AutoStatus:
+        try:
+            status, reply = call(self.names.keeper(), "POST", PREFIX + op, {}, body)
+        except CallFailed as e:
+            raise ShardError("call", str(e)) from None
+        if status == 404:
+            if op == "policy":
+                return AutoStatus()
+            raise ShardError("refused", "the keeper has no policy: its class runs an SDK without one")
+        if status != 200:
+            raise answer_error(status, reply)
+        return decode_auto_status(reply)
 
     def source(self) -> SourceSummary:
         """`summary` and the source's view of the change in progress: one
@@ -1282,7 +1440,10 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
         # opened this op only while it serves the range.
         opened = (tc is not None and tc.step == "open") or (ended and serves)
         named = all_named(s, c.peer)
-        forget = "forget" if all_named(s, names.shard(n)) else "forget-aside"
+        # Set aside only when the map names this shard for none of the range
+        # (#686); a range it names in part serves again.
+        named_here = any(e.target == names.shard(n) for e in m.entries if _overlaps((e.lo, e.hi), s))
+        forget = "forget" if named_here else "forget-aside"
         how = None
         if c.step in ("committed", "cleaning", "finishing"):
             how = "commit" if ungranted or not named else None

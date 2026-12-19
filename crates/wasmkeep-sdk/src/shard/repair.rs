@@ -271,7 +271,16 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         // target opened this op only while it serves the range.
         let opened = tc.is_some_and(|tc| tc.step == "open") || (ended && serves);
         let named = all_named((c.lo, c.hi), &c.peer);
-        let forget = if all_named((c.lo, c.hi), &names.shard(n)) {
+        // Set aside only when the map names this shard for none of the
+        // range (#686): a range it names in part serves again, and the
+        // next round sets aside, on each shard, only what the map gives
+        // the other.
+        let me = names.shard(n);
+        let named_here = map
+            .entries
+            .iter()
+            .any(|e| overlaps((e.lo, e.hi), (c.lo, c.hi)) && e.target == me);
+        let forget = if named_here {
             Adopt::Forget
         } else {
             Adopt::ForgetAside

@@ -32,13 +32,14 @@ interface Grant {
     state: string;
     change?: Change;
     version?: bigint;
+    target?: string;
 }
 function grantWhere(db: Db, filter: string, params: Value[]): Grant | undefined {
-    const r = db.query(`SELECT seq, caller, args, status, answer, op, state, change, version FROM wasmkeep_shard_grants WHERE ${filter}`, params)[0];
+    const r = db.query(`SELECT seq, caller, args, status, answer, op, state, change, version, target FROM wasmkeep_shard_grants WHERE ${filter}`, params)[0];
     if (!r)
         return;
     const b = blob(r[7]);
-    return { seq: int(r[0]) ?? corrupt(), caller: str(r[1]) ?? corrupt(), args: blob(r[2]) ?? corrupt(), status: Number(int(r[3]) ?? corrupt()), answer: blob(r[4]) ?? corrupt(), op: int(r[5]), state: str(r[6]) ?? corrupt(), change: b && decodeChange(b), version: int(r[8]) };
+    return { seq: int(r[0]) ?? corrupt(), caller: str(r[1]) ?? corrupt(), args: blob(r[2]) ?? corrupt(), status: Number(int(r[3]) ?? corrupt()), answer: blob(r[4]) ?? corrupt(), op: int(r[5]), state: str(r[6]) ?? corrupt(), change: b && decodeChange(b), version: int(r[8]), target: str(r[9]) };
 }
 function encodeChange(c: Change): Uint8Array {
     return new Writer().u64(c.kind === 'split' ? 0 : 1).u64(c.lo).u64(c.kind === 'split' ? c.at : c.keep === 'right' ? 1 : 0)
@@ -115,9 +116,13 @@ function abandon(env: Env, body: Uint8Array): Reply {
     }
     return op > 0n && op < k.nextOp ? flushed(env, textReply(200, 'ended')) : textReply(409, 'stale: the keeper never issued that op');
 }
-/** Whether `map` holds `change`: a split's new entry, a merge's entry gone. */
-function holds(map: Map, c: Change): boolean {
-    return c.kind === 'split' ? map.entries.some(e => e.lo === c.at && e.target === c.target) : !map.entries.some(e => e.lo === c.lo);
+/** Whether `map` holds `change`: a split's new entry; a merge's entry gone
+ * and its range given to the change's `target` (#686). */
+export function holds(map: Map, c: Change, target: string): boolean {
+    if (c.kind === 'split')
+        return map.entries.some(e => e.lo === c.at && e.target === c.target);
+    const at = map.entries.find(e => e.lo <= c.lo && (e.hi === undefined || c.lo < e.hi));
+    return !map.entries.some(e => e.lo === c.lo) && at?.target === target;
 }
 /** The caller gives the source entry to its neighbour on keep's side. A
  * repair's move changes no entry: the range lies in one entry, which names
@@ -245,7 +250,7 @@ function commit(env: Env, dir: Dir, caller: string, body: Uint8Array): Reply {
         // The map the directory answers must hold the change: a directory put
         // back by a restore can remember this `op` from a change a keeper put
         // back issued before.
-        if (holds(m, change)) {
+        if (holds(m, change, g.target ?? '')) {
             state = 'committed';
             version = m.version;
             answer = { status: 200, body: u64s(version) };

@@ -25,6 +25,26 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
+- **A map can reshard itself, by size** (ADR 0049, amendment of
+  2026-12-18). `Admin::auto(policy)` gives a map a policy: at each
+  interval its keeper reads every shard's size and splits a shard above
+  `split_above` (64 MiB by default), or merges two neighbours that stayed
+  under `merge_below` together for `merge_after` readings, one change at
+  a time and never within `gap` of the last. An automatic change is an
+  ordinary one, which the keeper asks of itself. Off by default. The
+  policy stops rather than insist (a held map, an unclean `check`, a
+  single key larger than `split_above`, a change not committed, too many
+  shard numbers), and `Admin::summary()` says why in its new `auto`
+  field; only `auto` starts it again, and `auto_off()` turns it off. The
+  keeper's rows are a new pattern, `shard.auto` version 1, created at
+  the next `init`; the keeper's and shards' tables are unchanged, and an
+  SDK of 0.16 ignores the new ones. TypeScript, Go and Python have the
+  `Admin` calls and the summary's field; the policy runs on a Rust
+  keeper only.
+- **An `aside` range can be cleared** (#686). For a held map,
+  `Admin::clear_aside` reopens a range a repair set aside on the shard the
+  map names for it, or drops its rows once `check` shows another shard
+  serving all of it, given the row count `check` reported.
 - **`wasmkeep_connect_rollback_seconds{binding}`** (#631): how long each
   rollback of a PostgreSQL transaction across calls took, until its
   connection was given back or closed.
@@ -41,7 +61,6 @@ The text under a version's heading is its GitHub release text
   settings, instead of keeping the handshake's id, which carries only the
   low 32 bits: past 2^32 (MySQL 8 issues such ids) the kill of a timed-out
   statement named another session, or none.
-
 - **An early read of a peer's heartbeat that never ends no longer holds
   up the other apps of its process** (ADR 0020, amendment of
   2026-12-18). If such a read was cancelled or panicked, the read stayed
@@ -50,6 +69,17 @@ The text under a version's heading is its GitHub release text
   the next runtime due reads the peer itself. A runtime still waiting for
   another's early read when its period ends also plans that read again
   in its next period.
+- **`repair` sets a range aside only when the map names the source for
+  none of it** (#686): a range it names in part serves again instead.
+  Rust, TypeScript, Go and Python planners, with a shared vector.
+- **A merge's keeper checks the target too** (#686): a change is held by
+  the map only when the range's neighbour is the target it was granted
+  for.
+- **A mapped KV shard's size reads only the lengths**: `size` and
+  `middle` (Rust) and `size` (TypeScript) scan the table instead of a
+  lookup per row through the `(point, key)` index, which read every value's
+  overflow pages. Same answers; a query-plan test checks the shape on the
+  host's SQLite and node's.
 
 ## 0.16.1 (2026-12-19)
 
@@ -108,6 +138,17 @@ The text under a version's heading is its GitHub release text
 
 ### Changed
 
+- **A strict snapshot reads the database once** (#727). It used to read
+  the whole file twice, once to check it against the capture's checksums
+  and once to copy it, holding a second copy of the database in memory
+  while it did. It now reads it once, page by page, checks each page
+  against the checksum the capture recorded for it, and ships the pages
+  it checked: peak memory is the database's size instead of twice that,
+  and nothing read after the check can reach the snapshot. Every check of
+  the old one is kept: a length that is not a whole number of pages is
+  torn, and a page count or a page that differs from the capture loses
+  the capture, as before. No format changes; snapshots are byte for byte
+  the same.
 - **An alarm moved a little later keeps its index entry** (ADR 0009,
   amendment of 2026-12-18). An event that moves the alarm later by less
   than the sweep period, or the overdue age if that is shorter (10 s at

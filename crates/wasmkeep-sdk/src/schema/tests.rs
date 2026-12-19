@@ -14,6 +14,7 @@ fn patterns() -> Vec<&'static Pattern> {
         &crate::broadcast::SCALE_PATTERN,
         &crate::shard::node::PATTERN,
         &crate::shard::KEEPER_PATTERN,
+        &crate::shard::AUTO_PATTERN,
         &crate::kv::MAPPED_PATTERN,
         &crate::workflow::PATTERN,
     ]

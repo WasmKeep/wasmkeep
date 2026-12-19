@@ -13,6 +13,7 @@ import { initWith, admitIn, rangesIn, servingIn, type Value, type Env, type Dir,
 import { drive, serveWith } from './shard-change';
 import { serveKeeperWith } from './shard-keeper';
 export * from './shard-state';
+export { defaultPolicy, policyCheck, policyShape, decide, nextCounts, middleOf, decisionText, type Policy, type AutoStatus, type AutoState, type Sized, type PairCount, type Decision } from './shard-auto';
 export { Admin, boundaryStep, type Status, type Summary, type SourceSummary, type ShardSize, type Report, type BoundaryStep } from './shard-client';
 export { analyze, blocks, lineText, reportClean, encodeShardView, decodeShardView, shardViewSize, type Line, type ShardView, type RangeView, type ChangeView } from './shard-restore';
 export { HOLD_VAR, HOLD_RECHECK_MS, holdNames, heldIn, heldAnswer } from './shard-node';
