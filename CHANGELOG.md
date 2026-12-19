@@ -145,9 +145,13 @@ from: they ship in the next release, not in 0.16.1.
   source's round after the fields of 0.16, a target refuses a page or an
   `open` of an older round, and a source empties a target whose copy is
   past the last page it sent or past its round, then copies again. A
-  source records that page in its change row before the page leaves.
-  Rust and TypeScript. A target of 0.15 refuses the new pages; upgrade
-  every shard before resharding.
+  source records each attempt at a page (its seq and id) in its change
+  row before the page leaves, so a target holding another attempt at the
+  same page is emptied too. `reset` carries the new round, and a late
+  `reset` of a round the target already holds empties nothing. Rust and
+  TypeScript. A target of 0.15 refuses the new `page`, `progress` (the
+  round after its field) and `reset`; upgrade every shard before
+  resharding.
 - **`check` reports a range lost when a restore puts its target back
   behind a committed source** (#786): its source has cleaned the rows and
   no shard serves it. The new line `lost SOURCE OP RANGE` blocks, in the
@@ -158,6 +162,9 @@ from: they ship in the next release, not in 0.16.1.
   once its target no longer serves the range (Rust and TypeScript). A
   target put back to a point where it served the range itself, before
   the change, is the line `stale SOURCE OP RANGE`, which blocks too.
+  Each line names the newest change past its commit over the range, and
+  `repair` refuses while either is reported (its rules would finish the
+  change and hide the range).
 - **`repair` sets a range aside only when the map names the source for
   none of it** (#686): a range it names in part serves again instead.
   Rust, TypeScript, Go and Python planners, with a shared vector.
