@@ -7495,6 +7495,46 @@ async fn an_older_lease_body_read_later_misleads_no_kept_request() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_slow_round_past_the_read_cap_is_not_stalled() {
+    let store = Arc::new(SlowNodeReads::default());
+    let a = quiet_tls_node(&store, 3_000);
+    let t = &a.transport;
+    store
+        .delay_ms
+        .store(90, std::sync::atomic::Ordering::SeqCst);
+    for i in 0..=super::process::HEARTBEAT_READ_CONCURRENCY {
+        t.rounds.join(&format!("n{i}"), 100, Arc::downgrade(&a));
+    }
+    let landed = t.rounds_landed();
+    t.round_joined.notify_one();
+    // Past the 125 ms stall bound, only the second batch is still in flight.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        store
+            .node_gets_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(!landed.has_changed().unwrap());
+    assert!(!t.rounds.rounds_stalled(t.rounds_quiet_ms(), 100));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_round_without_a_landing_still_stalls() {
+    let store = Arc::new(SlowNodeReads::default());
+    let a = quiet_tls_node(&store, 3_000);
+    let t = &a.transport;
+    store
+        .delay_ms
+        .store(500, std::sync::atomic::Ordering::SeqCst);
+    t.rounds.join("n", 100, Arc::downgrade(&a));
+    t.round_joined.notify_one();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(t.rounds_quiet_ms().is_some());
+    assert!(t.rounds.rounds_stalled(t.rounds_quiet_ms(), 100));
+}
+
 /// The heartbeat reads of a round go out at once, but at most
 /// `HEARTBEAT_READ_CONCURRENCY` at a time: a prefix with many nodes does
 /// not open a connection per node in one burst. Every node is still read,

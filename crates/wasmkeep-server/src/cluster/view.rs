@@ -159,7 +159,7 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
             ok
         } else if c.transport.rounds.rounds_stalled(
             {
-                // Quiet since the last round, or since this runtime joined.
+                // Quiet since the last progress, or since this runtime joined.
                 let joined_ms = u64::try_from(joined_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                 Some(
                     c.transport
@@ -169,10 +169,10 @@ pub(super) async fn heartbeat_loop(cluster: std::sync::Weak<Cluster>, every: Dur
             },
             every_ms,
         ) {
-            // No round issued or landed for more than a period: the task
+            // No progress for more than a period: the task
             // of the rounds ended (a panic in it) or is stuck. This
             // runtime reads every node itself, as it did alone, each
-            // period until a round lands again.
+            // period until the rounds make progress again.
             if !alone {
                 tracing::warn!(
                     node = %c.node_id,
@@ -390,7 +390,9 @@ pub(super) async fn round_loop(transport: std::sync::Weak<super::process::Transp
         let Some(attempt) = runtimes.iter().map(|c| c.heartbeat_read_attempt).min() else {
             continue;
         };
-        let (failed, slowest) = runtimes[0].read_and_apply(&round.ids, attempt).await;
+        let (failed, slowest) = runtimes[0]
+            .read_and_apply(&round.ids, attempt, || t.round_progress())
+            .await;
         crate::metrics::METRICS
             .listing_seconds
             .observe(issued.elapsed());
@@ -1358,7 +1360,9 @@ impl Cluster {
 
     /// [`Self::read_heartbeats`]: the ids whose read failed or timed out.
     async fn read_planning(&self, ids: &[String]) -> Vec<String> {
-        let (failed, slowest) = self.read_and_apply(ids, self.heartbeat_read_attempt).await;
+        let (failed, slowest) = self
+            .read_and_apply(ids, self.heartbeat_read_attempt, || {})
+            .await;
         // The reads went out at once: the round took its slowest one (a
         // timed-out read at the attempt). This runtime's only: it plans
         // the lead of its own early reads, and the process's rounds set
@@ -1374,7 +1378,7 @@ impl Cluster {
     /// on an unknown certificate): they do not plan the early reads, since
     /// anyone reaching the cluster port can cause one.
     pub(super) async fn read_joined(&self, ids: &[String]) -> bool {
-        self.read_and_apply(ids, self.heartbeat_read_attempt)
+        self.read_and_apply(ids, self.heartbeat_read_attempt, || {})
             .await
             .0
             .is_empty()
@@ -1387,6 +1391,7 @@ impl Cluster {
         &self,
         ids: &[String],
         attempt: Duration,
+        on_batch: impl Fn(),
     ) -> (Vec<String>, Duration) {
         use futures_util::StreamExt as _;
         let mut landed = self
@@ -1395,6 +1400,7 @@ impl Cluster {
             .ready_chunks(super::process::HEARTBEAT_READ_CONCURRENCY);
         let (mut failed, mut failed_ids, mut slowest) = (Vec::new(), Vec::new(), Duration::ZERO);
         while let Some(batch) = landed.next().await {
+            on_batch();
             let Some(issued) = batch.iter().map(|l| l.sent).min() else {
                 continue;
             };
