@@ -34,7 +34,7 @@ impl ActorService {
     ) -> Response<HyperOutgoingBody> {
         // A node's signature, if this is one: only the front's hand-off is
         // relayed signed. Anything else (a client's forged mark or caller,
-        // a bad signature) is an outside upgrade.
+        // a bad signature) is an outside upgrade unless it carries a hop marker.
         // Judged once, by the router (`Cluster::signed_hop`); a hop it
         // refused stays refused.
         let signed = match self.inner.cluster.as_ref().map(|c| c.signed_hop(&req)) {
@@ -48,10 +48,7 @@ impl ActorService {
         // A hop marker on anything but a verified node call is refused, as
         // in `handle` (#484, item 2).
         if signed.is_none() && crate::cluster::carries_hop_marker(req.headers()) {
-            return match &self.inner.cluster {
-                Some(cluster) => cluster.refuse_unverified_marker(&req),
-                None => crate::cluster::hop_refusal(req.headers()),
-            };
+            return self.refuse_unverified_marker(&req);
         }
         // A relayed upgrade from a node of another app (or of an older
         // version) is refused first (ADR 0022); the header never reaches

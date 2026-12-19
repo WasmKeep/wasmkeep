@@ -12,6 +12,13 @@ check passed.
 errors. Upgrade the nodes one at a time. Automatic resharding and moves
 by load are both off by default.
 
+If you use `serve --node-file`, remove `--otlp-endpoint`, `--trace-sample`
+and `--trace-trust-incoming` from the startup command before upgrading.
+For each flag you used, keep the existing value under `[process]` in
+[the node file](../reference/node-file.md#fields) or copy the flag's value
+there if the key is absent. This preserves the settings 0.16 used.
+With both sources present, 0.17 refuses to start.
+
 **After upgrading the last node**, use the 0.17 CLI to check each app's
 upgrade floor (the oldest version allowed to serve it). Preview the
 change before raising the floor.

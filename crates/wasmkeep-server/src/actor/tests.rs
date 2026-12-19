@@ -260,3 +260,76 @@ fn a_panicked_event_is_not_taken_as_not_run() {
         source: "no state".into(),
     }));
 }
+
+fn empty_node(dir: &std::path::Path) -> ActorService {
+    let mut config = ActorConfig::new(dir);
+    config.cluster = Some(ClusterConfig::new(
+        "a",
+        "http://a",
+        Arc::new(object_store::memory::InMemory::new()),
+    ));
+    ActorService::new(crate::test_runtime(), config, vec![]).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiry_timer_sweeps_cooldowns_even_without_expiring_classes() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = empty_node(dir.path());
+    let cluster = service.inner.cluster.as_ref().unwrap();
+    cluster.pending.refused("old");
+    assert!(cluster.pending.was_refused("old"));
+    tokio::task::yield_now().await;
+    tokio::time::advance(
+        crate::cluster::COOLDOWN_KEPT + cluster.expiry_every + Duration::from_secs(3),
+    )
+    .await;
+    tokio::task::yield_now().await;
+    assert!(!cluster.pending.was_refused("old"));
+}
+
+#[tokio::test]
+async fn marked_bad_signature_warns_once_even_when_routing_stops_early() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // A fresh node per case so the per-cause log limit never masks a warning.
+    for (path, length, upgrade, status) in [
+        ("/actor/c/x/", crate::http::MAX_BODY_BYTES + 1, "", 413),
+        ("/actor/c", 0, "", 400),
+        ("/actor/c/x/", 0, "", 503),
+        ("/actor/c/x/", 0, "Upgrade: websocket\r\n", 503),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let service = empty_node(dir.path());
+        service.inner.cluster.as_ref().unwrap().load_secret().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(crate::http::serve(
+            listener,
+            service,
+            std::future::pending(),
+        ));
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\nContent-Length: {length}\r\n{upgrade}x-wasmkeep-internal: bad\r\nx-wasmkeep-take: 1\r\n\r\n"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        server.abort();
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        assert!(logged.contains("marker under a bad"), "{status}: {logged}");
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+    }
+}

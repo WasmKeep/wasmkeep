@@ -59,7 +59,7 @@ pub(super) struct ServeArgs {
         "app", "actors", "component", "node_id", "advertise", "listen", "cluster_listen",
         "cluster_advertise", "metrics_listen", "metrics_hosts", "max_sockets_per_node", "max_sockets_per_app",
         "max_queued_bytes_per_node", "max_queued_bytes_per_client", "max_channels_per_socket", "max_channel_bytes_per_socket",
-        "sqlite_heap_bytes",
+        "sqlite_heap_bytes", "otlp_endpoint", "trace_sample", "trace_trust_incoming",
         "data_dir", "secrets_keys", "no_secrets", "env", "front_env", "connection", "access",
         "allow_connection", "allow_outbound", "allow_outbound_port", "outbound_ca", "max_front_requests",
         "front_cpu_budget_ms", "no_alarms", "blob_link_base", "max_app_blob_bytes",

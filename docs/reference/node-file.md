@@ -91,11 +91,10 @@ Relative paths are read from the file's directory.
 | `trace-sample` | The fraction (0 to 1) of what starts a trace on a node that is traced, as `--trace-sample`. Default `0.01`. New in 0.10.0. |
 | `trace-trust-incoming` | `true` honours both values of an incoming `traceparent`'s sampled flag, as `--trace-trust-incoming`. Default `false`. New in 0.10.0. |
 
-`serve` accepts the three trace flags beside `--node-file`. When the
-flag and the file both give one, **the file's value wins**, with no
-warning: `--trace-trust-incoming` with
-`trace-trust-incoming = false` in the file runs with it off. A flag
-takes effect only when the file does not name its key.
+With `serve --node-file`, set tracing under `[process]`. Since 0.17.0,
+`serve` rejects `--otlp-endpoint`, `--trace-sample` and
+`--trace-trust-incoming` alongside `--node-file`, even if the file omits
+the corresponding key. Earlier versions silently preferred the file.
 
 `[listen]`: `public`, `public-advertise`, `cluster`, `cluster-advertise`,
 `metrics` and `metrics-hosts`, as `--listen`, `--advertise`,
