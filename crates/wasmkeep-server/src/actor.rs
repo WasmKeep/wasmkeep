@@ -1133,6 +1133,14 @@ impl ActorService {
         self.inner.rebalance.hold_takes(held);
     }
 
+    /// Tests: move jobs on this node, once they claimed their attempt,
+    /// wait from now on while `held`, as a slow flush or release would;
+    /// `false` lets them all go on.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_move_jobs_for_tests(&self, held: bool) {
+        self.inner.rebalance.hold_move_jobs(held);
+    }
+
     /// Tests: how many take calls this node received while takes were held.
     #[cfg(feature = "test-hooks")]
     pub fn takes_held_for_tests(&self) -> u64 {

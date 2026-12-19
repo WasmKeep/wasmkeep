@@ -102,6 +102,22 @@ impl Budget {
         let k = self.sent(node, heartbeat).saturating_add(1);
         self.0.insert(node.into(), (heartbeat.into(), k));
     }
+
+    /// Keeps the credit of the nodes `keep` names, forgetting the others
+    /// (nodes gone from the view): a node seen again has a new heartbeat,
+    /// whose credit starts at zero anyway.
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.0.retain(|node, _| keep(node));
+    }
+
+    /// The nodes with credit kept.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -767,6 +783,22 @@ mod tests {
             Decision::Keep(Reason::Band)
         );
     }
+    /// Nodes replaced one after another, each under a new id: only the
+    /// credit of those still kept stays, whatever the history.
+    #[test]
+    fn budget_forgets_nodes_no_longer_kept() {
+        let mut budget = Budget::default();
+        for i in 0..50 {
+            let node = format!("n{i}");
+            budget.charge(&node, "h1");
+            budget.retain(|n| n == node);
+            assert_eq!(budget.len(), 1);
+            assert_eq!(budget.sent(&node, "h1"), 1);
+        }
+        budget.retain(|_| false);
+        assert!(budget.is_empty());
+    }
+
     #[test]
     fn budget_is_per_sender_per_peer_heartbeat_and_counts_all_place_nodes() {
         let mut budget = Budget::default();

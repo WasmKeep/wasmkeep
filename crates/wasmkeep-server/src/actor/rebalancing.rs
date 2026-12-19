@@ -123,6 +123,10 @@ pub(super) struct State {
     /// upgrade started (test hooks).
     #[cfg(feature = "test-hooks")]
     takes_held: tokio::sync::watch::Sender<bool>,
+    /// Move jobs wait, once they claimed their attempt, while this holds
+    /// `true` (test hooks).
+    #[cfg(feature = "test-hooks")]
+    move_jobs_held: tokio::sync::watch::Sender<bool>,
     #[cfg(feature = "test-hooks")]
     takes_waiting: AtomicU64,
     /// Take calls received here answered `503`, which their sender sends
@@ -170,6 +174,8 @@ impl Default for State {
             #[cfg(feature = "test-hooks")]
             takes_held: tokio::sync::watch::channel(false).0,
             #[cfg(feature = "test-hooks")]
+            move_jobs_held: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "test-hooks")]
             takes_waiting: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             takes_refused: AtomicU64::new(0),
@@ -179,6 +185,7 @@ impl Default for State {
             pass: Mutex::new(Pass {
                 in_flight: HashSet::new(),
                 sockets_left: rebalance::SOCKETS_PER_PERIOD,
+                sockets_reserved: 0,
                 backoff: HashMap::new(),
                 paused: None,
                 load_in_flight: HashSet::new(),
@@ -234,7 +241,12 @@ impl Drop for Mark {
 
 struct Pass {
     in_flight: HashSet<ActorAddress>,
+    /// The period's socket budget, less what moves closed and what moves
+    /// under way reserved.
     sockets_left: i64,
+    /// What the moves under way reserved of it, settled at their end
+    /// ([`Pass::settle_sockets`]).
+    sockets_reserved: i64,
     /// Actors a move of did not finish for a cause of this node's.
     backoff: HashMap<ActorAddress, Backoff>,
     /// The last pause logged.
@@ -251,6 +263,38 @@ struct Pass {
     load_k: wasmkeep_cluster::placement::Budget,
     /// The last pause of moves by load logged.
     load_paused: Option<by_load::Pause>,
+}
+
+impl Pass {
+    /// A move starts, expected to close `n` sockets: reserved until it
+    /// ends.
+    fn reserve_sockets(&mut self, n: i64) {
+        self.sockets_left = self.sockets_left.saturating_sub(n);
+        self.sockets_reserved = self.sockets_reserved.saturating_add(n);
+    }
+
+    /// A move that reserved `reserved` ended having closed `closed`: what
+    /// it closed is charged, not what it was expected to.
+    fn settle_sockets(&mut self, reserved: i64, closed: i64) {
+        self.sockets_reserved = self.sockets_reserved.saturating_sub(reserved);
+        self.sockets_left = self
+            .sockets_left
+            .saturating_add(reserved)
+            .saturating_sub(closed);
+    }
+
+    /// The period's refill. The cap bounds what was not reserved: a
+    /// reservation refunded after the refill must not raise the budget
+    /// above it (a deficit carries over, as before).
+    fn refill_sockets(&mut self) {
+        let unreserved = rebalance::Budget {
+            in_flight: 0,
+            sockets_left: self.sockets_left.saturating_add(self.sockets_reserved),
+        }
+        .refilled(rebalance::SOCKETS_PER_PERIOD)
+        .sockets_left;
+        self.sockets_left = unreserved.saturating_sub(self.sockets_reserved);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -409,6 +453,41 @@ impl State {
         self.cold_joins.load(Ordering::Relaxed)
     }
 
+    /// Move jobs, once they claimed their attempt, wait from now on while
+    /// `held`, as a slow flush or release would.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn hold_move_jobs(&self, held: bool) {
+        self.move_jobs_held.send_replace(held);
+    }
+
+    /// What a move job's claim waits on ([`super::moving::Claim`]).
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn move_jobs_held(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.move_jobs_held.subscribe()
+    }
+
+    /// Whether moves by load leave out `peer` as a target (ADR 0057,
+    /// section 3): suspected, backed off after a failed move or cold take,
+    /// or in placement's backoff after a failed forward (`placing`). It
+    /// takes it out as a target, and pauses nothing.
+    fn load_target_failed(&self, peer: &crate::cluster::RebalancePeer, placing: &[String]) -> bool {
+        peer.suspected
+            || self.target_backed_off(&peer.node, peer.instance.as_deref())
+            || placing.contains(&peer.node)
+    }
+
+    /// Forgets what this node kept of peers no longer there (`live` says
+    /// which are): the moves by load counted toward each (a node coming
+    /// back has a new heartbeat, whose count starts at 0), and target
+    /// backoffs ended more than the longest wait ago (`horizon` the
+    /// first), as actor backoffs are. An active backoff stays.
+    fn forget_departed(&self, live: impl Fn(&str) -> bool, horizon: Duration) {
+        self.pass().load_k.retain(&live);
+        let longest = BACKOFF_MAX.max(horizon);
+        let now = tokio::time::Instant::now();
+        lock(&self.targets).retain(|node, (b, _)| live(node) || b.until + longest > now);
+    }
+
     /// Whether `target`, whose heartbeat now names `instance`, is backed
     /// off after a failed move or cold take. A backoff concerns the
     /// instance that failed: it ends when the node's heartbeat shows
@@ -484,12 +563,7 @@ pub(super) fn tick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: 
     let settings = cluster.rebalance_settings();
     {
         let mut pass = inner.rebalance.pass();
-        pass.sockets_left = rebalance::Budget {
-            in_flight: 0,
-            sockets_left: pass.sockets_left,
-        }
-        .refilled(rebalance::SOCKETS_PER_PERIOD)
-        .sockets_left;
+        pass.refill_sockets();
         // Ended backoffs keep their next wait until a move succeeds, but
         // one older than the longest wait is forgotten.
         pass.backoff
@@ -518,6 +592,10 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
     // One refresh's peers and nodes away, never one of each.
     let (peers, gone) = cluster.rebalance_view();
     let away: Vec<(&str, Duration)> = gone.iter().map(|g| (g.node.as_str(), g.ago)).collect();
+    inner.rebalance.forget_departed(
+        |node| peers.iter().any(|p| p.node == node),
+        Duration::from_millis(cluster.heartbeat_horizon()),
+    );
     let held = held_spread(inner, cluster);
     #[cfg(feature = "test-hooks")]
     if !held.is_empty() {
@@ -546,6 +624,12 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
     };
     let ordinary = if past {
         held_ordinary(inner, cluster)
+    } else {
+        Vec::new()
+    };
+    // Placement's lock, before the pass's.
+    let placing = if cluster.load_moves_on() {
+        cluster.placement_backed_off()
     } else {
         Vec::new()
     };
@@ -627,7 +711,7 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
         }
         pass.in_flight.insert(h.address.clone());
         let charged = i64::try_from(h.sockets).unwrap_or(i64::MAX);
-        pass.sockets_left = pass.sockets_left.saturating_sub(charged);
+        pass.reserve_sockets(charged);
         let (inner, cluster, awaiting) =
             (Arc::clone(inner), Arc::clone(cluster), Arc::clone(awaiting));
         let (address, target) = (h.address.clone(), m.target.to_owned());
@@ -636,12 +720,7 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
             {
                 let mut pass = inner.rebalance.pass();
                 pass.in_flight.remove(&address);
-                // What it closed is charged, not what it was expected to.
-                let closed = i64::try_from(closed).unwrap_or(i64::MAX);
-                pass.sockets_left = pass
-                    .sockets_left
-                    .saturating_add(charged)
-                    .saturating_sub(closed);
+                pass.settle_sockets(charged, i64::try_from(closed).unwrap_or(i64::MAX));
                 match end {
                     MoveEnd::Moved | MoveEnd::Elsewhere => {
                         pass.backoff.remove(&address);
@@ -667,7 +746,7 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
         ..local
     };
     by_load_pass(
-        inner, cluster, awaiting, &mut pass, &peers, rlocal, homing, ordinary,
+        inner, cluster, awaiting, &mut pass, &peers, &placing, rlocal, homing, ordinary,
     );
 }
 
@@ -680,6 +759,7 @@ fn by_load_pass(
     awaiting: &Awaiting,
     pass: &mut Pass,
     peers: &[crate::cluster::RebalancePeer],
+    placing: &[String],
     local: rebalance::Local<'_>,
     homing: bool,
     held: Vec<Ordinary>,
@@ -718,10 +798,7 @@ fn by_load_pass(
                 serving_for: p.serving_for,
                 can_take: p.can_take,
                 load: p.load,
-                failed: p.suspected
-                    || inner
-                        .rebalance
-                        .target_backed_off(&p.node, p.instance.as_deref()),
+                failed: inner.rebalance.load_target_failed(p, placing),
             },
             usable: p.usable,
             word: p.load_moves,
@@ -814,7 +891,7 @@ fn by_load_pass(
     pass.in_flight.insert(h.address.clone());
     pass.load_in_flight.insert(h.address.clone());
     let charged = i64::try_from(h.sockets).unwrap_or(i64::MAX);
-    pass.sockets_left = pass.sockets_left.saturating_sub(charged);
+    pass.reserve_sockets(charged);
     crate::metrics::load_move_started(&inner.app_labels);
     #[cfg(feature = "test-hooks")]
     inner.rebalance.load_starts.fetch_add(1, Ordering::Relaxed);
@@ -836,11 +913,7 @@ fn by_load_pass(
             let mut pass = inner.rebalance.pass();
             pass.in_flight.remove(&address);
             pass.load_in_flight.remove(&address);
-            let closed = i64::try_from(closed).unwrap_or(i64::MAX);
-            pass.sockets_left = pass
-                .sockets_left
-                .saturating_add(charged)
-                .saturating_sub(closed);
+            pass.settle_sockets(charged, i64::try_from(closed).unwrap_or(i64::MAX));
             match end {
                 MoveEnd::Moved | MoveEnd::Elsewhere => {
                     pass.backoff.remove(&address);
@@ -1163,5 +1236,115 @@ mod cold_tests {
         assert_eq!(later.await.unwrap(), Some(Some("a".to_owned())));
         until(|| !lock(&state.cold).contains_key(&address)).await;
         assert_eq!(state.cold_under_way(&address).await, None);
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    /// A move reserves 100 sockets, the period's refill comes, and the move
+    /// ends having closed none: the budget is back at the period's 500, not
+    /// above it. Another move closing 200 meanwhile leaves 300.
+    #[test]
+    fn a_reservation_refunded_after_a_refill_creates_no_credit() {
+        let cap = rebalance::SOCKETS_PER_PERIOD;
+        let state = State::default();
+        let mut pass = state.pass();
+        pass.reserve_sockets(100);
+        assert_eq!(pass.sockets_left, cap - 100);
+        pass.refill_sockets();
+        pass.settle_sockets(100, 0);
+        assert_eq!(pass.sockets_left, cap);
+        drop(pass);
+
+        let state = State::default();
+        let mut pass = state.pass();
+        pass.reserve_sockets(100);
+        pass.refill_sockets();
+        pass.reserve_sockets(200);
+        pass.settle_sockets(200, 200);
+        pass.settle_sockets(100, 0);
+        assert_eq!(pass.sockets_left, cap - 200);
+        assert_eq!(pass.sockets_reserved, 0);
+        // A deficit still carries over into the next period.
+        pass.reserve_sockets(100);
+        pass.settle_sockets(100, 800);
+        assert_eq!(pass.sockets_left, cap - 1000);
+        pass.refill_sockets();
+        assert_eq!(pass.sockets_left, cap - 1000 + cap);
+        drop(pass);
+
+        // Ended before the refill, as before: the refill caps it.
+        let state = State::default();
+        let mut pass = state.pass();
+        pass.reserve_sockets(100);
+        pass.settle_sockets(100, 0);
+        pass.refill_sockets();
+        assert_eq!(pass.sockets_left, cap);
+    }
+
+    fn peer(node: &str, suspected: bool) -> crate::cluster::RebalancePeer {
+        crate::cluster::RebalancePeer {
+            node: node.into(),
+            version: String::new(),
+            drain: None,
+            drain_requested: false,
+            reachable: true,
+            serving_for: None,
+            can_take: true,
+            load: None,
+            suspected,
+            instance: Some("i1".into()),
+            load_moves: true,
+            usable: None,
+            beat: "i1/1".into(),
+            pool_claims: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// A peer in placement's backoff after a failed forward is no target
+    /// of moves by load (ADR 0057, section 3), as a suspected one or one
+    /// backed off after a failed take is not.
+    #[test]
+    fn a_peer_in_placement_backoff_is_no_load_target() {
+        let state = State::default();
+        let placing = vec!["b".to_owned()];
+        assert!(state.load_target_failed(&peer("b", false), &placing));
+        assert!(!state.load_target_failed(&peer("c", false), &placing));
+        assert!(state.load_target_failed(&peer("c", true), &placing));
+        state.target_failed("c", Some("i1".into()), Duration::from_secs(10));
+        assert!(state.load_target_failed(&peer("c", false), &[]));
+    }
+
+    /// Nodes replaced one after another under new ids: their moves by load
+    /// counted and their ended target backoffs are forgotten once they are
+    /// gone from the view; an active backoff, and a live node's, stay.
+    #[tokio::test(start_paused = true)]
+    async fn departed_nodes_are_forgotten() {
+        let state = State::default();
+        let horizon = Duration::from_secs(10);
+        let long_over = horizon + BACKOFF_MAX + Duration::from_secs(1);
+        for i in 0..20 {
+            let node = format!("n{i}");
+            state.pass().load_k.charge(&node, "h1");
+            state.target_failed(&node, None, horizon);
+            tokio::time::advance(long_over).await;
+            state.forget_departed(|n| n == node, horizon);
+        }
+        assert_eq!(state.pass().load_k.len(), 1);
+        assert_eq!(lock(&state.targets).len(), 1);
+        // Gone, its backoff still running: kept until it ends and the
+        // longest wait has passed.
+        state.target_failed("fresh", None, horizon);
+        state.forget_departed(|_| false, horizon);
+        assert!(lock(&state.targets).contains_key("fresh"));
+        assert!(state.pass().load_k.is_empty());
+        // Live, its backoff long over: kept (its next wait still doubles).
+        state.target_failed("live", None, horizon);
+        tokio::time::advance(long_over).await;
+        state.forget_departed(|n| n == "live", horizon);
+        let targets = lock(&state.targets);
+        assert_eq!(targets.keys().collect::<Vec<_>>(), vec!["live"]);
     }
 }

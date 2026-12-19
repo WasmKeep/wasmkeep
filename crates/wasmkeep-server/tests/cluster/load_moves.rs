@@ -620,6 +620,35 @@ async fn load_rule_event_after_the_look_ends_the_move_busy() {
     );
 }
 
+/// A move whose job started within the move's 30 s wait, and whose flush
+/// or release then runs past it, is followed through: the take is sent,
+/// the target alone holds the actor, the move counts `moved`, not `busy`,
+/// and no write is lost. Before, the move was reported `busy` at 30 s while
+/// its job went on to release the lease, and nobody sent the take.
+#[tokio::test(flavor = "multi_thread")]
+async fn load_rule_job_running_past_the_wait_is_followed_by_the_take() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = configured("a", da.path(), &store, true, long_rest).await;
+    fill(&a, "a", &names("z", 3)).await;
+    resting(&a, 3).await;
+    fill(&a, "a", &["x".to_owned()]).await;
+    a.service.hold_move_jobs_for_tests(true);
+    let b = load_node("b", db.path(), &store, true).await;
+    eventually("x selected for a move", async || starts(&[&a]) == 1).await;
+    // Held after its claim, past the move's wait.
+    tokio::time::sleep(Duration::from_secs(33)).await;
+    assert_eq!(outcome("busy"), 0, "reported busy while its job runs");
+    assert_eq!(lease_holder(&store, "x").await.as_deref(), Some("a"));
+    a.service.hold_move_jobs_for_tests(false);
+    eventually("x moved", async || moved_total() == 1).await;
+    assert_eq!(lease_holder(&store, "x").await.as_deref(), Some("b"));
+    assert_eq!((outcome("busy"), starts(&[&a])), (0, 1));
+    assert_eq!(b.service.resident(), 1);
+    let (count, ran) = write(&a, "x").await;
+    assert_eq!((count, ran.as_str()), (2, "b"));
+}
+
 // Drive the production decision with the same eligible actor and peer
 // on both sides of a refill, independently of heartbeat scheduling.
 fn check_socket_budget() {
