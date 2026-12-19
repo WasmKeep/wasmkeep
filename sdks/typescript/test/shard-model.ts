@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { create, change, point, lookup, type State as DirectoryState } from '../src/directory-state';
-import { defaultConfig, encodeAsk, decodeShardStatus, ShardError, contains, type Ask, type Config, type Reply } from '../src/shard-state';
+import { defaultConfig, encodeAsk, decodeShardStatus, ShardError, contains, type Ask, type Config, type Range, type Reply } from '../src/shard-state';
 import { rangesIn, loadChange, wakeIfLost, HOLD_VAR, type Env, type Value, type Dir } from '../src/shard-node';
 import { initWith, keyRequest, onAlarmWith, KvStore } from '../src/kv-mapped';
 import { serveWith } from '../src/shard-change';
@@ -243,15 +243,19 @@ export class World {
                 throw e;
         }
     }
+    /** The ranges an actor's bucket holds (a takeover brings them back). */
+    bucketRanges(name: string): Range[] {
+        const t = this.actors.get(name)!.bucket.find(t => t.name === 'wasmkeep_shard_ranges');
+        const at = (v: Value) => new DataView((v as Uint8Array).buffer, (v as Uint8Array).byteOffset, 8).getBigUint64(0);
+        return (t?.rows ?? []).map(r => ({ lo: at(r[0]), hi: r[1] === null ? undefined : at(r[1]), state: r[2] as Range['state'], version: 0n, held: r[4] !== 0n }));
+    }
     invariant(): void {
         const before = this.faults;
         this.faults = false;
         try {
-            const shards = [...this.actors].filter(([n]) => n !== KEEPER).map(([name, a]) => {
+            const shards = [...this.actors].filter(([n]) => n !== KEEPER).map(([name]) => {
                 const live = rangesIn(this.env(name))[0];
-                const t = a.bucket.find(t => t.name === 'wasmkeep_shard_ranges');
-                const bucket = (t?.rows ?? []).map(r => ({ lo: new DataView((r[0] as Uint8Array).buffer, (r[0] as Uint8Array).byteOffset, 8).getBigUint64(0), hi: r[1] === null ? undefined : new DataView((r[1] as Uint8Array).buffer, (r[1] as Uint8Array).byteOffset, 8).getBigUint64(0), state: r[2], held: r[4] !== 0n }));
-                return { name, states: [live, bucket] };
+                return { name, states: [live, this.bucketRanges(name)] };
             });
             for (let i = 0; i < shards.length; i++)
                 for (let j = i + 1; j < shards.length; j++)
@@ -266,7 +270,9 @@ export class World {
             this.faults = before;
         }
     }
-    step(): boolean {
+    /** Fires the earliest alarm; `check`: the invariant after it (a world
+     * a restore left with two servers checks its own). */
+    step(check = true): boolean {
         // A kill the code swallowed (one at a `ROLLBACK`, which
         // `transaction` ignores, under another error) killed the actor all
         // the same: it comes back from its bucket.
@@ -305,7 +311,8 @@ export class World {
             else
                 throw e;
         }
-        this.invariant();
+        if (check)
+            this.invariant();
         return true;
     }
     drain(): void {

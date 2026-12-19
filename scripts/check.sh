@@ -366,7 +366,7 @@ if $s3; then
   step 'S3 suites'
   ./scripts/s3-suites.sh
 elif $full || $rust; then
-  skip 'the S3 suites (s3, failover, cluster_tls, cluster_status, deploy_config, cluster_diagnose, cluster files/assets/feed): --s3'
+  skip 'the S3 suites (s3, failover, cluster_tls, cluster_status, deploy_config, cluster_diagnose, actor_list, cluster files/assets/feed): --s3'
 fi
 if $connect; then
   step 'PostgreSQL suites'
