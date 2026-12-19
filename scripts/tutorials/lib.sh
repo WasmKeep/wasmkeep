@@ -60,13 +60,16 @@ run_until() {
   done
 }
 
+# The checks read $OUT from a here-string, not a pipe: grep -q stops at the
+# first match, and under pipefail a writer still writing a long output into
+# the closed pipe (printf: Broken pipe) would fail a check that matched.
 expect() {
-  printf '%s\n' "$OUT" | grep -Eq -- "$1" || fail "expected a line matching '$1'"
+  grep -Eq -- "$1" <<<"$OUT" || fail "expected a line matching '$1'"
   echo "  ok: $1"
 }
 
 expect_not() {
-  if printf '%s\n' "$OUT" | grep -Eq -- "$1"; then fail "expected no line matching '$1'"; fi
+  if grep -Eq -- "$1" <<<"$OUT"; then fail "expected no line matching '$1'"; fi
   echo "  ok: no $1"
 }
 
