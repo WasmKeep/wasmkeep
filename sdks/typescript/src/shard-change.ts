@@ -121,6 +121,10 @@ function begin(env: Env, r: ChangeRow, now: bigint): Next {
                     cutOut(db, r.lo, r.hi);
                 r.step = 'copying';
                 r.have = undefined;
+                // The mark of a copy that sent nothing yet: a target that
+                // holds a page of this round then holds a page of a history
+                // a restore took back (#686).
+                r.lastId = sentMark(0n, new Uint8Array());
             }
             saveChange(db, r);
         });
@@ -162,8 +166,10 @@ const SENT = new TextEncoder().encode('wk-sent:');
 /** The source's mark: the `seq` and id of its last attempt at a page, kept in
  * its row's `lastId` (which a source uses for nothing else), in the bucket
  * before the page leaves, since the source flushes before every page.
- * undefined: a row of a source before 0.17, whose mark is set by its next
- * page. */
+ * A grant sets the mark of no page (`seq` 0), so a row of this version
+ * always holds one. undefined: a row granted by a source before 0.17, which
+ * compares rounds alone, as that version did, until its next page sets the
+ * mark. */
 function sentOf(r: ChangeRow): { seq: bigint; id: Uint8Array } | undefined {
     const b = r.lastId, n = SENT.length;
     if (b.length < n + 8 || !eq(b.subarray(0, n), SENT))
@@ -721,15 +727,24 @@ function targetReset(env: Env, store: Store, c: Config, caller: string, body: Ui
         // the copy that came after it (a source before 0.17 sends none).
         if (round !== 0n && round <= r.round)
             return { status: 200, body: u64s(1n) };
-        if (store.deleteRange(env, r.lo, r.hi, batch) === BigInt(batch))
+        // The last batch and the emptied copy, its round with it, in one
+        // transaction: a target never holds the new round over rows of the
+        // old copy, nor an empty range under the old round.
+        const row = r;
+        const emptied = transaction(env, false, db => {
+            if (store.deleteRange(db, row.lo, row.hi, batch) === BigInt(batch))
+                return false;
+            row.have = 0n;
+            row.cursor = new Uint8Array();
+            row.lastId = new Uint8Array();
+            row.sealed = 0n;
+            if (round > row.round)
+                row.round = round;
+            saveChange(db, row);
+            return true;
+        });
+        if (!emptied)
             return { status: 200, body: u64s(0n) };
-        r.have = 0n;
-        r.cursor = new Uint8Array();
-        r.lastId = new Uint8Array();
-        r.sealed = 0n;
-        if (round > r.round)
-            r.round = round;
-        saveChange(env, r);
     }
     return flush(env) ? { status: 200, body: u64s(1n) } : textReply(503, 'not durable: still uploading');
 }

@@ -942,6 +942,10 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
                     }
                     row.step = Step::Copying;
                     row.have = None;
+                    // The mark of a copy that sent nothing yet: a target
+                    // that holds a page of this round then holds a page of
+                    // a history a restore took back (#686).
+                    row.last_id = sent_mark(0, &[]);
                 }
                 save(db, row)
             })?;
@@ -992,8 +996,10 @@ const SENT: &[u8] = b"wk-sent:";
 /// The source's mark: the `seq` and id of its last attempt at a page, kept
 /// in its row's `last_id` (which a source uses for nothing else), in the
 /// bucket before the page leaves, since the source flushes before every
-/// page. `None`: a row of a source before 0.17, whose mark is set by its
-/// next page.
+/// page. A grant sets the mark of no page (`seq` 0), so a row of this
+/// version always holds one. `None`: a row granted by a source before
+/// 0.17, which compares rounds alone, as that version did, until its next
+/// page sets the mark.
 fn sent_of(row: &ChangeRow) -> Option<(u64, &[u8])> {
     let rest = row.last_id.strip_prefix(SENT)?;
     let seq = u64::from_be_bytes(rest.get(..8)?.try_into().ok()?);
@@ -2181,15 +2187,24 @@ fn target_reset<E: Env, S: Store>(
         if round != 0 && round <= row.round {
             return Ok((200, u64s(&[1])));
         }
-        if store.delete_range(env, row.lo, row.hi, batch)? == batch {
+        // The last batch and the emptied copy, its round with it, in one
+        // transaction: a target never holds the new round over rows of the
+        // old copy, nor an empty range under the old round.
+        let emptied = transaction(env, false, |db| {
+            if store.delete_range(db, row.lo, row.hi, batch)? == batch {
+                return Ok(false);
+            }
+            row.have = Some(0);
+            row.cursor = Vec::new();
+            row.last_id = Vec::new();
+            row.sealed = 0;
+            row.round = row.round.max(round);
+            save(db, &row)?;
+            Ok(true)
+        })?;
+        if !emptied {
             return Ok((200, u64s(&[0])));
         }
-        row.have = Some(0);
-        row.cursor = Vec::new();
-        row.last_id = Vec::new();
-        row.sealed = 0;
-        row.round = row.round.max(round);
-        save(env, &row)?;
     }
     if !flush(env)? {
         return text_answer(503, "not durable: still uploading");
