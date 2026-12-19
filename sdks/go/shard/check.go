@@ -223,9 +223,18 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 		sameOp := (tc.Op == nil && c.Op == nil) || (tc.Op != nil && c.Op != nil && *tc.Op == *c.Op)
 		return !tc.Source && sameOp && tc.Step == "incoming" && tc.Sealed != 0 && tc.Sealed == c.Round
 	}
+	// The newest change over the point: an older one is a row a restore
+	// brought back with its shard.
+	newer := func(found *moving, mv *moving) *moving {
+		if found == nil || (mv.c.Op != nil && (found.c.Op == nil || *mv.c.Op > *found.c.Op)) {
+			return mv
+		}
+		return found
+	}
 	// Past its seal, a change's target holds its row or has ended it. One
 	// serving the range with neither was put back to before the change.
 	staleAt := func(p, server uint64) *moving {
+		var found *moving
 		for i := range moves {
 			c := moves[i].c
 			if !c.Span.Contains(p) || !slices.Contains([]string{"sealed", "committed", "cleaning", "finishing"}, c.Step) {
@@ -241,18 +250,19 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 			if v.Change != nil && !v.Change.Source && v.Change.Op != nil && *v.Change.Op == *c.Op {
 				continue
 			}
-			return &moves[i]
+			found = newer(found, &moves[i])
 		}
-		return nil
+		return found
 	}
 	lostAt := func(p uint64) *moving {
+		var found *moving
 		for i := range moves {
 			c := moves[i].c
 			if c.Span.Contains(p) && (c.Step == "cleaning" || c.Step == "finishing") && !reopens(c) {
-				return &moves[i]
+				found = newer(found, &moves[i])
 			}
 		}
-		return nil
+		return found
 	}
 	// The elementary segments: every boundary any shard or the map holds.
 	set := map[uint64]bool{0: true}

@@ -735,19 +735,24 @@ def analyze(
         """Past its seal, a change's target holds its row or has ended it.
         One serving the range with neither was put back to before the
         change."""
+        found = None
         for n, c in moving:
             if not _contains(c.lo, c.hi, p) or c.step not in ("sealed", "committed", "cleaning", "finishing") or names.shard_number(c.peer) != server:
                 continue
             tv = seen(server)
             if tv and tv.ended < (c.op or 0) and not (tv.change and not tv.change.source and tv.change.op == c.op):
-                return n, c
-        return None
+                if found is None or (c.op or 0) > (found[1].op or 0):
+                    found = (n, c)
+        return found
 
     def lost_at(p: int) -> Optional[Tuple[int, ChangeView]]:
         """Past its commit, a change's range is the target's (#786): the
         source is cleaning it or has cleaned it. Served by none, it is lost,
         unless the target holds the sealed copy."""
-        return next(((n, c) for n, c in moving if _contains(c.lo, c.hi, p) and c.step in ("cleaning", "finishing") and not reopens(c)), None)
+        # The newest change over the point: an older one is a row a restore
+        # brought back with its shard.
+        found = [(n, c) for n, c in moving if _contains(c.lo, c.hi, p) and c.step in ("cleaning", "finishing") and not reopens(c)]
+        return max(found, key=lambda m: m[1].op or 0) if found else None
 
     # The elementary segments: every boundary any shard or the map holds.
     cuts = {0}
@@ -1417,6 +1422,11 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
     for line in report.lines:
         if line.kind == "not-held":
             raise ShardError("refused", f"shard {line.shard} is not held: repair runs only while the hold names the map")
+    # A range lost or stale (#786) is the operator's: no rule brings its
+    # writes back, and finishing its change would hide it.
+    for line in report.lines:
+        if line.kind in ("lost", "stale"):
+            raise ShardError("refused", f"{line}: the range's writes are on no shard that serves it; restore its shards first (the target to after it opened the range, or the source to before its cleaning), then check again")
     m, keeper, highest = report.map, report.keeper, report.highest
     if highest is None or m is None or keeper is None:
         raise ShardError("refused", "check is not complete")

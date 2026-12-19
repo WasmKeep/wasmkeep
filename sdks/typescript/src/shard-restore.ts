@@ -315,13 +315,16 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
     };
     // Past its seal, a change's target holds its row or has ended it. One
     // serving the range with neither was put back to before the change.
-    const staleAt = (p: bigint, server: bigint) => moving.find(([, c]) => {
+    // The newest change over the point: an older one is a row a restore
+    // brought back with its shard.
+    const newest = (all: [bigint, ChangeView][]) => all.reduce<[bigint, ChangeView] | undefined>((a, m) => !a || (m[1].op ?? 0n) > (a[1].op ?? 0n) ? m : a, undefined);
+    const staleAt = (p: bigint, server: bigint) => newest(moving.filter(([, c]) => {
         if (!contains(c.lo, c.hi, p) || !['sealed', 'committed', 'cleaning', 'finishing'].includes(c.step) || names.shardNumber(c.peer) !== server)
             return false;
         const tv = seen(server);
         return !!tv && tv.ended < (c.op ?? 0n) && !(tv.change && !tv.change.source && tv.change.op === c.op);
-    });
-    const lostAt = (p: bigint) => moving.find(([, c]) => contains(c.lo, c.hi, p) && (c.step === 'cleaning' || c.step === 'finishing') && !reopens(c));
+    }));
+    const lostAt = (p: bigint) => newest(moving.filter(([, c]) => contains(c.lo, c.hi, p) && (c.step === 'cleaning' || c.step === 'finishing') && !reopens(c)));
     // The elementary segments: every boundary any shard or the map holds.
     const set = new Set<bigint>([0n]);
     for (let n = 0n; n < count; n++)

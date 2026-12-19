@@ -397,10 +397,14 @@ pub fn analyze(
             })
         })
     };
+    // The newest change over the point: an older one is a row a restore
+    // brought back with its shard (a merge's target put back to before
+    // the merge holds its own split's row).
     let lost_at = |p: u64| {
         moving
             .iter()
-            .find(|(_, c)| inside(c, p) && past_commit(c) && !reopens(c))
+            .filter(|(_, c)| inside(c, p) && past_commit(c) && !reopens(c))
+            .max_by_key(|(_, c)| c.op)
             .map(|(n, c)| (*n, c.op.unwrap_or(0)))
     };
     let in_change = |p: u64| moving.iter().any(|(_, c)| inside(c, p));
@@ -410,7 +414,7 @@ pub fn analyze(
     let stale_at = |p: u64, server: u64| {
         moving
             .iter()
-            .find(|(_, c)| {
+            .filter(|(_, c)| {
                 inside(c, p)
                     && matches!(
                         c.step.as_str(),
@@ -425,6 +429,7 @@ pub fn analyze(
                                 .is_some_and(|tc| !tc.source && tc.op == c.op)
                     })
             })
+            .max_by_key(|(_, c)| c.op)
             .map(|(n, c)| (*n, c.op.unwrap_or(0)))
     };
     // The elementary segments: every boundary any shard or the map holds.
