@@ -7,6 +7,72 @@ use super::*;
 /// requests, and the responses, of one `calls.call-many` together.
 pub(super) const MAX_CALL_BODY: usize = 16 * 1024 * 1024;
 
+/// How an event that may have dropped its answer's sender ended, as the
+/// event returns it ([`ActorState::owned_request`]); read only when its
+/// caller got no answer (#814).
+#[derive(Debug)]
+pub(crate) enum Ended {
+    /// Cut before it answered: its instance dropped mid event.
+    Cut(super::host::Cut),
+    /// The guest trapped, or the host failed the event, before it
+    /// answered: why.
+    Trapped(String),
+    /// The guest returned without setting a response.
+    NoResponse,
+}
+
+/// Why a call got no answer from its callee's event (#814), as a
+/// [`NotNow`] for [`ServiceInner::not_now`]: `event`, what the event's task
+/// returned (an answer at the mailbox's capacity or a full queue is not
+/// passed here: those are refused as such), `closed`, whether the node's
+/// mailboxes are closed (a stop). Its `why` is what the caller gets after
+/// `callee unavailable: ` when the event ran, and the mailbox's own error
+/// otherwise.
+pub(crate) fn unanswered(
+    event: Result<Result<Option<Ended>, MailboxError>, tokio::task::JoinError>,
+    closed: bool,
+) -> NotNow {
+    use crate::metrics::Unavailable;
+    match event {
+        Ok(Ok(Some(Ended::Cut(cut)))) => NotNow::new(Unavailable::Cut, format!("event {cut}")),
+        Ok(Ok(Some(Ended::Trapped(why)))) => NotNow::new(
+            Unavailable::Trapped,
+            format!("the callee's event trapped: {why}"),
+        ),
+        Ok(Ok(Some(Ended::NoResponse))) => NotNow::new(
+            Unavailable::NoResponse,
+            "the callee's guest returned and set no response",
+        ),
+        // Every way an event drops its sender returns how; this one is
+        // kept apart from them, never silent.
+        Ok(Ok(None)) => NotNow::new(
+            Unavailable::NoResponse,
+            "the callee's event ended with no answer",
+        ),
+        // Its state could not be created: the event never ran.
+        Ok(Err(e @ MailboxError::Init { .. })) => NotNow::new(Unavailable::Init, e.to_string()),
+        // The node stopping: a queued or running event dropped with the
+        // actor's task. It may have partly run, after a durable write:
+        // never a refusal.
+        Ok(Err(e @ MailboxError::Gone(_))) if closed => {
+            NotNow::new(Unavailable::Interrupted, e.to_string())
+        }
+        // Not stopping: the event panicked, and the mailbox contained it.
+        Ok(Err(e @ MailboxError::Gone(_))) => NotNow::new(Unavailable::Panicked, e.to_string()),
+        // Refused before it ran: the node stopping (`Closed`). A full
+        // queue or no capacity is never passed (see above).
+        Ok(Err(e)) => NotNow::new(Unavailable::Stopping, e.to_string()),
+        Err(e) if e.is_panic() => {
+            NotNow::new(Unavailable::Panicked, "the call's event task panicked")
+        }
+        // Its event may have run meanwhile.
+        Err(_) => NotNow::new(
+            Unavailable::Interrupted,
+            "the call's event task was cancelled (the runtime stopping)",
+        ),
+    }
+}
+
 /// Most entries in one `calls.call-many` (ADR 0025).
 pub(crate) const MAX_BATCH: usize = 16;
 
@@ -494,11 +560,25 @@ impl ServiceInner {
                             crate::metrics::refused(crate::metrics::Refusal::Overloaded);
                             Err(CallError::Failed("callee overloaded".to_owned()))
                         }
+                        // Not run (its state, a stop) or ended with no
+                        // answer (cut, trapped, panicked): counted and
+                        // logged by cause (#814). A mailbox error is the
+                        // caller's as before; an event that ran and
+                        // answered nothing is `callee unavailable`, with
+                        // why.
                         Ok(Err(e)) => {
-                            crate::metrics::refused(crate::metrics::Refusal::Unavailable);
-                            Err(CallError::Failed(e.to_string()))
+                            let refused = unanswered(Ok(Err(e)), self.mailboxes.is_closed());
+                            self.not_now(&target, &refused, "call");
+                            Err(CallError::Failed(refused.why))
                         }
-                        _ => Err(CallError::Failed("callee unavailable".to_owned())),
+                        ended => {
+                            let refused = unanswered(ended, self.mailboxes.is_closed());
+                            self.not_now(&target, &refused, "call");
+                            Err(CallError::Failed(format!(
+                                "callee unavailable: {}",
+                                refused.why
+                            )))
+                        }
                     },
                 };
             }
