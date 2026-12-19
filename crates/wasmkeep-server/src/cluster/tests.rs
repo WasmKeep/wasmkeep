@@ -9255,35 +9255,29 @@ async fn cooldowns_past_the_cap_forget_only_the_actors_long_done_cooling() {
 }
 
 /// The cap never drops an actor still cooling down or just done: an
-/// incident refusing more actors than the cap within a minute keeps them
-/// all, and the next sweep waits for twice as many entries as the last
-/// one left, so the map is not swept at each new refusal.
+/// incident refusing far more actors than the cap within a minute keeps
+/// them all, sweeps at most once per [`COOLDOWN_SWEEP_EVERY`], and once
+/// they are done the next new refusal drops them all.
 #[tokio::test(start_paused = true)]
 async fn cooldowns_past_the_cap_keep_every_actor_still_cooling() {
     let pending = Pending::default();
-    for i in 0..COOLDOWNS_MAX {
+    for i in 0..3 * COOLDOWNS_MAX {
         pending.refused(&format!("a/{i}"));
     }
+    assert_eq!(pending.cooldowns_len(), 3 * COOLDOWNS_MAX);
     // Every step has ended, but not by more than the margin.
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(pending.cooldown("a/0").is_none());
     pending.refused("b");
-    assert_eq!(pending.cooldowns_len(), COOLDOWNS_MAX + 1);
+    assert_eq!(pending.cooldowns_len(), 3 * COOLDOWNS_MAX + 1);
     assert!(pending.was_refused("a/0"));
-    // Past the margin: no sweep until twice the cap.
+    // Past the margin: the next new refusal sweeps them, however far past
+    // the cap the incident took the map.
     tokio::time::advance(COOLDOWN_KEPT + Duration::from_secs(5)).await;
-    pending.refused("c");
-    assert_eq!(pending.cooldowns_len(), COOLDOWNS_MAX + 2);
-    for i in 0..COOLDOWNS_MAX - 2 {
-        pending.refused(&format!("d/{i}"));
-    }
-    assert_eq!(pending.cooldowns_len(), 2 * COOLDOWNS_MAX);
     assert!(pending.was_refused("a/0"));
-    pending.refused("e");
-    // Only the refusals of the last few seconds remain.
+    pending.refused("c");
     assert!(!pending.was_refused("a/0"));
     assert!(!pending.was_refused("b"));
     assert!(pending.was_refused("c"));
-    assert!(pending.was_refused("e"));
-    assert_eq!(pending.cooldowns_len(), COOLDOWNS_MAX);
+    assert_eq!(pending.cooldowns_len(), 1);
 }

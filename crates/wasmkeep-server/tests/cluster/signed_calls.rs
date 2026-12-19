@@ -99,21 +99,21 @@ async fn a_take_whose_signature_does_not_verify_is_refused_on_any_port() {
     let secret = secret.trim().to_owned();
     // The node loads it at start; give it a moment.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let path = "/actor/t/x/durable";
-    let body = "wasmkeep-take 1\ndefault\n";
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis();
-    // Signed as a node signs a take, by a node whose clock is two minutes
-    // behind: outside the signature's window.
-    let skewed = {
-        let ts = now - 120_000;
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    let take = "wasmkeep-take 1\ndefault\n".to_owned();
+    let hand_off = format!("wasmkeep-alarm 1\ndefault\n{}\n", now() + 3_600_000);
+    // Signed as a node signs a take or a hand-off at `ts`.
+    let signed = |path: &str, marker: &str, body: &str, ts: u128| {
         let nonce = format!("{ts:x}");
         let hash = sha256_hex(body.as_bytes());
         let msg = format!(
             "wasmkeep-call v4\n{ts}\n{nonce}\na\nPOST\n{path}\n{hash}\n\
-             x-wasmkeep-take:1\nx-wasmkeep-app:default/default\n"
+             {marker}:1\nx-wasmkeep-app:default/default\n"
         );
         let mac = hmac_hex(secret.as_bytes(), msg.as_bytes());
         format!(
@@ -122,22 +122,57 @@ async fn a_take_whose_signature_does_not_verify_is_refused_on_any_port() {
             sender_line(&secret, &mac, "b")
         )
     };
-    let forged = "x-wasmkeep-internal: guess\r\nx-wasmkeep-app: default/default\r\n".to_owned();
-    for (what, headers) in [("skewed", skewed), ("forged", forged)] {
-        let r = exchange(
-            a.addr,
-            &format!(
-                "POST {path} HTTP/1.1\r\nHost: t\r\nx-wasmkeep-take: 1\r\n{headers}\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            ),
+    let forged = "x-wasmkeep-internal: guess\r\nx-wasmkeep-app: default/default\r\n";
+    let post = |path: &str, marker: &str, headers: String, body: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: t\r\n{marker}: 1\r\n{headers}\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
         )
-        .await;
-        assert_eq!(r.status, 503, "{what}: {}", r.body);
+    };
+    // The same take signed now is a node's: the take itself answers (x was
+    // never created: "no such actor", the take's 404), and no guest runs
+    // it. So the hand-made signature below is a node's, but for its time.
+    let path = "/actor/t/x/durable";
+    let r = exchange(
+        a.addr,
+        &post(
+            path,
+            "x-wasmkeep-take",
+            signed(path, "x-wasmkeep-take", &take, now()),
+            &take,
+        ),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.body.trim()),
+        (404, "no such actor"),
+        "a fresh take: {}",
+        r.body
+    );
+    // By a node whose clock is two minutes behind, outside the signature's
+    // window, or under a forged signature: refused, for a take and for a
+    // hand-off, even for a class this node does not serve (refused before
+    // the 404 a sender reads as "no such actor").
+    for path in ["/actor/t/y/durable", "/actor/nope/y/durable"] {
+        for (marker, body) in [
+            ("x-wasmkeep-take", &take),
+            ("x-wasmkeep-alarm-handoff", &hand_off),
+        ] {
+            let skewed = signed(path, marker, body, now() - 120_000);
+            for (what, headers) in [("skewed", skewed), ("forged", forged.to_owned())] {
+                let r = exchange(a.addr, &post(path, marker, headers, body)).await;
+                assert_eq!(r.status, 503, "{what} {marker} {path}: {}", r.body);
+            }
+        }
     }
-    // The actor ran neither.
-    let r = send(a.addr, "GET", path, "").await;
-    assert_eq!((r.status, r.body.trim()), (200, "0"), "{}", r.body);
+    // The actor ran none of them.
+    for path in ["/actor/t/x/durable", "/actor/t/y/durable"] {
+        let r = send(a.addr, "GET", path, "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "0"), "{path}: {}", r.body);
+    }
+    let r = send(a.addr, "GET", "/actor/t/y/attempts", "").await;
+    assert_eq!(r.body.trim(), "0", "no alarm armed");
 }
 
 /// ADR 0014: only a node's signed call may hand an alarm off. A client

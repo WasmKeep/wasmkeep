@@ -139,17 +139,21 @@ pub(crate) const COOLDOWNS_MAX: usize = 10_000;
 
 /// How long an actor's cooldown entry outlives its last step past
 /// [`COOLDOWNS_MAX`]: a refusal that came back within this keeps its
-/// backoff step. Twice the longest step (30 s, with up to 20 percent
-/// more), so the margin is more than the step itself.
+/// backoff step. Twice the longest step's base (30 s; with its jitter, up
+/// to 36 s), so the margin is more than the step itself.
 pub(crate) const COOLDOWN_KEPT: Duration = Duration::from_secs(60);
 
-/// The cooldowns of [`Pending`], with the size at which the next sweep
-/// runs: twice what the last one left, and at least [`COOLDOWNS_MAX`], so
-/// a map of entries all still cooling is not swept on every refusal.
+/// At most one sweep of the cooldowns this often: past
+/// [`COOLDOWNS_MAX`] entries all still cooling (an incident refusing
+/// more actors than that within a minute), the map is not swept on every
+/// refusal, and is swept again once they are done.
+pub(crate) const COOLDOWN_SWEEP_EVERY: Duration = Duration::from_secs(5);
+
+/// The cooldowns of [`Pending`], and when the next sweep may run.
 #[derive(Debug, Default)]
 struct Cooldowns {
     by_key: HashMap<String, (u32, tokio::time::Instant, Cooldown)>,
-    sweep_at: usize,
+    next_sweep: Option<tokio::time::Instant>,
 }
 
 /// Why an actor's acquisitions wait ([`Pending::cooldown`]).
@@ -285,19 +289,20 @@ impl Pending {
         const STEPS: [u64; 6] = [1, 2, 4, 8, 16, 30];
         let mut cooldowns = self.cooldowns.lock().unwrap_or_else(|p| p.into_inner());
         let cooldowns = &mut *cooldowns;
+        let now = tokio::time::Instant::now();
         if !cooldowns.by_key.contains_key(key)
-            && cooldowns.by_key.len() >= cooldowns.sweep_at.max(COOLDOWNS_MAX)
+            && cooldowns.by_key.len() >= COOLDOWNS_MAX
+            && cooldowns.next_sweep.is_none_or(|at| now >= at)
         {
             // Bounded (issue #484, item 4): forgetting an actor long done
             // cooling only resets its backoff to the first step, and makes
             // `was_refused` false, so an expiry pass takes the record's
             // last write for its idle origin, later than the one it
             // carries: the actor expires later, never sooner.
-            let now = tokio::time::Instant::now();
             cooldowns
                 .by_key
                 .retain(|_, (_, until, _)| *until + COOLDOWN_KEPT > now);
-            cooldowns.sweep_at = cooldowns.by_key.len().saturating_mul(2);
+            cooldowns.next_sweep = Some(now + COOLDOWN_SWEEP_EVERY);
         }
         let entry =
             cooldowns

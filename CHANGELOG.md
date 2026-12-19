@@ -71,7 +71,7 @@ The text under a version's heading is its GitHub release text
   not visible, or on its witness's store, kept its entry until it
   activated on this node again, for the life of the process. Past 10,000
   entries, a refusal of a new actor now drops those whose last step ended
-  more than a minute ago. An actor still cooling down is never dropped;
+  more than a minute ago (at most one such sweep every 5 seconds). An actor still cooling down is never dropped;
   one dropped starts its backoff again from the first step, and an idle
   expiry pass then reads its record's last write as its idle origin, so
   it expires later, never sooner.
