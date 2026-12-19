@@ -1215,8 +1215,7 @@ fn reopened_frames(seed: u64) -> (Vec<Frame>, Clients) {
 fn an_older_source_round_never_replaces_a_newer_copy() {
     let seed = 36;
     let (f, c) = reopened_frames(seed);
-    let source = shard(0);
-    let target = shard(1);
+    let (source, target) = (shard(0), shard(1));
     // Each frame's source row and target row, as the bucket holds them.
     let rows: Vec<(Option<change::ChangeRow>, Option<change::ChangeRow>)> = f
         .iter()
@@ -1263,14 +1262,37 @@ fn an_older_source_round_never_replaces_a_newer_copy() {
         })
         .collect();
     assert!(!olders.is_empty());
+    let (cases, failures) = source_put_back(seed, &f, &c, &picked, &olders);
+    eprintln!("{cases} cases, bases {picked:?}, older frames {olders:?}");
+    assert!(
+        failures.is_empty(),
+        "{} of {cases} cases read a newer round's copy:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Each base of `f` with the source put back alone to each earlier frame of
+/// `olders`, the policy off and a source that never gives up (the restore
+/// comes a minute after the base, past the model's give-up, and a cancel
+/// would drop the target's copy before the source sent anything): every
+/// alarm runs, one server per point throughout, the target's round never
+/// goes down, and the map settles. Returns the number of cases and those
+/// where a key reads other than what the shard serving it held at the
+/// restore.
+fn source_put_back(
+    seed: u64,
+    f: &[Frame],
+    c: &Clients,
+    bases: &BTreeSet<usize>,
+    olders: &[usize],
+) -> (usize, Vec<String>) {
+    let (source, target) = (shard(0), shard(1));
     let mut failures = Vec::new();
     let mut cases = 0;
-    for &base in &picked {
-        for &t in &olders {
+    for &base in bases {
+        for &t in olders.iter().filter(|t| **t < base) {
             let case = format!("base {base}, source put back to frame {t}");
-            // A source that never gives up: the restore comes a minute
-            // after the base, past the model's give-up, and a cancel would
-            // drop the target's copy before any page of the older round.
             let w = restored_with(
                 Config {
                     give_up_after_ms: 0,
@@ -1282,7 +1304,7 @@ fn an_older_source_round_never_replaces_a_newer_copy() {
             );
             let off = w.deliver(DRIVER, KEEPER, "auto", &auto::encode_auto(None));
             assert_eq!(off.map(|a| a.0), Ok(200), "{case}");
-            let expected = served_at_restore(&w, &c);
+            let expected = served_at_restore(&w, c);
             let mut kept = target_round(&w, &target).unwrap_or(0);
             let mut n = 0;
             while !w.quiescent() && n < 5_000 {
@@ -1291,7 +1313,7 @@ fn an_older_source_round_never_replaces_a_newer_copy() {
                 };
                 w.now.set(w.now.get().max(at));
                 w.fire(&name);
-                one_server(&w, &c, &case);
+                one_server(&w, c, &case);
                 if let Some(r) = target_round(&w, &target) {
                     assert!(
                         r >= kept,
@@ -1302,7 +1324,7 @@ fn an_older_source_round_never_replaces_a_newer_copy() {
                 n += 1;
             }
             assert!(w.quiescent(), "{case}: not quiescent");
-            settled_after_restore(&w, &c, &case);
+            settled_after_restore(&w, c, &case);
             let wrong = served_values(&w, &expected);
             if !wrong.is_empty() {
                 failures.push(format!("{case}: {wrong:?}"));
@@ -1310,10 +1332,56 @@ fn an_older_source_round_never_replaces_a_newer_copy() {
             cases += 1;
         }
     }
-    eprintln!("{cases} cases, bases {picked:?}, older frames {olders:?}");
+    (cases, failures)
+}
+
+/// #686, item 1, in one round: a source put back inside its copy while its
+/// target took pages it sent later, in the same round. The round alone
+/// cannot tell these apart (a source put back to round 1 that reopens takes
+/// round 2 again); the source's mark of the pages it sent can. The bases
+/// are the frames of round 1 of [`reopened_frames`] where the source is past
+/// its grant and the target holds pages (its seal of round 1 included); the
+/// source is put back to every earlier frame of the change.
+#[test]
+fn a_source_put_back_inside_its_round_never_keeps_a_newer_copy() {
+    let seed = 36;
+    let (f, c) = reopened_frames(seed);
+    let (source, target) = (shard(0), shard(1));
+    let rows: Vec<(Option<change::ChangeRow>, Option<change::ChangeRow>)> = f
+        .iter()
+        .map(|fr| {
+            let w = restored(seed, fr, &[]);
+            (w.change_row(&source), w.change_row(&target))
+        })
+        .collect();
+    let granted = |i: usize| {
+        rows[i].0.as_ref().is_some_and(|r| {
+            r.op.is_some()
+                && r.round == 1
+                && matches!(
+                    r.step,
+                    Step::Copying | Step::Closed | Step::Sealed | Step::Committed
+                )
+        })
+    };
+    let bases: Vec<usize> = (0..f.len())
+        .filter(|i| {
+            granted(*i)
+                && rows[*i]
+                    .1
+                    .as_ref()
+                    .is_some_and(|t| t.step == Step::Incoming && t.have.unwrap_or(0) > 0)
+        })
+        .collect();
+    assert!(bases.len() > 2, "{bases:?}");
+    let picked: BTreeSet<usize> = bases.iter().copied().collect();
+    let olders: Vec<usize> = (0..f.len()).filter(|i| granted(*i)).collect();
+    let (cases, failures) = source_put_back(seed, &f, &c, &picked, &olders);
+    eprintln!("{cases} cases, bases {picked:?}");
+    assert!(cases > 10, "{cases} cases, bases {bases:?}");
     assert!(
         failures.is_empty(),
-        "{} of {cases} cases read a newer round's copy:\n{}",
+        "{} of {cases} cases read a copy the restore took back:\n{}",
         failures.len(),
         failures.join("\n")
     );
