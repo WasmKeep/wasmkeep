@@ -437,8 +437,15 @@ function clean(env: Env, store: Store, c: Config, r: ChangeRow): Next {
 function finish(env: Env, r: ChangeRow, now: bigint): Next {
     if (!flush(env))
         return now + 50n;
-    const op = opOf(r);
-    if (callOrFail(env, peer(r), 'done', u64s(op))?.status !== 200 || callOrFail(env, keeper(env), 'end', u64s(op))?.status !== 200)
+    const op = opOf(r), d = callOrFail(env, peer(r), 'done', u64s(op));
+    // The target was put back by a restore to before it opened (#786). Its
+    // copy sealed in this round is complete: it opens it again, and the next
+    // `done` ends the change. Any other copy is refused as not sealed, and the
+    // range is lost (`check`'s line `lost`): the source keeps asking, and
+    // holds the keeper's grant, so that nothing more changes the map.
+    if (d?.status === 409 && new TextDecoder().decode(d.body).startsWith('not open'))
+        return callOrFail(env, peer(r), 'open', u64s(op, r.round, r.version ?? corrupt()))?.status === 200 ? 'continue' : failed(env, r, now);
+    if (d?.status !== 200 || callOrFail(env, keeper(env), 'end', u64s(op))?.status !== 200)
         return failed(env, r, now);
     transaction(env, false, db => { deleteChange(db); setEnded(db, op); outcome(db, r.request, op, 'done', now); });
     flush(env);

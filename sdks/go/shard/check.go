@@ -55,6 +55,11 @@ const (
 	// NotHeld: the hold does not name shard Shard. Does not make the
 	// report unclean.
 	NotHeld
+	// Lost (#786): Span is a range shard Shard's change Op moved past its
+	// commit, that no shard serves: the source has cleaned it or is
+	// cleaning it, and its target, put back by a restore to before it
+	// opened the range, holds no copy sealed in the source's round.
+	Lost
 )
 
 // Line is one line of a check's report; the fields its kind names are set.
@@ -122,6 +127,8 @@ func (l Line) String() string {
 		return "change " + u(l.Shard) + " " + u(l.Op) + " " + l.Step
 	case NotHeld:
 		return "not-held " + u(l.Shard)
+	case Lost:
+		return "lost " + u(l.Shard) + " " + u(l.Op) + " " + l.Span.String()
 	}
 	return "?"
 }
@@ -193,6 +200,32 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 		}
 		return false
 	}
+	// Past its commit, a change's range is the target's (#786): the source
+	// is cleaning it or has cleaned it. Served by none, it is lost, unless
+	// the target holds the copy sealed in the source's round, which the
+	// source opens again.
+	reopens := func(c *ChangeView) bool {
+		t, ok := names.ShardNumber(c.Peer)
+		if !ok {
+			return false
+		}
+		v := seen(t)
+		if v == nil || v.Change == nil {
+			return false
+		}
+		tc := v.Change
+		sameOp := (tc.Op == nil && c.Op == nil) || (tc.Op != nil && c.Op != nil && *tc.Op == *c.Op)
+		return !tc.Source && sameOp && tc.Step == "incoming" && tc.Sealed != 0 && tc.Sealed == c.Round
+	}
+	lostAt := func(p uint64) *moving {
+		for i := range moves {
+			c := moves[i].c
+			if c.Span.Contains(p) && (c.Step == "cleaning" || c.Step == "finishing") && !reopens(c) {
+				return &moves[i]
+			}
+		}
+		return nil
+	}
 	// The elementary segments: every boundary any shard or the map holds.
 	set := map[uint64]bool{0: true}
 	for n := uint64(0); n < count; n++ {
@@ -241,7 +274,7 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 		}
 		return nil
 	}
-	var two, none, unnamed []Line
+	var two, none, lost, unnamed []Line
 	for i, lo := range cuts {
 		seg := Span{Lo: lo, Unbounded: true}
 		if i+1 < len(cuts) {
@@ -261,8 +294,16 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 		}
 		if len(serving) > 1 {
 			two = extend(two, Line{Kind: Two, Span: seg, Shards: serving})
-		} else if len(serving) == 0 && !inChange(lo) {
-			none = extend(none, Line{Kind: Unserved, Span: seg})
+		} else if len(serving) == 0 {
+			if mv := lostAt(lo); mv != nil {
+				var op uint64
+				if mv.c.Op != nil {
+					op = *mv.c.Op
+				}
+				lost = extend(lost, Line{Kind: Lost, Shard: mv.shard, Op: op, Span: seg})
+			} else if !inChange(lo) {
+				none = extend(none, Line{Kind: Unserved, Span: seg})
+			}
 		}
 		if m != nil {
 			for _, n := range serving {
@@ -274,6 +315,7 @@ func Analyze(names Names, highest *uint64, shards []*ShardView, keeper *KeeperSt
 	}
 	lines = append(lines, two...)
 	lines = append(lines, none...)
+	lines = append(lines, lost...)
 	lines = append(lines, unnamed...)
 	brings := func(op *uint64, me string) bool {
 		for _, mv := range moves {
@@ -410,6 +452,8 @@ func extend(lines []Line, l Line) []Line {
 				same = slices.Equal(last.Shards, l.Shards)
 			case Unnamed:
 				same = last.Shard == l.Shard && last.Named == l.Named
+			case Lost:
+				same = last.Shard == l.Shard && last.Op == l.Op
 			}
 			if same {
 				// A range's count is the range's, not the segment's.

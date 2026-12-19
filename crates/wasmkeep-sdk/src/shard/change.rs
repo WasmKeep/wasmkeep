@@ -1498,8 +1498,22 @@ fn finish<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Er
     }
     let op = op_of(row)?;
     let target = peer(row)?;
-    if !matches!(env.call(&target, "done", u64s(&[op])), Ok((200, _))) {
-        return failed(env, row, now);
+    match env.call(&target, "done", u64s(&[op])) {
+        Ok((200, _)) => {}
+        // The target was put back by a restore to before it opened (#786).
+        // Its copy sealed in this round is complete: it opens it again, and
+        // the next `done` ends the change. Any other copy is refused as not
+        // sealed, and the range is lost (`check`'s line `lost`): the source
+        // keeps asking, and holds the keeper's grant, so that nothing more
+        // changes the map.
+        Ok((409, body)) if body.starts_with(b"not open") => {
+            let body = u64s(&[op, row.round, row.version.ok_or_else(corrupt)?]);
+            return match env.call(&target, "open", body) {
+                Ok((200, _)) => Ok(Next::Continue),
+                _ => failed(env, row, now),
+            };
+        }
+        _ => return failed(env, row, now),
     }
     let keeper = keeper_of(env)?;
     let body = end_body(env, row, op, "done")?;

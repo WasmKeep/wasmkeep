@@ -582,8 +582,12 @@ def decode_shard_view(body: bytes) -> ShardView:
 @dataclass
 class Line:
     """One line of a check's report: `kind` is no-number, no-map, no-keeper,
-    silent, beyond, two, none, incoming, unnamed, grant, ungranted, orphan,
-    behind, aside, change or not-held; the fields it names are set. str() is the
+    silent, beyond, two, none, lost, incoming, unnamed, grant, ungranted,
+    orphan, behind, aside, change or not-held; the fields it names are set.
+    `lost` (#786): a range a change past its commit moved, that no shard
+    serves; the source `shard` has cleaned it or is cleaning it, and its
+    target, put back by a restore to before it opened, holds no copy sealed
+    in the source's round. str() is the
     line as report-vectors.txt writes it."""
 
     kind: str
@@ -614,6 +618,8 @@ class Line:
             return f"two {sp} {','.join(str(n) for n in self.shards)}"
         if k == "none":
             return f"none {sp}"
+        if k == "lost":
+            return f"lost {self.shard} {self.op} {sp}"
         if k == "incoming":
             return f"incoming {self.shard} {sp} sealed={self.sealed}"
         if k == "unnamed":
@@ -660,6 +666,8 @@ def _extend(lines: List[Line], line: Line) -> None:
                 same = last.shards == line.shards
             elif line.kind == "unnamed":
                 same = last.shard == line.shard and last.named == line.named
+            elif line.kind == "lost":
+                same = last.shard == line.shard and last.op == line.op
             if same:
                 # A range's count is the range's, not the segment's.
                 last.hi = line.hi
@@ -713,6 +721,19 @@ def analyze(
     def in_change(p: int) -> bool:
         return any(_contains(c.lo, c.hi, p) for _, c in moving)
 
+    def reopens(c: ChangeView) -> bool:
+        """The target holds the copy sealed in the source's round, which the
+        source opens again."""
+        t = names.shard_number(c.peer)
+        tc = seen(t).change if t is not None and seen(t) else None
+        return bool(tc and not tc.source and tc.op == c.op and tc.step == "incoming" and tc.sealed != 0 and tc.sealed == c.round)
+
+    def lost_at(p: int) -> Optional[Tuple[int, ChangeView]]:
+        """Past its commit, a change's range is the target's (#786): the
+        source is cleaning it or has cleaned it. Served by none, it is lost,
+        unless the target holds the sealed copy."""
+        return next(((n, c) for n, c in moving if _contains(c.lo, c.hi, p) and c.step in ("cleaning", "finishing") and not reopens(c)), None)
+
     # The elementary segments: every boundary any shard or the map holds.
     cuts = {0}
     for n in visible:
@@ -742,6 +763,7 @@ def analyze(
 
     two: List[Line] = []
     none: List[Line] = []
+    lost: List[Line] = []
     unnamed: List[Line] = []
     for i, lo in enumerate(ordered):
         hi = ordered[i + 1] if i + 1 < len(ordered) else None
@@ -751,13 +773,17 @@ def analyze(
             named = next((e.target for e in m.entries if _contains(e.lo, e.hi, lo)), "")
         if len(serving) > 1:
             _extend(two, Line("two", lo=lo, hi=hi, shards=list(serving)))
-        elif not serving and not in_change(lo):
-            _extend(none, Line("none", lo=lo, hi=hi))
+        elif not serving:
+            at = lost_at(lo)
+            if at:
+                _extend(lost, Line("lost", shard=at[0], op=at[1].op or 0, lo=lo, hi=hi))
+            elif not in_change(lo):
+                _extend(none, Line("none", lo=lo, hi=hi))
         if m is not None:
             for n in serving:
                 if names.shard(n) != named:
                     _extend(unnamed, Line("unnamed", shard=n, lo=lo, hi=hi, named=named, rows=range_at(n, lo).rows))  # type: ignore[union-attr]
-    lines += two + none + unnamed
+    lines += two + none + lost + unnamed
     for n in visible:
         v = seen(n)
         if v is None:
