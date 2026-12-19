@@ -595,6 +595,59 @@ mod tests {
         }
     }
 
+    /// A reserved entry (an acquisition that read it is unfinished) is
+    /// retired by a record below its generation too, as by a remote
+    /// successor: the unfinished acquisition's later end, and the old
+    /// hold's release landing, leave nothing behind.
+    #[test]
+    fn a_reserved_entry_is_retired_by_a_record_below_it() {
+        let mut heads = LocalHeads::default();
+        heads.register(&hold(7, Some(at(7, 12)), None));
+        let mine = record(Some(("a", "i1")), 7);
+        assert!(
+            heads
+                .prepare("owners/x", Some(&mine), 8, "a", "i1")
+                .is_some()
+        );
+        assert_eq!(heads.get("owners/x").map(|e| e.reserved), Some(1));
+        assert!(
+            heads
+                .prepare("owners/x", Some(&record(None, 2)), 3, "a", "i1")
+                .is_none()
+        );
+        assert!(heads.is_empty());
+        heads.finished("owners/x");
+        heads.released("owners/x", 7);
+        assert!(heads.is_empty());
+    }
+
+    /// After the retire, the new incarnation's hold registers its own
+    /// entry (an entry of a higher generation would have kept it out), and
+    /// the next acquisition carries that one, set below its generation.
+    #[test]
+    fn the_new_incarnations_hold_registers_after_the_retire() {
+        let mut heads = LocalHeads::default();
+        heads.register(&hold(7, Some(at(7, 12)), None));
+        assert!(
+            heads
+                .prepare("owners/x", Some(&record(None, 2)), 3, "a", "i1")
+                .is_none()
+        );
+        heads.register(&hold(3, Some(at(3, 4)), None));
+        assert_eq!(heads.get("owners/x").map(|e| e.generation), Some(3));
+        let carried = heads.prepare(
+            "owners/x",
+            Some(&record(Some(("a", "i1")), 3)),
+            4,
+            "a",
+            "i1",
+        );
+        assert_eq!(carried.map(|r| (r.head, r.set_at)), Some((at(3, 4), 3)));
+        // The old hold's release landing late does not touch it.
+        heads.released("owners/x", 7);
+        assert_eq!(heads.get("owners/x").map(|e| e.generation), Some(3));
+    }
+
     /// A release that lands while an acquisition that read the entry is
     /// unfinished (its write unanswered) keeps the entry until it ends.
     #[test]

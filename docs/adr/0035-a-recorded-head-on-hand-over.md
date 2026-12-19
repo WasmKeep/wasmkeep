@@ -977,5 +977,20 @@ delete` and a whole-app restore refuse; its record keys go only if an
 operator removes `state/default/default/` by hand, which the refusal
 says to do with the nodes stopped. Removed while one runs, its entries
 met an absent record (dropped) or, once a new record was written, a
-lower generation: this rule covers the second. Tested in
-`local_heads::tests::a_record_below_the_entrys_generation_retires_it`.
+lower generation: this rule covers the second.
+
+The rule relies on the record's GET being current: strongly consistent
+GETs remain a requirement for ownership (see Decision). A stale read
+that returned a lower generation would drop the entry early. That fails
+open: the acquisition carries less evidence, never another
+incarnation's.
+
+Left open (#800): a recreated record that has reached the entry's
+generation or above is not told apart (a partial close: also retire on a
+record at the entry's generation naming another holder); and a stronger
+design would carry nothing on a lower read but drop the entry only once
+that acquisition's write lands or its hold registers.
+
+Tested in `local_heads::tests`: `a_record_below_the_entrys_generation_retires_it`,
+`a_reserved_entry_is_retired_by_a_record_below_it` and
+`the_new_incarnations_hold_registers_after_the_retire`.
