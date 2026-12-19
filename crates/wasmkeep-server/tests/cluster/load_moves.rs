@@ -10,6 +10,11 @@
 //! 300 s, a rest of 5 s instead of 600 s, one start per 100 ms.
 
 use super::*;
+use tokio::task::JoinSet;
+
+fn mailbox_starts() -> u64 {
+    metric(r#"wasmkeep_mailbox_wait_seconds_count{tenant="default",app="default",class="t"}"#)
+}
 
 /// Residents each node has room for: nine on one node is a fill of 750.
 const ROOM: usize = 12;
@@ -27,6 +32,16 @@ fn settings() -> wasmkeep_cluster::rebalance::by_load::Settings {
 /// A node of class `t` with room for [`ROOM`] residents, placement on, and
 /// moves by load on when `by_load`.
 async fn load_node(id: &str, data: &Path, store: &Arc<dyn ObjectStore>, by_load: bool) -> Node {
+    configured(id, data, store, by_load, |_| {}).await
+}
+
+async fn configured(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    by_load: bool,
+    adjust: impl FnOnce(&mut ActorConfig),
+) -> Node {
     node_configured(
         id,
         data,
@@ -41,6 +56,7 @@ async fn load_node(id: &str, data: &Path, store: &Arc<dyn ObjectStore>, by_load:
             let cluster = config.cluster.as_mut().unwrap();
             cluster.rebalance_by_load = by_load;
             cluster.load_move_settings = Some(settings());
+            adjust(config);
         },
     )
     .await
@@ -65,7 +81,22 @@ async fn fill(node: &Node, id: &str, names: &[String]) {
 /// Moves by load of this test's process that ended `moved` (nextest runs
 /// each test in a process of its own).
 fn moved_total() -> u64 {
-    let series = r#"wasmkeep_load_moves_total{tenant="default",app="default",outcome="moved"}"#;
+    outcome("moved")
+}
+
+fn outcome(end: &str) -> u64 {
+    metric(&format!(
+        r#"wasmkeep_load_moves_total{{tenant="default",app="default",outcome="{end}"}}"#
+    ))
+}
+
+fn kept(reason: &str) -> u64 {
+    metric(&format!(
+        r#"wasmkeep_load_moves_kept_total{{tenant="default",app="default",reason="{reason}"}}"#
+    ))
+}
+
+fn metric(series: &str) -> u64 {
     let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
     page.lines()
         .find_map(|l| l.strip_prefix(series)?.trim().parse().ok())
@@ -279,4 +310,404 @@ async fn nothing_moves_by_load_when_off_or_toward_a_node_without_the_word() {
     // Off, a node publishes no `above=` key at all.
     assert!(b.service.load_moves_above_for_tests().is_none());
     each_held_once(&store, &a, &all, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn load_rule_skips_a_running_event() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = load_node("a", da.path(), &store, true).await;
+    fill(&a, "a", &names("x", 4)).await;
+    // First in address order if eligible.
+    let before = mailbox_starts();
+    let mut events = JoinSet::new();
+    let event = events.spawn(send(a.addr, "POST", "/actor/t/x0/sleep?ms=12000", ""));
+    eventually("x0 event started", async || mailbox_starts() > before).await;
+    let b = load_node("b", db.path(), &store, true).await;
+    eventually("another actor moved during the event", async || {
+        kept("event") > 0 && b.service.resident() > 0
+    })
+    .await;
+    assert!(!event.is_finished());
+    assert_eq!(lease_holder(&store, "x0").await.as_deref(), Some("a"));
+    let reply = events.join_next().await.unwrap().unwrap();
+    assert_eq!(
+        (reply.node.as_deref(), reply.body.trim()),
+        (Some("a"), "slept")
+    );
+    assert_eq!(outcome("busy"), 0);
+}
+
+// On one thread, the move task cannot yield between recording its
+// outcome and judging the target. No other take can clear a penalty.
+#[tokio::test]
+async fn load_rule_deleted_before_take_does_not_penalize_the_target() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = configured("a", da.path(), &store, true, long_rest).await;
+    fill(&a, "a", &names("z", 3)).await;
+    resting(&a, 3).await;
+    fill(&a, "a", &names("x", 1)).await;
+    // Starting b compiles Wasm synchronously. Keep a's only runtime
+    // thread free to renew its one-second leases during a slow compile.
+    let path = db.path().to_owned();
+    let bucket = Arc::clone(&store);
+    let b = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(load_node("b", &path, &bucket, true))
+    })
+    .await
+    .unwrap();
+    b.service.hold_takes_for_tests(true);
+    eventually("take waiting after release", async || {
+        b.service.takes_held_for_tests() > 0
+    })
+    .await;
+    assert_eq!(starts(&[&a]), 1);
+    assert_eq!(lease_holder(&store, "x0").await, None);
+    // Model a completed erase in the release/take gap. An operator
+    // request can itself wait behind the move. The fresh target checks
+    // existence by listing this actor's history.
+    use object_store::ObjectStoreExt as _;
+    let history = actor_keys(&store, "x0").await;
+    assert!(!history.is_empty());
+    for key in history {
+        store.delete(&key.into()).await.unwrap();
+    }
+    assert!(actor_keys(&store, "x0").await.is_empty());
+    b.service.hold_takes_for_tests(false);
+    eventually("gone counts as failed", async || outcome("failed") == 1).await;
+    assert_eq!(b.service.takes_refused_for_tests(), 0);
+    assert_eq!(a.service.doubts_for_tests("b"), (false, false));
+    assert!(b.service.rebalance_taken_ago("t", "x0").is_none());
+    assert_eq!(
+        a.service
+            .send_take_for_tests("b", "t", "x0", Duration::ZERO)
+            .await,
+        "NoSuchActor"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn load_rule_requires_a_positive_pool_claim() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db, dc) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let pooled = |config: &mut ActorConfig| {
+        pool_total::with_total(2)(config);
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.placement = true;
+        // The two peers leaving below must not pause the positive case.
+        cluster.rebalance_settings = Some(wasmkeep_cluster::rebalance::Settings {
+            away: Duration::ZERO,
+            ..wasmkeep_cluster::rebalance::Settings::for_period(cluster.heartbeat)
+        });
+        config.connections.get_mut("main").unwrap().classes = ["t".to_owned()].into();
+    };
+    let a = configured("a", da.path(), &store, true, pooled).await;
+    fill(&a, "a", &names("x", ROOM)).await;
+    // aa holds the second claim without accepting load moves. At 12/48
+    // each empty peer has a gap of three, one per potential sender.
+    let dir = tempfile::tempdir().unwrap();
+    let holder = configured("aa", dir.path(), &store, false, pooled).await;
+    eventually("aa has the second claim", async || {
+        holder.service.pool_bound("main") == Some(1)
+    })
+    .await;
+    let b = configured("b", db.path(), &store, true, pooled).await;
+    eventually("b has no claim and sees its peers", async || {
+        all_seen() && b.service.pool_bound("main") == Some(0)
+    })
+    .await;
+    let before = kept("pool");
+    eventually("zero claim alone blocks moves", async || {
+        kept("pool") >= before + 3
+    })
+    .await;
+    assert_eq!(starts(&[&a]), 0);
+    let c = load_node("c", dc.path(), &store, true).await;
+    eventually("mutual discovery", async || all_seen()).await;
+    assert_eq!(a.service.pool_bound("main"), Some(1));
+    assert_eq!(b.service.pool_bound("main"), Some(0));
+    assert_eq!(c.service.pool_bound("main"), None);
+    let before = kept("pool");
+    eventually("passes held by pool", async || kept("pool") >= before + 3).await;
+    assert_eq!(starts(&[&a, &b, &c]), 0);
+    assert_eq!(a.service.resident(), ROOM);
+    // A live lease missing the binding also prevents confirming a raise.
+    drop(c);
+    after_stopped(dc.path()).await;
+    drop(holder);
+    eventually("b gets a positive claim", async || {
+        b.service.pool_bound("main") == Some(1)
+    })
+    .await;
+    eventually("b took x0", async || {
+        moved_total() > 0 && lease_holder(&store, "x0").await.as_deref() == Some("b")
+    })
+    .await;
+    assert!(b.service.resident() > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn load_rule_respects_an_operators_move() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = load_node("a", da.path(), &store, true).await;
+    fill(&a, "a", &names("z", 3)).await;
+    let b = load_node("b", db.path(), &store, true).await;
+    eventually("mutual discovery", async || all_seen()).await;
+    fill(&b, "b", &["first".into()]).await;
+    request_move(&store, "first", "a").await;
+    eventually("a took first", async || {
+        a.service.rebalance_taken_ago("t", "first").is_some()
+    })
+    .await;
+    // The operator's actor sorts before all the alternatives.
+    eventually("a gives away another actor", async || {
+        kept("rest") > 0 && moved_total() > 0
+    })
+    .await;
+    assert!(a.service.rebalance_taken_ago("t", "first").unwrap() < settings().rest);
+    assert_eq!(lease_holder(&store, "first").await.as_deref(), Some("a"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn load_rule_take_record_outlives_the_stay_and_expires_at_rest() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = load_node("a", da.path(), &store, true).await;
+    fill(&a, "a", &names("x", 4)).await;
+    let stay = Duration::from_millis(600);
+    let b = configured("b", db.path(), &store, true, |config| {
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.rebalance_settings = Some(wasmkeep_cluster::rebalance::Settings {
+            stay,
+            ..wasmkeep_cluster::rebalance::Settings::for_period(cluster.heartbeat)
+        });
+    })
+    .await;
+    let age = || b.service.rebalance_taken_ago("t", "x0");
+    eventually(
+        "record survives several ticks past the shortened stay",
+        async || age().is_some_and(|t| t > stay * 2),
+    )
+    .await;
+    let observed = std::time::Instant::now();
+    let elapsed = age().unwrap();
+    eventually("take record pruned", async || age().is_none()).await;
+    assert!(elapsed + observed.elapsed() >= settings().rest);
+    assert_eq!(lease_holder(&store, "x0").await.as_deref(), Some("b"));
+}
+
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+async fn connect(via: SocketAddr, name: &str) -> Socket {
+    tokio_tungstenite::connect_async(format!("ws://{via}/actor/t/{name}"))
+        .await
+        .unwrap()
+        .0
+}
+
+async fn restart(socket: &mut Socket) {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let frame = tokio::time::timeout(Duration::from_secs(90), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let Message::Close(Some(close)) = frame else {
+        panic!("expected close, got {frame:?}")
+    };
+    assert_eq!(u16::from(close.code), 1012);
+}
+
+// Keep the other residents out of consideration while the node stays hot.
+async fn resting(a: &Node, n: usize) {
+    for name in names("z", n) {
+        assert!(a.service.take_for_tests("t", &name).await);
+    }
+}
+
+fn long_rest(config: &mut ActorConfig) {
+    config
+        .cluster
+        .as_mut()
+        .unwrap()
+        .load_move_settings
+        .as_mut()
+        .unwrap()
+        .rest = Duration::from_secs(60);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn load_rule_event_after_the_look_ends_the_move_busy() {
+    use futures_util::SinkExt;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = configured("a", da.path(), &store, true, |config| {
+        long_rest(config);
+        config.wall_per_event = Duration::from_secs(90);
+    })
+    .await;
+    fill(&a, "a", &names("z", 3)).await;
+    resting(&a, 3).await;
+    let mut socket = connect(a.addr, "x").await;
+    let b = load_node("b", db.path(), &store, true).await;
+    eventually("x selected for a move", async || starts(&[&a]) == 1).await;
+    restart(&mut socket).await;
+    // Withhold the close reply until the only new mailbox job has started.
+    let before = mailbox_starts();
+    let mut events = JoinSet::new();
+    let addr = a.addr;
+    let event = events.spawn(async move {
+        let req = "POST /actor/t/x/sleep?ms=70000 HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        tokio::time::timeout(Duration::from_secs(95), try_exchange_unbounded(addr, req))
+            .await.unwrap().unwrap()
+    });
+    eventually("x event started", async || mailbox_starts() > before).await;
+    socket.flush().await.unwrap();
+    // Socket stall (10 s) plus move wait (30 s), with 15 s on either side.
+    tokio::time::timeout(Duration::from_secs(55), async {
+        while outcome("busy") == 0 {
+            assert!(!event.is_finished());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("move never ended busy");
+    assert!(!event.is_finished());
+    assert_eq!(b.service.resident(), 0);
+    assert_eq!(lease_holder(&store, "x").await.as_deref(), Some("a"));
+    let reply = events.join_next().await.unwrap().unwrap();
+    assert_eq!(
+        (reply.node.as_deref(), reply.body.trim()),
+        (Some("a"), "slept")
+    );
+}
+
+// Drive the production decision with the same eligible actor and peer
+// on both sides of a refill, independently of heartbeat scheduling.
+fn check_socket_budget() {
+    use wasmkeep_cluster::{
+        membership::{DrainState, Load},
+        placement::RoomLoad,
+        rebalance::{self, by_load},
+    };
+
+    let local = by_load::Local {
+        node: rebalance::Local {
+            node: "a",
+            version: env!("CARGO_PKG_VERSION"),
+            on: true,
+            draining: false,
+            lease_valid: true,
+            away: &[],
+        },
+        actors: 4,
+        actor_room: Some(8),
+        homing: false,
+    };
+    let load = RoomLoad {
+        load: Load::default(),
+        actor_room: Some(12),
+        socket_room: Some(1000),
+    };
+    let rebalance = rebalance::Settings::for_period(Duration::from_millis(100));
+    let peer = by_load::Peer {
+        node: rebalance::Peer {
+            node: "b",
+            version: local.node.version,
+            drain: Some(DrainState::Serving),
+            drain_requested: false,
+            reachable: true,
+            serving_for: Some(rebalance.settle),
+            can_take: true,
+            load: Some(load),
+            failed: false,
+        },
+        usable: Some(load),
+        word: true,
+        sent: 0,
+        claims: &[],
+    };
+    let actor = by_load::Held {
+        key: "x0",
+        resident_for: settings().resident_for,
+        taken: None,
+        fixed: false,
+        busy: false,
+        in_event: false,
+        sockets: 1,
+        pools: &[],
+    };
+    let mut trigger = by_load::Trigger::default();
+    let mut pass = |now, sockets_left| {
+        by_load::decide(
+            local,
+            &[peer],
+            &[actor],
+            by_load::Budget {
+                in_flight: 0,
+                in_flight_max: rebalance.in_flight,
+                sockets_left,
+                since_start: None,
+            },
+            &mut trigger,
+            now,
+            rebalance,
+            settings(),
+        )
+    };
+    let now = settings().above_for;
+    let _ = pass(Duration::ZERO, 1);
+    assert_eq!(pass(now, 1).start.unwrap().key, "x0");
+    let empty = rebalance::Budget {
+        in_flight: 0,
+        sockets_left: 0,
+    };
+    let stopped = pass(now, empty.sockets_left);
+    assert!(stopped.start.is_none());
+    assert_eq!(stopped.kept, [by_load::Kept::Sockets]);
+    let next = empty.refilled(rebalance::SOCKETS_PER_PERIOD);
+    assert_eq!(pass(now, next.sockets_left).start.unwrap().target, "b");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn load_rule_socket_budget_and_reconnect() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    check_socket_budget();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = configured("a", da.path(), &store, true, long_rest).await;
+    fill(&a, "a", &names("z", 3)).await;
+    resting(&a, 3).await;
+    let mut original = connect(a.addr, "x0").await;
+    let b = load_node("b", db.path(), &store, true).await;
+    restart(&mut original).await;
+    original.flush().await.unwrap();
+    eventually("socket actor moved", async || moved_total() == 1).await;
+    assert_eq!(starts(&[&a]), 1);
+    assert_eq!(
+        metric(r#"wasmkeep_load_moves_sockets_closed_total{tenant="default",app="default"}"#),
+        1
+    );
+    assert_eq!(lease_holder(&store, "x0").await.as_deref(), Some("b"));
+    let mut socket = connect(a.addr, "x0").await;
+    let ping = Message::text("reconnected");
+    socket.send(ping.clone()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("reconnect echo timed out")
+            .unwrap()
+            .unwrap(),
+        ping
+    );
+    assert_eq!(b.service.websockets(), 1);
 }
