@@ -23,8 +23,9 @@ from: they ship in the next release, not in 0.16.1.
   `wk_aggregate`, the mapped key-value client `wk_kv_map` and
   `wk_shard_admin`, a port of the Go SDK's, and the Zig SDK wraps them as
   `wk.directory`, `wk.aggregate`, `wk.kv.MapClient` and `wk.shard.Admin`.
-  The C tests run the shared pattern vectors, and a C and a Zig front pass
-  the cross-language map and tree tests. Builds now compile
+  The C tests run the shared pattern vectors, and the new examples
+  `c-sharded-kv` and `zig-sharded-kv` pass the cross-language map and
+  tree tests. Builds now compile
   `wasmkeep_patterns.c` with the other SDK files; `wasmkeep.h` adds
   `wk_call_response_header_count` and `wk_call_response_header`, and
   `WK_KV_CLOSED` (Zig: `error.Closed`) is new.

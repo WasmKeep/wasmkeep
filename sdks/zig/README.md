@@ -173,7 +173,8 @@ order routes use it.
 
 Examples: [counter](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-counter),
 [chat room](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-chat-room),
-[jobs](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-jobs).
+[jobs](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-jobs),
+[sharded key-value](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-sharded-kv).
 
 ## License
 

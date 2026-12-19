@@ -7,6 +7,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "wasmkeep_wire.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -930,7 +931,8 @@ static void io_sleep(io_t io, uint64_t ms) {
     return;
   }
   struct timespec t = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
-  while (nanosleep(&t, &t) != 0) {
+  /* Only an interrupted sleep goes on, for what is left of it. */
+  while (nanosleep(&t, &t) != 0 && errno == EINTR) {
   }
 }
 

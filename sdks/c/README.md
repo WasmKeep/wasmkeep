@@ -207,5 +207,5 @@ wk_workflow_status_free(&s);
 The guide is [Workflows](../../docs/workflows.md#c); the jobs app's
 order routes use it.
 
-Examples: [counter](../../examples/c-counter), [chat room](../../examples/c-chat-room), [jobs](../../examples/c-jobs).
+Examples: [counter](../../examples/c-counter), [chat room](../../examples/c-chat-room), [jobs](../../examples/c-jobs), [sharded key-value](../../examples/c-sharded-kv).
 For Zig, see the [Zig SDK](../zig), built on this one.

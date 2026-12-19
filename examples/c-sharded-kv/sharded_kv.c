@@ -1,17 +1,24 @@
-/* A test guest for crates/wasmkeep-server/tests/patterns_langs.rs: the
- * routes of tests/guests/go-patterns (but /heap, which is Go's) over the C
- * SDK's pattern callers, against the Rust node classes (`kv` and
- * `directory` of examples/sharded-kv, `leaf` and `sum` of an aggregation
- * tree). Deployed as class `app`; each name is its own actor.
+/* A sharded key-value store and a page-view tree, with the app in C: an HTTP
+ * API over the C SDK's pattern callers (wasmkeep_patterns.h), against the
+ * Rust node classes (`kv` and `directory` of examples/sharded-kv, `leaf` and
+ * `sum` of an aggregation tree). Deployed as class `app`; each name is its
+ * own actor (`app/main`, `app/w0`, ...). crates/wasmkeep-server/tests/
+ * patterns_langs.rs runs it, as it runs the Go and Zig fronts.
  *
- * The sharded map `users` (route Shape(2), then the map as the shards say):
- * PUT, GET and DELETE /kv/<key>, GET /kv?prefix=P, POST /admin/setup?n=N,
- * /admin/split?lo=L&at=A, /admin/merge?lo=L&keep=left|right,
- * /admin/move?lo=L&at=A, /admin/cancel, GET /admin/status, POST
- * /admin/check?highest=H and /admin/repair?highest=H.
+ * The map `users`, routed by the shape setup(2) builds, then by the map as
+ * the shards say: PUT, GET and DELETE /kv/<key>, GET /kv?prefix=P.
  *
- * The aggregation tree `views` (route Directory): POST /hit/<page> (key:
- * the x-key header), POST /tree/setup?n=N, GET /tree/read. */
+ * Administration (open here: put the app's own access check in front of it
+ * before exposing it): POST /admin/setup?n=N, /admin/split?lo=L&at=A,
+ * /admin/merge?lo=L&keep=left|right, /admin/move?lo=L&at=A, /admin/cancel;
+ * GET /admin/status (`idle <shards>` or `busy <op>`, then `<shard> <rows>`
+ * per shard); POST /admin/check?highest=H and /admin/repair?highest=H (the
+ * report's lines, then `clean` (200) or `not clean` (409)).
+ *
+ * The aggregation tree `views` (route Directory): POST /hit/<page> adds 1 to
+ * `total` and `page:<page>` (key: the x-key header), POST /tree/setup?n=N
+ * grows the tree, GET /tree/read answers the counts of `total` and
+ * `page:a`. */
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>

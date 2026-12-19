@@ -159,6 +159,9 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
 - **Python** calls a map from 0.16: `kv.MapClient("kv", "users")` and
   `shard.Admin("kv", "users")` ([Python](#python)). The classes stay Rust
   or TypeScript.
+- **C and Zig** call a map from 0.17: `wk_kv_map_client("kv", "users")`
+  and `wk_shard_admin_of("kv", "users")` ([C](#c)), `wk.kv.MapClient` and
+  `wk.shard.Admin` ([Zig](#zig)). The classes stay Rust or TypeScript.
 - **Versions**: from 0.16 the map's wire (`wasmkeep-shard/v1/`) is frozen,
   so shards and callers built from different SDK releases work together
   and can be rebuilt in any order
@@ -621,7 +624,7 @@ From 0.17 the C SDK also calls a [store on a map](#a-store-on-a-map-preview)
 and an aggregation tree (declared in `wasmkeep_patterns.h`), whose classes
 stay Rust or TypeScript: `wk_kv_map` is the mapped client, `wk_shard_admin`
 the operator's calls, `wk_directory` reads a map, and `wk_aggregate` adds
-to a tree:
+to a tree ([`examples/c-sharded-kv`](../examples/c-sharded-kv)):
 
 ```c
 wk_shard_admin admin = wk_shard_admin_of("kv", "users");
@@ -703,7 +706,8 @@ The differences from Rust are the C ones, in Zig terms:
 
 From 0.17 the Zig SDK also wraps the C SDK's pattern callers:
 `wk.kv.MapClient` (with `error.Closed`), `wk.shard.Admin`,
-`wk.directory.Client` and `wk.aggregate.Client`:
+`wk.directory.Client` and `wk.aggregate.Client`
+([`examples/zig-sharded-kv`](../examples/zig-sharded-kv)):
 
 ```zig
 const admin = wk.shard.Admin.init("kv", "users");     // comptime constants are fine

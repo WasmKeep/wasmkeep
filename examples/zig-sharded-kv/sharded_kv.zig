@@ -1,17 +1,10 @@
-// A test guest for crates/wasmkeep-server/tests/patterns_langs.rs: the
-// routes of tests/guests/go-patterns (but /heap, which is Go's) over the Zig
-// SDK's pattern callers, against the Rust node classes (`kv` and
-// `directory` of examples/sharded-kv, `leaf` and `sum` of an aggregation
-// tree). Deployed as class `app`; each name is its own actor.
-//
-// The sharded map `users` (route Shape(2), then the map as the shards say):
-// PUT, GET and DELETE /kv/<key>, GET /kv?prefix=P, POST /admin/setup?n=N,
-// /admin/split?lo=L&at=A, /admin/merge?lo=L&keep=left|right,
-// /admin/move?lo=L&at=A, /admin/cancel, GET /admin/status, POST
-// /admin/check?highest=H and /admin/repair?highest=H.
-//
-// The aggregation tree `views` (route Directory): POST /hit/<page> (key:
-// the x-key header), POST /tree/setup?n=N, GET /tree/read.
+// A sharded key-value store and a page-view tree, with the app in Zig: an
+// HTTP API over the Zig SDK's pattern callers (`wk.kv.MapClient`,
+// `wk.shard.Admin`, `wk.aggregate.Client`), against the Rust node classes
+// (`kv` and `directory` of examples/sharded-kv, `leaf` and `sum` of an
+// aggregation tree). The routes are those of examples/c-sharded-kv; see its
+// README. crates/wasmkeep-server/tests/patterns_langs.rs runs it, as it runs
+// the Go and C fronts.
 const std = @import("std");
 const wk = @import("wasmkeep");
 
