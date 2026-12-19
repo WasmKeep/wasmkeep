@@ -1533,8 +1533,12 @@ row), which the operator, who holds the URL, can read in the database
 anyway, and the database user and the client's host. The binding's
 password, if the text quotes it verbatim, is replaced with `<password>`
 first, where the call ran: the password of the pool it ran on, a retired
-one included. A start of it that the 4 KiB cut left at the end is
-replaced too. A password under 8 bytes is not replaced: a guest that can
+one included. It is replaced in the whole text the frame held, each
+whole occurrence, and only then is the text cut to 4 KiB: one across
+the cut is replaced whole (the marker may be cut). A start of it that
+the cut leaves at the end is left as written: replacing it would tell a
+guest that reads the log which guessed start was right, a byte at a
+time. A password under 8 bytes is not replaced: a guest that can
 read the log could otherwise test guesses (`SELECT 'guess'::int`) and
 see the marker. Other credentials a server writes into its text (or the
 password transformed) reach the log, which is the operator's, never the

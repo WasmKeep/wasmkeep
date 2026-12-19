@@ -205,12 +205,13 @@ timeout answers `unknown-outcome`: it may have been kept. `KILL
 QUERY` names the session by the id `CONNECTION_ID()` answered when it
 opened, in the round trip of its settings (the handshake's id is a
 32-bit field). The answer is used only when its low 32 bits are the
-handshake's id; a server that answers with an error, or with another id
-(a proxy's own session), keeps the handshake's id, and the node warns
-once:
-behind a proxy that shares one address between several servers it can
-reach another server's session of the same user, so point a binding at a
-server, or at a proxy that keeps a client's id to one server.
+handshake's id. A server that answers with an error keeps the
+handshake's id, with no warning; one that answers another id (a proxy's
+own session) keeps the handshake's id too, and the node warns, once per
+process. Behind a proxy that shares one address between several servers
+`KILL QUERY` can reach another server's session of the same user, so
+point a binding at a server, or at a proxy that keeps a client's id to
+one server.
 
 ## The session and its reset
 

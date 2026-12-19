@@ -95,9 +95,6 @@ const MAX_CONTROL: usize = 1 << 20;
 /// The most one row may be, whatever the cap: within one call's answer to
 /// an actor. A packet of 16 MiB or more comes split, and is refused.
 const MAX_ROW: usize = (1 << 24) - 1;
-/// The most of a server's error text read, in bytes: for the node's log
-/// and its own checks, never for the guest (#608).
-const MAX_MESSAGE: usize = 4096;
 /// The most columns a result may have: MySQL's own limit per table.
 pub(in crate::connect) const MAX_COLUMNS: usize = 4096;
 
@@ -413,10 +410,12 @@ fn sql_error(body: &[u8]) -> Result<SqlError, ReadError> {
         r.take(1)?;
         sqlstate = String::from_utf8_lossy(r.take(5)?).into_owned();
     }
-    // Bounded, whatever the packet held, and whichever command it
-    // answered.
+    // Whole, up to a control packet's bound (an error in a row stream can
+    // be as long as the call's cap, and each byte not UTF-8 becomes three):
+    // the password is replaced in it before it is cut for the log
+    // (`SqlError::redact`), never after.
     let rest = r.rest();
-    let message = String::from_utf8_lossy(&rest[..rest.len().min(MAX_MESSAGE)]).into_owned();
+    let message = String::from_utf8_lossy(&rest[..rest.len().min(MAX_CONTROL)]).into_owned();
     Ok(SqlError::mysql(code, &sqlstate, message))
 }
 
@@ -1330,7 +1329,7 @@ impl Conn {
                 }
             });
         let refused = match &answer {
-            Err(Failure::Mysql(e)) => self.refused_a_write(&Err::<(), _>(e.clone())),
+            Err(Failure::Mysql(e)) => self.refused_a_write(e),
             _ => false,
         };
         let reusable = self.reset_done().await && !refused;
@@ -1383,9 +1382,8 @@ impl Conn {
                 Ok(Ok((outcome, _))) => outcomes.push(outcome),
                 Ok(Err(mut e)) => {
                     e.set_statement(u32::try_from(i).ok());
-                    let e = Err(e);
                     self.refused_a_write(&e);
-                    return Ok((e.map_err(Failure::Mysql), false));
+                    return Ok((Err(Failure::Mysql(e)), false));
                 }
                 Err(f) => return Ok((Err(f), false)),
             }
@@ -1405,21 +1403,20 @@ impl Conn {
             }
             // Not committed: rolled back.
             Ok(Err(e)) => {
-                let e = Err(e);
                 let reusable = self.reset_done().await && !self.refused_a_write(&e);
-                Ok((e.map_err(Failure::Mysql), reusable))
+                Ok((Err(Failure::Mysql(e)), reusable))
             }
             Err(_) => Err(ReadError::Broken),
         }
     }
 
-    /// Whether `answer` is a write the server refused as read-only on a
+    /// Whether `e` answers a write the server refused as read-only on a
     /// binding that writes, so that the connection must not be reused: the
     /// server no longer takes writes (a failover, a demotion). The role
     /// records it, so over several hosts the choice of hosts closes this
     /// host's idle connections and goes through the hosts again.
-    fn refused_a_write<T>(&mut self, answer: &Result<T, SqlError>) -> bool {
-        let refused = !self.startup.read_only && matches!(answer, Err(e) if read_only_error(e));
+    fn refused_a_write(&mut self, e: &SqlError) -> bool {
+        let refused = !self.startup.read_only && read_only_error(e);
         if refused {
             self.role = Role {
                 standby: Some(true),
@@ -2021,6 +2018,46 @@ mod tests {
         let g = e.into_guest();
         assert_eq!(g.sqlstate, "HY000", "a SQLSTATE of the server's text");
         assert!(!g.message.contains("read-only option"));
+    }
+
+    /// The message is read whole from its packet, so the password is
+    /// replaced before the text is cut for the log: one across the cut is
+    /// never left in part.
+    #[test]
+    fn a_password_across_the_cut_is_replaced_whole() {
+        let bound = 4096;
+        for keep in 1..PASSWORD.len() {
+            let mut body = 1366u16.to_le_bytes().to_vec();
+            body.extend_from_slice(b"#HY000");
+            body.extend_from_slice(
+                format!("{}{PASSWORD} tail", "x".repeat(bound - keep)).as_bytes(),
+            );
+            let mut e = sql_error(&body).unwrap();
+            e.redact(PASSWORD);
+            let t = e.server_text();
+            assert_eq!(t.len(), bound, "{keep}");
+            let masked = format!("{}<password> tail", "x".repeat(bound - keep));
+            assert_eq!(t, &masked[..bound], "{keep}: {}", &t[t.len() - 20..]);
+        }
+    }
+
+    /// An error in a row stream can be as long as the call's cap (8 MiB),
+    /// and each byte that is not UTF-8 becomes three: the node converts at
+    /// most a control packet's bound of it, and keeps 4,096 bytes once the
+    /// password is replaced, which a password across the cut still is.
+    #[test]
+    fn a_long_error_not_utf8_stays_bounded() {
+        let keep = 5;
+        let mut body = 1366u16.to_le_bytes().to_vec();
+        body.extend_from_slice(b"#HY000");
+        body.extend_from_slice(format!("{}{PASSWORD}", "x".repeat(4096 - keep)).as_bytes());
+        body.resize(body.len() + (8 << 20), 0xff);
+        let mut e = sql_error(&body).unwrap();
+        assert!(e.held() <= 3 * MAX_CONTROL + 3, "{}", e.held());
+        e.redact(PASSWORD);
+        assert_eq!(e.held(), 4096);
+        let masked = format!("{}<password>", "x".repeat(4096 - keep));
+        assert_eq!(e.server_text(), &masked[..4096]);
     }
 
     #[test]

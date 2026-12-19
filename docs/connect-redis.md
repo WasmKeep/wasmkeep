@@ -130,8 +130,8 @@ password that is one all-capital word.
 The server's text goes to the node's log at `info`, one line per error
 handed on, with the app, the binding and the word, escaped as guest
 output is and cut at 4,096 bytes once escaped, the binding's password
-(8 bytes or more, also its start where the text was cut) replaced with
-`<password>`: the password of the pool the call ran on. A guest chooses
+(8 bytes or more) replaced with `<password>`, each whole occurrence,
+before the text is cut: the password of the pool the call ran on. A guest chooses
 much of that text (a script's error, a key it named) and one pipeline
 can answer a hundred errors, so these lines share the SQL connectors'
 rate: 50 a second per app (bursts of 100) and 1,000 for the process;
