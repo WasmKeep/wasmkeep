@@ -9,8 +9,8 @@ check passed.
 ## What 0.17.0 changes for an operator
 
 **Before upgrading the first node**, check how your guests handle SQL
-errors. Upgrade the nodes one at a time. Automatic resharding and moves
-by load are both off by default.
+and Redis errors. Upgrade the nodes one at a time. Automatic resharding
+and moves by load are both off by default.
 
 **After upgrading the last node**, use the 0.17 CLI to check each app's
 upgrade floor (the oldest version allowed to serve it). Preview the
@@ -36,18 +36,23 @@ Only then do nodes switch to checking the marker every three seconds.
 
 ## SQL and Redis errors
 
-**Breaking for guests that read SQL error text.** A 0.17 node replaces
-a PostgreSQL or MySQL server's message with its own. PostgreSQL's
+**Breaking for guests that read SQL or Redis error text.** A 0.17 node
+replaces a PostgreSQL or MySQL server's message with its own. PostgreSQL's
 `detail` is always empty. Match on `sqlstate` or MySQL's error number
 (`code`). If a guest reads a constraint name or the text of a `RAISE`
 or `SIGNAL`, give the errors it must distinguish their own SQLSTATEs
-before the roll. Redis still passes ordinary server errors through to
-the guest and hides the addresses in `MOVED` and `ASK` replies.
+before the roll.
+
+For Redis or Valkey, match on the first word of the error. A 0.17
+node keeps it if it is 1 to 16 letters `A-Z` (`WRONGTYPE`, `NOSCRIPT`)
+and uses `ERR` otherwise. The rest is the node's own text. If a script
+returns `MYAPP_LIMIT`, for instance, the guest now sees `ERR`.
 
 Review who can read the node's logs. At `info`, SQL errors can now
-include row values and MySQL user and host names. The node cuts each
-escaped message at 4,096 bytes and limits these lines to 50 per second
-per app and 1,000 per second per process.
+include row values and MySQL user and host names, and Redis errors can
+include keys and values. The node cuts each escaped message at 4,096
+bytes. SQL and Redis share the limits of 50 lines per second per app
+and 1,000 per second per process.
 
 MySQL sessions now run `SELECT CONNECTION_ID()` when they open so
 `KILL QUERY` can use the full session id. If a proxy returns its own id
@@ -118,8 +123,8 @@ Once the app's upgrade floor is 0.17, a node reads that one key every
 period, and the six only when it changed, at its start, and once a
 minute: about 0.43 GET/s per app and node instead of 2.
 
-- **Nothing changes before the finalize.** A 0.16 CLI writes no marker, so
-  0.17 nodes keep the six reads every period until
+- **Nodes still read all six keys before the finalize.** A 0.16 CLI
+  writes no marker, so 0.17 nodes keep the six reads every period until
   `wasmkeep cluster upgrade finalize` has raised the app's floor to 0.17
   (they read the floor once a minute to find out). A delete or a deploy
   made with a 0.16 `wasmkeep` during the roll is seen within a period, as
@@ -147,6 +152,8 @@ minute: about 0.43 GET/s per app and node instead of 2.
 - **The marker is not app data.** Backups do not carry it, and a restore
   writes it after its fence and after it removes the fence. `app delete`
   removes every key of the app but the tombstone and the marker, and
-  `deploy --recreate` does not count the marker as data left: removed, it
-  would read "absent" both before and after a delete, and a node would
-  not see the delete before its minute.
+  a 0.17 `deploy --recreate` does not count the marker as data left.
+  Without the marker a node could read "absent" both before and after
+  a delete and miss the delete until its next full read. Even before
+  the finalize, if you ran `app delete` with 0.17, run `deploy --recreate`
+  with 0.17 too, as 0.16.1 counts the marker as data left and refuses.
