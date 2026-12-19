@@ -575,7 +575,8 @@ app takes requests**, in this order:
    Without that number, or when a shard in the sequence does not
    answer, `check` reports what it found and **never answers "clean"**.
 3. `check` reports each range served by two shards, by none, held
-   `incoming`, or held by a shard the directory does not name.
+   `incoming`, or held by a shard the directory does not name, and a
+   range lost (A5): a change past its commit that no shard serves.
 4. `repair`, then `check` again, then deploy without the hold.
 
 `Admin::repair` applies one rule: **the directory decides who serves,
@@ -1433,9 +1434,9 @@ no listing. It runs `check`'s own analysis on its reading, with its
 next shard number less one in place of the listing's highest, its own
 status and the directory's map, and stops on:
 
-- any line that makes `check` unclean (`two`, `none`, `unnamed`,
-  `beyond`, `incoming`, `ungranted`, `orphan`, `behind`, `grant`,
-  `no-map`), except `silent`, which is a missed reading (A3);
+- any line that makes `check` unclean (`two`, `none`, `lost`, `stale`,
+  `unnamed`, `beyond`, `incoming`, `ungranted`, `orphan`, `behind`,
+  `grant`, `no-map`), except `silent`, which is a missed reading (A3);
 - an `aside` range, which `check` reports without blocking: the policy
   does not change a map that holds rows nobody serves (A8 says how an
   operator clears one);
@@ -1464,15 +1465,31 @@ This is not `check`, and some states it cannot see at all:
   that nothing ends: the policy answers `waiting`. Once the grant has
   been held longer than the source's `give_up_after` and 15 minutes
   more, it stops (`check`, line `grant`).
-- **A target put back behind a source past its commit.** The source
-  has cleaned its rows and goes on finishing; the target, put back to
-  before the change or into its copy, serves none of the range.
-  `check`'s analysis reads only a change in flight, so the map reads
-  clean. The policy waits under the grant and changes nothing. The
-  writes of that range are gone, which is why the hold comes before any
-  restore. This is a hole in `check` itself, for an operator's change as
-  much as an automatic one, and a gate for the 0.17 tag
-  ([#786](https://github.com/WasmKeep/wasmkeep/issues/786)).
+- **A target put back behind a source past its commit**
+  ([#786](https://github.com/WasmKeep/wasmkeep/issues/786)). The source
+  has cleaned its rows (`cleaning`, `finishing`); the target, put back
+  to before it opened the range, serves none of it. `check` reports the
+  range `lost <source> <op> <range>`, which blocks: the map is never read
+  clean while those writes are missing. The policy, which reads no shard
+  while it holds a grant (A6), waits under the source's grant and stops
+  on the `grant` line once it has been held past `give_up_after` and 15
+  minutes more. A source still `cleaning` deletes no more of its rows:
+  each batch sends `open` again first, and a target that has not opened
+  the range refuses it, so what the source still holds stays to export
+  or to copy again. Two cases are not lost. A target holding the copy sealed in the source's
+  round has every row: `check` reads the change in progress, and the
+  source, whose `done` is answered `not open`, sends `open` again. A
+  source still `committed` holds its rows: its `open` is refused as not
+  sealed (or the target knows no such change) and it copies again
+  (section 9's guard). A target put back further, to a point where it
+  served the range itself (a merge's target before the split it merges
+  back), serves the rows of that point, holds no row of the change and
+  has not ended it, and refuses the source's copy, whose range overlaps
+  its own: `check` reports the range `stale <source> <op> <range>`,
+  which blocks, from the source's seal on. The writes of a lost range come back only from a
+  restore: the target to after it opened the range, or the source to
+  before its cleaning, where it is `committed` and copies again. Which
+  is why the hold comes before any restore.
 - **A keeper put back** when no shard it reads saw a later `op` can have
   a next number below a shard that still serves, and will not see that
   shard.
@@ -1729,21 +1746,90 @@ from A1 to A10, it is here.
     keeper answers from its record with an op it ended), or a restored
     automatic change that ends uncommitted.
 
-  The cases where a target was put back behind a committed source are
-  listed as `check`'s blind spot (A5,
-  [#786](https://github.com/WasmKeep/wasmkeep/issues/786)): they never
-  settle, and the policy changes nothing there.
+  A map clean at the restore settles. A target put back behind a source
+  past its commit is `lost` at the restore (A5,
+  [#786](https://github.com/WasmKeep/wasmkeep/issues/786)); the sweep
+  asserts that the cases where `lost` is the only line, which `check`
+  read clean before, are exactly the 8 of the split's history where the
+  target goes back to before it opened, from the base where the source
+  is finishing. A directed case puts the target of a split whose first
+  `open` calls were lost back to every earlier frame, from the first
+  frame of each step past the commit: a `committed` source copies
+  again, a target holding the sealed copy is opened again, and every
+  other is `lost`, its source deleting no row in any alarm (TypeScript
+  runs the same case from a source `cleaning`). The sweep found a merge's
+  target put back to before the split, its source sealed: `stale`. `repair` refuses while
+  `check` reports a `lost` or `stale` line: past its commit with the
+  keeper or the map put back, it would finish the change
+  (`Adopt::Commit`), and the range would then read `none`. When several
+  changes over a range are past their commit (a restore brought an older
+  one back with its shard), the line names the newest.
 - The model is synchronous: A6's crossing of a reading and an operator's
   call is argued there, not run. Not built yet: a two-round model case
   for #686 item 2.
 - **#686.** Items 2 (`ForgetAside` only when the map names the source
   for none of the range), 3 (a merge's `holds` compares the target) and
-  4 (the `aside` call of A8) are built. Item 1, an older source round
-  replacing a target's newer sealed copy, is not: it needs the round on
-  `page` and `progress` and the target's refusal of an older one, with
-  model cases of its own, from in-flight restore bases. It is a gate
-  for the 0.17 tag. Until then the policy stays off by default, and the
-  hold comes before any restore. `clear_aside`'s `drop` also needs a
+  4 (the `aside` call of A8) are built. Item 1, a source put back by a
+  restore that leaves its target a copy of the history the restore took
+  back, is built:
+  - `page` and `progress` carry the source's round after the fields of
+    0.16 (a decoder of 0.16 ignores trailing bytes; one before 0.16
+    refuses them). The target keeps the highest round it took a page of
+    and answers it, but only to a source that sent a round. It refuses a
+    page, and an `open`, of an older round, whatever its sequence.
+  - A round is not enough: a source put back inside its round reopens
+    into the round numbers of the history it lost. So the source records
+    each attempt at a page, its seq and its id, in its row's `last_id`
+    (a source used it for nothing), before the flush that precedes the
+    page: what the bucket holds of the source covers every page that left
+    it. A seq alone is not enough: a page lost before the target, client
+    writes, then its retry (the same seq, the rows the writes left)
+    applied; a source put back between the two attempts would find the
+    target at its mark and go on from its cursor, never sending those
+    rows. The grant sets a mark of no page (`seq` 0) in the same
+    transaction, so a source put back to before its first page (asked, or
+    granted with its first `progress` calls lost) does not take a target
+    that holds pages of its round for its own copy. A target whose `have`
+    is past the mark, or at it with another page's `last_id`, or whose
+    round is past the source's, holds a history the source does not have
+    (a lost answer still matches: `progress` returns the id the target
+    recorded). A row granted by a source before 0.17 has no mark and
+    compares rounds alone, as that version did, until its next page: the
+    protection needs both sides on 0.17.
+  - The cost: an attempt delivered late (after its retry left) also
+    reads as another history, and the source empties the target and
+    copies the range again. That costs a copy, never a row.
+  - Either way, as for a target behind the copy (section 9), the source
+    empties the target and copies again. Every reset takes a new round,
+    past both the source's and the target's; `reset` carries it after the
+    op, and the target keeps it with the emptied range: the last batch
+    of `delete_range` and the row's save are one transaction, so it
+    refuses a late page of the emptied copy too. A
+    `reset` of a round the target already holds empties nothing: a late
+    or repeated one would empty the copy that came after it (the random
+    schedules found one emptying a sealed copy that then opened). A
+    source past its seal stays past it.
+  - A cleaning guard that passes ends the backoff a refused one (503)
+    started.
+  - The model puts each source back from bases where its target holds
+    pages of a later round (the sealed copy included), and inside its
+    round, and asserts the values each key reads against those the
+    restore left. Rust and TypeScript (Go and Python run no shard). A
+    directed case loses one attempt at a page, writes, and puts the source
+    back between the two attempts: a walk page and a page of `delta` in
+    Rust (79 of 1144 cases kept the later attempt with a mark of the seq
+    alone), a walk page in TypeScript (8 of 8; its model fences right
+    after the walk, so no page of `delta` leaves while clients write).
+    Another puts the source back to every frame before its first page,
+    its first `progress` calls lost, while the target holds pages of its
+    round: 1496 of 2379 cases in Rust and 16 of 16 in TypeScript failed
+    without the grant's mark.
+
+  During a rollout, a target of 0.15 refuses a page with the round
+  (trailing bytes), and has no `reset` (0.16 added it): the source
+  retries until it runs 0.16 or later.
+  The policy stays off by default, and the hold comes before any
+  restore. `clear_aside`'s `drop` also needs a
   clean `check` and the shard the map names serving every part of the
   range; `reopen` is refused when another shard serves any of it.
 - **Not built yet**: A9's node tests and cell M7.

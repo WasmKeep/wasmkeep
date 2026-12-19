@@ -186,6 +186,32 @@ pub enum Line {
     },
     /// A range served by no shard, and moved by no change in progress.
     Unserved { lo: u64, hi: Option<u64> },
+    /// A range a change past its commit moved (#786), that no shard serves:
+    /// its source (`shard`) has cleaned it or is cleaning it, and its
+    /// target was put back by a restore to before it opened the range, and
+    /// holds no copy sealed in the source's round. The writes of the range
+    /// since the target's copy are gone. They come back only from the
+    /// target's bucket history after it opened the range, or from the
+    /// source's before its cleaning (a source put back to `committed`
+    /// copies the range again).
+    Lost {
+        shard: u64,
+        op: u64,
+        lo: u64,
+        hi: Option<u64>,
+    },
+    /// A range a change past its seal moves, that its target serves from a
+    /// history before the change: put back by a restore to a point where it
+    /// served the range itself (before a split it merges back), it holds no
+    /// row of the change and has not ended it. It serves the rows of that
+    /// earlier point; the source (`shard`) holds the newer ones, and its
+    /// copy is refused (the range overlaps the target's).
+    Stale {
+        shard: u64,
+        op: u64,
+        lo: u64,
+        hi: Option<u64>,
+    },
     /// An `incoming` range that no change in progress is bringing.
     Incoming {
         shard: u64,
@@ -259,6 +285,8 @@ impl std::fmt::Display for Line {
                 write!(f, "two {} {}", span(*lo, *hi), s.join(","))
             }
             Self::Unserved { lo, hi } => write!(f, "none {}", span(*lo, *hi)),
+            Self::Lost { shard, op, lo, hi } => write!(f, "lost {shard} {op} {}", span(*lo, *hi)),
+            Self::Stale { shard, op, lo, hi } => write!(f, "stale {shard} {op} {}", span(*lo, *hi)),
             Self::Incoming {
                 shard,
                 lo,
@@ -352,10 +380,57 @@ pub fn analyze(
         .filter_map(|n| Some((n, seen(n)?.change.as_ref()?)))
         .filter(|(_, c)| c.source && c.step != "asked")
         .collect();
-    let in_change = |p: u64| {
+    let inside = |c: &ChangeView, p: u64| c.lo <= p && c.hi.is_none_or(|h| p < h);
+    // Past its commit, a change's range is the target's (#786): the source
+    // is cleaning it or has cleaned it. Served by none, it is lost, unless
+    // the target holds the copy sealed in the source's round, which the
+    // source opens again.
+    let past_commit = |c: &ChangeView| matches!(c.step.as_str(), "cleaning" | "finishing");
+    let reopens = |c: &ChangeView| {
+        names.shard_number(&c.peer).is_some_and(|t| {
+            seen(t).and_then(|tv| tv.change.as_ref()).is_some_and(|tc| {
+                !tc.source
+                    && tc.op == c.op
+                    && tc.step == "incoming"
+                    && tc.sealed != 0
+                    && tc.sealed == c.round
+            })
+        })
+    };
+    // The newest change over the point: an older one is a row a restore
+    // brought back with its shard (a merge's target put back to before
+    // the merge holds its own split's row).
+    let lost_at = |p: u64| {
         moving
             .iter()
-            .any(|(_, c)| c.lo <= p && c.hi.is_none_or(|h| p < h))
+            .filter(|(_, c)| inside(c, p) && past_commit(c) && !reopens(c))
+            .max_by_key(|(_, c)| c.op)
+            .map(|(n, c)| (*n, c.op.unwrap_or(0)))
+    };
+    let in_change = |p: u64| moving.iter().any(|(_, c)| inside(c, p));
+    // Past its seal, a change's target holds its row or has ended it. One
+    // serving the range with neither was put back to before the change,
+    // to rows of its own from an earlier history.
+    let stale_at = |p: u64, server: u64| {
+        moving
+            .iter()
+            .filter(|(_, c)| {
+                inside(c, p)
+                    && matches!(
+                        c.step.as_str(),
+                        "sealed" | "committed" | "cleaning" | "finishing"
+                    )
+                    && names.shard_number(&c.peer) == Some(server)
+                    && seen(server).is_some_and(|tv| {
+                        tv.ended < c.op.unwrap_or(0)
+                            && !tv
+                                .change
+                                .as_ref()
+                                .is_some_and(|tc| !tc.source && tc.op == c.op)
+                    })
+            })
+            .max_by_key(|(_, c)| c.op)
+            .map(|(n, c)| (*n, c.op.unwrap_or(0)))
     };
     // The elementary segments: every boundary any shard or the map holds.
     let mut cuts = vec![0u64];
@@ -396,6 +471,8 @@ pub fn analyze(
     };
     let mut two: Vec<Line> = Vec::new();
     let mut none: Vec<Line> = Vec::new();
+    let mut lost: Vec<Line> = Vec::new();
+    let mut stale: Vec<Line> = Vec::new();
     let mut unnamed: Vec<Line> = Vec::new();
     for (i, lo) in cuts.iter().copied().enumerate() {
         let hi = cuts.get(i + 1).copied();
@@ -415,8 +492,14 @@ pub fn analyze(
                     shards: serving.clone(),
                 },
             );
-        } else if serving.is_empty() && !in_change(lo) {
-            extend(&mut none, Line::Unserved { lo, hi });
+        } else if serving.is_empty() {
+            if let Some((shard, op)) = lost_at(lo) {
+                extend(&mut lost, Line::Lost { shard, op, lo, hi });
+            } else if !in_change(lo) {
+                extend(&mut none, Line::Unserved { lo, hi });
+            }
+        } else if let Some((shard, op)) = stale_at(lo, serving[0]) {
+            extend(&mut stale, Line::Stale { shard, op, lo, hi });
         }
         if map.is_some() {
             for n in &serving {
@@ -438,6 +521,8 @@ pub fn analyze(
     }
     lines.extend(two);
     lines.extend(none);
+    lines.extend(lost);
+    lines.extend(stale);
     lines.extend(unnamed);
     for n in 0..count {
         let Some(v) = seen(n) else { continue };
@@ -578,6 +663,30 @@ fn extend(lines: &mut Vec<Line>, line: Line) {
                 return;
             }
             (Line::Unserved { hi, .. }, Line::Unserved { lo, hi: h }) if *hi == Some(*lo) => {
+                *hi = *h;
+                return;
+            }
+            (
+                Line::Lost { shard, op, hi, .. },
+                Line::Lost {
+                    shard: s,
+                    op: o,
+                    lo,
+                    hi: h,
+                },
+            ) if *hi == Some(*lo) && shard == s && op == o => {
+                *hi = *h;
+                return;
+            }
+            (
+                Line::Stale { shard, op, hi, .. },
+                Line::Stale {
+                    shard: s,
+                    op: o,
+                    lo,
+                    hi: h,
+                },
+            ) if *hi == Some(*lo) && shard == s && op == o => {
                 *hi = *h;
                 return;
             }

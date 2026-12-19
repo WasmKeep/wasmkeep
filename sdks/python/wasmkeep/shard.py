@@ -582,8 +582,15 @@ def decode_shard_view(body: bytes) -> ShardView:
 @dataclass
 class Line:
     """One line of a check's report: `kind` is no-number, no-map, no-keeper,
-    silent, beyond, two, none, incoming, unnamed, grant, ungranted, orphan,
-    behind, aside, change or not-held; the fields it names are set. str() is the
+    silent, beyond, two, none, lost, incoming, unnamed, grant, ungranted,
+    orphan, behind, aside, change or not-held; the fields it names are set.
+    `stale`: a range a change past its seal moves, that its target serves
+    from a history before the change (no row of it, not ended): the source
+    `shard` holds the newer rows.
+    `lost` (#786): a range a change past its commit moved, that no shard
+    serves; the source `shard` has cleaned it or is cleaning it, and its
+    target, put back by a restore to before it opened, holds no copy sealed
+    in the source's round. str() is the
     line as report-vectors.txt writes it."""
 
     kind: str
@@ -614,6 +621,8 @@ class Line:
             return f"two {sp} {','.join(str(n) for n in self.shards)}"
         if k == "none":
             return f"none {sp}"
+        if k in ("lost", "stale"):
+            return f"{k} {self.shard} {self.op} {sp}"
         if k == "incoming":
             return f"incoming {self.shard} {sp} sealed={self.sealed}"
         if k == "unnamed":
@@ -660,6 +669,8 @@ def _extend(lines: List[Line], line: Line) -> None:
                 same = last.shards == line.shards
             elif line.kind == "unnamed":
                 same = last.shard == line.shard and last.named == line.named
+            elif line.kind in ("lost", "stale"):
+                same = last.shard == line.shard and last.op == line.op
             if same:
                 # A range's count is the range's, not the segment's.
                 last.hi = line.hi
@@ -713,6 +724,36 @@ def analyze(
     def in_change(p: int) -> bool:
         return any(_contains(c.lo, c.hi, p) for _, c in moving)
 
+    def reopens(c: ChangeView) -> bool:
+        """The target holds the copy sealed in the source's round, which the
+        source opens again."""
+        t = names.shard_number(c.peer)
+        tc = seen(t).change if t is not None and seen(t) else None
+        return bool(tc and not tc.source and tc.op == c.op and tc.step == "incoming" and tc.sealed != 0 and tc.sealed == c.round)
+
+    def stale_at(p: int, server: int) -> Optional[Tuple[int, ChangeView]]:
+        """Past its seal, a change's target holds its row or has ended it.
+        One serving the range with neither was put back to before the
+        change."""
+        found = None
+        for n, c in moving:
+            if not _contains(c.lo, c.hi, p) or c.step not in ("sealed", "committed", "cleaning", "finishing") or names.shard_number(c.peer) != server:
+                continue
+            tv = seen(server)
+            if tv and tv.ended < (c.op or 0) and not (tv.change and not tv.change.source and tv.change.op == c.op):
+                if found is None or (c.op or 0) > (found[1].op or 0):
+                    found = (n, c)
+        return found
+
+    def lost_at(p: int) -> Optional[Tuple[int, ChangeView]]:
+        """Past its commit, a change's range is the target's (#786): the
+        source is cleaning it or has cleaned it. Served by none, it is lost,
+        unless the target holds the sealed copy."""
+        # The newest change over the point: an older one is a row a restore
+        # brought back with its shard.
+        found = [(n, c) for n, c in moving if _contains(c.lo, c.hi, p) and c.step in ("cleaning", "finishing") and not reopens(c)]
+        return max(found, key=lambda m: m[1].op or 0) if found else None
+
     # The elementary segments: every boundary any shard or the map holds.
     cuts = {0}
     for n in visible:
@@ -742,6 +783,8 @@ def analyze(
 
     two: List[Line] = []
     none: List[Line] = []
+    lost: List[Line] = []
+    stale: List[Line] = []
     unnamed: List[Line] = []
     for i, lo in enumerate(ordered):
         hi = ordered[i + 1] if i + 1 < len(ordered) else None
@@ -751,13 +794,19 @@ def analyze(
             named = next((e.target for e in m.entries if _contains(e.lo, e.hi, lo)), "")
         if len(serving) > 1:
             _extend(two, Line("two", lo=lo, hi=hi, shards=list(serving)))
-        elif not serving and not in_change(lo):
-            _extend(none, Line("none", lo=lo, hi=hi))
+        elif not serving:
+            at = lost_at(lo)
+            if at:
+                _extend(lost, Line("lost", shard=at[0], op=at[1].op or 0, lo=lo, hi=hi))
+            elif not in_change(lo):
+                _extend(none, Line("none", lo=lo, hi=hi))
+        elif (st := stale_at(lo, serving[0])):
+            _extend(stale, Line("stale", shard=st[0], op=st[1].op or 0, lo=lo, hi=hi))
         if m is not None:
             for n in serving:
                 if names.shard(n) != named:
                     _extend(unnamed, Line("unnamed", shard=n, lo=lo, hi=hi, named=named, rows=range_at(n, lo).rows))  # type: ignore[union-attr]
-    lines += two + none + unnamed
+    lines += two + none + lost + stale + unnamed
     for n in visible:
         v = seen(n)
         if v is None:
@@ -1373,6 +1422,11 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
     for line in report.lines:
         if line.kind == "not-held":
             raise ShardError("refused", f"shard {line.shard} is not held: repair runs only while the hold names the map")
+    # A range lost or stale (#786) is the operator's: no rule brings its
+    # writes back, and finishing its change would hide it.
+    for line in report.lines:
+        if line.kind in ("lost", "stale"):
+            raise ShardError("refused", f"{line}: the range's writes are on no shard that serves it; restore its shards first (the target to after it opened the range, or the source to before its cleaning), then check again")
     m, keeper, highest = report.map, report.keeper, report.highest
     if highest is None or m is None or keeper is None:
         raise ShardError("refused", "check is not complete")

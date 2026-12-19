@@ -139,6 +139,17 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             "shard {n} is not held: repair runs only while the hold names the map"
         )));
     }
+    // A range lost or stale (#786) is the operator's: no rule brings its
+    // writes back, and finishing its change would hide it.
+    if let Some(l) = report
+        .lines
+        .iter()
+        .find(|l| matches!(l, Line::Lost { .. } | Line::Stale { .. }))
+    {
+        return Err(Error::Refused(format!(
+            "{l}: the range's writes are on no shard that serves it; restore its shards first (the target to after it opened the range, or the source to before its cleaning), then check again"
+        )));
+    }
     let (Some(highest), Some(map), Some(keeper)) = (report.highest, &report.map, &report.keeper)
     else {
         return Err(Error::Refused("check is not complete".into()));

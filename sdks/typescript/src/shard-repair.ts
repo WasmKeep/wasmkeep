@@ -124,6 +124,11 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
     const notHeld = report.lines.find(l => l.kind === 'not-held');
     if (notHeld && notHeld.kind === 'not-held')
         refused(`shard ${notHeld.shard} is not held: repair runs only while the hold names the map`);
+    // A range lost or stale (#786) is the operator's: no rule brings its
+    // writes back, and finishing its change would hide it.
+    const gone = report.lines.find(l => l.kind === 'lost' || l.kind === 'stale');
+    if (gone)
+        refused(`${lineText(gone)}: the range's writes are on no shard that serves it; restore its shards first (the target to after it opened the range, or the source to before its cleaning), then check again`);
     const { highest, map, keeper } = report;
     if (highest === undefined || !map || !keeper)
         return refused('check is not complete');

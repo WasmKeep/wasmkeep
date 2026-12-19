@@ -153,6 +153,35 @@ from: they ship in the next release, not in 0.16.1.
   the next runtime due reads the peer itself. A runtime still waiting for
   another's early read when its period ends also plans that read again
   in its next period.
+- **A source put back by a restore never leaves its target a copy of the
+  history the restore took back** (#686): `page` and `progress` carry the
+  source's round after the fields of 0.16, a target refuses a page or an
+  `open` of an older round, and a source empties a target whose copy is
+  past the last page it sent or past its round, then copies again. A
+  source records each attempt at a page (its seq and id) in its change
+  row before the page leaves, and a mark of no page when the keeper grants
+  the change, so a target holding another attempt at the same page, or a
+  page the source never sent, is emptied too. `reset` carries the new
+  round, and a late `reset` of a round the target already holds empties
+  nothing. Rust and TypeScript. The protections need both the source and
+  the target on this version: a change granted before the upgrade
+  compares rounds alone until its next page. A target of 0.15 refuses the
+  new `page` and `progress` (the round after their fields), and has no
+  `reset` at all (0.16 added it); upgrade every shard before
+  resharding.
+- **`check` reports a range lost when a restore puts its target back
+  behind a committed source** (#786): its source has cleaned the rows and
+  no shard serves it. The new line `lost SOURCE OP RANGE` blocks, in the
+  Rust, TypeScript, Go and Python analysers; the map no longer reads
+  clean while those writes are missing. A target holding the copy sealed
+  in the source's round is opened again instead. A source cleaning its
+  rows sends `open` again before each batch, so it deletes nothing more
+  once its target no longer serves the range (Rust and TypeScript). A
+  target put back to a point where it served the range itself, before
+  the change, is the line `stale SOURCE OP RANGE`, which blocks too.
+  Each line names the newest change past its commit over the range, and
+  `repair` refuses while either is reported (its rules would finish the
+  change and hide the range).
 - **`repair` sets a range aside only when the map names the source for
   none of it** (#686): a range it names in part serves again instead.
   Rust, TypeScript, Go and Python planners, with a shared vector.

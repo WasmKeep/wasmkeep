@@ -4,7 +4,7 @@
 #
 # highest, shards, map, keeper: as in report-vectors.txt (the map's version
 # is 1); a shard may start with "@N ", the highest op it has ended. steps: the plan, ";" separated, in order, or "refused" (the report
-# is incomplete, or a shard is not held):
+# is incomplete, a shard is not held, or a range is lost or stale):
 #   raise op=N shard=S  the keeper's counters raised past op N, to shard S
 #   abandon N           the keeper's grant N, whose source has no change
 #   end-target S N      shard S's open target change N, no source naming it
@@ -52,7 +52,7 @@
 1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:sealed:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|-/5|raise op=6 shard=2;adopt 0 6 committed 1
 1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:sealed:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:1|0-max:0|-/5|raise op=6 shard=2;adopt 0 6 cancel
 1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;-|0-max:0|-/5|raise op=6 shard=2;adopt 0 6 cancel
-1|0-8000000000000000:serving/src:6:finishing:8000000000000000-max:1;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/5|raise op=6 shard=2;adopt 0 6 committed 1
+1|0-8000000000000000:serving/src:6:finishing:8000000000000000-max:1;@6 8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/5|raise op=6 shard=2;adopt 0 6 committed 1
 # a change still asking for its grant, which the keeper does not hold:
 # forgotten (adopt with op 0); what it overlaps waits for the next round
 1|0-max:serving/src:-:asked:8000000000000000-max:-;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|raise op=1 shard=2;adopt 0 0 forget
@@ -83,3 +83,7 @@
 1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:closed:8000000000000000-max:1;@4 -|0-8000000000000000:0,8000000000000000-max:1|-/3|raise op=4 shard=2;adopt 0 4 cancel
 # ... and one that serves it ended that op after opening it: on from its commit
 1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:closed:8000000000000000-max:1;@4 8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/3|raise op=4 shard=2;adopt 0 4 committed 1
+# #786: a range lost (its source past its commit, its target put back before
+# it opened) or stale is the operator's: refused
+1|0-8000000000000000:serving/src:4:finishing:8000000000000000-max:1;-|0-8000000000000000:0,8000000000000000-max:1|4:0/3|refused
+1|0-max:serving;8000000000000000-max:closed/src:4:sealed:8000000000000000-max:0|0-max:0|4:1/3|refused

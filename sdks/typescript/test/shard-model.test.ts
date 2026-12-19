@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { World, HALF, KEEPER, Rng, type Fate } from './shard-model';
-import { loadChange, saveChange, rangesIn, admitIn, recordDelta, pt, heldIn } from '../src/shard-node';
+import { loadChange, saveChange, rangesIn, admitIn, recordDelta, pt, heldIn, wakeIfLost } from '../src/shard-node';
 import { decodePage, decodeProgress, encodeProgress, encodeAsk, decodeShardStatus, decodeKeeperStatus, parseRefusal, defaultConfig, u64s, Names, type Ask } from '../src/shard-state';
 import { analyze, decodeShardView, lineText } from '../src/shard-restore';
 import { KvStore, keyRequest, listRequest, onAlarmWith } from '../src/kv-mapped';
 import { decodeListing } from '../src/kv-map-client';
-import { Writer, toBytes, hex } from '../src/wire';
-import { point } from '../src/directory-state';
+import { Writer, Reader, toBytes, hex } from '../src/wire';
+import { point, lookup } from '../src/directory-state';
 const split: Ask = { lo: 0n, hi: undefined, kind: { kind: 'split', at: HALF } };
 function prepare(kind: string, seed = 100): World {
     const w = new World(seed);
@@ -418,3 +418,368 @@ test('model: the hold refuses keys and stops every step', () => {
         w.close();
     }
 });
+/** #686, item 1: a source put back to an older round of its change, or to
+ * an earlier point of the same round, while its target holds pages the
+ * restore took back. The first last page is applied and its answer lost,
+ * the target is then out of reach until the source reopens (round 2), and
+ * keys are written throughout. The source is put back alone to each
+ * earlier copy of its bucket; once every alarm has run, each key reads what
+ * the source held at the restore, never the newer copy or a mix. */
+test('model: a source put back behind its target never keeps the copy the restore took back (#686)', () => {
+    const value = (w: World, name: string, key: Uint8Array): string | undefined => {
+        const r = KvStore.row(w.env(name), key);
+        if (!r)
+            return;
+        const rd = new Reader(r.data);
+        rd.u64();
+        rd.u64();
+        return hex(rd.bytes()!);
+    };
+    const keys = Array.from({ length: 16 }, (_, i) => toBytes('k' + i));
+    // One history, with the source's bucket after each event.
+    const history = (): { copies: { round: bigint; step: string; snap: unknown }[]; w: World } => {
+        const w = new World(7, 16);
+        w.config = { ...w.config, giveUpAfterMs: 0n };
+        const source = w.start(split);
+        let seenLast = false, blocked = 0, opens = 0;
+        w.script = (_f, to, op, b) => {
+            if (op === 'page' && !seenLast && decodePage(b).last > 0n) {
+                seenLast = true;
+                return 'after';
+            }
+            if (seenLast && to === 'kv/m.1' && blocked < 6) {
+                blocked++;
+                return 'before';
+            }
+            if (op === 'open' && opens < 3) {
+                opens++;
+                return 'before';
+            }
+            return 'deliver';
+        };
+        const copies: { round: bigint; step: string; snap: unknown }[] = [];
+        for (let i = 0; i < 400; i++) {
+            if (!w.step())
+                break;
+            if (i % 2 === 0)
+                w.put(keys[i % keys.length], toBytes(`h${i}`));
+            const r = loadChange(w.env(source));
+            if (r && r.op !== undefined)
+                copies.push({ round: r.round, step: r.step, snap: w.bucketOf(source) });
+            const t = loadChange(w.env('kv/m.1'));
+            // Stop with the target holding round 2's pages, before it opens.
+            if (r && r.round >= 2n && t?.step === 'incoming' && t.sealed >= 2n)
+                break;
+        }
+        return { copies, w };
+    };
+    const probe = history();
+    const t = loadChange(probe.w.env('kv/m.1'));
+    probe.w.close();
+    assert(t && t.step === 'incoming' && t.sealed >= 2n, `target ${t?.step} sealed ${t?.sealed}`);
+    const olders = probe.copies.filter(c => ['copying', 'closed'].includes(c.step)).length;
+    assert(olders > 4, `${olders} earlier copies`);
+    let cases = 0;
+    for (let n = 0; n < probe.copies.length; n++) {
+        const { copies, w } = history();
+        try {
+            const back = copies[n];
+            if (!['copying', 'closed'].includes(back.step))
+                continue;
+            w.putBack('kv/m.0', back.snap as never);
+            const expected = keys.map(k => value(w, 'kv/m.0', k));
+            for (let i = 0; i < 3000; i++) {
+                for (const [name] of w.actors)
+                    wakeIfLost(w.env(name));
+                if (!w.step())
+                    break;
+            }
+            for (const [name] of w.actors)
+                assert.equal(loadChange(w.env(name)), undefined, `copy ${n}: ${name} still changing`);
+            keys.forEach((k, i) => {
+                const named = lookup(w.directory.map, point(k)).target;
+                assert.equal(value(w, named, k), expected[i], `copy ${n} (round ${back.round}, ${back.step}): k${i} on ${named}`);
+            });
+            cases++;
+        }
+        finally {
+            w.close();
+        }
+    }
+    assert(cases > 4, `${cases} cases`);
+    console.log(`#686: ${cases} restores of the source behind its target`);
+});
+/** #786: a target put back by a restore behind a source that has begun its
+ * cleaning, in a split whose first `open` calls are lost. The target is put
+ * back alone to each earlier copy of its bucket where it has not opened the
+ * range. Holding the copy sealed in the source's round, it is opened again
+ * and the change ends, every key reading that copy; any other, the source
+ * deletes no more of its rows and stays `cleaning`. */
+test('model: a source cleaning never deletes the last copy of a target put back before it opened (#786)', () => {
+    const value = (w: World, name: string, key: Uint8Array): string | undefined => {
+        const r = KvStore.row(w.env(name), key);
+        if (!r)
+            return;
+        const rd = new Reader(r.data);
+        rd.u64();
+        rd.u64();
+        return hex(rd.bytes()!);
+    };
+    const keys = Array.from({ length: 16 }, (_, i) => toBytes('k' + i));
+    const upper = keys.filter(k => point(k) >= HALF);
+    type Copy = { step?: string; sealed: bigint; snap: unknown };
+    const history = (): { copies: Copy[]; w: World; round: bigint } => {
+        const w = new World(11, 16);
+        w.config = { ...w.config, giveUpAfterMs: 0n };
+        const source = w.start(split);
+        let opens = 0;
+        w.script = (_f, _to, op) => {
+            if (op === 'open' && opens < 3) {
+                opens++;
+                return 'before';
+            }
+            return 'deliver';
+        };
+        const copies: Copy[] = [];
+        for (let i = 0; i < 400; i++) {
+            if (!w.step())
+                break;
+            if (i % 2 === 0)
+                w.put(keys[i % keys.length], toBytes(`h${i}`));
+            const t = loadChange(w.env('kv/m.1'));
+            copies.push({ step: t?.step, sealed: t?.sealed ?? 0n, snap: w.bucketOf('kv/m.1') });
+            const r = loadChange(w.env(source));
+            if (r?.step === 'cleaning')
+                return { copies, w, round: r.round };
+        }
+        throw new Error('the source never reached its cleaning');
+    };
+    const seen = { opened: 0, kept: 0 };
+    const probe = history();
+    probe.w.close();
+    for (let n = 0; n < probe.copies.length; n++) {
+        if (probe.copies[n].step === 'open')
+            continue;
+        const { copies, w, round } = history();
+        try {
+            const back = copies[n];
+            w.putBack('kv/m.1', back.snap as never);
+            const sealed = back.step === 'incoming' && back.sealed === round;
+            const onSource = upper.map(k => value(w, 'kv/m.0', k));
+            const onTarget = upper.map(k => value(w, 'kv/m.1', k));
+            for (let i = 0; i < 3000; i++) {
+                for (const [name] of w.actors)
+                    wakeIfLost(w.env(name));
+                if (!w.step())
+                    break;
+            }
+            if (sealed) {
+                for (const [name] of w.actors)
+                    assert.equal(loadChange(w.env(name)), undefined, `copy ${n}: ${name} still changing`);
+                upper.forEach((k, i) => assert.equal(value(w, 'kv/m.1', k), onTarget[i], `copy ${n}: key ${i}`));
+                seen.opened++;
+            }
+            else {
+                assert.equal(loadChange(w.env('kv/m.0'))?.step, 'cleaning', `copy ${n}`);
+                assert.deepEqual(upper.map(k => value(w, 'kv/m.0', k)), onSource, `copy ${n}: the source deleted rows`);
+                seen.kept++;
+            }
+        }
+        finally {
+            w.close();
+        }
+    }
+    assert(seen.opened > 0 && seen.kept > 0, JSON.stringify(seen));
+    console.log(`#786: ${JSON.stringify(seen)}`);
+});
+/** #686, item 1, inside one page: a page lost before it reaches the target,
+ * writes in its range, then its retry (the same `seq`, what the writes left)
+ * applied. A source put back between the two attempts has the rows as they
+ * were and a mark of that `seq`; the target's `have` equals it, but holds
+ * the other attempt. The source is put back to each copy of its bucket from
+ * the lost attempt to the retry; once every alarm has run, each key reads
+ * what the source held. (A walk page: this model fences right after the
+ * walk, so no page of `delta` leaves while clients write; the Rust model
+ * runs that case.) */
+test('model: a source put back between two attempts of a page never keeps the later one (#686)', () => {
+    const value = (w: World, name: string, key: Uint8Array): string | undefined => {
+        const r = KvStore.row(w.env(name), key);
+        if (!r)
+            return;
+        const rd = new Reader(r.data);
+        rd.u64();
+        rd.u64();
+        return hex(rd.bytes()!);
+    };
+    const keys = Array.from({ length: 16 }, (_, i) => toBytes('k' + i));
+    // Keys the clients first write between the two attempts.
+    const fresh = Array.from({ length: 8 }, (_, i) => toBytes('n' + i));
+    const checked = [...keys, ...fresh];
+    const isWalked = (b: Uint8Array) => b.length === 1 && b[0] === 2;
+    const history = (seed: number, walk: boolean): { copies: unknown[]; w: World } => {
+        const w = new World(seed, 16);
+        w.config = { ...w.config, giveUpAfterMs: 0n };
+        w.start(split);
+        let lostSeq = 0n, lost = 0;
+        w.script = (_f, _to, op, b) => {
+            if (op === 'page' && lost < 1) {
+                const p = decodePage(b);
+                if (walk ? p.seq === BigInt(seed - 3) && !isWalked(p.after) : isWalked(p.after) && p.last === 0n && p.seq >= BigInt(seed - 4)) {
+                    lostSeq = p.seq;
+                    lost++;
+                    return 'before';
+                }
+            }
+            return 'deliver';
+        };
+        const copies: unknown[] = [];
+        let burst = false;
+        for (let i = 0; i < 600; i++) {
+            if (!w.step())
+                break;
+            // The copy before this event's writes.
+            if (lost > 0)
+                copies.push(w.bucketOf('kv/m.0'));
+            if (i % 2 === 0)
+                w.put(keys[i % keys.length], toBytes(`h${i}`));
+            // Once, after the lost attempt: every key written, new ones too.
+            if (lost > 0 && !burst) {
+                burst = true;
+                for (const key of checked)
+                    w.put(key, toBytes(`b${i}`));
+            }
+            const t = loadChange(w.env('kv/m.1'));
+            if (lost >= 1 && t && (t.have ?? 0n) >= lostSeq) {
+                return { copies, w };
+            }
+        }
+        throw new Error('the lost page was never sent again');
+    };
+    let cases = 0;
+    const failures: string[] = [];
+    for (const walk of [true])
+        for (const seed of [5, 6, 7, 8]) {
+            const probe = history(seed, walk);
+            const n = probe.copies.length;
+            probe.w.close();
+            for (let k = 0; k < n; k++) {
+                const { copies, w } = history(seed, walk);
+                try {
+                    w.putBack('kv/m.0', copies[k] as never);
+                    const expected = checked.map(key => value(w, 'kv/m.0', key));
+                    for (let i = 0; i < 3000; i++) {
+                        for (const [name] of w.actors)
+                            wakeIfLost(w.env(name));
+                        if (!w.step())
+                            break;
+                    }
+                    for (const [name] of w.actors)
+                        assert.equal(loadChange(w.env(name)), undefined, `${name} still changing`);
+                    checked.forEach((key, i) => {
+                        const named = lookup(w.directory.map, point(key)).target;
+                        if (value(w, named, key) !== expected[i])
+                            failures.push(`${walk ? 'walk' : 'delta'}, seed ${seed}, copy ${k}: k${i} on ${named}`);
+                    });
+                    cases++;
+                }
+                finally {
+                    w.close();
+                }
+            }
+        }
+    assert(cases >= 8, `${cases} cases`);
+    assert.deepEqual(failures, [], `${failures.length} of ${cases} cases`);
+});
+
+/** #686, item 1, before the first page: a source put back to a copy where it
+ * has sent no page of the change, asked or granted with its first
+ * `progress` calls lost, while the target holds pages of the same round.
+ * With no page sent, the source must not take the target's `have` and
+ * cursor as its own: once every alarm has run, each key reads what the
+ * source held. */
+test('model: a source put back before its first page never keeps the target copy (#686)', () => {
+    const value = (w: World, name: string, key: Uint8Array): string | undefined => {
+        const r = KvStore.row(w.env(name), key);
+        if (!r)
+            return;
+        const rd = new Reader(r.data);
+        rd.u64();
+        rd.u64();
+        return hex(rd.bytes()!);
+    };
+    const keys = Array.from({ length: 16 }, (_, i) => toBytes('k' + i));
+    const nothingSent = new Uint8Array([...new TextEncoder().encode('wk-sent:'), 0, 0, 0, 0, 0, 0, 0, 0]);
+    const before = (w: World): boolean => {
+        const r = loadChange(w.env('kv/m.0'));
+        return !!r && r.side === 'source' && (r.step === 'asked' || (r.op !== undefined && r.step === 'copying'))
+            && (r.lastId.length === 0 || hex(r.lastId) === hex(nothingSent));
+    };
+    const history = (seed: number): { copies: [unknown, string][]; w: World } => {
+        const w = new World(seed, 16);
+        w.config = { ...w.config, giveUpAfterMs: 0n };
+        let lost = 0;
+        w.script = (_f, _to, op) => {
+            if (op === 'progress' && lost < 3) {
+                lost++;
+                return 'before';
+            }
+            return 'deliver';
+        };
+        const copies: [unknown, string][] = [];
+        for (const key of keys)
+            w.put(key, toBytes('a'));
+        w.start(split);
+        for (let i = 0; i < 600; i++) {
+            if (before(w))
+                copies.push([w.bucketOf('kv/m.0'), loadChange(w.env('kv/m.0'))!.step]);
+            if (!w.step())
+                break;
+            // Every key written after each event: the target's pages carry
+            // values the earlier copies of the source never held.
+            for (const key of keys)
+                w.put(key, toBytes(`h${i}`));
+            const t = loadChange(w.env('kv/m.1'));
+            if (t && (t.have ?? 0n) >= 2n)
+                return { copies, w };
+        }
+        throw new Error('the target never took two pages');
+    };
+    let cases = 0, asked = 0;
+    const failures: string[] = [];
+    for (const seed of [5, 6, 7, 8]) {
+        const probe = history(seed);
+        const n = probe.copies.length;
+        probe.w.close();
+        for (let k = 0; k < n; k++) {
+            const { copies, w } = history(seed);
+            try {
+                const [copy, step] = copies[k];
+                if (step === 'asked')
+                    asked++;
+                w.putBack('kv/m.0', copy as never);
+                const expected = keys.map(key => value(w, 'kv/m.0', key));
+                for (let i = 0; i < 3000; i++) {
+                    for (const [name] of w.actors)
+                        wakeIfLost(w.env(name));
+                    if (!w.step())
+                        break;
+                }
+                for (const [name] of w.actors)
+                    assert.equal(loadChange(w.env(name)), undefined, `${name} still changing`);
+                keys.forEach((key, i) => {
+                    const named = lookup(w.directory.map, point(key)).target;
+                    if (value(w, named, key) !== expected[i])
+                        failures.push(`seed ${seed}, copy ${k} (${step}): k${i} on ${named}`);
+                });
+                cases++;
+            }
+            finally {
+                w.close();
+            }
+        }
+    }
+    assert(asked > 0, 'no asked copy');
+    assert(cases >= 8, `${cases} cases`);
+    assert.deepEqual(failures, [], `${failures.length} of ${cases} cases`);
+});
+

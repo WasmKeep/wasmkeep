@@ -127,6 +127,13 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 			return nil, errorOf(Refused, "shard "+u(l.Shard)+" is not held: repair runs only while the hold names the map")
 		}
 	}
+	// A range lost or stale (#786) is the operator's: no rule brings its
+	// writes back, and finishing its change would hide it.
+	for _, l := range report.Lines {
+		if l.Kind == Lost || l.Kind == Stale {
+			return nil, errorOf(Refused, l.String()+": the range's writes are on no shard that serves it; restore its shards first (the target to after it opened the range, or the source to before its cleaning), then check again")
+		}
+	}
 	m, keeper := report.Map, report.Keeper
 	if report.Highest == nil || m == nil || keeper == nil {
 		return nil, errorOf(Refused, "check is not complete")

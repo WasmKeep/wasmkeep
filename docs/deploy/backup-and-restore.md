@@ -555,7 +555,11 @@ you do.
    shard from `0` to that number, the keeper and the directory, and reports
    each range served by two shards (`two`), by none (`none`), held
    `incoming` with no change bringing it (`incoming`), or served by a shard
-   the directory does not name (`unnamed`); a keeper's grant whose source
+   the directory does not name (`unnamed`); a range whose change was past
+   its commit, its source's rows cleaned, that no shard serves because its
+   target was put back to before it opened (`lost`, 0.17), or that the
+   target serves from a point before the change, its source holding the
+   newer rows (`stale`, 0.17); a keeper's grant whose source
    has no change (`grant`), a change the keeper does not hold (`ungranted`),
    a target's change no source names (`orphan`). It is never `clean`
    without the number, or when a shard, the keeper or the directory does
@@ -598,6 +602,8 @@ What `repair` leaves in the report is yours. Do this by hand, then run
 | --- | --- |
 | `none` after an `aside` | The range was set aside where no complete copy serves it. Export the aside rows, then put back the shard the directory names to a point where it served the range, or restore the map to a point with no change in progress. |
 | `two`, `unnamed` | Put back the shard the directory does not name (`wasmkeep actor restore`) to a point after its change ended, or restore the whole map to a point with no change in progress. Export its rows first (`wasmkeep actor export`) if both shards may have taken writes since: no rule can choose between them. |
+| `lost S OP RANGE` | The source `S` has deleted some or all of the range's rows, and the shard the map names serves none of it: writes the source deleted after the target's copy are on no shard. A source still `cleaning` stops deleting once its target refuses `open`, but not while the target answers that it ended the change, so export what the source holds first (`wasmkeep actor export`). Put back the change's target (the map names it) to a point after it opened the range. Putting back the source `S` to its `committed` step does not bring the range back: writes after the commit went to the target, and the source's copy lacks them. When several changes are past their commit over the range, the line names the newest. `repair` refuses while the report has this line. |
+| `stale S OP RANGE` | The change's target was put back to a point where it served the range itself, before the change: it serves rows older than the source `S` holds. Export the target's rows of the range if it took writes since, then put the target back to a point after it opened the range, or to one after the change it was put back before. `repair` refuses while the report has this line. |
 | `none`, `incoming` | Put back the shard the directory names to a point after the change that brought it the range ended. Never delete an `incoming` range: it can be the only copy left. |
 | `grant`, `ungranted`, `orphan` | Put back the keeper, or the shard named, to a point where it agrees with the other side (the keeper's `status` and the shards' `status` name the change). |
 | `silent`, `no-keeper`, `no-map` | Make the actor reachable, then check again. |

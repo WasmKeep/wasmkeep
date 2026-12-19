@@ -139,6 +139,30 @@ export type Line =
     lo: bigint;
     hi: bigint | undefined;
 }
+/** A range a change past its commit moved (#786), that no shard serves: its
+ * source (`shard`) has cleaned it or is cleaning it, and its target was put
+ * back by a restore to before it opened the range, and holds no copy sealed
+ * in the source's round. The writes of the range since the target's copy
+ * are gone; they come back only from the target's bucket history after it
+ * opened the range, or from the source's before its cleaning. */
+ | {
+    kind: 'lost';
+    shard: bigint;
+    op: bigint;
+    lo: bigint;
+    hi: bigint | undefined;
+}
+/** A range a change past its seal moves, that its target serves from a
+ * history before the change: put back to a point where it served the range
+ * itself, it holds no row of the change and has not ended it. The source
+ * (`shard`) holds the newer rows. */
+ | {
+    kind: 'stale';
+    shard: bigint;
+    op: bigint;
+    lo: bigint;
+    hi: bigint | undefined;
+}
 /** An `incoming` range that no change in progress is bringing (`sealed`:
  * the round its last page sealed, 0: not sealed). */
  | {
@@ -220,6 +244,8 @@ export function lineText(l: Line): string {
         case 'beyond': return `beyond ${l.target}`;
         case 'two': return `two ${span(l.lo, l.hi)} ${l.shards.join(',')}`;
         case 'unserved': return `none ${span(l.lo, l.hi)}`;
+        case 'lost': return `lost ${l.shard} ${l.op} ${span(l.lo, l.hi)}`;
+        case 'stale': return `stale ${l.shard} ${l.op} ${span(l.lo, l.hi)}`;
         case 'incoming': return `incoming ${l.shard} ${span(l.lo, l.hi)} sealed=${l.sealed}`;
         case 'unnamed': return `unnamed ${l.shard} ${span(l.lo, l.hi)} ${l.named === '' ? '-' : l.named}`;
         case 'grant': return `grant ${l.op} ${l.source}`;
@@ -279,6 +305,26 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
             moving.push([n, c]);
     }
     const inChange = (p: bigint) => moving.some(([, c]) => contains(c.lo, c.hi, p));
+    // Past its commit, a change's range is the target's (#786): the source is
+    // cleaning it or has cleaned it. Served by none, it is lost, unless the
+    // target holds the copy sealed in the source's round, which the source
+    // opens again.
+    const reopens = (c: ChangeView): boolean => {
+        const t = names.shardNumber(c.peer), tc = t === undefined ? undefined : seen(t)?.change;
+        return !!tc && !tc.source && tc.op === c.op && tc.step === 'incoming' && tc.sealed !== 0n && tc.sealed === c.round;
+    };
+    // Past its seal, a change's target holds its row or has ended it. One
+    // serving the range with neither was put back to before the change.
+    // The newest change over the point: an older one is a row a restore
+    // brought back with its shard.
+    const newest = (all: [bigint, ChangeView][]) => all.reduce<[bigint, ChangeView] | undefined>((a, m) => !a || (m[1].op ?? 0n) > (a[1].op ?? 0n) ? m : a, undefined);
+    const staleAt = (p: bigint, server: bigint) => newest(moving.filter(([, c]) => {
+        if (!contains(c.lo, c.hi, p) || !['sealed', 'committed', 'cleaning', 'finishing'].includes(c.step) || names.shardNumber(c.peer) !== server)
+            return false;
+        const tv = seen(server);
+        return !!tv && tv.ended < (c.op ?? 0n) && !(tv.change && !tv.change.source && tv.change.op === c.op);
+    }));
+    const lostAt = (p: bigint) => newest(moving.filter(([, c]) => contains(c.lo, c.hi, p) && (c.step === 'cleaning' || c.step === 'finishing') && !reopens(c)));
     // The elementary segments: every boundary any shard or the map holds.
     const set = new Set<bigint>([0n]);
     for (let n = 0n; n < count; n++)
@@ -303,7 +349,7 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
         return !!c && c.source && c.step === 'asked' && c.op === undefined;
     };
     const rangeAt = (n: bigint, p: bigint) => seen(n)?.ranges.find(r => contains(r.lo, r.hi, p));
-    const two: Line[] = [], none: Line[] = [], unnamed: Line[] = [];
+    const two: Line[] = [], none: Line[] = [], lost: Line[] = [], stale: Line[] = [], unnamed: Line[] = [];
     for (let i = 0; i < cuts.length; i++) {
         const lo = cuts[i], hi = cuts[i + 1] as bigint | undefined;
         const serving: bigint[] = [];
@@ -313,14 +359,24 @@ export function analyze(names: Names, highest: bigint | undefined, shards: (Shar
         const named = map?.entries.find(e => contains(e.lo, e.hi, lo))?.target ?? '';
         if (serving.length > 1)
             extend(two, { kind: 'two', lo, hi, shards: serving.slice() });
-        else if (!serving.length && !inChange(lo))
-            extend(none, { kind: 'unserved', lo, hi });
+        else if (!serving.length) {
+            const at = lostAt(lo);
+            if (at)
+                extend(lost, { kind: 'lost', shard: at[0], op: at[1].op ?? 0n, lo, hi });
+            else if (!inChange(lo))
+                extend(none, { kind: 'unserved', lo, hi });
+        }
+        else {
+            const at = staleAt(lo, serving[0]);
+            if (at)
+                extend(stale, { kind: 'stale', shard: at[0], op: at[1].op ?? 0n, lo, hi });
+        }
         if (map)
             for (const n of serving)
                 if (names.shard(n) !== named)
                     extend(unnamed, { kind: 'unnamed', shard: n, lo, hi, named, rows: rangeAt(n, lo)?.rows });
     }
-    lines.push(...two, ...none, ...unnamed);
+    lines.push(...two, ...none, ...lost, ...stale, ...unnamed);
     for (let n = 0n; n < count; n++) {
         const v = seen(n);
         if (!v)
@@ -394,9 +450,10 @@ const sameShards = (a: bigint[], b: bigint[]) => a.length === b.length && a.ever
  * finding on adjacent segments. */
 function extend(lines: Line[], line: Line): void {
     const last = lines.at(-1);
-    if (last && (last.kind === 'two' || last.kind === 'unserved' || last.kind === 'unnamed') && last.kind === line.kind && 'lo' in line && last.hi === line.lo) {
+    if (last && (last.kind === 'two' || last.kind === 'unserved' || last.kind === 'lost' || last.kind === 'stale' || last.kind === 'unnamed') && last.kind === line.kind && 'lo' in line && last.hi === line.lo) {
         const same = last.kind === 'two' ? sameShards(last.shards, (line as typeof last).shards)
-            : last.kind === 'unnamed' ? last.shard === (line as typeof last).shard && last.named === (line as typeof last).named : true;
+            : last.kind === 'unnamed' ? last.shard === (line as typeof last).shard && last.named === (line as typeof last).named
+                : last.kind === 'lost' || last.kind === 'stale' ? last.shard === (line as typeof last).shard && last.op === (line as typeof last).op : true;
         if (same) {
             // A range's count is the range's, not the segment's.
             last.hi = line.hi;

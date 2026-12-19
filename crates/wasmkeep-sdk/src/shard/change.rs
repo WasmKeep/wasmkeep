@@ -322,6 +322,15 @@ pub fn page_decision(have: u64, cursor: &[u8], open: bool, seq: u64, after: &[u8
     }
 }
 
+/// Whether a target that keeps round `kept` refuses a page or an `open` of
+/// round `round` (#686): a round older than one it already took is from a
+/// source put back by a restore, and nothing of it is applied, whatever its
+/// sequence. A page with no round (from a source before 0.17) is not
+/// compared.
+pub fn older_round(kept: u64, round: Option<u64>) -> bool {
+    round.is_some_and(|r| r < kept)
+}
+
 // The row in the database.
 fn kind_text(k: Option<Kind>) -> (Value, Value, Value) {
     match k {
@@ -587,6 +596,9 @@ pub struct Page {
     pub seal: Vec<u8>,
     pub rows: Vec<Row>,
     pub absent: Vec<Vec<u8>>,
+    /// The source's round when it sent the page, after the fields of 0.16
+    /// (`None`: a source before 0.17 sent none).
+    pub round: Option<u64>,
 }
 impl Page {
     pub fn encode(&self) -> Vec<u8> {
@@ -606,6 +618,9 @@ impl Page {
         w.u64(self.absent.len() as u64);
         for k in &self.absent {
             w.bytes(k);
+        }
+        if let Some(round) = self.round {
+            w.u64(round);
         }
         w.finish()
     }
@@ -640,6 +655,12 @@ impl Page {
         for _ in 0..n {
             absent.push(bytes(&mut r)?);
         }
+        // A trailing field: a body that ends here is a 0.16 source's (fewer
+        // than its 8 bytes left are trailing bytes too).
+        let round = r.u64();
+        if round.is_some_and(|round| round == 0 || (last > 0 && last != round)) {
+            return Err(invalid());
+        }
         end(&r);
         Ok(Self {
             op,
@@ -653,6 +674,7 @@ impl Page {
             seal,
             rows,
             absent,
+            round,
         })
     }
 }
@@ -664,9 +686,12 @@ pub struct Progress {
     pub cursor: Vec<u8>,
     pub last_id: Vec<u8>,
     pub sealed: u64,
+    /// The highest round the target took a page of, after the fields of
+    /// 0.16 (`None`: a target before 0.17).
+    pub round: Option<u64>,
 }
 impl Progress {
-    fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u64(match self.decision {
             PageDecision::Apply => 0,
@@ -677,9 +702,12 @@ impl Progress {
         .bytes(&self.cursor)
         .bytes(&self.last_id)
         .u64(self.sealed);
+        if let Some(round) = self.round {
+            w.u64(round);
+        }
         w.finish()
     }
-    fn decode(body: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
         let mut r = Reader::new(body);
         let decision = match num(&mut r)? {
             0 => PageDecision::Apply,
@@ -693,6 +721,9 @@ impl Progress {
             cursor: bytes(&mut r)?,
             last_id: bytes(&mut r)?,
             sealed: num(&mut r)?,
+            // A trailing field, from 0.17 (#686); fewer than its 8 bytes
+            // left are trailing bytes.
+            round: r.u64(),
         };
         end(&r);
         Ok(p)
@@ -911,6 +942,10 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
                     }
                     row.step = Step::Copying;
                     row.have = None;
+                    // The mark of a copy that sent nothing yet: a target
+                    // that holds a page of this round then holds a page of
+                    // a history a restore took back (#686).
+                    row.last_id = sent_mark(0, &[]);
                 }
                 save(db, row)
             })?;
@@ -932,26 +967,90 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
 /// Section 9's guard: the source removed `delta` keys for `pages` pages the
 /// target answered, so a target that answers a lower `have` was put back
 /// behind the copy (a restore), and the copy starts again from an empty
-/// target.
+/// target. A target that took a page of a round past this source's (#686)
+/// holds a copy from a history the restore took back, the source's own put
+/// back to an older round: it is emptied too, and the source moves past
+/// that round.
+///
+/// So is a target that holds a page this source never sent: the source
+/// records, before each attempt at a page, its `seq` and its id, and a
+/// target past that `seq`, or at it with another page's id, took a page
+/// from the history the restore took back (in this round or another, or
+/// another attempt at the same `seq` that carried later writes). A source
+/// that went on from that target's cursor would leave rows of that history
+/// in its copy, never sent again.
 pub(crate) fn behind(row: &ChangeRow, p: &Progress) -> bool {
-    p.have < row.pages
+    p.have < row.pages || erased(row, p)
+}
+/// Whether the target's copy holds pages of a history this source does
+/// not have (#686): a round past its own, a page past the last it tried,
+/// or at it but another attempt's.
+fn erased(row: &ChangeRow, p: &Progress) -> bool {
+    p.round.is_some_and(|r| r > row.round)
+        || sent_of(row).is_some_and(|(s, id)| p.have > s || (p.have == s && p.last_id != id))
+}
+/// The mark's tag: a source's `last_id` holds no other value that starts
+/// with it (a source before 0.17 kept a target's page id there, 16 random
+/// bytes).
+const SENT: &[u8] = b"wk-sent:";
+/// The source's mark: the `seq` and id of its last attempt at a page, kept
+/// in its row's `last_id` (which a source uses for nothing else), in the
+/// bucket before the page leaves, since the source flushes before every
+/// page. A grant sets the mark of no page (`seq` 0), so a row of this
+/// version always holds one. `None`: a row granted by a source before
+/// 0.17, which compares rounds alone, as that version did, until its next
+/// page sets the mark.
+fn sent_of(row: &ChangeRow) -> Option<(u64, &[u8])> {
+    let rest = row.last_id.strip_prefix(SENT)?;
+    let seq = u64::from_be_bytes(rest.get(..8)?.try_into().ok()?);
+    Some((seq, &rest[8..]))
+}
+fn sent_mark(seq: u64, id: &[u8]) -> Vec<u8> {
+    [SENT, &seq.to_be_bytes(), id].concat()
+}
+/// Records the attempt at page `seq` with `id` in the source's mark, before
+/// the flush that precedes the page.
+fn mark_sent(db: &mut dyn Db, row: &mut ChangeRow, seq: u64, id: &[u8]) -> Result<(), Error> {
+    row.last_id = sent_mark(seq, id);
+    save(db, row)
 }
 /// Empties the target's range (`reset`, a page of rows per call), then
 /// starts the copy again from the start. A source past the seal stays
 /// closed and sends the copy and the seal again, never reopening.
-fn reset_target<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+///
+/// The new copy is a new round, past both the source's and the target's
+/// (`theirs`, if the target named one): the target then refuses every page
+/// of an older round, a late page of the copy it was emptied of included,
+/// which would otherwise apply to the empty range in place of the new
+/// copy's first page, and a page of a history the restore took back (#686).
+/// That is not a reopening, and does not count toward the reopen limit.
+fn reset_target<E: Env>(
+    env: &mut E,
+    row: &mut ChangeRow,
+    now: u64,
+    theirs: Option<u64>,
+) -> Result<Next, Error> {
     let target = peer(row)?;
-    match env.call(&target, "reset", u64s(&[op_of(row)?])) {
+    // The new round goes with `reset`, and the target keeps it as it empties
+    // the range: a late page of the copy it held is refused from then on.
+    let round = row.round.max(theirs.unwrap_or(0)).saturating_add(1);
+    match env.call(&target, "reset", u64s(&[op_of(row)?, round])) {
         Ok((200, body)) if body == u64s(&[1]) => {}
         Ok((200, _)) => return Ok(Next::Yield),
         _ => return failed(env, row, now),
     }
     row.have = Some(0);
     row.cursor = Vec::new();
-    row.last_id = Vec::new();
+    // A new copy: nothing of it sent yet.
+    row.last_id = sent_mark(0, &[]);
     row.pages = 0;
     row.walked = None;
     row.started = now;
+    // Past the seal stays past it (never reopened); otherwise no seal of the
+    // new round is seen yet.
+    let past_seal = row.sealed == row.round;
+    row.round = round;
+    row.sealed = if past_seal { row.round } else { 0 };
     if matches!(row.step, Step::Sealed | Step::Committed) {
         row.step = Step::Closed;
     }
@@ -1004,10 +1103,10 @@ fn cut_out(db: &mut dyn Db, lo: u64, hi: Option<u64>) -> Result<(), Error> {
 }
 /// Takes the target's progress as the source's; the walk's end is noted
 /// whichever answer brings it (a page's, or `progress` after a lost one).
+/// The source's `last_id` is its mark ([`sent_of`]), not the target's.
 fn adopt(row: &mut ChangeRow, p: &Progress, now: u64) {
     row.have = Some(p.have);
     row.cursor = p.cursor.clone();
-    row.last_id = p.last_id.clone();
     if row.cursor == WALKED && row.walked.is_none() {
         row.walked = Some(now);
     }
@@ -1026,11 +1125,13 @@ fn sealed<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Er
 }
 fn progress<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
     let target = peer(row)?;
-    match env.call(&target, "progress", u64s(&[op_of(row)?])) {
+    // After the `op`, the source's round (#686): a target of 0.17 or later
+    // then answers its own, one before ignores it.
+    match env.call(&target, "progress", u64s(&[op_of(row)?, row.round])) {
         Ok((200, body)) => {
             let p = Progress::decode(&body)?;
             if behind(row, &p) {
-                return reset_target(env, row, now);
+                return reset_target(env, row, now, p.round);
             }
             adopt(row, &p, now);
             if row.step == Step::Closed && p.sealed == row.round {
@@ -1050,19 +1151,25 @@ fn send<E: Env>(env: &mut E, row: &ChangeRow, page: &Page) -> Option<Progress> {
         _ => None,
     }
 }
-fn new_page(env: &mut impl Env, row: &ChangeRow) -> Result<Page, Error> {
+/// A page of the next `seq`, with a new id, recorded in the source's mark
+/// (#686); the caller flushes before it leaves.
+fn new_page(env: &mut impl Env, row: &mut ChangeRow) -> Result<Page, Error> {
+    let seq = row.have.ok_or_else(corrupt)? + 1;
+    let id = env.random().to_vec();
+    mark_sent(env, row, seq, &id)?;
     Ok(Page {
         op: op_of(row)?,
         lo: row.lo,
         hi: row.hi,
-        seq: row.have.ok_or_else(corrupt)? + 1,
-        id: env.random().to_vec(),
+        seq,
+        id,
         after: row.cursor.clone(),
         end: Vec::new(),
         last: 0,
         seal: Vec::new(),
         rows: Vec::new(),
         absent: Vec::new(),
+        round: Some(row.round),
     })
 }
 /// P3, the walk: the range's rows in `(point, key)` order. Nothing leaves
@@ -1074,6 +1181,7 @@ fn walk<E: Env, S: Store>(
     row: &mut ChangeRow,
     now: u64,
 ) -> Result<Next, Error> {
+    let mut page = new_page(env, row)?;
     if !flush(env)? {
         return uploading(now);
     }
@@ -1086,7 +1194,6 @@ fn walk<E: Env, S: Store>(
         config.page_rows.clamp(1, PAGE_ROWS),
         config.page_bytes,
     )?;
-    let mut page = new_page(env, row)?;
     page.end = match (more, rows.last()) {
         (true, Some(last)) => walk_cursor(last.point, &last.key),
         _ => WALKED.to_vec(),
@@ -1096,7 +1203,7 @@ fn walk<E: Env, S: Store>(
         return failed(env, row, now);
     };
     if behind(row, &p) {
-        return reset_target(env, row, now);
+        return reset_target(env, row, now, p.round);
     }
     adopt(row, &p, now);
     if p.last_id == page.id {
@@ -1151,10 +1258,10 @@ fn send_delta<E: Env>(
     all: bool,
     now: u64,
 ) -> Result<Next, Error> {
+    let mut page = new_page(env, row)?;
     if !flush(env)? {
         return uploading(now);
     }
-    let mut page = new_page(env, row)?;
     page.after = WALKED.to_vec();
     page.end = WALKED.to_vec();
     page.rows = rows;
@@ -1165,7 +1272,7 @@ fn send_delta<E: Env>(
         return failed(env, row, now);
     };
     if behind(row, &p) {
-        return reset_target(env, row, now);
+        return reset_target(env, row, now, p.round);
     }
     adopt(row, &p, now);
     if p.last_id == page.id {
@@ -1330,7 +1437,7 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
         Ok((409, body))
             if body.starts_with(b"not sealed") || body.starts_with(b"stale: no such change") =>
         {
-            reset_target(env, row, now)
+            reset_target(env, row, now, None)
         }
         // Ended at the target: it opened and its `done` came (a source put
         // back before its `open`'s answer, section 9). A target ends a
@@ -1356,13 +1463,33 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
     }
 }
 /// P8: deletes the moved rows, a batch per alarm, then the range.
+///
+/// Each batch first sends `open` again, which a target that opened the
+/// range answers at once: a target put back by a restore to before it
+/// opened (#786) would leave these rows the only copy. One holding the copy
+/// sealed in this round opens it; any other refuses, and the source keeps
+/// its rows and asks again (`check` reports the range `lost`).
 fn clean<E: Env, S: Store>(
     env: &mut E,
     store: &S,
     config: &Config,
     row: &mut ChangeRow,
-    _now: u64,
+    now: u64,
 ) -> Result<Next, Error> {
+    let body = u64s(&[op_of(row)?, row.round, row.version.ok_or_else(corrupt)?]);
+    match env.call(&peer(row)?, "open", body) {
+        Ok((200, _)) => {}
+        // Ended there: it opened, and a `done` came (a source put back
+        // after its `done`).
+        Ok((409, body)) if body.starts_with(b"stale: that change has ended here") => {}
+        _ => return failed(env, row, now),
+    }
+    // A guard that passes ends the backoff of one that failed (a target
+    // still uploading answers 503).
+    if row.backoff != 0 {
+        succeeded(row);
+        save(env, row)?;
+    }
     if store.delete_range(env, row.lo, row.hi, config.clean_rows.max(1))? > 0 {
         return Ok(Next::Yield);
     }
@@ -1411,8 +1538,22 @@ fn finish<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Er
     }
     let op = op_of(row)?;
     let target = peer(row)?;
-    if !matches!(env.call(&target, "done", u64s(&[op])), Ok((200, _))) {
-        return failed(env, row, now);
+    match env.call(&target, "done", u64s(&[op])) {
+        Ok((200, _)) => {}
+        // The target was put back by a restore to before it opened (#786).
+        // Its copy sealed in this round is complete: it opens it again, and
+        // the next `done` ends the change. Any other copy is refused as not
+        // sealed, and the range is lost (`check`'s line `lost`): the source
+        // keeps asking, and holds the keeper's grant, so that nothing more
+        // changes the map.
+        Ok((409, body)) if body.starts_with(b"not open") => {
+            let body = u64s(&[op, row.round, row.version.ok_or_else(corrupt)?]);
+            return match env.call(&target, "open", body) {
+                Ok((200, _)) => Ok(Next::Continue),
+                _ => failed(env, row, now),
+            };
+        }
+        _ => return failed(env, row, now),
     }
     let keeper = keeper_of(env)?;
     let body = end_body(env, row, op, "done")?;
@@ -1744,10 +1885,13 @@ fn status<E: Env>(env: &mut E, config: &Config) -> Result<(u16, Vec<u8>), Error>
 }
 
 /// The target's state, as a page or `progress` answers it, once flushed.
+/// Its round only to a source that sent one (`rounds`): a source before
+/// 0.16 refuses any byte after the fields it knows.
 fn state_answer<E: Env>(
     env: &mut E,
     row: &ChangeRow,
     decision: PageDecision,
+    rounds: bool,
 ) -> Result<(u16, Vec<u8>), Error> {
     if !flush(env)? {
         return text_answer(503, "not durable: still uploading");
@@ -1760,6 +1904,7 @@ fn state_answer<E: Env>(
             cursor: row.cursor.clone(),
             last_id: row.last_id.clone(),
             sealed: row.sealed,
+            round: rounds.then_some(row.round),
         }
         .encode(),
     ))
@@ -1796,6 +1941,8 @@ fn page<E: Env, S: Store>(
             row.op = Some(page.op);
             row.peer = Some(from.clone());
             row.have = Some(0);
+            // A target's `round` is the highest round it took a page of.
+            row.round = page.round.unwrap_or(1);
             (row, true)
         }
         Some(row)
@@ -1809,15 +1956,22 @@ fn page<E: Env, S: Store>(
         }
         Some(_) => return text_answer(409, "busy: another change holds this shard"),
     };
-    let decision = page_decision(
-        row.have.unwrap_or(0),
-        &row.cursor,
-        row.step == Step::Open,
-        page.seq,
-        &page.after,
-    );
+    // A page of a round older than one this target took (#686) is from a
+    // source put back by a restore: nothing of it is applied, and the answer
+    // names the newer round so that the source moves past it.
+    let decision = if older_round(row.round, page.round) {
+        PageDecision::Refuse
+    } else {
+        page_decision(
+            row.have.unwrap_or(0),
+            &row.cursor,
+            row.step == Step::Open,
+            page.seq,
+            &page.after,
+        )
+    };
     if decision != PageDecision::Apply {
-        return state_answer(env, &row, decision);
+        return state_answer(env, &row, decision, page.round.is_some());
     }
     let inside = |p: u64| page.lo <= p && page.hi.is_none_or(|h| p < h);
     if !page.rows.iter().all(|r| inside(r.point))
@@ -1843,12 +1997,15 @@ fn page<E: Env, S: Store>(
         row.cursor = page.end.clone();
         row.last_id = page.id.clone();
         row.sealed = page.last;
+        if let Some(r) = page.round {
+            row.round = row.round.max(r);
+        }
         if page.last > 0 {
             store.apply_seal(db, &page.seal)?;
         }
         save(db, &row)
     })?;
-    state_answer(env, &row, PageDecision::Apply)
+    state_answer(env, &row, PageDecision::Apply, page.round.is_some())
 }
 /// The target's row for a call from the source, or the refusal to send.
 #[allow(clippy::type_complexity, reason = "a row or an answer")]
@@ -1891,15 +2048,19 @@ fn target_progress<E: Env>(
     caller: &str,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
-    let op = one(body, 1)?[0];
+    let mut r = Reader::new(body);
+    let op = num(&mut r)?;
+    // The source's round, after the `op`, from 0.17 (#686).
+    let rounds = !r.is_empty();
     match target_row(env, caller, op)? {
-        Ok(Some(row)) => state_answer(env, &row, PageDecision::Skip),
+        Ok(Some(row)) => state_answer(env, &row, PageDecision::Skip, rounds),
         Ok(None) => text_answer(409, "stale: that change has ended here"),
         // No page yet: nothing applied.
         Err((404, _)) => {
             let mut row = ChangeRow::new(Side::Target, Step::Incoming, 0, None, 0);
             row.have = Some(0);
-            state_answer(env, &row, PageDecision::Skip)
+            row.round = 0;
+            state_answer(env, &row, PageDecision::Skip, rounds)
         }
         Err(e) => Ok(e),
     }
@@ -1916,7 +2077,7 @@ fn target_open<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, V
         Err(e) => return Ok(e),
     };
     if row.step == Step::Incoming {
-        if row.sealed == 0 || row.sealed != round {
+        if row.sealed == 0 || row.sealed != round || older_round(row.round, Some(round)) {
             return text_answer(409, "not sealed in that round");
         }
         transaction(env, false, |db| {
@@ -2006,7 +2167,10 @@ fn target_reset<E: Env, S: Store>(
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
     let batch = config.clean_rows.max(1);
-    let op = one(body, 1)?[0];
+    let mut r = Reader::new(body);
+    let op = num(&mut r)?;
+    // The source's new round, after the `op`, from 0.17 (#686).
+    let round = r.u64().unwrap_or(0);
     let row = match target_row(env, caller, op)? {
         Ok(Some(row)) => Some(row),
         Ok(None) => return text_answer(409, "stale: that change has ended here"),
@@ -2017,14 +2181,30 @@ fn target_reset<E: Env, S: Store>(
         if row.step == Step::Open {
             return text_answer(409, "open: an opened range is never reset");
         }
-        if store.delete_range(env, row.lo, row.hi, batch)? == batch {
+        // A reset of a round this target already holds is done: it emptied
+        // the range for that round, and a late or repeated call would empty
+        // the copy that came after it (a source before 0.17 sends none).
+        if round != 0 && round <= row.round {
+            return Ok((200, u64s(&[1])));
+        }
+        // The last batch and the emptied copy, its round with it, in one
+        // transaction: a target never holds the new round over rows of the
+        // old copy, nor an empty range under the old round.
+        let emptied = transaction(env, false, |db| {
+            if store.delete_range(db, row.lo, row.hi, batch)? == batch {
+                return Ok(false);
+            }
+            row.have = Some(0);
+            row.cursor = Vec::new();
+            row.last_id = Vec::new();
+            row.sealed = 0;
+            row.round = row.round.max(round);
+            save(db, &row)?;
+            Ok(true)
+        })?;
+        if !emptied {
             return Ok((200, u64s(&[0])));
         }
-        row.have = Some(0);
-        row.cursor = Vec::new();
-        row.last_id = Vec::new();
-        row.sealed = 0;
-        save(env, &row)?;
     }
     if !flush(env)? {
         return text_answer(503, "not durable: still uploading");

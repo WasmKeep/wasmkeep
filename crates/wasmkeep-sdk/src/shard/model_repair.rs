@@ -93,7 +93,16 @@ fn doubled(w: &World) -> BTreeSet<u64> {
 /// A world at `last`, with the actors `back` names put back at their copies
 /// of other frames: as a restore leaves a map.
 pub(super) fn restored(seed: u64, last: &Frame, back: &[(&str, &Frame)]) -> World {
-    let w = World::new(small(), seed);
+    restored_with(small(), seed, last, back)
+}
+/// [`restored`], with the shards' configuration given.
+pub(super) fn restored_with(
+    config: Config,
+    seed: u64,
+    last: &Frame,
+    back: &[(&str, &Frame)],
+) -> World {
+    let w = World::new(config, seed);
     // A restore comes later than anything it puts back.
     w.now.set(last.now + 60_000);
     for (name, copy) in &last.buckets {
