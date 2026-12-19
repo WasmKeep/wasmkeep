@@ -1426,3 +1426,37 @@ What the build found, and what it changed in the record above.
     keeps the lease too. A read that fails stops the round, as any failed
     request. A lease written since gets a full sweep. The keys are kept
     in memory only: a restart or a change of remover sweeps once more.
+
+## Amendment of 2026-12-19 (unreleased, #661)
+
+30. **One fence directly above an operator delete** (sections 2, 3
+    and 5, amendment 17). A second hold can find the request still
+    pending without an outcome, or find an older request covered by the
+    same marker. It must still fence before answering done (ADR 0028,
+    section 3). Keep the ordinary fence segment. Shipping another reset
+    would change the bucket time used to order deletes and restores.
+
+    When this fence advances a delete at the head by one transaction
+    into a later generation, the holder notes the new position for its
+    release. As for a reset, only a matching acknowledged position with
+    no tail earns the entry. For older releases, the backfill also
+    offers an entry for exactly a segment, its snapshot and one direct
+    child in a higher generation. A live actor can have this shape too.
+    The entry authorizes only a visit.
+
+    Under the unchanged acquisition and age rules, after restore, the
+    removal pass accepts that exact history only when the child is the
+    restored head, the delete label names its parent by transaction and
+    generation, and the host's `owner_fence` names the child's generation.
+    A fresh delete carries no fence row. A later guest write would
+    advance the head again. To exclude work batched into the same
+    segment, require the operator delete marker, only the host tables
+    and their index, no alarm and only metadata a delete and fence can
+    leave. Even an empty guest table or an initialization marker rules
+    this out. All other checks in section 2 still apply. Extra segments,
+    another snapshot or an unknown key disqualify this exception.
+    Idle expiry's delete test and the removal protocol are unchanged.
+
+    The cluster test replays a pending request on a second node. The
+    removal simulation starts half its seeds with the extra history key
+    and exercises failures during removal after judgment.

@@ -255,6 +255,21 @@ impl ActorState {
             .await
             .map_err(|e| format!("reading the database: {e}"))?;
         let history = history_keys(cluster, &self.address).await?;
+        // #661: a fence is itself a write. Never infer that it was
+        // harmless from the label, the listing or the fence row alone.
+        if history.len() == 3 && !deleted_at_head(replaced.as_deref(), head) {
+            let listing = Listing::from_keys(history.iter().map(String::as_str));
+            if let Some((reset, child)) = removal::possible_fence(&listing, history.len())
+                && child == head
+                && deleted_at_head(replaced.as_deref(), reset)
+                && let Some(db) = self.db.as_mut()
+                && db
+                    .only_delete_fence(head.generation)
+                    .map_err(|e| e.to_string())?
+            {
+                return Ok(Ok(history));
+            }
+        }
         Ok(ended_shape(head, replaced.as_deref(), history))
     }
 

@@ -513,7 +513,7 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
             };
             s.insert(FLOOR.into(), (floor.encode(), SEEDED));
             // Deleted at generation 3 (its reset and the snapshot at it),
-            // its record released at 4 by the delete's second erase.
+            // released at 4 after a second erase or a fence (#661).
             let reset = SegmentId {
                 generation: 3,
                 txid: 5,
@@ -532,6 +532,19 @@ fn simulate(seed: u64, variant: Variant, duration: Duration) -> Outcome {
                 format!("{HISTORY}{}", snapshot_key(reset)),
                 (Vec::new(), SEEDED + 2),
             );
+            if seed.is_multiple_of(2) {
+                let fence = Segment {
+                    id: SegmentId {
+                        generation: 4,
+                        txid: 6,
+                    },
+                    parent_generation: reset.generation,
+                };
+                s.insert(
+                    format!("{HISTORY}{}", segment_key(&fence)),
+                    (Vec::new(), SEEDED + 5),
+                );
+            }
             s.insert(format!("{ENDED}{:020}", 3), (Vec::new(), SEEDED + 3));
             let record = OwnerRecord {
                 holder: None,

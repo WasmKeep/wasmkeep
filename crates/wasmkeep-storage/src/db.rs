@@ -1684,6 +1684,29 @@ impl ActorDb {
         Ok(rolled_back)
     }
 
+    /// Extra check for ADR 0054 amendment 30. A fence can share a batched
+    /// segment with other work. Reject any guest schema, alarm or host
+    /// state outside the delete and fence, including an init marker.
+    /// The caller checks the delete label against the parent separately.
+    pub fn only_delete_fence(&mut self, generation: u64) -> Result<bool, SqlError> {
+        self.internal(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main._wasmkeep_meta
+                               WHERE key = 'owner_fence' AND value = ?1)
+                    AND EXISTS(SELECT 1 FROM main._wasmkeep_meta WHERE key = 'operator_delete')
+                    AND NOT EXISTS(SELECT 1 FROM main._wasmkeep_alarm)
+                    AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema
+                        WHERE name NOT IN ('_wasmkeep_meta', 'sqlite_autoindex__wasmkeep_meta_1',
+                                           '_wasmkeep_alarm'))
+                    AND NOT EXISTS(SELECT 1 FROM main._wasmkeep_meta WHERE key IS NULL OR key NOT IN
+                        ('format', 'address', 'blob_incarnation', 'operator_delete',
+                         'operator_restore', 'replaced', 'owner_fence'))",
+                [generation.to_string()],
+                |r| r.get(0),
+            )
+        })
+    }
+
     /// A host metadata value (e.g. the component version `on-init` last ran
     /// for). Stored in `_wasmkeep_meta`, invisible to guests.
     pub fn meta(&mut self, key: &str) -> Result<Option<String>, SqlError> {
@@ -2240,6 +2263,21 @@ mod tests {
             tenant: "t".into(),
         };
         crate::Storage::new(config, state).open("c", "a").unwrap()
+    }
+
+    #[test]
+    fn removal_rejects_guest_state_even_beside_a_matching_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        db.set_meta("owner_fence", "5").unwrap();
+        db.set_meta("operator_delete", "1 id").unwrap();
+        assert!(db.only_delete_fence(5).unwrap());
+        assert!(!db.only_delete_fence(6).unwrap());
+        db.set_meta("init_version", "1").unwrap();
+        assert!(!db.only_delete_fence(5).unwrap());
+        db.delete_meta("init_version").unwrap();
+        db.exec("CREATE TABLE guest (n)", &[]).unwrap();
+        assert!(!db.only_delete_fence(5).unwrap());
     }
 
     /// A database copied under another actor's file is refused at open,

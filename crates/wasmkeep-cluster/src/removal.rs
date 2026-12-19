@@ -167,6 +167,22 @@ pub fn ended_class(root: &StateRoot, class: &str) -> String {
     format!("{}/", root.key(Family::Ended, class))
 }
 
+/// A possible fence above a delete (#661): just a segment, its snapshot
+/// and a direct child in a later generation. Only the restored database
+/// can prove the parent a delete and the child a fence.
+pub fn possible_fence(listing: &Listing, count: usize) -> Option<(SegmentId, SegmentId)> {
+    let (3, [a, b], [reset]) = (
+        count,
+        listing.segments.as_slice(),
+        listing.snapshots.as_slice(),
+    ) else {
+        return None;
+    };
+    let (base, child) = if a.id == *reset { (a, b) } else { (b, a) };
+    (base.id == *reset && child.parent() == *reset && child.id.generation > reset.generation)
+        .then_some((*reset, child.id))
+}
+
 /// The ended index's folder of one actor, relative to the bucket prefix,
 /// ending in `/`: `record` is the last segment of its ownership record's
 /// key, as a listing of `owners/<class>/` shows it.

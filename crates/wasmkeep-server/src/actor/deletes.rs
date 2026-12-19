@@ -132,8 +132,24 @@ impl ActorState {
             // upload ends the history: until then an earlier holder's
             // upload landing late could still become it (ADR 0007), and
             // the delete read here would be off the chain.
-            if self.cluster.is_some() && !self.fence().await {
-                return Deleted::Refused("the restored delete is not this hold's yet".into());
+            if self.cluster.is_some() {
+                let Some(slot) = self.replica().cloned() else {
+                    return Deleted::Refused("no replication for the actor".into());
+                };
+                let before = slot.lock().await.head();
+                if !self.fence().await {
+                    return Deleted::Refused("the restored delete is not this hold's yet".into());
+                }
+                // Keep a hint only at the fence itself. A subsequent
+                // write invalidates it at release as for a reset.
+                let head = slot.lock().await.head();
+                if head.generation > before.generation
+                    && before.txid.checked_add(1) == Some(head.txid)
+                    && let Ok(label) = self.restore_meta("replaced").await
+                    && wasmkeep_cluster::expiry::deleted_at_head(label.as_deref(), before)
+                {
+                    self.note_ended_shape_at(head);
+                }
             }
             return Deleted::Done;
         }

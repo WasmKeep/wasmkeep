@@ -199,6 +199,17 @@ async fn a_deleted_actor_is_removed_then_unknown_then_created_above_it() {
 /// section 2), its record and history kept for good.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_request_listed_after_its_end_leaves_the_actor_removable() {
+    replay_delete(true).await;
+}
+
+/// #661: the carrier stopped after the reset but before writing the outcome.
+/// The next hold must fence, and the removal pass must still remove it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_fenced_without_an_outcome_is_removed() {
+    replay_delete(false).await;
+}
+
+async fn replay_delete(outcome: bool) {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let flaky = Arc::new(Flaky::new(
         Arc::clone(&shared),
@@ -238,6 +249,9 @@ async fn a_delete_request_listed_after_its_end_leaves_the_actor_removable() {
     // finds it carried out.
     tokio::time::sleep(Duration::from_secs(1)).await;
     drop(a);
+    if !outcome {
+        shared.delete(&done).await.unwrap();
+    }
     let _b = removing("b", db.path(), &store, age).await;
     within(
         "the request taken again",
@@ -253,10 +267,15 @@ async fn a_delete_request_listed_after_its_end_leaves_the_actor_removable() {
     )
     .await;
     let (snapshots, segments) = history_of(&shared, "left").await;
-    assert!(
-        snapshots.len() == 1 && segments == snapshots,
-        "written above the delete's reset: snapshots {snapshots:?}, segments {segments:?}"
-    );
+    if outcome {
+        assert!(
+            snapshots.len() == 1 && segments == snapshots,
+            "written above the delete's reset: snapshots {snapshots:?}, segments {segments:?}"
+        );
+    } else {
+        assert!(shared.head(&done).await.is_ok());
+        assert!(segments.len() > 1, "missing fence: {segments:?}");
+    }
     let ended = format!("{}/", test_key(Family::Ended, "t/left"));
     let history = format!("{}/", test_key(Family::History, "t/left"));
     within("t/left removed", Duration::from_secs(40), async || {
