@@ -1887,7 +1887,9 @@ it emitted alone until now.
   `serving` range holds its key at a strictly higher version. At 420
   seeds it failed before this change (a target's copy of `key5` at
   version 39, the only row of the key, dropped by `adopt 0 1 cancel`)
-  and passes after it.
+  and passes after it. Over those 8 histories of each kind, 527 cases
+  in Rust and 411 in TypeScript that read clean before now end `none`:
+  the map names the target, as above.
 - **Not changed here.** A source put back while the keeper still grants
   its change is not the repair's: `check` reports it as a `change`, and
   once the hold is lifted the protocol's guard (#686 item 1) empties the
