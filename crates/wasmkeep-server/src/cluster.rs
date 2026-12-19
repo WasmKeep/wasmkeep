@@ -2982,7 +2982,7 @@ fn report_owners_event(event: &wasmkeep_cluster::node_lease::OwnersEvent) {
         } => {
             crate::metrics::inc(&crate::metrics::METRICS.witness_acquired_not_set_below);
             tracing::warn!(
-                key = %key,
+                key = %crate::logging::text(key),
                 generation,
                 set_at,
                 "an acquisition wrote an ownership record not set below its generation: this tenure cannot write \"no witness\" after naming a store, and may stay naming it if it leaves (ADR 0046, #684)"

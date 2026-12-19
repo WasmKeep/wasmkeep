@@ -1723,8 +1723,10 @@ the record that names the leaving store. While it does, `wasmkeep cluster
 forget` refuses that node, and if the owner then stops uncleanly, calls
 answer 503 until that store answers again or the loss is accepted. It
 takes two stores lost under one tenure (one dropped to "no witness", a
-new one named and lost too), whatever the cluster's size; with one
-eligible peer it takes that peer leaving twice in one tenure. Moving the
+new one named and lost too), whatever the cluster's size. Since a
+tenure names each store at most once, the second must be another store:
+with one eligible peer, that peer coming back under a new store id (its
+data directory emptied) after the first loss, and then leaving too. Moving the
 actor (`wasmkeep actor move`) or letting it hibernate ends the tenure,
 and the next one starts fresh. `docs/cluster-operations.md` tells an
 operator the same.
@@ -1741,7 +1743,13 @@ needs two losses under one tenure.
 `Named::acquired` relies on the acquired record being set below its
 generation. Every acquisition writes an inherited requirement's `set-at`,
 or 0, and a requirement was set by an earlier tenure, so it always is;
-debug builds assert it. A release build that met one that is not would
+debug builds assert it. That rests on the app's follow gate, not on the
+local evidence's rules: on a node that follows its app (started with
+`--app`), no actor is acquired while the app was deleted, or
+created again since this node prepared its local files, or not checked for
+that since its lease was last valid (`Cluster::app_refusal`, the follower's
+`still_ours`), so local evidence of a dead incarnation never meets a
+recreated app's record. A release build that met one that is not would
 count that record as the tenure's "no witness", #681's symptom. It is
 now reported before the assertion (`Owners::with_report`,
 `OwnersEvent::AcquiredNotSetBelow`): the node counts it in
