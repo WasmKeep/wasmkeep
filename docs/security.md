@@ -172,7 +172,9 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   Those lines have their own rate, 50 a second per app (bursts of 100)
   and 1,000 per process, dropped past it and counted in a warning; the
   text is escaped as guest output is and cut at 4,096 bytes once escaped,
-  and the binding's password, quoted verbatim, is replaced. It can name
+  and the binding's password, quoted verbatim, is replaced if it is 8
+  bytes or more (a shorter one is not: the marker would confirm a
+  guess), with the pool's own password after a rotation. It can name
   the database user and client host and quote row values.
 
 **SQLite sandbox** (`crates/wasmkeep-storage/src/db.rs`)

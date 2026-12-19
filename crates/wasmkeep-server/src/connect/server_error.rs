@@ -30,14 +30,6 @@ pub(crate) const APP_RATE: u32 = 50;
 /// The same, for every app of the process together.
 pub(crate) const NODE_RATE: u32 = 1_000;
 
-/// `text` with each verbatim `password` replaced by `<password>`.
-fn redacted<'a>(text: &'a str, password: &str) -> std::borrow::Cow<'a, str> {
-    if password.is_empty() || !text.contains(password) {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    std::borrow::Cow::Owned(text.replace(password, "<password>"))
-}
-
 /// The process's budget, over the apps' own.
 fn node_budget() -> &'static Mutex<Bucket> {
     static NODE: OnceLock<Mutex<Bucket>> = OnceLock::new();
@@ -63,11 +55,11 @@ impl Default for ServerTextLog {
 
 impl ServerTextLog {
     /// Logs `failure`'s server text, if it has one, for `app`'s `binding`
-    /// (the metrics' label): one `info` line, the text with `password`
-    /// (the binding's, if not empty) replaced, escaped and cut at
-    /// [`crate::guest_log::MAX_LINE`] bytes; within the budgets, else
-    /// counted, and the count logged with the next line that is.
-    pub(crate) fn log(&self, failure: &super::Failure, app: &str, binding: &str, password: &str) {
+    /// (the metrics' label): one `info` line, the text (its password
+    /// replaced where the call ran, [`ServerError::redact`]) escaped and
+    /// cut at [`crate::guest_log::MAX_LINE`] bytes; within the budgets,
+    /// else counted, and the count logged with the next line that is.
+    pub(crate) fn log(&self, failure: &super::Failure, app: &str, binding: &str) {
         let Some((sqlstate, code, text)) = failure.server_text() else {
             return;
         };
@@ -92,7 +84,7 @@ impl ServerTextLog {
             binding,
             sqlstate,
             code,
-            server = %clean(redacted(text, password).as_bytes()),
+            server = %clean(text.as_bytes()),
             "connection {binding}: the server answered an error; the guest got its codes, \
              its text is only here"
         );
@@ -123,6 +115,8 @@ const MYSQL_UNKNOWN: &str = "HY000";
 pub(crate) struct ServerError<E> {
     guest: E,
     server: String,
+    /// The server's text was longer than [`MAX_SERVER_TEXT`] and cut.
+    cut: bool,
 }
 
 /// The guest's record and the server text's length, never the text: a
@@ -156,7 +150,37 @@ impl<E> ServerError<E> {
     pub(crate) fn server_text(&self) -> &str {
         &self.server
     }
+
+    /// Replaces each verbatim `password` (the binding's, of the pool the
+    /// call ran on) in the server's text with `<password>`, and, when the
+    /// text was cut, a start of it that the cut left at the end. Only a
+    /// password of at least [`MIN_REPLACED`] bytes: the marker would
+    /// otherwise confirm a short one, the user's name or a common word to
+    /// anyone who can make the server quote a guess and read the log.
+    pub(crate) fn redact(&mut self, password: &str) {
+        if password.len() < MIN_REPLACED {
+            return;
+        }
+        if self.server.contains(password) {
+            self.server = self.server.replace(password, REPLACED);
+        }
+        if self.cut {
+            let start = (1..password.len())
+                .rev()
+                .filter(|&n| password.is_char_boundary(n))
+                .find(|&n| self.server.ends_with(&password[..n]));
+            if let Some(n) = start {
+                self.server.truncate(self.server.len() - n);
+                self.server.push_str(REPLACED);
+            }
+        }
+    }
 }
+
+/// The shortest password [`ServerError::redact`] replaces, in bytes.
+pub(crate) const MIN_REPLACED: usize = 8;
+/// What replaces it.
+const REPLACED: &str = "<password>";
 
 impl ServerError<postgres::SqlError> {
     /// A PostgreSQL `ErrorResponse`: its code (`C`), message (`M`) and
@@ -176,6 +200,7 @@ impl ServerError<postgres::SqlError> {
                 detail: None,
                 statement: None,
             },
+            cut: server.len() > MAX_SERVER_TEXT,
             server: bounded(server),
         }
     }
@@ -190,6 +215,7 @@ impl ServerError<postgres::SqlError> {
                 statement: None,
             },
             server: String::new(),
+            cut: false,
         }
     }
 
@@ -210,6 +236,7 @@ impl ServerError<wit_mysql::SqlError> {
                 message: guest_text(sqlstate, Some(code)),
                 statement: None,
             },
+            cut: message.len() > MAX_SERVER_TEXT,
             server: bounded(message),
         }
     }
@@ -434,6 +461,48 @@ mod tests {
         let e = ServerError::postgres("XX000", &"\u{e9}".repeat(4000), None);
         assert!(e.server_text().len() <= MAX_SERVER_TEXT);
         assert!(e.server_text().len() > MAX_SERVER_TEXT - 2);
+    }
+
+    /// A password of at least [`MIN_REPLACED`] bytes is replaced; a
+    /// shorter one is not, or the marker would tell a guest that could
+    /// read the log its guess was right (`SELECT 'guess'::int`).
+    #[test]
+    fn a_long_password_is_replaced_a_short_one_is_not() {
+        let mut e = ServerError::postgres("23505", "pw=longsecret9 again longsecret9", None);
+        e.redact("longsecret9");
+        assert_eq!(e.server_text(), "pw=<password> again <password>");
+        let mut e = ServerError::mysql(1045, "28000", "user=alice pw=alice".into());
+        e.redact("alice");
+        assert_eq!(e.server_text(), "user=alice pw=alice");
+        let mut e = ServerError::postgres("23505", "pw=seven77", None);
+        e.redact("seven77");
+        assert_eq!(e.server_text(), "pw=seven77", "7 bytes");
+        e.redact("");
+        assert_eq!(e.server_text(), "pw=seven77");
+    }
+
+    /// A text cut at [`MAX_SERVER_TEXT`] that ends with the start of the
+    /// password has that start replaced too; an uncut text keeps it.
+    #[test]
+    fn a_password_cut_at_the_bound_is_replaced_in_part() {
+        let password = "longsecret9";
+        for keep in 1..password.len() {
+            let text = format!("{}{password} tail", "x".repeat(MAX_SERVER_TEXT - keep));
+            let mut e = ServerError::postgres("22P02", &text, None);
+            e.redact(password);
+            let t = e.server_text();
+            assert!(t.ends_with("x<password>"), "{keep}: {}", &t[t.len() - 20..]);
+        }
+        let mut e = ServerError::mysql(
+            1366,
+            "HY000",
+            format!("{}longsec", "x".repeat(MAX_SERVER_TEXT)),
+        );
+        e.redact(password);
+        assert!(e.server_text().ends_with("x"), "cut before the password");
+        let mut e = ServerError::postgres("22P02", "ends with long", None);
+        e.redact(password);
+        assert_eq!(e.server_text(), "ends with long", "not cut");
     }
 
     #[test]

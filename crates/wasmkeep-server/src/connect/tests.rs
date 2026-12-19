@@ -1142,6 +1142,44 @@ async fn the_bindings_password_is_replaced_in_a_logged_server_text() {
     assert!(line.contains("deferred password=<password>"), "{line}");
 }
 
+/// #608 (review): a transaction's error is checked against the password
+/// of the pool it runs on, which a rotation retired, not the binding's
+/// new one.
+#[tokio::test]
+async fn a_retired_pools_error_has_its_own_password_replaced() {
+    let s = server(Mode::LateError).await;
+    let b = server(Mode::Answer).await;
+    let url = |password: &str, addr: SocketAddr| {
+        format!(
+            "postgres://user:{password}@{}:{}/db?sslmode=disable",
+            addr.ip(),
+            addr.port()
+        )
+    };
+    let c = sealed_tx(
+        "rotated-password",
+        opening(&[s.addr, b.addr]),
+        &url(REFLECTED, s.addr),
+        5_000,
+    );
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    c.set_sealed(BTreeMap::from([(
+        "main".to_owned(),
+        url("the-new-password", b.addr),
+    )]));
+    // The new pool, on the new URL.
+    c.call("c", far(), "main", select(), None).await.unwrap();
+    let (e, logs) = logged(tx.run(far(), tx_insert(1), None)).await;
+    assert!(e.is_err());
+    let line = logs
+        .lines()
+        .find(|l| l.contains("the server answered an error"))
+        .unwrap_or_else(|| panic!("no line: {logs}"));
+    assert!(!line.contains(REFLECTED), "{line}");
+    assert!(line.contains("deferred password=<password>"), "{line}");
+}
+
 /// #608 (review): a guest chooses a server error's text (`SELECT
 /// '<4 KiB>'::int`) and one event can fail many calls, so the node's lines
 /// of that text are budgeted, per app and per process, with a count of
@@ -1158,7 +1196,7 @@ async fn server_error_lines_are_budgeted_and_cut_after_escaping() {
     ));
     let ((), logs) = logged(async {
         for _ in 0..1_000 {
-            c.log_server_error(&f, "main", "main");
+            c.log_server_error(&f, "main");
         }
     })
     .await;
@@ -1181,7 +1219,7 @@ async fn server_error_lines_are_budgeted_and_cut_after_escaping() {
     }
     // Once the budget refills, the next line says how many were dropped.
     std::thread::sleep(Duration::from_millis(200));
-    let ((), logs) = logged(async { c.log_server_error(&f, "main", "main") }).await;
+    let ((), logs) = logged(async { c.log_server_error(&f, "main") }).await;
     let dropped = 1_000 - lines.len();
     assert!(
         logs.contains("not logged: over the rate") && logs.contains(&dropped.to_string()),

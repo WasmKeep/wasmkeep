@@ -1528,8 +1528,13 @@ line can quote row values (a duplicate key's value, a constraint's
 row), which the operator, who holds the URL, can read in the database
 anyway, and the database user and the client's host. The binding's
 password, if the text quotes it verbatim, is replaced with `<password>`
-first; other credentials a server writes into its text (or the password
-transformed) reach the log, which is the operator's, never the guest's.
+first, where the call ran: the password of the pool it ran on, a retired
+one included. A start of it that the 4 KiB cut left at the end is
+replaced too. A password under 8 bytes is not replaced: a guest that can
+read the log could otherwise test guesses (`SELECT 'guess'::int`) and
+see the marker. Other credentials a server writes into its text (or the
+password transformed) reach the log, which is the operator's, never the
+guest's.
 It is still in no metric, trace attribute or span (ADR 0044).
 
 **By construction.** The wire parsers return a `ServerError`, which

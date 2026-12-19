@@ -889,7 +889,7 @@ impl AppConnectors {
         drop(record);
         if let Err(f) = &result {
             crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
-            self.log_server_error(f, binding, label);
+            self.log_server_error(f, label);
         }
         result
     }
@@ -922,27 +922,17 @@ impl AppConnectors {
         drop(record);
         if let Err(f) = &result {
             crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
-            self.log_server_error(f, binding, label);
+            self.log_server_error(f, label);
         }
         result
     }
 
     /// Logs a SQL server's error text for the operator, within the app's
-    /// budget and the process's (#608), with the binding's own password
-    /// replaced if the text quotes it; `label` is its metrics label.
-    pub(crate) fn log_server_error(&self, failure: &Failure, binding: &str, label: &str) {
-        if failure
-            .server_text()
-            .is_none_or(|(_, _, text)| text.is_empty())
-        {
-            return;
-        }
-        let password = lock(&self.state)
-            .pools
-            .get(binding)
-            .map(|pool| pool.url.password.clone())
-            .unwrap_or_default();
-        self.server_text.log(failure, &self.app, label, &password);
+    /// budget and the process's (#608); `label` is the binding's metrics
+    /// label. The password was replaced where the call ran, with its own
+    /// pool's ([`Failure::redact`]).
+    pub(crate) fn log_server_error(&self, failure: &Failure, label: &str) {
+        self.server_text.log(failure, &self.app, label);
     }
 
     /// How long a `begin` on `binding` waited for its connection.
@@ -1314,7 +1304,10 @@ impl AppConnectors {
             .as_ref()
             .map(|c| (Arc::clone(&c.heard), c.heard.load(Ordering::Relaxed)));
         let since = Instant::now();
-        let ran = tokio::time::timeout_at(end, call.run(&work, caps)).await;
+        let mut ran = tokio::time::timeout_at(end, call.run(&work, caps)).await;
+        if let Ok(Ok((Err(f), _))) = &mut ran {
+            f.redact(&pool.url.password);
+        }
         match &ran {
             Ok(Ok(_)) => pool.answered(),
             Err(_) if own && call.sent && silent(heard.as_ref(), since) => pool.unanswered(),
@@ -2003,6 +1996,14 @@ impl RollbackTimer {
 
 impl Lent {
     /// What times this connection's rollback, once it is gone.
+    /// A SQL error of this connection's server, its pool's password
+    /// replaced in its text ([`Failure::redact`]).
+    pub(super) fn server_error(&self, e: super::PgError) -> Failure {
+        let mut f = Failure::Sql(e);
+        f.redact(&self.pool.url.password);
+        f
+    }
+
     pub(super) fn timer(&self) -> RollbackTimer {
         RollbackTimer(Arc::clone(&self.pool))
     }

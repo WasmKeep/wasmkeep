@@ -20,7 +20,8 @@ The text under a version's heading is its GitHub release text
   that text. The server's message and detail go to the node's log at
   `info`, one line per error, with the app, the binding and the codes,
   escaped, cut at 4,096 bytes once escaped, with the binding's password
-  replaced; a guest chooses much of that text, so these lines have their
+  replaced if it is 8 bytes or more (a shorter one would be confirmed by
+  the marker); a guest chooses much of that text, so these lines have their
   own rate (50 a second per app, 1,000 per process), and those past it
   are dropped and counted in a warning.
 
@@ -31,12 +32,16 @@ The text under a version's heading is its GitHub release text
   MySQL error numbers instead, and matches `sqlstate` or `code`, never
   the text. The error strings of the Rust and TypeScript SDKs change with
   it. A SQLSTATE that is not five characters of `0-9` and `A-Z` is given
-  as `XX000` (PostgreSQL) or `HY000` (MySQL).
+  as `XX000` (PostgreSQL) or `HY000` (MySQL). Where a SQL error is
+  given as `not-allowed` (the connect interface's own error), its text
+  is now `SQLSTATE 23505: unique violation (...)`, or `error 1062,
+  SQLSTATE 23000: ...` for MySQL, instead of the server's message.
 
   **For operators.** The node's log now holds what those texts quote at
   `info`: row values, and MySQL's `'user'@'host'`. A MySQL session sends
   one more statement when it opens (`SELECT CONNECTION_ID()`, in the
-  round trip of its settings).
+  round trip of its settings), and its connect now fails if the server
+  answers that with anything but one number or an error.
 
 ### Added
 

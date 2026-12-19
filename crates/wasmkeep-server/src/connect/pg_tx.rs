@@ -408,8 +408,9 @@ impl TxHandle {
                 // The server no longer takes writes: the connection is
                 // closed when the transaction ends, never reused.
                 lent.poisoned |= poisoned;
+                let answer = answer.map_err(|e| lent.server_error(e));
                 *state = State::Open(Box::new(lent));
-                answer.map_err(Failure::Sql)
+                answer
             }
             Ok(Err(e)) => {
                 lent.abandon();
@@ -483,6 +484,7 @@ impl TxHandle {
         match ended {
             Ok(Ok((answer, status))) => {
                 let kept = answer.is_ok();
+                let answer = answer.map_err(|e| lent.server_error(e));
                 let why = if kept {
                     Ended::Committed
                 } else {
@@ -507,7 +509,7 @@ impl TxHandle {
                     }
                     Err(_) => lent.abandon(),
                 }
-                answer.map_err(Failure::Sql)
+                answer
             }
             Ok(Err(_)) if committing => {
                 lent.abandon();
@@ -726,8 +728,9 @@ async fn begin_counted(
         Ok(Ok(Err(e))) => {
             // A session the server refused BEGIN on is not reused.
             lent.busy = false;
+            let failure = lent.server_error(e);
             lent.give_back(false);
-            return Err(Failure::Sql(e));
+            return Err(failure);
         }
         Ok(Err(_)) => {
             lent.abandon();

@@ -148,6 +148,16 @@ impl Failure {
         }
     }
 
+    /// Replaces the binding's `password` in a SQL server's error text
+    /// ([`server_error::ServerError::redact`]).
+    pub(crate) fn redact(&mut self, password: &str) {
+        match self {
+            Self::Sql(e) => e.redact(password),
+            Self::Mysql(e) => e.redact(password),
+            _ => {}
+        }
+    }
+
     /// A SQL server's error: its SQLSTATE, MySQL's number and the
     /// server's own text, for the node's log ([`server_error::ServerTextLog`]).
     pub(crate) fn server_text(&self) -> Option<(&str, Option<u16>, &str)> {
