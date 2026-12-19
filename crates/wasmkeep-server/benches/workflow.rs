@@ -12,8 +12,9 @@
 //! A replay that does not answer `parked` is reported with what the node
 //! stated for it: the causes it counted in
 //! `wasmkeep_admission_unavailable_total` and the WARN and ERROR lines it
-//! logged. A transient cause is retried a few times, each said on stderr;
-//! anything else fails the bench with what the node said.
+//! logged. A transient cause is retried a few times, each said on stderr,
+//! and only the attempt that answered `parked` is timed; anything else
+//! fails the bench with what the node said.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // bench code
 
@@ -31,7 +32,7 @@ mod guests;
 
 const SIZES: [u64; 5] = [0, 10, 100, 1_000, 5_000];
 
-/// Keep-alive HTTP/1.1 client; POSTs return the (chunked) body's text.
+/// Keep-alive HTTP/1.1 client; POSTs return the response's text.
 struct Client {
     stream: TcpStream,
     buf: Vec<u8>,
@@ -47,7 +48,16 @@ impl Client {
         }
     }
 
+    /// Posts `path`; the answer must be a 200.
     fn post(&mut self, path: &str) -> String {
+        let text = self.answer(path);
+        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+        text
+    }
+
+    /// Posts `path`; returns the whole response (status line, head and
+    /// body) once its body has ended, chunked or with a length.
+    fn answer(&mut self, path: &str) -> String {
         write!(
             self.stream,
             "POST {path} HTTP/1.1\r\nHost: bench\r\nContent-Length: 0\r\n\r\n"
@@ -55,13 +65,27 @@ impl Client {
         .unwrap();
         let mut total = 0;
         loop {
+            if total == self.buf.len() {
+                self.buf.resize(total * 2, 0);
+            }
             let n = self.stream.read(&mut self.buf[total..]).unwrap();
-            assert!(n > 0, "connection closed");
+            assert!(n > 0, "POST {path}: connection closed with no answer");
             total += n;
-            if self.buf[..total].ends_with(b"0\r\n\r\n") {
-                let text = String::from_utf8_lossy(&self.buf[..total]).into_owned();
-                assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-                return text;
+            let got = &self.buf[..total];
+            let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map(|v| v.trim().parse::<usize>().unwrap());
+            let done = match length {
+                Some(length) => total >= end + 4 + length,
+                None => got.ends_with(b"0\r\n\r\n"),
+            };
+            if done {
+                return String::from_utf8_lossy(got).into_owned();
             }
         }
     }
@@ -151,17 +175,22 @@ impl Replays {
         }
     }
 
-    /// Posts `path` until it answers `parked`. Another answer is retried,
-    /// up to [`RETRIES`] times, only if the node counted a cause for it and
-    /// every cause it counted is in [`TRANSIENT`]; otherwise the bench
-    /// fails with the answer, the causes and the node's lines since the
-    /// last answer that was not `parked`.
-    fn run(&mut self, path: &str) {
+    /// Posts `path` until it answers `parked`; returns how long that
+    /// answer took, so a retried replay's earlier attempts and pauses are
+    /// not in the sample. Another answer (a body other than `parked`, or
+    /// a status other than 200) is retried, up to [`RETRIES`] times, only
+    /// if the node counted a cause for it and every cause it counted is in
+    /// [`TRANSIENT`]; otherwise the bench fails with the answer, the
+    /// causes and the node's lines since the last answer that was not
+    /// `parked`.
+    fn run(&mut self, path: &str) -> Duration {
         let mut retried = 0;
         loop {
-            let body = self.client.post(path);
-            if body.contains("200:parked") {
-                return;
+            let start = Instant::now();
+            let body = self.client.answer(path);
+            let took = start.elapsed();
+            if body.starts_with("HTTP/1.1 200") && body.contains("200:parked") {
+                return took;
             }
             let now = unavailable();
             let causes: Vec<&str> = now
@@ -259,7 +288,7 @@ fn benches(c: &mut Criterion) {
     for n in SIZES {
         let path = via_driver(n, "/bench/replay");
         group.bench_function(n.to_string(), |b| {
-            b.iter(|| replays.run(&path));
+            b.iter_custom(|iters| (0..iters).map(|_| replays.run(&path)).sum());
         });
     }
     group.finish();
