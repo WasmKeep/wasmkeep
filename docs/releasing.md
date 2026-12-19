@@ -248,6 +248,13 @@ for the next minor version, every phase counting in the exit status:
   finalize` it is accepted. The deploy with the keys is accepted after
   the finalize either way, and a class kept apart from another wakes on
   another node.
+- **Connection keys** (0.15 to 0.16, with connectors). Separate deploys
+  with `pool-total` and a binding's [`allow-connection`](connections.md#where-a-bindings-credentials-may-go-allow-connection)
+  are refused without changing the current version, naming the old node
+  while it is live and then the floor and `cluster upgrade finalize`.
+  After the finalize both succeed. The first checks that all three nodes
+  claim shares within the pool total. The second checks the narrowed list
+  in the manifest and that all three nodes run that version.
 - **The generation floor** (from a new side of 0.10). Before the
   finalize, an actor a new node creates has the marker 0.9 writes, and
   the old node takes it over; after it, an actor created on a node that
