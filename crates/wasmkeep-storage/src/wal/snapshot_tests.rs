@@ -97,9 +97,7 @@ fn a_snapshot_matches_the_two_read_snapshot() {
 
 /// A database past the lock page (1 GiB in, at every page size): the lock
 /// page is read over, neither checked nor shipped, whatever it holds. The
-/// file is sparse. `to_ltx` is a function of the changes, so equal changes
-/// stand for equal LTX bytes: encoding 1 GiB in a debug build takes long
-/// enough to put the test near nextest's limit on a loaded machine.
+/// file is sparse.
 #[test]
 fn a_snapshot_across_the_lock_page_matches_the_two_read_snapshot() {
     let page_size = 65_536;
@@ -117,13 +115,19 @@ fn a_snapshot_across_the_lock_page_matches_the_two_read_snapshot() {
     // Written after the capture took its checksums: it fails the snapshot
     // unless the lock page is skipped.
     overwrite(&path, at(lock), &test_page(9, page_size));
+    // The oracle first: its whole-file buffer is gone before the single
+    // read's pages arrive, so at most two copies are held at once.
+    let old = capture.snapshot_two_reads().unwrap();
+    let old_ltx = old.to_ltx(1, 1, 7).unwrap();
     let new = capture.snapshot().unwrap();
     assert_eq!(new.commit, commit);
     assert_eq!(new.pages.len(), commit as usize - 1);
     assert!(!new.pages.contains_key(&lock));
     assert_eq!(new.pages[&(lock + 1)], test_page(lock + 1, page_size));
     assert_eq!(new.post_apply, capture.checksum());
-    assert!(new == capture.snapshot_two_reads().unwrap());
+    assert!(new == old);
+    drop(old);
+    assert!(new.to_ltx(1, 1, 7).unwrap() == old_ltx);
 }
 
 #[test]
