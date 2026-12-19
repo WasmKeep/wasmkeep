@@ -155,7 +155,9 @@ from: they ship in the next release, not in 0.16.1.
   clean while those writes are missing. A target holding the copy sealed
   in the source's round is opened again instead. A source cleaning its
   rows sends `open` again before each batch, so it deletes nothing more
-  once its target no longer serves the range (Rust and TypeScript).
+  once its target no longer serves the range (Rust and TypeScript). A
+  target put back to a point where it served the range itself, before
+  the change, is the line `stale SOURCE OP RANGE`, which blocks too.
 - **`repair` sets a range aside only when the map names the source for
   none of it** (#686): a range it names in part serves again instead.
   Rust, TypeScript, Go and Python planners, with a shared vector.

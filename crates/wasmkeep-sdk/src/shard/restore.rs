@@ -200,6 +200,18 @@ pub enum Line {
         lo: u64,
         hi: Option<u64>,
     },
+    /// A range a change past its seal moves, that its target serves from a
+    /// history before the change: put back by a restore to a point where it
+    /// served the range itself (before a split it merges back), it holds no
+    /// row of the change and has not ended it. It serves the rows of that
+    /// earlier point; the source (`shard`) holds the newer ones, and its
+    /// copy is refused (the range overlaps the target's).
+    Stale {
+        shard: u64,
+        op: u64,
+        lo: u64,
+        hi: Option<u64>,
+    },
     /// An `incoming` range that no change in progress is bringing.
     Incoming {
         shard: u64,
@@ -274,6 +286,7 @@ impl std::fmt::Display for Line {
             }
             Self::Unserved { lo, hi } => write!(f, "none {}", span(*lo, *hi)),
             Self::Lost { shard, op, lo, hi } => write!(f, "lost {shard} {op} {}", span(*lo, *hi)),
+            Self::Stale { shard, op, lo, hi } => write!(f, "stale {shard} {op} {}", span(*lo, *hi)),
             Self::Incoming {
                 shard,
                 lo,
@@ -391,6 +404,29 @@ pub fn analyze(
             .map(|(n, c)| (*n, c.op.unwrap_or(0)))
     };
     let in_change = |p: u64| moving.iter().any(|(_, c)| inside(c, p));
+    // Past its seal, a change's target holds its row or has ended it. One
+    // serving the range with neither was put back to before the change,
+    // to rows of its own from an earlier history.
+    let stale_at = |p: u64, server: u64| {
+        moving
+            .iter()
+            .find(|(_, c)| {
+                inside(c, p)
+                    && matches!(
+                        c.step.as_str(),
+                        "sealed" | "committed" | "cleaning" | "finishing"
+                    )
+                    && names.shard_number(&c.peer) == Some(server)
+                    && seen(server).is_some_and(|tv| {
+                        tv.ended < c.op.unwrap_or(0)
+                            && !tv
+                                .change
+                                .as_ref()
+                                .is_some_and(|tc| !tc.source && tc.op == c.op)
+                    })
+            })
+            .map(|(n, c)| (*n, c.op.unwrap_or(0)))
+    };
     // The elementary segments: every boundary any shard or the map holds.
     let mut cuts = vec![0u64];
     for n in 0..count {
@@ -431,6 +467,7 @@ pub fn analyze(
     let mut two: Vec<Line> = Vec::new();
     let mut none: Vec<Line> = Vec::new();
     let mut lost: Vec<Line> = Vec::new();
+    let mut stale: Vec<Line> = Vec::new();
     let mut unnamed: Vec<Line> = Vec::new();
     for (i, lo) in cuts.iter().copied().enumerate() {
         let hi = cuts.get(i + 1).copied();
@@ -456,6 +493,8 @@ pub fn analyze(
             } else if !in_change(lo) {
                 extend(&mut none, Line::Unserved { lo, hi });
             }
+        } else if let Some((shard, op)) = stale_at(lo, serving[0]) {
+            extend(&mut stale, Line::Stale { shard, op, lo, hi });
         }
         if map.is_some() {
             for n in &serving {
@@ -478,6 +517,7 @@ pub fn analyze(
     lines.extend(two);
     lines.extend(none);
     lines.extend(lost);
+    lines.extend(stale);
     lines.extend(unnamed);
     for n in 0..count {
         let Some(v) = seen(n) else { continue };
@@ -624,6 +664,18 @@ fn extend(lines: &mut Vec<Line>, line: Line) {
             (
                 Line::Lost { shard, op, hi, .. },
                 Line::Lost {
+                    shard: s,
+                    op: o,
+                    lo,
+                    hi: h,
+                },
+            ) if *hi == Some(*lo) && shard == s && op == o => {
+                *hi = *h;
+                return;
+            }
+            (
+                Line::Stale { shard, op, hi, .. },
+                Line::Stale {
                     shard: s,
                     op: o,
                     lo,

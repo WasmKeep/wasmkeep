@@ -457,12 +457,14 @@ fn a_policy_on_without_an_alarm_is_woken_by_any_keeper_event() {
 /// - A keeper put back between the two changes is stopped by `rewound`.
 /// - A target put back behind a source past its commit (#786) is `check`'s
 ///   line `lost` at the restore. The cases where it is the only line, that
-///   `check` read as clean before, are exactly the 8 of the split's history
-///   where the target goes back to before it opened, from the base where
-///   the source is finishing. (The others are a merge's target, shard 0, put
-///   back to before the merge, already unclean by `ungranted`: its own
-///   split's source row, finishing, comes back with it.) None is left that
-///   `check` reads as clean.
+///   `check` read as clean before, are exactly the 8 of a split where the
+///   target goes back to each frame before it opened, from the base where
+///   the source is finishing (in the split's history, and in the split and
+///   merge's when a base falls there). (The others are a merge's target,
+///   shard 0, put back to before the merge, already unclean by
+///   `ungranted`.) A merge's target put back to before the split, serving
+///   the whole range from that point, is `stale`. None is left that `check`
+///   reads as clean: a map clean at the restore settles.
 #[test]
 fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
     let mut total: BTreeMap<String, u64> = BTreeMap::new();
@@ -498,10 +500,20 @@ fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
     assert!(starts > 0, "no change started: {total:?}");
     assert!(total.keys().any(|k| k.contains("rewound")), "{total:?}");
     assert!(total.keys().any(|k| k.contains("line grant")), "{total:?}");
-    let expected: Vec<String> = (0..8)
-        .map(|t| format!("split, base 12, {} put back to frame {t}", shard(1)))
-        .collect();
-    assert_eq!(lost, expected, "{total:?}");
+    // Each history's split, from the one base where its source is
+    // finishing: its target put back to each frame before it opened.
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for case in &lost {
+        let (at, frame) = case.rsplit_once(" put back to frame ").unwrap();
+        groups.entry(at.into()).or_default().push(frame.into());
+    }
+    assert!(!groups.is_empty(), "{total:?}");
+    for (at, frames) in &groups {
+        assert!(at.ends_with(&format!(", {}", shard(1))), "{at}: {lost:?}");
+        let expected: Vec<String> = (0..8).map(|t| t.to_string()).collect();
+        assert_eq!(frames, &expected, "{at}: {total:?}");
+    }
+    assert!(groups.keys().any(|k| k.starts_with("split, ")), "{lost:?}");
     for k in total.keys() {
         // A map `check` finds clean at the restore is stopped by:
         // - a keeper put back: a shard numbered past its `next_shard`

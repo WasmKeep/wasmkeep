@@ -1434,7 +1434,7 @@ no listing. It runs `check`'s own analysis on its reading, with its
 next shard number less one in place of the listing's highest, its own
 status and the directory's map, and stops on:
 
-- any line that makes `check` unclean (`two`, `none`, `lost`,
+- any line that makes `check` unclean (`two`, `none`, `lost`, `stale`,
   `unnamed`, `beyond`, `incoming`, `ungranted`, `orphan`, `behind`,
   `grant`, `no-map`), except `silent`, which is a missed reading (A3);
 - an `aside` range, which `check` reports without blocking: the policy
@@ -1481,7 +1481,12 @@ This is not `check`, and some states it cannot see at all:
   source, whose `done` is answered `not open`, sends `open` again. A
   source still `committed` holds its rows: its `open` is refused as not
   sealed (or the target knows no such change) and it copies again
-  (section 9's guard). The writes of a lost range come back only from a
+  (section 9's guard). A target put back further, to a point where it
+  served the range itself (a merge's target before the split it merges
+  back), serves the rows of that point, holds no row of the change and
+  has not ended it, and refuses the source's copy, whose range overlaps
+  its own: `check` reports the range `stale <source> <op> <range>`,
+  which blocks, from the source's seal on. The writes of a lost range come back only from a
   restore: the target to after it opened the range, or the source to
   before its cleaning, where it is `committed` and copies again. Which
   is why the hold comes before any restore.
@@ -1752,7 +1757,8 @@ from A1 to A10, it is here.
   frame of each step past the commit: a `committed` source copies
   again, a target holding the sealed copy is opened again, and every
   other is `lost`, its source deleting no row in any alarm (TypeScript
-  runs the same case from a source `cleaning`). `repair` does not clear a `lost` line: past its commit
+  runs the same case from a source `cleaning`). The sweep found a merge's
+  target put back to before the split, its source sealed: `stale`. `repair` does not clear a `lost` line: past its commit
   with the keeper or the map put back, it still finishes the change
   (`Adopt::Commit`), and the range then reads `none`.
 - The model is synchronous: A6's crossing of a reading and an operator's

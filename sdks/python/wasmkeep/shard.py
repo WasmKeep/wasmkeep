@@ -584,6 +584,9 @@ class Line:
     """One line of a check's report: `kind` is no-number, no-map, no-keeper,
     silent, beyond, two, none, lost, incoming, unnamed, grant, ungranted,
     orphan, behind, aside, change or not-held; the fields it names are set.
+    `stale`: a range a change past its seal moves, that its target serves
+    from a history before the change (no row of it, not ended): the source
+    `shard` holds the newer rows.
     `lost` (#786): a range a change past its commit moved, that no shard
     serves; the source `shard` has cleaned it or is cleaning it, and its
     target, put back by a restore to before it opened, holds no copy sealed
@@ -618,8 +621,8 @@ class Line:
             return f"two {sp} {','.join(str(n) for n in self.shards)}"
         if k == "none":
             return f"none {sp}"
-        if k == "lost":
-            return f"lost {self.shard} {self.op} {sp}"
+        if k in ("lost", "stale"):
+            return f"{k} {self.shard} {self.op} {sp}"
         if k == "incoming":
             return f"incoming {self.shard} {sp} sealed={self.sealed}"
         if k == "unnamed":
@@ -666,7 +669,7 @@ def _extend(lines: List[Line], line: Line) -> None:
                 same = last.shards == line.shards
             elif line.kind == "unnamed":
                 same = last.shard == line.shard and last.named == line.named
-            elif line.kind == "lost":
+            elif line.kind in ("lost", "stale"):
                 same = last.shard == line.shard and last.op == line.op
             if same:
                 # A range's count is the range's, not the segment's.
@@ -728,6 +731,18 @@ def analyze(
         tc = seen(t).change if t is not None and seen(t) else None
         return bool(tc and not tc.source and tc.op == c.op and tc.step == "incoming" and tc.sealed != 0 and tc.sealed == c.round)
 
+    def stale_at(p: int, server: int) -> Optional[Tuple[int, ChangeView]]:
+        """Past its seal, a change's target holds its row or has ended it.
+        One serving the range with neither was put back to before the
+        change."""
+        for n, c in moving:
+            if not _contains(c.lo, c.hi, p) or c.step not in ("sealed", "committed", "cleaning", "finishing") or names.shard_number(c.peer) != server:
+                continue
+            tv = seen(server)
+            if tv and tv.ended < (c.op or 0) and not (tv.change and not tv.change.source and tv.change.op == c.op):
+                return n, c
+        return None
+
     def lost_at(p: int) -> Optional[Tuple[int, ChangeView]]:
         """Past its commit, a change's range is the target's (#786): the
         source is cleaning it or has cleaned it. Served by none, it is lost,
@@ -764,6 +779,7 @@ def analyze(
     two: List[Line] = []
     none: List[Line] = []
     lost: List[Line] = []
+    stale: List[Line] = []
     unnamed: List[Line] = []
     for i, lo in enumerate(ordered):
         hi = ordered[i + 1] if i + 1 < len(ordered) else None
@@ -779,11 +795,13 @@ def analyze(
                 _extend(lost, Line("lost", shard=at[0], op=at[1].op or 0, lo=lo, hi=hi))
             elif not in_change(lo):
                 _extend(none, Line("none", lo=lo, hi=hi))
+        elif (st := stale_at(lo, serving[0])):
+            _extend(stale, Line("stale", shard=st[0], op=st[1].op or 0, lo=lo, hi=hi))
         if m is not None:
             for n in serving:
                 if names.shard(n) != named:
                     _extend(unnamed, Line("unnamed", shard=n, lo=lo, hi=hi, named=named, rows=range_at(n, lo).rows))  # type: ignore[union-attr]
-    lines += two + none + lost + unnamed
+    lines += two + none + lost + stale + unnamed
     for n in visible:
         v = seen(n)
         if v is None:
