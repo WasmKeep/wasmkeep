@@ -3,7 +3,7 @@
 //! seams so the module's model test runs this code.
 use super::*;
 use crate::shard::node::{
-    self, Config, Db, Env, Host, Row, Store, blob, i, int, opt_pt, pt, sql, transaction,
+    self, Config, Db, Env, Host, Row, Store, blob, i, int, opt_pt, point_of, pt, sql, transaction,
 };
 
 /// The shard class of a key-value store on a map (ADR 0049):
@@ -32,6 +32,39 @@ impl http::Guest for MappedShard {
 }
 
 const KV: &str = "wasmkeep_shard_kv";
+/// A range's rows, `point >= ?1 AND point < ?2` (no upper bound when `?2`
+/// is null), as terms no index can serve (`+point`): the sizes scan the
+/// table's own b-tree.
+const RANGE: &str = "+point >= ?1 AND (?2 IS NULL OR +point < ?2)";
+// The sizes the policy reads at every interval (ADR 0049) scan the
+// table's own b-tree: through the `(point, key)`
+// index each row is a lookup in the table, which reads the rows' overflow
+// pages, where the scan reads only the lengths. `NOT INDEXED` alone is not
+// enough (the planner still searches the index on this WITHOUT ROWID
+// table); the `+point` terms are, and the test checks the plan.
+/// A range's rows and bytes.
+fn size_sql() -> String {
+    format!(
+        "SELECT count(*), coalesce(sum(length(key) + length(value)), 0) FROM {KV} NOT INDEXED WHERE {RANGE}"
+    )
+}
+/// A range's first and last points and its bytes.
+fn middle_sum_sql() -> String {
+    format!(
+        "SELECT min(point), max(point), coalesce(sum(length(key) + length(value)), 0) FROM {KV} NOT INDEXED WHERE {RANGE}"
+    )
+}
+/// The first point at which a range's bytes up to it reach half of `?3`.
+fn middle_half_sql() -> String {
+    // The scan is materialized first: grouped by `point`, the planner would
+    // otherwise walk the `(point, key)` index for its order.
+    format!(
+        "WITH r AS MATERIALIZED (SELECT point, length(key) + length(value) AS n FROM {KV} NOT INDEXED WHERE {RANGE}) \
+         SELECT point FROM (SELECT point, sum(b) OVER (ORDER BY point ROWS UNBOUNDED PRECEDING) AS c \
+         FROM (SELECT point, sum(n) AS b FROM r GROUP BY point)) \
+         WHERE c * 2 >= ?3 ORDER BY point LIMIT 1"
+    )
+}
 /// The largest value a mapped shard stores: the call's 16 MiB cap less room
 /// for a page's framing, so that any row can move as a page of its own.
 pub const MAX_MAPPED_VALUE: usize = MAX_BODY - 64 * 1024;
@@ -194,18 +227,51 @@ impl Store for KvStore {
         lo: u64,
         hi: Option<u64>,
     ) -> Result<Option<(u64, u64)>, crate::shard::Error> {
-        let rows = db
-            .query(
-                &format!(
-                    "SELECT count(*), coalesce(sum(length(key) + length(value)), 0) FROM {KV} WHERE point >= ?1 AND (?2 IS NULL OR point < ?2)"
-                ),
-                &[pt(lo), opt_pt(hi)],
-            )
-            .map_err(sql)?;
+        let rows = db.query(&size_sql(), &[pt(lo), opt_pt(hi)]).map_err(sql)?;
         let r = rows.first();
         Ok(Some((
             int(r.and_then(|r| r.first())).unwrap_or(0),
             int(r.and_then(|r| r.get(1))).unwrap_or(0),
+        )))
+    }
+
+    fn middle(
+        &self,
+        db: &mut dyn Db,
+        lo: u64,
+        hi: Option<u64>,
+    ) -> Result<Option<Option<u64>>, crate::shard::Error> {
+        let rows = db
+            .query(&middle_sum_sql(), &[pt(lo), opt_pt(hi)])
+            .map_err(sql)?;
+        let r = rows.first();
+        let (Some(first), Some(last)) = (
+            r.and_then(|r| r.first())
+                .filter(|v| !matches!(v, Value::Null)),
+            r.and_then(|r| r.get(1))
+                .filter(|v| !matches!(v, Value::Null)),
+        ) else {
+            return Ok(Some(None));
+        };
+        let (first, last) = (point_of(Some(first))?, point_of(Some(last))?);
+        let total = int(r.and_then(|r| r.get(2))).unwrap_or(0);
+        // The first point at which the bytes up to it reach half.
+        let half = db
+            .query(
+                &middle_half_sql(),
+                &[
+                    pt(lo),
+                    opt_pt(hi),
+                    Value::Integer(i64::try_from(total).unwrap_or(i64::MAX)),
+                ],
+            )
+            .map_err(sql)?;
+        let half_at = match half.first().and_then(|r| r.first()) {
+            Some(v) => point_of(Some(v))?,
+            None => last,
+        };
+        Ok(Some(crate::shard::auto::middle_from(
+            first, last, half_at, lo,
         )))
     }
 
@@ -522,6 +588,26 @@ pub mod mapped {
     /// The alarm: the change's due steps, then the expiry of the ranges
     /// this shard serves; the alarm is set once, to the earliest of both.
     pub fn on_alarm_with<E: Env>(env: &mut E, config: &Config) -> Result<(), Error> {
+        on_alarm_with_dir(env, &mut node::HostDir, config)
+    }
+    /// [`on_alarm_with`], reaching the directory through `dir`: a keeper's
+    /// alarm runs its policy (ADR 0049, amendment of 2026-12-18), a shard's
+    /// takes the steps of its change and its expiry.
+    pub fn on_alarm_with_dir<E: Env, D: node::Dir>(
+        env: &mut E,
+        dir: &mut D,
+        config: &Config,
+    ) -> Result<(), Error> {
+        if matches!(
+            crate::shard::Role::parse(&env.me().name),
+            Ok(crate::shard::Role::Keeper { .. })
+        ) {
+            // A missed reading is recorded by the policy and answers `Ok`:
+            // the next one is at its interval, not in 250 ms.
+            let next = node::keeper_alarm_with(env, dir, config).map_err(store_error)?;
+            env.set_alarm(next);
+            return Ok(());
+        }
         if node::held_in(env) {
             // The hold (ADR 0049, section 9): no step, nothing deleted; the
             // alarm looks again so that the shard resumes once it is lifted.
@@ -724,5 +810,105 @@ pub mod mapped {
             }
         }
         Ok((404, b"not a shard path\n".to_vec()))
+    }
+}
+
+/// The sizes the policy reads every interval scan the table, never a
+/// lookup per row through an index, and answer as the indexed form did.
+/// On the workspace's `rusqlite` (bundled), the host's SQLite.
+#[cfg(test)]
+mod size_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use rusqlite::Connection;
+
+    fn db() -> Connection {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(mapped::PATTERN.tables[0].ddl).unwrap();
+        c.execute_batch("CREATE INDEX wasmkeep_shard_kv_point ON wasmkeep_shard_kv (point, key)")
+            .unwrap();
+        // Values larger than a page: each row has overflow pages.
+        for n in 0u64..400 {
+            let point = n.wrapping_mul(0x0123_4567_89ab_cdef).to_be_bytes();
+            c.execute(
+                "INSERT INTO wasmkeep_shard_kv (key, point, value, version) VALUES (?1, ?2, ?3, 1)",
+                rusqlite::params![
+                    format!("key{n}").into_bytes(),
+                    point.to_vec(),
+                    vec![b'v'; 5_000 + (n as usize % 7) * 100]
+                ],
+            )
+            .unwrap();
+        }
+        c
+    }
+    fn plan(c: &Connection, sql: &str) -> Vec<String> {
+        let mut s = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let n = s.parameter_count();
+        let params: Vec<rusqlite::types::Value> = [
+            rusqlite::types::Value::Blob(0u64.to_be_bytes().to_vec()),
+            rusqlite::types::Value::Blob((1u64 << 62).to_be_bytes().to_vec()),
+            rusqlite::types::Value::Integer(1),
+        ][..n]
+            .to_vec();
+        s.query_map(rusqlite::params_from_iter(params), |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    #[test]
+    fn the_size_and_middle_scan_the_table_without_an_index_lookup() {
+        let c = db();
+        for sql in [size_sql(), middle_sum_sql(), middle_half_sql()] {
+            let p = plan(&c, &sql);
+            assert!(
+                p.iter().any(|l| l.starts_with("SCAN wasmkeep_shard_kv")),
+                "{sql}: {p:?}"
+            );
+            assert!(!p.iter().any(|l| l.contains("INDEX")), "{sql}: {p:?}");
+        }
+        // The indexed form this replaces goes through the index: the
+        // assertion above can fail.
+        let indexed = size_sql()
+            .replace(" NOT INDEXED", "")
+            .replace("+point", "point");
+        let p = plan(&c, &indexed);
+        assert!(p.iter().any(|l| l.contains("INDEX")), "{p:?}");
+    }
+
+    #[test]
+    fn the_scan_answers_as_the_indexed_form_on_bounded_and_open_ranges() {
+        let c = db();
+        let one = |sql: &str, lo: u64, hi: Option<u64>| -> (i64, i64) {
+            c.query_row(
+                sql,
+                rusqlite::params![
+                    lo.to_be_bytes().to_vec(),
+                    hi.map(|h| h.to_be_bytes().to_vec())
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let indexed = size_sql()
+            .replace(" NOT INDEXED", "")
+            .replace("+point", "point");
+        let mut nonzero = 0;
+        for (lo, hi) in [
+            (0, None),
+            (0, Some(1 << 63)),
+            (1 << 63, None),
+            (0x1234_5678_0000_0000, Some(0x9abc_def0_0000_0000)),
+            (u64::MAX - 5, None),
+            (5, Some(6)),
+        ] {
+            let (a, b) = (one(&size_sql(), lo, hi), one(&indexed, lo, hi));
+            assert_eq!(a, b, "[{lo:x}, {hi:?})");
+            nonzero += usize::from(a.0 > 0);
+        }
+        assert!(nonzero >= 3);
     }
 }

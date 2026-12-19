@@ -10,13 +10,13 @@ use std::collections::BTreeSet;
 /// Everything a restore can put back: each actor's bucket and the
 /// directory's state.
 #[derive(Clone)]
-struct Frame {
+pub(super) struct Frame {
     buckets: BTreeMap<String, Snapshot>,
     dir: Option<directory::State>,
     now: u64,
 }
 impl World {
-    fn frame(&self) -> Frame {
+    pub(super) fn frame(&self) -> Frame {
         Frame {
             buckets: self
                 .actors
@@ -92,7 +92,7 @@ fn doubled(w: &World) -> BTreeSet<u64> {
 }
 /// A world at `last`, with the actors `back` names put back at their copies
 /// of other frames: as a restore leaves a map.
-fn restored(seed: u64, last: &Frame, back: &[(&str, &Frame)]) -> World {
+pub(super) fn restored(seed: u64, last: &Frame, back: &[(&str, &Frame)]) -> World {
     let w = World::new(small(), seed);
     // A restore comes later than anything it puts back.
     w.now.set(last.now + 60_000);

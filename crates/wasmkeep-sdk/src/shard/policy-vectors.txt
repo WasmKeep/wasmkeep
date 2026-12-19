@@ -1,0 +1,52 @@
+# ADR 0049, amendment of 2026-12-18, A3: the policy's decision as pure
+# functions, for the map `m` of the shard class `kv`. Points and `lo` in hex.
+#
+# decide|split,merge,after,gap,max,min|entries|counts|now,last_end|decision
+#   entries: lo:shard:bytes, in the map's order (an entry's hi is the next lo)
+#   counts:  left_lo/right_lo/left_shard/right_shard/readings, or "-"
+#   last_end: when the last change of the map ended, or "-"
+#   decision: idle | gap | at max | split kv/m.N lo | merge kv/m.N lo left|right
+# counts|merge_below|counts before|entries|counts after
+# middle|lo|point:bytes,... (occupied points in order, or "-")|at, or none
+#
+# a shard above split_above is split; at it, not
+decide|64,16,6,10,64,1|0:0:65|-|1000,-|split kv/m.0 0
+decide|64,16,6,10,64,1|0:0:64|-|1000,-|idle
+# the largest, the lowest lo among equals
+decide|64,16,6,10,64,1|0:0:70,8000000000000000:1:90|-|1000,-|split kv/m.1 8000000000000000
+decide|64,16,6,10,64,1|0:0:90,8000000000000000:1:90|-|1000,-|split kv/m.0 0
+# at max_shards: a state, not a stop
+decide|64,16,6,10,2,1|0:0:70,8000000000000000:1:90|-|1000,-|at max
+# nothing within gap of the last change's end, by either policy
+decide|64,16,6,10,64,1|0:0:65|-|1000,995|gap
+decide|64,16,6,10,64,1|0:0:65|-|1005,995|split kv/m.0 0
+# a pair small for merge_after readings is merged: the smaller gives its entry
+decide|64,16,6,10,64,1|0:0:5,8000000000000000:1:5|0/8000000000000000/0/1/6|1000,-|merge kv/m.0 0 right
+decide|64,16,6,10,64,1|0:0:6,8000000000000000:1:5|0/8000000000000000/0/1/6|1000,-|merge kv/m.1 8000000000000000 left
+decide|64,16,6,10,64,1|0:0:5,8000000000000000:1:5|0/8000000000000000/0/1/5|1000,-|idle
+# counts kept for another pair of shards do not count
+decide|64,16,6,10,64,1|0:0:5,8000000000000000:1:5|0/8000000000000000/0/2/6|1000,-|idle
+# never at or below min_shards
+decide|64,16,6,10,64,2|0:0:5,8000000000000000:1:5|0/8000000000000000/0/1/6|1000,-|idle
+# a split before a merge
+decide|64,16,6,10,64,1|0:0:100,4000000000000000:1:2,8000000000000000:2:2|4000000000000000/8000000000000000/1/2/6|1000,-|split kv/m.0 0
+# the ripe pair with the fewest bytes together
+decide|64,16,6,10,64,1|0:0:4,4000000000000000:1:4,8000000000000000:2:2|0/4000000000000000/0/1/6,4000000000000000/8000000000000000/1/2/6|1000,-|merge kv/m.2 8000000000000000 left
+#
+# counts: one more reading for a pair under merge_below, the rest dropped
+counts|16|-|0:0:5,8000000000000000:1:5|0/8000000000000000/0/1/1
+counts|16|0/8000000000000000/0/1/3|0:0:5,8000000000000000:1:5|0/8000000000000000/0/1/4
+counts|16|0/8000000000000000/0/1/3|0:0:5,8000000000000000:1:11|-
+# two entries of one shard are no pair; another pair of shards starts at 1
+counts|16|0/8000000000000000/0/1/3|0:0:5,8000000000000000:0:5|-
+counts|16|0/8000000000000000/0/2/3|0:0:5,8000000000000000:1:5|0/8000000000000000/0/1/1
+#
+# middle: the smallest point above lo with half the bytes below it
+middle|0|10:5,20:5|11
+middle|20|20:1,30:1|21
+# no row left at or above that point: the highest occupied point
+middle|0|10:4,20:6|20
+middle|10|10:1,20:100|20
+# every row at one point, or none: nothing can be split
+middle|0|10:9|none
+middle|0|-|none

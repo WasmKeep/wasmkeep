@@ -27,6 +27,8 @@ func fakeAdmin(t *testing.T) (*Admin, *[]string) {
 		switch {
 		case address == "kv/m" && op == "status":
 			return 200, keeper, nil
+		case address == "kv/m" && op == "policy":
+			return 404, []byte("not a shard path\n"), nil
 		case address == "kv/m.0" && op == "inspect":
 			return 200, view(3), nil
 		case address == "kv/m.1" && op == "inspect":
@@ -60,7 +62,10 @@ func TestSummaryAsksNoShardAndStatusIsSummarySourceAndSizes(t *testing.T) {
 	if s.Keeper.Current == nil || s.Keeper.Current.Op != 7 || len(s.Map.Entries) != 2 {
 		t.Fatalf("%+v", s)
 	}
-	if want := []string{"kv/m status", "directory entries"}; len(*calls) != 2 || (*calls)[0] != want[0] || (*calls)[1] != want[1] {
+	if s.Auto.State != "off" {
+		t.Fatalf("a keeper without a policy route reads as off: %+v", s.Auto)
+	}
+	if want := []string{"kv/m status", "directory entries", "kv/m policy"}; len(*calls) != 3 || (*calls)[0] != want[0] || (*calls)[1] != want[1] || (*calls)[2] != want[2] {
 		t.Fatalf("summary called %v", *calls)
 	}
 	*calls = nil
@@ -95,5 +100,33 @@ func TestSummaryAsksNoShardAndStatusIsSummarySourceAndSizes(t *testing.T) {
 		if (*calls)[i] != want[i] {
 			t.Fatalf("status called %v", *calls)
 		}
+	}
+}
+
+func TestAPolicyThatCouldFlapIsRefusedAndTheStatusDecodes(t *testing.T) {
+	if why := DefaultPolicy().Check(); why != "" {
+		t.Fatal(why)
+	}
+	p := DefaultPolicy()
+	p.MergeBelow = 40 << 20
+	if p.Shape() == "" {
+		t.Fatal("a policy that could flap was accepted")
+	}
+	small := DefaultPolicy()
+	small.IntervalMs, small.SplitAbove, small.MergeBelow, small.GapMs = 40, 600, 300, 40
+	if small.Shape() != "" || small.Check() == "" {
+		t.Fatal("the floors are Check's, not Shape's")
+	}
+	d := DefaultPolicy()
+	w := new(wire.Writer).U64(2).Bytes([]byte("one key")).Bytes([]byte("kv/m.0 0")).U64(7).U64(1)
+	for _, f := range d.fields() {
+		w.U64(f)
+	}
+	s, err := DecodeAutoStatus(w.U64(5).Bytes([]byte("idle")).Finish())
+	if err != nil || s.State != "stopped" || s.Reason != "one key" || s.StoppedAt != 7 || *s.Policy != d || s.LastAt != 5 || s.Found != "idle" {
+		t.Fatalf("%+v %v", s, err)
+	}
+	if b := EncodeAuto(nil); len(b) != 8 {
+		t.Fatalf("off is one u64: %v", b)
 	}
 }

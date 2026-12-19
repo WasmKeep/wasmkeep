@@ -285,6 +285,8 @@ class Shard(unittest.TestCase):
             op = request.path[len(shard.PREFIX):]
             if (address, op) == ("kv/users", "status"):
                 return Response(200, keeper)
+            if (address, op) == ("kv/users", "policy"):
+                return Response(404, b"not a shard path\n")
             if (address, op) == ("kv/users.0", "inspect"):
                 return Response(200, view)
             if (address, op) == ("kv/users.1", "inspect"):
@@ -299,7 +301,8 @@ class Shard(unittest.TestCase):
         s = admin.summary()
         self.assertEqual(s.keeper.current.op, 7)
         self.assertEqual(len(s.map.entries), 2)
-        self.assertEqual([c[0] for c in calls], ["kv/users"])
+        self.assertEqual(s.auto.state, "off", "a keeper without a policy route reads as off")
+        self.assertEqual([c[0] for c in calls], ["kv/users", "kv/users"])
         self.assertEqual(fio.lookups, 1)
         del calls[:]
         src = admin.source()
@@ -314,6 +317,20 @@ class Shard(unittest.TestCase):
         self.assertEqual(st.shards, sizes)
         self.assertIsNotNone(st.source)
         self.assertEqual([c[0] for c in calls], ["kv/users", "kv/users.0", "kv/users.0", "kv/users.1"])
+
+    def test_a_policy_that_could_flap_is_refused_and_the_status_decodes(self):
+        self.assertIsNone(shard.Policy().check())
+        self.assertIsNotNone(shard.Policy(merge_below=40 << 20).shape())
+        small = shard.Policy(interval_ms=40, split_above=600, merge_below=300, gap_ms=40)
+        self.assertIsNone(small.shape())
+        self.assertIsNotNone(small.check())
+        p = shard.Policy()
+        w = Writer().u64(2).bytes(b"one key").bytes(b"kv/m.0 0").u64(7).u64(1)
+        for f in p._fields():
+            w.u64(f)
+        s = shard.decode_auto_status(w.u64(5).bytes(b"idle").finish())
+        self.assertEqual(s, shard.AutoStatus("stopped", "one key", "kv/m.0 0", 7, p, 5, "idle"))
+        self.assertEqual(len(shard.encode_auto(None)), 8)
 
     def test_shape_vectors(self):
         routes = shapes = 0

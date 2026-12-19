@@ -260,9 +260,13 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 		// target opened this op only while it serves the range.
 		opened := (tc != nil && tc.Step == "open") || (ended && serves)
 		named := allNamed(s, c.Peer)
+		// Set aside only when the map names this shard for none of the
+		// range (#686); a range it names in part serves again.
 		forget := "forget-aside"
-		if allNamed(s, names.Shard(n)) {
-			forget = "forget"
+		for _, e := range m.Entries {
+			if overlaps(entrySpan(e), s) && e.Target == names.Shard(n) {
+				forget = "forget"
+			}
 		}
 		how := ""
 		switch c.Step {

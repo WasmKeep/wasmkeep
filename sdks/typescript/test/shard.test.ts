@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import * as s from '../src/shard-state';
 import { point, create, change, lookup } from '../src/directory-state';
 import { routed, answerError, type Io, type Attempt } from '../src/shard-client';
-import { decodeKeeperSetup } from '../src/shard-keeper';
+import { decodeKeeperSetup, holds } from '../src/shard-keeper';
+import { decide, nextCounts, middleOf, decisionText, defaultPolicy, policyShape, policyCheck, decodeAutoStatus, encodeAutoStatus, type Sized, type PairCount } from '../src/shard-auto';
 import { decodeCancel } from '../src/shard-change';
 import { refuseIn, pt, heldAnswer, type Db } from '../src/shard-node';
 import { decodeShardView, encodeShardView } from '../src/shard-restore';
@@ -330,4 +331,55 @@ test('a source names the target only when asked, past the commit, for a point it
         assert.deepEqual(refuseIn(db, moved, half - 1n, true), plain, 'a point the change does not move');
         assert.deepEqual(refuseIn(db, { kind: 'closed', delayMs: 50n }, half, true), s.refusal({ kind: 'closed', delayMs: 50n }));
     }
+});
+
+test('a merge holds only when the range went to its target (#686)', () => {
+    const e = (lo: bigint, hi: bigint | undefined, target: string) => ({ lo, hi, target, version: 1n, meta: new Uint8Array() });
+    const merge = { kind: 'merge', lo: 100n, keep: 'left', expect: 2n, op: '7' } as const;
+    const merged = { version: 3n, entries: [e(0n, undefined, 'kv/m.0')] };
+    assert.equal(holds(merged, merge, 'kv/m.0'), true);
+    assert.equal(holds({ version: 3n, entries: [e(0n, 50n, 'kv/m.0'), e(50n, undefined, 'kv/m.4')] }, merge, 'kv/m.0'), false);
+    assert.equal(holds(merged, merge, 'kv/m.2'), false);
+});
+
+test('the policy decides as the Rust SDK (policy-vectors.txt)', () => {
+    const shard = (n: string) => `kv/m.${n}`;
+    const entries = (v: string): Sized[] => {
+        const parts = v.split(',').map(e => e.split(':'));
+        return parts.map((p, i) => ({ lo: hp(p[0]), hi: parts[i + 1] ? hp(parts[i + 1][0]) : undefined, shard: shard(p[1]), bytes: BigInt(p[2]) }));
+    };
+    const counts = (v: string): PairCount[] => v === '-' ? [] : v.split(',').map(c => {
+        const p = c.split('/');
+        return { left: hp(p[0]), right: hp(p[1]), leftShard: shard(p[2]), rightShard: shard(p[3]), readings: BigInt(p[4]) };
+    });
+    const show = (c: PairCount[]) => c.length === 0 ? '-' : c.map(c => `${c.left.toString(16)}/${c.right.toString(16)}/${c.leftShard.split('.')[1]}/${c.rightShard.split('.')[1]}/${c.readings}`).join(',');
+    let seen = 0;
+    for (const line of vectors('policy')) {
+        const f = line.split('|');
+        if (f[0] === 'decide') {
+            const n = f[1].split(',').map(BigInt);
+            const p = { ...defaultPolicy(), splitAbove: n[0], mergeBelow: n[1], mergeAfter: n[2], gapMs: n[3], maxShards: n[4], minShards: n[5] };
+            const [now, last] = f[4].split(',');
+            assert.equal(decisionText(decide(p, entries(f[2]), counts(f[3]), BigInt(now), last === '-' ? undefined : BigInt(last))), f[5], line);
+        } else if (f[0] === 'counts') {
+            assert.equal(show(nextCounts(counts(f[2]), entries(f[3]), BigInt(f[1]))), f[4], line);
+        } else if (f[0] === 'middle') {
+            const points: [bigint, bigint][] = f[2] === '-' ? [] : f[2].split(',').map(p => { const [a, b] = p.split(':'); return [hp(a), BigInt(b)]; });
+            const at = middleOf(points, hp(f[1]));
+            assert.equal(at === undefined ? 'none' : at.toString(16), f[3], line);
+        } else
+            assert.equal(f[0], "decide|counts|middle", line);
+        seen++;
+    }
+    assert.equal(seen >= 25, true);
+});
+
+test('a policy that could flap is refused; the status round-trips', () => {
+    assert.equal(policyCheck(defaultPolicy()), undefined);
+    assert.equal(policyShape({ ...defaultPolicy(), mergeBelow: 40n << 20n }) !== undefined, true);
+    const small = { ...defaultPolicy(), intervalMs: 40n, splitAbove: 600n, mergeBelow: 300n, gapMs: 40n };
+    assert.equal(policyShape(small), undefined);
+    assert.equal(policyCheck(small) !== undefined, true);
+    const st = { state: { state: 'stopped', reason: 'one key', line: 'kv/m.0 0', at: 7n }, policy: defaultPolicy(), lastAt: 5n, found: 'idle' } as const;
+    assert.deepEqual(decodeAutoStatus(encodeAutoStatus(st)), st);
 });

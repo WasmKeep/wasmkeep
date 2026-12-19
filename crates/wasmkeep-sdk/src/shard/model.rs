@@ -64,6 +64,11 @@ enum Fate {
     BumpThenDeliver,
     /// Every late call runs first, then this one.
     LateFirst,
+    /// Never reaches the callee; the caller gets this answer.
+    Answer(u16, &'static str),
+    /// Runs at the callee; its `inspect` answer comes back with no sizes
+    /// (a store that does not count).
+    NoSizes,
     /// Runs now, and again later: an exact duplicate.
     Duplicate,
 }
@@ -315,7 +320,7 @@ impl World {
     fn fire(&self, name: &str) {
         self.actors[name].borrow_mut().alarm = None;
         let mut ctx = self.ctx(name, false);
-        let r = mapped::on_alarm_with(&mut ctx, &self.config);
+        let r = mapped::on_alarm_with_dir(&mut ctx, &mut MDir { w: self }, &self.config);
         let dead = self.actors[name].borrow().dead;
         self.finish(name);
         if let Err(e) = r
@@ -553,6 +558,16 @@ impl Env for Ctx<'_> {
             Fate::LostAfter => {
                 let _ = self.w.deliver(&self.me, to, op, &body);
                 Err("timed out".into())
+            }
+            Fate::Answer(status, text) => Ok((status, text.as_bytes().to_vec())),
+            Fate::NoSizes => {
+                let (status, answer) = self.w.deliver(&self.me, to, op, &body)?;
+                let mut view =
+                    super::restore::ShardView::decode(&answer).map_err(|e| format!("{e:?}"))?;
+                for r in &mut view.ranges {
+                    r.bytes = None;
+                }
+                Ok((status, view.encode()))
             }
             Fate::Deliver | Fate::Random => self.w.deliver(&self.me, to, op, &body),
         }
@@ -1064,7 +1079,7 @@ impl Run {
         self.deliver_late = true;
         // Late calls still arrive, after the faults.
         if !self.go(20_000, 1) {
-            let state: Vec<String> = (0..3)
+            let state: Vec<String> = (0..SHARDS)
                 .map(|n| {
                     let mut c = self.w.ctx(&shard(n), true);
                     format!(
@@ -2086,3 +2101,6 @@ mod restores;
 
 #[path = "model_repair.rs"]
 mod repairs;
+
+#[path = "model_auto.rs"]
+mod autos;
