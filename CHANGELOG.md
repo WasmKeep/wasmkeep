@@ -115,6 +115,26 @@ from: they ship in the next release, not in 0.16.1.
   one dropped starts its backoff again from the first step, and an idle
   expiry pass then reads its record's last write as its idle origin, so
   it expires later, never sooner.
+- **A batched hold no longer loses its database's connection when the
+  instance is replaced while database work is still running** (#757).
+  When a hibernation's flush was cut short by a new event and that event
+  then dropped the instance (its class gone or replaced by new code, a
+  newer deploy already on the actor, a failed activation, or a WASI 0.3
+  instance after `on-init`), the connection stayed with the cut work and
+  closed on its own once that work ended. The next instance then opened
+  the file again and checkpointed the commits not yet captured into the
+  main file, where no segment holds them. The instance now waits for that
+  work and keeps the connection. Database work a shutting-down runtime
+  drops before it runs no longer trips the debug check on a database
+  closed under a live hold: the process is ending, and the commits stay
+  in the WAL for the next hold.
+- **Opening a database recorded under another actor's address is
+  refused, naming both actors** (#648). It used to rewrite the address in
+  a local commit no segment held, so a history copied by hand under
+  another actor's name served reads, then answered every write with 503
+  "local database is ahead of the bucket" without saying why. Each event
+  now fails with an actor error whose log line names the database, the
+  actor it belongs to and the actor it was opened for.
 
 ## 0.16.1 (2026-12-19)
 

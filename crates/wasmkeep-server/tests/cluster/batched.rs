@@ -318,7 +318,18 @@ async fn a_delete_at_the_events_end_flushes_then_resets() {
     assert_eq!(r.status, 200, "{}", r.body);
     let r = send(p.a.addr, "POST", "/actor/t/x/delete", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "ok"), "{}", r.body);
-    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    // The delete's flush and its record run after the answer, in the same
+    // job: the next event on `a` waits for them, then restores the reset.
+    // A fixed wait raced them on a loaded runner, and the bucket was cut
+    // before the record landed (a delete that is not recorded is given
+    // up, by design: ADR 0034, section 6).
+    let r = send(p.a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!(
+        (r.status, r.body.trim(), r.node.as_deref()),
+        (200, "0", Some("a")),
+        "{}",
+        r.body
+    );
     p.flaky.delay_wal_ms.store(0, Ordering::SeqCst);
     let r = b_answers(&p, "/actor/t/x/plain").await;
     assert_eq!(

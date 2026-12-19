@@ -755,7 +755,7 @@ impl ActorState {
     /// `Err` is the class no longer being served, or a failed existence
     /// check.
     pub(super) async fn admit(&mut self, outside: bool) -> Result<Admitted, String> {
-        self.refresh_class()?;
+        self.refresh_class().await?;
         // A required value missing (ADR 0016): refused, inside or out.
         if let Some(name) = self.class.missing_required(self.address.class()) {
             return Ok(Admitted::Unconfigured(name.to_owned()));
@@ -1260,15 +1260,13 @@ impl ActorState {
     /// New code drops the instance, so the next one runs it; the same code
     /// under a newer sequence keeps the instance (its sequence is recorded
     /// before the event runs). A class no longer served refuses the event.
-    pub(super) fn refresh_class(&mut self) -> Result<(), String> {
+    pub(super) async fn refresh_class(&mut self) -> Result<(), String> {
         let Some(inner) = self.service.get().and_then(std::sync::Weak::upgrade) else {
             return Ok(());
         };
         let current = read(&inner.classes).get(self.address.class()).cloned();
         let Some(current) = current else {
-            if let Some(mut live) = self.live.take() {
-                self.db = live.store.data_mut().db.take();
-            }
+            self.drop_instance().await;
             return Err(format!("{CLASS_GONE}: {}", self.address.class()));
         };
         if !Arc::ptr_eq(&current, &self.class) {
@@ -1276,8 +1274,8 @@ impl ActorState {
             // derived state from it): a new instance. The database is kept,
             // and `on-init` reruns only for new code (it is keyed on it).
             let same = current.version == self.class.version && current.env == self.class.env;
-            if !same && let Some(mut live) = self.live.take() {
-                self.db = live.store.data_mut().db.take();
+            if !same {
+                self.drop_instance().await;
             }
             self.class = current;
         }
@@ -1357,8 +1355,11 @@ impl ActorState {
         } else {
             db
         };
+        // A database kept from an instance dropped under a batched hold
+        // still captures in batched mode.
+        let work = super::host::Unrun::new(db);
         let (db, snapshot) = tokio::task::spawn_blocking(move || {
-            let mut db = db;
+            let mut db = work.run();
             if db.captured_checksum().is_none()
                 && let Err(e) = db.start_capture()
             {
@@ -1966,6 +1967,33 @@ impl ActorState {
         self.db = None;
     }
 
+    /// The instance goes, its database stays for the next one: recovered
+    /// first from database work a cancelled wait left running
+    /// (`pending_db`; a step before the drop cut by an arriving job, say).
+    /// Taken from the instance without it, the connection would close on
+    /// its own once that work ended, its capture with it, under a batched
+    /// hold that lives on: the next instance would open the file again and
+    /// checkpoint the uncaptured commits into the main file, in no segment
+    /// (#757). A database worker that failed gives the hold up, as `finish`
+    /// does.
+    pub(super) async fn drop_instance(&mut self) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        // Borrowed: a cancelled drain leaves the instance and its work as
+        // they were.
+        if let Err(e) = live.store.data_mut().drain_db().await {
+            crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "database worker failed");
+            self.drop_hold(Dropped::Failure);
+            self.live = None;
+            self.db = None;
+            return;
+        }
+        if let Some(mut live) = self.live.take() {
+            self.db = live.store.data_mut().db.take();
+        }
+    }
+
     /// No old code on newer data (ADR 0008): an actor whose database a newer
     /// deploy already ran on is refused here until this node catches up;
     /// otherwise the actor records the deploy it now runs.
@@ -1993,9 +2021,7 @@ impl ActorState {
         if recorded > node {
             inner.deploy_wakeup.notify_one();
             self.behind_deploy = true;
-            if let Some(mut live) = self.live.take() {
-                self.db = live.store.data_mut().db.take();
-            }
+            self.drop_instance().await;
             return Err(format!(
                 "the actor already ran deploy {recorded}; this node runs {node} and is updating"
             ));
@@ -2030,9 +2056,7 @@ impl ActorState {
             Ok(outcome) => outcome,
             Err(e) => {
                 self.finish(false, true).await;
-                if let Some(mut live) = self.live.take() {
-                    self.db = live.store.data_mut().db.take();
-                }
+                self.drop_instance().await;
                 Err(e)
             }
         }
@@ -2249,9 +2273,7 @@ impl ActorState {
             // included (ADR 0048, section 4): the event that follows runs
             // on a fresh instance, which finds `on-init` done.
             if live.proxy.wasi3() {
-                if let Some(mut live) = self.live.take() {
-                    self.db = live.store.data_mut().db.take();
-                }
+                self.drop_instance().await;
                 return Box::pin(self.prepare()).await;
             }
         } else {

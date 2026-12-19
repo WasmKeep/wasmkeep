@@ -114,6 +114,42 @@ async fn limit_with_failure<F: std::future::Future>(
     }
 }
 
+/// An actor's database moved into work for the blocking pool, until the
+/// work runs ([`Self::run`]). Dropped before that, the work never ran:
+/// only a runtime shutting down does that, its pool cancelling the work
+/// still queued or refusing work spawned once it shut down (no code here
+/// aborts a blocking task, the one other way). The process is ending, and
+/// the batched hold of the state that asked for the work may not have
+/// been dropped yet: the database forgets that hold before it closes
+/// ([`ActorDb::forget_hold_unrun`]), closing as at a crash, without a
+/// checkpoint, rather than trip the check that guards a close under a
+/// live hold (#757). Work that ran keeps that check whole.
+#[derive(Debug)]
+pub(super) struct Unrun(Option<ResidentDb>);
+
+impl Unrun {
+    pub(super) fn new(db: ResidentDb) -> Self {
+        Self(Some(db))
+    }
+
+    /// The database, as the work starts.
+    pub(super) fn run(mut self) -> ResidentDb {
+        match self.0.take() {
+            Some(db) => db,
+            // Only `new` makes one, and only this consumes it.
+            None => unreachable!("an unrun database is taken once"),
+        }
+    }
+}
+
+impl Drop for Unrun {
+    fn drop(&mut self) {
+        if let Some(mut db) = self.0.take() {
+            db.forget_hold_unrun();
+        }
+    }
+}
+
 /// Runs `f` on the store's database on a blocking thread.
 /// Runs `f` on the actor's database on this thread: only for host
 /// bookkeeping known to be quick (a meta row, the alarm row, ending a
@@ -522,7 +558,7 @@ impl ActorHost {
         f: impl FnOnce(&mut ActorDb) -> T + Send + 'static,
     ) -> wasmtime::Result<T> {
         self.drain_db().await?;
-        let mut db = self
+        let db = self
             .db
             .take()
             .ok_or_else(|| wasmtime::format_err!("actor database unavailable"))?;
@@ -530,7 +566,9 @@ impl ActorHost {
         // Captures may start an upload from this blocking worker. Carry the
         // initiating event explicitly; Tokio task locals do not cross it.
         let context = crate::traces::current();
+        let work = Unrun::new(db);
         self.pending_db = Some(tokio::task::spawn_blocking(move || {
+            let mut db = work.run();
             let out = crate::traces::with_context(context, || f(&mut db));
             let _ = result.send(out);
             db

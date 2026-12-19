@@ -111,6 +111,21 @@ pub enum StorageError {
         /// The format it records.
         found: String,
     },
+    /// The database records another actor's address: its file was copied
+    /// or restored under the wrong name. Rewriting the address would be a
+    /// local commit that no segment holds, so it is refused instead.
+    #[error(
+        "database {path} belongs to actor {recorded}, not {expected}: its history \
+         was copied or restored under another actor's name"
+    )]
+    Address {
+        /// The database file.
+        path: PathBuf,
+        /// The address the database records (`tenant/class/name`).
+        recorded: String,
+        /// The address of the actor it was opened for.
+        expected: String,
+    },
     /// SQLite refused to open or configure the database.
     #[error("cannot open database {path}: {source}{code}", code = extended_code(.source))]
     Open {

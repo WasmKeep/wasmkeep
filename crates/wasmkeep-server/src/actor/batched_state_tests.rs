@@ -299,3 +299,82 @@ async fn actor_restore_meta_does_not_make_an_idle_database_resident() {
         .await
         .unwrap();
 }
+
+/// #757's live path: a step before the drop cut by an arriving job leaves
+/// the database with the work it was running (`pending_db`); the job then
+/// drops the instance (here its class went; new code or a deploy ahead
+/// does the same). The connection must come back to the state, still
+/// capturing in batched mode with its uncaptured commit, never close on
+/// its own under the live hold: the next instance would open the file
+/// again and checkpoint that commit into the main file, in no segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_dropped_while_its_database_work_runs_gives_the_connection_back() {
+    use std::sync::atomic::Ordering;
+    let tripped = super::admission_tests::count_live_hold_trips();
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "cut").unwrap();
+    let wasm = super::admission_tests::guests::build_guest("tests/guests/test-actor", "test_actor");
+    let dir = tempfile::tempdir().unwrap();
+    let got = f
+        .mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                let component = s.runtime.compile(&wasm).unwrap();
+                let pre = super::classes::actor_linker(&s.runtime)
+                    .unwrap()
+                    .instantiate_pre(&component)
+                    .unwrap();
+                let mut class = ActorClass::clone(&s.class);
+                class.pre = pre;
+                s.class = Arc::new(class);
+                restored(s).await;
+                s.prepare().await.unwrap().unwrap();
+                let live = s.live.as_mut().unwrap();
+                with_db(&mut live.store, |db| {
+                    db.exec("INSERT INTO t VALUES (1)", &[])
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                // The step's work, cut while it runs.
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let cut = tokio::time::timeout(
+                    Duration::from_millis(30),
+                    live.store.data_mut().with_db(move |_db| {
+                        let _ = held.recv();
+                    }),
+                )
+                .await;
+                assert!(cut.is_err(), "the work was cut");
+                // The job that cut it finds the class gone.
+                let service =
+                    ActorService::new(s.runtime.clone(), ActorConfig::new(dir.path()), vec![])
+                        .unwrap();
+                s.service.set(Arc::downgrade(&service.inner)).unwrap();
+                let releaser = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let _ = release.send(());
+                });
+                let refused = s.refresh_class().await;
+                releaser.join().unwrap();
+                // Any work left running has ended by now.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let db = s.db.as_ref();
+                (
+                    refused.is_err(),
+                    s.live.is_none(),
+                    db.is_some_and(|db| db.batched_capture_enabled()),
+                    db.map(|db| db.has_unmarked_commits().unwrap()),
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, (true, true, true, Some(true)));
+    assert_eq!(
+        tripped.load(Ordering::SeqCst),
+        0,
+        "the live-hold check tripped"
+    );
+    f.mailboxes.hibernate(&address);
+}

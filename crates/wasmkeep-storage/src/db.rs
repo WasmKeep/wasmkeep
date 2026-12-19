@@ -248,14 +248,27 @@ impl Storage {
         });
         // Record the address inside the database: file names of long names
         // are hashed, so scans need it to know which actor a file belongs to.
+        // A database that records another address is refused, never
+        // rewritten (#648): the rewrite would be a local commit no segment
+        // holds, after which the actor refuses every write as ahead of the
+        // bucket. The connection closes on the way out.
         let address = format!("{}/{class}/{name}", self.state.tenant);
         let recorded = db.meta(ADDRESS_KEY).map_err(|e| StorageError::Meta {
             path: path.clone(),
             source: e,
         })?;
-        if recorded.as_deref() != Some(address.as_str()) {
-            db.set_meta(ADDRESS_KEY, &address)
-                .map_err(|e| StorageError::Meta { path, source: e })?;
+        match recorded {
+            Some(recorded) if recorded == address => {}
+            Some(recorded) => {
+                return Err(StorageError::Address {
+                    path,
+                    recorded,
+                    expected: address,
+                });
+            }
+            None => db
+                .set_meta(ADDRESS_KEY, &address)
+                .map_err(|e| StorageError::Meta { path, source: e })?,
         }
         Ok(db)
     }
@@ -915,6 +928,20 @@ impl ActorDb {
         // Boundary capture does not keep `wal_restart_ok` up to date.
         self.wal_restart_ok = false;
         Ok(())
+    }
+
+    /// For a database whose work was dropped before it ran, and only that:
+    /// the process is ending (a runtime shutting down drops the work still
+    /// queued on its blocking pool, with the hold of the state that asked
+    /// for it possibly still alive). Forgets the hold, so the drop that
+    /// follows does not take it for a close under a live hold: the
+    /// connection still closes without a checkpoint (batched capture's
+    /// close behaviour stays on), every commit left in the WAL, and the
+    /// next hold restores from the acknowledged head as after a crash.
+    /// Never for work that ran: a database it returned still closes under
+    /// the check (#757).
+    pub fn forget_hold_unrun(&mut self) {
+        self.batch_hold = None;
     }
 
     /// Whether batched capture is on, under a hold that still lives.
@@ -2213,6 +2240,48 @@ mod tests {
             tenant: "t".into(),
         };
         crate::Storage::new(config, state).open("c", "a").unwrap()
+    }
+
+    /// A database copied under another actor's file is refused at open,
+    /// naming both addresses, and left as it was: rewriting its address
+    /// would be a local commit no segment holds, so the actor would refuse
+    /// every write afterwards without saying why (#648).
+    #[test]
+    fn a_database_of_another_actor_is_refused_at_open_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::StateDir {
+            dir: "actors/t".into(),
+            scratch: ".deleting".into(),
+            tenant: "t".into(),
+        };
+        let storage = crate::Storage::new(crate::StorageConfig::new(dir.path()), state);
+        let mut db = storage.open("c", "a").unwrap();
+        db.exec("CREATE TABLE x (v)", &[]).unwrap();
+        drop(db);
+        let copy = storage.db_path("c", "b");
+        std::fs::copy(storage.db_path("c", "a"), &copy).unwrap();
+        let err = storage.open("c", "b").unwrap_err();
+        let message = err.to_string();
+        assert!(
+            matches!(err, crate::StorageError::Address { .. }),
+            "{message}"
+        );
+        assert!(
+            message.contains("t/c/a") && message.contains("t/c/b"),
+            "{message}"
+        );
+        assert!(
+            !storage.is_open(&copy),
+            "the refused connection stays counted"
+        );
+        let mut copied = ActorDb::open(&copy, storage.config()).unwrap();
+        assert_eq!(copied.meta(ADDRESS_KEY).unwrap().as_deref(), Some("t/c/a"));
+        drop(copied);
+        // The actor's own database still opens, and a new one records its
+        // address.
+        drop(storage.open("c", "a").unwrap());
+        let mut fresh = storage.open("c", "d").unwrap();
+        assert_eq!(fresh.meta(ADDRESS_KEY).unwrap().as_deref(), Some("t/c/d"));
     }
 
     /// Sorter and materialisation spill stays in memory (2: MEMORY), not
