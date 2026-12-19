@@ -1602,6 +1602,41 @@ fn a_boundary_moves_by_a_split_then_a_merge() {
     }
 }
 
+/// What `check` read, as `repair-vectors.txt` writes it
+/// (`highest|shards|map|keeper`), analyzed.
+fn repair_report(names: &Names, p: &[&str]) -> Report {
+    let highest = p[0].parse().ok();
+    let shards: Vec<_> = p[1].split(';').map(|s| shard_view(names, s)).collect();
+    let map = (p[2] != "!").then(|| entries_of(names, p[2]));
+    let keeper = (p[3] != "!").then(|| {
+        let (grant, ended) = p[3].split_once('/').unwrap();
+        KeeperStatus {
+            // "op:source", or "op:source:target".
+            current: grant.split_once(':').map(|(op, rest)| {
+                let (n, t) = rest.split_once(':').unwrap_or((rest, ""));
+                Granted {
+                    op: op.parse().unwrap(),
+                    source: names.shard(n.parse().unwrap()),
+                    target: t.parse().map_or(String::new(), |t| names.shard(t)),
+                    state: "granted".into(),
+                    begun: 0,
+                    ended: None,
+                }
+            }),
+            last_ended: ended.parse().unwrap(),
+            changes: vec![],
+        }
+    });
+    let lines = analyze(names, highest, &shards, keeper.as_ref(), map.as_ref());
+    Report {
+        highest,
+        lines,
+        shards,
+        keeper,
+        map,
+    }
+}
+
 #[test]
 fn repair_vectors() {
     let names = Names::new("kv", "m");
@@ -1609,36 +1644,7 @@ fn repair_vectors() {
     for line in lines(include_str!("repair-vectors.txt")) {
         let p: Vec<_> = line.split('|').collect();
         assert_eq!(p.len(), 5, "{line}");
-        let highest = p[0].parse().ok();
-        let shards: Vec<_> = p[1].split(';').map(|s| shard_view(&names, s)).collect();
-        let map = (p[2] != "!").then(|| entries_of(&names, p[2]));
-        let keeper = (p[3] != "!").then(|| {
-            let (grant, ended) = p[3].split_once('/').unwrap();
-            KeeperStatus {
-                // "op:source", or "op:source:target".
-                current: grant.split_once(':').map(|(op, rest)| {
-                    let (n, t) = rest.split_once(':').unwrap_or((rest, ""));
-                    Granted {
-                        op: op.parse().unwrap(),
-                        source: names.shard(n.parse().unwrap()),
-                        target: t.parse().map_or(String::new(), |t| names.shard(t)),
-                        state: "granted".into(),
-                        begun: 0,
-                        ended: None,
-                    }
-                }),
-                last_ended: ended.parse().unwrap(),
-                changes: vec![],
-            }
-        });
-        let lines = analyze(&names, highest, &shards, keeper.as_ref(), map.as_ref());
-        let report = Report {
-            highest,
-            lines,
-            shards,
-            keeper,
-            map,
-        };
+        let report = repair_report(&names, &p);
         let got = match repair_plan(&names, &report) {
             Ok(steps) => steps
                 .iter()
@@ -1652,6 +1658,95 @@ fn repair_vectors() {
         seen += 1;
     }
     assert!(seen >= 15, "{seen}");
+}
+
+/// A repair's loop over reports given in turn, its steps recorded, its plan
+/// optionally replaced by an error.
+struct FakeRepair {
+    reports: VecDeque<Report>,
+    applied: Vec<String>,
+    plan_error: Option<Error>,
+}
+impl repair::RepairIo for FakeRepair {
+    fn report(&mut self) -> Result<Report, Error> {
+        Ok(self.reports.pop_front().expect("a report too many"))
+    }
+    fn apply(&mut self, step: &RepairStep) -> Result<(), Error> {
+        self.applied.push(step.to_string());
+        Ok(())
+    }
+    fn wait(&mut self) -> bool {
+        false
+    }
+    fn plan(&mut self, names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
+        match self.plan_error.take() {
+            Some(e) => Err(e),
+            None => repair_plan(names, report),
+        }
+    }
+}
+/// Clean: a copy in progress, the keeper granting, its target holding a
+/// copy (#835); its plan acts.
+const CLEAN_ACTING: &str = "1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|6:0/5";
+/// Clean, nothing in progress: its plan raises the counters only.
+const CLEAN_RAISE: &str = "1|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1";
+/// Clean, a shard not held: its plan is refused.
+const CLEAN_REFUSED: &str = "1|0-8000000000000000:serving;~8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1";
+
+#[test]
+fn repair_loop_on_a_clean_report() {
+    let names = Names::new("kv", "m");
+    let report = |l: &str| repair_report(&names, &l.split('|').collect::<Vec<_>>());
+    let fake = |ls: &[&str], plan_error| FakeRepair {
+        reports: ls.iter().map(|l| report(l)).collect(),
+        applied: vec![],
+        plan_error,
+    };
+    for l in [CLEAN_ACTING, CLEAN_RAISE, CLEAN_REFUSED] {
+        assert!(report(l).clean(), "{l}");
+    }
+    // An acting plan is applied, then the next report, raise only, returned.
+    let mut io = fake(&[CLEAN_ACTING, CLEAN_RAISE], None);
+    let last = repair::run(&names, &mut io).unwrap();
+    assert_eq!(
+        io.applied,
+        [
+            "raise op=6 shard=2",
+            "aside 1 8000000000000000-max end 6",
+            "adopt 0 6 cancel"
+        ]
+    );
+    assert_eq!(last.shards, report(CLEAN_RAISE).shards);
+    assert!(io.reports.is_empty());
+    // Raise only: returned, nothing applied.
+    let mut io = fake(&[CLEAN_RAISE], None);
+    repair::run(&names, &mut io).unwrap();
+    assert!(io.applied.is_empty());
+    // A refused plan: returned, nothing applied.
+    let mut io = fake(&[CLEAN_REFUSED], None);
+    let last = repair::run(&names, &mut io).unwrap();
+    assert_eq!(last.shards, report(CLEAN_REFUSED).shards);
+    assert!(io.applied.is_empty());
+    // Any other plan error is raised (#850), not taken for a clean map.
+    for e in [
+        Error::Invalid("bad".into()),
+        Error::Storage("corrupt".into()),
+    ] {
+        let want = e.to_string();
+        let mut io = fake(&[CLEAN_RAISE], Some(e));
+        match repair::run(&names, &mut io) {
+            Err(got) => assert_eq!(got.to_string(), want),
+            Ok(_) => panic!("{want} swallowed on a clean report"),
+        }
+        assert!(io.applied.is_empty());
+    }
+    // Unclean, a refused plan is raised as before.
+    let unclean = "-|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1";
+    let mut io = fake(&[unclean], None);
+    assert!(matches!(
+        repair::run(&names, &mut io),
+        Err(Error::Refused(_))
+    ));
 }
 
 #[test]

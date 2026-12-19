@@ -535,3 +535,78 @@ func TestRepairVectors(t *testing.T) {
 		t.Fatal("too few repair vectors")
 	}
 }
+
+const (
+	// Clean: a copy in progress, the keeper granting, its target holding
+	// a copy (#835); its plan acts.
+	cleanActing = "1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|6:0/5"
+	// Clean, nothing in progress: its plan raises the counters only.
+	cleanRaise = "1|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1"
+	// Clean, a shard not held: its plan is refused.
+	cleanRefused = "1|0-8000000000000000:serving;~8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1"
+)
+
+// The repair's loop over a fake io: reports given in turn, steps recorded.
+func TestRepairLoopOnACleanReport(t *testing.T) {
+	report := func(l string) Report { return reportOf(t, strings.Split(l, "|")) }
+	type run struct {
+		reports []Report
+		applied []string
+	}
+	loop := func(ls []string, planErr error) (*run, Report, error) {
+		r := &run{}
+		for _, l := range ls {
+			r.reports = append(r.reports, report(l))
+		}
+		io := repairIo{
+			report: func() (Report, error) {
+				if len(r.reports) == 0 {
+					t.Fatal("a report too many")
+				}
+				next := r.reports[0]
+				r.reports = r.reports[1:]
+				return next, nil
+			},
+			apply: func(s Step) error { r.applied = append(r.applied, s.String()); return nil },
+			wait:  func() bool { return false },
+		}
+		if planErr != nil {
+			io.plan = func(Names, Report) ([]Step, error) { return nil, planErr }
+		}
+		last, err := repairRun(m, io)
+		return r, last, err
+	}
+	for _, l := range []string{cleanActing, cleanRaise, cleanRefused} {
+		if !report(l).Clean() {
+			t.Fatalf("not clean: %s", l)
+		}
+	}
+	// An acting plan is applied, then the next report, raise only, returned.
+	r, last, err := loop([]string{cleanActing, cleanRaise}, nil)
+	want := "raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel"
+	if err != nil || strings.Join(r.applied, ";") != want || len(r.reports) != 0 || len(last.Shards) != 2 || last.Shards[1].Change != nil {
+		t.Fatalf("acting: %v %q %d", err, r.applied, len(r.reports))
+	}
+	// Raise only: returned, nothing applied.
+	r, _, err = loop([]string{cleanRaise}, nil)
+	if err != nil || len(r.applied) != 0 {
+		t.Fatalf("raise only: %v %q", err, r.applied)
+	}
+	// A refused plan: returned, nothing applied.
+	r, last, err = loop([]string{cleanRefused}, nil)
+	if err != nil || len(r.applied) != 0 || last.Shards[1].Held {
+		t.Fatalf("refused: %v %q", err, r.applied)
+	}
+	// Any other plan error is raised (#850), not taken for a clean map.
+	for _, e := range []error{errorOf(Invalid, "bad"), errorOf(Storage, "corrupt"), errors.New("a bug")} {
+		r, _, err = loop([]string{cleanRaise}, e)
+		if err != e || len(r.applied) != 0 {
+			t.Fatalf("%v: got %v, applied %q", e, err, r.applied)
+		}
+	}
+	// Unclean, a refused plan is raised as before.
+	_, _, err = loop([]string{"-|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1"}, nil)
+	if !errors.Is(err, ErrRefused) {
+		t.Fatalf("unclean: %v", err)
+	}
+}

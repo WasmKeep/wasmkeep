@@ -569,6 +569,8 @@ export interface RepairIo<R extends Checked> {
     apply(step: RepairStep): void;
     /** Waits a little; `false` once the repair's time is out. */
     wait(): boolean;
+    /** The plan of a report: `repairPlan` when absent (a test sets it). */
+    plan?(names: Names, report: R): RepairStep[];
 }
 /** Whether a change the repair started or took over is still running: a
  * source's change of the kind `move`. */
@@ -592,18 +594,23 @@ export function repairRun<R extends Checked>(names: Names, io: RepairIo<R>): R {
         // target holding a copy the guard would empty once the hold is
         // lifted). Its plan runs when it has a step past the counters.
         let steps: RepairStep[];
+        const plan = (r: R) => io.plan ? io.plan(names, r) : repairPlan(names, r);
         if (reportClean(report)) {
             try {
-                steps = repairPlan(names, report);
+                steps = plan(report);
             }
-            catch {
-                return report;
+            catch (e) {
+                // A refused plan (a shard not held) leaves it as it is; any
+                // other error is raised (#850).
+                if (e instanceof ShardError && e.kind === 'refused')
+                    return report;
+                throw e;
             }
             if (!steps.some(s => s.kind !== 'raise'))
                 return report;
         }
         else
-            steps = repairPlan(names, report);
+            steps = plan(report);
         const key = steps.map(s => `${s.kind}|${stepText(s)}`).join(';');
         if (last === key)
             return report;

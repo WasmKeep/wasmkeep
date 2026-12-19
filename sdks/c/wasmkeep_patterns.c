@@ -3069,38 +3069,42 @@ static bool apply_step(const wk_shard_admin *a, const wk_shard_step *s, wk_shard
   return ok;
 }
 
-bool wk_shard_admin_repair(const wk_shard_admin *a, uint64_t highest, wk_shard_report *out, wk_shard_error *err) {
+bool wk_shard_repair_run(const wk_shard_names *n, const wk_shard_repair_io *io, wk_shard_report *out,
+                         wk_shard_error *err) {
   memset(out, 0, sizeof *out);
-  if (!wk_shard_names_valid(&a->names)) return shard_invalid(err);
-  io_t io = admin_io(a);
-  uint64_t deadline = io_now(io) + SETUP_FOR_MS;
   char *last = NULL;
   for (;;) {
     wk_shard_report report;
-    if (!wk_shard_admin_check(a, &highest, &report, err)) break;
+    memset(&report, 0, sizeof report);
+    if (!io->report(io->ctx, &report, err)) break;
     if (repairing(&report)) {
       wk_shard_report_free(&report);
-      if (io_now(io) >= deadline) {
+      if (!io->wait(io->ctx)) {
         shard_fail(err, WK_SHARD_NOT_BUILT, "repair is moving a range; run repair again");
         break;
       }
-      io_sleep(io, 50);
       continue;
     }
     /* A clean report may still hold a change the hold must end (#835: a
      * source put back inside its copy, the keeper still granting, its
      * target holding a copy the guard would empty once the hold is
-     * lifted). Its plan runs when it has a step past the counters. */
+     * lifted). Its plan runs when it has a step past the counters. A
+     * refused plan (a shard not held) leaves it as it is; any other error
+     * is raised (#850). */
     bool clean = wk_shard_report_clean(&report);
     wk_shard_step *steps = NULL;
     size_t count = 0;
-    wk_shard_error ignored = {0};
-    if (!wk_shard_repair_plan(&a->names, &report, &steps, &count, clean ? &ignored : err)) {
-      if (clean) {
+    wk_shard_error planned = {0};
+    bool ok = io->plan ? io->plan(io->ctx, n, &report, &steps, &count, &planned)
+                       : wk_shard_repair_plan(n, &report, &steps, &count, &planned);
+    if (!ok) {
+      free(steps);
+      if (clean && planned.kind == WK_SHARD_REFUSED) {
         *out = report;
         free(last);
         return true;
       }
+      if (err) *err = planned;
       wk_shard_report_free(&report);
       break;
     }
@@ -3132,10 +3136,9 @@ bool wk_shard_admin_repair(const wk_shard_admin *a, uint64_t highest, wk_shard_r
       return true;
     }
     bool busy = report.keeper && report.keeper->has_current && !abandons;
-    bool ok = true;
     for (size_t i = 0; ok && i < count; i++) {
       if (steps[i].kind == WK_SHARD_STEP_MOVE && busy) continue;
-      ok = apply_step(a, &steps[i], err);
+      ok = io->apply(io->ctx, &steps[i], err);
       if (steps[i].kind == WK_SHARD_STEP_MOVE) break;
     }
     free(steps);
@@ -3146,6 +3149,37 @@ bool wk_shard_admin_repair(const wk_shard_admin *a, uint64_t highest, wk_shard_r
   }
   free(last);
   return false;
+}
+
+/* The admin's repair io: its check, its calls, its clock. */
+typedef struct admin_repair {
+  const wk_shard_admin *a;
+  uint64_t highest, deadline;
+} admin_repair;
+
+static bool admin_repair_report(void *ctx, wk_shard_report *out, wk_shard_error *err) {
+  admin_repair *r = ctx;
+  return wk_shard_admin_check(r->a, &r->highest, out, err);
+}
+
+static bool admin_repair_apply(void *ctx, const wk_shard_step *s, wk_shard_error *err) {
+  return apply_step(((admin_repair *)ctx)->a, s, err);
+}
+
+static bool admin_repair_wait(void *ctx) {
+  admin_repair *r = ctx;
+  io_t io = admin_io(r->a);
+  if (io_now(io) >= r->deadline) return false;
+  io_sleep(io, 50);
+  return true;
+}
+
+bool wk_shard_admin_repair(const wk_shard_admin *a, uint64_t highest, wk_shard_report *out, wk_shard_error *err) {
+  memset(out, 0, sizeof *out);
+  if (!wk_shard_names_valid(&a->names)) return shard_invalid(err);
+  admin_repair r = {a, highest, io_now(admin_io(a)) + SETUP_FOR_MS};
+  wk_shard_repair_io io = {admin_repair_report, admin_repair_apply, admin_repair_wait, NULL, &r};
+  return wk_shard_repair_run(&a->names, &io, out, err);
 }
 
 bool wk_shard_admin_policy(const wk_shard_admin *a, wk_shard_auto_status *out, wk_shard_error *err) {

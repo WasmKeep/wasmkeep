@@ -543,6 +543,51 @@ class Shard(unittest.TestCase):
             self.assertEqual(got, f[4], line)
         self.assertGreater(seen, 20)
 
+    def test_repair_loop_on_a_clean_report(self):
+        # The repair's loop over a fake io: reports given in turn, steps
+        # recorded.
+        # Clean: a copy in progress, the keeper granting, its target holding
+        # a copy (#835); its plan acts.
+        acting = "1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|6:0/5"
+        # Clean, nothing in progress: its plan raises the counters only.
+        raise_only = "1|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1"
+        # Clean, a shard not held: its plan is refused.
+        refused = "1|0-8000000000000000:serving;~8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1"
+        report = lambda l: self.report_of(l.split("|"))  # noqa: E731
+
+        def run(lines, plan_error=None):
+            reports, applied = [report(l) for l in lines], []
+
+            def plan(names, r):
+                raise plan_error
+
+            last = shard._repair_run(M, lambda: reports.pop(0), lambda s: applied.append(str(s)), lambda: False, plan if plan_error else None)
+            return last, applied, reports
+
+        for l in (acting, raise_only, refused):
+            self.assertTrue(report(l).clean, l)
+        # An acting plan is applied, then the next report, raise only, returned.
+        last, applied, left = run([acting, raise_only])
+        self.assertEqual(applied, ["raise op=6 shard=2", "aside 1 8000000000000000-max end 6", "adopt 0 6 cancel"])
+        self.assertEqual(left, [])
+        self.assertIsNone(last.shards[1].change)
+        # Raise only: returned, nothing applied.
+        _, applied, _ = run([raise_only])
+        self.assertEqual(applied, [])
+        # A refused plan: returned, nothing applied.
+        last, applied, _ = run([refused])
+        self.assertEqual(applied, [])
+        self.assertFalse(last.shards[1].held)
+        # Any other plan error is raised (#850), not taken for a clean map.
+        for e in (shard.ShardError("invalid", "bad"), shard.ShardError("storage", "corrupt"), TypeError("a bug")):
+            with self.assertRaises(type(e)) as got:
+                run([raise_only], e)
+            self.assertIs(got.exception, e)
+        # Unclean, a refused plan is raised as before.
+        with self.assertRaises(shard.ShardError) as got:
+            run(["-|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1"])
+        self.assertEqual(got.exception.kind, "refused")
+
     def test_wire_vectors_repair_calls(self):
         # The bytes a shard and the keeper read: each valid line starts with
         # what this client writes; bytes after it are a later version's.
