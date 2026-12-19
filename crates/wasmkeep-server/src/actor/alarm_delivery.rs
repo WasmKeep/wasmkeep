@@ -177,6 +177,13 @@ impl ActorState {
             }
             return;
         }
+        // The read may have lost the connection and given the hold up.
+        // Only a new owner may reopen the database and run the guest.
+        if self.cluster.is_some() && self.held.is_none() {
+            self.timing.delivered(Delivered::Deferred);
+            self.retry_alarm().await;
+            return;
+        }
         if let Err(e) = self.ensure_ready().await {
             crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "alarm: actor not ready");
             self.timing.delivered(Delivered::Deferred);
@@ -475,7 +482,13 @@ impl ActorState {
             }
         };
         let work = super::host::Unrun::new(db);
+        #[cfg(test)]
+        let fail_read = super::batched_state_tests::FAIL_ALARM_READ
+            .try_with(|_| ())
+            .is_ok();
         let ran = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            assert!(!fail_read, "alarm database worker failed");
             let mut db = work.run();
             let read = (|| {
                 Ok::<_, wasmkeep_storage::SqlError>((

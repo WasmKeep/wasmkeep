@@ -253,20 +253,20 @@ impl Drop for Live {
 /// at the hold's barrier (ADR 0034, section 6).
 impl Drop for ActorState {
     fn drop(&mut self) {
-        let Some(hold) = self.held.take() else {
-            return;
-        };
         // A batched hold is parked or released only at the barrier its step
         // before the drop found; otherwise it is dropped now, never parked:
         // after a panic (the mailbox's `CatchUnwind` drops the state outside
         // the step), whatever its marks say, since the panicked event may
         // have committed after them. A strict hold is always flushed.
-        // Judged on the hold just taken: `self.held` is empty now.
-        let batched = hold.writes() == crate::apps::Writes::Batched && hold.replica().is_some();
-        let unmarked = if batched {
+        // Check before taking the hold: its capture token tells a lost
+        // database from one never opened.
+        let unmarked = if self.batched_replica().is_some() {
             self.unmarked_commits()
         } else {
             Some(false)
+        };
+        let Some(hold) = self.held.take() else {
+            return;
         };
         let barrier = hold.barrier_at_drop(self.stepped, unmarked);
         if let Barrier::GaveUp(reason) = barrier {
@@ -2049,7 +2049,7 @@ impl ActorState {
     /// `self.db`, recovered first from work a cut wait left running, so
     /// the connection never closes under a batched hold that lives on. A
     /// database worker that failed gives the hold up.
-    async fn keep_store_db(&mut self, mut store: wasmtime::Store<ActorHost>) {
+    pub(super) async fn keep_store_db(&mut self, mut store: wasmtime::Store<ActorHost>) {
         if let Err(e) = store.data_mut().drain_db().await {
             crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "database worker failed");
             self.drop_hold(Dropped::Failure);
@@ -2405,6 +2405,12 @@ impl ActorState {
         // another event can open this database again.
         if let Err(e) = live.store.data_mut().drain_db().await {
             crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "database worker failed");
+            // A plain delete still needs its reset. A durable one was
+            // already counted in the call.
+            let host = live.store.data();
+            if host.delete_requested && host.deleted.is_none() && !host.delete_retry {
+                crate::metrics::delete_failed("self");
+            }
             self.drop_hold(Dropped::Failure);
             self.live = None;
             self.db = None;
@@ -2486,6 +2492,14 @@ impl ActorState {
         // event wrote before it is not kept.
         if durable.is_none() {
             self.replicate().await;
+            // Replication may have given the actor up. Without its hold
+            // there is no replica to record the reset.
+            if delete && self.cluster.is_some() && self.held.is_none() {
+                crate::metrics::delete_failed("self");
+                return None;
+            }
+            #[cfg(test)]
+            super::batched_state_tests::fail_delete_drain_if_requested(self);
         }
         if !delete {
             self.retire_alarm_entry(stale.take()).await;
