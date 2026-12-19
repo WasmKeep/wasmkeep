@@ -351,10 +351,11 @@ fn alarm_admission_retries() -> u64 {
 
 /// The status a WebSocket upgrade to `counter/<name>` gets.
 async fn upgrade_status(addr: SocketAddr, name: &str) -> u16 {
+    handshake_status(addr, &format!("GET /actor/counter/{name} HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")).await
+}
+
+async fn handshake_status(addr: SocketAddr, req: &str) -> u16 {
     let mut stream = TcpStream::connect(addr).await.unwrap();
-    let req = format!(
-        "GET /actor/counter/{name} HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-    );
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -420,4 +421,22 @@ async fn admission_refusals_are_counted_by_reason() {
     assert_eq!(refused("access"), 4);
     assert_eq!(refused("capacity"), 3, "nothing else counted as capacity");
     assert_eq!(refused("overloaded") + refused("unavailable"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unverified_markers_are_counted_without_a_cluster_even_on_upgrade() {
+    let data = tempfile::tempdir().unwrap();
+    let (addr, _stop) = start(data.path(), 1).await;
+    for headers in [
+        "x-wasmkeep-take: 1\r\nConnection: close",
+        "x-wasmkeep-alarm-handoff: 1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+    ] {
+        let req = format!("GET /actor/counter/x HTTP/1.1\r\nHost: t\r\n{headers}\r\n\r\n");
+        assert_eq!(handshake_status(addr, &req).await, 503);
+    }
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    assert!(
+        page.lines()
+            .any(|line| line == "wasmkeep_unverified_markers_refused_total 2")
+    );
 }

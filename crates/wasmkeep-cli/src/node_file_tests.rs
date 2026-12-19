@@ -669,6 +669,9 @@ fn the_node_file_flag_refuses_the_flags_it_replaces() {
         &["--max-sockets-per-app", "5"],
         &["--sqlite-heap-bytes", "1073741824"],
         &["--no-alarms"],
+        &["--otlp-endpoint", "http://collector:4318"],
+        &["--trace-sample", "0.25"],
+        &["--trace-trust-incoming"],
         &["--actor", "c=c.wasm"],
     ] {
         let mut argv = vec!["--bucket", "s3://b", "--node-file", "f"];

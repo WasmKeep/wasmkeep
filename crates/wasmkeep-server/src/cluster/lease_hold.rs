@@ -126,7 +126,7 @@ pub(crate) struct Pending {
     format: Mutex<Option<(u64, AppFormat)>>,
     /// Per actor key, successive visibility refusals and until when the
     /// next cycle waits (ADR 0035, section 3). Kept until a verified
-    /// activation on this node, or, past [`COOLDOWNS_MAX`] entries, until
+    /// activation on this node or swept once the entry has aged
     /// [`COOLDOWN_KEPT`] after its last step ended (issue #484, item 4).
     cooldowns: Mutex<Cooldowns>,
 }
@@ -137,8 +137,8 @@ pub(crate) struct Pending {
 /// than that ago, is never dropped, whatever the count.
 pub(crate) const COOLDOWNS_MAX: usize = 10_000;
 
-/// How long an actor's cooldown entry outlives its last step past
-/// [`COOLDOWNS_MAX`]: a refusal that came back within this keeps its
+/// How long to keep an entry after its last step ends. A refusal
+/// within this margin keeps its
 /// backoff step. Twice the longest step's base (30 s; with its jitter, up
 /// to 36 s), so the margin is more than the step itself.
 pub(crate) const COOLDOWN_KEPT: Duration = Duration::from_secs(60);
@@ -154,6 +154,20 @@ pub(crate) const COOLDOWN_SWEEP_EVERY: Duration = Duration::from_secs(5);
 struct Cooldowns {
     by_key: HashMap<String, (u32, tokio::time::Instant, Cooldown)>,
     next_sweep: Option<tokio::time::Instant>,
+}
+
+impl Cooldowns {
+    fn sweep(&mut self, now: tokio::time::Instant) {
+        if self.by_key.is_empty() || self.next_sweep.is_some_and(|at| now < at) {
+            return;
+        }
+        // Forgetting a refusal resets backoff and makes was_refused false.
+        // Expiry then uses the record's last write as the idle origin,
+        // which can delay expiry but never bring it forward (#484).
+        self.by_key
+            .retain(|_, (_, until, _)| *until + COOLDOWN_KEPT > now);
+        self.next_sweep = Some(now + COOLDOWN_SWEEP_EVERY);
+    }
 }
 
 /// Why an actor's acquisitions wait ([`Pending::cooldown`]).
@@ -285,24 +299,21 @@ impl Pending {
         self.cool_down(key, Cooldown::Witness);
     }
 
+    /// Age out finished entries even when no further refusal arrives.
+    pub(crate) fn sweep_cooldowns(&self) {
+        self.cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sweep(tokio::time::Instant::now());
+    }
+
     fn cool_down(&self, key: &str, why: Cooldown) {
         const STEPS: [u64; 6] = [1, 2, 4, 8, 16, 30];
         let mut cooldowns = self.cooldowns.lock().unwrap_or_else(|p| p.into_inner());
         let cooldowns = &mut *cooldowns;
         let now = tokio::time::Instant::now();
-        if !cooldowns.by_key.contains_key(key)
-            && cooldowns.by_key.len() >= COOLDOWNS_MAX
-            && cooldowns.next_sweep.is_none_or(|at| now >= at)
-        {
-            // Bounded (issue #484, item 4): forgetting an actor long done
-            // cooling only resets its backoff to the first step, and makes
-            // `was_refused` false, so an expiry pass takes the record's
-            // last write for its idle origin, later than the one it
-            // carries: the actor expires later, never sooner.
-            cooldowns
-                .by_key
-                .retain(|_, (_, until, _)| *until + COOLDOWN_KEPT > now);
-            cooldowns.next_sweep = Some(now + COOLDOWN_SWEEP_EVERY);
+        if cooldowns.by_key.len() >= COOLDOWNS_MAX && !cooldowns.by_key.contains_key(key) {
+            cooldowns.sweep(now);
         }
         let entry =
             cooldowns

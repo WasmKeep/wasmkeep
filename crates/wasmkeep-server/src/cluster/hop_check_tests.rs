@@ -752,3 +752,24 @@ async fn witness_calls_are_gated_signed_live_and_replay_the_same_receipt() {
         StatusCode::FORBIDDEN
     );
 }
+
+#[tokio::test]
+async fn bad_signature_with_marker_logs_only_the_marker_cause() {
+    let c = receiver(false, true).await;
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut req = request(hop("bad"));
+    req.headers_mut().insert(TAKE, "1".parse().unwrap());
+    assert!(c.signed_hop(&req).unwrap().is_none());
+    assert_eq!(c.refuse_unverified_marker(&req).status(), 503);
+    let logged = std::fs::read_to_string(log.path()).unwrap();
+    assert!(logged.contains(MARKER_BAD_SIGNATURE), "{logged}");
+    assert_eq!(logged.lines().count(), 1, "{logged}");
+    assert_eq!(bad_signatures(), 1);
+}

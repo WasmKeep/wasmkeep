@@ -440,6 +440,9 @@ pub(super) async fn expiry_loop(service: std::sync::Weak<ServiceInner>, cluster:
         if inner.mailboxes.is_closed() {
             return;
         }
+        // Refusals are local to each node, even where no class expires
+        // or another node collects the app's idle actors.
+        cluster.pending.sweep_cooldowns();
         let limits: Vec<(String, Duration)> = inner
             .expiry
             .read()
