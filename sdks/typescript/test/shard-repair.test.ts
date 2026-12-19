@@ -33,16 +33,22 @@ function report(w: World, highest = 1n): Checked & { clean: boolean } {
     return { highest, lines, shards, keeper, map, clean: reportClean({ highest, lines }) };
 }
 /** Every row any shard's database holds, whatever its ranges say, with
- * whether a shard holds it in a range it serves. */
-function rows(w: World): Map<string, { key: string; served: boolean }> {
-    const out = new Map<string, { key: string; served: boolean }>();
+ * whether every shard holding it holds it as a copy the protocol may take
+ * away: in an `incoming` range (a target's copy, not opened), or in a
+ * `closed` range at a point another shard serves (a source's rows its
+ * target now serves). A row in a `serving` or `aside` range, or in a
+ * `closed` one no other shard serves, is never one. */
+function rows(w: World): Map<string, { key: string; copy: boolean }> {
+    const out = new Map<string, { key: string; copy: boolean }>();
+    const ranges = [0, 1].map(n => rangesIn(w.env(names.shard(n)))[0]);
+    const at = (n: number, p: bigint) => ranges[n].find(g => g.lo <= p && (g.hi === undefined || p < g.hi))?.state;
     for (const n of [0, 1]) {
-        const db: Db = w.env(names.shard(n)), ranges = rangesIn(db)[0];
+        const db: Db = w.env(names.shard(n));
         for (const r of db.query('SELECT key, value FROM wasmkeep_shard_kv')) {
-            const key = blob(r[0])!, p = point(key);
-            const served = ranges.some(g => g.state === 'serving' && g.lo <= p && (g.hi === undefined || p < g.hi));
+            const key = blob(r[0])!, p = point(key), state = at(n, p);
+            const copy = state === 'incoming' || (state === 'closed' && at(1 - n, p) === 'serving');
             const pair = `${hex(key)}=${hex(blob(r[1])!)}`;
-            out.set(pair, { key: hex(key), served: served || (out.get(pair)?.served ?? false) });
+            out.set(pair, { key: hex(key), copy: copy && (out.get(pair)?.copy ?? true) });
         }
     }
     return out;
@@ -64,12 +70,12 @@ function doubled(w: World): Set<bigint> {
 /** Holds the map and repairs it through the handlers; each wait is one
  * alarm. After every event no point is served by two that was not after
  * the restore (`strict`: none at all, the model's own invariant). A clean
- * report leaves no point served by two. No row a shard served at the
- * restore is deleted, and no key loses its last row (no client here
- * deletes one). A row no shard served may go by the protocol when the key
- * keeps another: a cancelled change's target drops the copy it had not
- * opened, and a committed source cleans what its target now serves, both
- * older than the key's served value when a client wrote it since. */
+ * report leaves no point served by two. No row is deleted but a copy (see
+ * `rows`) of a key that keeps another row (no client here deletes one):
+ * the protocol takes those away, a cancelled change's target dropping the
+ * copy it had not opened and a committed source cleaning what its target
+ * serves, each older than the key's served value when a client wrote it
+ * since the copy. */
 function repairHeld(w: World, strict: boolean, steps: string[] = []): [ReturnType<typeof report>, string[]] {
     const before = rows(w), baseline = doubled(w);
     const neverMore = (context: string) => {
@@ -102,7 +108,7 @@ function repairHeld(w: World, strict: boolean, steps: string[] = []): [ReturnTyp
     if (last.clean)
         assert.equal(doubled(w).size, 0, 'clean, yet served by two');
     const after = rows(w), kept = new Set([...after.values()].map(r => r.key));
-    const gone = [...before].filter(([r, { key, served }]) => !after.has(r) && (served || !kept.has(key))).map(([r]) => r);
+    const gone = [...before].filter(([r, { key, copy }]) => !after.has(r) && !(copy && kept.has(key))).map(([r]) => r);
     assert.deepEqual(gone, [], `rows deleted by the repair after ${steps}`);
     return [last, steps];
 }
