@@ -1,0 +1,225 @@
+/* A test guest for crates/wasmkeep-server/tests/patterns_langs.rs: the
+ * routes of tests/guests/go-patterns (but /heap, which is Go's) over the C
+ * SDK's pattern callers, against the Rust node classes (`kv` and
+ * `directory` of examples/sharded-kv, `leaf` and `sum` of an aggregation
+ * tree). Deployed as class `app`; each name is its own actor.
+ *
+ * The sharded map `users` (route Shape(2), then the map as the shards say):
+ * PUT, GET and DELETE /kv/<key>, GET /kv?prefix=P, POST /admin/setup?n=N,
+ * /admin/split?lo=L&at=A, /admin/merge?lo=L&keep=left|right,
+ * /admin/move?lo=L&at=A, /admin/cancel, GET /admin/status, POST
+ * /admin/check?highest=H and /admin/repair?highest=H.
+ *
+ * The aggregation tree `views` (route Directory): POST /hit/<page> (key:
+ * the x-key header), POST /tree/setup?n=N, GET /tree/read. */
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "wasmkeep.h"
+
+/* A growing string. */
+typedef struct text {
+  char *ptr;
+  size_t len, cap;
+} text;
+
+static void put(text *t, const char *s) {
+  size_t n = strlen(s);
+  if (t->len + n + 1 > t->cap) {
+    size_t cap = t->cap ? t->cap * 2 : 256;
+    while (cap < t->len + n + 1) cap *= 2;
+    t->ptr = realloc(t->ptr, cap);
+    if (!t->ptr) abort();
+    t->cap = cap;
+  }
+  memcpy(t->ptr + t->len, s, n + 1);
+  t->len += n;
+}
+
+static wk_response reply_text(uint16_t status, text *t) {
+  wk_response r = wk_reply_copy(status, "text/plain", t->ptr ? t->ptr : "", t->len);
+  free(t->ptr);
+  return r;
+}
+
+static wk_kv_map users;
+static bool ready;
+
+static void setup_clients(void) {
+  if (ready) return;
+  users = wk_kv_map_client("kv", "users");
+  wk_kv_map_route_shape(&users, 2);
+  ready = true;
+}
+
+/* The query's value of `name` as a number. */
+static bool param(const char *query, const char *name, uint64_t *out) {
+  size_t n = strlen(name);
+  for (const char *p = query; p && *p;) {
+    const char *end = strchr(p, '&');
+    if (strncmp(p, name, n) == 0 && p[n] == '=') {
+      char *stop;
+      *out = strtoull(p + n + 1, &stop, 10);
+      return stop != p + n + 1;
+    }
+    p = end ? end + 1 : NULL;
+  }
+  return false;
+}
+
+static wk_response kv_failed(const wk_kv_error *err) {
+  if (err->kind == WK_KV_CONFLICT) return wk_reply(409, "conflict\n");
+  if (err->kind == WK_KV_CLOSED) return wk_reply(503, "closed\n");
+  return wk_reply(502, "%s\n", err->message);
+}
+
+static wk_response kv_route(const char *method, const char *key, wk_request *req) {
+  wk_kv_error err;
+  wk_bytes k = wk_str(key);
+  if (strcmp(method, "PUT") == 0) {
+    uint64_t version;
+    if (!wk_kv_map_put(&users, k, wk_request_body(req), &version, &err)) return kv_failed(&err);
+    return wk_reply(200, "%" PRIu64 "\n", version);
+  }
+  if (strcmp(method, "GET") == 0) {
+    wk_kv_entry e;
+    int found = wk_kv_map_get(&users, k, &e, &err);
+    if (found < 0) return kv_failed(&err);
+    if (found == 0) return wk_reply(404, "no such key\n");
+    wk_response r = wk_reply_copy(200, "text/plain", e.value.ptr, e.value.len);
+    wk_kv_entry_free(&e);
+    return r;
+  }
+  if (strcmp(method, "DELETE") == 0) {
+    bool removed;
+    if (!wk_kv_map_delete(&users, k, &removed, &err)) return kv_failed(&err);
+    return wk_reply(200, "%d\n", removed ? 1 : 0);
+  }
+  return wk_reply(405, "use GET, PUT or DELETE\n");
+}
+
+static wk_response list(const char *query) {
+  const char *prefix = strncmp(query, "prefix=", 7) == 0 ? query + 7 : query;
+  wk_kv_keys keys;
+  wk_kv_error err;
+  if (!wk_kv_map_list(&users, wk_str(prefix), NULL, 1000, &keys, &err)) return kv_failed(&err);
+  text t = {0};
+  for (size_t i = 0; i < keys.count; i++) {
+    put(&t, keys.keys[i].ptr);
+    put(&t, "\n");
+  }
+  wk_kv_keys_free(&keys);
+  return reply_text(200, &t);
+}
+
+static wk_response report_reply(wk_shard_report *r) {
+  text t = {0};
+  char line[512];
+  for (size_t i = 0; i < r->line_count; i++) {
+    put(&t, wk_shard_line_format(&r->lines[i], line, sizeof line));
+    put(&t, "\n");
+  }
+  bool clean = wk_shard_report_clean(r);
+  put(&t, clean ? "clean\n" : "not clean\n");
+  wk_shard_report_free(r);
+  return reply_text(clean ? 200 : 409, &t);
+}
+
+static wk_response admin_route(const char *op, const char *query) {
+  wk_shard_admin admin = wk_shard_admin_of("kv", "users");
+  wk_shard_error err;
+  uint64_t lo = 0, at = 0, n = 0, out = 0;
+  param(query, "lo", &lo);
+  param(query, "at", &at);
+  if (strcmp(op, "setup") == 0) {
+    param(query, "n", &n);
+    if (wk_shard_admin_setup(&admin, n, &out, &err)) return wk_reply(200, "%" PRIu64 "\n", out);
+  } else if (strcmp(op, "split") == 0) {
+    if (wk_shard_admin_split(&admin, lo, at, &out, &err)) return wk_reply(200, "%" PRIu64 "\n", out);
+  } else if (strcmp(op, "merge") == 0) {
+    if (wk_shard_admin_merge(&admin, lo, strstr(query, "keep=right") != NULL, &out, &err))
+      return wk_reply(200, "%" PRIu64 "\n", out);
+  } else if (strcmp(op, "move") == 0) {
+    if (wk_shard_admin_move_boundary(&admin, lo, at, &err)) return wk_reply(200, "ok\n");
+  } else if (strcmp(op, "cancel") == 0) {
+    bool cancelled;
+    if (wk_shard_admin_cancel(&admin, &cancelled, &err)) return wk_reply(200, "%s\n", cancelled ? "true" : "false");
+  } else if (strcmp(op, "status") == 0) {
+    wk_shard_admin_status s;
+    if (wk_shard_admin_get_status(&admin, &s, &err)) {
+      text t = {0};
+      char line[WK_SHARD_ADDRESS_LEN + 64];
+      if (s.keeper.has_current) snprintf(line, sizeof line, "busy %" PRIu64 "\n", s.keeper.current.op);
+      else snprintf(line, sizeof line, "idle %zu\n", s.shard_count);
+      put(&t, line);
+      for (size_t i = 0; i < s.shard_count; i++) {
+        if (s.shards[i].has_size) snprintf(line, sizeof line, "%s %" PRIu64 "\n", s.shards[i].shard, s.shards[i].rows);
+        else snprintf(line, sizeof line, "%s -\n", s.shards[i].shard);
+        put(&t, line);
+      }
+      wk_shard_admin_status_free(&s);
+      return reply_text(200, &t);
+    }
+  } else if (strcmp(op, "check") == 0 || strcmp(op, "repair") == 0) {
+    uint64_t highest;
+    bool has = param(query, "highest", &highest);
+    wk_shard_report r;
+    bool ok = strcmp(op, "repair") == 0 && has ? wk_shard_admin_repair(&admin, highest, &r, &err)
+                                               : wk_shard_admin_check(&admin, has ? &highest : NULL, &r, &err);
+    if (ok) return report_reply(&r);
+  } else {
+    return wk_reply(404, "not found\n");
+  }
+  return wk_reply(502, "%s\n", err.message);
+}
+
+static wk_aggregate views(void) {
+  wk_aggregate a = wk_aggregate_client("views");
+  wk_aggregate_route_directory(&a);
+  return a;
+}
+
+static wk_response hit(wk_request *req, const char *page) {
+  char series[160];
+  snprintf(series, sizeof series, "page:%s", page);
+  wk_aggregate_amount amounts[] = {{"total", 1}, {series, 1}};
+  const char *key = wk_request_header(req, "x-key");
+  wk_aggregate a = views();
+  wk_aggregate_error err;
+  if (!wk_aggregate_add(&a, wk_str(key ? key : ""), amounts, 2, &err)) return wk_reply(502, "%s\n", err.message);
+  return wk_reply(200, "ok\n");
+}
+
+wk_response wk_fetch(wk_request *req) {
+  setup_clients();
+  char path[1024];
+  snprintf(path, sizeof path, "%s", req->path);
+  char *query = strchr(path, '?');
+  if (query) *query++ = 0;
+  else query = "";
+  const char *m = req->method;
+  if (strncmp(path, "/kv/", 4) == 0) return kv_route(m, path + 4, req);
+  if (strcmp(path, "/kv") == 0 && strcmp(m, "GET") == 0) return list(query);
+  if (strncmp(path, "/admin/", 7) == 0) return admin_route(path + 7, query);
+  if (strncmp(path, "/hit/", 5) == 0 && strcmp(m, "POST") == 0) return hit(req, path + 5);
+  if (strcmp(path, "/tree/setup") == 0 && strcmp(m, "POST") == 0) {
+    uint64_t n = 0;
+    param(query, "n", &n);
+    wk_aggregate a = views();
+    wk_aggregate_error err;
+    if (!wk_aggregate_setup(&a, (uint32_t)n, &err)) return wk_reply(502, "%s\n", err.message);
+    return wk_reply(200, "ok\n");
+  }
+  if (strcmp(path, "/tree/read") == 0) {
+    const char *series[] = {"total", "page:a"};
+    wk_aggregate_total totals[2];
+    wk_aggregate a = views();
+    wk_aggregate_error err;
+    if (!wk_aggregate_read(&a, series, 2, totals, &err)) return wk_reply(502, "%s\n", err.message);
+    return wk_reply(200, "%" PRIu64 " %" PRIu64 "\n", totals[0].present ? totals[0].count : 0,
+                    totals[1].present ? totals[1].count : 0);
+  }
+  return wk_reply(404, "not found\n");
+}

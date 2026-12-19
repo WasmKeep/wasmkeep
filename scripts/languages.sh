@@ -123,16 +123,19 @@ for ex in examples/c-*/ examples/py-*/ examples/go-*/ examples/d-*/; do
   "$ex/build.sh"
 done
 # C and C++ link as components (wasi-sdk's wasm32-wasip2 target): none of the
-# examples/c-* components carries the WASI 0.1 adapter.
-for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm; do
+# C components carries the WASI 0.1 adapter.
+echo '-- crates/wasmkeep-server/tests/guests/c-fetch'
+crates/wasmkeep-server/tests/guests/c-fetch/build.sh
+echo '-- crates/wasmkeep-server/tests/guests/c-patterns'
+crates/wasmkeep-server/tests/guests/c-patterns/build.sh
+for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm \
+  crates/wasmkeep-server/tests/guests/c-fetch/c_fetch.wasm crates/wasmkeep-server/tests/guests/c-patterns/c_patterns.wasm; do
   hits=$(wasm-tools print "$wasm" | grep -c 'wasi_snapshot_preview1' || true)
   if [ "$hits" != 0 ]; then
     echo "$wasm carries the WASI 0.1 adapter" >&2
     exit 1
   fi
 done
-echo '-- crates/wasmkeep-server/tests/guests/c-fetch'
-crates/wasmkeep-server/tests/guests/c-fetch/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/py-fetch'
 crates/wasmkeep-server/tests/guests/py-fetch/build.sh
 echo '-- crates/wasmkeep-server/tests/guests/go-fetch'
@@ -188,6 +191,8 @@ for ex in examples/zig-*/; do
 done
 echo '-- crates/wasmkeep-server/tests/guests/zig-fetch'
 ZIG="${ZIG:-zig}" crates/wasmkeep-server/tests/guests/zig-fetch/build.sh
+echo '-- crates/wasmkeep-server/tests/guests/zig-patterns'
+ZIG="${ZIG:-zig}" crates/wasmkeep-server/tests/guests/zig-patterns/build.sh
 
 echo '-- every language against the same tests'
 WASMKEEP_REQUIRE_LANGS=1 cargo nextest run -p wasmkeep-server --locked -E "$tests" \
