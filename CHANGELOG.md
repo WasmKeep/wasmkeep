@@ -18,6 +18,17 @@ from: they ship in the next release, not in 0.16.1.
 - **`wasmkeep_connect_rollback_seconds{binding}`** (#631): how long each
   rollback of a PostgreSQL transaction across calls took, until its
   connection was given back or closed.
+- **The scaling patterns' callers in C and Zig.** The C SDK
+  (`wasmkeep_patterns.h`, `wasmkeep_patterns.c`) has `wk_directory`,
+  `wk_aggregate`, the mapped key-value client `wk_kv_map` and
+  `wk_shard_admin`, a port of the Go SDK's, and the Zig SDK wraps them as
+  `wk.directory`, `wk.aggregate`, `wk.kv.MapClient` and `wk.shard.Admin`.
+  The C tests run the shared pattern vectors, and the new examples
+  `c-sharded-kv` and `zig-sharded-kv` pass the cross-language map and
+  tree tests. Builds now compile
+  `wasmkeep_patterns.c` with the other SDK files; `wasmkeep.h` adds
+  `wk_call_response_header_count` and `wk_call_response_header`, and
+  `WK_KV_CLOSED` (Zig: `error.Closed`) is new.
 - **A map can reshard itself, by size** (ADR 0049, amendment of
   2026-12-18). `Admin::auto(policy)` gives a map a policy: at each
   interval its keeper reads every shard's size and splits a shard above

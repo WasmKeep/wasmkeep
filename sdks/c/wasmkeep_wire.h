@@ -128,6 +128,60 @@ void wk_workflow_encode_status(wk_writer *w, const wk_workflow_status *status);
  * Rust, bytes after the positions are ignored. */
 bool wk_workflow_decode_status(const void *p, size_t len, wk_workflow_status *out);
 
+/* ------------------------------- the patterns (wasmkeep_patterns.c) */
+
+void wk_directory_encode_map(wk_writer *w, const wk_directory_map *m);
+/* A map as a directory answers it; false if it is not one (version, the
+ * entries covering every point once, no trailing bytes). */
+bool wk_directory_decode_map(const void *p, size_t len, wk_directory_map *out);
+
+void wk_aggregate_encode_add(wk_writer *w, const wk_aggregate_amount *amounts, size_t count);
+/* read's answer for `asked` series into out (room for asked). */
+bool wk_aggregate_decode_read(const void *p, size_t len, size_t asked, wk_aggregate_total *out);
+bool wk_aggregate_decode_list(const void *p, size_t len, uint32_t limit, wk_aggregate_page *out);
+bool wk_aggregate_decode_stats(const void *p, size_t len, wk_aggregate_stats *out);
+
+/* start's request: split `span` at `at`, or (merge) into its left
+ * neighbour. */
+void wk_shard_encode_ask(wk_writer *w, wk_shard_span span, bool merge, uint64_t at, bool keep_right);
+bool wk_shard_decode_keeper_status(const void *p, size_t len, wk_shard_keeper_status *out);
+bool wk_shard_decode_status(const void *p, size_t len, wk_shard_status *out);
+bool wk_shard_decode_view(const void *p, size_t len, wk_shard_view *out);
+bool wk_shard_decode_auto_status(const void *p, size_t len, wk_shard_auto_status *out);
+void wk_shard_encode_auto(wk_writer *w, const wk_shard_policy *p /* NULL: off */);
+/* A repair step's body for a shard; false for the keeper's (raise,
+ * abandon) or an unknown adoption. */
+bool wk_shard_encode_step(wk_writer *w, const wk_shard_step *s);
+
+/* A mapped shard's entry (version, expiry, value; trailing bytes
+ * ignored), copied into *out. */
+bool wk_kv_map_decode_entry(const void *p, size_t len, wk_kv_entry *out);
+/* A mapped shard's listing: its served ranges (*spans, malloc'd), then its
+ * keys (appended to *keys). */
+bool wk_kv_map_decode_listing(const void *p, size_t len, wk_shard_span **spans, size_t *span_count,
+                              wk_kv_keys *keys);
+
+/* The leaf p routes to (into leaf, WK_SHARD_ADDRESS_LEN), and where the
+ * next leaf's range starts in the map the route reads (0 after the last
+ * entry). */
+bool wk_aggregate_leaf_at(const wk_aggregate *a, uint64_t p, char *leaf, uint64_t *next_point,
+                          wk_aggregate_error *err);
+/* The leaf an add tries once after `first` did not run it (into out);
+ * false when there is none (one leaf, or it cannot be found). */
+bool wk_aggregate_next_leaf(const wk_aggregate *a, uint64_t p, const char *first, uint64_t next_point, char *out);
+
+/* The next step of a boundary move: done, a split of the entry at lo at
+ * at, or a merge of the entry at lo into its left neighbour. */
+typedef struct wk_shard_boundary_step {
+  bool done, merge;
+  uint64_t lo, at;
+  bool keep_right;
+} wk_shard_boundary_step;
+/* From the map and the keeper's last change (its source and target, NULL
+ * if none). */
+bool wk_shard_next_boundary_step(const wk_directory_map *m, const char *last_source, const char *last_target,
+                                 uint64_t lo, uint64_t at, wk_shard_boundary_step *out, wk_shard_error *err);
+
 /* ------------------------------------------- shared by the clients */
 
 /* Why the last call to `address` failed, into `out`, worded as the Rust

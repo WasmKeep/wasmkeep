@@ -76,6 +76,9 @@ typedef enum wk_kv_error_kind {
   /* The shard answered with an unexpected status (`status`); a malformed
    * reply counts as status 200. */
   WK_KV_REFUSED,
+  /* A sharded map's key stayed in a moving range for the whole retry time
+   * (wasmkeep_patterns.h: wk_kv_map); the request was not run. */
+  WK_KV_CLOSED,
 } wk_kv_error_kind;
 
 typedef struct wk_kv_error {
@@ -355,5 +358,8 @@ wk_response wk_queue_handle_delivery(wk_request *req, wk_queue_handler handle, v
 #ifdef __cplusplus
 }
 #endif
+
+/* The mapped key-value client and the other scaling patterns' callers. */
+#include "wasmkeep_patterns.h"
 
 #endif

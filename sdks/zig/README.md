@@ -125,6 +125,32 @@ _ = try jobs.send("resize 42");
 The guide is [Key-value and queues](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#zig); the
 jobs app is [`examples/zig-jobs`](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-jobs).
 
+## Scaling patterns
+
+`wk.directory`, `wk.aggregate`, `wk.shard` and `wk.kv.MapClient`
+([`directory.zig`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/zig/directory.zig),
+[`aggregate.zig`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/zig/aggregate.zig),
+[`shard.zig`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/zig/shard.zig))
+wrap the C SDK's callers of the aggregation tree
+([ADR 0047](https://github.com/WasmKeep/wasmkeep/blob/main/docs/adr/0047-aggregation-trees-on-the-directory.md))
+and the sharded map
+([ADR 0049](https://github.com/WasmKeep/wasmkeep/blob/main/docs/adr/0049-sharding-on-the-directory.md)),
+whose node classes stay Rust or TypeScript:
+
+```zig
+const admin = wk.shard.Admin.init("kv", "users");
+const views = wk.aggregate.Client.init("views").routeLeaves(8);
+
+_ = try admin.setup(8); // error.NotBuilt: run it again
+var users = wk.kv.MapClient.init("kv", "users");
+defer users.deinit();
+users.routeShape(8);
+_ = try users.put("user:42", "Ada"); // error.Closed if its range kept moving
+try views.add("10.0.0.7", &.{.{ .series = "total", .amount = 1 }});
+```
+
+The guide is [Key-value and queues](https://github.com/WasmKeep/wasmkeep/blob/main/docs/kv-and-queues.md#zig).
+
 ## Workflows
 
 `wk.workflow` ([`workflow.zig`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/zig/workflow.zig)) wraps the C SDK's client
@@ -147,7 +173,8 @@ order routes use it.
 
 Examples: [counter](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-counter),
 [chat room](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-chat-room),
-[jobs](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-jobs).
+[jobs](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-jobs),
+[sharded key-value](https://github.com/WasmKeep/wasmkeep/tree/main/examples/zig-sharded-kv).
 
 ## License
 

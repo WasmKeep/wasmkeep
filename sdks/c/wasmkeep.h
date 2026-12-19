@@ -15,11 +15,12 @@
  * 404, a WebSocket is accepted and ignored). Every hook runs one event at a
  * time per actor: no locks needed.
  *
- * Build: compile wasmkeep.c, wasmkeep_kv.c, wasmkeep_wire.c and
- * wasmkeep_workflow.c and your file together with the bindings `wit-bindgen c`
- * generates for the `actor` world (see examples/c-counter). The key-value
- * and queue clients are declared in wasmkeep_kv.h, the workflow client in
- * wasmkeep_workflow.h; this header includes both.
+ * Build: compile wasmkeep.c, wasmkeep_kv.c, wasmkeep_wire.c,
+ * wasmkeep_workflow.c and wasmkeep_patterns.c and your file together with
+ * the bindings `wit-bindgen c` generates for the `actor` world (see
+ * examples/c-counter). The key-value and queue clients are declared in
+ * wasmkeep_kv.h, the workflow client in wasmkeep_workflow.h, the scaling
+ * patterns' callers in wasmkeep_patterns.h; this header includes them.
  *
  * Strings passed in are NUL-terminated. Text and blobs read back are
  * `wk_bytes` (pointer and length, not NUL-terminated: print them with
@@ -195,6 +196,10 @@ bool wk_call_with_headers(const char *address, const char *method, const char *p
                           const wk_header *headers, size_t count,
                           const void *body, size_t body_len, wk_call_response *out);
 void wk_call_response_free(wk_call_response *response);
+/* The response's headers: how many, and the i-th (name and value, not
+ * NUL-terminated, valid until the response is freed; false past the end). */
+size_t wk_call_response_header_count(const wk_call_response *response);
+bool wk_call_response_header(const wk_call_response *response, size_t i, wk_bytes *name, wk_bytes *value);
 
 /* --------------------------------------------------------------- HTTP */
 
@@ -321,5 +326,7 @@ void wk_ws_close(uint64_t conn, uint16_t code, const char *reason);
 #include "wasmkeep_kv.h"
 /* The workflow client (ADR 0019): wasmkeep_workflow.c. */
 #include "wasmkeep_workflow.h"
+/* The scaling patterns' callers (ADR 0040, 0047, 0049): wasmkeep_patterns.c,
+ * included by wasmkeep_kv.h after the key-value types it uses. */
 
 #endif

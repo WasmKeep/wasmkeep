@@ -13,8 +13,18 @@
 //! }
 //! _ = try store.compareAndSet("user:42", v1, "Ada L."); // error.Conflict if it moved
 //! ```
+//!
+//! `MapClient` is the same API on a sharded map (ADR 0049) that
+//! `wk.shard.Admin` splits and merges while the app writes:
+//!
+//! ```zig
+//! var users = wk.kv.MapClient.init("kv", "users"); // asks the directory
+//! defer users.deinit();
+//! _ = try users.put("user:42", "Ada"); // error.Closed if its range kept moving
+//! ```
 const std = @import("std");
 const c = @import("wasmkeep_c");
+const directory = @import("directory.zig");
 
 fn toBytes(s: []const u8) c.wk_bytes {
     return .{ .ptr = s.ptr, .len = s.len };
@@ -33,8 +43,10 @@ pub const max_key_len: usize = c.WK_KV_MAX_KEY_LEN;
 /// - `KeyTooLong`: the key is longer than `max_key_len`;
 /// - `Storage`: the shard's database refused the operation;
 /// - `Call`: the call to the shard failed; a write may have applied;
-/// - `Refused`: the shard answered with an unexpected status.
-pub const Error = error{ Conflict, KeyTooLong, Storage, Call, Refused };
+/// - `Refused`: the shard answered with an unexpected status;
+/// - `Closed` (`MapClient` only): the key's range stayed closed (moving)
+///   for the whole retry time; try again.
+pub const Error = error{ Conflict, KeyTooLong, Storage, Call, Refused, Closed };
 
 var last: c.wk_kv_error = .{};
 
@@ -56,6 +68,7 @@ fn failed() Error {
         c.WK_KV_KEY_TOO_LONG => error.KeyTooLong,
         c.WK_KV_STORAGE => error.Storage,
         c.WK_KV_CALL => error.Call,
+        c.WK_KV_CLOSED => error.Closed,
         else => error.Refused,
     };
 }
@@ -220,6 +233,113 @@ pub const Client = struct {
         const a = toBytes(after orelse "");
         const after_ptr: [*c]const c.wk_bytes = if (after != null) &a else null;
         if (!c.wk_kv_list(&self.raw, toBytes(prefix), after_ptr, limit, &keys.raw, &last)) return failed();
+        return keys;
+    }
+};
+
+/// The key-value API on a sharded map (ADR 0049): keys spread over the
+/// shards of a map that `wk.shard.Admin` splits and merges while the app
+/// writes. A shard's refusal (moved, closed) was not run, so the client
+/// reads the map and sends the request again, for at most the retry time,
+/// then returns `error.Closed`; a write that may have run is never sent
+/// again. No read cache. Not a plain value: keep it in one place, and call
+/// `deinit` (it owns a snapshot route's map).
+pub const MapClient = struct {
+    raw: c.wk_kv_map,
+
+    /// The map `map` of the shard class `class` (both borrowed), the
+    /// directory class `directory`, the route Directory, a retry time of
+    /// 10 s.
+    pub fn init(class: [*:0]const u8, map: [*:0]const u8) MapClient {
+        return .{ .raw = c.wk_kv_map_client(class, map) };
+    }
+
+    /// The directory class (every participant must agree), borrowed.
+    pub fn withDirectoryClass(self: *MapClient, class: [*:0]const u8) void {
+        self.raw.names.directory_class = class;
+    }
+
+    /// Guess the shard setup(n) gave the key, with no call.
+    pub fn routeShape(self: *MapClient, n: u64) void {
+        c.wk_kv_map_route_shape(&self.raw, n);
+    }
+
+    /// A copy of `map`, refreshed when a shard says the map moved past it.
+    pub fn routeSnapshot(self: *MapClient, map: *const directory.Map) void {
+        c.wk_kv_map_route_snapshot(&self.raw, &map.raw);
+    }
+
+    /// Ask the directory for each key's shard (the default).
+    pub fn routeDirectory(self: *MapClient) void {
+        c.wk_kv_map_route_directory(&self.raw);
+    }
+
+    /// How long a request follows the map through refusals.
+    pub fn retryFor(self: *MapClient, ms: u64) void {
+        self.raw.retry_for_ms = ms;
+    }
+
+    /// The shard that answered the last key request ("" if none did).
+    pub fn answered(self: *const MapClient) []const u8 {
+        return std.mem.sliceTo(&self.raw.answered, 0);
+    }
+
+    pub fn deinit(self: *MapClient) void {
+        c.wk_kv_map_free(&self.raw);
+    }
+
+    /// The entry at `key` (null if absent).
+    pub fn get(self: *MapClient, key: []const u8) Error!?Entry {
+        var raw: c.wk_kv_entry = .{};
+        return Client.found(c.wk_kv_map_get(&self.raw, toBytes(key), &raw, &last), raw);
+    }
+
+    /// Stores `value` at `key` (durably); returns the new version.
+    pub fn put(self: *MapClient, key: []const u8, value: []const u8) Error!u64 {
+        return self.putWith(key, value, .{});
+    }
+
+    /// Stores `value` with `options`; returns the new version.
+    pub fn putWith(self: *MapClient, key: []const u8, value: []const u8, options: PutOptions) Error!u64 {
+        const raw: c.wk_kv_put_options = .{
+            .expect = options.expect.toC(),
+            .has_ttl = options.ttl_ms != null,
+            .ttl_ms = options.ttl_ms orelse 0,
+            .local = !options.durable,
+        };
+        var version: u64 = 0;
+        if (!c.wk_kv_map_put_with(&self.raw, toBytes(key), toBytes(value), &raw, &version, &last)) return failed();
+        return version;
+    }
+
+    /// Stores `value` only if `key` is at `expected` (null: absent).
+    pub fn compareAndSet(self: *MapClient, key: []const u8, expected: ?u64, value: []const u8) Error!u64 {
+        const expect: Expect = if (expected) |v| .{ .version = v } else .absent;
+        return self.putWith(key, value, .{ .expect = expect });
+    }
+
+    /// Removes `key`; true if it was there.
+    pub fn delete(self: *MapClient, key: []const u8) Error!bool {
+        var removed = false;
+        if (!c.wk_kv_map_delete(&self.raw, toBytes(key), &removed, &last)) return failed();
+        return removed;
+    }
+
+    /// Removes `key` only if it holds `version`.
+    pub fn deleteIf(self: *MapClient, key: []const u8, version: u64) Error!bool {
+        var removed = false;
+        if (!c.wk_kv_map_delete_if(&self.raw, toBytes(key), version, &removed, &last)) return failed();
+        return removed;
+    }
+
+    /// Up to `limit` keys starting with `prefix`, in byte order, after
+    /// `after` (exclusive) if given. Asks every shard the map names, and
+    /// waits while a range moves. Not a snapshot across shards.
+    pub fn list(self: *MapClient, prefix: []const u8, after: ?[]const u8, limit: u32) Error!Keys {
+        var keys: Keys = .{ .raw = .{} };
+        const a = toBytes(after orelse "");
+        const after_ptr: [*c]const c.wk_bytes = if (after != null) &a else null;
+        if (!c.wk_kv_map_list(&self.raw, toBytes(prefix), after_ptr, limit, &keys.raw, &last)) return failed();
         return keys;
     }
 };
