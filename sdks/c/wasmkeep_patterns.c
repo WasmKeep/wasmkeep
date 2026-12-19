@@ -2368,7 +2368,20 @@ bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r,
             : NULL;
     wk_shard_span s = v->has_change ? v->change.span : (wk_shard_span){0, 0, true};
     bool activated = grant && activated_at(&p, grant->target, grant->op, s);
-    if (asking && (!grant || activated)) {
+    /* The grant's target holding a copy of the grant's op (#835): the
+     * source, put back to before it learnt the op, would find that copy
+     * ahead of it once the hold is lifted, and the guard would empty it.
+     * The copy is set aside, its change ended, and the ask forgotten. */
+    const wk_shard_view *gv = grant ? plan_view_of(&p, grant->target) : NULL;
+    uint64_t gt;
+    bool copied = gv && gv->has_change && !gv->change.source && gv->change.has_op && gv->change.op == grant->op &&
+                  strcmp(gv->change.step, "incoming") == 0 && is_shard(p.names, grant->target, &gt);
+    if (asking && copied) {
+      wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ASIDE, gt);
+      x->span = gv->change.span;
+      x->op = grant->op;
+    }
+    if (asking && (!grant || activated || copied)) {
       wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ADOPT, n);
       x->how = "forget";
       x->version = m->version;
@@ -2409,6 +2422,8 @@ bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r,
     wk_shard_address(names, n, addr);
     for (size_t i = 0; i < m->count; i++)
       if (overlaps(entry_span(&m->entries[i]), s) && strcmp(m->entries[i].target, addr) == 0) forget = "forget";
+    /* The target holds a copy of this op it has not opened (#835). */
+    bool copied = tc && strcmp(tc->step, "incoming") == 0;
     const char *how = NULL;
     const char *step = c->step;
     if (strcmp(step, "committed") == 0 || strcmp(step, "cleaning") == 0 || strcmp(step, "finishing") == 0) {
@@ -2416,12 +2431,23 @@ bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r,
     } else if (strcmp(step, "cancelling") == 0) {
       if (ungranted) how = "cancel";
     } else if (strcmp(step, "closed") == 0 || strcmp(step, "sealed") == 0) {
-      if (opened || (named && !ended && (knows || !holds))) how = "commit";
+      /* Its target's copy of a later round (#835): the source was put back
+       * past a reopening, and the copy holds rows of the round it lost.
+       * Taken on from its commit, the target would refuse its open as not
+       * sealed and the guard would empty the copy: cancelled instead, the
+       * copy set aside first. */
+      if (copied && tc->round > c->round) how = "cancel";
+      else if (opened || (named && !ended && (knows || !holds))) how = "commit";
       else if (serves) how = forget;
       else if (ungranted || behind) how = "cancel";
     } else if (strcmp(step, "copying") == 0) {
+      /* Ungranted, or its target holding a copy (#835): a source put back
+       * inside its copy, the keeper still granting, would find that copy
+       * ahead of it once the hold is lifted, and the guard would empty it.
+       * Cancelled under the hold, the copy set aside first. One whose
+       * target holds nothing is left alone. */
       if (opened || serves) how = forget;
-      else if (ungranted) how = "cancel";
+      else if (ungranted || copied) how = "cancel";
     }
     /* A cancel drops the target's copy, which may hold rows newer than what
      * the source serves (#830): a source put back, even inside its round,
@@ -3061,16 +3087,32 @@ bool wk_shard_admin_repair(const wk_shard_admin *a, uint64_t highest, wk_shard_r
       io_sleep(io, 50);
       continue;
     }
-    if (wk_shard_report_clean(&report)) {
-      *out = report;
-      free(last);
-      return true;
-    }
-    wk_shard_step *steps;
-    size_t count;
-    if (!wk_shard_repair_plan(&a->names, &report, &steps, &count, err)) {
+    /* A clean report may still hold a change the hold must end (#835: a
+     * source put back inside its copy, the keeper still granting, its
+     * target holding a copy the guard would empty once the hold is
+     * lifted). Its plan runs when it has a step past the counters. */
+    bool clean = wk_shard_report_clean(&report);
+    wk_shard_step *steps = NULL;
+    size_t count = 0;
+    wk_shard_error ignored = {0};
+    if (!wk_shard_repair_plan(&a->names, &report, &steps, &count, clean ? &ignored : err)) {
+      if (clean) {
+        *out = report;
+        free(last);
+        return true;
+      }
       wk_shard_report_free(&report);
       break;
+    }
+    if (clean) {
+      bool acts = false;
+      for (size_t i = 0; i < count; i++) acts = acts || steps[i].kind != WK_SHARD_STEP_RAISE;
+      if (!acts) {
+        free(steps);
+        *out = report;
+        free(last);
+        return true;
+      }
     }
     /* The plan as text: the same plan twice means nothing more is done. */
     size_t key_len = 0;

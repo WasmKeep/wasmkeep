@@ -570,7 +570,9 @@ you do.
    number above the real highest is created as an empty actor by the
    visit.
 4. **Run `Admin::repair(highest)`** (the example's
-   `POST admin/repair?highest=7`) if the report is not clean. It applies
+   `POST admin/repair?highest=7`), even when the report is clean: a
+   change in progress whose target holds a copy is still the repair's
+   (0.17, below). It applies
    one rule: the directory decides who serves, rows travel only by the
    protocol, and nothing is deleted outside it.
    - A shard serving a range the directory gives to another shard, which
@@ -598,6 +600,13 @@ you do.
      comparison is yours, no tool makes it. Rewrite through the map any
      key the copy holds newer, then drop the copy with
      `Admin::clear_aside`.
+   - A change still copying, or still asking for its grant, whose target
+     holds a copy of it is cancelled (or its ask forgotten) the same way,
+     the copy set aside first, though `check` reads it as a change in
+     progress (0.17). Once the hold was lifted, the source would find that
+     copy ahead of it and empty it. A change running when the map was
+     held, with nothing restored, is cancelled too: rerun it after the
+     repair.
 
    It runs `check` again after its steps and returns the last report;
    run it again if it says a move is still running.
@@ -608,7 +617,7 @@ What `repair` leaves in the report is yours. Do this by hand, then run
 
 | Line | What to do |
 | --- | --- |
-| `none` after an `aside` | The range was set aside where no complete copy serves it. Export the aside rows, then put back the shard the directory names to a point where it served the range, or restore the map to a point with no change in progress. After a cancelled change (0.17), both the source's range and its target's copy can be aside, when the directory names the target: neither is complete. Do not reopen the target's copy with `Admin::clear_aside`, though it accepts it there (the directory names that shard and nobody serves the range): the copy lacks what was never sent to it, and once `check` reads clean the source's fuller copy could be dropped. Export both, restore the map to a point before the change so that the directory names the source, reopen the source's range with `Admin::clear_aside`, rewrite through the map the keys the target's export holds newer, then drop the target's copy. |
+| `none` after an `aside` | The range was set aside where no complete copy serves it. Export the aside rows, then put back the shard the directory names to a point where it served the range, or restore the map to a point with no change in progress. After a cancelled change (0.17), both the source's range and its target's copy can be aside, when the directory names the target: neither is complete. `Admin::clear_aside` refuses to reopen the target's copy, which was never opened, while the source still holds a range over it: the copy lacks what was never sent to it (0.17). Export both, restore the map to a point before the change so that the directory names the source, reopen the source's range with `Admin::clear_aside`, rewrite through the map the keys the target's export holds newer, then drop the target's copy. |
 | `aside` after a cancelled change | The target's copy of a change `repair` cancelled (0.17): kept, since it may hold writes the source lost in its restore. The report is clean. Export it and compare it with what the source serves; rewrite any newer keys through the map, then drop the copy with `Admin::clear_aside`. |
 | `two`, `unnamed` | Put back the shard the directory does not name (`wasmkeep actor restore`) to a point after its change ended, or restore the whole map to a point with no change in progress. Export its rows first (`wasmkeep actor export`) if both shards may have taken writes since: no rule can choose between them. |
 | `lost S OP RANGE` | The source `S` has deleted some or all of the range's rows, and the shard the map names serves none of it: writes the source deleted after the target's copy are on no shard. A source still `cleaning` stops deleting once its target refuses `open`, but not while the target answers that it ended the change, so export what the source holds first (`wasmkeep actor export`). Put back the change's target (the map names it) to a point after it opened the range. Putting back the source `S` to its `committed` step does not bring the range back: writes after the commit went to the target, and the source's copy lacks them. When several changes are past their commit over the range, the line names the newest. `repair` refuses while the report has this line. |

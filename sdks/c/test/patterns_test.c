@@ -1560,6 +1560,7 @@ typedef struct report_parts {
   test_map map;
   wk_shard_keeper_status keeper;
   char source[32];
+  char target[32];
 } report_parts;
 
 static void report_of(report_parts *p, char **f) {
@@ -1575,13 +1576,17 @@ static void report_of(report_parts *p, char **f) {
     *slash = 0;
     p->keeper.last_ended = dec(slash + 1);
     if (strcmp(f[3], "-") != 0) {
+      /* "op:source", or "op:source:target". */
       char *colon = strchr(f[3], ':');
       *colon = 0;
+      char *to = strchr(colon + 1, ':');
+      if (to) *to = 0;
       p->keeper.has_current = true;
       p->keeper.current.op = dec(f[3]);
       snprintf(p->source, sizeof p->source, "kv/m.%s", colon + 1);
       p->keeper.current.source = p->source;
-      p->keeper.current.target = "";
+      if (to) snprintf(p->target, sizeof p->target, "kv/m.%s", to + 1);
+      p->keeper.current.target = to ? p->target : "";
       p->keeper.current.state = "";
     }
     r->keeper = &p->keeper;
@@ -1625,8 +1630,8 @@ static void report_of(report_parts *p, char **f) {
       free(own2);
     }
     if (slash) {
-      char *g[6], *own2;
-      size_t gn = split(slash + 1, ':', g, 6, &own2);
+      char *g[7], *own2;
+      size_t gn = split(slash + 1, ':', g, 7, &own2);
       wk_shard_change_view *c = &v->change;
       v->has_change = true;
       c->source = strcmp(g[0], "src") == 0;
@@ -1643,7 +1648,11 @@ static void report_of(report_parts *p, char **f) {
       p->peers[i][0] = 0;
       if (strcmp(g[4], "-") != 0) snprintf(p->peers[i], sizeof p->peers[i], "kv/m.%s", g[4]);
       c->peer = p->peers[i];
-      if (gn > 5) c->sealed = dec(g[5]);
+      /* A field "rN" past the peer gives the round (1 if none). */
+      for (size_t k = 5; k < gn; k++) {
+        if (g[k][0] == 'r') c->round = dec(g[k] + 1);
+        else if (k == 5) c->sealed = dec(g[5]);
+      }
       free(own2);
     }
     p->ptrs[i] = v;

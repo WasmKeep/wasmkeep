@@ -344,8 +344,8 @@ export class Admin {
         return { highest, lines, shards, keeper, map, clean: reportClean({ highest, lines }) };
     }
     /** After a restore, with the map held (ADR 0049, section 9): `check`
-     * with `highest`, then the record's one rule, until the report is clean
-     * or nothing more can be done by it. The directory decides who serves,
+     * with `highest`, then the record's one rule, until the report is clean,
+     * with no change left to end (#835), or nothing more can be done by it. The directory decides who serves,
      * rows travel only by the protocol (a move, the one change a held shard
      * steps), and nothing is deleted outside it: of two copies it sets aside
      * the one the directory does not name, and keeps an `incoming` range it
