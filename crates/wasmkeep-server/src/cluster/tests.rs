@@ -9320,3 +9320,17 @@ async fn cooldowns_past_the_cap_keep_every_actor_still_cooling() {
     assert!(pending.was_refused("c"));
     assert_eq!(pending.cooldowns_len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn cooldowns_are_swept_without_another_refusal() {
+    let pending = Pending::default();
+    pending.refused("old");
+    tokio::time::advance(COOLDOWN_KEPT).await;
+    pending.witness_wait("recent");
+    tokio::time::advance(Duration::from_secs(3)).await;
+    pending.refused("active");
+    pending.sweep_cooldowns();
+    assert!(!pending.was_refused("old"));
+    assert!(pending.was_refused("recent"));
+    assert!(pending.cooldown("active").is_some());
+}

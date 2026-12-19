@@ -795,7 +795,11 @@ impl Cluster {
                 if on_cluster_port {
                     return HopCheck::Refused(BAD_SIGNATURE);
                 }
-                self.note_refused(BAD_SIGNATURE_WHY);
+                // The actor handler logs a more specific cause for a
+                // marked request, including a WebSocket upgrade.
+                if !path.starts_with("/actor/") || !carries_hop_marker(headers) {
+                    self.note_refused(BAD_SIGNATURE_WHY);
+                }
                 HopCheck::Outside
             }
         }

@@ -99,6 +99,18 @@ fn strip_outside_headers(headers: &mut hyper::HeaderMap) {
 }
 
 impl ActorService {
+    /// Count each refusal once, including upgrades and standalone servers.
+    pub(super) fn refuse_unverified_marker(
+        &self,
+        req: &Request<Incoming>,
+    ) -> Response<HyperOutgoingBody> {
+        crate::metrics::inc(&crate::metrics::METRICS.unverified_markers_refused);
+        match &self.inner.cluster {
+            Some(cluster) => cluster.refuse_unverified_marker(req),
+            None => crate::cluster::hop_refusal(req.headers()),
+        }
+    }
+
     /// Handles `/actor/<class>/<name><rest>`: `rest` (with the query) is the
     /// path the guest sees. Never fails; errors become HTTP statuses.
     pub async fn handle(
@@ -137,10 +149,7 @@ impl ActorService {
         // would read as "held" or "armed" to a sender whose signature this
         // node could not check.
         if !internal && crate::cluster::carries_hop_marker(req.headers()) {
-            return match &self.inner.cluster {
-                Some(cluster) => cluster.refuse_unverified_marker(&req),
-                None => crate::cluster::hop_refusal(req.headers()),
-            };
+            return self.refuse_unverified_marker(&req);
         }
         // A hop from a node of another app (or of an older version) is
         // refused before anything else, its body unread (ADR 0022). The
