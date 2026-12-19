@@ -32,8 +32,7 @@ typedef struct text {
   size_t len, cap;
 } text;
 
-static void put(text *t, const char *s) {
-  size_t n = strlen(s);
+static void put_n(text *t, const char *s, size_t n) {
   if (t->len + n + 1 > t->cap) {
     size_t cap = t->cap ? t->cap * 2 : 256;
     while (cap < t->len + n + 1) cap *= 2;
@@ -41,9 +40,12 @@ static void put(text *t, const char *s) {
     if (!t->ptr) abort();
     t->cap = cap;
   }
-  memcpy(t->ptr + t->len, s, n + 1);
+  memcpy(t->ptr + t->len, s, n);
+  t->ptr[t->len + n] = 0;
   t->len += n;
 }
+
+static void put(text *t, const char *s) { put_n(t, s, strlen(s)); }
 
 static wk_response reply_text(uint16_t status, text *t) {
   wk_response r = wk_reply_copy(status, "text/plain", t->ptr ? t->ptr : "", t->len);
@@ -114,7 +116,7 @@ static wk_response list(const char *query) {
   if (!wk_kv_map_list(&users, wk_str(prefix), NULL, 1000, &keys, &err)) return kv_failed(&err);
   text t = {0};
   for (size_t i = 0; i < keys.count; i++) {
-    put(&t, keys.keys[i].ptr);
+    put_n(&t, keys.keys[i].ptr, keys.keys[i].len);
     put(&t, "\n");
   }
   wk_kv_keys_free(&keys);

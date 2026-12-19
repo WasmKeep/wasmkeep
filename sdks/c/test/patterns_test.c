@@ -2073,7 +2073,7 @@ static struct {
   wk_kv_keys *out;
   size_t most;
   uint32_t per_page, key_len;
-  int mode; /* 0 normal, 1 one key too many, 2 a key too long */
+  int mode; /* 0 normal, 1 one key too many, 2 a key too long, 3 a page cut short */
 } lst;
 
 static void many_list_answer(int index, const call_seen *c, reply *r) {
@@ -2095,6 +2095,8 @@ static void many_list_answer(int index, const call_seen *c, reply *r) {
     memset(key + strlen(key), 'z', len - strlen(key));
     wk_write_bytes(&keys, key, len);
   }
+  /* Mode 3: the count says more keys than the page holds, after some decoded. */
+  if (lst.mode == 3) keys.ptr[7] = (uint8_t)(n + 3);
   wk_write_bytes(&r->body, keys.ptr, keys.len);
   free(keys.ptr);
 }
@@ -2128,7 +2130,7 @@ static void test_mapped_list_bounded(void) {
   CHECK(fake.count == LIST_SHARDS && lst.most <= 5);
   wk_kv_keys_free(&keys);
   /* A shard that answers more than the limit, or a key no store holds, is no answer. */
-  for (int mode = 1; mode <= 2; mode++) {
+  for (int mode = 1; mode <= 3; mode++) {
     lst.mode = mode;
     lst.most = 0;
     fake_reset(many_list_answer, NULL);

@@ -1326,8 +1326,10 @@ static void keys_push(wk_kv_keys *keys, const void *p, size_t n) {
   keys->keys[keys->count++] = wk_bytes_dup(p, n);
 }
 
-bool wk_kv_map_decode_listing(const void *p, size_t len, wk_shard_span **spans, size_t *span_count,
-                              wk_kv_keys *keys) {
+/* The listing's decoder with the bounds of a page: at most `limit` keys, each at most
+ * WK_KV_MAX_KEY_LEN, checked before a key is copied. */
+static bool decode_listing_bounded(const void *p, size_t len, wk_shard_span **spans, size_t *span_count,
+                                   wk_kv_keys *keys, uint32_t limit) {
   *spans = NULL;
   *span_count = 0;
   wk_reader r = wk_reader_of(p, len);
@@ -1346,12 +1348,12 @@ bool wk_kv_map_decode_listing(const void *p, size_t len, wk_shard_span **spans, 
   if (!wk_read_bytes(&r, &nested, &nn)) goto bad;
   wk_reader k = wk_reader_of(nested, nn);
   uint64_t count;
-  if (!wk_read_u64(&k, &count)) goto bad;
+  if (!wk_read_u64(&k, &count) || count > limit) goto bad;
   size_t before = keys->count;
   for (uint64_t i = 0; i < count; i++) {
     const uint8_t *key;
     size_t kn;
-    if (!wk_read_bytes(&k, &key, &kn)) {
+    if (!wk_read_bytes(&k, &key, &kn) || kn > WK_KV_MAX_KEY_LEN) {
       while (keys->count > before) free((void *)keys->keys[--keys->count].ptr);
       goto bad;
     }
@@ -1363,6 +1365,11 @@ bool wk_kv_map_decode_listing(const void *p, size_t len, wk_shard_span **spans, 
 bad:
   free(out);
   return false;
+}
+
+bool wk_kv_map_decode_listing(const void *p, size_t len, wk_shard_span **spans, size_t *span_count,
+                              wk_kv_keys *keys) {
+  return decode_listing_bounded(p, len, spans, span_count, keys, UINT32_MAX);
 }
 
 static int span_lo_cmp(const void *a, const void *b) {
@@ -1381,14 +1388,6 @@ static bool covers_once(wk_shard_span *spans, size_t n) {
     else next = spans[i].hi;
   }
   return end;
-}
-
-/* A listing page a shard may answer to a request for `limit` keys. */
-static bool page_in_bounds(const wk_kv_keys *page, uint32_t limit) {
-  if (page->count > limit) return false;
-  for (size_t i = 0; i < page->count; i++)
-    if (page->keys[i].len > WK_KV_MAX_KEY_LEN) return false;
-  return true;
 }
 
 bool wk_kv_map_list(wk_kv_map *m, wk_bytes prefix, const wk_bytes *after, uint32_t limit, wk_kv_keys *out,
@@ -1449,13 +1448,10 @@ bool wk_kv_map_list(wk_kv_map *m, wk_bytes prefix, const wk_bytes *after, uint32
       } else if (r.status != 200) {
         kv_refused(err, r.status, r.body);
         failed = true;
-      } else if (!wk_kv_map_decode_listing(r.body.ptr, r.body.len, &s, &sn, &page)) {
-        kv_bad_reply(err);
-        failed = true;
-      } else if (!page_in_bounds(&page, limit)) {
-        /* More keys than asked, or a key no store holds: not a shard's answer. */
+      } else if (!decode_listing_bounded(r.body.ptr, r.body.len, &s, &sn, &page, limit)) {
+        /* Malformed, more keys than asked, or a key no store holds: not a shard's answer.
+         * The decoder dropped the keys it copied; the array is ours. */
         wk_kv_keys_free(&page);
-        free(s);
         kv_bad_reply(err);
         failed = true;
       } else {
