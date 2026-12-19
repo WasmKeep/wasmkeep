@@ -229,7 +229,11 @@ file (`wasmkeep-node.toml`) **rejects unknown keys and tables**, so
 
 A patch release adds no bucket format, no capability word that gates a
 format, and no header on a hop. That is what makes patches of one minor
-version interchangeable in both directions.
+version interchangeable in both directions. One exception (amended for
+`0.16.1`): a patch may add an object that only its own version and later ones read, ungated,
+with its row in the gate table (`FORMATS` in `wasmkeep-cluster`'s `upgrade.rs`) and a test;
+`0.16.1`'s is `apps/<tenant>/<app>/reclaim-root` (row `wasmkeep-reclaim-root 1`, test
+`a_reclaim_root_of_a_later_form_is_refused`), which a `0.16.0` node never reads.
 
 ### 2. The gate table
 
