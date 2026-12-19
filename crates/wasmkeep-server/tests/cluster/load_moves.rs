@@ -649,6 +649,38 @@ async fn load_rule_job_running_past_the_wait_is_followed_by_the_take() {
     assert_eq!((count, ran.as_str()), (2, "b"));
 }
 
+/// A move whose target starts draining while the move's job runs (issue
+/// #848): the job looks again after its flush, keeps the actor here, held,
+/// and the move ends `busy`. Before, the last look ran before the job was
+/// queued: the job released the lease anyway, the target refused the take,
+/// and the actor was held by no node until its next event.
+#[tokio::test(flavor = "multi_thread")]
+async fn load_rule_target_draining_during_the_job_keeps_the_actor() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = configured("a", da.path(), &store, true, long_rest).await;
+    fill(&a, "a", &names("z", 3)).await;
+    resting(&a, 3).await;
+    fill(&a, "a", &["x".to_owned()]).await;
+    a.service.hold_move_jobs_for_tests(true);
+    let b = load_node("b", db.path(), &store, true).await;
+    eventually("x selected for a move", async || starts(&[&a]) == 1).await;
+    // x has no socket: its job is queued at once, and claimed and held as
+    // it starts. The target was serving then.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(outcome("busy"), 0);
+    drain(&store, "b").await;
+    wait_drain_line_within(&store, "b", "drained", 400).await;
+    settle().await;
+    a.service.hold_move_jobs_for_tests(false);
+    eventually("the move ends busy", async || outcome("busy") == 1).await;
+    assert_eq!(lease_holder(&store, "x").await.as_deref(), Some("a"));
+    assert_eq!(b.service.takes_refused_for_tests(), 0, "a take was sent");
+    assert_eq!((moved_total(), starts(&[&a])), (0, 1));
+    let (count, ran) = write(&a, "x").await;
+    assert_eq!((count, ran.as_str()), (2, "a"));
+}
+
 // Drive the production decision with the same eligible actor and peer
 // on both sides of a refill, independently of heartbeat scheduling.
 fn check_socket_budget() {

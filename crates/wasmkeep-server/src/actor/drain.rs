@@ -27,10 +27,13 @@ const DRAIN_PARALLEL: usize = 16;
 /// actor's closed sockets finishing its close (their close events run on
 /// this node), before going on (`moving::close_sockets_and_wait`).
 const SOCKETS_CLOSE_WAIT: Duration = Duration::from_secs(5);
-/// How long a hand-over waits for the events queued before it. A hot or
-/// long event past this is left resident and tried again on a later pass;
-/// the job, still queued, runs when its turn comes and does nothing if the
-/// node no longer drains or has no peer.
+/// How long a hand-over waits for its job to start, behind the events
+/// queued before it: the job claims its attempt as it starts
+/// (`moving::submit_claimed`), and from then on the hand-over waits for its
+/// result, however long its flush and its release take, still marked
+/// closing. A hot or long event past this leaves the actor resident, tried
+/// again on a later pass; the job, still queued, does nothing when its turn
+/// comes.
 const HAND_OVER_WAIT: Duration = Duration::from_secs(30);
 
 /// What one hand-over did.
@@ -48,7 +51,8 @@ pub(super) enum HandOver {
     /// A socket is still open or closing: its close event must run here,
     /// with the lease. Tried again on the next pass.
     Busy,
-    /// The node is no longer draining, or has no peer to hand to: the
+    /// The node is no longer draining, or has no peer to hand to, or the
+    /// job started after its attempt's wait ([`HAND_OVER_WAIT`]): the
     /// actor stays (a job that ran late does nothing).
     Kept,
 }
@@ -86,8 +90,18 @@ impl ActorState {
 
     /// The hand-over job: [`Self::hand_over`], then, whichever way it
     /// ended, `keep` (the actor's resident pin) handed to its slots if one
-    /// of them is closing or pending (`Sockets::keep_closing`).
-    pub(super) async fn hand_over_job(&mut self, keep: Keep) -> HandOver {
+    /// of them is closing or pending (`Sockets::keep_closing`). It claims
+    /// its attempt first, as a move job does ([`moving::Claim`]): one whose
+    /// attempt's wait ended before it started does nothing.
+    pub(super) async fn hand_over_job(
+        &mut self,
+        keep: Keep,
+        claim: Arc<moving::Claim>,
+    ) -> HandOver {
+        if !claim.claim() {
+            self.sockets.keep_closing(&self.address, &keep);
+            return HandOver::Kept;
+        }
         let out = self.hand_over(Arc::clone(&keep)).await;
         self.sockets.keep_closing(&self.address, &keep);
         out
@@ -152,6 +166,8 @@ impl ActorState {
             return HandOver::NotHeld;
         };
         let barrier = hold.barrier();
+        // Up to three lease attempts plus 1 s (`LeaseHold::release`): the
+        // hand-over, which claimed this job, waits for all of it.
         match hold.release(barrier).returned().await {
             LeaseReturn::Released | LeaseReturn::Superseded => HandOver::Done { alarm },
             LeaseReturn::Pending => HandOver::Expiring { alarm },
@@ -572,16 +588,22 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
     if ended == moving::Closes::CalledOff {
         return;
     }
-    // Only to a mailbox that is still here: never creates one.
-    let job_keep = Arc::clone(&keep);
-    // Busy past the wait, the mailbox gone, or the job refused.
-    let Some(outcome) = moving::submit_keeping(
+    // Only to a mailbox that is still here: never creates one. Not started
+    // within the wait, the attempt is abandoned and its job, if it runs
+    // later, does nothing; started, it is waited for, still marked closing:
+    // a socket accepted while it flushes would be closed with 1012 on the
+    // next pass, its close event lost (issue #848).
+    let claim = Arc::new(moving::Claim::default());
+    let (job_keep, job_claim) = (Arc::clone(&keep), Arc::clone(&claim));
+    // Not started within the wait, the mailbox gone, or the job refused.
+    let Some(outcome) = moving::submit_claimed(
         &inner.mailboxes,
         &inner.sockets,
         &address,
         keep,
         HAND_OVER_WAIT,
-        move |state: &mut ActorState| Box::pin(state.hand_over_job(job_keep)),
+        &claim,
+        move |state: &mut ActorState| Box::pin(state.hand_over_job(job_keep, job_claim)),
     )
     .await
     else {

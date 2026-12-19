@@ -1136,9 +1136,13 @@ pub(super) struct Pass {
 }
 
 impl LeaseHold {
-    /// Releases the hold now, trying for up to a second, then leaving it
-    /// pending. Unlike dropping the hold, the caller knows when another
-    /// node may take the actor.
+    /// Releases the hold now, leaving it pending if its tries fail. Unlike
+    /// dropping the hold, the caller knows when another node may take the
+    /// actor. It returns within three lease attempts plus 1 s: up to one
+    /// lease attempt waiting for a rewrite of the record under way
+    /// (`Cluster::after_rewrite`), up to two for the witness gate's reads
+    /// when the hold must keep a pointer ([`Cluster::witness_gate`]), then
+    /// 1 s of tries ([`RELEASE_TRIES`], the last one ending about then).
     pub(crate) async fn release(self) -> LeaseReturn {
         let Some(hold) = self.take() else {
             return LeaseReturn::Superseded;

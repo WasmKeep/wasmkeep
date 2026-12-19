@@ -716,23 +716,8 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
             (Arc::clone(inner), Arc::clone(cluster), Arc::clone(awaiting));
         let (address, target) = (h.address.clone(), m.target.to_owned());
         tokio::spawn(async move {
-            let (end, closed) = move_home(&inner, &cluster, &awaiting, &address, &target).await;
-            {
-                let mut pass = inner.rebalance.pass();
-                pass.in_flight.remove(&address);
-                pass.settle_sockets(charged, i64::try_from(closed).unwrap_or(i64::MAX));
-                match end {
-                    MoveEnd::Moved | MoveEnd::Elsewhere => {
-                        pass.backoff.remove(&address);
-                    }
-                    MoveEnd::Busy | MoveEnd::Unavailable | MoveEnd::Gone => {
-                        let before = pass.backoff.get(&address).copied();
-                        pass.backoff
-                            .insert(address.clone(), Backoff::after(before, BACKOFF_MIN));
-                    }
-                    MoveEnd::Refused => {}
-                }
-            }
+            let moved = move_home(&inner, &cluster, &awaiting, &address, &target);
+            let end = run_move(Arc::clone(&inner), address.clone(), charged, false, moved).await;
             judge_target(&inner, &cluster, &target, end);
             // Closed loop: the next move starts when one ends.
             kick(&inner, &cluster, &awaiting);
@@ -908,27 +893,100 @@ fn by_load_pass(
     let (inner, cluster, awaiting) = (Arc::clone(inner), Arc::clone(cluster), Arc::clone(awaiting));
     let (address, target) = (h.address.clone(), m.target.to_owned());
     tokio::spawn(async move {
-        let (end, closed) = move_by_load(&inner, &cluster, &address, &target).await;
-        {
-            let mut pass = inner.rebalance.pass();
-            pass.in_flight.remove(&address);
-            pass.load_in_flight.remove(&address);
-            pass.settle_sockets(charged, i64::try_from(closed).unwrap_or(i64::MAX));
-            match end {
-                MoveEnd::Moved | MoveEnd::Elsewhere => {
-                    pass.backoff.remove(&address);
-                }
-                MoveEnd::Busy | MoveEnd::Unavailable | MoveEnd::Gone => {
-                    let before = pass.backoff.get(&address).copied();
-                    pass.backoff
-                        .insert(address.clone(), Backoff::after(before, BACKOFF_MIN));
-                }
-                MoveEnd::Refused => {}
-            }
-        }
+        let moved = move_by_load(&inner, &cluster, &address, &target);
+        let end = run_move(Arc::clone(&inner), address.clone(), charged, true, moved).await;
         judge_target(&inner, &cluster, &target, end);
         kick(&inner, &cluster, &awaiting);
     });
+}
+
+impl AsRef<State> for ServiceInner {
+    fn as_ref(&self) -> &State {
+        &self.rebalance
+    }
+}
+
+impl AsRef<State> for State {
+    fn as_ref(&self) -> &State {
+        self
+    }
+}
+
+/// A started move's share of the pass: its `in_flight` entry (and its
+/// `load_in_flight` one, for a move by load) and the sockets it reserved.
+/// Given back when the move ends ([`Self::end`]), or, if its task panics or
+/// is dropped first, when this is dropped (issue #848): what the move
+/// closed is unknown then, so its reservation is charged in full.
+struct Started<O: AsRef<State>> {
+    owner: Arc<O>,
+    address: ActorAddress,
+    charged: i64,
+    by_load: bool,
+    ended: bool,
+}
+
+impl<O: AsRef<State>> Started<O> {
+    /// The move ended having closed `closed`: charged, under `pass` (the
+    /// pass's lock, held by the caller).
+    fn end(mut self, pass: &mut Pass, closed: u64) {
+        self.give_back(pass, i64::try_from(closed).unwrap_or(i64::MAX));
+        self.ended = true;
+    }
+
+    fn give_back(&self, pass: &mut Pass, closed: i64) {
+        pass.in_flight.remove(&self.address);
+        if self.by_load {
+            pass.load_in_flight.remove(&self.address);
+        }
+        pass.settle_sockets(self.charged, closed);
+    }
+}
+
+impl<O: AsRef<State>> Drop for Started<O> {
+    fn drop(&mut self) {
+        if !self.ended {
+            let state: &State = (*self.owner).as_ref();
+            let mut pass = state.pass();
+            self.give_back(&mut pass, self.charged);
+        }
+    }
+}
+
+/// A started move's task: runs `moved`, then gives the move's share of the
+/// pass back ([`Started`]) and backs the actor off after an end of this
+/// node's. The pass that started it took `address`'s `in_flight` entries
+/// and reserved `charged` sockets.
+async fn run_move<O: AsRef<State>>(
+    owner: Arc<O>,
+    address: ActorAddress,
+    charged: i64,
+    by_load: bool,
+    moved: impl std::future::Future<Output = (MoveEnd, u64)>,
+) -> MoveEnd {
+    // First: from here, a panic or a drop gives the share back.
+    let started = Started {
+        owner: Arc::clone(&owner),
+        address: address.clone(),
+        charged,
+        by_load,
+        ended: false,
+    };
+    let (end, closed) = moved.await;
+    let state: &State = (*owner).as_ref();
+    let mut pass = state.pass();
+    started.end(&mut pass, closed);
+    match end {
+        MoveEnd::Moved | MoveEnd::Elsewhere => {
+            pass.backoff.remove(&address);
+        }
+        MoveEnd::Busy | MoveEnd::Unavailable | MoveEnd::Gone => {
+            let before = pass.backoff.get(&address).copied();
+            pass.backoff
+                .insert(address, Backoff::after(before, BACKOFF_MIN));
+        }
+        MoveEnd::Refused => {}
+    }
+    end
 }
 
 /// One ordinary actor this node holds resident, as moves by load read it.
@@ -1036,16 +1094,9 @@ async fn move_by_load(
     let key = format!("rebalance/load/{}", crate::cluster::encode_address(address));
     let token = super::moving::ATTEMPTS.fetch_add(1, Ordering::Relaxed);
     let active = &inner.rebalance.active;
-    lock(active).insert(key.clone(), token);
+    let _entry = super::moving::ActiveEntry::insert(active, key.clone(), token);
     let (end, closed) =
-        super::moving::move_resident(inner, cluster, active, target, key.clone(), address, token)
-            .await;
-    {
-        let mut active = lock(active);
-        if active.get(&key) == Some(&token) {
-            active.remove(&key);
-        }
-    }
+        super::moving::move_resident(inner, cluster, active, target, key, address, token).await;
     crate::metrics::load_move(&inner.app_labels, outcome(end), closed);
     (end, closed)
 }
@@ -1169,22 +1220,8 @@ async fn move_home(
         let key = format!("rebalance/{}", crate::cluster::encode_address(address));
         let token = super::moving::ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         let active = &inner.rebalance.active;
-        lock(active).insert(key.clone(), token);
-        let ended = super::moving::move_resident(
-            inner,
-            cluster,
-            active,
-            target,
-            key.clone(),
-            address,
-            token,
-        )
-        .await;
-        let mut active = lock(active);
-        if active.get(&key) == Some(&token) {
-            active.remove(&key);
-        }
-        ended
+        let _entry = super::moving::ActiveEntry::insert(active, key.clone(), token);
+        super::moving::move_resident(inner, cluster, active, target, key, address, token).await
     };
     crate::metrics::rebalance_move(&inner.app_labels, outcome(end), closed);
     (end, closed)
@@ -1282,6 +1319,65 @@ mod load_tests {
         pass.settle_sockets(100, 0);
         pass.refill_sockets();
         assert_eq!(pass.sockets_left, cap);
+    }
+
+    /// A move started as the pass starts one: its `in_flight` entries and
+    /// its sockets reserved.
+    fn started(state: &State, address: &ActorAddress, charged: i64) {
+        let mut pass = state.pass();
+        pass.in_flight.insert(address.clone());
+        pass.load_in_flight.insert(address.clone());
+        pass.reserve_sockets(charged);
+    }
+
+    /// A move task that panics (issue #848) gives its share of the pass
+    /// back: its `in_flight` entries and its socket reservation, charged as
+    /// reserved since what it closed is unknown. Before, both stayed for
+    /// good: the actor never moved again, a slot of the pass was taken, and
+    /// every refill was short by the reservation.
+    #[tokio::test]
+    async fn a_move_task_that_panics_gives_its_share_of_the_pass_back() {
+        let cap = rebalance::SOCKETS_PER_PERIOD;
+        let state = Arc::new(State::default());
+        let address = ActorAddress::new("t", "c", "a1").unwrap();
+        started(&state, &address, 100);
+        let task = tokio::spawn(run_move(
+            Arc::clone(&state),
+            address.clone(),
+            100,
+            true,
+            async move {
+                if !cap.is_negative() {
+                    panic!("a move task panics");
+                }
+                (MoveEnd::Moved, 0)
+            },
+        ));
+        assert!(task.await.unwrap_err().is_panic());
+        let pass = state.pass();
+        assert!(pass.in_flight.is_empty(), "in flight for good");
+        assert!(pass.load_in_flight.is_empty(), "in flight for good");
+        assert_eq!(pass.sockets_reserved, 0, "reserved for good");
+        assert_eq!(pass.sockets_left, cap - 100);
+    }
+
+    /// A move that ends gives its share back as before: what it closed is
+    /// charged, and a busy end backs the actor off.
+    #[tokio::test]
+    async fn a_move_that_ends_gives_its_share_of_the_pass_back() {
+        let cap = rebalance::SOCKETS_PER_PERIOD;
+        let state = Arc::new(State::default());
+        let address = ActorAddress::new("t", "c", "a1").unwrap();
+        started(&state, &address, 100);
+        let end = run_move(Arc::clone(&state), address.clone(), 100, true, async {
+            (MoveEnd::Busy, 30)
+        })
+        .await;
+        assert_eq!(end, MoveEnd::Busy);
+        let pass = state.pass();
+        assert!(pass.in_flight.is_empty() && pass.load_in_flight.is_empty());
+        assert_eq!((pass.sockets_reserved, pass.sockets_left), (0, cap - 30));
+        assert!(pass.backoff.get(&address).is_some_and(Backoff::active));
     }
 
     fn peer(node: &str, suspected: bool) -> crate::cluster::RebalancePeer {
