@@ -4892,8 +4892,11 @@ fn a_second_no_witness_is_caught() {
         })
         .count();
     println!("NoneAgain: caught on {caught} seeds");
+    // The case lands every late copy before its last check, so the mutant
+    // is caught on every seed (200 of 200, 2,000 of 2,000): a twentieth
+    // of margin, not half (#684).
     assert!(
-        caught * 2 >= seeds() as usize,
+        caught * 20 >= seeds() as usize * 19,
         "a second \"no witness\" was caught on {caught} seeds only"
     );
 }
