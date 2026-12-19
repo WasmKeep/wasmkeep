@@ -467,6 +467,15 @@ fn the_alert_rules_use_only_metrics_that_exist() {
             "wasmkeep_admission_unavailable_total",
             "cause=\"activation\"",
         ),
+        ("wasmkeep_admission_unavailable_total", "cause=\"cut\""),
+        ("wasmkeep_admission_unavailable_total", "cause=\"trapped\""),
+        (
+            "wasmkeep_admission_unavailable_total",
+            "cause=\"no_response\"",
+        ),
+        ("wasmkeep_admission_unavailable_total", "cause=\"panicked\""),
+        ("wasmkeep_admission_unavailable_total", "cause=\"stopping\""),
+        ("wasmkeep_admission_unavailable_total", "cause=\"init\""),
     ] {
         assert!(
             page.lines()

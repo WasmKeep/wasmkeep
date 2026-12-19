@@ -367,6 +367,16 @@ async fn an_actor_of_another_tenant_never_starts() {
 /// A service running the test actor as class `test`, each actor's queue
 /// holding `queue_capacity` events, the class requiring `requires`.
 fn call_service(data: &std::path::Path, queue_capacity: usize, requires: &[&str]) -> ActorService {
+    call_service_with(data, queue_capacity, requires, |_| {})
+}
+
+/// [`call_service`], its config changed by `change` first.
+fn call_service_with(
+    data: &std::path::Path,
+    queue_capacity: usize,
+    requires: &[&str],
+    change: impl FnOnce(&mut ActorConfig),
+) -> ActorService {
     use std::sync::OnceLock;
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
     let wasm = WASM.get_or_init(|| guests::build_guest("tests/guests/test-actor", "test_actor"));
@@ -380,6 +390,7 @@ fn call_service(data: &std::path::Path, queue_capacity: usize, requires: &[&str]
             requires.iter().map(|r| (*r).to_owned()).collect(),
         );
     }
+    change(&mut config);
     ActorService::new(
         runtime,
         config,
@@ -395,6 +406,17 @@ async fn call_from(
     tenant: &str,
     callee: &str,
 ) -> Result<super::CallResponse, super::CallError> {
+    call_path(service, tenant, callee, "GET", "/fired").await
+}
+
+/// [`call_from`], `method` `path`.
+async fn call_path(
+    service: &ActorService,
+    tenant: &str,
+    callee: &str,
+    method: &str,
+    path: &str,
+) -> Result<super::CallResponse, super::CallError> {
     let ctx = super::CallContext {
         service: None,
         me: ActorAddress::new(tenant, "test", "caller").unwrap(),
@@ -402,21 +424,23 @@ async fn call_from(
         deadline: tokio::time::Instant::now() + Duration::from_secs(30),
     };
     let request = super::CallRequest {
-        method: "GET".into(),
-        path: "/fired".into(),
+        method: method.into(),
+        path: path.into(),
         headers: Vec::new(),
         body: Vec::new(),
     };
     let target = service
         .inner
         .call_target(ctx.me.tenant(), &format!("test/{callee}"))?;
-    let wall = service.inner.wall;
+    // The caller's limit at least the callee's wall, so a callee cut by
+    // its wall is answered before the call times out.
+    let limit = service.inner.wall.max(Duration::from_secs(4));
     within(Arc::clone(&service.inner).call(
         &super::Caller::Actor(ctx.me.clone()),
         &ctx.chain,
         target,
         request,
-        wall,
+        limit,
         &super::routing::BodyBudget::one(),
     ))
     .await
@@ -1389,4 +1413,174 @@ async fn database_work_a_shut_down_runtime_drops_unrun_closes_without_the_live_h
     let mut db = f.storage.open("class", "teardown").unwrap();
     let rows = db.query("SELECT v FROM t", &[]).unwrap();
     assert_eq!(rows.values.len(), 1, "{rows:?}");
+}
+
+/// Issue #814: a call whose callee ended without an answer names why, is
+/// counted by that cause and logged at WARN once per cause in an
+/// interval, as the refusals of #663 are. `got`: what the caller got.
+fn assert_unanswered(
+    logs: &Logs,
+    got: Result<super::CallResponse, super::CallError>,
+    cause: &str,
+    starts: &str,
+    why: &str,
+) {
+    match got {
+        Err(super::CallError::Failed(e)) => {
+            assert!(e.starts_with(starts), "{e}");
+            assert!(e.contains(why), "{e}");
+        }
+        other => panic!("{:?}", other.map(|r| r.status)),
+    }
+    let lines = logs.lines(&format!("cause={cause}"));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("WARN"), "{}", lines[0]);
+    assert!(lines[0].contains("actor=test/callee"), "{}", lines[0]);
+    assert!(lines[0].contains(why), "{}", lines[0]);
+}
+
+/// Issue #814: a callee cut by its wall clock (its instance dropped mid
+/// call): `callee unavailable` with the cut, cause `cut`.
+#[tokio::test]
+async fn a_call_whose_callee_is_cut_names_the_cause() {
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service_with(data.path(), 16, &[], |c| {
+        c.wall_per_event = Duration::from_millis(200);
+    });
+    let (logs, _guard) = capture_logs();
+    let before = (unavailable("cut"), refusals("unavailable"));
+    let got = call_path(&service, "default", "callee", "POST", "/sleep?ms=2000").await;
+    assert_unanswered(&logs, got, "cut", "callee unavailable", "wall-clock");
+    assert_eq!(
+        (unavailable("cut"), refusals("unavailable")),
+        (before.0 + 1, before.1 + 1)
+    );
+}
+
+/// Issue #814: a callee whose guest traps before it answers: `callee
+/// unavailable` with why, cause `trapped`.
+#[tokio::test]
+async fn a_call_whose_callee_traps_names_the_cause() {
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &[]);
+    let (logs, _guard) = capture_logs();
+    let before = unavailable("trapped");
+    let got = call_path(&service, "default", "callee", "POST", "/trap").await;
+    assert_unanswered(&logs, got, "trapped", "callee unavailable", "trapped");
+    assert_eq!(unavailable("trapped") - before, 1);
+}
+
+/// Issue #814: a callee's event that panics (a host bug; the mailbox
+/// contains it): the caller's error as before, cause `panicked`.
+#[tokio::test]
+async fn a_call_whose_callee_panics_names_the_cause() {
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &[]);
+    let (logs, _guard) = capture_logs();
+    let before = unavailable("panicked");
+    service.panic_next_request_for_tests();
+    let got = call_path(&service, "default", "callee", "GET", "/fired").await;
+    assert_unanswered(
+        &logs,
+        got,
+        "panicked",
+        "actor default/test/callee stopped before answering",
+        "stopped before answering",
+    );
+    assert_eq!(unavailable("panicked") - before, 1);
+}
+
+/// Issue #814: a call while the node stops (its mailboxes closed): the
+/// caller's error as before, cause `stopping`.
+#[tokio::test]
+async fn a_call_while_the_node_stops_names_the_cause() {
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &[]);
+    let (logs, _guard) = capture_logs();
+    let before = unavailable("stopping");
+    service.inner.mailboxes.close();
+    let got = call_path(&service, "default", "callee", "GET", "/fired").await;
+    assert_unanswered(
+        &logs,
+        got,
+        "stopping",
+        "not accepting events for default/test/callee: shutting down",
+        "shutting down",
+    );
+    assert_eq!(unavailable("stopping") - before, 1);
+}
+
+/// Issue #814: a callee whose state cannot start: the caller's error as
+/// before, cause `init`.
+#[tokio::test]
+async fn a_call_whose_callee_cannot_start_names_the_cause() {
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &[]);
+    let before = unavailable("init");
+    match call_from(&service, "other", "callee").await {
+        Err(super::CallError::Failed(e)) => {
+            assert_eq!(e, "actor other/test/callee failed to start");
+        }
+        other => panic!("{:?}", other.map(|r| r.status)),
+    }
+    assert_eq!(unavailable("init") - before, 1);
+}
+
+/// Issue #814: every way a call's event ends without an answer has its
+/// cause, the ones a guest cannot reach in a test included: a guest that
+/// returns without setting a response, and the event's task panicking or
+/// cancelled (a runtime shutting down).
+#[tokio::test]
+
+async fn every_unanswered_call_has_a_cause() {
+    use super::routing::{Ended, unanswered};
+    use crate::metrics::Unavailable;
+    let address = ActorAddress::new("default", "test", "callee").unwrap();
+    let panicked = tokio::spawn(async { panic!("event task") })
+        .await
+        .unwrap_err();
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let cancelled = task.await.unwrap_err();
+    let cut = Ended::Cut(super::host::Cut::Wall(Duration::from_secs(1)));
+    for (event, closed, cause, why) in [
+        (Ok(Ok(Some(cut))), false, Unavailable::Cut, "wall-clock"),
+        (
+            Ok(Ok(Some(Ended::Trapped("boom".into())))),
+            false,
+            Unavailable::Trapped,
+            "boom",
+        ),
+        (
+            Ok(Ok(Some(Ended::NoResponse))),
+            false,
+            Unavailable::NoResponse,
+            "set no response",
+        ),
+        (Ok(Ok(None)), false, Unavailable::NoResponse, "no answer"),
+        (
+            Ok(Err(MailboxError::Gone(address.clone()))),
+            false,
+            Unavailable::Panicked,
+            "stopped before answering",
+        ),
+        (
+            Ok(Err(MailboxError::Gone(address.clone()))),
+            true,
+            Unavailable::Stopping,
+            "stopped before answering",
+        ),
+        (
+            Ok(Err(MailboxError::Closed(address.clone()))),
+            true,
+            Unavailable::Stopping,
+            "shutting down",
+        ),
+        (Err(panicked), false, Unavailable::Panicked, "panicked"),
+        (Err(cancelled), true, Unavailable::Stopping, "cancelled"),
+    ] {
+        let refused = unanswered(event, closed);
+        assert_eq!(refused.cause, cause, "{}", refused.why);
+        assert!(refused.why.contains(why), "{}", refused.why);
+    }
 }
