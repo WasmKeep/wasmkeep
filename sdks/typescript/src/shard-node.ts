@@ -45,9 +45,9 @@ export interface Store {
     row(db: Db, key: Uint8Array): Row | undefined;
     apply(db: Db, rows: Row[], absent: Uint8Array[]): void;
     /** Deletes up to `limit` rows of `[lo, hi)`; returns how many. A
-     * target's reset (section 9's guard) calls it inside the caller's
-     * transaction, with the emptied copy's round: a custom store must not
-     * open (or commit) a transaction of its own here. */
+     * target's reset (section 9's guard) calls it inside a transaction
+     * that also saves the emptied copy's new round: a custom store must
+     * not open (or commit) a transaction of its own here. */
     deleteRange(db: Db, lo: bigint, hi: bigint | undefined, limit: number): bigint;
     sealData(db: Db): Uint8Array;
     applySeal(db: Db, data: Uint8Array): void;
