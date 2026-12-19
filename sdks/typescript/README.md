@@ -472,8 +472,10 @@ redis.atomic("cache", [["INCR", "visits"], ["EXPIRE", "visits", 60]], { timeoutM
   `unavailable`, `timeout`, `unknown-outcome`, `too-large`) and two
   answers: `safeToRetry` (nothing of the call reached the server:
   `unavailable`) and `unknownOutcome` (what it changes may have happened:
-  `timeout`, `unknown-outcome`, and `too-large`, since a reply is read
-  after its command ran).
+  `timeout`, `unknown-outcome`, `too-large`, and `server` only for `EVAL`,
+  `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `FCALL` and `FCALL_RO`). A script or
+  function can write before returning an error. A plain command that
+  returns a server error did not run.
 
 Blocking commands, the subscribe family, `MULTI`, `SELECT`, `CLIENT` and
 the administrative commands are refused before anything is sent. **The

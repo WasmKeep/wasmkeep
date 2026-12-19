@@ -23,10 +23,10 @@
  * Replies come back as a {@link Value} tree. **What an error means**
  * ({@link RedisError}): `safeToRetry` when nothing of the call reached the
  * server (`unavailable`); `unknownOutcome` when what it changes may have
- * happened (`timeout`, `unknown-outcome`, `too-large`: a Redis reply is
- * read after its command ran). The host never sends a command twice: a
- * retry is the caller's, and a write retried after an unknown outcome
- * must be keyed (`SET key value NX`).
+ * happened (`server` for scripts and functions only, `timeout`, `unknown-outcome`, `too-large`).
+ * A script or function can write before returning an error.
+ * The host never sends a command twice. A retry is the caller's, and a
+ * write retried after an unknown outcome must be keyed (`SET key value NX`).
  *
  * A module of its own, never re-exported by `@wasmkeep/sdk` or
  * `@wasmkeep/sdk/front`: a component that does not import it imports no
@@ -88,7 +88,8 @@ export type RedisErrorKind = (typeof REDIS_ERROR_KINDS)[number];
 
 /** Why a call failed (ADR 0032, section 10).
  * - `server`: the server answered an error to `command` (`WRONGTYPE ...`);
- *   the command did not run. Its text, as a `pipeline`'s or an `atomic`'s
+ *   a plain command did not run. A script or function may have written.
+ *   Its text, as a `pipeline`'s or an `atomic`'s
  *   error result's and an `error` node's, is the server's first word (when
  *   it is 1 to 16 letters `A-Z`, else `ERR`) and the node's own text
  *   (`WRONGTYPE wrong kind of value for the command; the server's text is
@@ -116,6 +117,7 @@ export class RedisError extends Error {
     readonly kind: string,
     /** The host's text (for `server`, the server's error). */
     readonly detail: string,
+    private readonly script = false,
   ) {
     super(describe(kind, detail));
     this.name = "RedisError";
@@ -124,7 +126,7 @@ export class RedisError extends Error {
   /** What the call changes may have happened: run it again only if it is
    * keyed, so that a second run changes nothing. */
   get unknownOutcome(): boolean {
-    return this.kind === "timeout" || this.kind === "unknown-outcome" || this.kind === "too-large";
+    return (this.kind === "server" && this.script) || this.kind === "timeout" || this.kind === "unknown-outcome" || this.kind === "too-large";
   }
 
   /** Nothing of the call reached the server (`unavailable`): running it
@@ -161,20 +163,23 @@ function describe(kind: string, detail: string): string {
 /** A host error (`payload`: the WIT `error` for `command`, a
  * `connect-error` for `pipeline` and `atomic`) as a {@link RedisError};
  * anything else as it is. Exported for the tests. */
-export function lifted(e: unknown): unknown {
+export function lifted(e: unknown, name?: Uint8Array): unknown {
   const p = (e as { payload?: { tag?: unknown; val?: unknown } }).payload;
   if (!p || typeof p.tag !== "string") return e;
-  if (p.tag === "server") return new RedisError("server", typeof p.val === "string" ? p.val : "");
+  if (p.tag === "server") {
+    const script = name !== undefined && name.length <= 10 && /^(EVAL|EVALSHA|FCALL)(_RO)?$/i.test(String.fromCharCode(...name));
+    return new RedisError("server", typeof p.val === "string" ? p.val : "", script);
+  }
   const c = (p.tag === "connect" ? p.val : p) as { tag?: unknown; val?: unknown } | undefined;
   if (!c || typeof c.tag !== "string") return e;
   return new RedisError(c.tag, typeof c.val === "string" ? c.val : "");
 }
 
-function host<T>(f: () => T): T {
+function host<T>(f: () => T, name?: Uint8Array): T {
   try {
     return f();
   } catch (e) {
-    throw lifted(e);
+    throw lifted(e, name);
   }
 }
 
@@ -273,7 +278,7 @@ function wireOptions(o: Options): wk.Options {
  * {@link RedisError} (`server` when the server answered an error). */
 export function command(binding: string, args: Command, options: Options = {}): Value {
   const wire = wireCommand(args);
-  return fromNodes(host(() => wk.command(binding, wire, wireOptions(options))).nodes);
+  return fromNodes(host(() => wk.command(binding, wire, wireOptions(options)), wire[0]).nodes);
 }
 
 /** Several commands in one round trip, in order, not atomic: another

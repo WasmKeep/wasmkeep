@@ -86,6 +86,11 @@ The text under a version's heading is its GitHub release text
   the capture, as before. No format changes; snapshots are byte for byte
   the same.
 
+- The Rust and TypeScript Redis clients now report an unknown outcome
+  for server errors from `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `FCALL`
+  and `FCALL_RO` only. A script or function can write before returning an
+  error. A plain command that returns a server error still did not run.
+  Rust callers matching `Error` must handle the new `ScriptServer` variant.
 - **A SQL server's error text no longer reaches the guest** (#608, ADR
   0032, amendment of 2026-12-18). A PostgreSQL or MySQL error carries its
   SQLSTATE (and MySQL's error number) and the node's own text, such as
@@ -167,7 +172,9 @@ The text under a version's heading is its GitHub release text
   period, not six** (ADR 0056, option 3; ADR 0028, amendment of
   2026-12-18). Every command that writes `current`, the tombstone, a
   restore's fence, `recreated`, `restored` or `secrets/current` then
-  rewrites `apps/<tenant>/<app>/changed`, and fails if it cannot.
+  rewrites `apps/<tenant>/<app>/changed`. If that write fails, the command
+  fails, except after a restore fence is removed. At that point the restore
+  or `--abort` has succeeded and warns instead. Do not run it again.
   To raise the app's upgrade floor to 0.17, run
   `wasmkeep cluster upgrade finalize` with the 0.17 CLI and `--yes`.
   Once the floor is raised, nodes read the six keys only when the marker
@@ -240,6 +247,12 @@ The text under a version's heading is its GitHub release text
   its window, for a target that blinks.
 - Concurrent admissions now respect other apps' resident floors and
   can choose another idle actor when work interrupts an eviction.
+- `secrets rotate-key` refuses deleted and restoring apps and reports a
+  deletion racing the write. With `--all`, it reports each failure,
+  attempts the remaining apps and fails at the end.
+- `actor list` now reads bucket prefixes containing characters such as `%`.
+- Aggregate roots in Rust and TypeScript log directory setup failures and
+  wait one flush interval before retrying.
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither

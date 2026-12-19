@@ -578,6 +578,45 @@ fn secrets_round_trip_through_the_bucket() {
         }
     }
 
+    // Explicit rotation must not recreate a deleted app's empty set.
+    // --all discovers shop but must respect its restore fence.
+    for (app, marker, target) in [
+        ("gone", "deleted", &["--app", "acme/gone"][..]),
+        ("shop", "restoring", &["--all"][..]),
+    ] {
+        let one = wasmkeep_server::secret_store::SecretStore::new(
+            Arc::clone(&store),
+            &prefix,
+            "acme",
+            app,
+        );
+        let current = || rt.block_on(one.current()).unwrap().map(|(seq, _)| seq);
+        let before = current();
+        assert_eq!(before.is_some(), app == "shop");
+        let path = Path::from(format!("{prefix}/apps/acme/{app}/{marker}"));
+        rt.block_on(store.put(&path, "held".into())).unwrap();
+        let mut args = vec![
+            "secrets",
+            "rotate-key",
+            "--bucket",
+            &url,
+            "--key",
+            k1.to_str().unwrap(),
+            "--new-key",
+            k2.to_str().unwrap(),
+            "--nodes-have-new-key",
+        ];
+        args.extend_from_slice(target);
+        let out = wasmkeep(&args);
+        rt.block_on(store.delete(&path)).unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains(marker),
+            "{args:?}: {err}"
+        );
+        assert_eq!(current(), before);
+    }
+
     // A key change: the new key alone opens afterwards.
     ok(wasmkeep(&[
         "secrets",

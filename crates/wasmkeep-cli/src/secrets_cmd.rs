@@ -483,6 +483,25 @@ async fn finish(
     Ok(())
 }
 
+fn rotate_apps(
+    apps: &[(String, String)],
+    mut rotate: impl FnMut(&str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut failed = 0;
+    for (tenant, app) in apps {
+        if let Err(e) = rotate(tenant, app) {
+            eprintln!("error: {tenant}/{app}: {e:#}");
+            failed += 1;
+        }
+    }
+    anyhow::ensure!(
+        failed == 0,
+        "{failed} of {} app(s) failed to rotate; see above",
+        apps.len()
+    );
+    Ok(())
+}
+
 pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
     match command {
         SecretsCommand::NewKey { out } => {
@@ -623,11 +642,11 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 Some(one) => vec![one.clone()],
                 None => rt.block_on(secret_store::apps_with_secrets(&store, &prefix))?,
             };
-            for (tenant, app) in apps {
+            rotate_apps(&apps, |tenant, app| {
                 // A writer of `secrets/current` (and of the app's change
                 // marker after it), as `set` and `reset` are.
-                check_writer(&args.bucket, &tenant, &app)?;
-                let one = SecretStore::new(Arc::clone(&store), &prefix, &tenant, &app);
+                check_writer(&args.bucket, tenant, app)?;
+                let one = store_for(&args.bucket, tenant, app)?;
                 let keys = [old.clone(), new.clone()];
                 // Re-sealing adds no entry: no front check (ADR 0023).
                 let seq = rt.block_on(async {
@@ -638,8 +657,10 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                     tidy(&one).await;
                     anyhow::Ok(seq)
                 })?;
+                deleted_meanwhile(&args.bucket, tenant, app)?;
                 println!("{tenant}/{app}: sealed with key {} at seq {seq}.", new.id());
-            }
+                Ok(())
+            })?;
             println!(
                 "Objects sealed with the old key are still in the bucket. Once the old key \
                  is removed from every node, run rotate-key --finish to delete them."
@@ -696,6 +717,20 @@ mod tests {
 
     use super::{refuse_front, value_from};
     use wasmkeep_server::secrets::SecretSet;
+
+    #[test]
+    fn rotate_all_attempts_every_app_before_reporting_failures() {
+        let apps = ["deleted", "restoring", "ready"].map(|app| ("acme".to_owned(), app.to_owned()));
+        let mut attempted = Vec::new();
+        let err = super::rotate_apps(&apps, |_, app| {
+            attempted.push(app.to_owned());
+            anyhow::ensure!(app == "ready", "refused");
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(attempted, ["deleted", "restoring", "ready"]);
+        assert!(err.to_string().contains("2 of 3"));
+    }
 
     mod finish {
         use std::sync::Arc;

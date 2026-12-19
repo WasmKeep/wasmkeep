@@ -25,6 +25,8 @@ struct Bucket {
     objects: Mutex<HashMap<String, Vec<u8>>>,
     /// A node removes each move before the writer's second listing.
     drop_moves: bool,
+    /// Race a rotation as the bucket accepts its switch.
+    delete_on_rotation: bool,
     /// Whether each writer's first overwrite of `control/changed` is
     /// answered 409 (writers told apart by the pid in the body,
     /// `cli <pid> <nanos>`).
@@ -127,6 +129,15 @@ fn answer(bucket: &Bucket, method: &str, target: &str, body: Vec<u8>) -> (&'stat
             ),
         },
         "PUT" => {
+            if bucket.delete_on_rotation
+                && let Some(app) = key.strip_suffix("/secrets/current")
+            {
+                bucket
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .insert(format!("{app}/deleted"), b"deleted".to_vec());
+            }
             if key.ends_with("/control/changed") {
                 let pid = String::from_utf8_lossy(&body)
                     .split_whitespace()
@@ -182,7 +193,7 @@ fn stand_in(bucket: Arc<Bucket>) -> SocketAddr {
 }
 
 fn move_cmd(addr: SocketAddr, name: &str) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
+    let mut cmd = bucket_cmd(addr);
     cmd.args([
         "actor",
         "move",
@@ -194,23 +205,28 @@ fn move_cmd(addr: SocketAddr, name: &str) -> Command {
         "--force",
         "--bucket",
         "s3://b/p",
-    ])
-    .env_remove("AWS_SESSION_TOKEN")
-    .env_remove("AWS_PROFILE")
-    .env_remove("AWS_ENDPOINT_URL")
-    .env_remove("HTTP_PROXY")
-    .env_remove("HTTPS_PROXY")
-    .env_remove("http_proxy")
-    .env_remove("https_proxy")
-    .env_remove("ALL_PROXY")
-    .env_remove("all_proxy")
-    .env("NO_PROXY", "127.0.0.1")
-    .env("no_proxy", "127.0.0.1")
-    .env("AWS_ACCESS_KEY_ID", "test")
-    .env("AWS_SECRET_ACCESS_KEY", "test")
-    .env("AWS_REGION", "us-east-1")
-    .env("AWS_ENDPOINT", format!("http://{addr}"))
-    .env("AWS_ALLOW_HTTP", "true");
+    ]);
+    cmd
+}
+
+fn bucket_cmd(addr: SocketAddr) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
+    cmd.env_remove("AWS_SESSION_TOKEN")
+        .env_remove("AWS_PROFILE")
+        .env_remove("AWS_ENDPOINT_URL")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .env("AWS_ACCESS_KEY_ID", "test")
+        .env("AWS_SECRET_ACCESS_KEY", "test")
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_ENDPOINT", format!("http://{addr}"))
+        .env("AWS_ALLOW_HTTP", "true");
     cmd
 }
 
@@ -304,4 +320,47 @@ fn a_move_removed_before_the_second_listing_exits_undecided() {
         "{err}"
     );
     assert!(!String::from_utf8_lossy(&out.stdout).contains("Asked the owner"));
+}
+
+#[test]
+fn rotation_reports_a_deletion_racing_the_switch() {
+    let bucket = Arc::new(Bucket {
+        delete_on_rotation: true,
+        ..Bucket::default()
+    });
+    let addr = stand_in(Arc::clone(&bucket));
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = bucket_cmd(addr);
+    cmd.args([
+        "secrets",
+        "rotate-key",
+        "--bucket",
+        "s3://b/p",
+        "--app",
+        "acme/shop",
+        "--nodes-have-new-key",
+    ]);
+    for flag in ["--key", "--new-key"] {
+        let path = dir.path().join(flag);
+        wasmkeep_server::secrets::SecretsKey::generate()
+            .unwrap()
+            .write_new(&path)
+            .unwrap();
+        cmd.arg(flag).arg(path);
+    }
+    let out = cmd.output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        bucket
+            .objects
+            .lock()
+            .unwrap()
+            .contains_key("b/p/apps/acme/shop/deleted"),
+        "{err}"
+    );
+    assert!(!out.status.success());
+    assert!(
+        err.contains("deleted while this wrote") && err.contains("app delete --app acme/shop"),
+        "{err}"
+    );
 }

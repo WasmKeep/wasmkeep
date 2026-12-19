@@ -148,6 +148,27 @@ test("helpers read one kind of reply each", () => {
   assert.equal(redis.isNil(status), false);
 });
 
+test("a script can write then answer an error", () => {
+  reset();
+  next.error = { tag: "server", val: "ERR script failed" };
+  const script = "redis.call('INCR', KEYS[1]); return redis.error_reply('ERR script failed')";
+  assert.throws(
+    () => redis.command("cache", ["EVAL", script, "1", "counter"]),
+    (e: unknown) => e instanceof redis.RedisError && e.unknownOutcome && !e.safeToRetry,
+  );
+});
+
+test("only script and function commands make a server error uncertain", () => {
+  reset();
+  for (const name of ["eval", "EvalSha", "EVAL_RO", "EVALSHA_RO", "FCALL", "fcall_ro", "EVALX"]) {
+    next.error = { tag: "server", val: "ERR failed" };
+    assert.throws(
+      () => redis.command("cache", [enc(name), "body", "0"]),
+      (e: unknown) => e instanceof redis.RedisError && e.kind === "server" && e.unknownOutcome === (name !== "EVALX"),
+    );
+  }
+});
+
 test("command's errors: the server's, or the connection's", () => {
   reset();
   next.error = { tag: "server", val: "WRONGTYPE Operation against a key holding the wrong kind of value" };

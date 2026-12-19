@@ -1035,14 +1035,13 @@ mod core {
         // Rows pending and room in the outbox, after a seal or an answer
         // that made room (`freed`): seal again at once. A full outbox waits
         // for its parent's confirmation (#728).
-        let delay = if state.stats.reached < state.stats.wanted
-            || ((sealed || freed)
-                && !failed
-                && !state.pending.is_empty()
-                && state.outbox.len() < OUTBOX_SIZE)
+        let delay = if failed {
+            c.flush_every_ms
+        } else if state.stats.reached < state.stats.wanted
+            || ((sealed || freed) && !state.pending.is_empty() && state.outbox.len() < OUTBOX_SIZE)
         {
             0
-        } else if !state.pending.is_empty() || failed {
+        } else if !state.pending.is_empty() {
             c.flush_every_ms
         } else if !state.outbox.is_empty() {
             // The wait backs off for an outbox that does not change; a
@@ -1681,8 +1680,11 @@ pub mod node {
         persist(&durable_state, &s, false)?;
         let before_send = s.clone();
         let mut failed = false;
-        if role == Role::Root {
-            failed = shape(c, &tree, &mut s).is_err();
+        if role == Role::Root
+            && let Err(e) = shape(c, &tree, &mut s)
+        {
+            eprintln!("aggregate: setup of {tree} failed: {e}");
+            failed = true;
         }
         let waiting = s.outbox.len();
         if let Some(parent) = &parent {

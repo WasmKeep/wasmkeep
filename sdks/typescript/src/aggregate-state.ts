@@ -697,9 +697,11 @@ export function nextAlarm(s: State, c: Config, now: number, failed: boolean, sea
     // Rows pending and room in the outbox, after a seal or an answer that
     // made room (`freed`): seal again at once. A full outbox waits for its
     // parent's confirmation (#728).
-    if (s.stats.reached < s.stats.wanted || ((sealed || freed) && !failed && s.pending.size > 0 && s.outbox.size < OUTBOX_SIZE))
+    if (failed)
+        delay = c.flushEveryMs;
+    else if (s.stats.reached < s.stats.wanted || ((sealed || freed) && s.pending.size > 0 && s.outbox.size < OUTBOX_SIZE))
         delay = 0;
-    else if (s.pending.size > 0 || failed)
+    else if (s.pending.size > 0)
         delay = c.flushEveryMs;
     else if (s.outbox.size > 0) {
         // The wait backs off for an outbox that does not change; a new
