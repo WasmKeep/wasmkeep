@@ -509,6 +509,8 @@ pub(crate) struct Metrics {
     /// Events run, by class, kind (`request`, `alarm`, `websocket`, `init`)
     /// and outcome (`ok`, `failed`); rendered with the node's tenant and app.
     pub(crate) events: Family<AtomicU64>,
+    /// Instances discarded because WASI 0.3 guest work outlived its event.
+    pub(crate) wasi3_pending_discards: Family<AtomicU64>,
     /// How long guest events ran, by class and duration kind (fetch,
     /// alarm, websocket, other), with tenant and app.
     pub(crate) event_seconds: Family<Histogram>,

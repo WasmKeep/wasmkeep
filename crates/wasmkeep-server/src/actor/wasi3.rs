@@ -10,10 +10,10 @@
 //! [`crate::egress::EgressHooks`], as the 0.2 one does).
 //!
 //! Work a guest leaves pending when its event ends never runs (ADR 0048,
-//! section 4). Wasmtime 50 offers no supported way to ask a store whether
-//! guest work is pending, so the instance of a 0.3 class is discarded after
-//! every event, whatever it left: the next event starts on a fresh
-//! instance, with the actor's database as the event left it.
+//! section 4). Drop the store if any call's task group is still live.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use wasmtime::component::{TaskGroupHook, TaskGroupId};
 
 use super::*;
 
@@ -115,32 +115,67 @@ pub(super) fn check_exports(pre: &InstancePre<ActorHost>) -> Result<(), wasmtime
     ServicePre::new(pre.clone()).map(|_| ())
 }
 
+/// One counter per store. Wasmtime finishes a group only after the root,
+/// its transitive subtasks and their guest handles are gone. A thread
+/// switch says nothing about completion. Store access serializes callbacks
+/// with the event boundary, so the counter needs no ordering fence.
+#[derive(Clone, Default)]
+pub(super) struct Groups(Arc<AtomicUsize>);
+
+impl Groups {
+    pub(super) fn install(store: &mut Store<ActorHost>) -> Self {
+        let groups = Self::default();
+        store.task_group_hook(groups.clone());
+        groups
+    }
+}
+
+impl TaskGroupHook for Groups {
+    fn handle_start(&mut self, _: TaskGroupId) -> wasmtime::Result<()> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn handle_enter(&mut self, _: TaskGroupId) -> wasmtime::Result<()> {
+        Ok(())
+    }
+
+    fn handle_exit(&mut self, _: TaskGroupId) -> wasmtime::Result<()> {
+        Ok(())
+    }
+
+    fn handle_finish(&mut self, _: TaskGroupId) -> wasmtime::Result<()> {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 /// An instance's HTTP export: 0.2's `incoming-handler`, or 0.3's
 /// `handler`.
 pub(super) enum Handler {
     /// WASI 0.2.
     P2(Proxy),
-    /// WASI 0.3: the instance is discarded after each event.
-    P3(Service),
+    /// WASI 0.3 and its outstanding task groups.
+    P3(Service, Groups),
 }
 
 impl Handler {
-    /// The export of `instance`, of the world `wasi3` says.
+    /// The export of `instance`, with task tracking for WASI 0.3.
     pub(super) fn new(
         store: &mut Store<ActorHost>,
         instance: &wasmtime::component::Instance,
-        wasi3: bool,
+        groups: Option<Groups>,
     ) -> wasmtime::Result<Self> {
-        Ok(if wasi3 {
-            Self::P3(Service::new(store, instance)?)
+        Ok(if let Some(groups) = groups {
+            Self::P3(Service::new(store, instance)?, groups)
         } else {
             Self::P2(Proxy::new(store, instance)?)
         })
     }
 
-    /// Whether the instance is discarded when its event ends.
-    pub(super) fn wasi3(&self) -> bool {
-        matches!(self, Self::P3(_))
+    /// Whether reusing this instance could resume an earlier event.
+    pub(super) fn pending(&self) -> bool {
+        matches!(self, Self::P3(_, groups) if groups.0.load(Ordering::Relaxed) != 0)
     }
 }
 
@@ -189,7 +224,7 @@ where
 impl ActorState {
     /// [`ActorState::request`] for an instance whose handler is WASI
     /// 0.3's. The event is cut at its wall like any other; it ends when the
-    /// response is complete, and the instance is then discarded
+    /// response is complete. Unfinished groups force a discard
     /// ([`ActorState::finish`]).
     pub(super) async fn request_wasi3<B>(
         &mut self,
@@ -204,7 +239,7 @@ impl ActorState {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
         };
-        let Handler::P3(service) = &live.proxy else {
+        let Handler::P3(service, _) = &live.proxy else {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
         };

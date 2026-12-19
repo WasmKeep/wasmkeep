@@ -110,13 +110,12 @@ uses the generated bindings directly, as the example does.
   (30 s by default), whichever comes first. The wall covers the handler,
   every task it started and the body.
 - **Nothing outlives the event.** Work still pending when the event ends
-  never runs: no task left waiting resumes in a later event. The instance
-  is discarded after every event, and the next one starts on a fresh
-  instance with the actor's database as the event left it. What a 0.3
-  actor keeps between events is in its database, never in memory. A
-  guest that wants work done after its response sets an alarm or calls
-  an actor, as a 0.2 guest does. Each event counts an activation and a
-  hibernation in the metrics.
+  never resumes. The node keeps the instance when all task groups have
+  finished. If a group is still open, the node logs the discard, increments
+  `wasmkeep_wasi3_pending_discards_total` and drops the instance. The next
+  event starts fresh with the actor's committed database. Memory can also
+  disappear at hibernation. Keep durable state in the database and use
+  alarms or actor calls for work that must run after a response.
 - **The CPU budget** (`--cpu-budget-ms`) counts guest code of every task
   of the event together. A task waiting on a clock, a stream or a call is
   not charged; it is bounded by the wall instead. Past the budget the
