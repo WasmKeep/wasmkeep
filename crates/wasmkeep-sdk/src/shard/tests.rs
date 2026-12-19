@@ -594,20 +594,90 @@ fn cursor_text(s: &str) -> Vec<u8> {
 
 #[test]
 fn page_vectors() {
-    let mut seen = 0;
+    let (mut seen, mut rounds) = (0, 0);
     for line in lines(include_str!("page-vectors.txt")) {
         let p: Vec<_> = line.split('|').collect();
-        let d = page_decision(
-            p[0].parse().unwrap(),
-            &cursor_text(p[1]),
-            p[2] == "1",
-            p[3].parse().unwrap(),
-            &cursor_text(p[4]),
-        );
+        let older = p.len() > 6
+            && older_round(
+                p[6].parse().unwrap(),
+                (p[7] != "-").then(|| p[7].parse().unwrap()),
+            );
+        let d = if older {
+            PageDecision::Refuse
+        } else {
+            page_decision(
+                p[0].parse().unwrap(),
+                &cursor_text(p[1]),
+                p[2] == "1",
+                p[3].parse().unwrap(),
+                &cursor_text(p[4]),
+            )
+        };
         assert_eq!(format!("{d:?}").to_lowercase(), p[5], "{line}");
         seen += 1;
+        rounds += usize::from(p.len() > 6);
     }
-    assert!(seen >= 12);
+    assert!(seen >= 12 && rounds >= 8);
+}
+
+/// #686: the round after the fields of 0.16, on a page and on the
+/// target's answer. A body without it is a 0.16 peer's; a round of 0, or a
+/// last page whose round is not its seal's, is invalid.
+#[test]
+fn a_page_and_its_answer_carry_the_round_after_the_fields_of_016() {
+    let page = Page {
+        op: 3,
+        lo: 1 << 63,
+        hi: None,
+        seq: 4,
+        id: vec![7; 16],
+        after: WALKED.to_vec(),
+        end: WALKED.to_vec(),
+        last: 0,
+        seal: Vec::new(),
+        rows: Vec::new(),
+        absent: vec![b"k".to_vec()],
+        round: Some(2),
+    };
+    let body = page.encode();
+    assert_eq!(Page::decode(&body).unwrap(), page);
+    let old = Page {
+        round: None,
+        ..page.clone()
+    };
+    assert_eq!(&body[..body.len() - 8], old.encode().as_slice());
+    assert_eq!(Page::decode(&old.encode()).unwrap(), old);
+    for bad in [
+        Page {
+            round: Some(0),
+            ..page.clone()
+        },
+        Page {
+            last: 1,
+            ..page.clone()
+        },
+    ] {
+        assert!(Page::decode(&bad.encode()).is_err(), "{bad:?}");
+    }
+    let last = Page {
+        last: 2,
+        ..page.clone()
+    };
+    assert_eq!(Page::decode(&last.encode()).unwrap(), last);
+    let p = Progress {
+        decision: PageDecision::Refuse,
+        have: 9,
+        cursor: WALKED.to_vec(),
+        last_id: vec![1; 16],
+        sealed: 0,
+        round: Some(5),
+    };
+    assert_eq!(Progress::decode(&p.encode()).unwrap(), p);
+    let old = Progress {
+        round: None,
+        ..p.clone()
+    };
+    assert_eq!(Progress::decode(&old.encode()).unwrap(), old);
 }
 
 #[test]

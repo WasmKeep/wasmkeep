@@ -1185,7 +1185,7 @@ pub use auto::{AsideHow, AutoState, AutoStatus, Policy};
 pub use change::{
     Action, Ask, CLEAN_ROWS, ChangeRow, ChangeStatus, Kind, PAGE_BYTES, PAGE_GAP_FACTOR,
     PAGE_GAP_MAX_MS, PAGE_GAP_MIN_MS, PAGE_ROWS, Page, PageDecision, Progress, ShardStatus, Side,
-    Step, WALKED, next_action, page_decision, page_gap, retry,
+    Step, WALKED, next_action, older_round, page_decision, page_gap, retry,
 };
 /// The keeper's tables' form, for the schema module's tests.
 #[cfg(all(test, feature = "actor"))]

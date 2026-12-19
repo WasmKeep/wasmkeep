@@ -45,9 +45,25 @@ for (const [i, line] of vectors('shape').entries())
     });
 for (const [i, line] of vectors('page').entries())
     test(`shared shard page vector ${i + 1}`, () => {
-        const [have, c, open, seq, after, want] = line.split('|');
-        assert.equal(s.pageDecision(BigInt(have), cursor(c), open === '1', BigInt(seq), cursor(after)), want);
+        const [have, c, open, seq, after, want, kept, round] = line.split('|');
+        const older = kept !== undefined && s.olderRound(BigInt(kept), round === '-' ? undefined : BigInt(round));
+        assert.equal(older ? 'refuse' : s.pageDecision(BigInt(have), cursor(c), open === '1', BigInt(seq), cursor(after)), want);
     });
+test('#686: a page and its answer carry the round after the fields of 0.16', () => {
+    const page: s.Page = { op: 3n, lo: 1n << 63n, seq: 4n, id: new Uint8Array(16).fill(7), after: s.WALKED, end: s.WALKED, last: 0n, seal: new Uint8Array(), rows: [], absent: [toBytes('k')], round: 2n };
+    const body = s.encodePage(page);
+    assert.deepEqual(s.decodePage(body), { ...page, hi: undefined });
+    const old = s.encodePage({ ...page, round: undefined });
+    assert.deepEqual(body.slice(0, body.length - 8), old);
+    assert.equal(s.decodePage(old).round, undefined);
+    for (const bad of [{ ...page, round: 0n }, { ...page, last: 1n }])
+        assert.throws(() => s.decodePage(s.encodePage(bad)));
+    assert.equal(s.decodePage(s.encodePage({ ...page, last: 2n })).last, 2n);
+    const p: s.Progress = { decision: 'refuse', have: 9n, cursor: s.WALKED, lastId: new Uint8Array(16).fill(1), sealed: 0n, round: 5n };
+    assert.deepEqual(s.decodeProgress(s.encodeProgress(p)), p);
+    const before = { ...p, round: undefined };
+    assert.equal(s.decodeProgress(s.encodeProgress(before)).round, undefined);
+});
 for (const [i, line] of vectors('step').entries())
     test(`shared shard step vector ${i + 1}`, () => {
         if (line.startsWith('gap|')) {

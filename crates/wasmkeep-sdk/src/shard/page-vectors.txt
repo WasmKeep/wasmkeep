@@ -1,7 +1,12 @@
 # ADR 0049, section 5: what a target does with a page.
-# have|cursor|open|seq|after|decision
+# have|cursor|open|seq|after|decision[|kept|round]
 # cursor and after: "-" is empty (the walk's start), "walked" the end of the
 # walk (pages of delta), otherwise hex. decision: skip, apply, refuse.
+# kept and round (#686, from 0.17): the highest round the target took a page
+# of, and the page's round ("-": a page with none, from a source before
+# 0.17). A page of a round older than kept is refused, whatever its
+# sequence; otherwise the rule above decides. Without the two columns, no
+# round is compared.
 0|-|0|1|-|apply
 0|-|0|2|-|refuse
 0|-|0|1|01aa|refuse
@@ -17,3 +22,14 @@
 7|walked|1|8|walked|refuse
 7|walked|1|7|walked|skip
 7|walked|1|2|-|skip
+# rounds (#686): a page of an older round applies nothing, a page that would
+# be skipped or applied included; the same round, a newer one, or none, as
+# above
+7|walked|0|8|walked|refuse|2|1
+7|walked|0|7|walked|refuse|2|1
+3|0100000000000000106b31|0|4|0100000000000000106b31|refuse|3|2
+7|walked|0|8|walked|apply|2|2
+7|walked|0|8|walked|apply|2|3
+7|walked|0|7|walked|skip|2|3
+7|walked|0|8|walked|apply|2|-
+0|-|0|1|-|apply|1|1

@@ -325,6 +325,14 @@ export type PageDecision = 'apply' | 'skip' | 'refuse';
 export function pageDecision(have: bigint, cursor: Uint8Array, open: boolean, seq: bigint, after: Uint8Array): PageDecision {
     return seq <= have ? 'skip' : !open && seq === have + 1n && eq(after, cursor) ? 'apply' : 'refuse';
 }
+/** Whether a target that keeps round `kept` refuses a page or an `open` of
+ * round `round` (#686): a round older than one it already took is from a
+ * source put back by a restore, and nothing of it is applied, whatever its
+ * sequence. A page with no round (from a source before 0.17) is not
+ * compared. */
+export function olderRound(kept: bigint, round: bigint | undefined): boolean {
+    return round !== undefined && round < kept;
+}
 export const num = (r: Reader): bigint => r.u64() ?? invalid();
 export const bytes = (r: Reader): Uint8Array => r.bytes() ?? invalid();
 export function text(r: Reader): string { try {
@@ -383,6 +391,9 @@ export interface Page {
     seal: Uint8Array;
     rows: Row[];
     absent: Uint8Array[];
+    /** The source's round when it sent the page, after the fields of 0.16
+     * (undefined: a source before 0.17 sent none). */
+    round?: bigint;
 }
 export function encodePage(p: Page): Uint8Array {
     const w = putHi(new Writer().u64(p.op).u64(p.lo), p.hi).u64(p.seq).bytes(p.id).bytes(p.after).bytes(p.end).u64(p.last).bytes(p.seal).u64(p.rows.length);
@@ -391,6 +402,8 @@ export function encodePage(p: Page): Uint8Array {
     w.u64(p.absent.length);
     for (const k of p.absent)
         w.bytes(k);
+    if (p.round !== undefined)
+        w.u64(p.round);
     return w.finish();
 }
 export function decodePage(body: Uint8Array): Page {
@@ -407,8 +420,16 @@ export function decodePage(body: Uint8Array): Page {
     const absent: Uint8Array[] = [];
     for (let i = 0n; i < m; i++)
         absent.push(bytes(r));
+    // A trailing field: a body that ends here is a 0.16 source's (fewer than
+    // its 8 bytes left are trailing bytes too).
+    const round = r.u64();
+    if (round !== undefined && (round === 0n || (last > 0n && last !== round)))
+        invalid();
     end(r);
-    return { op, lo, hi, seq, id, after, end: e, last, seal, rows, absent };
+    const page: Page = { op, lo, hi, seq, id, after, end: e, last, seal, rows, absent };
+    if (round !== undefined)
+        page.round = round;
+    return page;
 }
 export interface Progress {
     decision: PageDecision;
@@ -416,13 +437,24 @@ export interface Progress {
     cursor: Uint8Array;
     lastId: Uint8Array;
     sealed: bigint;
+    /** The highest round the target took a page of, after the fields of
+     * 0.16 (undefined: a target before 0.17, or a source that sent none). */
+    round?: bigint;
 }
-export function encodeProgress(p: Progress): Uint8Array { return new Writer().u64(p.decision === 'apply' ? 0 : p.decision === 'skip' ? 1 : 2).u64(p.have).bytes(p.cursor).bytes(p.lastId).u64(p.sealed).finish(); }
+export function encodeProgress(p: Progress): Uint8Array {
+    const w = new Writer().u64(p.decision === 'apply' ? 0 : p.decision === 'skip' ? 1 : 2).u64(p.have).bytes(p.cursor).bytes(p.lastId).u64(p.sealed);
+    if (p.round !== undefined)
+        w.u64(p.round);
+    return w.finish();
+}
 export function decodeProgress(body: Uint8Array): Progress {
     const r = new Reader(body), d = num(r);
     if (d > 2n)
         invalid();
     const p: Progress = { decision: d === 0n ? 'apply' : d === 1n ? 'skip' : 'refuse', have: num(r), cursor: bytes(r), lastId: bytes(r), sealed: num(r) };
+    const round = r.u64();
+    if (round !== undefined)
+        p.round = round;
     end(r);
     return p;
 }
