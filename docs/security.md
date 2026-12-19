@@ -177,7 +177,7 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   guess), with the pool's own password after a rotation. It can name
   the database user and client host and quote row values.
 - A Redis or Valkey server's error text gets the same treatment: the
-  guest keeps only its first word, when it is 1 to 32 letters `A-Z`
+  guest keeps only its first word, when it is 1 to 16 letters `A-Z`
   (`WRONGTYPE`, `NOSCRIPT`; else `ERR`), then a text of the node's own,
   in a `server` error, a pipeline's or a block's result, an error inside
   an array and a refused block alike. The text goes to the node's log

@@ -1589,7 +1589,7 @@ or while queueing. A compromised server could write the binding's
 credentials there.
 
 **What the guest gets.** The error's first word, up to its first space,
-when it is 1 to 32 letters `A-Z` (`ERR`, `WRONGTYPE`, `NOSCRIPT`,
+when it is 1 to 16 letters `A-Z` (`ERR`, `WRONGTYPE`, `NOSCRIPT`,
 `BUSYGROUP`, a module's own), else `ERR`; then a space and the node's
 text: a name from a fixed table for the common words, and `the server's
 text is in the node's log`
@@ -1628,7 +1628,8 @@ WIT's own strings, so a new path that hands on a server's error must
 cut it too.
 
 **What it does not cover.** The kept word is the server's choice: it
-can carry 32 letters, and a password made only of capital letters
+can carry 16 letters (the longest standard words are about 12:
+`NOMASTERLINK`), and a password made only of 16 or fewer capital letters
 could be written as the word. The node does not compare the word with
 the password: a guest can make the server answer an error whose word it
 chooses (a script's `error_reply`), so a comparison would let it test

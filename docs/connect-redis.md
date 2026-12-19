@@ -116,13 +116,16 @@ The guest gets the error's first word, the part code matches on, then a
 text of the node's own:
 `WRONGTYPE wrong kind of value for the command; the server's text is in
 the node's log`, or `NOSCRIPT no script with that digest; ...`. The word
-is kept when it is 1 to 32 letters `A-Z` up to the first space (`ERR`,
+is kept when it is 1 to 16 letters `A-Z` up to the first space (`ERR`,
 `WRONGTYPE`, `NOSCRIPT`, `BUSYGROUP`, a module's own); anything else
 becomes `ERR`. Match on the first word (`starts_with("WRONGTYPE ")`, or
 the text up to its first space), never on the rest. A script's own
 `redis.error_reply("MYAPP_LIMIT ...")` is cut the same way (`_` is not a
 letter, so it reads `ERR`): name a script's errors with letters only,
-or return a value instead of an error.
+or return a value instead of an error. The kept word is still the
+server's: an all-capital password of 16 letters or fewer, reflected as
+the first word, would come back to the guest, so do not give a binding a
+password that is one all-capital word.
 
 The server's text goes to the node's log at `info`, one line per error
 handed on, with the app, the binding and the word, escaped as guest

@@ -110,7 +110,7 @@ from: they ship in the next release, not in 0.16.1.
   answers that with anything but one number or an error.
 - **A Redis server's error text no longer reaches the guest** (#808, ADR
   0032, amendment of 2026-12-19). As for SQL: a Redis or Valkey error
-  keeps its first word when it is 1 to 32 letters `A-Z` (`WRONGTYPE`,
+  keeps its first word when it is 1 to 16 letters `A-Z` (`WRONGTYPE`,
   `NOSCRIPT`, `BUSYGROUP`; else `ERR`), then the node's text, such as
   `WRONGTYPE wrong kind of value for the command; the server's text is
   in the node's log`. That holds for `command`'s `server` error, a
@@ -129,7 +129,10 @@ from: they ship in the next release, not in 0.16.1.
   TypeScript SDKs change with it.
 
   **For operators.** The node's log now holds Redis error texts at
-  `info`, which can quote keys and values.
+  `info`, which can quote keys and values. The kept word is the
+  server's: an all-capital password of 16 letters or fewer, reflected as
+  the first word, could still reach the guest, so a binding's password
+  should not be one all-capital word.
 - **A process with several apps reads each node's heartbeat once a round,
   not once per app** (ADR 0020, amendment of 2026-12-18; ADR 0038). One
   task of the process reads every node for all its runtimes, and each

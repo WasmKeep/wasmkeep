@@ -280,9 +280,10 @@ impl ServerError<wit_mysql::SqlError> {
 }
 
 /// The longest first word of a Redis error the guest keeps, in bytes: the
-/// longest Redis and Valkey answer (`NOREPLICAS`, `CLUSTERDOWN`) are far
-/// shorter, and a word is a channel of its own.
-pub(crate) const MAX_WORD: usize = 32;
+/// longest Redis and Valkey words are about 12 letters (`NOMASTERLINK`,
+/// `CLUSTERDOWN`), and a word is a channel of its own. An all-capital
+/// password of at most this many letters can still come back as the word.
+pub(crate) const MAX_WORD: usize = 16;
 /// The word given when the server's is not 1 to [`MAX_WORD`] letters
 /// `A-Z`: Redis's general error.
 const REDIS_UNKNOWN: &str = "ERR";
@@ -631,7 +632,7 @@ mod tests {
         assert_eq!(g, "ERR the server's text is in the node's log");
         // A word alone.
         assert_eq!(ServerError::redis("NOSCRIPT".into()).word(), "NOSCRIPT");
-        // Anything but 1 to 32 letters A-Z up to the first space: `ERR`.
+        // Anything but 1 to 16 letters A-Z up to the first space: `ERR`.
         let long = "A".repeat(MAX_WORD + 1);
         for bad in [
             "",
@@ -654,10 +655,21 @@ mod tests {
                 "{bad:?}"
             );
         }
+        assert_eq!(MAX_WORD, 16);
         assert_eq!(
             ServerError::redis("A".repeat(MAX_WORD)).word(),
             "A".repeat(MAX_WORD)
         );
+        // The longest standard words are kept; an all-capital password of
+        // 17 to 32 letters reflected as the word is not.
+        for word in ["NOMASTERLINK", "CLUSTERDOWN", "NOREPLICAS"] {
+            assert_eq!(ServerError::redis(format!("{word} x")).word(), word);
+        }
+        for password in ["CORRECTHORSEBATTERY", &"P".repeat(17), &"P".repeat(32)] {
+            let e = ServerError::redis(format!("{password} reflected"));
+            assert_eq!(e.word(), REDIS_UNKNOWN, "{password}");
+            assert!(!e.into_guest().contains(password));
+        }
         // The server's text is bounded for the log, as a SQL server's.
         let e = ServerError::redis(format!("ERR {}", "x".repeat(2 * MAX_SERVER_TEXT)));
         assert_eq!(e.server_text().len(), MAX_SERVER_TEXT);

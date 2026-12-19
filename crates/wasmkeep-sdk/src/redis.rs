@@ -261,7 +261,7 @@ impl Default for Options {
 pub enum Error {
     /// The server answered an error to [`command`]: `WRONGTYPE ...`. The
     /// command did not run. The text is the server's first word (when it
-    /// is 1 to 32 letters `A-Z`, else `ERR`) and the node's own text
+    /// is 1 to 16 letters `A-Z`, else `ERR`) and the node's own text
     /// (`WRONGTYPE wrong kind of value for the command; the server's text
     /// is in the node's log`): match on the first word, never on the
     /// rest. The same holds for a [`pipeline`]'s or an [`atomic`]'s
