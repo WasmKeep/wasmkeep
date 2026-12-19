@@ -862,7 +862,10 @@ async fn caps_stop_the_answer_and_the_next_call_gets_a_clean_connection() {
     let list = key("list");
     let mut push = vec!["RPUSH".to_owned(), list.clone()];
     push.extend((0..20).map(|i| i.to_string()));
-    post(&node, "a", "command", &push.join("\n")).await;
+    assert_eq!(
+        post(&node, "a", "command", &push.join("\n")).await,
+        "Integer(20)"
+    );
     let e = post(&node, "a", "command", &format!("LRANGE\n{list}\n0\n-1")).await;
     assert_eq!(e, "error: TooLarge");
     let big = key("big");
