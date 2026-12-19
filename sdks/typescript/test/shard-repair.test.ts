@@ -70,8 +70,8 @@ function doubled(w: World): Set<bigint> {
  * keeps another: a cancelled change's target drops the copy it had not
  * opened, and a committed source cleans what its target now serves, both
  * older than the key's served value when a client wrote it since. */
-function repairHeld(w: World, strict: boolean): [ReturnType<typeof report>, string[]] {
-    const before = rows(w), steps: string[] = [], baseline = doubled(w);
+function repairHeld(w: World, strict: boolean, steps: string[] = []): [ReturnType<typeof report>, string[]] {
+    const before = rows(w), baseline = doubled(w);
     const neverMore = (context: string) => {
         const added = [...doubled(w)].filter(p => !baseline.has(p));
         assert.deepEqual(added, [], `served by two (${context})`);
@@ -385,12 +385,15 @@ test('repair: restores of each actor to each earlier step', () => {
                     // before any step, and names it.
                     w.hold = 'm';
                     const gone = report(w).lines.filter(l => l.kind === 'lost' || l.kind === 'stale').map(lineText);
-                    let r: ReturnType<typeof report>, steps: string[];
+                    const atRestore = [...rows(w).keys()].sort(), steps: string[] = [];
+                    let r: ReturnType<typeof report>;
                     try {
-                        [r, steps] = repairHeld(w, false);
+                        [r] = repairHeld(w, false, steps);
                     }
                     catch (e) {
                         if (e instanceof ShardError && e.kind === 'refused' && gone.length > 0 && e.message.startsWith(`${gone[0]}: `)) {
+                            assert.deepEqual(steps, [], `${context}: steps before the refusal`);
+                            assert.deepEqual([...rows(w).keys()].sort(), atRestore, `${context}: rows changed before the refusal`);
                             count(gone[0].split(' ')[0]);
                             continue;
                         }
