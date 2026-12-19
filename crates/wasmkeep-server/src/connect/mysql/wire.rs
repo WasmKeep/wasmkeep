@@ -95,9 +95,6 @@ const MAX_CONTROL: usize = 1 << 20;
 /// The most one row may be, whatever the cap: within one call's answer to
 /// an actor. A packet of 16 MiB or more comes split, and is refused.
 const MAX_ROW: usize = (1 << 24) - 1;
-/// The most of a server's error text read, in bytes: for the node's log
-/// and its own checks, never for the guest (#608).
-const MAX_MESSAGE: usize = 4096;
 /// The most columns a result may have: MySQL's own limit per table.
 pub(in crate::connect) const MAX_COLUMNS: usize = 4096;
 
@@ -413,10 +410,10 @@ fn sql_error(body: &[u8]) -> Result<SqlError, ReadError> {
         r.take(1)?;
         sqlstate = String::from_utf8_lossy(r.take(5)?).into_owned();
     }
-    // Bounded, whatever the packet held, and whichever command it
-    // answered.
-    let rest = r.rest();
-    let message = String::from_utf8_lossy(&rest[..rest.len().min(MAX_MESSAGE)]).into_owned();
+    // Whole, as its packet (within its own bound) held it: the password
+    // is replaced in it before it is cut for the log
+    // (`SqlError::redact`), never after.
+    let message = String::from_utf8_lossy(r.rest()).into_owned();
     Ok(SqlError::mysql(code, &sqlstate, message))
 }
 
@@ -2021,6 +2018,27 @@ mod tests {
         let g = e.into_guest();
         assert_eq!(g.sqlstate, "HY000", "a SQLSTATE of the server's text");
         assert!(!g.message.contains("read-only option"));
+    }
+
+    /// The message is read whole from its packet, so the password is
+    /// replaced before the text is cut for the log: one across the cut is
+    /// never left in part.
+    #[test]
+    fn a_password_across_the_cut_is_replaced_whole() {
+        let bound = 4096;
+        for keep in 1..PASSWORD.len() {
+            let mut body = 1366u16.to_le_bytes().to_vec();
+            body.extend_from_slice(b"#HY000");
+            body.extend_from_slice(
+                format!("{}{PASSWORD} tail", "x".repeat(bound - keep)).as_bytes(),
+            );
+            let mut e = sql_error(&body).unwrap();
+            e.redact(PASSWORD);
+            let t = e.server_text();
+            assert_eq!(t.len(), bound, "{keep}");
+            let masked = format!("{}<password> tail", "x".repeat(bound - keep));
+            assert_eq!(t, &masked[..bound], "{keep}: {}", &t[t.len() - 20..]);
+        }
     }
 
     #[test]

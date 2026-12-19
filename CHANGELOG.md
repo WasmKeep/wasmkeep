@@ -12,8 +12,9 @@ The text under a version's heading is its GitHub release text
 ### Added
 
 - **`wasmkeep_connect_rollback_seconds{binding}`** (#631): how long each
-  rollback of a PostgreSQL transaction across calls took, until its
-  connection was given back or closed.
+  rollback the node runs of a PostgreSQL transaction across calls took,
+  from its `ROLLBACK` until the connection was given back or closed; a
+  connection closed under its transaction is not observed.
 - **The scaling patterns' callers in C and Zig.** The C SDK
   (`wasmkeep_patterns.h`, `wasmkeep_patterns.c`) has `wk_directory`,
   `wk_aggregate`, the mapped key-value client `wk_kv_map` and
@@ -83,7 +84,8 @@ The text under a version's heading is its GitHub release text
   `info`, one line per error, with the app, the binding and the codes,
   escaped, cut at 4,096 bytes once escaped, with the binding's password
   replaced if it is 8 bytes or more (a shorter one would be confirmed by
-  the marker); a guest chooses much of that text, so these lines have their
+  the marker), each whole occurrence, before the text is cut (a start of
+  it at the cut is left as written); a guest chooses much of that text, so these lines have their
   own rate (50 a second per app, 1,000 per process), and those past it
   are dropped and counted in a warning.
 

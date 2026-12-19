@@ -174,7 +174,10 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   text is escaped as guest output is and cut at 4,096 bytes once escaped,
   and the binding's password, quoted verbatim, is replaced if it is 8
   bytes or more (a shorter one is not: the marker would confirm a
-  guess), with the pool's own password after a rotation. It can name
+  guess), with the pool's own password after a rotation. Each whole
+  occurrence is replaced before the text is cut, so one across the cut
+  is replaced whole, and a start of the password at the cut is left as
+  written: replacing it would confirm a guessed start. It can name
   the database user and client host and quote row values.
 - A Redis or Valkey server's error text gets the same treatment: the
   guest keeps only its first word, when it is 1 to 16 letters `A-Z`
