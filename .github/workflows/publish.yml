@@ -72,24 +72,26 @@ jobs:
       # release.yml builds a release only from an annotated tag whose
       # signature GitHub verifies; a release made by hand on another tag
       # does not publish either.
-      - name: the tag is signed
+      - name: both release tags are signed
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '.object | "\(.type) \(.sha)"')
-          read -r type object <<<"$ref"
-          [ "$type" = tag ] || {
-            echo "::error::$TAG is a lightweight tag: tag the release with git tag -s"; exit 1; }
-          tag=$(gh api "repos/$GH_REPO/git/tags/$object" \
-            --jq '"\(.verification.verified) \(.verification.reason) \(.object.type) \(.object.sha)"')
-          read -r verified reason kind target <<<"$tag"
-          [ "$kind $target" = "commit $SHA" ] || {
-            echo "::error::$TAG points at $kind $target, not at commit $SHA"; exit 1; }
-          [ "$verified" = true ] || {
-            echo "::error::$TAG has no signature GitHub verifies ($reason)"; exit 1; }
-          echo "$TAG: signed tag, verified ($reason)"
+          for name in "$TAG" "sdks/go/$TAG"; do
+            ref=$(gh api "repos/$GH_REPO/git/ref/tags/$name" --jq '.object | "\(.type) \(.sha)"')
+            read -r type object <<<"$ref"
+            [ "$type" = tag ] || {
+              echo "::error::$name is a lightweight tag: tag the release with git tag -s"; exit 1; }
+            tag=$(gh api "repos/$GH_REPO/git/tags/$object" \
+              --jq '"\(.tag) \(.verification.verified) \(.verification.reason) \(.object.type) \(.object.sha)"')
+            read -r signed_name verified reason kind target <<<"$tag"
+            [ "$kind $target" = "commit $SHA" ] || {
+              echo "::error::$name points at $kind $target, not at commit $SHA"; exit 1; }
+            [ "$signed_name" = "$name" ] && [ "$verified" = true ] || {
+              echo "::error::$name has no signature GitHub verifies ($reason)"; exit 1; }
+            echo "$name: signed tag, verified ($reason)"
+          done
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The tagged commit and its parent: scripts/ci-gate.sh compares them.
@@ -107,6 +109,14 @@ jobs:
             echo "::error::tag $TAG is not v$version, the workspace version"; exit 1; }
           python3 -I scripts/check-versions.py
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+      - name: verify the release manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir=$(mktemp -d)
+          gh release download "$TAG" --pattern SHA256SUMS --pattern SHA256SUMS.sigstore.json --dir "$dir"
+          bash scripts/verify-sums.sh "$TAG" "$dir"
       - name: the Rust SDK is marked publishable
         run: |
           cargo metadata --no-deps --format-version 1 | python3 -c '
@@ -356,26 +366,18 @@ jobs:
           npm publish "./dist/wasmkeep-sdk-$VERSION.tgz" --tag "$NPM_TAG"
 
   # The Go module has no registry: its version is a tag of this repository,
-  # sdks/go/vX.Y.Z, pushed signed with the release's tag. This checks it is
-  # on the release's commit and asks the module proxy for it, so pkg.go.dev
+  # sdks/go/vX.Y.Z, pushed signed with the release's tag. The gate checks both.
+  # This asks the module proxy for it, so pkg.go.dev
   # shows it at once.
   go:
-    name: Go module (its tag, and the proxy)
+    name: Go module (the proxy)
     needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       VERSION: ${{ needs.gate.outputs.version }}
-      SHA: ${{ needs.gate.outputs.sha }}
-      REPO_URL: ${{ github.server_url }}/${{ github.repository }}
     steps:
       - run: |
-          tag="sdks/go/v$VERSION"
-          # The commit the tag points at: the peeled line of a signed tag.
-          at=$(git ls-remote --tags "$REPO_URL" "refs/tags/$tag" "refs/tags/$tag^{}" | sort -k2 | tail -1 | cut -f1)
-          [ -n "$at" ] || {
-            echo "::error::no tag $tag: push it, signed, on the release's commit (docs/releasing.md), then run this workflow again"; exit 1; }
-          [ "$at" = "$SHA" ] || { echo "::error::$tag is on $at, the release is $SHA"; exit 1; }
           url="https://proxy.golang.org/github.com/wasmkeep/wasmkeep/sdks/go/@v/v$VERSION.info"
           code=$(curl -s -o /dev/null -w '%{http_code}' "$url")
           [ "$code" = 200 ] && echo "the proxy has sdks/go v$VERSION" \
