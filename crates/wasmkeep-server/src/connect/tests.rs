@@ -2142,11 +2142,15 @@ fn a_request_under_the_caps_lifts_under_the_call_bound() {
 /// `SO_REUSEADDR`, so even a binder that sets it is refused, and it becomes
 /// the listener itself. macOS does not refuse a connect to such a socket:
 /// it leaves it unanswered, so every call to the port waited out its
-/// deadline. Elsewhere the port is held by a socket bound to it and
-/// connected to a listener of its own. No connect from another socket
-/// matches that one, so those connects are refused, and the port stays in
-/// use for a binder without `SO_REUSEADDR` and for the choice of a free
-/// port.
+/// deadline. There (and on any system but Linux; CI runs Linux and macOS)
+/// the port is held by a socket bound to it and connected to a listener of
+/// its own. No connect from another socket matches that one, so those
+/// connects are refused. The port stays in use for a binder without
+/// `SO_REUSEADDR` and, on macOS, for the choice of a free port, which is
+/// how other tests bind; a binder that sets `SO_REUSEADDR` and names this
+/// very port (`std`'s and tokio's listeners do) may bind beside it, as
+/// [`Held::listen`] does. FreeBSD's choice of a free port would not keep
+/// it out.
 async fn closed_port() -> Held {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
@@ -2200,9 +2204,9 @@ impl Held {
 
 /// The port [`closed_port`] holds refuses connects at once (a connect
 /// left unanswered would wait out every caller's deadline instead), cannot
-/// be taken by another binder while held (on Linux, not even by one that
-/// sets `SO_REUSEADDR`), and becomes a listener that accepts on the same
-/// port.
+/// be taken by a binder without `SO_REUSEADDR` while held (on Linux, not
+/// even by one that sets it, as `std`'s and tokio's listeners do), and
+/// becomes a listener that accepts on the same port.
 #[tokio::test]
 async fn a_held_port_refuses_connects_and_nobody_else_can_take_it() {
     let held = closed_port().await;
@@ -2214,9 +2218,13 @@ async fn a_held_port_refuses_connects_and_nobody_else_can_take_it() {
         refused.unwrap_err().kind(),
         std::io::ErrorKind::ConnectionRefused
     );
-    assert!(std::net::TcpListener::bind(at).is_err());
+    // tokio's socket sets no `SO_REUSEADDR` of its own.
+    assert!(tokio::net::TcpSocket::new_v4().unwrap().bind(at).is_err());
     #[cfg(target_os = "linux")]
-    assert!(TcpListener::bind(at).await.is_err());
+    {
+        assert!(std::net::TcpListener::bind(at).is_err());
+        assert!(TcpListener::bind(at).await.is_err());
+    }
     let listener = held.listen();
     assert_eq!(listener.local_addr().unwrap(), at);
     let (connected, accepted) = tokio::join!(tokio::net::TcpStream::connect(at), listener.accept());
