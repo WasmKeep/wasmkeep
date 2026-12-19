@@ -903,10 +903,12 @@ jobs:
           for ex in examples/moonbit-*/; do "$ex/build.sh"; done
           for ex in examples/csharp-*/; do "$ex/build.sh"; done
       # C and C++ link as components (wasi-sdk's wasm32-wasip2 target): no
-      # component of examples/c-* may carry the WASI 0.1 adapter.
+      # C component (examples/c-*, the C fetch guest) may carry the WASI 0.1
+      # adapter.
       - name: C components carry no WASI 0.1 adapter
         run: |
-          for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm; do
+          for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm \
+            examples/c-sharded-kv/sharded_kv.wasm crates/wasmkeep-server/tests/guests/c-fetch/c_fetch.wasm; do
             wasm-tools validate "$wasm"
             hits=$(wasm-tools print "$wasm" | grep -c 'wasi_snapshot_preview1' || true)
             if [ "$hits" != 0 ]; then

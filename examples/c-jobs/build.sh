@@ -20,5 +20,5 @@ mkdir -p gen
 wit-bindgen c "$WIT" --world actor --out-dir gen >/dev/null
 SDK=../../sdks/c
 "$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug -Wall -Wextra -Igen -I"$SDK" \
-  jobs.c "$SDK/wasmkeep.c" "$SDK/wasmkeep_kv.c" "$SDK/wasmkeep_wire.c" "$SDK/wasmkeep_workflow.c" gen/actor.c gen/actor_component_type.o -o jobs.wasm
+  jobs.c "$SDK/wasmkeep.c" "$SDK/wasmkeep_kv.c" "$SDK/wasmkeep_wire.c" "$SDK/wasmkeep_workflow.c" "$SDK/wasmkeep_patterns.c" gen/actor.c gen/actor_component_type.o -o jobs.wasm
 echo "wrote $(pwd)/jobs.wasm ($(wc -c < jobs.wasm) bytes)"
