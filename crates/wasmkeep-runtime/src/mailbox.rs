@@ -1302,7 +1302,6 @@ async fn run_actor<S: Send + 'static>(
     let task_residency = &registration.residency;
     let mut state: Option<S> = None;
     let mut closed = inner.closed.subscribe();
-    let mut raced_drop = false;
     'events: loop {
         let next = tokio::select! {
             // Queued events first: closing finishes them.
@@ -1426,7 +1425,7 @@ async fn run_actor<S: Send + 'static>(
                 // mark an eviction set during the step is kept. A panic in
                 // the drop is contained, so the actor still leaves the
                 // registry (or serves what was queued) as below.
-                let leaving = (rx.is_empty() && state.is_some()).then(|| {
+                if rx.is_empty() && state.is_some() {
                     // A hibernation asked is done once the state goes (not
                     // when its step starts: a cancelled step keeps it).
                     own.activity
@@ -1435,17 +1434,15 @@ async fn run_actor<S: Send + 'static>(
                     // Serialize this departure with the floor check,
                     // but never hold the registry while dropping state.
                     let actors = lock(inner);
-                    let was = own
-                        .activity
+                    own.activity
                         .evicting
-                        .swap(true, std::sync::atomic::Ordering::SeqCst);
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     drop(actors);
                     let mut gone = state.take();
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         drop(gone.take());
                     }));
-                    was
-                });
+                }
                 // Deregister under the lock that `enqueue` sends under, and
                 // only if nothing was queued meanwhile; otherwise keep going.
                 let mut actors = lock(inner);
@@ -1455,18 +1452,17 @@ async fn run_actor<S: Send + 'static>(
                     drop(running);
                     return;
                 }
-                // A job raced the hibernation before we acquired the
-                // registry lock (on the state, or on none if it was already
-                // dropped). Preserve an eviction through the first job
-                // rebuilding a state whose teardown actually ran.
-                if evicted {
+                // The queued job wins the biased receive. Leave the mark
+                // for job start to withdraw after publishing busy, so a
+                // woken waiter cannot select this actor again. Only an
+                // unfulfilled explicit hibernation needs another wake.
+                if evicted
+                    && own
+                        .activity
+                        .hibernate
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
                     own.activity.evict.notify_one();
-                }
-                if let Some(was) = leaving {
-                    raced_drop = was;
-                    own.activity
-                        .evicting
-                        .store(was, std::sync::atomic::Ordering::SeqCst);
                 }
                 continue 'events;
             }
@@ -1475,15 +1471,13 @@ async fn run_actor<S: Send + 'static>(
         own.activity
             .last
             .store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
-        if !raced_drop
-            && own
-                .activity
-                .evicting
-                .load(std::sync::atomic::Ordering::SeqCst)
+        if own
+            .activity
+            .evicting
+            .load(std::sync::atomic::Ordering::SeqCst)
         {
             withdraw_eviction(inner, &own.activity);
         }
-        raced_drop = false;
 
         // Factory invocation, polling and timing observers are host code too.
         // Contain their panics without losing events already in the queue.
@@ -1686,9 +1680,16 @@ mod admission_tests {
         // Submission enqueues synchronously. Without yielding on this
         // thread the first eviction cannot finish before the second try.
         let wait = Duration::from_secs(1);
-        let _first = b.submit_wait(&addr("x"), wait, touch);
+        use crate::pool::Member;
+        // Pause one caller after the advisory scan. Another caller
+        // reserves a departure before the first can take the lock again.
+        assert!(a.inner.oldest_idle(1).is_some());
+        let _other = b.submit_wait(&addr("x"), wait, touch);
         assert_eq!(a.leaving(), 1);
-        let _second = b.submit_wait(&addr("y"), wait, touch);
+        assert!(
+            !a.inner.evict_oldest(1),
+            "stale selection crossed the floor"
+        );
         assert_eq!(a.leaving(), 1, "A must keep its floor");
     }
 
