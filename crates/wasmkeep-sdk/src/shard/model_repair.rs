@@ -129,7 +129,12 @@ pub(super) fn restored_with(
     last: &Frame,
     back: &[(&str, &Frame)],
 ) -> World {
-    let w = World::new(config, seed);
+    // A random stream of its own, derived from the history's seed: the
+    // restored world does not replay the history's draws.
+    let w = World::new(
+        config,
+        seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x7265_7374,
+    );
     // A restore comes later than anything it puts back.
     w.now.set(last.now + 60_000);
     for (name, copy) in &last.buckets {
@@ -274,6 +279,14 @@ fn try_repair_held(w: &World, _c: &Clients) -> Result<(Report, Vec<String>), (Er
         io.steps
             .push(format!("held move alarms unpaced: {}", io.moved_pages));
     }
+    no_write_lost(w, &before, &format!("by the repair after {:?}", io.steps));
+    Ok((report, io.steps))
+}
+/// The row rule both sweeps share: a row held in `before` and gone now may
+/// go only if a `serving` range holds its key at a strictly higher version
+/// (no client here deletes a key). A deleted row newer than what is served
+/// is a write lost (#830, #835).
+fn no_write_lost(w: &World, before: &BTreeSet<(Vec<u8>, Vec<u8>, u64)>, context: &str) {
     let (after, served) = (w.rows(), w.served());
     let gone: Vec<_> = before
         .difference(&after)
@@ -281,17 +294,19 @@ fn try_repair_held(w: &World, _c: &Clients) -> Result<(Report, Vec<String>), (Er
         .collect();
     assert!(
         gone.is_empty(),
-        "rows deleted by the repair after {:?}, none served after at a higher version: a write lost (#830): {gone:?}",
-        io.steps
+        "rows deleted {context}, none served after at a higher version: a write lost: {gone:?}"
     );
-    Ok((report, io.steps))
 }
 /// The hold lifted: the map settles, and every key is served by the one
 /// shard the map names; nothing is left moving.
 fn lifted(w: &World, c: &Clients, context: &str) {
+    let before = w.rows();
     w.set_hold(None);
     w.settle(c, 20_000);
     assert!(w.quiescent(), "not quiescent ({context})");
+    // What the protocol does once the hold is lifted loses no write either
+    // (#835: its guard once emptied a target ahead of its source).
+    no_write_lost(w, &before, &format!("after the lift ({context})"));
     let map = w.map();
     let mut serving = Vec::new();
     for n in 0..SHARDS {
@@ -360,6 +375,99 @@ fn frames_with(seed: u64, merge: bool, lost: u32) -> (Vec<Frame>, Clients) {
     r.w.faults(false);
     (out, r.c)
 }
+/// A durable put of `value` at `key` through the current map, recorded as
+/// the clients' known value; retried after an event while the shard
+/// refuses it (a range held until the bucket has it).
+fn put_known(r: &mut Run, key: &[u8], value: &[u8]) {
+    for _ in 0..50 {
+        let target =
+            r.w.map()
+                .lookup(directory::point(key))
+                .unwrap()
+                .target
+                .clone();
+        let put = KeyOp::Put {
+            value: value.to_vec(),
+            options: PutOptions {
+                durable: true,
+                ..PutOptions::default()
+            },
+        };
+        if let Ok((200, body)) = r.w.client(&target, key, put) {
+            let v = Reader::new(&body).u64().unwrap();
+            let known = r.c.known.get_mut(key).unwrap();
+            known.prune(&r.w);
+            known.durable(Some(value.to_vec()), Some(v));
+            return;
+        }
+        let _ = r.go(1, 0);
+    }
+    panic!("{key:?}: a durable put was never acknowledged");
+}
+/// The keys of the upper half, which a split moves.
+fn upper_keys(r: &Run) -> Vec<Vec<u8>> {
+    r.c.keys
+        .iter()
+        .filter(|k| directory::point(k) >= HALF)
+        .cloned()
+        .collect()
+}
+/// A split's frames with one reopening (#835): its first last page lost and
+/// the clock past the close budget, so the source reopens into a new round;
+/// then durable writes to keys of the upper half, which only the new
+/// round's pages carry to the target. A source put back to before the
+/// reopening, with its target after those pages, is behind a target that
+/// holds acknowledged writes it does not.
+fn frames_reopened(seed: u64) -> (Vec<Frame>, Clients) {
+    let mut r = Run::new(seed, small());
+    r.w.faults(true);
+    r.w.f.borrow_mut().script = Some(Box::new({
+        let mut n = 0;
+        move |_, _, op, body| {
+            if op == "page" && n < 1 && Page::decode(body).is_ok_and(|p| p.last > 0) {
+                n += 1;
+                return Fate::LostBefore;
+            }
+            Fate::Deliver
+        }
+    }));
+    let mut out = vec![r.w.frame()];
+    let s = split_half(&mut r);
+    out.push(r.w.frame());
+    let (mut past_budget, mut wrote) = (false, false);
+    for _ in 0..5_000 {
+        let row = r.w.change_row(&s);
+        if !past_budget && row.as_ref().is_some_and(|c| c.step == Step::Closed) {
+            let budget = r.w.config.close_budget_ms;
+            r.w.now.set(r.w.now.get() + budget + 1_000);
+            past_budget = true;
+        }
+        if past_budget
+            && !wrote
+            && row
+                .as_ref()
+                .is_some_and(|c| c.round >= 2 && c.step == Step::Copying)
+        {
+            for (j, k) in upper_keys(&r).iter().take(4).enumerate() {
+                put_known(&mut r, k, format!("r{seed}w{j}").as_bytes());
+            }
+            wrote = true;
+            out.push(r.w.frame());
+        }
+        let done = r.go(1, 1);
+        out.push(r.w.frame());
+        if done && r.w.quiescent() {
+            break;
+        }
+    }
+    assert!(
+        wrote,
+        "seed {seed}: the source never reopened into a new round"
+    );
+    assert!(r.w.quiescent());
+    r.w.faults(false);
+    (out, r.c)
+}
 
 /// Section 9: both shards `serving` (the source put back before its fence,
 /// the target after its activation). `check` names the range; `repair`
@@ -418,6 +526,145 @@ fn a_sealed_incoming_range_the_map_names_is_opened() {
     assert!(report.clean(), "{:?} after {steps:?}", report.lines);
     assert!(steps.iter().any(|s| s.starts_with("open 1 ")), "{steps:?}");
     lifted(&w, &c, "sealed incoming");
+}
+
+/// #835: a fenced source put back behind a target that took a later round
+/// (the source reopened, clients wrote to the range, and the target took
+/// those rows in the new round), the keeper and the map at the end. Taken
+/// on from its commit, the target refused its `open` as not sealed and the
+/// guard emptied the copy, acknowledged writes with it. It is cancelled
+/// instead, the copy set aside first: no write is lost, and the range is
+/// served by none (neither copy is complete).
+#[test]
+fn a_source_behind_a_target_of_a_later_round_is_cancelled_not_committed() {
+    let config = Config {
+        page_rows: 1,
+        ..small()
+    };
+    let mut r = Run::new(77, config);
+    r.w.faults(true);
+    r.w.f.borrow_mut().script = Some(Box::new({
+        let mut n = 0;
+        move |_, _, op, body| {
+            if op == "page" && n < 1 && Page::decode(body).is_ok_and(|p| p.last > 0) {
+                n += 1;
+                return Fate::LostBefore;
+            }
+            Fate::Deliver
+        }
+    }));
+    let s = split_half(&mut r);
+    let step = |r: &Run| r.w.change_row(&s).map(|c| (c.step, c.round));
+    for _ in 0..200 {
+        if step(&r).is_some_and(|(st, _)| st == Step::Closed) {
+            break;
+        }
+        let _ = r.go(1, 0);
+    }
+    assert_eq!(step(&r).map(|x| x.0), Some(Step::Closed));
+    let closed = r.w.frame();
+    r.w.now.set(r.w.now.get() + config.close_budget_ms + 1_000);
+    for _ in 0..50 {
+        if step(&r).is_some_and(|(_, round)| round == 2) {
+            break;
+        }
+        let _ = r.go(1, 0);
+    }
+    assert_eq!(step(&r), Some((Step::Copying, 2)), "reopened");
+    for k in upper_keys(&r).iter().take(4) {
+        put_known(&mut r, k, b"NEWER");
+    }
+    let newer = |w: &World, n: u64| {
+        let rows = w
+            .ctx(&shard(n), true)
+            .query(
+                "SELECT count(*) FROM wasmkeep_shard_kv WHERE value = ?1",
+                &[Value::Blob(b"NEWER".to_vec())],
+            )
+            .unwrap();
+        node::int(rows[0].first()).unwrap()
+    };
+    let mut ahead = None;
+    for _ in 0..200 {
+        let t = r.w.change_row(&shard(1));
+        if t.is_some_and(|t| t.step == Step::Incoming && t.round == 2 && t.sealed == 0)
+            && newer(&r.w, 1) >= 1
+        {
+            ahead = Some(r.w.frame());
+            break;
+        }
+        let _ = r.go(1, 0);
+    }
+    let ahead = ahead.expect("a frame with the target holding newer rows, round 2, not sealed");
+    r.finish("reopened");
+    let end = r.w.frame();
+    let w = restored_with(
+        config,
+        77,
+        &end,
+        &[(&shard(0), &closed), (&shard(1), &ahead)],
+    );
+    let held = newer(&w, 1);
+    let (report, steps) = repair_held(&w, &r.c);
+    let aside = steps.iter().position(|s| s.starts_with("aside 1 "));
+    let cancel = steps
+        .iter()
+        .position(|s| s.starts_with("adopt 0 ") && s.ends_with(" cancel"));
+    assert!(
+        aside.is_some() && aside < cancel,
+        "the target's copy set aside, then the change cancelled: {steps:?}"
+    );
+    assert!(
+        !steps.iter().any(|s| s.contains(" committed ")),
+        "{steps:?}"
+    );
+    assert_eq!(newer(&w, 1), held, "the target's newer rows are kept");
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|l| matches!(l, Line::Unserved { .. })),
+        "{:?}",
+        report.lines
+    );
+}
+
+/// #835: after #830's directed case both copies are aside, and the map
+/// names the target. `clear_aside` refuses to reopen the target's copy,
+/// which was never opened (version 0) and lacks what was never sent to it,
+/// while the source still holds the range; once the source's range is
+/// gone, the target's copy is the only one and reopening it is allowed.
+#[test]
+fn clear_aside_never_reopens_a_never_opened_copy_while_another_shard_holds_the_range() {
+    use crate::shard::auto::AsideHow;
+    let (f, c) = frames(83, false);
+    let w = restored(83, &f[15], &[(&shard(0), &f[2]), (&shard(1), &f[4])]);
+    let (report, _) = repair_held(&w, &c);
+    let names = Names::new("kv", "m");
+    let lo = report
+        .lines
+        .iter()
+        .find_map(|l| match l {
+            Line::Aside { shard: 1, lo, .. } => Some(*lo),
+            _ => None,
+        })
+        .expect("the target's copy aside");
+    let r = crate::shard::aside_decision(&names, &report, 1, lo, AsideHow::Reopen);
+    assert!(
+        matches!(&r, Err(Error::Refused(m)) if m.contains(&shard(0))),
+        "{r:?}"
+    );
+    // The source's range removed (its rows exported first): the target's
+    // copy is the only one left.
+    w.ctx(&shard(0), true)
+        .exec(
+            "DELETE FROM wasmkeep_shard_ranges WHERE state = 'aside'",
+            &[],
+        )
+        .unwrap();
+    let report = w.report(Some(SHARDS - 1));
+    let r = crate::shard::aside_decision(&names, &report, 1, lo, AsideHow::Reopen);
+    assert!(matches!(r, Ok((_, AsideHow::Reopen))), "{r:?}");
 }
 
 /// #830: the source put back to its copy's first page and the target to
@@ -660,10 +907,12 @@ fn a_key_deleted_during_the_copy_stays_deleted_when_the_target_is_put_back() {
 }
 
 /// Restores of each actor (the source, the target, the keeper and the
-/// directory) to each earlier step of a split and of a merge, the others
-/// left at the end: held, repaired, at most one server at every event, no
-/// write lost (see [`repair_held`]); once clean and lifted, the map and the
-/// shards agree. What no rule can choose is left in the report. A range
+/// directory) to each earlier step of a split, of a merge and of a split
+/// with one reopening, the others left at the end: held, repaired, at most
+/// one server at every event, no write lost (see [`repair_held`]), and
+/// none lost once the hold is lifted either; once clean and lifted, the
+/// map and the shards agree. What no rule can choose is left in the
+/// report. A range
 /// `check` reads as `lost` or `stale` at the restore (#786) is the
 /// operator's: repair refuses it whole, before any step, and names it.
 /// One history of each by default; `WASMKEEP_SHARD_SEEDS` runs more, as
@@ -677,9 +926,16 @@ fn restores_of_each_actor_to_each_earlier_step() {
         .filter(|n| *n > 0)
         .map_or(1, |n| n / 60 + 1);
     let mut outcomes: BTreeMap<String, u64> = BTreeMap::new();
-    for (h, merge) in (0..histories).flat_map(|h| [(h, false), (h, true)]) {
+    // Three kinds of history: a split, a merge, and a split with one
+    // reopening (#835).
+    for (h, kind) in (0..histories).flat_map(|h| [(h, "split"), (h, "merge"), (h, "reopen")]) {
+        let merge = kind == "merge";
         let seed = if merge { 80 } else { 81 } + 2 * h;
-        let (f, c) = frames(seed, merge);
+        let (f, c) = if kind == "reopen" {
+            frames_reopened(seed)
+        } else {
+            frames(seed, merge)
+        };
         let end = f.len() - 1;
         let actors = [
             shard(0),
@@ -703,7 +959,7 @@ fn restores_of_each_actor_to_each_earlier_step() {
         }
         for (last, case) in cases {
             {
-                let context = format!("seed={seed} merge={merge} last={last} {case:?}");
+                let context = format!("seed={seed} {kind} last={last} {case:?}");
                 let back: Vec<(&str, &Frame)> =
                     case.iter().map(|(n, t)| (n.as_str(), &f[*t])).collect();
                 let w = restored(seed, &f[last], &back);

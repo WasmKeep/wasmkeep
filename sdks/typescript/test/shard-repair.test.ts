@@ -18,7 +18,7 @@ import { analyze, decodeShardView, lineText, reportClean, type ShardView } from 
 import { repairRun, encodeStep, encodeRaise, stepShard, stepText, type Checked, type RepairStep } from '../src/shard-repair';
 import { point, lookup } from '../src/directory-state';
 import { Writer, toBytes, hex } from '../src/wire';
-import { WALKED, eq } from '../src/shard-state';
+import { WALKED, eq, decodePage } from '../src/shard-state';
 const names = new Names('kv', 'm'), DRIVER = 'driver/main';
 const split: Ask = { lo: 0n, hi: undefined, kind: { kind: 'split', at: HALF } };
 /** What `Admin.check` reads, through the shards' and the keeper's handlers. */
@@ -111,16 +111,27 @@ function repairHeld(w: World, strict: boolean, steps: string[] = []): [ReturnTyp
     });
     if (last.clean)
         assert.equal(doubled(w).size, 0, 'clean, yet served by two');
-    const after = rows(w), now = served(w);
-    const gone = [...before].filter(([r, { key, version }]) => !after.has(r) && !((now.get(key) ?? -1n) > version)).map(([r]) => r);
-    assert.deepEqual(gone, [], `rows deleted by the repair after ${steps}, none served after at a higher version: a write lost (#830)`);
+    noWriteLost(w, before, `by the repair after ${steps}`);
     return [last, steps];
 }
-/** The hold lifted: the map settles, every serving range is one the map
- * gives its shard, and the serving ranges cover the space once. */
+/** The row rule both sweeps share: a row held in `before` and gone now may
+ * go only if a `serving` range holds its key at a strictly higher version
+ * (no client here deletes a key). A deleted row newer than what is served
+ * is a write lost (#830, #835). */
+function noWriteLost(w: World, before: ReturnType<typeof rows>, context: string): void {
+    const after = rows(w), now = served(w);
+    const gone = [...before].filter(([r, { key, version }]) => !after.has(r) && !((now.get(key) ?? -1n) > version)).map(([r]) => r);
+    assert.deepEqual(gone, [], `rows deleted ${context}, none served after at a higher version: a write lost`);
+}
+/** The hold lifted: the map settles, losing no write (#835: the
+ * protocol's guard once emptied a target ahead of its source), every
+ * serving range is one the map gives its shard, and the serving ranges
+ * cover the space once. */
 function lifted(w: World, context: string): void {
+    const before = rows(w);
     w.hold = undefined;
     for (let i = 0; i < 2000 && w.step(); i++) { /* settle */ }
+    noWriteLost(w, before, `after the lift (${context})`);
     const serving: Bounds[] = [];
     for (const n of [0, 1])
         for (const r of rangesIn(w.env(names.shard(n)))[0])
@@ -254,7 +265,9 @@ const frame = (w: World): Frame => ({ buckets: new Map([...w.actors.keys()].map(
  * of other frames (`directory` for the directory's state): as a restore
  * leaves a map. A restore comes later than anything it puts back. */
 function restored(seed: number, last: Frame, back: [string, Frame][] = []): World {
-    const w = new World(seed);
+    // A random stream of its own, derived from the history's seed: the
+    // restored world does not replay the history's draws.
+    const w = new World(Number(BigInt.asUintN(31, BigInt(seed) * 0x9e3779b1n ^ 0x7265n)));
     w.now = last.now + 60000n;
     for (const [name, copy] of last.buckets)
         w.putBack(name, back.find(([n]) => n === name)?.[1].buckets.get(name) ?? copy);
@@ -301,6 +314,51 @@ function frames(seed: number, merge: boolean, lost = 0): Frame[] {
         for (const n of [0, 1])
             assert.equal(loadChange(w.env(names.shard(n))), undefined, 'the change ran out');
         assert(lost === 0 || opens === lost, `${opens} of ${lost} opens lost`);
+        return out;
+    }
+    finally {
+        w.close();
+    }
+}
+/** The keys of the upper half, which a split moves. */
+const upperKeys = () => Array.from({ length: 16 }, (_, i) => toBytes('k' + i)).filter(k => point(k) >= HALF);
+/** A split's frames with one reopening (#835): its first last page lost and
+ * the clock past the close budget, so the source reopens into a new round;
+ * then writes to keys of the upper half, which only the new round's pages
+ * carry to the target. A source put back to before the reopening, with its
+ * target after those pages, is behind a target that holds acknowledged
+ * writes it does not. */
+function framesReopened(seed: number): Frame[] {
+    const w = new World(seed, 16), rng = new Rng(seed);
+    try {
+        let lost = 0;
+        w.script = (_f, _t, op, b) => op === 'page' && lost < 1 && decodePage(b).last > 0n ? (lost++, 'before') : 'deliver';
+        const out = [frame(w)];
+        const source = w.start(split);
+        out.push(frame(w));
+        let pastBudget = false, wrote = false;
+        for (let i = 0; i < 5000; i++) {
+            for (const [name] of w.actors)
+                wakeIfLost(w.env(name));
+            const c = loadChange(w.env(source));
+            if (!pastBudget && c?.step === 'closed') {
+                w.now += w.config.closeBudgetMs + 1000n;
+                pastBudget = true;
+            }
+            if (pastBudget && !wrote && c?.step === 'copying' && c.round >= 2n) {
+                upperKeys().slice(0, 4).forEach((k, j) => w.put(k, toBytes(`r${seed}w${j}`)));
+                wrote = true;
+                out.push(frame(w));
+            }
+            if (!w.step())
+                break;
+            if (rng.chance(.5))
+                w.put(toBytes('k' + (rng.next() % 16n)), toBytes(`f${seed}i${i}`));
+            out.push(frame(w));
+        }
+        assert(wrote, `seed ${seed}: the source never reopened into a new round`);
+        for (const n of [0, 1])
+            assert.equal(loadChange(w.env(names.shard(n))), undefined, 'the change ran out');
         return out;
     }
     finally {
@@ -362,23 +420,86 @@ test('repair: a grant with no source is ended', () => {
         w.close();
     }
 });
+/** #835: a fenced source put back behind a target that took a later round
+ * (the source reopened, clients wrote to the range, and the target took
+ * those rows in the new round), the keeper and the map at the end. Taken on
+ * from its commit, the target refused its `open` as not sealed and the
+ * guard emptied the copy, acknowledged writes with it. It is cancelled
+ * instead, the copy set aside first: no write is lost, and the range is
+ * served by none (neither copy is complete). */
+test('repair: a source behind a target of a later round is cancelled, not committed', () => {
+    const w0 = new World(77, 16);
+    w0.config = { ...w0.config, pageRows: 1 };
+    let closed: Frame | undefined, ahead: Frame | undefined, end: Frame;
+    const NEWER = toBytes('NEWER');
+    const newer = (w: World, n: number) => int(w.env(names.shard(n)).query('SELECT count(*) FROM wasmkeep_shard_kv WHERE value = ?1', [NEWER])[0][0]) ?? 0n;
+    try {
+        const source = w0.start(split);
+        let lost = 0;
+        w0.script = (_f, _t, op, b) => op === 'page' && lost < 1 && decodePage(b).last > 0n ? (lost++, 'before') : 'deliver';
+        for (let i = 0; i < 200 && loadChange(w0.env(source))?.step !== 'closed'; i++)
+            w0.step();
+        assert.equal(loadChange(w0.env(source))?.step, 'closed');
+        closed = frame(w0);
+        w0.now += w0.config.closeBudgetMs + 1000n;
+        for (let i = 0; i < 50 && loadChange(w0.env(source))?.round !== 2n; i++)
+            w0.step();
+        assert.equal(loadChange(w0.env(source))?.step, 'copying', 'reopened');
+        for (const k of upperKeys().slice(0, 4))
+            w0.put(k, NEWER);
+        for (let i = 0; i < 200; i++) {
+            const t = loadChange(w0.env(names.shard(1)));
+            if (t?.step === 'incoming' && t.round === 2n && t.sealed === 0n && newer(w0, 1) >= 1n) {
+                ahead = frame(w0);
+                break;
+            }
+            if (!w0.step())
+                break;
+        }
+        assert(ahead, 'a frame with the target holding newer rows, round 2, not sealed');
+        w0.finish();
+        end = frame(w0);
+    }
+    finally {
+        w0.close();
+    }
+    const w = restored(77, end, [[names.shard(0), closed], [names.shard(1), ahead]]);
+    w.config = { ...w.config, pageRows: 1 };
+    try {
+        const held = newer(w, 1);
+        const [last, steps] = repairHeld(w, false);
+        const aside = steps.findIndex(s => s.startsWith('aside 1 ')), cancel = steps.findIndex(s => s.startsWith('adopt 0 ') && s.endsWith(' cancel'));
+        assert(aside >= 0 && aside < cancel, `the target's copy set aside, then the change cancelled: ${steps}`);
+        assert(!steps.some(s => s.includes(' committed ')), `${steps}`);
+        assert.equal(newer(w, 1), held, "the target's newer rows are kept");
+        assert(last.lines.some(l => l.kind === 'unserved'), `${last.lines.map(lineText)}`);
+    }
+    finally {
+        w.close();
+    }
+});
 /** Restores of each actor (the source, the target, the keeper and the
- * directory) to each earlier step of a split and of a merge, the others
+ * directory) to each earlier step of a split, of a merge and of a split
+ * with one reopening, the others
  * left at the end or in the middle of the change; then the source and the
  * target together at every pair of steps. Held and repaired: no point
  * served by two that was not at the restore, after every event; no row
- * deleted that is not older than what is served after (see `repairHeld`);
- * once clean and lifted, the map and the shards agree. What no rule can
+ * deleted that is not older than what is served after (see `repairHeld`),
+ * during the repair or once the hold is lifted; once clean and lifted, the
+ * map and the shards agree. What no rule can
  * choose (`none`) is left in the report. One history of each by default,
- * as the Rust SDK's; `WASMKEEP_SHARD_SEEDS` runs more (from 60, histories
- * that meet #830, which fail until it is fixed). */
+ * as the Rust SDK's; `WASMKEEP_SHARD_SEEDS` runs more (N seeds: N / 60 + 1
+ * histories of each). */
 test('repair: restores of each actor to each earlier step', () => {
     const asked = Number(process.env.WASMKEEP_SHARD_SEEDS ?? '');
     const histories = Number.isInteger(asked) && asked > 0 ? Math.floor(asked / 60) + 1 : 1;
     const outcomes = new Map<string, number>(), count = (k: string) => outcomes.set(k, (outcomes.get(k) ?? 0) + 1);
     for (let h = 0; h < histories; h++)
-        for (const merge of [false, true]) {
-            const seed = (merge ? 80 : 81) + 2 * h, f = frames(seed, merge), end = f.length - 1;
+        // Three kinds of history: a split, a merge, and a split with one
+        // reopening (#835).
+        for (const kind of ['split', 'merge', 'reopen']) {
+            const merge = kind === 'merge', seed = (merge ? 80 : 81) + 2 * h;
+            const f = kind === 'reopen' ? framesReopened(seed) : frames(seed, merge), end = f.length - 1;
             const actors = [names.shard(0), names.shard(1), KEEPER, 'directory'];
             const cases: [number, [string, number][]][] = [];
             for (let last = 1; last <= end; last++)
@@ -389,7 +510,7 @@ test('repair: restores of each actor to each earlier step', () => {
                 for (let b = 0; b < f.length; b++)
                     cases.push([end, [[names.shard(0), a], [names.shard(1), b]]]);
             for (const [last, back] of cases) {
-                const context = `seed=${seed} merge=${merge} last=${last} ${back.map(([n, t]) => `${n}@${t}`).join(' ')}`;
+                const context = `seed=${seed} ${kind} last=${last} ${back.map(([n, t]) => `${n}@${t}`).join(' ')}`;
                 const w = restored(seed, f[last], back.map(([n, t]) => [n, f[t]]));
                 try {
                     // A range `check` reads as lost or stale at the restore

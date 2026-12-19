@@ -1408,8 +1408,15 @@ fn shard_view(names: &Names, s: &str) -> Option<ShardView> {
             lo,
             hi,
             peer: p[4].parse().map_or(String::new(), |n| names.shard(n)),
-            round: 1,
-            sealed: p.get(5).map_or(0, |s| s.parse().unwrap()),
+            // A field "rN" past the peer gives the round (1 if none).
+            round: p[5.min(p.len())..]
+                .iter()
+                .find_map(|f| f.strip_prefix('r'))
+                .map_or(1, |r| r.parse().unwrap()),
+            sealed: p
+                .get(5)
+                .filter(|s| !s.starts_with('r'))
+                .map_or(0, |s| s.parse().unwrap()),
         }
     });
     Some(ShardView {

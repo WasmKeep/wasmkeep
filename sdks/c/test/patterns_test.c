@@ -1625,8 +1625,8 @@ static void report_of(report_parts *p, char **f) {
       free(own2);
     }
     if (slash) {
-      char *g[6], *own2;
-      size_t gn = split(slash + 1, ':', g, 6, &own2);
+      char *g[7], *own2;
+      size_t gn = split(slash + 1, ':', g, 7, &own2);
       wk_shard_change_view *c = &v->change;
       v->has_change = true;
       c->source = strcmp(g[0], "src") == 0;
@@ -1643,7 +1643,11 @@ static void report_of(report_parts *p, char **f) {
       p->peers[i][0] = 0;
       if (strcmp(g[4], "-") != 0) snprintf(p->peers[i], sizeof p->peers[i], "kv/m.%s", g[4]);
       c->peer = p->peers[i];
-      if (gn > 5) c->sealed = dec(g[5]);
+      /* A field "rN" past the peer gives the round (1 if none). */
+      for (size_t k = 5; k < gn; k++) {
+        if (g[k][0] == 'r') c->round = dec(g[k] + 1);
+        else if (k == 5) c->sealed = dec(g[5]);
+      }
       free(own2);
     }
     p->ptrs[i] = v;

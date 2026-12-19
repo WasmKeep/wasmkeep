@@ -36,7 +36,9 @@ function shardView(names: Names, spec: string): ShardView | undefined {
     if (cs !== undefined) {
         const p = cs.split(':'), [lo, hi] = spanOf(p[3]);
         change = { source: p[0] === 'src', op: /^[0-9]+$/.test(p[1]) ? BigInt(p[1]) : undefined, step: p[2], kind: p[0] === 'src' ? 'split' : '', lo, hi,
-            peer: /^[0-9]+$/.test(p[4]) ? names.shard(BigInt(p[4])) : '', round: 1n, sealed: p[5] === undefined ? 0n : BigInt(p[5]) };
+            // A field "rN" past the peer gives the round (1 if none).
+            peer: /^[0-9]+$/.test(p[4]) ? names.shard(BigInt(p[4])) : '', round: BigInt(p.slice(5).find(f => f.startsWith('r'))?.slice(1) ?? '1'),
+            sealed: p[5] === undefined || p[5].startsWith('r') ? 0n : BigInt(p[5]) };
     }
     return { held, version: 1n, seen: 0n, ended, ranges, change };
 }

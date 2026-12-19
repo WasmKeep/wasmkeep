@@ -360,8 +360,13 @@ func shardViews(t *testing.T, s string) []*ShardView {
 				p, _ := strconv.ParseUint(f[4], 10, 64)
 				c.Peer = m.Shard(p)
 			}
-			if len(f) > 5 {
-				c.Sealed, _ = strconv.ParseUint(f[5], 10, 64)
+			// A field "rN" past the peer gives the round (1 if none).
+			for i := 5; i < len(f); i++ {
+				if strings.HasPrefix(f[i], "r") {
+					c.Round, _ = strconv.ParseUint(f[i][1:], 10, 64)
+				} else if i == 5 {
+					c.Sealed, _ = strconv.ParseUint(f[5], 10, 64)
+				}
 			}
 			v.Change = c
 		}

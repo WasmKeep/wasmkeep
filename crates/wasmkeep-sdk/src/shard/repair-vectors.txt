@@ -4,7 +4,9 @@
 #
 # highest, shards, map, keeper: as in report-vectors.txt (the map's version
 # is 1); a shard may start with "@N ", the highest op it has ended. steps: the plan, ";" separated, in order, or "refused" (the report
-# is incomplete, a shard is not held, or a range is lost or stale):
+# is incomplete, a shard is not held, or a range is lost or stale). A
+# change may end with a field "rN" past its peer, its round (1 if none),
+# which these vectors alone use:
 #   raise op=N shard=S  the keeper's counters raised past op N, to shard S
 #   abandon N           the keeper's grant N, whose source has no change
 #   end-target S N      shard S's open target change N, no source naming it
@@ -62,6 +64,23 @@
 # whose source was already cancelling (it sent nothing past what it holds)
 1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;-|0-max:0|-/5|raise op=6 shard=2;adopt 0 6 cancel
 1|0-max:serving/src:6:cancelling:8000000000000000-max:2;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|-/5|raise op=6 shard=2;adopt 0 6 cancel
+# (#835) a fenced source behind a target that took a later round (the
+# source put back past a reopening): never taken on from its commit, whose
+# open the target refuses as not sealed and whose reset empties the copy;
+# cancelled, the copy set aside first, even with the keeper granting
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:closed:8000000000000000-max:1:r1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0:r2|0-8000000000000000:0,8000000000000000-max:1|6:0/5|raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel
+# ... a target at the source's round is not ahead: on from its commit
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:closed:8000000000000000-max:1:r2;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0:r2|0-8000000000000000:0,8000000000000000-max:1|6:0/5|raise op=6 shard=2;adopt 0 6 committed 1
+# (#835) a copy in progress, the keeper granting, its target holding a
+# copy: the source may be put back behind it, and the guard would empty
+# it once the hold is lifted; cancelled under the hold, the copy aside
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|6:0/5|raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel
+# ... its target holding nothing of it: left alone
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;-|0-max:0|6:0/5|raise op=6 shard=2
+# (#835) a source asking again for its grant, the keeper granting it to a
+# target that holds a copy of that op: the copy set aside, the ask
+# forgotten (the grant, with no source, is ended next round)
+1|0-max:serving/src:-:asked:8000000000000000-max:-;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-8000000000000000:0,8000000000000000-max:1|6:0/5|raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 0 forget
 1|0-8000000000000000:serving/src:6:finishing:8000000000000000-max:1;@6 8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/5|raise op=6 shard=2;adopt 0 6 committed 1
 # a change still asking for its grant, which the keeper does not hold:
 # forgotten (adopt with op 0); what it overlaps waits for the next round
