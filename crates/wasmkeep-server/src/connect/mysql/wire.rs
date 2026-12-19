@@ -202,8 +202,10 @@ pub(in crate::connect) struct Conn {
     /// The next packet's sequence number.
     seq: u8,
     pub(in crate::connect) route: Route,
-    /// The server's connection id, for `KILL QUERY`.
-    pub(in crate::connect) thread: u32,
+    /// The server's connection id, for `KILL QUERY`: `CONNECTION_ID()`,
+    /// read after the login, since the handshake carries only its low 32
+    /// bits (MySQL 8 issues larger ids).
+    pub(in crate::connect) thread: u64,
     flavor: Flavor,
     startup: Startup,
     /// Whether the session runs over TLS.
@@ -737,6 +739,9 @@ impl Conn {
         let mut out = Vec::new();
         conn.settings(&mut out)
             .map_err(|_| ConnectFailure::Failed)?;
+        // The session's whole id, in the same round trip (#608, item 3).
+        command(&mut out, COM_QUERY, b"SELECT CONNECTION_ID()")
+            .map_err(|_| ConnectFailure::Failed)?;
         let probe = startup.probe;
         if probe {
             let sql = match conn.flavor {
@@ -749,6 +754,11 @@ impl Conn {
         conn.send(&out).await.map_err(|_| ConnectFailure::Failed)?;
         if !conn.settings_done().await {
             return Err(ConnectFailure::Failed);
+        }
+        // An error keeps the handshake's id (exact below 2^32); an answer
+        // that is not one number fails the session.
+        if let Some(id) = conn.read_id().await.map_err(|_| ConnectFailure::Failed)? {
+            conn.thread = id;
         }
         if probe {
             let read_only = conn.read_role().await.map_err(|_| ConnectFailure::Failed)?;
@@ -796,7 +806,7 @@ impl Conn {
         {
             conn.flavor = Flavor::Mariadb;
         }
-        conn.thread = r.u32().map_err(failed)?;
+        conn.thread = u64::from(r.u32().map_err(failed)?);
         let mut challenge = r.take(8).map_err(failed)?.to_vec();
         r.u8().map_err(failed)?;
         let low = r.u16().map_err(failed)?;
@@ -982,6 +992,38 @@ impl Conn {
     /// startup state.
     async fn reset_done(&mut self) -> bool {
         matches!(self.read_ok().await, Ok(Ok(_))) && self.settings_done().await
+    }
+
+    /// `CONNECTION_ID()`'s answer: the id, or `None` if the server answered
+    /// an error. A text result of one column and one row of decimal
+    /// digits, else a protocol error.
+    async fn read_id(&mut self) -> Result<Option<u64>, ReadError> {
+        self.seq = 1;
+        let head = self.read_packet(MAX_CONTROL).await?;
+        if head.first() == Some(&0xff) {
+            return Ok(None);
+        }
+        if Reader::new(&head).lenenc()? != 1 {
+            return Err(ReadError::Protocol);
+        }
+        self.read_packet(MAX_CONTROL).await?;
+        if !is_eof(&self.read_packet(MAX_CONTROL).await?) {
+            return Err(ReadError::Protocol);
+        }
+        let row = self.read_packet(MAX_CONTROL).await?;
+        let mut r = Reader::new(&row);
+        let digits = r.lenenc_bytes()?;
+        if !r.is_empty() || digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return Err(ReadError::Protocol);
+        }
+        let id = std::str::from_utf8(digits)
+            .ok()
+            .and_then(|d| d.parse().ok())
+            .ok_or(ReadError::Protocol)?;
+        if !is_eof(&self.read_packet(MAX_CONTROL).await?) {
+            return Err(ReadError::Protocol);
+        }
+        Ok(Some(id))
     }
 
     /// The role probe's one text row: whether the server takes no writes.
@@ -1409,7 +1451,7 @@ impl Conn {
 /// with the same TLS and login, and
 /// waits for its answer: what tells the pool the kill was answered. `KILL
 /// QUERY` ends the statement, not the session (closed already).
-pub(in crate::connect) async fn kill(route: &Route, thread: u32) -> bool {
+pub(in crate::connect) async fn kill(route: &Route, thread: u64) -> bool {
     let Ok(tcp) = route.addr.dial().await else {
         return false;
     };
@@ -1641,6 +1683,81 @@ mod tests {
         assert!(conn.is_ok());
         assert_eq!(conn.unwrap().thread, 7);
         drop(serve.await.unwrap());
+    }
+
+    /// A text result of one column and one row holding `value`, as a
+    /// command's answer (sequence 1 on).
+    async fn one_value(server: &mut DuplexStream, value: &[u8]) {
+        write_packet(server, 1, &[1]).await;
+        let mut c = Vec::new();
+        for s in ["def", "", "", "", "CONNECTION_ID()", ""] {
+            c.push(u8::try_from(s.len()).unwrap());
+            c.extend_from_slice(s.as_bytes());
+        }
+        c.push(0x0c);
+        c.extend_from_slice(&63u16.to_le_bytes());
+        c.extend_from_slice(&21u32.to_le_bytes());
+        c.push(8);
+        c.extend_from_slice(&[0, 0, 0, 0, 0]);
+        write_packet(server, 2, &c).await;
+        write_packet(server, 3, &[0xfe, 0, 0, 2, 0]).await;
+        let mut row = Vec::new();
+        put_lenenc_bytes(&mut row, value);
+        write_packet(server, 4, &row).await;
+        write_packet(server, 5, &[0xfe, 0, 0, 2, 0]).await;
+    }
+
+    /// #608, item 3: the session's id is read with `CONNECTION_ID()` once
+    /// the login is accepted, since the handshake carries only its low 32
+    /// bits; `KILL QUERY` names the whole id.
+    #[tokio::test]
+    async fn the_session_id_is_read_whole_after_the_login() {
+        const WHOLE: u64 = (1 << 32) + 7;
+        let (client, mut server) = pipe();
+        let serve = tokio::spawn(async move {
+            write_packet(&mut server, 0, &greeting(CACHING_SHA2, false)).await;
+            read_packet(&mut server).await.unwrap();
+            write_packet(&mut server, 2, &[1, 3]).await;
+            write_packet(&mut server, 3, &ok()).await;
+            let (_, settings) = read_packet(&mut server).await.unwrap();
+            assert!(settings[1..].starts_with(b"SET NAMES"));
+            let (_, asked) = read_packet(&mut server).await.unwrap();
+            assert_eq!(&asked[..], b"\x03SELECT CONNECTION_ID()");
+            write_packet(&mut server, 1, &ok()).await;
+            one_value(&mut server, WHOLE.to_string().as_bytes()).await;
+            server
+        });
+        let conn = Conn::start(client, route(false), Startup::default())
+            .await
+            .unwrap();
+        assert_eq!(conn.thread, WHOLE, "not the handshake's 7");
+        drop(serve.await.unwrap());
+        // An error answer keeps the handshake's id; anything else that is
+        // not one number fails the session.
+        for (answer, kept) in [
+            (Some(b"\xff\x28\x04#42000no".to_vec()), Some(7)),
+            (Some(ok()), None),
+            (None, None),
+        ] {
+            let (client, mut server) = pipe();
+            let serve = tokio::spawn(async move {
+                write_packet(&mut server, 0, &greeting(CACHING_SHA2, false)).await;
+                read_packet(&mut server).await.unwrap();
+                write_packet(&mut server, 2, &[1, 3]).await;
+                write_packet(&mut server, 3, &ok()).await;
+                read_packet(&mut server).await.unwrap();
+                read_packet(&mut server).await.unwrap();
+                write_packet(&mut server, 1, &ok()).await;
+                match answer {
+                    Some(packet) => write_packet(&mut server, 1, &packet).await,
+                    None => one_value(&mut server, b"7; DROP").await,
+                }
+                server
+            });
+            let conn = Conn::start(client, route(false), Startup::default()).await;
+            assert_eq!(conn.as_ref().ok().map(|c| c.thread), kept);
+            drop(serve.await.unwrap());
+        }
     }
 
     /// Over plain TCP, `caching_sha2_password`'s full exchange is refused:

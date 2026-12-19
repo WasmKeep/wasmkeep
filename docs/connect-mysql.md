@@ -200,7 +200,10 @@ that breaks once the execution left answers `unknown-outcome`. A batch
 cut before its `COMMIT` is rolled back by the server when the session
 closes; one whose `COMMIT` left and got no answer before the call's
 timeout answers `unknown-outcome`: it may have been kept. `KILL
-QUERY` names the session by the id its server gave at the handshake:
+QUERY` names the session by the id `CONNECTION_ID()` answered when it
+opened (in the round trip of its settings; the handshake carries only the
+low 32 bits, and MySQL 8 issues larger ids; a server that answers it with
+an error keeps the handshake's id):
 behind a proxy that shares one address between several servers it can
 reach another server's session of the same user, so point a binding at a
 server, or at a proxy that keeps a client's id to one server.

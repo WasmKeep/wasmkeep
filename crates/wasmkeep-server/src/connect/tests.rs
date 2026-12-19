@@ -2991,6 +2991,14 @@ struct MysqlServer {
     addr: SocketAddr,
     kills: Arc<AtomicUsize>,
     release: Arc<AtomicBool>,
+    /// The ids `KILL QUERY` named.
+    killed: Arc<Mutex<Vec<String>>>,
+}
+
+/// The id [`mysql_server`] gives its `n`th session: past 32 bits, so the
+/// handshake carries only its low half (#608, item 3).
+fn whole_id(n: u32) -> u64 {
+    (1u64 << 32) + u64::from(n)
 }
 
 async fn my_write(io: &mut TcpStream, seq: u8, payload: &[u8]) -> std::io::Result<()> {
@@ -3023,12 +3031,17 @@ async fn mysql_server_cutting(cut: Option<u8>) -> MysqlServer {
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
     );
-    let (k, r) = (Arc::clone(&kills), Arc::clone(&release));
+    let killed = Arc::new(Mutex::new(Vec::new()));
+    let (k, r, named) = (
+        Arc::clone(&kills),
+        Arc::clone(&release),
+        Arc::clone(&killed),
+    );
     tokio::spawn(async move {
         let mut thread = 0u32;
         while let Ok((mut io, _)) = listener.accept().await {
             thread += 1;
-            let (k, r) = (Arc::clone(&k), Arc::clone(&r));
+            let (k, r, named) = (Arc::clone(&k), Arc::clone(&r), Arc::clone(&named));
             tokio::spawn(async move {
                 // The greeting: protocol 10, a version, the thread id, the
                 // nonce, the capabilities (4.1, secure connection, plugin
@@ -3059,7 +3072,32 @@ async fn mysql_server_cutting(cut: Option<u8>) -> MysqlServer {
                         return;
                     }
                     match command.first() {
+                        Some(0x03) if &command[1..] == b"SELECT CONNECTION_ID()" => {
+                            let mut c = Vec::new();
+                            for s in ["def", "", "", "", "id", ""] {
+                                c.push(u8::try_from(s.len()).unwrap());
+                                c.extend_from_slice(s.as_bytes());
+                            }
+                            c.push(0x0c);
+                            c.extend_from_slice(&63u16.to_le_bytes());
+                            c.extend_from_slice(&21u32.to_le_bytes());
+                            c.push(8);
+                            c.extend_from_slice(&[0, 0, 0, 0, 0]);
+                            let id = whole_id(thread).to_string();
+                            let mut row = vec![u8::try_from(id.len()).unwrap()];
+                            row.extend_from_slice(id.as_bytes());
+                            let eof = [0xfe, 0, 0, 2, 0];
+                            let _ = my_write(&mut io, 1, &[1]).await;
+                            let _ = my_write(&mut io, 2, &c).await;
+                            let _ = my_write(&mut io, 3, &eof).await;
+                            let _ = my_write(&mut io, 4, &row).await;
+                            let _ = my_write(&mut io, 5, &eof).await;
+                        }
                         Some(0x03) if command[1..].starts_with(b"KILL QUERY") => {
+                            named
+                                .lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(&command[12..]).into_owned());
                             while !r.load(Ordering::SeqCst) {
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
@@ -3101,6 +3139,7 @@ async fn mysql_server_cutting(cut: Option<u8>) -> MysqlServer {
         addr,
         kills,
         release,
+        killed,
     }
 }
 
@@ -3142,6 +3181,8 @@ async fn a_mysql_timeout_kills_the_query_within_the_socket_budget() {
     assert_eq!(s.kills.load(Ordering::SeqCst), 0);
     s.release.store(true, Ordering::SeqCst);
     eventually("the kill answered", || s.kills.load(Ordering::SeqCst) == 1).await;
+    // The whole id of the first session, not the handshake's low half.
+    assert_eq!(*s.killed.lock().unwrap(), [whole_id(1).to_string()]);
     eventually("closing ends", || c.counts("main") == Some((0, 0, 0))).await;
     eventually("every socket back", || c.sockets_available() == sockets).await;
 }

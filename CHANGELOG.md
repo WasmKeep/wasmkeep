@@ -25,6 +25,12 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **A MySQL `KILL QUERY` names the whole session id** (#608). A session
+  reads `CONNECTION_ID()` when it opens, in the round trip of its
+  settings, instead of keeping the handshake's id, which carries only the
+  low 32 bits: past 2^32 (MySQL 8 issues such ids) the kill of a timed-out
+  statement named another session, or none.
+
 - **An early read of a peer's heartbeat that never ends no longer holds
   up the other apps of its process** (ADR 0020, amendment of
   2026-12-18). If such a read was cancelled or panicked, the read stayed
