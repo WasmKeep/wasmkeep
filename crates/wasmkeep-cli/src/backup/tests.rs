@@ -4439,8 +4439,8 @@ async fn stable_id_backup_restore_timeout_finish_recreate_resume() {
     let run = f.create().await;
     let target: Store = Arc::new(object_store::memory::InMemory::new());
     set_floor(&target, TEN).await;
-    // A node of the app stopped just now: the quiet wait holds the restore
-    // past the timeout below.
+    // A recently stopped node keeps the restore in the quiet wait after
+    // it writes the prepare journal.
     put(
         &target,
         "nodes/n1",
@@ -4453,29 +4453,49 @@ async fn stable_id_backup_restore_timeout_finish_recreate_resume() {
     )
     .await
     .unwrap();
-    let mut args = restore_args(&run, false);
-    assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_millis(30),
+    // The restore future is not Send.
+    let local = tokio::task::LocalSet::new();
+    let mut restoring = {
+        let args = restore_args(&run, false);
+        let archive = f.dest.clone();
+        let target = target.clone();
+        local.spawn_local(async move {
             restore::execute(
                 &args,
-                &f.dest,
+                &archive,
                 "",
                 &target,
                 "",
-                std::time::Duration::from_secs(10)
+                std::time::Duration::from_secs(10),
             )
-        )
-        .await
-        .is_err()
-    );
-    let journal: Value = serde_json::from_slice(
-        &read(&target, "apps/acme/shop/restoring", META_MAX)
             .await
-            .unwrap(),
-    )
-    .unwrap();
+        })
+    };
+    let wait_for_journal = async {
+        loop {
+            if let Some(bytes) = optional(&target, "apps/acme/shop/restoring").await.unwrap() {
+                break bytes;
+            }
+            tokio::select! {
+                result = &mut restoring => panic!("restore ended before interruption: {result:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    };
+    let bytes = local
+        .run_until(tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_journal,
+        ))
+        .await
+        .expect("restore did not write its journal");
+    restoring.abort();
+    assert!(local.run_until(restoring).await.unwrap_err().is_cancelled());
+
+    let journal: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(journal["phase"], "prepare");
     let id = text(&journal, "nonce").unwrap().to_owned();
+    let mut args = restore_args(&run, false);
     args.resume = Some("deadbeefdeadbeef".into());
     assert!(
         restore::execute(&args, &f.dest, "", &target, "", std::time::Duration::ZERO)
