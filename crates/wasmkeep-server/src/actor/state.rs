@@ -1928,9 +1928,8 @@ impl ActorState {
         if reset == head
             || (reset.txid.checked_add(1) == Some(head.txid)
                 && reset.generation < head.generation
-                && db
-                    .only_delete_fence(head.generation)
-                    .map_err(|e| e.to_string())?)
+                // Only a hint: a read error means not noted.
+                && db.only_delete_fence(head.generation).unwrap_or(false))
         {
             cluster.note_woke_ended(&cluster.owner_key(&self.address), generation);
         }

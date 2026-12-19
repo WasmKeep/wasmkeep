@@ -382,7 +382,12 @@ fn judge_history(
             {
                 return Ok(Ok(history));
             }
-            return Ok(Err("written"));
+            // A label naming the head itself is a delete's own proof, as
+            // for every other history: a reset that landed without its
+            // snapshot is erased again (ended_shape), not kept for good.
+            if !deleted_at_head(replaced, head) {
+                return Ok(Err("written"));
+            }
         }
     }
     Ok(ended_shape(head, replaced, history))
@@ -1031,9 +1036,33 @@ mod tests {
         });
     }
 
+    /// A label naming the child (the head) is no fence: the history goes
+    /// to `ended_shape`, which erases again a reset whose snapshot was
+    /// lost to a crash, as it did before the fence rule.
     #[test]
-    fn removal_keeps_child_label() {
-        assert_kept(FENCE, "delete 10 1700000000000 5", fenced_history(), |_| {});
+    fn a_child_label_is_erased_again_not_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Storage::new(
+            StorageConfig::new(tmp.path()),
+            wasmkeep_storage::StateDir {
+                dir: "actors".into(),
+                scratch: "scratch".into(),
+                tenant: "t".into(),
+            },
+        );
+        let mut db = storage.open("c", "a").unwrap();
+        db.set_meta("owner_fence", "5").unwrap();
+        db.set_meta("operator_delete", "1 id").unwrap();
+        assert_eq!(
+            judge_history(
+                FENCE,
+                Some("delete 10 1700000000000 5"),
+                fenced_history(),
+                Some(&mut db)
+            )
+            .unwrap(),
+            Err("erase")
+        );
     }
 
     #[test]
