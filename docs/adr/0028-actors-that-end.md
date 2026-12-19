@@ -16,6 +16,11 @@
   60 s, not every period. See "Note of 2026-11-14: fewer listings" at the
   end.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a reset (every delete) is uploaded only at the acknowledged head with nothing in flight; a batched actor flushes first.
+- Amended 2026-12-18, for 0.17 ([ADR 0056](0056-storage-efficiency.md),
+  option 3): from the app's floor 0.17 a node reads
+  the tombstone and the app's other keys when its change marker changed,
+  and every minute, not every period. See "Amendment of 2026-12-18" at
+  the end.
 - Date: 2026-11-14
 - Release: [0.4.2](../../ROADMAP.md#m4-operating-a-cluster)
 - Amends: [ADR 0002](0002-wasmkeep-actor-wit-v0.1.md) (one function added
@@ -633,3 +638,63 @@ ownership record of a deleted actor stay until their removal,
 not for good. The release of a delete's hold writes the actor's entry in
 the ended index, and idle expiry removes a deleted actor it visits once
 its record is that old, and takes no actor with an entry.
+
+## Amendment of 2026-12-18: one change marker per app (0.17)
+
+Option 3 of [ADR 0056](0056-storage-efficiency.md), as built. Section 5 says a running node "sees [the tombstone] at its next version
+check (3 s)". From the app's upgrade floor 0.17 that check is made on a
+change marker. Every writer of one of the six keys that say whether and
+what a node serves (`current`, the tombstone `deleted`, a whole-app
+restore's fence `restoring`, `recreated`, `restored`, `secrets/current`)
+then rewrites `apps/<tenant>/<app>/changed` with a new body, and the
+command fails if that write fails, once its other checks ran (its object
+stays). A resumed `app delete` and a `secrets` command run again write
+the marker; a deploy run again writes none when nothing changed, and a
+rollback must not be run again (it would go one more version back): their
+nodes see the version within the minute. A whole-app restore fails on it
+only while its fence stands; after the fence is removed it warns. The
+marker stays with the tombstone (`app delete` removes every other key),
+and `cluster upgrade finalize` writes it for each app it raises to 0.17,
+so a node never reads "absent" both before and after a change. A node reads the marker every period, and the six keys only
+when its body differs from the one read before its last read of them, at
+its start and after every lapse of its lease (the check of section 5,
+unchanged), on a wake-up, at its first period once the floor is 0.17, and
+every minute whatever the marker says. A writer writes its key, then the
+marker; a node reads the marker, then the keys: a node that read the new
+marker reads the key written before it, and one that read the old one
+reads the marker again a period later.
+
+- **What stays as it was.** No acquisition before a check of the
+  tombstone made under a valid lease (the start race and lapses, section
+  5): those checks read the keys whatever the marker says. `app delete`
+  removes nothing while a node of the app is live, and fences every
+  lease it then finds: its safety never rested on the period at which a
+  running node reads the tombstone, only its `--wait` did. That wait
+  counts from the marker's write, made right after the tombstone (also on
+  a resumed run), so the nodes still stop within a period or two of it.
+- **A format with a floor.** A CLI of 0.16 writes no marker. Nodes rely
+  on it only once the app's upgrade floor is 0.17 (`wasmkeep cluster
+  upgrade finalize`), which refuses every writer older than 0.17 (ADR
+  0043, sections 3 and 5); until then they read the six keys every
+  period, so a 0.16 CLI's delete is seen within a period during the roll.
+  A node reads the floor every minute until it finds 0.17, then reads
+  the keys once more at its next period. A request of a 0.16 CLI sent
+  before the finalize and landing after it is seen within the minute.
+- **What a lost marker costs.** A marker that never landed (the command
+  failed) delays what the key says by at most the minute; the simulation
+  `sim/tests/madsim_change_marker.rs` checks every write is seen within
+  a period of the next marker that landed, within a period of the
+  minute in any case, and within a period below the floor (a period more
+  for each full read that failed meanwhile), and that each broken rule
+  (among them a marker removed with the app's keys) breaks the bound it
+  should.
+- **The secrets follower** reads `secrets/current` after each read of
+  the keys by the deploy follower, and every period while that follower
+  has not read the marker for two periods (held up in a long compile).
+- **The restore fence** (ADR 0033): its quiet wait counts on the app's
+  node leases, which it fences, never on running nodes reading the fence,
+  so it is unchanged. A node reads the fence at its start as before.
+- **Why.** Four or five of the six keys are absent at rest, so most of
+  those reads were answered "not found": about 2 GET/s per app and node at
+  the default period, against 0.33 for the marker and 0.1 for the six read
+  once a minute.

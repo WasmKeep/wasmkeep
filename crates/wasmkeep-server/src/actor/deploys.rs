@@ -690,6 +690,13 @@ impl ActorService {
         Arc::clone(&self.inner.deploy_wakeup)
     }
 
+    /// What the app's deploy follower tells its secrets follower: whether
+    /// the app's keys are read on its change marker, and how many reads of
+    /// them it made.
+    pub(crate) fn app_reads(&self) -> Arc<crate::apps::AppReads> {
+        Arc::clone(&self.inner.app_reads)
+    }
+
     /// Adds a class, or replaces it with a new component version.
     ///
     /// Resident actors switch at their next event boundary: an event already

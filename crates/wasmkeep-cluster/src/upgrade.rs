@@ -237,7 +237,10 @@ pub enum Rule {
     Extend,
     /// Written only when the app's floor is at or above the version that
     /// introduced it and every live node of the app announces these
-    /// words. No word: every version since the first floor reads it.
+    /// words. No word: every version since the first floor reads it. One
+    /// row gates its reader instead ([`APP_CHANGE_MARKER`]): the key is
+    /// written by every writer of its version, below the floor too (no
+    /// older node reads it), and relied on only from the floor.
     Gate(&'static [&'static str]),
     /// A form from before this version's writers, still decoded.
     ReadOnly,
@@ -780,6 +783,21 @@ pub const MOVE_REQUEST_IDS: Format = row(
     "a_move_key_with_an_id_is_skipped_by_an_older_reader",
 );
 
+/// The row of an app's change marker (`apps/<tenant>/<app>/changed`,
+/// [`crate::app_changed`]): new in 0.17, behind the floor, with no word.
+/// Every 0.17 writer of `current`, the tombstone, a restore's fence, the
+/// incarnation markers or `secrets/current` rewrites it after its object,
+/// before the floor too: a node before 0.17 never reads it. What the floor
+/// gates is the reader: a node reads the six keys only when the marker
+/// changed (and every minute) once the app's floor is at 0.17, so once no
+/// writer that does not write it may write to the app.
+pub const APP_CHANGE_MARKER: Format = row(
+    "keys: app change marker",
+    crate::app_changed::SINCE,
+    Rule::Gate(&[]),
+    "a_node_relies_on_the_change_marker_only_from_its_floor",
+);
+
 /// The row of an assets index that carries the names earlier versions
 /// served immutable (`wasmkeep-assets 2`, its `protected` lines; ADR
 /// 0030, amendment of 2026-12-11; #487): new in 0.14, behind the floor,
@@ -1073,6 +1091,7 @@ pub const FORMATS: &[Format] = &[
         "junk_keys_are_ignored",
     ),
     MOVE_REQUEST_IDS,
+    APP_CHANGE_MARKER,
     // The CLI's own.
     row(
         "backup run format 1",

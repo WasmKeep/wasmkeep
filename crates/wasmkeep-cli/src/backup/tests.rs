@@ -6628,3 +6628,153 @@ async fn a_restore_in_place_collects_a_removal_marks_generation() {
         Some((43, wasmkeep_cluster::generation_floor::Markers::None))
     );
 }
+
+/// Fails every write of the app's change marker made while the restore
+/// fence is gone: the marker writes after the fence's removal.
+#[derive(Debug)]
+struct MarkerLostAfterFence {
+    inner: Store,
+    refused: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl std::fmt::Display for MarkerLostAfterFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("marker fault injection")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for MarkerLostAfterFence {
+    async fn put_opts(
+        &self,
+        key: &Key,
+        payload: object_store::PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if key.as_ref() == "apps/acme/shop/changed"
+            && optional(&self.inner, "apps/acme/shop/restoring")
+                .await
+                .unwrap()
+                .is_none()
+        {
+            self.refused
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "injected marker failure".into(),
+            });
+        }
+        self.inner.put_opts(key, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        _: &Key,
+        _: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        unreachable!()
+    }
+    async fn get_opts(
+        &self,
+        key: &Key,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(key, opts).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&Key>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    fn delete_stream(
+        &self,
+        keys: futures_util::stream::BoxStream<'static, object_store::Result<Key>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Key>> {
+        self.inner.delete_stream(keys)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Key>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        _: &Key,
+        _: &Key,
+        _: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        unreachable!()
+    }
+}
+
+/// Once the fence is removed the restore is done: a failed marker write
+/// after it is a warning (nodes see the restore within the minute), never
+/// a failure that would make a rerun start a second restore.
+#[tokio::test]
+async fn a_marker_write_after_the_fence_is_gone_does_not_fail_the_restore() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let inner: Store = Arc::new(object_store::memory::InMemory::new());
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let target: Store = Arc::new(MarkerLostAfterFence {
+        inner: inner.clone(),
+        refused: refused.clone(),
+    });
+    restore::execute(
+        &restore_args(&id, false),
+        &f.dest,
+        "",
+        &target,
+        "",
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        optional(&inner, "apps/acme/shop/restoring")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The marker written while the fence stood is there.
+    assert!(
+        optional(&inner, "apps/acme/shop/changed")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// The same for `--abort`: its fence is gone, so a rerun of `--abort`
+/// would find nothing to cancel.
+#[tokio::test]
+async fn a_marker_write_after_an_aborts_fence_removal_does_not_fail_the_abort() {
+    let inner: Store = Arc::new(object_store::memory::InMemory::new());
+    json_put(
+        &inner,
+        "apps/acme/shop/restoring",
+        &json!({"phase":"prepare", "run":"lost", "binding":{"in_place":false, "deploy":"Backup"}}),
+        false,
+    )
+    .await
+    .unwrap();
+    let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let target: Store = Arc::new(MarkerLostAfterFence {
+        inner: inner.clone(),
+        refused: refused.clone(),
+    });
+    let archive: Store = Arc::new(object_store::memory::InMemory::new());
+    let mut args = restore_args("lost", false);
+    args.run = None;
+    args.abort = true;
+    restore::execute(&args, &archive, "", &target, "", std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(refused.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        optional(&inner, "apps/acme/shop/restoring")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

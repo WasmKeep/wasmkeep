@@ -109,6 +109,9 @@ async fn ingress_limits_reject_before_front_body_or_direct_actor_work() {
         )
         .await
         .unwrap();
+    // Then the app's change marker, as every writer of `current` does: from
+    // the floor 0.17 nodes read `current` when it changed.
+    app.announce_change().await.unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while node.service.not_ready() != Some("cannot apply the deployed version") {
         assert!(std::time::Instant::now() < deadline);

@@ -273,7 +273,22 @@ impl SecretStore {
         };
         let body = PutPayload::from(format!("{name}\n").into_bytes());
         match self.store.put_opts(&self.path("current"), body, swap).await {
-            Ok(_) => Ok(Some(next)),
+            // Then the app's change marker: nodes on it read
+            // `secrets/current` when it changes.
+            Ok(_) => match crate::apps::announce_change(
+                self.store.as_ref(),
+                &self.prefix,
+                &self.tenant,
+                &self.app,
+            )
+            .await
+            {
+                Ok(()) => Ok(Some(next)),
+                Err(e) => Err(SecretStoreError::Bucket(format!(
+                    "seq {next} is current; only the write of the app's change marker failed \
+                     ({e}), so its nodes may take up to a minute to open it"
+                ))),
+            },
             // The new object stays as an orphan, skipped by the next `seq`
             // and deleted after the retention window.
             Err(
@@ -469,8 +484,26 @@ impl SecretStore {
     ) {
         let mut stale_since: Option<tokio::time::Instant> = None;
         let mut warned_lower: Option<u64> = None;
+        // On the app's change marker (its floor at 0.17), `current` is read
+        // only after the deploy follower read the marker and then the
+        // app's keys (`AppReads`): at a change, at start and every minute.
+        // A read that left something to retry (a bucket outage, a newer
+        // set not reachable yet, an unreadable `current`) is made again
+        // every period, as below the floor, so a stale set still blocks
+        // after `stale_after`; so is every read while the deploy follower
+        // has not read the marker for two periods (held up in a long
+        // compile, say).
+        let reads = service.app_reads();
+        let mut settled_at: Option<u64> = None;
         loop {
             tokio::time::sleep(period).await;
+            let read_at = reads.reads();
+            if reads.on_marker()
+                && settled_at == Some(read_at)
+                && reads.marker_read_within(period * 2)
+            {
+                continue;
+            }
             let current = match self.current().await {
                 Ok(current) => current,
                 // The bucket did not answer: every node shares that, and
@@ -492,11 +525,13 @@ impl SecretStore {
                 // Deleted: keep the set this node has.
                 stale_since = None;
                 service.set_secrets_blocked(false);
+                settled_at = Some(read_at);
                 continue;
             };
             if opened == Some(seq) {
                 stale_since = None;
                 service.set_secrets_blocked(false);
+                settled_at = Some(read_at);
                 continue;
             }
             if opened.is_some_and(|o| seq < o) {
@@ -512,6 +547,7 @@ impl SecretStore {
                         stale_since = None;
                         service.set_secrets_blocked(false);
                         tracing::info!(seq, "secrets updated");
+                        settled_at = Some(read_at);
                         continue;
                     }
                     // Deleted after a newer `current` was written, or not
@@ -526,6 +562,7 @@ impl SecretStore {
                     Err(e) => {
                         tracing::error!(error = %e, "cannot open the app's current secrets");
                         service.set_secrets_blocked(true);
+                        settled_at = Some(read_at);
                         continue;
                     }
                 }

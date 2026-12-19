@@ -390,6 +390,7 @@ impl ActorService {
                 cluster,
                 deploy_seq: std::sync::atomic::AtomicU64::new(config.deploy_seq),
                 deploy_wakeup: Arc::new(tokio::sync::Notify::new()),
+                app_reads: Arc::default(),
                 node_env: config.env,
                 front_env,
                 front: front_slot,

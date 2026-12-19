@@ -461,6 +461,9 @@ async fn every_node_switches_fronts_with_the_version() {
         format!("{bad} {} 3\n", back.seq + 1).into_bytes(),
     )
     .await;
+    // Then the app's change marker, as every writer of `current` does: from
+    // the floor 0.17 nodes read `current` when it changed.
+    app.announce_change().await.unwrap();
     for node in [&a, &b] {
         let started = std::time::Instant::now();
         while node.service.not_ready() != Some("cannot apply the deployed version") {

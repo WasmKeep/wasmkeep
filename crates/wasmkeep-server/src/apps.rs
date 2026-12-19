@@ -49,7 +49,9 @@ pub use collect::KEEP_PREVIOUS;
 pub use delete::fence_app_nodes;
 pub use delete::{DeleteApp, LATE_WRITES, delete_app};
 pub use diff::Diff;
-pub use follow::slow_follower_compiles;
+pub use follow::{
+    AppReads, change_marker_fallback, change_marker_in_force, slow_follower_compiles,
+};
 pub use manifest::{
     AllowConnection, CONNECTION_KINDS, Changes, Connection, Current, DEFAULT_POOL,
     DEFAULT_TRANSACTION_TIMEOUT_MS, FrontChange, MAX_ALLOW_CONNECTION, MAX_BYTES, MAX_CONNECTIONS,
@@ -343,6 +345,35 @@ pub struct AppRef {
 /// The app's tombstone, under `apps/<t>/<a>/` (ADR 0028, section 5).
 pub const TOMBSTONE: &str = "deleted";
 
+/// Rewrites the change marker of `tenant/app` under the bucket key
+/// `prefix` (`apps/<t>/<a>/changed`, [`wasmkeep_cluster::app_changed`])
+/// with a new body. Every writer of `current`, the tombstone, a restore's
+/// fence, `recreated`, `restored` or `secrets/current` calls it right
+/// after its object, and fails if it fails: from the app's floor 0.17 a
+/// node reads those six only when the marker changed, or once a minute.
+///
+/// # Errors
+/// The bucket's.
+pub async fn announce_change(
+    store: &dyn ObjectStore,
+    prefix: &str,
+    tenant: &str,
+    app: &str,
+) -> Result<(), object_store::Error> {
+    let prefix = prefix.trim_matches('/');
+    let prefix = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}/")
+    };
+    let key = wasmkeep_cluster::app_changed::key(&prefix, tenant, app);
+    let body = wasmkeep_cluster::app_changed::body(&wasmkeep_cluster::control::new_request_id());
+    store
+        .put(&StorePath::from(key), PutPayload::from(body))
+        .await
+        .map(|_| ())
+}
+
 /// Left by `deploy --recreate` (the tombstone's body): a node whose local
 /// files of the app hold another value removes them before it serves.
 const RECREATED: &str = "recreated";
@@ -508,7 +539,7 @@ impl AppRef {
             mode: PutMode::Create,
             ..PutOptions::default()
         };
-        match self
+        let written = match self
             .store
             .put_opts(
                 &self.path(TOMBSTONE),
@@ -517,19 +548,34 @@ impl AppRef {
             )
             .await
         {
-            Ok(_) => Ok(true),
+            Ok(_) => true,
             Err(
                 object_store::Error::AlreadyExists { .. }
                 | object_store::Error::Precondition { .. },
-            ) => Ok(false),
-            Err(e) => Err(bucket(e)),
-        }
+            ) => false,
+            Err(e) => return Err(bucket(e)),
+        };
+        // Then the change marker, also when the tombstone was there (an
+        // `app delete` resumed after its marker's write failed).
+        self.announce_change().await.map_err(|e| {
+            DeployError::Bucket(format!(
+                "{}: the tombstone is written; only the write of the app's change marker \
+                 failed ({e}), so its nodes may take up to a minute to stop. Run the command \
+                 again",
+                self.name()
+            ))
+        })?;
+        Ok(written)
     }
 
-    /// Every key of the app but its tombstone, as listed (full locations in
+    /// Every key of the app but its tombstone and its change marker, as
+    /// listed (full locations in
     /// the store's encoding, for [`Self::delete_keys`]): under `state/<t>/<a>/` (histories, ownership records, the
     /// alarm index, requests) and `apps/<t>/<a>/` (every version, the
-    /// deploy history, the sealed secrets).
+    /// deploy history, the sealed secrets). The marker stays with the
+    /// tombstone: removed, a node that read it absent before the delete
+    /// would read it absent after, and not see the tombstone until its
+    /// full read a minute on.
     ///
     /// # Errors
     /// The bucket did not answer.
@@ -537,6 +583,7 @@ impl AppRef {
         self.check_not_restoring().await?;
         use futures_util::TryStreamExt as _;
         let tombstone = self.path(TOMBSTONE);
+        let marker = self.path(wasmkeep_cluster::app_changed::MARKER);
         let mut out = Vec::new();
         for base in [
             format!("{}state/{}/{}/", self.prefix, self.tenant, self.app),
@@ -551,7 +598,7 @@ impl AppRef {
             out.extend(
                 listed
                     .into_iter()
-                    .filter(|m| m.location != tombstone)
+                    .filter(|m| m.location != tombstone && m.location != marker)
                     .map(|m| m.location.to_string()),
             );
         }
@@ -559,7 +606,8 @@ impl AppRef {
         Ok(out)
     }
 
-    /// Whether the app has any key but its tombstone, under either of the
+    /// Whether the app has any key but its tombstone and its change
+    /// marker, under either of the
     /// prefixes [`Self::app_keys`] lists: the first page of each listing
     /// at most, never the whole app (an app with a long history has
     /// hundreds of thousands of keys, minutes of listing).
@@ -569,6 +617,7 @@ impl AppRef {
     pub async fn has_keys(&self) -> Result<bool, DeployError> {
         use futures_util::TryStreamExt as _;
         let tombstone = self.path(TOMBSTONE);
+        let marker = self.path(wasmkeep_cluster::app_changed::MARKER);
         for base in [
             format!("{}state/{}/{}/", self.prefix, self.tenant, self.app),
             self.base.clone(),
@@ -577,7 +626,7 @@ impl AppRef {
                 .store
                 .list(Some(&StorePath::from(base.trim_end_matches('/'))));
             while let Some(meta) = listed.try_next().await.map_err(bucket)? {
-                if meta.location != tombstone {
+                if meta.location != tombstone && meta.location != marker {
                     return Ok(true);
                 }
             }
@@ -632,6 +681,15 @@ impl AppRef {
         let Some(body) = self.tombstone().await? else {
             return Ok(false);
         };
+        // A writer of the tombstone and `recreated` (and of the change
+        // marker after them): refused below the app's floor, before
+        // anything is removed (ADR 0043, section 3).
+        let readers = self.readers().await?;
+        self.this_minor()
+            .and_then(|this| readers.writer(this))
+            .map_err(|why| {
+                DeployError::Refused(format!("{}: {why}; the tombstone is kept", self.name()))
+            })?;
         // A collection pass sends no delete once it can read the tombstone
         // (#563), and a delete it sent before lands within `late` of it.
         // When the tombstone's write landed, on the bucket's clock: its
@@ -689,9 +747,17 @@ impl AppRef {
             .await
             .map_err(bucket)?;
         match self.store.delete(&self.path(TOMBSTONE)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(true),
-            Err(e) => Err(bucket(e)),
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(bucket(e)),
         }
+        self.announce_change().await.map_err(|e| {
+            DeployError::Bucket(format!(
+                "{}: created again (its tombstone removed); only the write of the app's change \
+                 marker failed ({e}): deploy as usual",
+                self.name()
+            ))
+        })?;
+        Ok(true)
     }
 
     /// The bucket stamps (`Last-Modified`) of the heartbeats of the nodes
@@ -847,6 +913,41 @@ impl AppRef {
             evidence: recreated_since.then_some(evidence),
         };
         Ok((epoch, witness))
+    }
+
+    /// Rewrites the app's change marker ([`announce_change`]), as every
+    /// writer of `current`, the tombstone, a restore's fence, `recreated`,
+    /// `restored` or `secrets/current` does right after its object.
+    ///
+    /// # Errors
+    /// The bucket did not take it: the command fails (its object stays).
+    pub async fn announce_change(&self) -> Result<(), DeployError> {
+        announce_change(self.store.as_ref(), &self.prefix, &self.tenant, &self.app)
+            .await
+            .map_err(bucket)
+    }
+
+    /// The app's change marker as read now (`None`: absent), for the
+    /// deploy follower.
+    async fn change_marker(&self) -> Result<Option<Vec<u8>>, DeployError> {
+        Ok(self
+            .get(wasmkeep_cluster::app_changed::MARKER)
+            .await?
+            .map(|(body, _)| body))
+    }
+
+    /// The app's upgrade floor as read now: `None` when it does not
+    /// answer or holds what this version cannot read (which proves
+    /// nothing), for the deploy follower.
+    async fn upgrade_floor(&self) -> Option<Option<wasmkeep_cluster::app_format::floor::Minor>> {
+        use wasmkeep_cluster::app_format::floor;
+        let key = StorePath::from(floor::key(&self.prefix, &self.tenant, &self.app));
+        let body = match self.store.get(&key).await {
+            Ok(r) => bounded_bytes(r, MAX_RECORD).await.ok()??,
+            Err(object_store::Error::NotFound { .. }) => return Some(None),
+            Err(_) => return None,
+        };
+        floor::decode(Some(&body)).ok()
     }
 
     async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, UpdateVersion)>, DeployError> {

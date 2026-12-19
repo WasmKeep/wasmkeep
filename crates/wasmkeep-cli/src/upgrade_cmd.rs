@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
+use wasmkeep_cluster::app_changed;
 use wasmkeep_cluster::app_format::floor::Minor;
 use wasmkeep_cluster::generation_floor as gf;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
@@ -399,6 +400,38 @@ pub(crate) fn status_json(apps: &[AppUpgrade], this: Minor) -> Value {
     })
 }
 
+/// From the floor [`app_changed::SINCE`] on, an app's nodes read its
+/// change marker each period: a finalize at or above it writes the
+/// marker, so it exists before any other writer's (a node then reads
+/// one key, never a missing one). `false` if the write failed, said.
+async fn write_marker(
+    bucket: &ObjectStoreBucket,
+    tenant: &str,
+    app: &str,
+    floor: Minor,
+    say: &mut (dyn FnMut(String) + Send),
+) -> bool {
+    use wasmkeep_cluster::control::Keys as _;
+    if !app_changed::in_force(Some(floor)) {
+        return true;
+    }
+    let body = app_changed::body(&wasmkeep_cluster::control::new_request_id());
+    match bucket
+        .put_body(&app_changed::key("", tenant, app), body)
+        .await
+    {
+        Ok(_) => true,
+        Err(e) => {
+            say(format!(
+                "error: {tenant}/{app}: the floor is written; only the write of the app's change \
+                 marker failed ({e}). Its nodes still see every change within a minute; run \
+                 finalize again to write it"
+            ));
+            false
+        }
+    }
+}
+
 /// `finalize` over every app with registered nodes, or `only`: what it
 /// prints once done, and its exit code. `target` is the version that
 /// finalizes; `wait` the start check between the write and the second
@@ -455,6 +488,7 @@ pub(crate) async fn finalize(
         match upgrade::finalize_write(bucket, tenant, name, target, now(), horizon).await {
             Ok(Finalize::Already(floor)) => {
                 say(format!("{}: already finalized at {floor}", app.app));
+                failed |= !write_marker(bucket, tenant, name, floor, say).await;
                 settled.push((tenant, name, app, false));
             }
             Ok(Finalize::Raise(from, to)) => {
@@ -464,6 +498,7 @@ pub(crate) async fn finalize(
                     app.app,
                     from.map_or_else(|| app.floor_text(), |f| f.to_string())
                 ));
+                failed |= !write_marker(bucket, tenant, name, to, say).await;
                 written.push((tenant, name, app, true));
             }
             Err(why) => {
@@ -645,6 +680,30 @@ mod tests {
         let (out, code) = run(&b, None, v(0, 8), true).await;
         assert_eq!(code, 1, "{out}");
         assert!(out.contains("older than the cluster"), "{out}");
+    }
+
+    /// From the change marker's floor (0.17), a finalize writes the
+    /// marker of each app it raises or finds raised, so its nodes read a
+    /// marker that exists from then on; below it, none.
+    #[tokio::test]
+    async fn finalize_at_the_markers_floor_writes_each_apps_marker() {
+        use wasmkeep_cluster::app_changed;
+        let marker = |app: &str| app_changed::key("", "acme", app);
+        let b = bucket();
+        put(&b, "acme/shop", "a", "0.16.0", "live").await;
+        let (out, code) = run(&b, None, v(0, 16), true).await;
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(b.get(&marker("shop")).await.unwrap(), None);
+        put(&b, "acme/shop", "a", "0.17.0", "live").await;
+        put(&b, "acme/blog", "b", "0.17.0", "live").await;
+        let (out, code) = run(&b, None, app_changed::SINCE, true).await;
+        assert_eq!(code, 0, "{out}");
+        let first = b.get(&marker("shop")).await.unwrap().unwrap().0;
+        assert!(b.get(&marker("blog")).await.unwrap().is_some());
+        // Again, already finalized: written again.
+        let (out, code) = run(&b, Some("acme/shop"), app_changed::SINCE, true).await;
+        assert_eq!(code, 0, "{out}");
+        assert_ne!(b.get(&marker("shop")).await.unwrap().unwrap().0, first);
     }
 
     /// Each app has its own floor: one refused, the other finalized, and

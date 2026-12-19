@@ -1197,6 +1197,8 @@ fn app_delete_removes_both_prefixes_and_keeps_the_tombstone() {
         left,
         [
             "p/apps/acme/legacy-two/current",
+            // The change marker stays with the tombstone.
+            "p/apps/acme/legacy/changed",
             "p/apps/acme/legacy/deleted",
             "p/state/acme/other/owners/c/n",
         ]
