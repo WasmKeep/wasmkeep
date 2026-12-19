@@ -64,6 +64,17 @@ The text under a version's heading is its GitHub release text
 
 ### Changed
 
+- **A strict snapshot reads the database once** (#727). It used to read
+  the whole file twice, once to check it against the capture's checksums
+  and once to copy it, holding a second copy of the database in memory
+  while it did. It now reads it once, page by page, checks each page
+  against the checksum the capture recorded for it, and ships the pages
+  it checked: peak memory is the database's size instead of twice that,
+  and nothing read after the check can reach the snapshot. Every check of
+  the old one is kept: a length that is not a whole number of pages is
+  torn, and a page count or a page that differs from the capture loses
+  the capture, as before. No format changes; snapshots are byte for byte
+  the same.
 - **An alarm moved a little later keeps its index entry** (ADR 0009,
   amendment of 2026-12-18). An event that moves the alarm later by less
   than the sweep period, or the overdue age if that is shorter (10 s at
