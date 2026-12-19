@@ -332,6 +332,13 @@ class Shard(unittest.TestCase):
         self.assertEqual(s, shard.AutoStatus("stopped", "one key", "kv/m.0 0", 7, p, 5, "idle"))
         self.assertEqual(len(shard.encode_auto(None)), 8)
 
+    def test_the_policy_shard_bound_is_the_directorys(self):
+        self.assertEqual(shard.Policy().max_shards, 64)
+        for n in (64, 65, 4096):
+            self.assertIsNone(shard.Policy(max_shards=n).shape(), n)
+        self.assertEqual(shard.Policy(max_shards=4097).shape(), "max_shards must be 1 to 4096")
+        self.assertIsNotNone(shard.Policy(max_shards=0).shape())
+
     def test_shape_vectors(self):
         routes = shapes = 0
         for line in vectors("shard/shape-vectors.txt"):

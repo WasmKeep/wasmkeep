@@ -972,8 +972,8 @@ class Policy:
             return "merge_after, reopen_limit and interval must be above 0"
         if self.gap_ms < self.interval_ms:
             return "gap must be at least one interval"
-        if self.max_shards == 0 or self.max_shards > 64:
-            return "max_shards must be 1 to 64"
+        if self.max_shards == 0 or self.max_shards > directory.MAX_ENTRIES:
+            return "max_shards must be 1 to %d" % directory.MAX_ENTRIES
         if self.min_shards > self.max_shards:
             return "min_shards must be at most max_shards"
         if self.max_numbers != 0 and self.max_numbers < self.max_shards:
