@@ -990,6 +990,30 @@ fn owner_field_order_checks_live_hold_for_unmarked_commits_even_after_capture() 
     }
 }
 
+/// A database whose work was dropped unrun at a runtime's shutdown
+/// (#757) forgets its hold before it drops: no live-hold panic, and it
+/// still closes as batched capture closes, its main file and WAL as they
+/// were, the uncaptured commit kept for the next start.
+#[test]
+fn a_database_forgetting_its_hold_unrun_closes_quietly_and_keeps_its_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut db, hold) = actor(dir.path(), 1 << 30);
+    let path = db.path().to_owned();
+    let main = std::fs::read(&path).unwrap();
+    db.exec("INSERT INTO t VALUES ('uncaptured')", &[]).unwrap();
+    let wal = std::fs::read(format!("{}-wal", path.display())).unwrap();
+    db.forget_hold_unrun();
+    assert!(!db.batched_capture_enabled());
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(db)))
+        .expect("a database forgetting its hold unrun closes without the check");
+    assert_eq!(std::fs::read(&path).unwrap(), main);
+    assert_eq!(
+        std::fs::read(format!("{}-wal", path.display())).unwrap(),
+        wal
+    );
+    drop(hold);
+}
+
 #[test]
 fn externally_truncated_wal_reports_lost_without_advancing() {
     let dir = tempfile::tempdir().unwrap();

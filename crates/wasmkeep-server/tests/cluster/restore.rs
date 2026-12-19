@@ -1935,3 +1935,74 @@ async fn actor_restore_over_a_delete_survives_a_failed_history_listing() {
     );
     assert_eq!(read(a.addr, "relist").await, "1");
 }
+
+/// A history copied by hand under another actor's name (#648): the
+/// restore replays it, and the open refuses the database, naming both
+/// actors, instead of rewriting its address in a local commit no segment
+/// holds, after which every write would answer 503 without the cause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_copied_under_another_name_is_refused_naming_both() {
+    use futures_util::TryStreamExt as _;
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("wasmkeep_server=info")
+        .with_test_writer()
+        .try_init();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_with(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_secs(30),
+        "t",
+        test_actor_wasm(),
+    )
+    .await;
+    settle().await;
+    for expected in ["1", "2"] {
+        let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, expected), "{}", r.body);
+    }
+    let from = "state/default/default/actors/t/x/";
+    let listed: Vec<_> = store
+        .list(Some(&Key::from(from)))
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(!listed.is_empty(), "no history under {from}");
+    for meta in listed {
+        let key = meta.location.to_string();
+        let bytes = store
+            .get(&meta.location)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let to = format!("state/default/default/actors/t/y/{}", &key[from.len()..]);
+        store.put(&Key::from(to), bytes.into()).await.unwrap();
+    }
+    // Refused as an actor error (logged with its cause), every time, rather
+    // than served, and the restored file is left as it is: no local
+    // commit rewrote its address.
+    for _ in 0..2 {
+        let r = send(a.addr, "GET", "/actor/t/y/durable", "").await;
+        assert_eq!(
+            (r.status, r.body.trim()),
+            (500, "actor error"),
+            "served a copy of another actor"
+        );
+    }
+    let storage = wasmkeep_storage::Storage::new(
+        wasmkeep_storage::StorageConfig::new(dir.path()),
+        wasmkeep_server::state_dir(&StateRoot::new("", "default", "default")),
+    );
+    let refused = storage.open("t", "y").unwrap_err().to_string();
+    assert!(
+        refused.contains("default/t/x") && refused.contains("default/t/y"),
+        "{refused}"
+    );
+    // The actor whose history it is still serves.
+    let r = send(a.addr, "GET", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+}

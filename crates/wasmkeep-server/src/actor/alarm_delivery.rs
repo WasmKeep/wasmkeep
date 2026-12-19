@@ -42,7 +42,7 @@ impl ActorState {
         trace.run(async {
         self.chain = Arc::from(Vec::new());
         // The event runs on the class it takes now (ADR 0013).
-        if let Err(e) = self.refresh_class() {
+        if let Err(e) = self.refresh_class().await {
             // Nothing to run it; it stays in the database (and the
             // bucket's index), for a deploy that brings the class back.
             tracing::info!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "alarm: class no longer served");
@@ -470,8 +470,9 @@ impl ActorState {
                 }
             }
         };
+        let work = super::host::Unrun::new(db);
         let (db, read) = tokio::task::spawn_blocking(move || {
-            let mut db = db;
+            let mut db = work.run();
             let read = (|| {
                 Ok::<_, wasmkeep_storage::SqlError>((
                     db.meta(INIT_VERSION_KEY)?,

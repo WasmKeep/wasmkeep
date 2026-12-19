@@ -222,8 +222,9 @@ impl ActorState {
                 }
             }
         };
+        let work = super::host::Unrun::new(db);
         let (db, read) = tokio::task::spawn_blocking(move || {
-            let mut db = db;
+            let mut db = work.run();
             let read = db.alarm();
             (db, read)
         })

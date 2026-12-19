@@ -1298,3 +1298,95 @@ async fn a_call_the_node_cannot_run_now_is_logged_with_why() {
     assert!(lines[0].contains("cause=unconfigured"), "{}", lines[0]);
     assert!(lines[0].contains("TOKEN is not set"), "{}", lines[0]);
 }
+
+/// Counts the debug assertion "ActorDb dropped with uncaptured commits
+/// while its hold lives" in this test process (nextest runs each test in
+/// its own), wherever it fires: a panic on a blocking thread is caught by
+/// the pool and never reaches the test.
+pub(super) fn count_live_hold_trips() -> &'static std::sync::atomic::AtomicUsize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static TRIPPED: AtomicUsize = AtomicUsize::new(0);
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            if message.contains("uncaptured commits while its hold lives") {
+                TRIPPED.fetch_add(1, Ordering::SeqCst);
+            }
+            previous(info);
+        }));
+    });
+    &TRIPPED
+}
+
+/// #757, as it fired in the cluster suites: a runtime shutting down drops
+/// database work without running it (its blocking pool cancels the work
+/// still queued, and refuses work spawned once it shut down), while the
+/// batched hold of the state that asked for it may still live (the
+/// states are dropped on the runtime's other threads meanwhile). That is
+/// teardown, not a live loss: the connection closes without a checkpoint,
+/// the uncaptured commit still in its WAL. Such a drop must not trip the
+/// debug assertion that guards every other close of a database under a
+/// live hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn database_work_a_shut_down_runtime_drops_unrun_closes_without_the_live_hold_check() {
+    use futures_util::FutureExt as _;
+    use std::sync::atomic::Ordering;
+    let tripped = count_live_hold_trips();
+    let f = fixture(Duration::from_secs(60));
+    // A runtime already shut down: its pool refuses, and drops unrun, any
+    // work spawned on it.
+    let shut = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let handle = shut.handle().clone();
+    shut.shutdown_background();
+    let token = Arc::new(wasmkeep_storage::CaptureHold::default());
+    let job_token = Arc::clone(&token);
+    let refused = f
+        .mailboxes
+        .submit(&address("teardown"), move |host| {
+            Box::pin(async move {
+                host.with_db(|db| {
+                    db.exec("CREATE TABLE t(v)", &[]).unwrap();
+                    db.start_capture().unwrap();
+                })
+                .await
+                .unwrap();
+                host.ensure_batched_capture(&job_token).await.unwrap();
+                host.with_db(|db| db.exec("INSERT INTO t VALUES ('uncaptured')", &[]))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let refused = {
+                    let _shut = handle.enter();
+                    host.with_db(|_db| ())
+                        .now_or_never()
+                        .expect("a refused spawn ends at once")
+                };
+                assert!(host.db.is_none(), "the connection went with the work");
+                refused.map_err(|e| format!("{e:#}"))
+            })
+        })
+        .await
+        .unwrap();
+    let refused = refused.unwrap_err();
+    assert!(!refused.contains("panic"), "{refused}");
+    assert_eq!(
+        tripped.load(Ordering::SeqCst),
+        0,
+        "the live-hold check tripped"
+    );
+    drop(token);
+    // Closed without a checkpoint: the commit is still in the local files.
+    let mut db = f.storage.open("class", "teardown").unwrap();
+    let rows = db.query("SELECT v FROM t", &[]).unwrap();
+    assert_eq!(rows.values.len(), 1, "{rows:?}");
+}
