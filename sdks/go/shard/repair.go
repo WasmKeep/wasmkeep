@@ -307,6 +307,19 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 				how = "cancel"
 			}
 		}
+		// A cancel drops the target's copy, which may hold rows newer than
+		// what the source serves (#830): a source put back, even inside its
+		// round, sent them from the history the restore took back, and no
+		// line of check tells that apart from a keeper put back. A copy it
+		// has not opened is set aside first, its change ended with it:
+		// kept, reported, the operator's (the source's drop then finds the
+		// op ended there and deletes nothing). One cancelling already sent
+		// its target nothing past what it holds.
+		if how == "cancel" && c.Step != "cancelling" && tc != nil && tc.Step == "incoming" {
+			if t, ok := names.ShardNumber(c.Peer); ok {
+				steps = append(steps, Step{Kind: SetAside, Shard: t, Span: tc.Span, Op: op})
+			}
+		}
 		if how != "" {
 			steps = append(steps, Step{Kind: Adopt, Shard: n, Op: op, How: how, Version: m.Version})
 		}

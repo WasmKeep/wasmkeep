@@ -167,6 +167,17 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **`repair` no longer drops a target's copy when it cancels a change**
+  (#830, ADR 0049, amendment of 2026-12-19). When a shard was put back
+  behind its change's target and the keeper no longer held the grant,
+  `repair` cancelled the change, and the target dropped the copy it had
+  not opened. That copy could hold acknowledged writes newer than the
+  source's restore point, and `check` then read clean. `repair` now sets
+  the target's range `aside` before it cancels the change: kept, listed by
+  `check`, the operator's to export and clear (`Admin::clear_aside`). All
+  five SDKs' plans agree (`repair-vectors.txt`). A map where only the
+  keeper was put back now gets the aside too: the plan cannot tell the two
+  cases apart.
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither

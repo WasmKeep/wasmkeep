@@ -590,6 +590,13 @@ you do.
      keeper does not hold is cancelled, or, past its commit, finished; the
      keeper's counters are raised past every operation and shard number
      the shards and the bucket know.
+   - A change it cancels never drops its target's copy (0.17): the copy
+     the target has not opened is set `aside` first. If the source was
+     put back, that copy can hold writes newer than the source's restore
+     point, and `repair` cannot tell that from a keeper put back. Export
+     the aside rows and compare them with what the source serves. Then
+     `Admin::clear_aside` drops the copy if nothing in it is newer, or
+     rewrite the newer keys through the map before you drop it.
 
    It runs `check` again after its steps and returns the last report;
    run it again if it says a move is still running.
@@ -600,7 +607,8 @@ What `repair` leaves in the report is yours. Do this by hand, then run
 
 | Line | What to do |
 | --- | --- |
-| `none` after an `aside` | The range was set aside where no complete copy serves it. Export the aside rows, then put back the shard the directory names to a point where it served the range, or restore the map to a point with no change in progress. |
+| `none` after an `aside` | The range was set aside where no complete copy serves it. Export the aside rows, then put back the shard the directory names to a point where it served the range, or restore the map to a point with no change in progress. After a cancelled change (0.17), both the source's range and its target's copy can be aside, when the directory names the target: neither is complete. Export both and do as above; then rewrite, from the target's export, the keys it holds newer than what the map now serves. |
+| `aside` after a cancelled change | The target's copy of a change `repair` cancelled (0.17): kept, since it may hold writes the source lost in its restore. The report is clean. Export it and compare it with what the source serves; rewrite any newer keys through the map, then drop the copy with `Admin::clear_aside`. |
 | `two`, `unnamed` | Put back the shard the directory does not name (`wasmkeep actor restore`) to a point after its change ended, or restore the whole map to a point with no change in progress. Export its rows first (`wasmkeep actor export`) if both shards may have taken writes since: no rule can choose between them. |
 | `lost S OP RANGE` | The source `S` has deleted some or all of the range's rows, and the shard the map names serves none of it: writes the source deleted after the target's copy are on no shard. A source still `cleaning` stops deleting once its target refuses `open`, but not while the target answers that it ended the change, so export what the source holds first (`wasmkeep actor export`). Put back the change's target (the map names it) to a point after it opened the range. Putting back the source `S` to its `committed` step does not bring the range back: writes after the commit went to the target, and the source's copy lacks them. When several changes are past their commit over the range, the line names the newest. `repair` refuses while the report has this line. |
 | `stale S OP RANGE` | The change's target was put back to a point where it served the range itself, before the change: it serves rows older than the source `S` holds. Export the target's rows of the range if it took writes since, then put the target back to a point after it opened the range, or to one after the change it was put back before. `repair` refuses while the report has this line. |

@@ -2384,6 +2384,21 @@ bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r,
       if (opened || serves) how = forget;
       else if (ungranted) how = "cancel";
     }
+    /* A cancel drops the target's copy, which may hold rows newer than what
+     * the source serves (#830): a source put back, even inside its round,
+     * sent them from the history the restore took back, and no line of
+     * check tells that apart from a keeper put back. A copy it has not
+     * opened is set aside first, its change ended with it: kept, reported,
+     * the operator's (the source's drop then finds the op ended there and
+     * deletes nothing). One cancelling already sent its target nothing past
+     * what it holds. */
+    uint64_t t;
+    if (how && strcmp(how, "cancel") == 0 && strcmp(step, "cancelling") != 0 && tc &&
+        strcmp(tc->step, "incoming") == 0 && is_shard(p.names, c->peer, &t)) {
+      wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ASIDE, t);
+      x->span = tc->span;
+      x->op = cop;
+    }
     if (how) {
       wk_shard_step *x = push_step(&steps, WK_SHARD_STEP_ADOPT, n);
       x->op = cop;

@@ -318,6 +318,26 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             "copying" if ungranted => Some(Adopt::Cancel),
             _ => None,
         };
+        // A cancel drops the target's copy, which may hold rows newer than
+        // what the source serves (#830): a source put back, even inside its
+        // round, sent them from the history the restore took back, and no
+        // line of `check` tells that apart from a keeper put back. A copy
+        // it has not opened is set aside first, its change ended with it:
+        // kept, reported, the operator's (the source's drop then finds the
+        // op ended there and deletes nothing). One cancelling already sent
+        // its target nothing past what it holds.
+        if how == Some(Adopt::Cancel)
+            && c.step != "cancelling"
+            && let (Some(t), Some(tc)) = (names.shard_number(&c.peer), tc)
+            && tc.step == "incoming"
+        {
+            steps.push(RepairStep::Aside {
+                shard: t,
+                lo: tc.lo,
+                hi: tc.hi,
+                op,
+            });
+        }
         if let Some(how) = how {
             steps.push(RepairStep::Adopt {
                 shard: n,
