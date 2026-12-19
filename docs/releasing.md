@@ -77,9 +77,9 @@ latest attempt.
 
 The SDKs are published with every release from 0.2.0 on; 0.1.0 is on no
 registry. `scripts/release.sh` needs `git`, `gh` (logged in), Python 3.11
-or later, `cargo` (for `prepare`), `jq`, `curl`, `sha256sum` and `npm` (for
-`verify`). It refuses a working tree with changes, polls GitHub once a
-minute at most, and stops at the first thing that is not as expected,
+or later, `cargo` (for `prepare`), `jq`, `curl`, cosign 3 (for `tag` and
+`verify`), `sha256sum` and `npm` (for `verify`). It refuses a working tree with
+changes, polls GitHub once a minute at most, and stops at the first thing that is not as expected,
 printing the error. Run again, each command looks at what is already done
 and goes on from there.
 
@@ -109,10 +109,14 @@ and goes on from there.
    creates two annotated, signed tags on it with `git tag -s`: `vX.Y.Z` ("WasmKeep
    X.Y.Z") and `sdks/go/vX.Y.Z` ("WasmKeep Go SDK X.Y.Z"), with a signing
    key added to your GitHub account. It verifies both and pushes them
-   together (`git push --atomic`). `release.yml` checks that `vX.Y.Z` is
-   an annotated tag on the commit whose signature GitHub verifies, applies
+   together (`git push --atomic`). For tags already on origin, the tag
+   object IDs must match the signed local tags. `release.yml` checks that
+   `vX.Y.Z` is an annotated tag on the commit whose signature GitHub verifies, applies
    the CI rule above, builds and signs everything, pushes the image and
-   opens a **draft** release. `release.sh` waits for it, checks that the
+   opens a **draft** release. `release.sh` waits for it and verifies
+   `SHA256SUMS.sigstore.json` against `SHA256SUMS` with cosign, requiring
+   the identity `https://github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/vX.Y.Z`
+   and issuer `https://token.actions.githubusercontent.com`. It checks that the
    draft holds every file `SHA256SUMS` lists, each with its digest and its
    Sigstore bundle and nothing else, and publishes the draft as a
    pre-release, which starts `publish.yml`. It prints that run and stops.
@@ -130,8 +134,9 @@ and goes on from there.
    passed; everything else is as above. It never moves a tag that is
    already pushed, whichever commit it is on.
 5. **Approve the registries.** `publish.yml` first checks the release (the
-   tag is annotated and signed, with a signature GitHub verifies, and is the
-   version of every manifest, the CI rule above, the
+   two tags are annotated, signed with signatures GitHub verifies and on
+   the same commit, the version matches every manifest, the same cosign
+   check passes, CI passed under the rule above and the
    `registries` environment is protected), builds every package from that
    commit and asks each registry what it already has. Only then does each
    registry that lacks the version wait for a reviewer. Before approving,
@@ -150,7 +155,8 @@ and goes on from there.
    source archive, that crates.io has `wasmkeep-sdk` at it, that the Go
    module proxy and checksum database have `sdks/go/vX.Y.Z`, that
    `ghcr.io/wasmkeep/wasmkeep:X.Y.Z` exists, and it downloads the x86_64
-   tarball, checks its SHA-256 against `SHA256SUMS` and runs its
+   tarball, repeats the cosign check and checks the exact archive name and
+   SHA-256 before extracting it and running its
    `wasmkeep --version`. https://docs.wasmkeep.dev shows the new version's
    docs once `docs.yml` has run (it builds only from a verified signed
    release tag).
@@ -228,7 +234,18 @@ against its `SHA256SUMS` and a SHA-256 pinned in the script) on a local
 moto bucket, deploys a test app with rooms and their pushers, and moves
 one node at a time to the binary built from the checkout (drain, stop,
 swap, start, undrain). A version without a pinned SHA-256 is refused
-unless `OLD_SHA256` gives it.
+unless `OLD_SHA256` gives it. Each run verifies the signed manifest with
+cosign 3 as in step 4, checks the cached archive, extracts it afresh and
+checks the binary's version. For the old guest sources, point
+`MIXED_VERSION_OLD_SRC` at a new path outside the checkout or at a cache
+the script completed for that release. An existing directory without
+`.complete` is refused. Each build sets its own target directory regardless
+of `CARGO_TARGET_DIR`.
+
+For the 0.16 to 0.17 check, the new node must read the side app's
+`current` twice after readiness without polling the change marker. The
+script checks for HTTP 404 on the marker before the old CLI deletes the
+app, then checks the node's exit status and deletion message.
 
 After each step it checks durable writes, `actors.call` between every pair
 of nodes, alarms, secrets, env files, WebSocket room delivery, and

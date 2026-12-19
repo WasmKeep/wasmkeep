@@ -28,7 +28,7 @@
 # configuration, which this script never overrides.
 #
 # Needs: git, gh (logged in), python3 3.11+, cargo (prepare), jq, curl,
-# sha256sum, npm (verify).
+# cosign 3 (tag and verify), sha256sum, npm (verify).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -167,7 +167,7 @@ remote_tag_target() {
   # tag has none.
   if [ -n "$out" ]; then
     grep -q '\^{}$' <<<"$out" || die "origin's $name is a lightweight tag: release the next patch version instead"
-    awk '/\^\{\}$/ { print $1 }' <<<"$out"
+    awk '/\^\{\}$/ { commit=$1; next } { object=$1 } END { print commit, object }' <<<"$out"
   fi
 }
 
@@ -204,14 +204,16 @@ tag() {
     sha=$target
   fi
 
-  local name local_sha remote_sha missing=()
+  local name local_sha remote_sha remote_object remote missing=()
   for name in "$tag" "$go_tag"; do
     local_sha=$(tag_target "$name")
-    remote_sha=$(remote_tag_target "$name")
+    remote=$(remote_tag_target "$name")
+    read -r remote_sha remote_object <<<"$remote"
     if [ -n "$remote_sha" ]; then
       [ "$remote_sha" = "$sha" ] || die "origin's $name points at $remote_sha, not $sha: a tag is never moved; release the next patch version instead"
       [ -n "$local_sha" ] || git fetch --quiet origin "refs/tags/$name:refs/tags/$name"
       check_tag "$name" "$sha"
+      [ "$(git rev-parse "refs/tags/$name")" = "$remote_object" ] || die "origin's $name differs from the signed local tag"
       say "$name is on origin already, at $sha"
     else
       [ -z "$local_sha" ] || [ "$local_sha" = "$sha" ] \
@@ -275,8 +277,9 @@ tag() {
   dir=$(mktemp -d)
   trap 'rm -rf "$dir"' EXIT
   printf '%s\n' "$release" > "$dir/release.json"
-  gh release download "$tag" --repo "$REPO" --pattern SHA256SUMS --dir "$dir" \
+  gh release download "$tag" --repo "$REPO" --pattern SHA256SUMS --pattern SHA256SUMS.sigstore.json --dir "$dir" \
     || die "cannot download SHA256SUMS of $tag"
+  bash scripts/verify-sums.sh "$tag" "$dir" || die "cannot authenticate SHA256SUMS of $tag"
   python3 -I scripts/release_bump.py check-assets "$dir/SHA256SUMS" "$dir/release.json" \
     || die "the files of $tag do not match its SHA256SUMS (above): look at the draft before anything else"
 
@@ -363,10 +366,10 @@ verify() {
   tarball_check() {
     local file="wasmkeep-$version-x86_64-unknown-linux-gnu.tar.gz" got
     [ "$(uname -sm)" = "Linux x86_64" ] || { echo "runs the x86_64 Linux binary: not on $(uname -sm)"; return 1; }
-    gh release download "v$version" --repo "$REPO" --pattern "$file" --pattern SHA256SUMS --dir "$dir" >/dev/null \
+    gh release download "v$version" --repo "$REPO" --pattern "$file" --pattern SHA256SUMS --pattern SHA256SUMS.sigstore.json --dir "$dir" >/dev/null \
       || { echo "cannot download $file"; return 1; }
-    (cd "$dir" && grep -F "  $file" SHA256SUMS | sha256sum -c --quiet -) || { echo "$file: SHA-256 differs from SHA256SUMS"; return 1; }
-    tar -xzf "$dir/$file" -C "$dir"
+    bash scripts/verify-sums.sh "$tag" "$dir" "$file" || { echo "cannot verify $file"; return 1; }
+    tar -xzf "$dir/$file" -C "$dir" || { echo "cannot extract $file"; return 1; }
     got=$("$dir/${file%.tar.gz}/wasmkeep" --version) || { echo "wasmkeep --version failed"; return 1; }
     [[ $got == *" $version" && $got != *+* ]] || { echo "wasmkeep --version says '$got'"; return 1; }
     echo "$got (SHA-256 as in SHA256SUMS)"

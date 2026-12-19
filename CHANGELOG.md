@@ -331,6 +331,10 @@ The text under a version's heading is its GitHub release text
   - Placement's per-peer budget forgets nodes gone from the view, as
     the budget of moves by load does. A cluster whose nodes keep coming
     back under new ids no longer grows it.
+- Release and mixed-version checks now require cosign 3 to verify the
+  signed checksums. The mixed-version check preserves unmarked source
+  directories and extracts the verified binary afresh on every run.
+
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither
