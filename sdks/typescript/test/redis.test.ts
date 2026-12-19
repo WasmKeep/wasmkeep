@@ -148,6 +148,16 @@ test("helpers read one kind of reply each", () => {
   assert.equal(redis.isNil(status), false);
 });
 
+test("a script can write then answer an error", () => {
+  reset();
+  next.error = { tag: "server", val: "ERR script failed" };
+  const script = "redis.call('INCR', KEYS[1]); return redis.error_reply('ERR script failed')";
+  assert.throws(
+    () => redis.command("cache", ["EVAL", script, "1", "counter"]),
+    (e: unknown) => e instanceof redis.RedisError && e.unknownOutcome && !e.safeToRetry,
+  );
+});
+
 test("command's errors: the server's, or the connection's", () => {
   reset();
   next.error = { tag: "server", val: "WRONGTYPE Operation against a key holding the wrong kind of value" };
@@ -160,7 +170,7 @@ test("command's errors: the server's, or the connection's", () => {
       e.detail.startsWith("WRONGTYPE") &&
       e.message === "server: WRONGTYPE Operation against a key holding the wrong kind of value" &&
       !e.safeToRetry &&
-      !e.unknownOutcome,
+      e.unknownOutcome,
   );
   next.error = { tag: "connect", val: { tag: "unavailable", val: "pool busy" } };
   assert.throws(

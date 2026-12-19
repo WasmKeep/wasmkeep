@@ -107,7 +107,7 @@ test("apply vectors: skip, apply, gap, the answer", () => {
 
 test("flush vectors: the durable point, the send, the deletes, the next alarm", () => {
     const lines = vectors("flush-vectors.txt");
-    assert.equal(lines.length, 16);
+    assert.equal(lines.length, 17);
     for (const line of lines) {
         const p = line.split("|"), a = nums(p[0]), s = newState();
         for (let i = 0n; i < a[0]; i++)

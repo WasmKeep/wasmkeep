@@ -88,16 +88,14 @@ pub(crate) fn run(args: &ListArgs) -> anyhow::Result<()> {
     let (store, prefix) = wasmkeep_cli::open_bucket_unchecked(&args.bucket)?;
     crate::check_layout(&args.bucket, &store, &prefix, tenant)?;
     let root = StateRoot::new(&prefix, tenant, app);
-    let folder = format!("{}/", root.bucket_key(Family::History, &args.class));
+    let key = Key::from(root.bucket_key(Family::History, &args.class));
+    let folder = format!("{key}/");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     // Every page of the listing: `list_with_delimiter` reads them all.
     let listing = rt
-        .block_on(wasmkeep_server::history::list_with_delimiter(
-            &store,
-            &Key::from(folder.trim_end_matches('/')),
-        ))
+        .block_on(wasmkeep_server::history::list_with_delimiter(&store, &key))
         .map_err(|e| anyhow::anyhow!("listing {folder}: {e}"))?;
     let names = names_in(
         &folder,

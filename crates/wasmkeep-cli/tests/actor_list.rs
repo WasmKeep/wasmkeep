@@ -10,18 +10,93 @@
 
 use std::process::{Command, Output};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::TryStreamExt;
+use futures_util::future::join_all;
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
+use tokio::runtime::Runtime;
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
+/// Only keys we created, even on a partial setup or a failed assertion.
+struct Fixtures<'a> {
+    rt: &'a Runtime,
+    store: &'a Arc<dyn ObjectStore>,
+    created: Vec<Path>,
+}
+
+impl Fixtures<'_> {
+    fn put(&mut self, puts: &[(Path, PutPayload)]) -> object_store::Result<()> {
+        for chunk in puts.chunks(32) {
+            // Drain the whole chunk before returning an error.
+            let writes = chunk.iter().map(|(path, body)| {
+                self.store
+                    .put_opts(path, body.clone(), PutMode::Create.into())
+            });
+            let results = self.rt.block_on(join_all(writes));
+            let mut error = None;
+            for ((path, _), result) in chunk.iter().zip(results) {
+                match result {
+                    Ok(_) => self.created.push(path.clone()),
+                    Err(e) => error = Some(e),
+                }
+            }
+            if let Some(e) = error {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Fixtures<'_> {
+    fn drop(&mut self) {
+        let mut failed = false;
+        for chunk in self.created.chunks(32) {
+            let results = self
+                .rt
+                .block_on(join_all(chunk.iter().map(|path| self.store.delete(path))));
+            for result in results {
+                if let Err(e) = result {
+                    eprintln!("fixture cleanup failed: {e}");
+                    failed = true;
+                }
+            }
+        }
+        assert!(
+            !failed || std::thread::panicking(),
+            "fixture cleanup failed"
+        );
+    }
+}
+
+#[test]
+fn partial_setup_leaves_only_the_preexisting_key() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let existing = Path::from("test/existing");
+    rt.block_on(store.put(&existing, "old".into())).unwrap();
+    {
+        let mut fixtures = Fixtures {
+            rt: &rt,
+            store: &store,
+            created: Vec::new(),
+        };
+        assert!(
+            fixtures
+                .put(&[
+                    (existing, "replacement".into()),
+                    (Path::from("test/new"), "new".into())
+                ])
+                .is_err()
+        );
+    }
+    assert_eq!(
+        rt.block_on(keys(&store, "test")),
+        [("test/existing".into(), 3)]
+    );
 }
 
 fn list(args: &[&str]) -> Output {
@@ -69,7 +144,7 @@ fn list_reads_the_actors_of_a_class_from_a_real_bucket() {
         eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
         return;
     };
-    let prefix = format!("actor-list-{}-{}", std::process::id(), now_ms());
+    let prefix = format!("actor-list-{:016x}/team%blue", getrandom::u64().unwrap());
     let url = format!("s3://{bucket}/{prefix}");
     let store: Arc<dyn ObjectStore> = Arc::new(
         object_store::aws::AmazonS3Builder::from_env()
@@ -96,8 +171,8 @@ fn list_reads_the_actors_of_a_class_from_a_real_bucket() {
     };
     let mut puts = Vec::new();
     for name in [
-        "users", "users.0", "users.1", "users.2", "users.10", "users.02", "users.x", "Room",
-        "people.7",
+        "room/a%b", "users", "users.0", "users.1", "users.2", "users.10", "users.02", "users.x",
+        "Room", "people.7",
     ] {
         puts.push(history(&shop, "kv", name));
     }
@@ -109,25 +184,19 @@ fn list_reads_the_actors_of_a_class_from_a_real_bucket() {
     puts.push(history(&shop, "other", "users.5"));
     puts.push(history(&blog, "kv", "users.99"));
     puts.push(history(&shop, "long", &"x".repeat(400)));
-    rt.block_on(async {
-        let mut set = tokio::task::JoinSet::new();
-        for chunk in puts.chunks(32) {
-            for (path, body) in chunk.iter().cloned() {
-                let store = Arc::clone(&store);
-                set.spawn(async move { store.put(&path, body).await.unwrap() });
-            }
-            while let Some(r) = set.join_next().await {
-                r.unwrap();
-            }
-        }
-    });
+    let mut fixtures = Fixtures {
+        rt: &rt,
+        store: &store,
+        created: Vec::new(),
+    };
+    fixtures.put(&puts).unwrap();
     let before = rt.block_on(keys(&store, &prefix));
-    assert_eq!(before.len(), 9 + 1_001 + 3);
+    assert_eq!(before.len(), 10 + 1_001 + 3);
 
     // The class's actors, in name order, decoded.
     let all = [
-        "Room", "people.7", "users", "users.0", "users.02", "users.1", "users.10", "users.2",
-        "users.x",
+        "Room", "people.7", "room/a%b", "users", "users.0", "users.02", "users.1", "users.10",
+        "users.2", "users.x",
     ];
     let out = list(&["acme/shop", "kv", "--bucket", &url]);
     assert_eq!(ok(&out).lines().collect::<Vec<_>>(), all);

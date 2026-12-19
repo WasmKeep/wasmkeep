@@ -23,10 +23,10 @@
  * Replies come back as a {@link Value} tree. **What an error means**
  * ({@link RedisError}): `safeToRetry` when nothing of the call reached the
  * server (`unavailable`); `unknownOutcome` when what it changes may have
- * happened (`timeout`, `unknown-outcome`, `too-large`: a Redis reply is
- * read after its command ran). The host never sends a command twice: a
- * retry is the caller's, and a write retried after an unknown outcome
- * must be keyed (`SET key value NX`).
+ * happened (`server`, `timeout`, `unknown-outcome`, `too-large`).
+ * A script or function can write before returning an error.
+ * The host never sends a command twice. A retry is the caller's, and a
+ * write retried after an unknown outcome must be keyed (`SET key value NX`).
  *
  * A module of its own, never re-exported by `@wasmkeep/sdk` or
  * `@wasmkeep/sdk/front`: a component that does not import it imports no
@@ -88,7 +88,8 @@ export type RedisErrorKind = (typeof REDIS_ERROR_KINDS)[number];
 
 /** Why a call failed (ADR 0032, section 10).
  * - `server`: the server answered an error to `command` (`WRONGTYPE ...`);
- *   the command did not run. Its text, as a `pipeline`'s or an `atomic`'s
+ *   a script or function can write before returning an error.
+ *   Its text, as a `pipeline`'s or an `atomic`'s
  *   error result's and an `error` node's, is the server's first word (when
  *   it is 1 to 16 letters `A-Z`, else `ERR`) and the node's own text
  *   (`WRONGTYPE wrong kind of value for the command; the server's text is
@@ -124,7 +125,7 @@ export class RedisError extends Error {
   /** What the call changes may have happened: run it again only if it is
    * keyed, so that a second run changes nothing. */
   get unknownOutcome(): boolean {
-    return this.kind === "timeout" || this.kind === "unknown-outcome" || this.kind === "too-large";
+    return this.kind === "server" || this.kind === "timeout" || this.kind === "unknown-outcome" || this.kind === "too-large";
   }
 
   /** Nothing of the call reached the server (`unavailable`): running it

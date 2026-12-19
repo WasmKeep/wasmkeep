@@ -403,7 +403,8 @@ export function alarm(c: Config, afterDurable?: () => void): void {
         try {
             shape(c, tree, s);
         }
-        catch {
+        catch (e) {
+            console.error(`aggregate: setup of ${tree} failed: ${e instanceof Error ? e.message : String(e)}`);
             failed = true;
         }
     }

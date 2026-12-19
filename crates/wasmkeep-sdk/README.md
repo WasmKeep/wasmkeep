@@ -297,7 +297,8 @@ commands, the subscribe family, `SELECT`, `MULTI` and the others that
 would change a pooled connection are refused before anything is sent
 (`Error::NotAllowed`). Errors say what may have happened as `pg`'s do
 (`is_safe_to_retry()`, `is_unknown_outcome()`); `Error::Server` is the
-server's answer to a `command`, and `TooLarge` means the commands ran
+server's answer to a `command`. Its outcome is unknown because a script
+or function can write before returning an error. `TooLarge` means the commands ran
 and only their replies are lost. Key every write (`SET ... NX`, or a
 script that checks and writes in one step; `examples/redis` shows one).
 A component imports `wasmkeep:connect/redis` only if it calls these
