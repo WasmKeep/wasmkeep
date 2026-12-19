@@ -7,11 +7,7 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## Unreleased
-
-The heartbeat-reads change under "Changed" and a fix to the tutorial
-scripts' check-output reading merged after the commit 0.16.1 was cut
-from: they ship in the next release, not in 0.16.1.
+## 0.17.0 (unreleased)
 
 ### Added
 
@@ -130,10 +126,12 @@ from: they ship in the next release, not in 0.16.1.
   alone, with its mutant.
 - **One change marker per app: a node at rest reads one key of its app a
   period, not six** (ADR 0056, option 3; ADR 0028, amendment of
-  2026-12-18). Every command that writes `current`, the tombstone, a restore's fence, `recreated`,
-  `restored` or `secrets/current` then rewrites
-  `apps/<tenant>/<app>/changed`, and fails if it cannot. Once the app's
-  upgrade floor is 0.17, nodes read the six keys only when the marker
+  2026-12-18). Every command that writes `current`, the tombstone, a
+  restore's fence, `recreated`, `restored` or `secrets/current` then
+  rewrites `apps/<tenant>/<app>/changed`, and fails if it cannot.
+  To raise the app's upgrade floor to 0.17, run
+  `wasmkeep cluster upgrade finalize` with the 0.17 CLI and `--yes`.
+  Once the floor is raised, nodes read the six keys only when the marker
   changed, at their start and once a minute: about 0.43 GET/s per app and
   node at rest instead of 2, almost none of them answered "not found".
   Before the finalize nothing changes, so a delete by a 0.16 `wasmkeep` is
