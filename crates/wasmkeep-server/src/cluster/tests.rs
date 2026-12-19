@@ -515,6 +515,17 @@ fn stall_tolerant_node(id: &str, store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
     Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap()
 }
 
+/// Blocks this test's thread for 900 ms, as a loaded CI runner or a slow
+/// synchronous SQLite call does on a current-thread runtime: no task of
+/// the runtime runs meanwhile, the node lease's renewal included. That is
+/// past the 800 ms a [`fast_node`] hold acts after its last renewal, and
+/// well within a [`stall_tolerant_node`]'s. The replication tests that
+/// call it do so where CI saw them answer `Late` or find the node lease
+/// not valid, so they keep passing only on a node that tolerates the stall.
+fn busy_runner_stall() {
+    std::thread::sleep(Duration::from_millis(900));
+}
+
 #[tokio::test]
 async fn a_second_process_with_a_live_node_id_takes_no_lease() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
@@ -5100,7 +5111,7 @@ async fn a_re_acquire_inherits_the_head_its_predecessor_froze() {
     use wasmkeep_cluster::recorded_head::Completeness;
     use wasmkeep_storage::{Storage, StorageConfig};
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -5126,6 +5137,7 @@ async fn a_re_acquire_inherits_the_head_its_predecessor_froze() {
     db.exec("CREATE TABLE t(v)", &[]).unwrap();
     db.start_capture().unwrap();
     let all = db.snapshot().unwrap();
+    busy_runner_stall();
     replica
         .ship_snapshot(&all, SnapshotKind::First)
         .await
@@ -5816,7 +5828,7 @@ async fn a_floor_collected_away_is_proven_by_a_later_generation() {
         )
         .await
         .unwrap();
-    let a = fast_node("a", &store);
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -5830,6 +5842,7 @@ async fn a_floor_collected_away_is_proven_by_a_later_generation() {
     let dir = tempfile::tempdir().unwrap();
     let storage = storage_in(dir.path());
     let mut db = storage.open("c", "x").unwrap();
+    busy_runner_stall();
     // g1: H.
     let hold = LeaseHold::acquire(&a, &x).await.unwrap();
     let g1 = hold.generation().unwrap();
@@ -5912,7 +5925,7 @@ async fn a_floor_collected_away_is_proven_by_a_later_generation() {
         .await
         .unwrap();
     // A fresh node, no local evidence: it activates from P.
-    let c = fast_node("c", &store);
+    let c = stall_tolerant_node("c", &store);
     c.identity().await.unwrap();
     wait_lease_valid(&c).await;
     let hold = LeaseHold::acquire(&c, &x).await.unwrap();

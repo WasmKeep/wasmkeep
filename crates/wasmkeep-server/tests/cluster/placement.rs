@@ -95,9 +95,10 @@ enum Answer {
 
 /// A peer of `default/default` that only this test runs: its heartbeat
 /// written every 100 ms, announcing `place` with room for 100 residents,
-/// and an HTTP listener that records every actor hop it reads.
+/// and an HTTP listener that records every actor hop it reads, with when
+/// it read it.
 struct FakePeer {
-    hops: Arc<Mutex<Vec<String>>>,
+    hops: Arc<Mutex<Vec<(std::time::Instant, String)>>>,
     answer: Arc<AtomicU8>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -116,7 +117,17 @@ impl FakePeer {
     }
 
     fn hops(&self) -> Vec<String> {
-        self.hops.lock().unwrap().clone()
+        self.hops
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, head)| head.clone())
+            .collect()
+    }
+
+    /// When hop `i` was read.
+    fn hop_at(&self, i: usize) -> std::time::Instant {
+        self.hops.lock().unwrap()[i].0
     }
 }
 
@@ -173,7 +184,7 @@ async fn fake_peer(store: &Arc<dyn ObjectStore>, answer: Answer) -> FakePeer {
                             .await;
                         continue;
                     }
-                    seen.lock().unwrap().push(head);
+                    seen.lock().unwrap().push((std::time::Instant::now(), head));
                     let reply: &[u8] = match mode.load(Ordering::SeqCst) {
                         0 => b"HTTP/1.1 503 Service Unavailable\r\nx-wasmkeep-placed: refused\r\ncontent-length: 0\r\n\r\n",
                         1 => b"HTTP/1.1 200 OK\r\nx-wasmkeep-node: fake\r\ncontent-length: 2\r\n\r\nok",
@@ -283,6 +294,34 @@ async fn each_answer_to_a_placed_hop_is_handled_as_the_table_says() {
 
     // Refused: run here, by the ordinary path, and the peer backed off.
     let (refused, reply) = wake_until_hop(&a, &fake, "r", 0).await;
+    // Backed off for a heartbeat horizon: the next wake stays, unsent. It
+    // goes at once, before the checks below: a node that reaches it only
+    // once the horizon has passed (a loaded runner) may send it, as the
+    // table says, so the count is checked only for a wake that was over
+    // (its placement decided) within the horizon of the refusal. A
+    // refused wake-up itself is never sent again, whenever this runs.
+    let kept = wake(&a, "kept-0").await;
+    let kept_by = std::time::Instant::now();
+    assert_eq!((kept.status, kept.node.as_deref()), (200, Some("a")));
+    let hops = fake.hops();
+    let horizon = Duration::from_millis(wasmkeep_server::heartbeat_horizon_ms(
+        Duration::from_millis(100),
+        &LeaseConfig::new(1_000, 200, 200, 100).unwrap(),
+    ));
+    if kept_by < fake.hop_at(0) + horizon {
+        assert_eq!(hops.len(), 1, "sent while backed off: {hops:#?}");
+    }
+    let refused_path = format!("/actor/t/{refused}/");
+    assert_eq!(
+        hops.iter()
+            .filter(|h| h
+                .split(' ')
+                .nth(1)
+                .is_some_and(|p| p.starts_with(&refused_path)))
+            .count(),
+        1,
+        "the refused wake-up sent twice: {hops:#?}"
+    );
     assert_eq!(
         (reply.status, reply.node.as_deref()),
         (200, Some("a")),
@@ -304,15 +343,12 @@ async fn each_answer_to_a_placed_hop_is_handled_as_the_table_says() {
         "{hop}"
     );
     assert_eq!(header_of(hop, "x-wasmkeep-forwarded"), Some("1"), "{hop}");
-    // Backed off for a heartbeat horizon: the next wake stays, unsent.
-    let r = wake(&a, "kept-0").await;
-    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
-    assert_eq!(fake.hops().len(), 1);
 
     // Answered: returned as it is, and the next request follows the hint.
     fake.set(Answer::Serve);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let (served, reply) = wake_until_hop(&a, &fake, "s", 1).await;
+    let before = fake.hops().len();
+    let (served, reply) = wake_until_hop(&a, &fake, "s", before).await;
     assert_eq!(
         (reply.status, reply.node.as_deref()),
         (200, Some("fake")),
@@ -349,7 +385,10 @@ async fn each_answer_to_a_placed_hop_is_handled_as_the_table_says() {
     assert_eq!(lease_holder(&store, &dropped).await, None);
 
     // A client's mark, with the forwarded mark: handled as that forward
-    // is (here, never forwarded again), and never counted as placed.
+    // is (here, never forwarded again), and never counted as placed. Here
+    // means run, or refused by this node's own admission when its ten
+    // slots are full: every wake above that was not placed stays
+    // resident, and a loaded runner needs more of them to see one placed.
     fake.set(Answer::Serve);
     let r = send(
         a.addr,
@@ -358,11 +397,12 @@ async fn each_answer_to_a_placed_hop_is_handled_as_the_table_says() {
         "x-wasmkeep-placed: 900\r\nx-wasmkeep-forwarded: 1\r\nx-wasmkeep-app: default/default\r\n",
     )
     .await;
-    assert_eq!(
-        (r.status, r.node.as_deref()),
-        (200, Some("a")),
-        "{}",
-        r.head
+    let full = r.status == 503 && r.body.trim() == "actor capacity unavailable";
+    assert!(
+        full || (r.status, r.node.as_deref()) == (200, Some("a")),
+        "{}{}",
+        r.head,
+        r.body
     );
     assert_eq!(r.header("x-wasmkeep-placed"), None);
     assert!(!fake.hops().iter().any(|h| h.contains("/actor/t/forged/")));
