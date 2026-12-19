@@ -203,9 +203,12 @@ and over. Another order (the longest here, the smallest database) is
 
 **The look is advisory.** Between the look and the move's job an event
 can arrive. The move closes the actor's sockets first and then waits for
-its job behind the queued events, 30 s at most; an event that runs
-longer ends the move `busy`, with the sockets already closed and the
-actor still here. That costs those clients one reconnect for nothing,
+its job behind the queued events: the 30 s cover the queue and the job's
+start only. A job that started is waited for, however long its flush and
+its release take, and it looks once more, after the flush, whether the
+node drains or the target can no longer take actors, keeping the actor
+if so. An event that runs past the 30 s ends the move `busy`, with the
+sockets already closed and the actor still here. That costs those clients one reconnect for nothing,
 and the actor a backoff. It is the existing move's behaviour, met more
 often by a rule that picks actors itself.
 

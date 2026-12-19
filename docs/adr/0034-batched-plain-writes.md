@@ -587,9 +587,12 @@ trip of its last event.
 
 A move records its target and deadline (`Move.until_ms`, 30 s) **after**
 the flush, so the flush does not use the routing window. `HAND_OVER_WAIT`
-and `MOVE_WAIT` (30 s) count the job's flush with the events before it;
-a flush that outlasts them leaves the job queued, which finishes it or
-answers `Busy` when its turn comes, as a long event does today.
+and `MOVE_WAIT` (30 s) counted the job's flush with the events before it;
+a flush that outlasted them left the job queued, which finished it or
+answered `Busy` when its turn came, as a long event does. Since 0.17
+(#845 and #848) they cover the job's queueing and start only: a
+job claims its attempt as it starts, and is then waited for, flush and
+release included; one that starts after the wait does nothing.
 
 ### 7. Snapshots and resets only at the acknowledged head
 

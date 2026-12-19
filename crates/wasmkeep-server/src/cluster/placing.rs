@@ -133,6 +133,12 @@ impl Placing {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    /// Tests: the nodes the budget keeps credit for.
+    #[cfg(test)]
+    pub(super) fn budget_nodes(&self) -> usize {
+        self.lock().budget.len()
+    }
 }
 
 /// The value of a placed mark: exactly one, decimal digits only.
@@ -298,6 +304,11 @@ impl Cluster {
         let now = Instant::now();
         let mut state = self.placing.lock();
         state.backoff.retain(|_, until| *until > now);
+        // Credit for nodes gone from the view is forgotten: one seen again
+        // has a new heartbeat, whose credit starts at zero anyway.
+        state
+            .budget
+            .retain(|node| rows.iter().any(|(id, ..)| id == node));
         let peers: Vec<placement::Peer<'_>> = rows
             .iter()
             .map(|(id, peer, reachable, beat)| placement::Peer {

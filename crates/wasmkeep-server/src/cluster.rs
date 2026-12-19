@@ -2450,6 +2450,49 @@ impl Cluster {
                 .is_some_and(|p| p.can_take)
     }
 
+    /// Tests: `id` in the view, a live peer of this app, `serving`, that
+    /// answers take calls ([`Self::can_take`]).
+    #[cfg(test)]
+    pub(crate) fn add_take_peer_for_tests(&self, id: &str) {
+        let peer = Peer {
+            plain: Some(format!("http://{id}")),
+            tls: None,
+            app: self.serves.clone(),
+            drain: Some(DrainState::Serving),
+            can_take: true,
+            can_handoff: true,
+            can_end: true,
+            can_blobs: true,
+            instance: None,
+            can_place: false,
+            can_load_moves: false,
+            pool_claims: std::collections::BTreeMap::new(),
+            traces: false,
+            seen: None,
+            version: String::new(),
+            can_witness: false,
+            can_witness_landings: false,
+            can_witness_open: false,
+            witness_store: None,
+            serving_since: None,
+        };
+        self.peers
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_owned(), peer);
+    }
+
+    /// Tests: this node asked to drain, or no longer ([`Self::draining`]).
+    #[cfg(test)]
+    pub(crate) fn set_draining_for_tests(&self, draining: bool) {
+        let mut control = self.control.write().unwrap_or_else(|p| p.into_inner());
+        if draining {
+            control.draining.insert(self.node_id.clone());
+        } else {
+            control.draining.remove(&self.node_id);
+        }
+    }
+
     /// The move requests this node last read (ADR 0017).
     /// Those past their 5 minutes are left out, as a listing leaves them
     /// out: the intents are listed only when they change (ADR 0014,
