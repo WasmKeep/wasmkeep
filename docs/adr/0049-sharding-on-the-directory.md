@@ -1798,7 +1798,11 @@ from A1 to A10, it is here.
     protection needs both sides on 0.17.
   - The cost: an attempt delivered late (after its retry left) also
     reads as another history, and the source empties the target and
-    copies the range again. That costs a copy, never a row.
+    copies the range again. That costs a copy, never a row, only while
+    the target is behind the source. A target ahead of its source (it
+    took pages of a history the source's restore took back) holds rows
+    the source no longer has, and the reset deletes them: it costs rows
+    ([#835](https://github.com/WasmKeep/wasmkeep/issues/835)).
   - Either way, as for a target behind the copy (section 9), the source
     empties the target and copies again. Every reset takes a new round,
     past both the source's and the target's; `reset` carries it after the
@@ -1850,8 +1854,9 @@ it emitted alone until now.
   point. They were deleted, and `check` then read clean. Section 9 kept
   an `incoming` range "the only copy left" only when no change brings it;
   a change the repair cancels brings it, so the rule did not apply.
-- **The rule.** `repair` never drops a copy that may hold rows newer than
-  what the source serves after its restore. When it cancels a change
+- **The rule, for the cancel arm.** When `repair` cancels a change, it
+  never drops a copy that may hold rows newer than what the source serves
+  after its restore. When it cancels a change
   whose target holds a copy of that op it has not opened (the target's
   change of the op at `incoming`), it sets the target's range aside
   first, ending that change in the same step, as it does for an
@@ -1894,7 +1899,14 @@ it emitted alone until now.
   that failure; the counts are not broken down further). The larger runs
   take minutes: run them in release (`cargo nextest run --release`), as
   the default nextest timeout ends a debug run.
-- **Not changed here.** A source put back while the keeper still grants
-  its change is not the repair's: `check` reports it as a `change`, and
-  once the hold is lifted the protocol's guard (#686 item 1) empties the
-  target's copy and copies again. That copy can hold the same newer rows.
+- **Not changed here.** This amendment covers the cancel arm only. Two
+  other paths still empty a target's copy that is ahead of its source,
+  and [#835](https://github.com/WasmKeep/wasmkeep/issues/835) tracks
+  them:
+  - the commit arm: a fenced source put back behind a target that took a
+    later round is taken on from its commit, its `open` is refused as not
+    sealed, and the guard empties the target;
+  - after the hold is lifted: a source put back to `asked` or `copying`
+    while the keeper still grants its change reads as a `change`, which
+    the repair leaves alone, and the protocol's guard (#686 item 1) then
+    empties the target's copy and copies again.

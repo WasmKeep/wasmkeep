@@ -180,7 +180,10 @@ The text under a version's heading is its GitHub release text
   cases apart. When the directory already names the target, the source's
   range is then set aside as well, and a repair that used to end clean
   ends with the range served by none: neither copy is complete, and
-  `docs/deploy/backup-and-restore.md` says what to do.
+  `docs/deploy/backup-and-restore.md` says what to do. This covers the
+  cancel only: a change `repair` takes on from its commit, and the
+  protocol's own guard after the hold is lifted, can still empty a target
+  copy that is ahead of its source (#835).
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither
