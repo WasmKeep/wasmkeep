@@ -28,6 +28,10 @@
   [ADR 0044](0044-traces.md) (traces) and
   [ADR 0046](0046-a-write-acknowledged-once-another-node-holds-it.md)
   (`peer-held` classes).
+- Amended 2026-12-19 (after 0.16.1): a Redis server's error reaches the
+  guest as its checked first word and the node's text, its own text in
+  the node's log; see "Amendment of 2026-12-19: a Redis error keeps its
+  first word" at the end.
 - Amended 2026-12-18 (after 0.16.1): no text of a SQL server's error
   reaches the guest, which gets its codes and the node's text; the
   server's text goes to the node's log (section 9); see "Amendment of
@@ -1546,7 +1550,8 @@ guest only by a change to that type.
 **What it does not cover.** A server still chooses which valid SQLSTATE
 and error number to answer, and the rows, column names and command tags
 it returns are the guest's data. A Redis server's error (`server`) is
-still passed as sent.
+still passed as sent. (Since 2026-12-19 it is not; see the amendment of
+that date.)
 
 ## Amendment of 2026-12-18: transactions' follow-ups
 
@@ -1573,3 +1578,60 @@ Built after 0.16.1 (#631).
   the kind and the outcome. A lent connection still shows as `in_use` in
   `wasmkeep_connect_pool_connections`; `wasmkeep_connect_lent_connections`
   is the count of those lent.
+
+## Amendment of 2026-12-19: a Redis error keeps its first word
+
+Built after 0.16.1 (#808), as the amendment of 2026-12-18 did for SQL.
+A Redis or Valkey server's error reached the guest as sent, in
+`command`'s `server` error, a `pipeline`'s or an `atomic`'s result, an
+`error` node inside an array and the text of a block refused at `MULTI`
+or while queueing. A compromised server could write the binding's
+credentials there.
+
+**What the guest gets.** The error's first word, up to its first space,
+when it is 1 to 16 letters `A-Z` (`ERR`, `WRONGTYPE`, `NOSCRIPT`,
+`BUSYGROUP`, a module's own), else `ERR`; then a space and the node's
+text: a name from a fixed table for the common words, and `the server's
+text is in the node's log`
+(`WRONGTYPE wrong kind of value for the command; the server's text is in
+the node's log`). Code that matched the first word still does; code that
+read more of the text does not. A block refused while queueing keeps the
+node's own prefix (`command 1 was refused while queueing: ERR ...`).
+
+**What the operator's log gets.** One line at `info` per error handed
+on, with the app, the binding's label and the word (read again from the
+text once the password is replaced, so a password written as the word
+is not logged beside its marker), the server's text
+escaped, cut and with the password replaced exactly as a SQL error's
+is, under the same rate (the two kinds share one budget per app and one
+for the process). A guest chooses much of that text (a script's
+`error_reply`, a key it names) and one pipeline can answer a hundred
+errors, so the rate matters as much as for SQL. An error the node reads
+and does not hand on (a block's `EXECABORT` after a refused command, the
+answers of the handshake and the script probes) is not logged.
+
+**Where it is cut.** Where the reader hands a guest's answer on: a
+whole reply's error and an `error` node of a reply read under a guest's
+budget, and the refusals of a block, which are read under a control
+budget, cut when they become the block's answer. The node's text is
+charged against the answer's byte cap as kept: where it is longer than
+the server's, the difference is charged too, so a cluster pipeline,
+which weighs its parts' replies as kept, and one server agree. The
+texts waiting for the log are bounded by the same caps. The node's own checks
+read the text first and are unchanged: a redirect (cut to its kind and
+slot for the cluster router, or a fixed text), `READONLY` in sentinel
+mode, the transient refusals of a block, `NOAUTH` and the script
+probes. The texts wait on the connection and the pool logs them once
+the call's answers are read, with the password of the pool the call ran
+on. Unlike a SQL error, the cut is not by a type: `error` nodes are the
+WIT's own strings, so a new path that hands on a server's error must
+cut it too.
+
+**What it does not cover.** The kept word is the server's choice: it
+can carry 16 letters (the longest standard words are about 12:
+`NOMASTERLINK`), and a password made only of 16 or fewer capital letters
+could be written as the word. The node does not compare the word with
+the password: a guest can make the server answer an error whose word it
+chooses (a script's `error_reply`), so a comparison would let it test
+guesses. Status replies, bulk strings and every other reply node are the
+guest's data, as rows are for SQL.

@@ -28,9 +28,10 @@
 //!
 //! No part of a URL is in a log line, a metric, a trace or an error: errors
 //! name the binding and a reason from a fixed list. The one exception is
-//! what a SQL server writes into its own error's text, which the node logs
-//! for the operator, bounded, and never gives the guest
-//! ([`server_error`]): a server that reflects the password puts it there.
+//! what a SQL or Redis server writes into its own error's text, which the
+//! node logs for the operator, bounded, and never gives the guest (a Redis
+//! error's checked first word aside, [`server_error`]): a server that
+//! reflects the password puts it there.
 
 pub(crate) mod breaker;
 mod endpoints;
@@ -61,6 +62,9 @@ use wasmkeep_wit::wasmkeep::connect::types::ConnectError;
 pub(crate) type PgError = server_error::ServerError<postgres::SqlError>;
 /// A MySQL server's error ([`server_error`]).
 pub(crate) type MysqlError = server_error::ServerError<wit_mysql::SqlError>;
+/// A Redis server's error: the guest's text, the first word kept, and the
+/// server's ([`server_error`], #808).
+pub(crate) type RedisError = server_error::ServerError<String>;
 
 /// What a call ended with, before it is mapped to the WIT's error.
 #[derive(Debug, Clone)]
@@ -78,7 +82,9 @@ pub(crate) enum Failure {
     /// The server answered an error: the guest gets its codes and the
     /// node's text, never the server's ([`server_error`]).
     Sql(PgError),
-    /// A Redis server answered an error.
+    /// A Redis server answered an error: its first word and the node's
+    /// text, cut where it was read ([`RedisError`]); or a NATS refusal in
+    /// the node's words.
     Server(String),
     /// A MySQL server answered an error, as [`Self::Sql`].
     Mysql(MysqlError),

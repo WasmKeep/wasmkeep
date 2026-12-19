@@ -88,7 +88,11 @@ export type RedisErrorKind = (typeof REDIS_ERROR_KINDS)[number];
 
 /** Why a call failed (ADR 0032, section 10).
  * - `server`: the server answered an error to `command` (`WRONGTYPE ...`);
- *   the command did not run;
+ *   the command did not run. Its text, as a `pipeline`'s or an `atomic`'s
+ *   error result's and an `error` node's, is the server's first word (when
+ *   it is 1 to 16 letters `A-Z`, else `ERR`) and the node's own text
+ *   (`WRONGTYPE wrong kind of value for the command; the server's text is
+ *   in the node's log`): match on the first word, never on the rest;
  * - `not-allowed`: the binding does not exist, is not a Redis binding, this
  *   class is not listed, it has no URL, or the command was refused before
  *   anything was sent (a blocking command, one that changes the

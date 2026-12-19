@@ -325,9 +325,16 @@ async fn a_command_a_pipeline_and_an_atomic_block_run() {
         post(&node, "a", "command", &format!("GET\n{k}")).await,
         "Bulk([118, 49])"
     );
-    // A server error answers `server`.
+    // A server error answers `server`: its first word and the node's text
+    // (#808).
+    const IN_THE_LOG: &str = "the server's text is in the node's log";
     let e = post(&node, "a", "command", &format!("INCR\n{k}")).await;
-    assert!(e.starts_with("error: Server(\"ERR"), "{e}");
+    assert_eq!(e, format!("error: Server(\"ERR {IN_THE_LOG}\")"));
+    let e = post(&node, "a", "command", &format!("LPUSH\n{k}\nx")).await;
+    assert_eq!(
+        e,
+        format!("error: Server(\"WRONGTYPE wrong kind of value for the command; {IN_THE_LOG}\")")
+    );
     // A pipeline with an error in the middle: one result each.
     let n = key("n");
     let piped = post(
@@ -339,7 +346,7 @@ async fn a_command_a_pipeline_and_an_atomic_block_run() {
     .await;
     let piped: Vec<&str> = piped.lines().collect();
     assert_eq!(piped[0], "Integer(1)");
-    assert!(piped[1].starts_with("err ERR"), "{piped:?}");
+    assert_eq!(piped[1], format!("err ERR {IN_THE_LOG}"), "{piped:?}");
     assert_eq!(piped[2], "Integer(2)");
     // An atomic block: run together; a run-time error undoes nothing.
     let block = post(
@@ -351,12 +358,15 @@ async fn a_command_a_pipeline_and_an_atomic_block_run() {
     .await;
     let block: Vec<&str> = block.lines().collect();
     assert_eq!(block[0], "Integer(3)");
-    assert!(block[1].starts_with("err ERR"), "{block:?}");
+    assert_eq!(block[1], format!("err ERR {IN_THE_LOG}"), "{block:?}");
     assert_eq!(block[2], "Integer(1)");
     // A command refused while queueing: none of the block runs.
     let refused = post(&node, "a", "atomic", &lines(&[&["INCR", &n], &["SET", &k]])).await;
     assert!(
-        refused.contains("NotAllowed") && refused.contains("command 1 was refused"),
+        refused.contains("NotAllowed")
+            && refused.contains(&format!(
+                "command 1 was refused while queueing: ERR {IN_THE_LOG}"
+            )),
         "{refused}"
     );
     assert_eq!(raw(addr, 1, &["GET", &n]).await, "3");
@@ -380,7 +390,7 @@ async fn a_command_a_pipeline_and_an_atomic_block_run() {
     .await;
     assert_eq!(
         script,
-        "Array([Integer(1), Error(\"ERR inner\"), Array([Bulk([120])])])"
+        format!("Array([Integer(1), Error(\"ERR {IN_THE_LOG}\"), Array([Bulk([120])])])")
     );
     // Empty lists answer at once.
     assert_eq!(post(&node, "a", "pipeline", "").await, "");

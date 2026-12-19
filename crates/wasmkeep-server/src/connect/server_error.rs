@@ -13,6 +13,14 @@
 //! [`ServerError`] holds both halves, and only the guest's half leaves it
 //! ([`ServerError::into_guest`]): what the wire reads cannot reach the
 //! guest without going through here.
+//!
+//! A Redis server's error gets the same treatment (#808): the guest keeps
+//! its first word when it is 1 to [`MAX_WORD`] letters `A-Z` (`WRONGTYPE`,
+//! `NOSCRIPT`: what code branches on), else `ERR`, then the node's text
+//! ([`ServerError::redis`]); the server's text goes to the same log, under
+//! the same budget. The Redis reader cuts each error it hands on
+//! ([`super::redis`]); the node's own checks (`READONLY`, a redirect, the
+//! script probes) read the text first.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -63,21 +71,8 @@ impl ServerTextLog {
         let Some((sqlstate, code, text)) = failure.server_text() else {
             return;
         };
-        if text.is_empty() {
+        if text.is_empty() || !self.admit(app, binding) {
             return;
-        }
-        if !self.take() {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let dropped = self.dropped.swap(0, Ordering::Relaxed);
-        if dropped > 0 {
-            tracing::warn!(
-                app = %crate::logging::named(app),
-                binding,
-                dropped,
-                "connection {binding}: {dropped} server error texts not logged: over the rate"
-            );
         }
         tracing::info!(
             app = %crate::logging::named(app),
@@ -88,6 +83,43 @@ impl ServerTextLog {
             "connection {binding}: the server answered an error; the guest got its codes, \
              its text is only here"
         );
+    }
+
+    /// Logs a Redis server's error text (#808), as [`Self::log`] does a
+    /// SQL server's: with the word the guest kept (`error`), the password
+    /// replaced where the call ran.
+    pub(crate) fn log_redis(&self, error: &super::RedisError, app: &str, binding: &str) {
+        let text = error.server_text();
+        if text.is_empty() || !self.admit(app, binding) {
+            return;
+        }
+        tracing::info!(
+            app = %crate::logging::named(app),
+            binding,
+            error = error.logged_word(),
+            server = %clean(text.as_bytes()),
+            "connection {binding}: the server answered an error; the guest got its first word, \
+             its text is only here"
+        );
+    }
+
+    /// Whether a line may be logged now: within the budgets, logging the
+    /// count of those dropped before it; else counted.
+    fn admit(&self, app: &str, binding: &str) -> bool {
+        if !self.take() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            tracing::warn!(
+                app = %crate::logging::named(app),
+                binding,
+                dropped,
+                "connection {binding}: {dropped} server error texts not logged: over the rate"
+            );
+        }
+        true
     }
 
     /// A line from the app's budget, then the process's.
@@ -245,6 +277,82 @@ impl ServerError<wit_mysql::SqlError> {
     pub(crate) fn set_statement(&mut self, index: Option<u32>) {
         self.guest.statement = index;
     }
+}
+
+/// The longest first word of a Redis error the guest keeps, in bytes: the
+/// longest Redis and Valkey words are about 12 letters (`NOMASTERLINK`,
+/// `CLUSTERDOWN`), and a word is a channel of its own. An all-capital
+/// password of at most this many letters can still come back as the word.
+pub(crate) const MAX_WORD: usize = 16;
+/// The word given when the server's is not 1 to [`MAX_WORD`] letters
+/// `A-Z`: Redis's general error.
+const REDIS_UNKNOWN: &str = "ERR";
+
+impl ServerError<String> {
+    /// A Redis error line (without its `-`): the guest's text is the
+    /// checked first word, then the node's own (`WRONGTYPE wrong kind of
+    /// value for the command; the server's text is in the node's log`),
+    /// so code that matches the first word, by `startsWith` or by a split
+    /// on the space, still does.
+    pub(crate) fn redis(text: String) -> Self {
+        let word = checked_word(&text).unwrap_or(REDIS_UNKNOWN);
+        let guest = match redis_name(word) {
+            Some(name) => format!("{word} {name}; {IN_THE_LOG}"),
+            None => format!("{word} {IN_THE_LOG}"),
+        };
+        Self {
+            guest,
+            cut: text.len() > MAX_SERVER_TEXT,
+            server: bounded(text),
+        }
+    }
+
+    /// The word the guest kept.
+    #[cfg(test)]
+    fn word(&self) -> &str {
+        self.guest.split(' ').next().unwrap_or(REDIS_UNKNOWN)
+    }
+
+    /// The word for the log line: read again from the server's text once
+    /// [`Self::redact`] ran, so a password written as the word is not
+    /// logged beside its marker.
+    pub(crate) fn logged_word(&self) -> &str {
+        checked_word(&self.server).unwrap_or(REDIS_UNKNOWN)
+    }
+}
+
+/// The first word of a Redis error (up to its first space) if it is 1 to
+/// [`MAX_WORD`] letters `A-Z`.
+fn checked_word(text: &str) -> Option<&str> {
+    let word = text.split(' ').next()?;
+    (!word.is_empty() && word.len() <= MAX_WORD && word.bytes().all(|b| b.is_ascii_uppercase()))
+        .then_some(word)
+}
+
+/// The node's names for the Redis errors an app most often meets.
+fn redis_name(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "WRONGTYPE" => "wrong kind of value for the command",
+        "NOSCRIPT" => "no script with that digest",
+        "BUSYGROUP" => "the consumer group exists",
+        "NOGROUP" => "no such key or consumer group",
+        "NOPERM" => "no permission",
+        "NOAUTH" => "authentication required",
+        "WRONGPASS" => "wrong user name or password",
+        "OOM" => "out of memory",
+        "EXECABORT" => "the block was discarded after an error",
+        "CROSSSLOT" => "keys in different slots",
+        "LOADING" => "the server is loading its data",
+        "BUSY" => "the server is running a script",
+        "NOTBUSY" => "no script is running",
+        "READONLY" => "the server is a replica",
+        "MASTERDOWN" => "the replica lost its primary",
+        "CLUSTERDOWN" => "the cluster is down",
+        "TRYAGAIN" => "try again later",
+        "MISCONF" => "the server cannot save its data",
+        "NOREPLICAS" => "not enough replicas",
+        _ => return None,
+    })
 }
 
 /// `sqlstate` if it is five characters of `0-9` and `A-Z`, as the
@@ -503,6 +611,78 @@ mod tests {
         let mut e = ServerError::postgres("22P02", "ends with long", None);
         e.redact(password);
         assert_eq!(e.server_text(), "ends with long", "not cut");
+    }
+
+    /// #808: a Redis error keeps only its first word, and only when it is
+    /// 1 to [`MAX_WORD`] letters `A-Z`; the rest is the node's text.
+    #[test]
+    fn a_redis_error_keeps_only_a_checked_first_word() {
+        let e = ServerError::redis(format!("WRONGTYPE pw={SECRET} 'app'@'10.0.0.7'"));
+        assert!(e.server_text().contains(SECRET));
+        assert!(!format!("{e:?}").contains(SECRET), "{e:?}");
+        assert_eq!(e.word(), "WRONGTYPE");
+        assert_eq!(
+            e.into_guest(),
+            "WRONGTYPE wrong kind of value for the command; the server's text is in the node's log"
+        );
+        // A word with no name of the node's: the word and the pointer.
+        let g = ServerError::redis("FOOBAR custom text".into()).into_guest();
+        assert_eq!(g, "FOOBAR the server's text is in the node's log");
+        let g = ServerError::redis("ERR unknown command 'X'".into()).into_guest();
+        assert_eq!(g, "ERR the server's text is in the node's log");
+        // A word alone.
+        assert_eq!(ServerError::redis("NOSCRIPT".into()).word(), "NOSCRIPT");
+        // Anything but 1 to 16 letters A-Z up to the first space: `ERR`.
+        let long = "A".repeat(MAX_WORD + 1);
+        for bad in [
+            "",
+            " WRONGTYPE x",
+            "wrongtype x",
+            "WrongType x",
+            "S3CRETPW x",
+            "WRONG_TYPE x",
+            "WRONGTYPE\tx",
+            "WRONGTYPE\u{e9} x",
+            "\u{1}ERR x",
+            SECRET,
+            &long,
+        ] {
+            let e = ServerError::redis(bad.into());
+            assert_eq!(e.word(), REDIS_UNKNOWN, "{bad:?}");
+            assert_eq!(
+                e.into_guest(),
+                "ERR the server's text is in the node's log",
+                "{bad:?}"
+            );
+        }
+        assert_eq!(MAX_WORD, 16);
+        assert_eq!(
+            ServerError::redis("A".repeat(MAX_WORD)).word(),
+            "A".repeat(MAX_WORD)
+        );
+        // The longest standard words are kept; an all-capital password of
+        // 17 to 32 letters reflected as the word is not.
+        for word in ["NOMASTERLINK", "CLUSTERDOWN", "NOREPLICAS"] {
+            assert_eq!(ServerError::redis(format!("{word} x")).word(), word);
+        }
+        for password in ["CORRECTHORSEBATTERY", &"P".repeat(17), &"P".repeat(32)] {
+            let e = ServerError::redis(format!("{password} reflected"));
+            assert_eq!(e.word(), REDIS_UNKNOWN, "{password}");
+            assert!(!e.into_guest().contains(password));
+        }
+        // The server's text is bounded for the log, as a SQL server's.
+        let e = ServerError::redis(format!("ERR {}", "x".repeat(2 * MAX_SERVER_TEXT)));
+        assert_eq!(e.server_text().len(), MAX_SERVER_TEXT);
+        let mut e = ServerError::redis("ERR pw=longsecret9".into());
+        e.redact("longsecret9");
+        assert_eq!(e.server_text(), "ERR pw=<password>");
+        assert_eq!(e.logged_word(), "ERR");
+        // A password of capitals written as the word: the log's word is
+        // read from the redacted text, never the password.
+        let mut e = ServerError::redis("CAPITALSECRET rest".into());
+        e.redact("CAPITALSECRET");
+        assert_eq!(e.server_text(), "<password> rest");
+        assert_eq!(e.logged_word(), REDIS_UNKNOWN);
     }
 
     #[test]
