@@ -178,7 +178,12 @@ check_tag() {
   git tag -v "$name" >/dev/null 2>&1 || die "git tag -v $name: the signature does not verify (run it to see why)"
 }
 
+require_cosign() {
+  command -v cosign >/dev/null || die 'cosign 3 is required: install it to verify SHA256SUMS'
+}
+
 tag() {
+  require_cosign
   clean_tree
   git fetch --quiet origin "$base" || die "cannot fetch origin/$base"
   local sha
@@ -312,6 +317,7 @@ tag() {
 # The checks below are called by name, through check.
 # shellcheck disable=SC2329
 verify() {
+  require_cosign
   local ua="wasmkeep-release-verify" failed=0
   check() {   # name, then a command that prints what it found
     local name=$1 found
@@ -364,11 +370,14 @@ verify() {
     echo "ghcr.io/wasmkeep/wasmkeep:$version"
   }
   tarball_check() {
-    local file="wasmkeep-$version-x86_64-unknown-linux-gnu.tar.gz" got
+    local file="wasmkeep-$version-x86_64-unknown-linux-gnu.tar.gz" got diagnostic
     [ "$(uname -sm)" = "Linux x86_64" ] || { echo "runs the x86_64 Linux binary: not on $(uname -sm)"; return 1; }
     gh release download "v$version" --repo "$REPO" --pattern "$file" --pattern SHA256SUMS --pattern SHA256SUMS.sigstore.json --dir "$dir" >/dev/null \
       || { echo "cannot download $file"; return 1; }
-    bash scripts/verify-sums.sh "$tag" "$dir" "$file" || { echo "cannot verify $file"; return 1; }
+    if ! diagnostic=$(bash scripts/verify-sums.sh "$tag" "$dir" "$file" 2>&1); then
+      echo "cannot verify $file: $diagnostic"
+      return 1
+    fi
     tar -xzf "$dir/$file" -C "$dir" || { echo "cannot extract $file"; return 1; }
     got=$("$dir/${file%.tar.gz}/wasmkeep" --version) || { echo "wasmkeep --version failed"; return 1; }
     [[ $got == *" $version" && $got != *+* ]] || { echo "wasmkeep --version says '$got'"; return 1; }

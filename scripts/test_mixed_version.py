@@ -16,15 +16,45 @@ class MixedVersion(unittest.TestCase):
             return subprocess.run(['bash', '-eu', '-c', body[0] + '\n' + commands],
                                   cwd=tmp, text=True, capture_output=True)
 
+    def test_missing_cosign(self):
+        result = self.helper('require_cosign', 'PATH=/missing require_cosign')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('cosign 3 is required:', result.stderr)
+
     def test_source_directory(self):
-        result = self.helper('create_old_src', '''
-old_src=cache/src
-create_old_src
-touch "$old_src/keep"
-if create_old_src; then exit 1; fi
-test -f "$old_src/keep"
-''')
-        self.assertEqual(result.returncode, 0, result.stderr)
+        code = SCRIPT[SCRIPT.index('create_old_src()'):SCRIPT.index('guest() {', SCRIPT.index('create_old_src()'))]
+        code = '''
+set -euo pipefail
+old_src=cache/src OLD_VERSION=v1
+git() {
+  if [ "$1" = archive ]; then
+    tar cf - rust-toolchain.toml
+  else
+    test ! -e "$old_src"
+    test -f ready
+    echo 'members = []'
+  fi
+}
+''' + code
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / 'cache'
+            src = cache / 'src'
+            (Path(tmp) / 'rust-toolchain.toml').touch()
+
+            def run():
+                return subprocess.run(['bash', '-c', code], cwd=tmp, text=True, capture_output=True)
+
+            self.assertNotEqual(run().returncode, 0)
+            self.assertEqual(list(cache.iterdir()), [])
+            (Path(tmp) / 'ready').touch()
+            result = run()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((src / 'rust-toolchain.toml').exists())
+            self.assertIn('wasmkeep-sdk', (src / 'Cargo.toml').read_text())
+            self.assertEqual(run().returncode, 0)
+            (src / '.complete').unlink()
+            self.assertEqual(run().returncode, 2)
+            self.assertTrue((src / 'Cargo.toml').exists())
 
     def test_targets(self):
         for build in SCRIPT.replace('\\\n', ' ').split('cargo build ')[1:]:

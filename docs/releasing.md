@@ -77,8 +77,10 @@ latest attempt.
 
 The SDKs are published with every release from 0.2.0 on; 0.1.0 is on no
 registry. `scripts/release.sh` needs `git`, `gh` (logged in), Python 3.11
-or later, `cargo` (for `prepare`), `jq`, `curl`, cosign 3 (for `tag` and
-`verify`), `sha256sum` and `npm` (for `verify`). It refuses a working tree with
+or later, `cargo` (for `prepare`), `jq`, `curl`, `sha256sum` and `npm` (for `verify`).
+Install cosign 3 on your `PATH` before running `tag`, `verify` or
+`scripts/mixed-version.sh`. All three verify the signature on `SHA256SUMS`.
+The release script refuses a working tree with
 changes, polls GitHub once a minute at most, and stops at the first thing that is not as expected,
 printing the error. Run again, each command looks at what is already done
 and goes on from there.

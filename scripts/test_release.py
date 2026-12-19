@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -372,6 +373,8 @@ class TagAt(unittest.TestCase):
         root = Path(tmp.name)
         self.work, self.origin, bin_dir = root / 'work', root / 'origin.git', root / 'bin'
         bin_dir.mkdir()
+        (bin_dir / 'cosign').write_text('#!/bin/sh\nexit 1\n')
+        (bin_dir / 'cosign').chmod(0o755)
         (bin_dir / 'gh').write_text(FAKE_GH)
         (bin_dir / 'gh').chmod(0o755)
         self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
@@ -836,6 +839,44 @@ gh() {
             result = subprocess.run(['bash', '-eu', '-c', fixture + loop], capture_output=True,
                                     env=dict(os.environ, GO_REF=ref, GO_TAG=tag))
             self.assertEqual(result.returncode == 0, ok, (ref, tag, result.stderr))
+
+    def test_missing_cosign(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for tool in ('dirname', 'python3'):
+                (Path(tmp) / tool).symlink_to(shutil.which(tool))
+            for step in ('tag', 'verify'):
+                result = subprocess.run([shutil.which('bash'), str(HERE / 'release.sh'), step, '1.2.3'],
+                                        env=dict(os.environ, PATH=tmp), text=True, capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('cosign 3 is required:', result.stderr)
+
+    def test_tarball_output(self):
+        code = self.code[self.code.index('verify() {'):self.code.index('  check npm npm_check')]
+        code += '''
+  check tarball tarball_check
+  return "$failed"
+}
+require_cosign() { :; }
+uname() { echo Linux x86_64; }
+gh() { :; }
+bash() { echo 'Verified OK' >&2; return "$status"; }
+tar() {
+  mkdir "$dir/${file%.tar.gz}"
+  printf '%s\\n' '#!/bin/sh' 'echo wasmkeep 1.2.3' > "$dir/${file%.tar.gz}/wasmkeep"
+  chmod +x "$dir/${file%.tar.gz}/wasmkeep"
+}
+version=1.2.3 tag=v1.2.3 REPO=test
+verify
+'''
+        for status in (0, 1):
+            result = subprocess.run(['bash', '-eu', '-c', code], env=dict(os.environ, status=str(status)),
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, status, result.stderr)
+            if status:
+                self.assertIn('cannot verify', result.stderr)
+                self.assertIn('Verified OK', result.stderr)
+            else:
+                self.assertEqual(result.stdout.split(), 'ok tarball wasmkeep 1.2.3 (SHA-256 as in SHA256SUMS)'.split())
 
     def test_signed_manifest(self):
         self.assertEqual(self.code.count('bash scripts/verify-sums.sh'), 2)
