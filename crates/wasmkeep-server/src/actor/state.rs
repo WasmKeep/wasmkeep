@@ -1257,8 +1257,11 @@ impl ActorState {
             Ok(Ok(())) => (Ok(()), (!answered).then_some(Ended::NoResponse)),
             Ok(Err(e)) => {
                 log_table_full(&self.app_name, &self.address, "fetch", &e);
+                // The caller gets the trap, in one line: the guest's
+                // backtrace is in this node's log (below).
+                let trap = e.root_cause().to_string().replace('\n', " ");
                 let e = format!("{e:#}");
-                (Err(e.clone()), (!answered).then_some(Ended::Trapped(e)))
+                (Err(e), (!answered).then_some(Ended::Trapped(trap)))
             }
             Err(cut) => (
                 Err(format!("event {cut}")),

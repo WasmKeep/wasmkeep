@@ -1600,6 +1600,60 @@ async fn every_unanswered_call_has_a_cause() {
     }
 }
 
+/// Issue #814: a call whose callee (a strict class) is running when the
+/// node's stop begins, even one whose limit passes meanwhile: the stop
+/// lets the event finish, and the caller gets its answer. Nothing is
+/// counted as unavailable. (A batched hold's event is cut at the stop's
+/// deadline instead: `cut`, as [`every_unanswered_call_has_a_cause`]
+/// shows for a cut.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_running_when_the_node_stops_is_answered() {
+    use crate::metrics::Unavailable;
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &[]);
+    let (logs, _guard) = capture_logs();
+    let calling = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            call_path(&service, "default", "callee", "POST", "/sleep?ms=1500").await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before: Vec<u64> = Unavailable::ALL
+        .iter()
+        .map(|c| unavailable(c.label()))
+        .collect();
+    service.begin_shutdown();
+    service.shutdown(Duration::from_millis(100)).await;
+    let got = within(calling).await.unwrap().unwrap();
+    assert_eq!((got.status, got.body.as_slice()), (200, &b"slept\n"[..]));
+    let after: Vec<u64> = Unavailable::ALL
+        .iter()
+        .map(|c| unavailable(c.label()))
+        .collect();
+    assert_eq!(before, after);
+    assert!(
+        logs.lines("cause=").is_empty(),
+        "{:?}",
+        logs.lines("cause=")
+    );
+}
+
+/// Issue #814: the caller of a callee that trapped gets why in one line
+/// (the trap, not the guest's backtrace); the log has it whole.
+#[tokio::test]
+async fn a_trapped_callees_caller_gets_one_line() {
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &[]);
+    match call_path(&service, "default", "callee", "POST", "/trap").await {
+        Err(super::CallError::Failed(e)) => {
+            assert!(!e.contains('\n'), "{e:?}");
+            assert!(e.contains("wasm trap"), "{e:?}");
+        }
+        other => panic!("{:?}", other.map(|r| r.status)),
+    }
+}
+
 /// Issue #814: an event that ran and ended with no answer (here dropped
 /// with its actor at a stop) is never logged as a retryable refusal, as
 /// one refused before it ran is.
