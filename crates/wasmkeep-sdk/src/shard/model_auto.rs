@@ -1581,3 +1581,121 @@ fn a_target_put_back_behind_a_committed_source_recovers_or_is_lost() {
         assert!(seen.contains_key(k), "no case {k}: {seen:?}");
     }
 }
+
+/// Frames of an automatic split whose first `lost` attempts of a walk page
+/// (`walk: true`, a page past the first) or of a page of `delta` (`walk:
+/// false`) are lost before they reach the target, with clients writing
+/// between events: a retry of a page carries what the clients wrote since
+/// the lost attempt.
+fn lost_page_frames(seed: u64, walk: bool, lost: u32) -> (Vec<Frame>, Clients) {
+    let mut r = Run::new(seed, small());
+    r.w.set_auto(Policy {
+        split_above: 200,
+        merge_below: 0,
+        max_shards: 2,
+        ..small_policy()
+    });
+    r.w.faults(true);
+    r.w.f.borrow_mut().script = Some(Box::new({
+        let mut n = 0;
+        move |_, _, op, body| {
+            let hit = op == "page"
+                && Page::decode(body).is_ok_and(|p| {
+                    if walk {
+                        p.seq > 1 && p.after != change::WALKED
+                    } else {
+                        p.after == change::WALKED
+                    }
+                });
+            if hit && n < lost {
+                n += 1;
+                return Fate::LostBefore;
+            }
+            Fate::Deliver
+        }
+    }));
+    let mut out = vec![r.w.frame()];
+    let mut started = false;
+    for _ in 0..5_000 {
+        let done = r.go(1, 3);
+        out.push(r.w.frame());
+        started |= r.w.any_change_row();
+        if started && done && r.w.quiescent() && r.w.map().entries.len() == 2 {
+            r.w.faults(false);
+            return (out, r.c);
+        }
+    }
+    panic!("the split did not end: {:?}", r.w.auto());
+}
+
+/// #686, item 1, inside one page (the review of #801): a page lost before it
+/// reaches the target, a client write in its range, and the retry of the
+/// page, with the same `seq` and what the write left, applied. A source put
+/// back between the two attempts has the row as it was, and a mark of that
+/// `seq`: the target's `have` equals it, but its page is the other attempt.
+/// The bases are the frames where the target holds pages; the source is
+/// put back to every earlier frame of the change, for a walk page and for a
+/// page of `delta`, over several seeds.
+#[test]
+fn a_source_put_back_between_two_attempts_of_a_page_never_keeps_the_later_one() {
+    let (source, target) = (shard(0), shard(1));
+    let mut total = 0;
+    let mut failures = Vec::new();
+    for walk in [true, false] {
+        let seeds = if walk { 40..43 } else { 49..52 };
+        for seed in seeds {
+            let (f, c) = lost_page_frames(seed, walk, 4);
+            let rows: Vec<(Option<change::ChangeRow>, Option<change::ChangeRow>)> = f
+                .iter()
+                .map(|fr| {
+                    let w = restored(seed, fr, &[]);
+                    (w.change_row(&source), w.change_row(&target))
+                })
+                .collect();
+            let granted = |i: usize| {
+                rows[i].0.as_ref().is_some_and(|r| {
+                    r.op.is_some()
+                        && matches!(
+                            r.step,
+                            Step::Copying | Step::Closed | Step::Sealed | Step::Committed
+                        )
+                })
+            };
+            let bases: BTreeSet<usize> = (0..f.len())
+                .filter(|i| {
+                    granted(*i)
+                        && rows[*i]
+                            .1
+                            .as_ref()
+                            .is_some_and(|t| t.step == Step::Incoming && t.have.unwrap_or(0) > 1)
+                })
+                .collect();
+            // Three bases, spread over the copy.
+            let all: Vec<usize> = bases.into_iter().collect();
+            let bases: BTreeSet<usize> = [0, all.len() / 2, all.len().saturating_sub(1)]
+                .into_iter()
+                .filter_map(|i| all.get(i).copied())
+                .collect();
+            let olders: Vec<usize> = (0..f.len()).filter(|i| granted(*i)).collect();
+            let (cases, failed) = source_put_back(seed, &f, &c, &bases, &olders);
+            eprintln!(
+                "seed {seed} walk {walk}: {cases} cases, {} failed",
+                failed.len()
+            );
+            total += cases;
+            let what = if walk { "walk" } else { "delta" };
+            failures.extend(
+                failed
+                    .into_iter()
+                    .map(|e| format!("{what}, seed {seed}, {e}")),
+            );
+        }
+    }
+    assert!(total > 50, "{total} cases");
+    assert!(
+        failures.is_empty(),
+        "{} of {total} cases read a page the restore took back:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

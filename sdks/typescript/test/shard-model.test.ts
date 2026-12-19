@@ -592,3 +592,102 @@ test('model: a source cleaning never deletes the last copy of a target put back 
     assert(seen.opened > 0 && seen.kept > 0, JSON.stringify(seen));
     console.log(`#786: ${JSON.stringify(seen)}`);
 });
+/** #686, item 1, inside one page: a page lost before it reaches the target,
+ * writes in its range, then its retry (the same `seq`, what the writes left)
+ * applied. A source put back between the two attempts has the rows as they
+ * were and a mark of that `seq`; the target's `have` equals it, but holds
+ * the other attempt. The source is put back to each copy of its bucket from
+ * the lost attempt to the retry; once every alarm has run, each key reads
+ * what the source held. (A walk page: this model fences right after the
+ * walk, so no page of `delta` leaves while clients write; the Rust model
+ * runs that case.) */
+test('model: a source put back between two attempts of a page never keeps the later one (#686)', () => {
+    const value = (w: World, name: string, key: Uint8Array): string | undefined => {
+        const r = KvStore.row(w.env(name), key);
+        if (!r)
+            return;
+        const rd = new Reader(r.data);
+        rd.u64();
+        rd.u64();
+        return hex(rd.bytes()!);
+    };
+    const keys = Array.from({ length: 16 }, (_, i) => toBytes('k' + i));
+    // Keys the clients first write between the two attempts.
+    const fresh = Array.from({ length: 8 }, (_, i) => toBytes('n' + i));
+    const checked = [...keys, ...fresh];
+    const isWalked = (b: Uint8Array) => b.length === 1 && b[0] === 2;
+    const history = (seed: number, walk: boolean): { copies: unknown[]; w: World } => {
+        const w = new World(seed, 16);
+        w.config = { ...w.config, giveUpAfterMs: 0n };
+        w.start(split);
+        let lostSeq = 0n, lost = 0;
+        w.script = (_f, _to, op, b) => {
+            if (op === 'page' && lost < 1) {
+                const p = decodePage(b);
+                if (walk ? p.seq === BigInt(seed - 3) && !isWalked(p.after) : isWalked(p.after) && p.last === 0n && p.seq >= BigInt(seed - 4)) {
+                    lostSeq = p.seq;
+                    lost++;
+                    return 'before';
+                }
+            }
+            return 'deliver';
+        };
+        const copies: unknown[] = [];
+        let burst = false;
+        for (let i = 0; i < 600; i++) {
+            if (!w.step())
+                break;
+            // The copy before this event's writes.
+            if (lost > 0)
+                copies.push(w.bucketOf('kv/m.0'));
+            if (i % 2 === 0)
+                w.put(keys[i % keys.length], toBytes(`h${i}`));
+            // Once, after the lost attempt: every key written, new ones too.
+            if (lost > 0 && !burst) {
+                burst = true;
+                for (const key of checked)
+                    w.put(key, toBytes(`b${i}`));
+            }
+            const t = loadChange(w.env('kv/m.1'));
+            if (lost >= 1 && t && (t.have ?? 0n) >= lostSeq) {
+                return { copies, w };
+            }
+        }
+        throw new Error('the lost page was never sent again');
+    };
+    let cases = 0;
+    const failures: string[] = [];
+    for (const walk of [true])
+        for (const seed of [5, 6, 7, 8]) {
+            const probe = history(seed, walk);
+            const n = probe.copies.length;
+            probe.w.close();
+            for (let k = 0; k < n; k++) {
+                const { copies, w } = history(seed, walk);
+                try {
+                    w.putBack('kv/m.0', copies[k] as never);
+                    const expected = checked.map(key => value(w, 'kv/m.0', key));
+                    for (let i = 0; i < 3000; i++) {
+                        for (const [name] of w.actors)
+                            wakeIfLost(w.env(name));
+                        if (!w.step())
+                            break;
+                    }
+                    for (const [name] of w.actors)
+                        assert.equal(loadChange(w.env(name)), undefined, `${name} still changing`);
+                    checked.forEach((key, i) => {
+                        const named = lookup(w.directory.map, point(key)).target;
+                        if (value(w, named, key) !== expected[i])
+                            failures.push(`${walk ? 'walk' : 'delta'}, seed ${seed}, copy ${k}: k${i} on ${named}`);
+                    });
+                    cases++;
+                }
+                finally {
+                    w.close();
+                }
+            }
+        }
+    assert(cases >= 8, `${cases} cases`);
+    assert.deepEqual(failures, [], `${failures.length} of ${cases} cases`);
+});
+
