@@ -203,6 +203,13 @@ impl<E> ServerError<E> {
             self.server = self.server.replace(password, REPLACED);
         }
         self.server.truncate(bound(&self.server));
+        self.server.shrink_to_fit();
+    }
+
+    /// The bytes of server text held, for tests of its bound.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.server.len()
     }
 }
 
