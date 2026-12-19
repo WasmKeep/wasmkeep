@@ -451,7 +451,7 @@ pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
     tables: &[
         crate::schema::Table {
             name: "wasmkeep_shard_policy",
-            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_policy (id INTEGER PRIMARY KEY CHECK (id = 1), policy BLOB, state TEXT NOT NULL, reason TEXT NOT NULL, line TEXT NOT NULL, stopped_at INTEGER NOT NULL, last_at INTEGER NOT NULL, found TEXT NOT NULL, missed INTEGER NOT NULL, refused INTEGER NOT NULL, begun INTEGER, pending TEXT, counts BLOB NOT NULL, counts_version INTEGER NOT NULL)",
+            ddl: "CREATE TABLE IF NOT EXISTS wasmkeep_shard_policy (id INTEGER PRIMARY KEY CHECK (id = 1), policy BLOB, state TEXT NOT NULL, reason TEXT NOT NULL, line TEXT NOT NULL, stopped_at INTEGER NOT NULL, last_at INTEGER NOT NULL, found TEXT NOT NULL, missed INTEGER NOT NULL, refused INTEGER NOT NULL, begun INTEGER, pending TEXT, counts BLOB NOT NULL, counts_version INTEGER NOT NULL, mark INTEGER NOT NULL)",
             columns: &[
                 ("id", "INTEGER"),
                 ("policy", "BLOB"),
@@ -467,6 +467,7 @@ pub(crate) const PATTERN: crate::schema::Pattern = crate::schema::Pattern {
                 ("pending", "TEXT"),
                 ("counts", "BLOB"),
                 ("counts_version", "INTEGER"),
+                ("mark", "INTEGER"),
             ],
         },
         crate::schema::Table {
@@ -516,6 +517,8 @@ struct Row {
     pending: Option<String>,
     counts: Vec<PairCount>,
     counts_version: u64,
+    /// The last decision's mark: the next is above it, whatever the clock.
+    mark: u64,
 }
 impl Default for Row {
     fn default() -> Self {
@@ -533,6 +536,7 @@ impl Default for Row {
             pending: None,
             counts: Vec::new(),
             counts_version: 0,
+            mark: 0,
         }
     }
 }
@@ -569,7 +573,7 @@ fn decode_counts(b: &[u8]) -> Result<Vec<PairCount>, Error> {
 fn load(db: &mut dyn Db) -> Result<Row, Error> {
     let rows = db
         .query(
-            "SELECT policy, state, reason, line, stopped_at, last_at, found, missed, refused, begun, pending, counts, counts_version FROM wasmkeep_shard_policy WHERE id = 1",
+            "SELECT policy, state, reason, line, stopped_at, last_at, found, missed, refused, begun, pending, counts, counts_version, mark FROM wasmkeep_shard_policy WHERE id = 1",
             &[],
         )
         .map_err(sql)?;
@@ -594,6 +598,7 @@ fn load(db: &mut dyn Db) -> Result<Row, Error> {
         pending: text(r.get(10)),
         counts: decode_counts(&blob(r.get(11)).unwrap_or_default())?,
         counts_version: int(r.get(12)).unwrap_or(0),
+        mark: int(r.get(13)).unwrap_or(0),
     })
 }
 fn save(db: &mut dyn Db, row: &Row) -> Result<(), Error> {
@@ -603,7 +608,7 @@ fn save(db: &mut dyn Db, row: &Row) -> Result<(), Error> {
         Value::Blob(w.finish())
     });
     db.exec(
-        "INSERT OR REPLACE INTO wasmkeep_shard_policy (id, policy, state, reason, line, stopped_at, last_at, found, missed, refused, begun, pending, counts, counts_version) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT OR REPLACE INTO wasmkeep_shard_policy (id, policy, state, reason, line, stopped_at, last_at, found, missed, refused, begun, pending, counts, counts_version, mark) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         &[
             policy,
             Value::Text(row.state.clone()),
@@ -618,6 +623,7 @@ fn save(db: &mut dyn Db, row: &Row) -> Result<(), Error> {
             row.pending.clone().map_or(Value::Null, Value::Text),
             Value::Blob(encode_counts(&row.counts)),
             i(row.counts_version),
+            i(row.mark),
         ],
     )
     .map_err(sql)?;
@@ -1121,10 +1127,10 @@ pub(crate) fn alarm<E: Env, D: Dir>(
             },
         ),
     };
-    // A6: an operator's change may have been granted while the shards were
-    // read. Read again just before `start`: a grant there, and this
-    // decision is dropped (the source would refuse or the keeper answer
-    // `busy`, but nothing is sent).
+    // A6: the keeper takes one event at a time, so no grant lands while
+    // this alarm reads the shards. The grant is read again just before
+    // `start` all the same, as a cheap guard on that rule: a grant there,
+    // and this decision is dropped (nothing is sent).
     if super::keeper::numbers(env)?.is_some_and(|k| k.current.is_some()) {
         row.found = "waiting".into();
         save(env, &row)?;
@@ -1133,8 +1139,10 @@ pub(crate) fn alarm<E: Env, D: Dir>(
     // 6. Recorded before it is sent; `start` is the last call. The mark
     // names this decision: the source sends it back with `begin`, and the
     // keeper grants only the decision still pending.
-    // Readings are an interval apart: the reading's clock tells them apart.
-    let mark = now.max(1);
+    // A counter kept in the row, combined with the clock: above the last
+    // mark even when the clock stands still or goes back.
+    let mark = now.max(row.mark.saturating_add(1)).max(1);
+    row.mark = mark;
     row.pending = Some(pending_of(&shard, mark));
     row.found = decision.to_string();
     save(env, &row)?;

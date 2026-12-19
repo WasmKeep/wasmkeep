@@ -1680,9 +1680,15 @@ from A1 to A10, it is here.
   policy is `on` and that decision, from that source, is the one
   pending. A `start` that outlived its reading (the next reading found
   no change row and decided again, or the policy stopped or was turned
-  off) is refused at `begin`, and its source drops it. Just before
-  `start`, the keeper reads its grant again: one granted to an operator
-  during the reading drops the decision.
+  off) is refused at `begin`, and its source drops it. The mark is the
+  reading's clock or, if higher, the last mark plus one, kept in the
+  policy's row: it never repeats while the clock stands still or goes
+  back. Just before `start`, the keeper reads its grant again; it takes
+  one event at a time, so no grant lands during the reading, and the
+  read only guards that rule. A 0.16 source ignores the mark and sends
+  an unmarked `begin`, which skips this check: during a rollout, a late
+  automatic merge `start` to a 0.16 source is granted as an operator's
+  change (only a merge reaches such a shard: it has no `middle`).
 - **More stops.** A grant held past `give_up_after` and 15 minutes
   (`check`, line `grant`, A5); a shard that answers `middle` with 404 or
   501 counts toward `refused`, and `Admin::auto` asks the first shard's
@@ -1702,14 +1708,17 @@ from A1 to A10, it is here.
   Directed tests run each stop: `reopened` (the change reopened to its
   limit, `cancelling`, every key settled), `not committed` after an
   operator's `cancel` and after a repair's `abandon`, `refused`,
-  `rewound`, `one key`, `held`; and a `start` refused at `begin` after
-  `auto_off` and after the policy was set again.
+  `rewound`, `one key`, `held`, `no size`, and `refused` from a source
+  whose `middle` answers 404 or 501; and a `start` refused at `begin`
+  after `auto_off` and after the policy was set again.
 - **The restore sweep** takes two histories, an automatic split, and an
   automatic split then a merge back. At four points of each, in flight
   and at the end, it puts each of the source, the target, the keeper and
   the directory back alone to every earlier frame, with no hold and a
   further change due, then runs every alarm. It asserts:
   - no reading starts a change while `check` reports the map unclean;
+  - a change a reading starts runs: the source's `begin` is granted for
+    that decision (its mark recorded) before the policy is turned off;
   - on a map clean at the restore, one server per point after every
     event, and once the policy is off and every change run out, every
     key served by the shard the map names, with no row outside a range;
