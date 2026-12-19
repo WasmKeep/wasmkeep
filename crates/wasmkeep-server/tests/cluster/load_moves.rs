@@ -543,6 +543,12 @@ fn long_rest(config: &mut ActorConfig) {
         .rest = Duration::from_secs(60);
 }
 
+/// The close wait of [`load_rule_event_after_the_look_ends_the_move_busy`]:
+/// how long node `a` keeps a socket it closed while its client withholds the
+/// close reply. Until it lapses the socket keeps its slot, so the move cannot
+/// go on before the test's event has started, however slow the machine.
+const EVENT_TEST_CLOSE_WAIT: Duration = Duration::from_secs(20);
+
 #[tokio::test(flavor = "multi_thread")]
 async fn load_rule_event_after_the_look_ends_the_move_busy() {
     use futures_util::SinkExt;
@@ -550,7 +556,8 @@ async fn load_rule_event_after_the_look_ends_the_move_busy() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let a = configured("a", da.path(), &store, true, |config| {
         long_rest(config);
-        config.wall_per_event = Duration::from_secs(90);
+        config.wall_per_event = Duration::from_secs(120);
+        config.websocket_close_wait = EVENT_TEST_CLOSE_WAIT;
     })
     .await;
     fill(&a, "a", &names("z", 3)).await;
@@ -559,30 +566,54 @@ async fn load_rule_event_after_the_look_ends_the_move_busy() {
     let b = load_node("b", db.path(), &store, true).await;
     eventually("x selected for a move", async || starts(&[&a]) == 1).await;
     restart(&mut socket).await;
+    let closed_at = std::time::Instant::now();
     // Withhold the close reply until the only new mailbox job has started.
     let before = mailbox_starts();
     let mut events = JoinSet::new();
     let addr = a.addr;
+    let sent_at = std::time::Instant::now();
     let event = events.spawn(async move {
-        let req = "POST /actor/t/x/sleep?ms=70000 HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        tokio::time::timeout(Duration::from_secs(95), try_exchange_unbounded(addr, req))
-            .await.unwrap().unwrap()
+        let req = "POST /actor/t/x/sleep?ms=90000 HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        tokio::time::timeout(Duration::from_secs(125), try_exchange_unbounded(addr, req))
+            .await.unwrap()
     });
     eventually("x event started", async || mailbox_starts() > before).await;
+    // The job that started is the event, on `a`, ahead of the move's job:
+    // the socket's slot is still held (its close wait has not lapsed), the
+    // move has not released `x`, and nothing moved.
+    assert!(
+        closed_at.elapsed() < EVENT_TEST_CLOSE_WAIT,
+        "the event started {:?} after the close: past the close wait",
+        closed_at.elapsed()
+    );
+    assert_eq!(lease_holder(&store, "x").await.as_deref(), Some("a"));
+    assert_eq!((moved_total(), outcome("busy")), (0, 0));
     socket.flush().await.unwrap();
-    // Socket stall (10 s) plus move wait (30 s), with 15 s on either side.
-    tokio::time::timeout(Duration::from_secs(55), async {
-        while outcome("busy") == 0 {
-            assert!(!event.is_finished());
+    // The socket's stall (the close wait plus 5 s) and the move's wait
+    // (30 s), well within the event's 90 s.
+    let finished_early = async |events: &mut JoinSet<Result<Reply, String>>| {
+        let ended = events.join_next().await.unwrap();
+        panic!(
+            "the event ended before the move, {:?} after it was sent (busy {}, moved {}): {:?}",
+            sent_at.elapsed(),
+            outcome("busy"),
+            moved_total(),
+            ended.map(|r| r.map(|r| (r.status, r.node, r.body)))
+        );
+    };
+    let ended_busy = tokio::time::timeout(Duration::from_secs(75), async {
+        while outcome("busy") == 0 && !event.is_finished() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
-    .await
-    .expect("move never ended busy");
-    assert!(!event.is_finished());
+    .await;
+    if event.is_finished() {
+        finished_early(&mut events).await;
+    }
+    ended_busy.expect("move never ended busy");
     assert_eq!(b.service.resident(), 0);
     assert_eq!(lease_holder(&store, "x").await.as_deref(), Some("a"));
-    let reply = events.join_next().await.unwrap().unwrap();
+    let reply = events.join_next().await.unwrap().unwrap().unwrap();
     assert_eq!(
         (reply.node.as_deref(), reply.body.trim()),
         (Some("a"), "slept")
