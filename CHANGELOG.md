@@ -264,10 +264,10 @@ The text under a version's heading is its GitHub release text
   another actor's name served reads, then answered every write with 503
   "local database is ahead of the bucket" without saying why. Each event
   now fails with an actor error whose log line names the database, the
-  actor it belongs to and the actor it was opened for. Removing the
-  node's local files is no remedy, and neither is `actor delete`, which
-  fails at the same open: the bucket prefix must be fixed
-  ([Troubleshooting](docs/troubleshooting.md#a-database-that-belongs-to-another-actor)).
+  actor it belongs to and the actor it was opened for. `actor delete`
+  fails at the same open, and removing either the copied objects or the
+  node's local files alone is no remedy: both go, the copied objects
+  first ([Troubleshooting](docs/troubleshooting.md#a-database-that-belongs-to-another-actor)).
 - **The remaining paths that could close a batched hold's database under
   it now keep the connection or give the hold up** (#812). An event's end
   that dropped the instance (a trap, a delete, a WASI 0.3 event) after a

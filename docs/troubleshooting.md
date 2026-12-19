@@ -230,14 +230,17 @@ restored under another actor's name`.
   there by hand. The restore replays them as they are, so the database records X's address, and
   opening it for Y is refused. Nothing is rewritten and nothing of X is touched; X still serves.
   No WasmKeep command writes such a copy (`backup restore` reads the archive of the same app).
-- **What does not fix it:** removing the node's local files of Y. The next restore replays the
-  same copied history and is refused again. `wasmkeep actor delete` of Y fails the same way: it
-  opens the database to read its delete and alarm marks, and a move of Y answers busy on every
-  attempt.
-- **Do:** fix the bucket prefix. Put Y's own history back under it (the objects that were there
-  before the copy), or remove the copied objects. The fix is in the bucket, never on a node. A
-  node that holds Y keeps its restored copy until that hold ends (Y hibernates once idle, or
-  the node is drained); the next restore reads the fixed prefix.
+- **What does not fix it:** removing the node's local files of Y alone: the next restore replays
+  the same copied history and is refused again. Removing the copied objects alone: a restore
+  that finds nothing in the bucket keeps the node's local database (as for one from before the
+  node joined a cluster), and that database is the copy. `wasmkeep actor delete` of Y fails at
+  the same open (it reads the database's delete and alarm marks), and a move of Y answers busy on
+  every attempt.
+- **Do:** both, in this order. Remove the copied objects from Y's prefix in the bucket. Then,
+  once Y's hold has ended (it hibernates once idle, or drain the node), remove Y's local files on
+  every node that restored it: the database file the log line names, and the files beside it
+  whose names start with that file's name (its WAL and the others kept with it). The next event
+  restores Y empty, from its own prefix.
 
 ## Signature refusals
 

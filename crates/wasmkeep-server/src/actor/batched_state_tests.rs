@@ -440,6 +440,43 @@ async fn a_batched_hold_whose_database_closed_with_marks_is_not_flushed() {
     f.mailboxes.hibernate(&address);
 }
 
+/// A batched hold restored with no database opened yet (an alarm's flush
+/// before its event, say) is at its barrier: no capture token is made
+/// without a database, so it is never taken for a hold whose database
+/// was lost under it (#812).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batched_hold_with_nothing_opened_flushes_and_keeps_no_token() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "unopened").unwrap();
+    let got = f
+        .mailboxes
+        .submit(&address, |s: &mut ActorState| {
+            Box::pin(async move {
+                let cluster = s.cluster.clone().unwrap();
+                let hold = LeaseHold::acquire(&cluster, &s.address).await.unwrap();
+                let (view, generation) = (hold.view(), hold.generation().unwrap());
+                let path = s.storage.db_path(s.address.class(), s.address.name());
+                let replica =
+                    Replica::restore(&cluster, &s.address, view, generation, path, 1 << 30)
+                        .await
+                        .unwrap();
+                let mut held = Held::new(hold, crate::apps::Writes::Batched);
+                held.restored(Arc::new(tokio::sync::Mutex::new(replica)), false);
+                s.held = Some(held);
+                let barrier = s.flush_to_barrier(None).await;
+                (
+                    barrier,
+                    s.unmarked_commits(),
+                    s.held.as_ref().map(Held::captures),
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, (Some(Barrier::Flushed), Some(false), Some(false)));
+    f.mailboxes.hibernate(&address);
+}
+
 /// The completion job on such a hold gives the actor up instead of
 /// forgetting the marks (#812).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -514,6 +551,44 @@ async fn a_failed_prepare_keeps_the_batched_database() {
                 let db = s.db.as_ref();
                 (
                     prepared.is_err(),
+                    s.held.is_some(),
+                    db.is_some_and(|db| db.batched_capture_enabled()),
+                    db.map(|db| db.has_unmarked_commits().unwrap()),
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, (true, true, true, Some(true)));
+    assert_eq!(
+        tripped.load(Ordering::SeqCst),
+        0,
+        "the live-hold check tripped"
+    );
+    f.mailboxes.hibernate(&address);
+}
+
+/// The same for `prepare`'s read of the blob incarnation, here a value
+/// that is not one (#812).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepare_refusing_the_blob_incarnation_keeps_the_batched_database() {
+    use std::sync::atomic::Ordering;
+    let tripped = super::admission_tests::count_live_hold_trips();
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "incarnation").unwrap();
+    let got = f
+        .mailboxes
+        .submit(&address, |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                let db = s.db.as_mut().unwrap();
+                db.set_meta(BLOB_INCARNATION_KEY, "not an incarnation")
+                    .unwrap();
+                db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+                let prepared = s.prepare().await;
+                let db = s.db.as_ref();
+                (
+                    prepared.is_err_and(|e| e.contains("incarnation")),
                     s.held.is_some(),
                     db.is_some_and(|db| db.batched_capture_enabled()),
                     db.map(|db| db.has_unmarked_commits().unwrap()),

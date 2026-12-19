@@ -494,6 +494,29 @@ async fn hibernation_flushes_first() {
     );
 }
 
+/// An alarm due on a hibernated batched actor restores its hold with no
+/// database open and flushes it before the event: a hold with nothing
+/// opened under it is at its barrier, never taken for one whose database
+/// was lost under it (#812). The alarm fires, and nothing is given up.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alarm_on_a_hibernated_batched_actor_fires_with_nothing_given_up() {
+    let p = batched_pair(Duration::from_secs(30), |c| {
+        c.mailbox.idle_timeout = Duration::from_millis(300);
+    })
+    .await;
+    warmed(&p).await;
+    let due = now_ms() + 2_000;
+    let r = send(p.a.addr, "POST", &format!("/actor/t/x/alarm?at={due}"), "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    eventually("hibernated", async || p.a.service.resident() == 0).await;
+    let dropped = dropped_by_reason();
+    // Nothing touches the actor until its alarm is due and delivered.
+    let wait = due.saturating_sub(now_ms()) + 2_000;
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    assert_eq!(dropped_by_reason(), dropped, "a hold was given up");
+    assert_eq!(fired(p.a.addr).await, "1");
+}
+
 /// A flush called with less than a second of the wall left records its
 /// boundary and answers `not durable: still uploading` at once; its
 /// commit lands with the next segment (ADR 0034, section 4).
