@@ -31,6 +31,9 @@ use wasmkeep_server::{ActorConfig, ActorService, ClusterConfig, ClusterTlsConfig
 #[path = "../tests/support/guests.rs"]
 mod guests;
 
+/// How many times [`Client::ok`] reconnects for one request.
+const RECONNECTS: u32 = 3;
+
 /// Keep-alive HTTP/1.1 client over a blocking socket.
 struct Client {
     addr: SocketAddr,
@@ -89,10 +92,27 @@ impl Client {
         }
     }
 
-    /// Like `send`, and the answer must be a 200.
+    /// Like `send`, and the answer must be a 200. A connection closed with
+    /// no answer (the server closed it idle, or dropped the request) is
+    /// opened again and the request sent again, up to [`RECONNECTS`]
+    /// times, each said on stderr: a forward the node dropped must show,
+    /// not pass as a slow sample.
     fn ok(&mut self, method: &str, path: &str) {
-        let status = self.send(method, path);
-        assert_eq!(status, Some(200), "{method} {path}");
+        let mut reconnects = 0;
+        loop {
+            match self.send(method, path) {
+                Some(200) => return,
+                None if reconnects < RECONNECTS => {
+                    reconnects += 1;
+                    eprintln!("{method} {path}: no answer; reconnecting ({reconnects})");
+                    *self = Self::connect(self.addr);
+                }
+                other => panic!(
+                    "{method} {path}: {other:?} after {reconnects} reconnects \
+                     (None: the connection closed with no answer)"
+                ),
+            }
+        }
     }
 
     /// Sends until a 200, reconnecting if the server closed: the nodes need
