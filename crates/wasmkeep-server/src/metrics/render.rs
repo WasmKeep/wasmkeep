@@ -1358,7 +1358,7 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         &mut out,
         "wasmkeep_admission_unavailable_total",
         "counter",
-        "Requests and actor calls this node could not run now (503), by cause.",
+        "Requests and actor calls this node could not run now (503), and actor calls whose event ended with no answer, by cause.",
     );
     for (cause, n) in Unavailable::ALL.iter().zip(&m.admission_unavailable) {
         let _ = writeln!(
