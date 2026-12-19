@@ -94,9 +94,11 @@ old owner asks the target to take it:
   are never sent one and are not valid move targets.
 - **Shape.** A signed node call to the actor's path, with the marker
   header `x-wasmkeep-take`, covered by the signature. Its signed body holds
-  `wasmkeep-take 1` and the tenant. The marker is stripped from client
-  requests and guests' calls, and honoured only on a verified, single-use
-  call. Time limit: 10 s (a restore can take a few).
+  `wasmkeep-take 1` and the tenant. The marker is stripped from guests'
+  calls, and honoured only on a verified, single-use call; any other
+  request carrying it is refused with 503 on every port (amended
+  2026-12-18, issue #484: before, it was stripped and the request served
+  as a client's, whose 200 the sender read as "held"). Time limit: 10 s (a restore can take a few).
 - **At the target, a job in the actor's mailbox:**
   1. Refuse, without acquiring, while it is draining or cannot open the
      app's secrets (503), for another tenant (403), or for a class it

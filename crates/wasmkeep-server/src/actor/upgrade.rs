@@ -45,6 +45,14 @@ impl ActorService {
                 return crate::cluster::hop_refusal(req.headers());
             }
         };
+        // A hop marker on anything but a verified node call is refused, as
+        // in `handle` (#484, item 2).
+        if signed.is_none() && crate::cluster::carries_hop_marker(req.headers()) {
+            return match &self.inner.cluster {
+                Some(cluster) => cluster.refuse_unverified_marker(&req),
+                None => crate::cluster::hop_refusal(req.headers()),
+            };
+        }
         // A relayed upgrade from a node of another app (or of an older
         // version) is refused first (ADR 0022); the header never reaches
         // a guest.

@@ -39,7 +39,8 @@ async fn a_client_request_at_the_head_cap_is_forwarded_to_the_owner() {
 }
 
 /// ADR 0017: only a node's signed call may ask for a take. A client sending
-/// the marker gets an ordinary request.
+/// the marker is refused (503), never served as an ordinary request whose
+/// 200 a node waiting on a take would read as "held" (#484, item 2).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_cannot_ask_a_node_to_take_an_actor() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -57,18 +58,91 @@ async fn a_client_cannot_ask_a_node_to_take_an_actor() {
     let r = exchange(
         a.addr,
         &format!(
-            "POST /actor/t/someone/fired HTTP/1.1\r\nHost: t\r\nx-wasmkeep-take: 1\r\n\
+            "POST /actor/t/someone/durable HTTP/1.1\r\nHost: t\r\nx-wasmkeep-take: 1\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         ),
     )
     .await;
-    // The actor itself answered: the marker meant nothing.
+    assert_eq!(r.status, 503, "{}", r.body);
+    // The actor did not run it.
+    let r = send(a.addr, "GET", "/actor/t/someone/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "0"), "{}", r.body);
+}
+
+/// A take whose signature does not verify (a peer's clock more than a
+/// minute off, or a forged signature) is refused on any port: it is no
+/// node's call, and a client's request never carries the marker (#484,
+/// item 2). Before, on a port other than the cluster port, the marker was
+/// stripped and the request served as a client's: the guest answered 200,
+/// which the sender reads as "held".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_whose_signature_does_not_verify_is_refused_on_any_port() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let da = tempfile::tempdir().unwrap();
+    let a = node_with(
+        "a",
+        da.path(),
+        &store,
+        Duration::from_secs(30),
+        "t",
+        test_actor_wasm(),
+    )
+    .await;
+    let key = object_store::path::Path::from("cluster/secret");
+    let secret = loop {
+        if let Ok(got) = object_store::ObjectStoreExt::get(store.as_ref(), &key).await {
+            break String::from_utf8(got.bytes().await.unwrap().to_vec()).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let secret = secret.trim().to_owned();
+    // The node loads it at start; give it a moment.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let path = "/actor/t/x/durable";
+    let body = "wasmkeep-take 1\ndefault\n";
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    // Signed as a node signs a take, by a node whose clock is two minutes
+    // behind: outside the signature's window.
+    let skewed = {
+        let ts = now - 120_000;
+        let nonce = format!("{ts:x}");
+        let hash = sha256_hex(body.as_bytes());
+        let msg = format!(
+            "wasmkeep-call v4\n{ts}\n{nonce}\na\nPOST\n{path}\n{hash}\n\
+             x-wasmkeep-take:1\nx-wasmkeep-app:default/default\n"
+        );
+        let mac = hmac_hex(secret.as_bytes(), msg.as_bytes());
+        format!(
+            "x-wasmkeep-internal: v4 {ts} {nonce} {hash} {mac}\r\n\
+             x-wasmkeep-app: default/default\r\n{}",
+            sender_line(&secret, &mac, "b")
+        )
+    };
+    let forged = "x-wasmkeep-internal: guess\r\nx-wasmkeep-app: default/default\r\n".to_owned();
+    for (what, headers) in [("skewed", skewed), ("forged", forged)] {
+        let r = exchange(
+            a.addr,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: t\r\nx-wasmkeep-take: 1\r\n{headers}\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert_eq!(r.status, 503, "{what}: {}", r.body);
+    }
+    // The actor ran neither.
+    let r = send(a.addr, "GET", path, "").await;
     assert_eq!((r.status, r.body.trim()), (200, "0"), "{}", r.body);
 }
 
 /// ADR 0014: only a node's signed call may hand an alarm off. A client
-/// sending the marker gets an ordinary request, and no alarm is armed.
+/// sending the marker is refused (503), and no alarm is armed (#484, item
+/// 2).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_cannot_hand_an_alarm_off() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -92,8 +166,7 @@ async fn a_client_cannot_hand_an_alarm_off() {
         ),
     )
     .await;
-    // The actor itself answered: the marker meant nothing.
-    assert_eq!((r.status, r.body.trim()), (200, "0"), "{}", r.body);
+    assert_eq!(r.status, 503, "{}", r.body);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let r = send(a.addr, "GET", "/actor/t/victim/attempts", "").await;
     assert_eq!(r.body.trim(), "0", "no alarm ran");

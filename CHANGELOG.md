@@ -53,6 +53,28 @@ The text under a version's heading is its GitHub release text
   lookup per row through the `(point, key)` index, which read every value's
   overflow pages. Same answers; a query-plan test checks the shape on the
   host's SQLite and node's.
+- **A take or an alarm hand-off whose signature does not verify is
+  refused, on every port** (issue #484, item 2; ADR 0043's table,
+  amendment of 2026-12-18). On a port other than the cluster port, with
+  `--cluster-plaintext accept`, such a request (from a peer whose clock
+  was more than a minute off, for one) had its marker stripped and was
+  served as a client's request: a guest's 200 then read as "held" or
+  "armed" to the sending node. Any request carrying `x-wasmkeep-take` or
+  `x-wasmkeep-alarm-handoff` that is not a verified node call now gets a
+  503, which a take retries and then reports as the node unavailable.
+  The node logs why, once a minute per cause (no signature, no secret
+  loaded yet, the public port under `refuse`, or a bad, expired or
+  misaddressed signature). A client sending either header also gets the
+  503 now, where it was served before.
+- **The cooldowns of actors refused here are bounded** (issue #484,
+  item 4). An actor whose takeover waited on a recorded head that was
+  not visible, or on its witness's store, kept its entry until it
+  activated on this node again, for the life of the process. Past 10,000
+  entries, a refusal of a new actor now drops those whose last step ended
+  more than a minute ago. An actor still cooling down is never dropped;
+  one dropped starts its backoff again from the first step, and an idle
+  expiry pass then reads its record's last write as its idle origin, so
+  it expires later, never sooner.
 
 ## 0.16.1 (2026-12-19)
 

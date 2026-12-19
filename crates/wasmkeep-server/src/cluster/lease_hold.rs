@@ -126,11 +126,30 @@ pub(crate) struct Pending {
     format: Mutex<Option<(u64, AppFormat)>>,
     /// Per actor key, successive visibility refusals and until when the
     /// next cycle waits (ADR 0035, section 3). Kept until a verified
-    /// activation on this node or shutdown, with no cap and no age limit:
-    /// an actor refused here and never activated here again keeps its
-    /// entry for the life of the process, and `was_refused` stays true
-    /// for it (issue #484, item 4).
-    cooldowns: Mutex<HashMap<String, (u32, tokio::time::Instant, Cooldown)>>,
+    /// activation on this node, or, past [`COOLDOWNS_MAX`] entries, until
+    /// [`COOLDOWN_KEPT`] after its last step ended (issue #484, item 4).
+    cooldowns: Mutex<Cooldowns>,
+}
+
+/// Past this many actors with a cooldown, a refusal of a new one first
+/// drops the entries whose last step ended more than [`COOLDOWN_KEPT`]
+/// ago (issue #484, item 4). An entry still cooling down, or ended less
+/// than that ago, is never dropped, whatever the count.
+pub(crate) const COOLDOWNS_MAX: usize = 10_000;
+
+/// How long an actor's cooldown entry outlives its last step past
+/// [`COOLDOWNS_MAX`]: a refusal that came back within this keeps its
+/// backoff step. Twice the longest step (30 s, with up to 20 percent
+/// more), so the margin is more than the step itself.
+pub(crate) const COOLDOWN_KEPT: Duration = Duration::from_secs(60);
+
+/// The cooldowns of [`Pending`], with the size at which the next sweep
+/// runs: twice what the last one left, and at least [`COOLDOWNS_MAX`], so
+/// a map of entries all still cooling is not swept on every refusal.
+#[derive(Debug, Default)]
+struct Cooldowns {
+    by_key: HashMap<String, (u32, tokio::time::Instant, Cooldown)>,
+    sweep_at: usize,
 }
 
 /// Why an actor's acquisitions wait ([`Pending::cooldown`]).
@@ -245,7 +264,7 @@ impl Pending {
     /// section 3): how long until its next cycle may start.
     pub(crate) fn cooldown(&self, key: &str) -> Option<(Duration, Cooldown)> {
         let cooldowns = self.cooldowns.lock().unwrap_or_else(|p| p.into_inner());
-        let (_, until, why) = cooldowns.get(key)?;
+        let (_, until, why) = cooldowns.by_key.get(key)?;
         let left = until.saturating_duration_since(tokio::time::Instant::now());
         (!left.is_zero()).then_some((left, *why))
     }
@@ -265,8 +284,24 @@ impl Pending {
     fn cool_down(&self, key: &str, why: Cooldown) {
         const STEPS: [u64; 6] = [1, 2, 4, 8, 16, 30];
         let mut cooldowns = self.cooldowns.lock().unwrap_or_else(|p| p.into_inner());
+        let cooldowns = &mut *cooldowns;
+        if !cooldowns.by_key.contains_key(key)
+            && cooldowns.by_key.len() >= cooldowns.sweep_at.max(COOLDOWNS_MAX)
+        {
+            // Bounded (issue #484, item 4): forgetting an actor long done
+            // cooling only resets its backoff to the first step, and makes
+            // `was_refused` false, so an expiry pass takes the record's
+            // last write for its idle origin, later than the one it
+            // carries: the actor expires later, never sooner.
+            let now = tokio::time::Instant::now();
+            cooldowns
+                .by_key
+                .retain(|_, (_, until, _)| *until + COOLDOWN_KEPT > now);
+            cooldowns.sweep_at = cooldowns.by_key.len().saturating_mul(2);
+        }
         let entry =
             cooldowns
+                .by_key
                 .entry(key.to_owned())
                 .or_insert((0, tokio::time::Instant::now(), why));
         let step = STEPS[usize::try_from(entry.0)
@@ -283,6 +318,7 @@ impl Pending {
         self.cooldowns
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .by_key
             .contains_key(key)
     }
 
@@ -291,7 +327,18 @@ impl Pending {
         self.cooldowns
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .by_key
             .remove(key);
+    }
+
+    /// How many actors have a cooldown entry (tests).
+    #[cfg(test)]
+    pub(crate) fn cooldowns_len(&self) -> usize {
+        self.cooldowns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_key
+            .len()
     }
 
     /// A release of `hold` landed: its frozen head's entry ends, once no
