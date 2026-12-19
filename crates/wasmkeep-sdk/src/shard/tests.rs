@@ -1615,13 +1615,17 @@ fn repair_vectors() {
         let keeper = (p[3] != "!").then(|| {
             let (grant, ended) = p[3].split_once('/').unwrap();
             KeeperStatus {
-                current: grant.split_once(':').map(|(op, n)| Granted {
-                    op: op.parse().unwrap(),
-                    source: names.shard(n.parse().unwrap()),
-                    target: String::new(),
-                    state: "granted".into(),
-                    begun: 0,
-                    ended: None,
+                // "op:source", or "op:source:target".
+                current: grant.split_once(':').map(|(op, rest)| {
+                    let (n, t) = rest.split_once(':').unwrap_or((rest, ""));
+                    Granted {
+                        op: op.parse().unwrap(),
+                        source: names.shard(n.parse().unwrap()),
+                        target: t.parse().map_or(String::new(), |t| names.shard(t)),
+                        state: "granted".into(),
+                        begun: 0,
+                        ended: None,
+                    }
                 }),
                 last_ended: ended.parse().unwrap(),
                 changes: vec![],

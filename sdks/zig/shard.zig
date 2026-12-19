@@ -233,8 +233,8 @@ pub const Admin = struct {
         return r;
     }
 
-    /// Runs check and the repair's rule until the report is clean or
-    /// nothing more can be done by it; returns the last report.
+    /// Runs check and the repair's rule until the report is clean, with no
+    /// change left to end (#835), or nothing more can be done by it; returns the last report.
     pub fn repair(self: *const Admin, highest: u64) Error!Report {
         var r: Report = .{ .raw = .{} };
         if (!c.wk_shard_admin_repair(&self.raw, highest, &r.raw, &last)) return failed();

@@ -135,7 +135,7 @@ test('shared shard repair vectors: the plan of a repair', () => {
         let keeper: KeeperStatus | undefined;
         if (p[3] !== '!') {
             const [grant, ended] = p[3].split('/'), g = grant.split(':');
-            keeper = { current: g.length === 2 ? { op: BigInt(g[0]), source: names.shard(BigInt(g[1])), target: '', state: 'granted', begun: 0n } : undefined, lastEnded: BigInt(ended), changes: [] };
+            keeper = { current: g.length >= 2 ? { op: BigInt(g[0]), source: names.shard(BigInt(g[1])), target: g[2] === undefined ? '' : names.shard(BigInt(g[2])), state: 'granted', begun: 0n } : undefined, lastEnded: BigInt(ended), changes: [] };
         }
         const report = { highest, lines: analyze(names, highest, shards, keeper, map), shards, keeper, map };
         let got: string;

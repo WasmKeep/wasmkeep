@@ -1910,3 +1910,81 @@ it emitted alone until now.
     while the keeper still grants its change reads as a `change`, which
     the repair leaves alone, and the protocol's guard (#686 item 1) then
     empties the target's copy and copies again.
+
+  The amendment below covers both.
+
+## Amendment of 2026-12-19: a copy ahead of its source is set aside, not emptied
+
+Issue [#835](https://github.com/WasmKeep/wasmkeep/issues/835). No WIT
+change, host call, format row, gate or wire change: the plan emits steps
+every shard already serves (`aside S lo-hi end N`, `adopt S N cancel`,
+`adopt S 0 forget`), in two more cases, and the repair's loop plans on a
+clean report too.
+
+- **The commit arm.** A fenced source (`closed` or `sealed`) whose
+  target's change of the same op is `incoming` at a later round than the
+  source's is cancelled, not taken on from its commit, and the target's
+  copy is set aside first (the rule of the amendment above). Such a
+  source was put back past a reopening: the target took rows of the
+  round the source lost, writes acknowledged after the source's restore
+  point. Taken on from its commit, the source would ask the target to
+  open; the target refuses a copy not sealed in its round, and the
+  protocol's guard (#686 item 1) empties a target found ahead of its
+  source. A target at the source's round, or an earlier one, is not
+  ahead: the arm is unchanged there.
+- **After the hold is lifted.** A source put back inside its copy while
+  the keeper still grants the change reads, in `check`, as a change in
+  progress, which does not block. The repair left it alone; once the
+  hold was lifted the source found its target's copy ahead of it, and
+  the guard emptied that copy. Now:
+  - a source `copying`, ungranted or with a target holding an `incoming`
+    change of the op, is cancelled under the hold, the copy set aside
+    first; one whose target holds nothing of it is left alone (nothing
+    there to lose);
+  - a source `asked` (no op yet) whose keeper grants it to a target that
+    holds an `incoming` change of the grant's op has that copy set aside
+    (`aside T lo-hi end N`, N the grant's op), then the ask forgotten
+    (`adopt S 0 forget`); the grant, with no source left, is abandoned
+    on the next round.
+- **On a clean report.** Both cases read clean (a `change` line only), so
+  the repair's loop returned before planning. It now plans on a clean
+  report too, and applies the plan when it has a step other than
+  `raise`; otherwise it returns, as before. The cost is that a map held
+  during an ordinary change, with nothing restored, sees that change
+  cancelled by `repair` once its target holds a copy, the copy set
+  aside and the operator's: a copy and a `clear_aside`, never a row.
+  The repair is for a map after a restore; the hold already stops a
+  change from moving on.
+- **`clear_aside` refuses a copy never opened.** A target's copy set
+  aside with its change has version 0: it never served, and lacks what
+  was never sent to it. `Admin::clear_aside` no longer reopens such a
+  range while another shard holds a range over it, in any state; it
+  names that shard. When the copy is the only one left, reopening is
+  still allowed. Before, it reopened the copy whenever the map named its
+  shard and no shard served the range, and once `check` read clean the
+  source's fuller copy could be dropped.
+- **The model.** Both sweeps of restores run a third kind of history: a
+  split with one reopening (its first last page lost, the clock past the
+  close budget, then writes to keys of the upper half that only the new
+  round carries). A restored world takes its own random stream, derived
+  from the history's seed, rather than replaying the history's. The row
+  rule now holds after the hold is lifted as well as during the repair.
+  Directed cases in both models put the source back to `closed` and the
+  target to its copy of round 2; it failed with a write lost before this
+  change and ends `none` after it, with the target's rows kept.
+  Before this change both sweeps failed at their default seeds with a
+  write lost after the lift, and the TypeScript sweep at 420 seeds, with
+  the strict row rule, on 27 cases of a source put back to `asked` or
+  `copying` with the keeper granting. At 420 seeds (8 histories of each
+  of the three kinds), after it, Rust ends
+  clean 19,407, lost 530, none 2,266, and TypeScript clean 19,087, lost
+  978, none 2,660, with no write lost. The counts are not comparable
+  with the amendment above: the third kind adds cases, and a restored
+  world's stream changed.
+- **Not changed here.** Two paths can still lose a target's newer copy:
+  `actor restore` of a shard of a map that is not held (nothing stops
+  the change from running on before `repair`), and a source that
+  cancelled itself before the hold was set (a `cancelling` source's
+  target copy is dropped by the protocol, outside the repair). Both
+  need the protocol's guard itself to set a target's copy aside rather
+  than empty it, a later change.

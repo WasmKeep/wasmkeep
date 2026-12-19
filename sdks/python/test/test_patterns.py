@@ -509,8 +509,9 @@ class Shard(unittest.TestCase):
             grant, last = f[3].split("/")
             current = None
             if grant != "-":
-                op, s = grant.split(":")
-                current = shard.Granted(int(op), M.shard(int(s)), "", "", 0, None)
+                # "op:source", or "op:source:target".
+                op, s, *t = grant.split(":")
+                current = shard.Granted(int(op), M.shard(int(s)), M.shard(int(t[0])) if t else "", "", 0, None)
             keeper = shard.KeeperStatus(current, int(last), [])
         shards = self.views(f[1])
         return shard.Report(highest, shard.analyze(M, highest, shards, keeper, m), shards, keeper, m)

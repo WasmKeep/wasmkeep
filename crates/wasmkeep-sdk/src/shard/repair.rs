@@ -209,7 +209,24 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
                 })
             })
         });
-        if asking && (grant.is_none() || activated) {
+        // The grant's target holding a copy of the grant's op (#835): the
+        // source, put back to before it learnt the op, would find that copy
+        // ahead of it once the hold is lifted, and the guard would empty it.
+        // The copy is set aside, its change ended, and the ask forgotten.
+        let copy = grant.and_then(|g| {
+            let t = names.shard_number(&g.target)?;
+            let tc = views.get(t as usize)?.change.as_ref()?;
+            (!tc.source && tc.op == Some(g.op) && tc.step == "incoming").then_some((t, tc, g.op))
+        });
+        if asking && let Some((t, tc, op)) = copy {
+            steps.push(RepairStep::Aside {
+                shard: t,
+                lo: tc.lo,
+                hi: tc.hi,
+                op,
+            });
+        }
+        if asking && (grant.is_none() || activated || copy.is_some()) {
             steps.push(RepairStep::Adopt {
                 shard: n as u64,
                 op: 0,
@@ -297,11 +314,21 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         } else {
             Adopt::ForgetAside
         };
+        // The target holds a copy of this op it has not opened (#835).
+        let copy = tc.is_some_and(|tc| tc.step == "incoming");
         let how = match c.step.as_str() {
             // Past its commit, but the keeper or the map put back: it ends
             // under the hold, its target holding the range.
             "committed" | "cleaning" | "finishing" if ungranted || !named => Some(Adopt::Commit),
             "cancelling" if ungranted => Some(Adopt::Cancel),
+            // Fenced, its target's copy of a later round (#835): the source
+            // was put back past a reopening, and the copy holds rows of the
+            // round it lost. Taken on from its commit, the target would
+            // refuse its `open` as not sealed and the guard would empty the
+            // copy: cancelled instead, the copy set aside first (below).
+            "closed" | "sealed" if copy && tc.is_some_and(|tc| tc.round > c.round) => {
+                Some(Adopt::Cancel)
+            }
             // Fenced, its target activated or named by the map: on from its
             // commit (the target keeps the newest copy; a map put back then
             // has it moved back by the protocol).
@@ -317,7 +344,12 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             // first (below).
             "closed" | "sealed" if ungranted || behind => Some(Adopt::Cancel),
             "copying" if opened || serves => Some(forget),
-            "copying" if ungranted => Some(Adopt::Cancel),
+            // Ungranted, or its target holding a copy (#835): a source put
+            // back inside its copy, the keeper still granting, would find
+            // that copy ahead of it once the hold is lifted, and the guard
+            // would empty it. Cancelled under the hold, the copy set aside
+            // first (below). One whose target holds nothing is left alone.
+            "copying" if ungranted || copy => Some(Adopt::Cancel),
             _ => None,
         };
         // A cancel drops the target's copy, which may hold rows newer than
@@ -944,9 +976,9 @@ fn repairing(report: &Report) -> bool {
 }
 /// The repair's loop (ADR 0049, section 9): `check`, the plan, its steps
 /// (one move at a time, waited for), then `check` again, until the report
-/// is clean or a plan repeats (what is left is the operator's). Returns
-/// the last report; [`Error::NotBuilt`] when its time ran out while a move
-/// was running.
+/// is clean with nothing to end (#835) or a plan repeats (what is left is
+/// the operator's). Returns the last report; [`Error::NotBuilt`] when its
+/// time ran out while a move was running.
 pub(crate) fn run(names: &Names, io: &mut impl RepairIo) -> Result<Report, Error> {
     let mut last: Option<Vec<RepairStep>> = None;
     loop {
@@ -959,10 +991,18 @@ pub(crate) fn run(names: &Names, io: &mut impl RepairIo) -> Result<Report, Error
             }
             continue;
         }
-        if report.clean() {
-            return Ok(report);
-        }
-        let steps = plan(names, &report)?;
+        // A clean report may still hold a change the hold must end (#835:
+        // a source put back inside its copy, the keeper still granting,
+        // its target holding a copy the guard would empty once the hold is
+        // lifted). Its plan runs when it has a step past the counters.
+        let steps = if report.clean() {
+            match plan(names, &report) {
+                Ok(s) if s.iter().any(|s| !matches!(s, RepairStep::Raise { .. })) => s,
+                _ => return Ok(report),
+            }
+        } else {
+            plan(names, &report)?
+        };
         if last.as_ref() == Some(&steps) {
             return Ok(report);
         }

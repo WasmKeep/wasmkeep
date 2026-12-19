@@ -805,7 +805,9 @@ impl Admin {
     /// Clears the `aside` range of shard `shard` that starts at `lo` (#686,
     /// item 4), for a held map only: reopens it when the map names that
     /// shard for all of it, or deletes its rows when the map names other
-    /// shards for all of it and `check` finds each part served once. Runs
+    /// shards for all of it and `check` finds each part served once. A copy
+    /// never opened (a target's, set aside with its change) is not reopened
+    /// while another shard holds a range over it (#835). Runs
     /// `check` first (with the bucket's highest shard number, as
     /// [`Admin::repair`]) and sends the count of rows it reported, so rows
     /// written since are never deleted. Deleting is the one deletion outside
@@ -948,8 +950,8 @@ impl Admin {
     }
     /// After a restore, with the map held (ADR 0049, section 9): `check`
     /// with `highest`, then the record's one rule, until the report is
-    /// clean or nothing more can be done by it. The directory decides who
-    /// serves, rows travel only by the protocol (a move, the one change a
+    /// clean, with no change left to end (#835), or nothing more can be
+    /// done by it. The directory decides who serves, rows travel only by the protocol (a move, the one change a
     /// held shard steps), and nothing is deleted outside it: of two copies
     /// it sets aside the one the directory does not name, and keeps an
     /// `incoming` range it cannot open. Returns the last report: what is
@@ -1096,6 +1098,33 @@ pub(crate) fn aside_decision(
                 return Err(Error::Refused(
                     "another shard already serves part of the range".into(),
                 ));
+            }
+            // A copy never opened (version 0, a target's incoming copy set
+            // aside) lacks what its source never sent it (#835): reopened
+            // while another shard holds a range over it, in any state, it
+            // would serve without rows only that one holds. It may be
+            // reopened once it is the only copy.
+            let never_opened = report
+                .shards
+                .get(shard as usize)
+                .and_then(Option::as_ref)
+                .and_then(|v| {
+                    v.ranges
+                        .iter()
+                        .find(|r| r.state == State::Aside && r.lo == lo)
+                })
+                .is_some_and(|r| r.version == 0);
+            let other = report.shards.iter().enumerate().find(|(n, v)| {
+                *n as u64 != shard
+                    && v.as_ref()
+                        .is_some_and(|v| v.ranges.iter().any(|r| overlaps(r.lo, r.hi)))
+            });
+            if never_opened && let Some((n, _)) = other {
+                return Err(Error::Refused(format!(
+                    "the range was never opened on {me}, and {} holds a range over it: \
+                     reopen or export that copy first",
+                    names.shard(n as u64)
+                )));
             }
             auto::AsideHow::Reopen
         }

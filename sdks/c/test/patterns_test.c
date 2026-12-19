@@ -1560,6 +1560,7 @@ typedef struct report_parts {
   test_map map;
   wk_shard_keeper_status keeper;
   char source[32];
+  char target[32];
 } report_parts;
 
 static void report_of(report_parts *p, char **f) {
@@ -1575,13 +1576,17 @@ static void report_of(report_parts *p, char **f) {
     *slash = 0;
     p->keeper.last_ended = dec(slash + 1);
     if (strcmp(f[3], "-") != 0) {
+      /* "op:source", or "op:source:target". */
       char *colon = strchr(f[3], ':');
       *colon = 0;
+      char *to = strchr(colon + 1, ':');
+      if (to) *to = 0;
       p->keeper.has_current = true;
       p->keeper.current.op = dec(f[3]);
       snprintf(p->source, sizeof p->source, "kv/m.%s", colon + 1);
       p->keeper.current.source = p->source;
-      p->keeper.current.target = "";
+      if (to) snprintf(p->target, sizeof p->target, "kv/m.%s", to + 1);
+      p->keeper.current.target = to ? p->target : "";
       p->keeper.current.state = "";
     }
     r->keeper = &p->keeper;

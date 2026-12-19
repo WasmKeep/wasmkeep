@@ -217,6 +217,27 @@ The text under a version's heading is its GitHub release text
   ended entry, `wasmkeep cluster records backfill` now includes this
   history shape for the pass to check.
 
+  protocol's own guard after the hold is lifted, could still empty a
+  target copy that is ahead of its source: the next entry (#835).
+- **`repair` no longer lets a target's copy ahead of its source be
+  emptied** (#835, ADR 0049, second amendment of 2026-12-19). A source
+  put back past a reopening, behind a target that took the new round's
+  rows, was taken on from its commit; the target refused to open a copy
+  not sealed, and the protocol's guard emptied it. A source put back
+  inside its copy while the keeper still granted it read clean, and the
+  guard emptied the target's copy once the hold was lifted. In both
+  cases `repair` now sets the target's copy `aside` and cancels the
+  change (or forgets the ask) under the hold. It plans on a clean report
+  too, and acts when the plan has a step past the counters, so a change
+  that was running when the map was held is cancelled once its target
+  holds a copy: a copy and a `clear_aside`, never a row.
+  `Admin::clear_aside` refuses to reopen a copy that was never opened
+  while another shard holds a range over it, and names that shard. All
+  five SDKs' plans agree (`repair-vectors.txt`, whose grammar gains a
+  change's round and a grant's target). `actor restore` on a map that
+  is not held, and a source that cancelled itself before the hold, can
+  still lose a target's newer copy, until the guard itself sets the
+  copy aside.
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither

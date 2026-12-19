@@ -399,11 +399,17 @@ func reportOf(t *testing.T, f []string) Report {
 		keeper = &KeeperStatus{}
 		keeper.LastEnded, _ = strconv.ParseUint(last, 10, 64)
 		if grant != "-" {
+			// "op:source", or "op:source:target".
 			op, s, _ := strings.Cut(grant, ":")
+			s, t, named := strings.Cut(s, ":")
 			g := Granted{}
 			g.Op, _ = strconv.ParseUint(op, 10, 64)
 			n, _ := strconv.ParseUint(s, 10, 64)
 			g.Source = m.Shard(n)
+			if named {
+				tn, _ := strconv.ParseUint(t, 10, 64)
+				g.Target = m.Shard(tn)
+			}
 			keeper.Current = &g
 		}
 	}

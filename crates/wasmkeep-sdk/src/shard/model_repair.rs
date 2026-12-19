@@ -654,6 +654,23 @@ fn clear_aside_never_reopens_a_never_opened_copy_while_another_shard_holds_the_r
         matches!(&r, Err(Error::Refused(m)) if m.contains(&shard(0))),
         "{r:?}"
     );
+    // The runbook's way out: the map put back to name the source, whose
+    // range (opened, version 1 or more) reopens though the target's copy
+    // is still aside.
+    let src = report
+        .lines
+        .iter()
+        .find_map(|l| match l {
+            Line::Aside { shard: 0, lo, .. } => Some(*lo),
+            _ => None,
+        })
+        .expect("the source's range aside");
+    let mut back = report.clone();
+    for e in &mut back.map.as_mut().unwrap().entries {
+        e.target = shard(0);
+    }
+    let r = crate::shard::aside_decision(&names, &back, 0, src, AsideHow::Reopen);
+    assert!(matches!(r, Ok((_, AsideHow::Reopen))), "{r:?}");
     // The source's range removed (its rows exported first): the target's
     // copy is the only one left.
     w.ctx(&shard(0), true)

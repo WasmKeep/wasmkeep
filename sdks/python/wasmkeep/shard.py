@@ -1227,8 +1227,8 @@ class Admin:
     def repair(self, highest: int) -> Report:
         """After a restore, with the map held, once `check` reads every shard
         up to `highest`: applies the record's one rule until the report is
-        clean or nothing more can be done by it. The directory decides who
-        serves, rows travel only by the protocol (a move), and nothing is
+        clean, with no change left to end (#835), or nothing more can be done
+        by it. The directory decides who serves, rows travel only by the protocol (a move), and nothing is
         deleted outside it. Returns the last report: what is left in it is
         the operator's. "refused" without a complete report or with a shard
         not held; "not-built" when a move outlasts this call's time (run it
@@ -1243,9 +1243,20 @@ class Admin:
                     raise ShardError("not-built", "repair is moving a range; run repair again")
                 self.io.sleep_ms(50)
                 continue
+            # A clean report may still hold a change the hold must end
+            # (#835: a source put back inside its copy, the keeper still
+            # granting, its target holding a copy the guard would empty once
+            # the hold is lifted). Its plan runs when it has a step past the
+            # counters.
             if report.clean:
-                return report
-            steps = repair_plan(self.names, report)
+                try:
+                    steps = repair_plan(self.names, report)
+                except ShardError:
+                    return report
+                if all(s.kind == "raise" for s in steps):
+                    return report
+            else:
+                steps = repair_plan(self.names, report)
             key = ";".join(str(s) for s in steps)
             if key == last:
                 return report
@@ -1460,7 +1471,16 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
         asking = bool(c and c.source and c.step == "asked" and c.op is None)
         grant = keeper.current if keeper.current and keeper.current.source == names.shard(n) else None
         activated = grant is not None and activated_at(grant.target, grant.op, (c.lo, c.hi) if c else (0, None))
-        if asking and (grant is None or activated):
+        # The grant's target holding a copy of the grant's op (#835): the
+        # source, put back to before it learnt the op, would find that copy
+        # ahead of it once the hold is lifted, and the guard would empty it.
+        # The copy is set aside, its change ended, and the ask forgotten.
+        gv = shard_view(grant.target) if grant is not None else None
+        gc = gv.change if gv else None
+        copied = bool(gc and not gc.source and gc.op == grant.op and gc.step == "incoming")
+        if asking and copied:
+            steps.append(Step("aside", shard=names.shard_number(grant.target), lo=gc.lo, hi=gc.hi, op=grant.op))
+        if asking and (grant is None or activated or copied):
             steps.append(Step("adopt", shard=n, op=0, how="forget", version=m.version))
 
     def moving(n: int, s) -> bool:
@@ -1498,22 +1518,36 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
         # (#686); a range it names in part serves again.
         named_here = any(e.target == names.shard(n) for e in m.entries if _overlaps((e.lo, e.hi), s))
         forget = "forget" if named_here else "forget-aside"
+        # The target holds a copy of this op it has not opened (#835).
+        copied = tc is not None and tc.step == "incoming"
         how = None
         if c.step in ("committed", "cleaning", "finishing"):
             how = "commit" if ungranted or not named else None
         elif c.step == "cancelling":
             how = "cancel" if ungranted else None
         elif c.step in ("closed", "sealed"):
-            if opened or (named and not ended and (knows or not holds)):
+            # Its target's copy of a later round (#835): the source was put
+            # back past a reopening, and the copy holds rows of the round it
+            # lost. Taken on from its commit, the target would refuse its
+            # open as not sealed and the guard would empty the copy:
+            # cancelled instead, the copy set aside first.
+            if copied and tc.round > c.round:
+                how = "cancel"
+            elif opened or (named and not ended and (knows or not holds)):
                 how = "commit"
             elif serves:
                 how = forget
             elif ungranted or behind:
                 how = "cancel"
         elif c.step == "copying":
+            # Ungranted, or its target holding a copy (#835): a source put
+            # back inside its copy, the keeper still granting, would find
+            # that copy ahead of it once the hold is lifted, and the guard
+            # would empty it. Cancelled under the hold, the copy set aside
+            # first. One whose target holds nothing is left alone.
             if opened or serves:
                 how = forget
-            elif ungranted:
+            elif ungranted or copied:
                 how = "cancel"
         # A cancel drops the target's copy, which may hold rows newer than
         # what the source serves (#830): a source put back, even inside its
