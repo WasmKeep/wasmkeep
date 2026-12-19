@@ -2026,6 +2026,22 @@ async fn three_with(
 async fn edge_on_b_while_a_stops(store: &Arc<dyn ObjectStore>, nodes: &mut Vec<Node>, edge: &str) {
     drain(store, "a").await;
     wait_drain_line(store, "a", "drained").await;
+    // b's own view must show it too, not only the bucket: a pass of b's
+    // that still reads a as serving would move the edge home to a, which
+    // is about to stop (b reads heartbeats once a period, and was seen
+    // one behind here in about one run in six).
+    let started = std::time::Instant::now();
+    while nodes[1]
+        .service
+        .peer_seen_for_tests("a")
+        .is_none_or(|(_, serving, _)| serving)
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "b never saw a drained"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let path = format!("/actor/edge/{edge}/durable");
     let r = send_reachable(nodes[1].addr, "POST", &path, "").await;
     assert_eq!(
