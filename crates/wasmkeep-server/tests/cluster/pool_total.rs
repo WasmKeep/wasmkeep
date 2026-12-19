@@ -19,7 +19,7 @@ use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState};
 
 /// A binding `main` with `total` for the whole cluster, a ceiling of 8
 /// per node. Its URL names nothing: no call is made.
-fn with_total(total: u32) -> impl FnOnce(&mut ActorConfig) {
+pub(super) fn with_total(total: u32) -> impl FnOnce(&mut ActorConfig) {
     move |config| {
         no_placement(config);
         config.connections = BTreeMap::from([(
