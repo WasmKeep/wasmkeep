@@ -1443,13 +1443,27 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
     }
 }
 /// P8: deletes the moved rows, a batch per alarm, then the range.
+///
+/// Each batch first sends `open` again, which a target that opened the
+/// range answers at once: a target put back by a restore to before it
+/// opened (#786) would leave these rows the only copy. One holding the copy
+/// sealed in this round opens it; any other refuses, and the source keeps
+/// its rows and asks again (`check` reports the range `lost`).
 fn clean<E: Env, S: Store>(
     env: &mut E,
     store: &S,
     config: &Config,
     row: &mut ChangeRow,
-    _now: u64,
+    now: u64,
 ) -> Result<Next, Error> {
+    let body = u64s(&[op_of(row)?, row.round, row.version.ok_or_else(corrupt)?]);
+    match env.call(&peer(row)?, "open", body) {
+        Ok((200, _)) => {}
+        // Ended there: it opened, and a `done` came (a source put back
+        // after its `done`).
+        Ok((409, body)) if body.starts_with(b"stale: that change has ended here") => {}
+        _ => return failed(env, row, now),
+    }
     if store.delete_range(env, row.lo, row.hi, config.clean_rows.max(1))? > 0 {
         return Ok(Next::Yield);
     }

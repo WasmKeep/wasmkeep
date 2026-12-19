@@ -73,7 +73,7 @@ export function drive(env: Env, store: Store, config: Config): bigint | undefine
                 next = open(env, r, now);
                 break;
             case 'clean':
-                next = clean(env, store, config, r);
+                next = clean(env, store, config, r, now);
                 break;
             case 'finish':
                 next = finish(env, r, now);
@@ -420,7 +420,16 @@ function open(env: Env, r: ChangeRow, now: bigint): Next {
     saveChange(env, r);
     return 'continue';
 }
-function clean(env: Env, store: Store, c: Config, r: ChangeRow): Next {
+/** P8: deletes the moved rows, a batch per alarm, then the range. Each batch
+ * first sends `open` again, which a target that opened the range answers at
+ * once: a target put back by a restore to before it opened (#786) would
+ * leave these rows the only copy. One holding the copy sealed in this round
+ * opens it; any other refuses, and the source keeps its rows and asks again
+ * (`check` reports the range `lost`). */
+function clean(env: Env, store: Store, c: Config, r: ChangeRow, now: bigint): Next {
+    const a = callOrFail(env, peer(r), 'open', u64s(opOf(r), r.round, r.version ?? corrupt()));
+    if (a?.status !== 200 && !(a?.status === 409 && new TextDecoder().decode(a.body).startsWith('stale: that change has ended here')))
+        return failed(env, r, now);
     if (store.deleteRange(env, r.lo, r.hi, Math.max(c.cleanRows, 1)) > 0n)
         return 'yield';
     const v = r.version ?? corrupt();
