@@ -286,6 +286,17 @@ impl ActorState {
         if let Err(why) = cluster.removal_app_epoch_ok().await {
             return Removal::Refused(why);
         }
+        // The database closes before the hold is taken. Both callers come
+        // here flushed (#812): each starts with no hold and no instance,
+        // acquires and restores a fresh hold, and only reads the database
+        // (`delete_marks`, `restore_meta`), so no guest event ran and
+        // batched capture was never enabled under this hold: nothing is
+        // marked, uncaptured or in flight. A capture token would mean
+        // otherwise; refused then, the hold released at its barrier as
+        // usual, rather than closed with commits no segment holds.
+        if self.live.is_some() || self.held.as_ref().is_some_and(Held::captures) {
+            return Removal::Refused("the actor's database is not at its barrier".into());
+        }
         self.live = None;
         self.db = None;
         self.cancel_periodic_upload();

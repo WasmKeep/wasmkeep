@@ -2006,3 +2006,98 @@ async fn a_history_copied_under_another_name_is_refused_naming_both() {
     let r = send(a.addr, "GET", "/actor/t/x/durable", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
 }
+
+/// The remedy the troubleshooting guide gives for #648 (#812): the copied
+/// objects removed from the bucket prefix, then, once the actor's hold
+/// ended, the node's local files of it: the next restore finds an empty
+/// history and nothing local to adopt, and the actor serves again, empty.
+/// Below the 0.15 upgrade floor (as here), removing the objects alone is
+/// not enough: a restore that finds nothing in the bucket adopts the local
+/// database, which is the copy. Only the four files of the set go, never
+/// `.replaced*` copies.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copied_history_removed_from_the_prefix_and_the_node_lets_the_actor_serve() {
+    use futures_util::TryStreamExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_with(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_millis(500),
+        "t",
+        test_actor_wasm(),
+    )
+    .await;
+    settle().await;
+    for expected in ["1", "2"] {
+        let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, expected), "{}", r.body);
+    }
+    let from = "state/default/default/actors/t/x/";
+    let to = "state/default/default/actors/t/y/";
+    let listed: Vec<_> = store
+        .list(Some(&Key::from(from)))
+        .try_collect()
+        .await
+        .unwrap();
+    for meta in listed {
+        let key = meta.location.to_string();
+        let bytes = store
+            .get(&meta.location)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let copy = format!("{to}{}", &key[from.len()..]);
+        store.put(&Key::from(copy), bytes.into()).await.unwrap();
+    }
+    let r = send(a.addr, "GET", "/actor/t/y/durable", "").await;
+    assert_eq!(
+        (r.status, r.body.trim()),
+        (500, "actor error"),
+        "{}",
+        r.body
+    );
+    // The fix is in the bucket: the copied objects go.
+    let copied: Vec<_> = store
+        .list(Some(&Key::from(to)))
+        .try_collect()
+        .await
+        .unwrap();
+    assert!(!copied.is_empty());
+    for meta in copied {
+        store.delete(&meta.location).await.unwrap();
+    }
+    eventually("y's hold ends", async || a.service.resident() == 0).await;
+    // Not enough alone: a restore that finds nothing in the bucket adopts
+    // the local database (one from before the node joined a cluster), and
+    // the local one is the copy.
+    let r = send(a.addr, "GET", "/actor/t/y/durable", "").await;
+    assert_eq!(
+        (r.status, r.body.trim()),
+        (500, "actor error"),
+        "{}",
+        r.body
+    );
+    // So the node's local files of the actor go too, once its hold ended.
+    eventually("y's hold ends again", async || a.service.resident() == 0).await;
+    let storage = wasmkeep_storage::Storage::new(
+        wasmkeep_storage::StorageConfig::new(dir.path()),
+        wasmkeep_server::state_dir(&StateRoot::new("", "default", "default")),
+    );
+    let db = storage.db_path("t", "y");
+    for file in ["", "-wal", "-shm", ".replica"] {
+        let path = format!("{}{file}", db.display());
+        if std::path::Path::new(&path).exists() {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    let r = send(a.addr, "GET", "/actor/t/y/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "0"), "{}", r.body);
+    let r = send(a.addr, "POST", "/actor/t/y/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+    let r = send(a.addr, "GET", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+}

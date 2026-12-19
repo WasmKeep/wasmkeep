@@ -446,6 +446,10 @@ impl ActorState {
         if self.cluster.is_none() || self.live.is_some() {
             return None;
         }
+        // Never opened again under a batched hold that lost it (#812).
+        if self.refuse_lost_database().is_err() {
+            return None;
+        }
         let db = match self.db.take() {
             Some(db) => db,
             None => {
@@ -471,7 +475,7 @@ impl ActorState {
             }
         };
         let work = super::host::Unrun::new(db);
-        let (db, read) = tokio::task::spawn_blocking(move || {
+        let ran = tokio::task::spawn_blocking(move || {
             let mut db = work.run();
             let read = (|| {
                 Ok::<_, wasmkeep_storage::SqlError>((
@@ -482,8 +486,13 @@ impl ActorState {
             })();
             (db, read)
         })
-        .await
-        .ok()?;
+        .await;
+        let Ok((db, read)) = ran else {
+            // The connection went with the work: a batched hold that lost
+            // it is given up now, not left for a later open (#812).
+            let _ = self.refuse_lost_database();
+            return None;
+        };
         self.db = Some(db);
         match read {
             Ok((None, None, indexed)) => Some(indexed.as_deref().and_then(alarm_index::parse_meta)),

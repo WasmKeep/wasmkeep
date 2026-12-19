@@ -23,6 +23,9 @@ impl ActorState {
         if let Some(db) = self.db.as_mut() {
             return db.meta(key).map_err(|e| e.to_string());
         }
+        // Not even a passing connection under a batched hold that lost
+        // its own (#812).
+        self.refuse_lost_database()?;
         let storage = self.storage.clone();
         let address = self.address.clone();
         tokio::task::spawn_blocking(move || {

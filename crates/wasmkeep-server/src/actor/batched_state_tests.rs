@@ -378,3 +378,396 @@ async fn an_instance_dropped_while_its_database_work_runs_gives_the_connection_b
     );
     f.mailboxes.hibernate(&address);
 }
+
+/// `s`'s class runs the test guest from here on.
+fn with_guest(s: &mut ActorState, wasm: &[u8]) {
+    let component = s.runtime.compile(wasm).unwrap();
+    let pre = super::classes::actor_linker(&s.runtime)
+        .unwrap()
+        .instantiate_pre(&component)
+        .unwrap();
+    let mut class = ActorClass::clone(&s.class);
+    class.pre = pre;
+    s.class = Arc::new(class);
+}
+
+/// The resident database's connection is lost under the batched hold, as
+/// database work dropped with an instance used to close it (#757): closed
+/// without the live-hold check, its commits left in the WAL.
+fn lose_connection(s: &mut ActorState) {
+    let mut db = s.db.take().expect("a resident database");
+    db.forget_hold_unrun();
+    drop(db);
+}
+
+/// Commits a row and marks a boundary after it, recorded with the replica,
+/// as an event's end does.
+async fn commit_and_mark(s: &mut ActorState) {
+    let db = s.db.as_mut().unwrap();
+    db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+    let b = db.mark_boundary().unwrap().unwrap();
+    s.batched_replica()
+        .unwrap()
+        .lock()
+        .await
+        .note_named_boundary(b, std::time::Instant::now(), None);
+}
+
+/// A batched hold whose database closed while its replica still has a
+/// boundary marked and not captured never reaches a `Flushed` barrier: the
+/// marked commits are in no segment (#812). Before, the flush found
+/// nothing to capture on a closed database, forgot the marks and reported
+/// the hold flushed, which released it as if nothing was lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batched_hold_whose_database_closed_with_marks_is_not_flushed() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "closed").unwrap();
+    let got = f
+        .mailboxes
+        .submit(&address, |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                commit_and_mark(s).await;
+                lose_connection(s);
+                let unmarked = s.unmarked_commits();
+                let barrier = s.flush_to_barrier(None).await;
+                (unmarked, barrier)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, (None, Some(Barrier::GaveUp(Dropped::Failure))));
+    f.mailboxes.hibernate(&address);
+}
+
+/// A batched hold restored with no database opened yet (an alarm's flush
+/// before its event, say) is at its barrier: no capture token is made
+/// without a database, so it is never taken for a hold whose database
+/// was lost under it (#812).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batched_hold_with_nothing_opened_flushes_and_keeps_no_token() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "unopened").unwrap();
+    let got = f
+        .mailboxes
+        .submit(&address, |s: &mut ActorState| {
+            Box::pin(async move {
+                let cluster = s.cluster.clone().unwrap();
+                let hold = LeaseHold::acquire(&cluster, &s.address).await.unwrap();
+                let (view, generation) = (hold.view(), hold.generation().unwrap());
+                let path = s.storage.db_path(s.address.class(), s.address.name());
+                let replica =
+                    Replica::restore(&cluster, &s.address, view, generation, path, 1 << 30)
+                        .await
+                        .unwrap();
+                let mut held = Held::new(hold, crate::apps::Writes::Batched);
+                held.restored(Arc::new(tokio::sync::Mutex::new(replica)), false);
+                s.held = Some(held);
+                let barrier = s.flush_to_barrier(None).await;
+                (
+                    barrier,
+                    s.unmarked_commits(),
+                    s.held.as_ref().map(Held::captures),
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, (Some(Barrier::Flushed), Some(false), Some(false)));
+    f.mailboxes.hibernate(&address);
+}
+
+/// The completion job on such a hold gives the actor up instead of
+/// forgetting the marks (#812).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completion_on_a_closed_database_with_marks_gives_the_hold_up() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "completion").unwrap();
+    let held = f
+        .mailboxes
+        .submit(&address, |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                commit_and_mark(s).await;
+                lose_connection(s);
+                s.complete_uploads().await;
+                s.held.is_some()
+            })
+        })
+        .await
+        .unwrap();
+    assert!(!held, "the hold outlived its lost marks");
+    f.mailboxes.hibernate(&address);
+}
+
+/// The next event on such a hold does not open the file again under it:
+/// a new capture's first checkpoint would move the commits no segment
+/// holds into the main file, and the actor would serve them as if
+/// replicated (the loss before #803). The hold is given up instead, so
+/// the next event restores from the bucket (#812).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_after_the_connection_was_lost_gives_the_hold_up_instead_of_reopening() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "reopen").unwrap();
+    let wasm = super::admission_tests::guests::build_guest("tests/guests/test-actor", "test_actor");
+    let got = f
+        .mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                with_guest(s, &wasm);
+                restored(s).await;
+                commit_and_mark(s).await;
+                lose_connection(s);
+                let ready = s.ensure_ready().await;
+                (ready.is_err(), s.held.is_some(), s.live.is_some())
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, (true, false, false));
+    f.mailboxes.hibernate(&address);
+}
+
+/// The jobs that read the database without an instance (the WebSocket
+/// upgrade's alarm probe, a move's take, an operator delete, a blob sweep's
+/// judgement, an alarm's check for state) do not open the file again under
+/// a batched hold that lost its connection either: they give the hold up,
+/// and no flush after them reports it flushed (#812). Before, each opened
+/// it and kept the connection, which the next `prepare` adopted: its new
+/// capture's checkpoint took the marked commits, and the flush forgot the
+/// marks and reported `Flushed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_without_an_instance_gives_a_lost_database_up_instead_of_reopening() {
+    let f = fixture().await;
+    for opener in ["alarm", "delete_marks", "restore_meta", "without_state"] {
+        let address = ActorAddress::new("t", "c", opener).unwrap();
+        let got = f
+            .mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    restored(s).await;
+                    commit_and_mark(s).await;
+                    lose_connection(s);
+                    match opener {
+                        "alarm" => s.arm_committed_alarm().await,
+                        "delete_marks" => drop(s.delete_marks().await),
+                        "restore_meta" => drop(s.restore_meta(OPERATOR_RESTORE_KEY).await),
+                        _ => drop(s.without_state().await),
+                    }
+                    let reopened = s.db.is_some();
+                    let held = s.held.is_some();
+                    let barrier = s.flush_to_barrier(None).await;
+                    (reopened, held, barrier)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, (false, false, None), "{opener}");
+        f.mailboxes.hibernate(&address);
+    }
+}
+
+/// `prepare` failing after it took the kept database (here instantiating
+/// a component without the actor's exports) gives the connection back,
+/// still capturing in batched mode under the hold, instead of closing it
+/// with commits no segment holds (#812).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_prepare_keeps_the_batched_database() {
+    use std::sync::atomic::Ordering;
+    let tripped = super::admission_tests::count_live_hold_trips();
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "unprepared").unwrap();
+    let got = f
+        .mailboxes
+        .submit(&address, |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                s.db.as_mut()
+                    .unwrap()
+                    .exec("INSERT INTO t VALUES (1)", &[])
+                    .unwrap();
+                let prepared = s.prepare().await;
+                let db = s.db.as_ref();
+                (
+                    prepared.is_err(),
+                    s.held.is_some(),
+                    db.is_some_and(|db| db.batched_capture_enabled()),
+                    db.map(|db| db.has_unmarked_commits().unwrap()),
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, (true, true, true, Some(true)));
+    assert_eq!(
+        tripped.load(Ordering::SeqCst),
+        0,
+        "the live-hold check tripped"
+    );
+    f.mailboxes.hibernate(&address);
+}
+
+/// The same for `prepare`'s read of the blob incarnation, here a value
+/// that is not one (#812).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prepare_refusing_the_blob_incarnation_keeps_the_batched_database() {
+    use std::sync::atomic::Ordering;
+    let tripped = super::admission_tests::count_live_hold_trips();
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "incarnation").unwrap();
+    let got = f
+        .mailboxes
+        .submit(&address, |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                let db = s.db.as_mut().unwrap();
+                db.set_meta(BLOB_INCARNATION_KEY, "not an incarnation")
+                    .unwrap();
+                db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+                let prepared = s.prepare().await;
+                let db = s.db.as_ref();
+                (
+                    prepared.is_err_and(|e| e.contains("incarnation")),
+                    s.held.is_some(),
+                    db.is_some_and(|db| db.batched_capture_enabled()),
+                    db.map(|db| db.has_unmarked_commits().unwrap()),
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, (true, true, true, Some(true)));
+    assert_eq!(
+        tripped.load(Ordering::SeqCst),
+        0,
+        "the live-hold check tripped"
+    );
+    f.mailboxes.hibernate(&address);
+}
+
+/// `delete_marks`' read of a resident database that a shutting-down
+/// runtime drops before it runs closes it without the live-hold check, as
+/// the other spawns of #803 do (#812).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_marks_dropped_unrun_closes_without_the_live_hold_check() {
+    use futures_util::FutureExt as _;
+    use std::sync::atomic::Ordering;
+    let tripped = super::admission_tests::count_live_hold_trips();
+    let f = fixture().await;
+    let shut = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+    let handle = shut.handle().clone();
+    shut.shutdown_background();
+    let address = ActorAddress::new("t", "c", "marks").unwrap();
+    let refused = f
+        .mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                s.db.as_mut()
+                    .unwrap()
+                    .exec("INSERT INTO t VALUES (1)", &[])
+                    .unwrap();
+                let _shut = handle.enter();
+                s.delete_marks()
+                    .now_or_never()
+                    .expect("a refused spawn ends at once")
+                    .is_err()
+            })
+        })
+        .await
+        .unwrap();
+    assert!(refused);
+    assert_eq!(
+        tripped.load(Ordering::SeqCst),
+        0,
+        "the live-hold check tripped"
+    );
+    f.mailboxes.hibernate(&address);
+}
+
+/// `finish` takes the instance after the event's replication, whose
+/// hand-off wait a clean stop's deadline can cut with the capture still
+/// queued on the database. The instance's database is then recovered from
+/// that work, not closed by it under the hold, which a `Flushed` step
+/// would then report on a closed database (#812).
+#[test]
+fn an_instance_finished_past_a_stop_deadline_keeps_its_database() {
+    use std::sync::atomic::Ordering;
+    let tripped = super::admission_tests::count_live_hold_trips();
+    let wasm = super::admission_tests::guests::build_guest("tests/guests/test-actor", "test_actor");
+    // One blocking thread: the hand-off queues behind work this test holds.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let f = fixture().await;
+        let address = ActorAddress::new("t", "c", "finish").unwrap();
+        let got = f
+            .mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    with_guest(s, &wasm);
+                    restored(s).await;
+                    s.prepare().await.unwrap().unwrap();
+                    let live = s.live.as_mut().unwrap();
+                    with_db(&mut live.store, |db| {
+                        db.exec("INSERT INTO t VALUES (1)", &[])
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    // The node's budget full: the capture waits for room
+                    // before its hand-off.
+                    let budget = super::uploads::hold_node_upload_budget();
+                    let waits = crate::metrics::METRICS
+                        .batched_waits
+                        .get(&[("reason", "budget")]);
+                    let before = waits.load(Ordering::SeqCst);
+                    let stop = tokio::time::Instant::now() + Duration::from_millis(1_500);
+                    s.cluster.as_ref().unwrap().stop_by(stop);
+                    let (release, held) = std::sync::mpsc::channel::<()>();
+                    let side = tokio::spawn(async move {
+                        while waits.load(Ordering::SeqCst) == before {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        // The one blocking thread taken, then room made: the
+                        // hand-off queues behind it until past the stop.
+                        let (started, running) = tokio::sync::oneshot::channel();
+                        let blocker = tokio::task::spawn_blocking(move || {
+                            let _ = started.send(());
+                            let _ = held.recv();
+                        });
+                        running.await.unwrap();
+                        drop(budget);
+                        tokio::time::sleep_until(stop + Duration::from_millis(300)).await;
+                        let _ = release.send(());
+                        blocker.await.unwrap();
+                    });
+                    s.finish(true, false).await;
+                    side.await.unwrap();
+                    // Whatever work was left ends now.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    (
+                        s.live.is_none(),
+                        s.held.is_some(),
+                        s.db.as_ref().is_some_and(|db| db.batched_capture_enabled()),
+                    )
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, (true, true, true));
+        f.mailboxes.hibernate(&address);
+    });
+    assert_eq!(
+        tripped.load(Ordering::SeqCst),
+        0,
+        "the live-hold check tripped"
+    );
+}

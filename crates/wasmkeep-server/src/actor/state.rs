@@ -574,7 +574,8 @@ impl ActorState {
 
     /// Whether the actor's database holds commits after its last boundary,
     /// read where it is now; `None` if it cannot tell (the connection is
-    /// with database work cut short, or the read failed).
+    /// with database work cut short, or was lost under a batched hold, or
+    /// the read failed).
     pub(super) fn unmarked_commits(&self) -> Option<bool> {
         match (self.live.as_ref(), self.db.as_ref()) {
             (Some(live), _) => live
@@ -584,6 +585,8 @@ impl ActorState {
                 .as_deref()
                 .and_then(|db| db.has_unmarked_commits().ok()),
             (None, Some(db)) => db.has_unmarked_commits().ok(),
+            // Closed under a live capture token: lost, not clean (#812).
+            (None, None) if self.database_lost() => None,
             (None, None) => Some(false),
         }
     }
@@ -1379,23 +1382,38 @@ impl ActorState {
         };
         // A database kept from an instance dropped under a batched hold
         // still captures in batched mode.
+        // A failure keeps the connection (back in `self.db`): closed here,
+        // under a batched hold that lives on, it would take the commits
+        // not captured yet with it (#812).
         let work = super::host::Unrun::new(db);
-        let (db, snapshot) = tokio::task::spawn_blocking(move || {
+        let ran = tokio::task::spawn_blocking(move || {
             let mut db = work.run();
-            if db.captured_checksum().is_none()
-                && let Err(e) = db.start_capture()
-            {
-                return Err(format!("start capture: {e}"));
-            }
-            let snapshot = if needs_snapshot {
-                Some(db.snapshot().map_err(|e| format!("snapshot: {e}"))?)
-            } else {
-                None
-            };
-            Ok((db, snapshot))
+            let read = (|| {
+                if db.captured_checksum().is_none() {
+                    db.start_capture()
+                        .map_err(|e| format!("start capture: {e}"))?;
+                }
+                if needs_snapshot {
+                    return Ok(Some(db.snapshot().map_err(|e| format!("snapshot: {e}"))?));
+                }
+                Ok(None)
+            })();
+            (db, read)
         })
-        .await
-        .map_err(|e| e.to_string())??;
+        .await;
+        let (db, snapshot) = match ran {
+            Ok((db, Ok(snapshot))) => (db, snapshot),
+            Ok((db, Err(e))) => {
+                self.db = Some(db);
+                return Err(e);
+            }
+            // The work panicked or never ran: its database is gone.
+            Err(e) => {
+                let reason = format!("database worker failed: {e}");
+                self.abandon(&reason);
+                return Err(reason);
+            }
+        };
         if let Some(all) = snapshot {
             let shipped = slot
                 .lock()
@@ -1997,10 +2015,10 @@ impl ActorState {
     /// hold that lives on: the next instance would open the file again and
     /// checkpoint the uncaptured commits into the main file, in no segment
     /// (#757). A database worker that failed gives the hold up, as `finish`
-    /// does.
-    pub(super) async fn drop_instance(&mut self) {
+    /// does: `false` then (the database is gone with it), `true` otherwise.
+    pub(super) async fn drop_instance(&mut self) -> bool {
         let Some(live) = self.live.as_mut() else {
-            return;
+            return true;
         };
         // Borrowed: a cancelled drain leaves the instance and its work as
         // they were.
@@ -2009,11 +2027,26 @@ impl ActorState {
             self.drop_hold(Dropped::Failure);
             self.live = None;
             self.db = None;
-            return;
+            return false;
         }
         if let Some(mut live) = self.live.take() {
             self.db = live.store.data_mut().db.take();
         }
+        true
+    }
+
+    /// A store `prepare` built and gives up on: its database goes back to
+    /// `self.db`, recovered first from work a cut wait left running, so
+    /// the connection never closes under a batched hold that lives on. A
+    /// database worker that failed gives the hold up.
+    async fn keep_store_db(&mut self, mut store: wasmtime::Store<ActorHost>) {
+        if let Err(e) = store.data_mut().drain_db().await {
+            crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "database worker failed");
+            self.drop_hold(Dropped::Failure);
+            self.db = None;
+            return;
+        }
+        self.db = store.data_mut().db.take();
     }
 
     /// No old code on newer data (ADR 0008): an actor whose database a newer
@@ -2097,6 +2130,11 @@ impl ActorState {
         self.stepped = false;
         self.switch_writes().await?;
         if self.live.is_none() {
+            // A batched hold whose database closed while its capture token
+            // lived (it ends only at a barrier, before any close there):
+            // the connection was lost under the hold, with commits that may
+            // be in no segment. Never opened again under it (#812).
+            self.refuse_lost_database()?;
             let mut db = match self.db.take() {
                 Some(db) => db,
                 None => {
@@ -2130,13 +2168,25 @@ impl ActorState {
             };
             // The head as restored, before replication starts, decides
             // whether this hold woke a deleted actor.
-            self.note_woke_ended(&mut db).await?;
+            // Every exit below keeps the connection (back in `self.db`) or
+            // gives the hold up: a batched hold's database never closes
+            // under it with commits no segment holds (#812).
+            if let Err(e) = self.note_woke_ended(&mut db).await {
+                self.db = Some(db);
+                return Err(e);
+            }
             let mut db = self.start_replication(db).await?;
             // The incarnation this hold's files are under (ADR 0030,
             // section 2), from the restored database: never defaulted
             // from a value that cannot be read.
             let blobs = self.blobs();
-            let incarnation = self.blob_incarnation(&mut db, blobs.as_deref()).await?;
+            let incarnation = match self.blob_incarnation(&mut db, blobs.as_deref()).await {
+                Ok(incarnation) => incarnation,
+                Err(e) => {
+                    self.db = Some(db);
+                    return Err(e);
+                }
+            };
             let mut host = ActorHost::new(
                 db,
                 Arc::clone(&self.sockets),
@@ -2184,7 +2234,7 @@ impl ActorState {
                 }
                 Ok(Err(e)) => {
                     log_table_full(&self.app_name, &self.address, "instantiate", &e);
-                    self.db = store.data_mut().db.take();
+                    self.keep_store_db(store).await;
                     return Err(format!("instantiate: {e:#}"));
                 }
                 Err(cut) => {
@@ -2208,10 +2258,21 @@ impl ActorState {
                     return Err(format!("activation {cut}; retry"));
                 }
             };
-            let core = ActorCore::new(&mut store, &instance).map_err(|e| format!("{e:#}"))?;
+            let core = match ActorCore::new(&mut store, &instance) {
+                Ok(core) => core,
+                Err(e) => {
+                    self.keep_store_db(store).await;
+                    return Err(format!("{e:#}"));
+                }
+            };
             let wasi3 = super::wasi3::targets(self.runtime.engine(), self.class.pre.component());
-            let proxy = super::wasi3::Handler::new(&mut store, &instance, wasi3)
-                .map_err(|e| format!("{e:#}"))?;
+            let proxy = match super::wasi3::Handler::new(&mut store, &instance, wasi3) {
+                Ok(proxy) => proxy,
+                Err(e) => {
+                    self.keep_store_db(store).await;
+                    return Err(format!("{e:#}"));
+                }
+            };
             self.live = Some(Live {
                 timing: Arc::clone(&self.timing),
                 store,
@@ -2295,7 +2356,11 @@ impl ActorState {
             // included (ADR 0048, section 4): the event that follows runs
             // on a fresh instance, which finds `on-init` done.
             if live.proxy.wasi3() {
-                self.drop_instance().await;
+                // A failed drain gave the hold up and closed the database:
+                // the next instance must not open it unheld.
+                if !self.drop_instance().await {
+                    return Err("database worker failed after on-init".into());
+                }
                 return Box::pin(self.prepare()).await;
             }
         } else {
@@ -2415,10 +2480,21 @@ impl ActorState {
         if !delete {
             self.retire_alarm_entry(stale.take()).await;
         }
-        if (trapped || delete || fresh_each_event)
-            && let Some(mut live) = self.live.take()
-        {
-            self.db = live.store.data_mut().db.take();
+        // Through `drop_instance`: the replication above may have left
+        // database work running (a clean stop's deadline cuts its wait for
+        // a hand-off), which would otherwise close the connection under
+        // the hold once it ended (#812).
+        if (trapped || delete || fresh_each_event) && !self.drop_instance().await {
+            // The worker failed: the hold is given up and the database
+            // gone, as for a failure at the top. A delete asked for is not
+            // recorded, as when `delete_recorded` fails: given up, the
+            // actor's data stays the bucket's, and it counts as a failed
+            // delete. (A durable delete never gets here: it skips the
+            // replication that could leave work running.)
+            if delete {
+                crate::metrics::delete_failed("self");
+            }
+            return None;
         }
         // The alarm entry a batched hold's database names is not the
         // replicated state's until its segment is acknowledged (ADR 0034,
