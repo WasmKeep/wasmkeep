@@ -455,10 +455,19 @@ fn a_policy_on_without_an_alarm_is_woken_by_any_keeper_event() {
 ///   no shard under a grant, so this is A5's case it cannot see. Past the
 ///   give-up and its margin, it stops on it (`check`, line `grant`).
 /// - A keeper put back between the two changes is stopped by `rewound`.
+/// - A target put back behind a source past its commit (#786) is `check`'s
+///   line `lost` at the restore. The cases where it is the only line, that
+///   `check` read as clean before, are exactly the 8 of the split's history
+///   where the target goes back to before it opened, from the base where
+///   the source is finishing. (The others are a merge's target, shard 0, put
+///   back to before the merge, already unclean by `ungranted`: its own
+///   split's source row, finishing, comes back with it.) None is left that
+///   `check` reads as clean.
 #[test]
 fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
     let mut total: BTreeMap<String, u64> = BTreeMap::new();
     let mut starts = 0;
+    let mut lost: Vec<String> = Vec::new();
     for (name, history) in [
         ("split", auto_frames(34, false)),
         ("split and merge", auto_frames(34, true)),
@@ -477,6 +486,9 @@ fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
                     let case = format!("{name}, base {base}, {who} put back to frame {t}");
                     let (what, started) = restore_case(&f[base], &c, &who, &f[t], &case);
                     starts += usize::from(started);
+                    if what.contains("lost alone") {
+                        lost.push(case.clone());
+                    }
                     *total.entry(what).or_default() += 1;
                 }
             }
@@ -486,11 +498,10 @@ fn restores_of_each_actor_stop_the_policy_or_start_nothing() {
     assert!(starts > 0, "no change started: {total:?}");
     assert!(total.keys().any(|k| k.contains("rewound")), "{total:?}");
     assert!(total.keys().any(|k| k.contains("line grant")), "{total:?}");
-    for (k, n) in &total {
-        if k.contains("check blind") {
-            eprintln!("check's blind spot, {n} cases: {k}");
-        }
-    }
+    let expected: Vec<String> = (0..8)
+        .map(|t| format!("split, base 12, {} put back to frame {t}", shard(1)))
+        .collect();
+    assert_eq!(lost, expected, "{total:?}");
     for k in total.keys() {
         // A map `check` finds clean at the restore is stopped by:
         // - a keeper put back: a shard numbered past its `next_shard`
@@ -537,7 +548,13 @@ fn restore_case(last: &Frame, c: &Clients, who: &str, back: &Frame, case: &str) 
             .map(|l| format!("{l:?}"))
             .collect()
     };
-    let clean = blocking(&w).is_empty();
+    let at_restore = blocking(&w);
+    let clean = at_restore.is_empty();
+    // #786: a target put back behind its committed source.
+    // #786: a target put back behind its committed source; `alone` when no
+    // other line made the map unclean, as `check` read it before.
+    let lost = at_restore.iter().any(|l| l.starts_with("Lost"));
+    let alone = lost && at_restore.len() == 1;
     let busy = w.keeper_busy();
     w.actors[KEEPER].borrow_mut().alarm = Some(w.now.get());
     let mut what = String::from("no change");
@@ -637,51 +654,25 @@ fn restore_case(last: &Frame, c: &Clients, who: &str, back: &Frame, case: &str) 
             one_server(&w, c, case);
             n += 1;
         }
-        if w.quiescent() {
-            settled_after_restore(&w, c, case);
-        } else {
-            // `check`'s blind spot, not the policy's (the policy waits under
-            // the grant): a target put back behind a source past its commit
-            // (to before the change, or into its copy). The source's rows are
-            // cleaned, the target serves none of the range, and `check`
-            // reports only the change in flight.
-            let serves_none = |t: &str, p: u64| {
-                !node::ranges_in(&mut w.ctx(t, true))
-                    .unwrap()
-                    .0
-                    .iter()
-                    .any(|r| r.state == State::Serving && r.lo <= p && r.hi.is_none_or(|h| p < h))
-            };
-            let behind = (0..SHARDS).any(|s| {
-                w.change_row(&shard(s)).is_some_and(|row| {
-                    row.side == change::Side::Source
-                        && matches!(
-                            row.step,
-                            change::Step::Committed
-                                | change::Step::Cleaning
-                                | change::Step::Finishing
-                        )
-                        && row.peer.as_deref() == Some(who)
-                        && serves_none(who, row.lo)
-                })
-            });
-            assert!(
-                behind,
-                "{case}: not quiescent: {:?} {:?} keeper busy {}, report {:?}",
-                w.change_row(&shard(0)),
-                w.change_row(&shard(1)),
-                w.keeper_busy(),
-                w.report(Some(SHARDS - 1)).lines
-            );
-            eprintln!(
-                "check blind: {case}: report {:?}",
-                w.report(Some(SHARDS - 1)).lines
-            );
-            what = format!("{what}; check blind: target behind a committed source");
-        }
+        // A map clean at the restore settles: a target put back behind a
+        // committed source is `lost` (#786), never clean.
+        assert!(
+            w.quiescent(),
+            "{case}: not quiescent: {:?} {:?} keeper busy {}, report {:?}",
+            w.change_row(&shard(0)),
+            w.change_row(&shard(1)),
+            w.keeper_busy(),
+            w.report(Some(SHARDS - 1)).lines
+        );
+        settled_after_restore(&w, c, case);
     }
     let clean = if clean { "clean" } else { "unclean" };
-    (format!("{clean} {what}"), started)
+    let lost = match (lost, alone) {
+        (true, true) => " lost alone",
+        (true, false) => " lost",
+        _ => "",
+    };
+    (format!("{clean}{lost} {what}"), started)
 }
 
 /// After a restore and a run to the end: every client key served by
@@ -1385,4 +1376,166 @@ fn a_source_put_back_inside_its_round_never_keeps_a_newer_copy() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Frames of a split whose first `open` calls are lost (the target stays
+/// sealed and not opened for a while), every actor flushed after each
+/// event, so that a frame holds each step the source takes (its steps past
+/// the commit are otherwise in the bucket only at its next flush).
+fn flushed_frames(seed: u64) -> (Vec<Frame>, Clients) {
+    let mut r = Run::new(seed, small());
+    r.w.faults(true);
+    r.w.f.borrow_mut().script = Some(Box::new({
+        let mut n = 0;
+        move |_, _, op, _| {
+            if op == "open" && n < 3 {
+                n += 1;
+                return Fate::LostBefore;
+            }
+            Fate::Deliver
+        }
+    }));
+    split_half(&mut r);
+    let flush_all = |w: &World| {
+        for n in 0..SHARDS {
+            w.ctx(&shard(n), true).flush().unwrap();
+        }
+    };
+    flush_all(&r.w);
+    let mut out = vec![r.w.frame()];
+    for _ in 0..5_000 {
+        let done = r.go(1, 1);
+        flush_all(&r.w);
+        out.push(r.w.frame());
+        if done && r.w.quiescent() {
+            r.w.faults(false);
+            return (out, r.c);
+        }
+    }
+    panic!("the split did not end");
+}
+
+/// #786, what a source past its commit does with a target put back behind
+/// it, in [`flushed_frames`]. The target is put back alone to
+/// every earlier frame, with no hold and the policy off, and every alarm
+/// runs.
+///
+/// - The source `committed`: it still holds the rows. `check` reads the map
+///   clean, the target's `open` is refused as not sealed (or the target is
+///   in no change), and the source copies the range again. Every key then
+///   reads what the source held at the restore.
+/// - The source `cleaning` or `finishing`, the target put back to its copy
+///   sealed in the source's round: complete. `check` reads the map clean,
+///   and the source opens it again when `done` answers `not open`. Every
+///   key then reads what the target's copy held.
+/// - The source `cleaning` or `finishing`, any other target: `check` reports
+///   `lost`, which blocks, and the source keeps the keeper's grant.
+#[test]
+fn a_target_put_back_behind_a_committed_source_recovers_or_is_lost() {
+    let seed = 61;
+    let (f, c) = flushed_frames(seed);
+    let (source, target) = (shard(0), shard(1));
+    let rows: Vec<(Option<change::ChangeRow>, Option<change::ChangeRow>)> = f
+        .iter()
+        .map(|fr| {
+            let w = restored(seed, fr, &[]);
+            (w.change_row(&source), w.change_row(&target))
+        })
+        .collect();
+    let step_at = |i: usize| rows[i].0.as_ref().map(|r| r.step);
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for base in 0..f.len() {
+        let Some(step) = step_at(base)
+            .filter(|s| matches!(s, Step::Committed | Step::Cleaning | Step::Finishing))
+        else {
+            continue;
+        };
+        // One base of each step: its first frame.
+        if base > 0 && step_at(base - 1) == Some(step) {
+            continue;
+        }
+        let round = rows[base].0.as_ref().unwrap().round;
+        for t in 0..base {
+            let case = format!("{step:?} at {base}, target put back to frame {t}");
+            let w = restored(seed, &f[base], &[(&target, &f[t])]);
+            let tgt = w.change_row(&target);
+            let opened = node::ranges_in(&mut w.ctx(&target, true))
+                .unwrap()
+                .0
+                .iter()
+                .any(|r| r.state == State::Serving && r.lo == HALF);
+            if opened {
+                // Put back after it opened: nothing is behind.
+                continue;
+            }
+            let sealed = tgt.as_ref().is_some_and(|r| {
+                r.side == change::Side::Target && r.step == Step::Incoming && r.sealed == round
+            });
+            let report = w.report(Some(SHARDS - 1));
+            let lost: Vec<String> = report
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .filter(|l| l.starts_with("lost "))
+                .collect();
+            if step != Step::Committed && !sealed {
+                assert_eq!(lost, [format!("lost 0 1 {HALF:x}-max")], "{case}");
+                assert!(!report.clean(), "{case}");
+                *seen.entry(format!("{step:?} lost")).or_default() += 1;
+                continue;
+            }
+            assert!(report.clean(), "{case}: {:?}", report.lines);
+            // What each key should read: the source's rows (it still holds
+            // them), or the target's sealed copy (the source cleaned its).
+            let expected: BTreeMap<Vec<u8>, Option<Vec<u8>>> = c
+                .keys
+                .iter()
+                .map(|key| {
+                    let on = if directory::point(key) >= HALF && step != Step::Committed {
+                        &target
+                    } else {
+                        &source
+                    };
+                    let v = w
+                        .ctx(on, true)
+                        .query(
+                            "SELECT value FROM wasmkeep_shard_kv WHERE key = ?1",
+                            &[Value::Blob(key.clone())],
+                        )
+                        .unwrap();
+                    (key.clone(), v.first().and_then(|r| node::blob(r.first())))
+                })
+                .collect();
+            let mut n = 0;
+            while !w.quiescent() && n < 5_000 {
+                let Some((at, name)) = w.next_alarm() else {
+                    break;
+                };
+                w.now.set(w.now.get().max(at));
+                w.fire(&name);
+                one_server(&w, &c, &case);
+                n += 1;
+            }
+            assert!(w.quiescent(), "{case}: not quiescent");
+            settled_after_restore(&w, &c, &case);
+            let wrong = served_values(&w, &expected);
+            assert!(wrong.is_empty(), "{case}: {wrong:?}");
+            let how = if step == Step::Committed {
+                "copied again"
+            } else {
+                "opened again"
+            };
+            *seen.entry(format!("{step:?} {how}")).or_default() += 1;
+        }
+    }
+    eprintln!("{seen:?}");
+    // A source finishing ends in the event that reaches that step, so the
+    // frames hold `cleaning` past the commit.
+    for k in [
+        "Committed copied again",
+        "Cleaning lost",
+        "Cleaning opened again",
+    ] {
+        assert!(seen.contains_key(k), "no case {k}: {seen:?}");
+    }
 }

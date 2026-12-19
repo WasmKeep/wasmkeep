@@ -16,8 +16,10 @@
 #   "-" for none), "/", and the last op it ended.
 # clean: whether the report is clean. lines: the report's lines, ";"
 #   separated, in order: the inventory (no-number, no-map, no-keeper,
-#   silent, beyond); then by point, ranges served by two, by none, and by a
-#   shard the map does not name (merged over adjacent segments); then by
+#   silent, beyond); then by point, ranges served by two, by none, lost (a
+#   change past its commit whose range no shard serves: "lost source op
+#   lo-hi"), and by a shard the map does not name (merged over adjacent
+#   segments); then by
 #   shard, incoming and aside ranges; then a target's change no source
 #   names (orphan); the sources' changes (change: resumed after the hold;
 #   ungranted: the keeper does not hold its op); the keeper's grant with no
@@ -70,3 +72,19 @@
 # a source put back into its closed window (before its seal) while its
 # target serves: a reopening would make two servers, so it blocks
 1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:closed:8000000000000000-max:1;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|4:0/3|unclean|behind 0 4
+# #786: a target put back behind a source past its commit. The source has
+# cleaned the range (finishing) or is cleaning it; the target serves none of
+# it: lost, which blocks, before the target's change and inside its copy
+1|0-8000000000000000:serving/src:4:finishing:8000000000000000-max:1;-|0-8000000000000000:0,8000000000000000-max:1|4:0/3|unclean|lost 0 4 8000000000000000-max;change 0 4 finishing
+1|0-8000000000000000:serving/src:4:finishing:8000000000000000-max:1;8000000000000000-max:incoming/tgt:4:incoming:8000000000000000-max:0:0|0-8000000000000000:0,8000000000000000-max:1|4:0/3|unclean|lost 0 4 8000000000000000-max;change 0 4 finishing
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:cleaning:8000000000000000-max:1;-|0-8000000000000000:0,8000000000000000-max:1|4:0/3|unclean|lost 0 4 8000000000000000-max;change 0 4 cleaning
+# the keeper has ended the op too: still lost
+1|0-8000000000000000:serving/src:4:finishing:8000000000000000-max:1;-|0-8000000000000000:0,8000000000000000-max:1|-/4|unclean|lost 0 4 8000000000000000-max;change 0 4 finishing
+# the target put back to its copy sealed in the source's round: complete,
+# and the source opens it again before it ends the change
+1|0-8000000000000000:serving/src:4:finishing:8000000000000000-max:1;8000000000000000-max:incoming/tgt:4:incoming:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|4:0/3|clean|change 0 4 finishing
+# committed, the source still holds the rows: its open is refused and it
+# copies again (the target put back before the change), or opens the sealed
+# copy (a target before its open)
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:committed:8000000000000000-max:1;-|0-8000000000000000:0,8000000000000000-max:1|4:0/3|clean|change 0 4 committed
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:committed:8000000000000000-max:1;8000000000000000-max:incoming/tgt:4:incoming:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|4:0/3|clean|change 0 4 committed
