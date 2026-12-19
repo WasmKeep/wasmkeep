@@ -195,19 +195,21 @@ impl ActorState {
         &mut self,
         req: Request<B>,
         response_tx: oneshot::Sender<Outcome<B>>,
-    ) where
+    ) -> Option<super::routing::Ended>
+    where
         B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
         B::Error: Into<wasmtime_wasi_http::Error>,
     {
         let Some(live) = self.live.as_mut() else {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
-            return;
+            return None;
         };
         let Handler::P3(service) = &live.proxy else {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
-            return;
+            return None;
         };
         let outcome = serve(&mut live.store, service, req);
+        let mut ended = None;
         let result = match limit(self.limits.wall, self.held.as_ref(), outcome).await {
             Ok(Ok(response)) => {
                 let _ = response_tx.send(Outcome::Served(response));
@@ -219,12 +221,18 @@ impl ActorState {
                 let _ = response_tx.send(Outcome::Failed(e.clone()));
                 Err(e)
             }
-            Err(cut) => Err(format!("event {cut}")),
+            // Its sender is dropped unanswered: the caller learns why from
+            // what this returns (#814).
+            Err(cut) => {
+                ended = Some(super::routing::Ended::Cut(cut));
+                Err(format!("event {cut}"))
+            }
         };
         if let Err(e) = &result {
             crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %crate::logging::text(e), "guest trapped; instance discarded");
         }
         self.finish_event(result.is_err()).await;
+        ended
     }
 }
 

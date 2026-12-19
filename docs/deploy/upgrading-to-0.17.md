@@ -3,9 +3,105 @@
 This page is for an operator moving a cluster from 0.16.x. The previous
 page is [upgrading to 0.16.0](upgrading-to-0.16.md).
 
-Sections are added here as the features land.
+A rolling upgrade from 0.16.1 to 0.17.0 is supported. The mixed-version
+check passed.
 
 ## What 0.17.0 changes for an operator
+
+**Before upgrading the first node**, check how your guests handle SQL
+errors. Upgrade the nodes one at a time. Automatic resharding and moves
+by load are both off by default.
+
+**After upgrading the last node**, use the 0.17 CLI to check each app's
+upgrade floor (the oldest version allowed to serve it). Preview the
+change before raising the floor.
+
+```sh
+wasmkeep cluster upgrade status --bucket s3://BUCKET/PREFIX
+wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX
+```
+
+The preview exits with 2. Once you are ready to give up rollback to
+0.16, run the following command. Add `--app TENANT/APP` to raise the
+floor for just one app. Without it, the command raises the floor for
+every app it can, even if another app still has a live 0.16 node.
+
+```sh
+wasmkeep cluster upgrade finalize --bucket s3://BUCKET/PREFIX --yes
+```
+
+This writes each app's change marker and raises its floor to 0.17.
+Only then do nodes switch to checking the marker every three seconds.
+**The floor cannot be lowered.**
+
+## SQL and Redis errors
+
+**Breaking for guests that read SQL error text.** A 0.17 node replaces
+a PostgreSQL or MySQL server's message with its own. PostgreSQL's
+`detail` is always empty. Match on `sqlstate` or MySQL's error number
+(`code`). If a guest reads a constraint name or the text of a `RAISE`
+or `SIGNAL`, give the errors it must distinguish their own SQLSTATEs
+before the roll. Redis still passes ordinary server errors through to
+the guest and hides the addresses in `MOVED` and `ASK` replies.
+
+Review who can read the node's logs. At `info`, SQL errors can now
+include row values and MySQL user and host names. The node cuts each
+escaped message at 4,096 bytes and limits these lines to 50 per second
+per app and 1,000 per second per process.
+
+MySQL sessions now run `SELECT CONNECTION_ID()` when they open so
+`KILL QUERY` can use the full session id. If a proxy returns its own id
+and the low 32 bits differ from the handshake, the node warns once and
+uses the handshake id.
+
+## Sharded maps
+
+**Upgrade every shard before resharding.** Rebuild the shard class with
+the 0.17 SDK. Both source and target need it to discard a copy that a
+restore of the source has undone.
+
+After a restore, [hold the map and run `check`](backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
+A `lost` line means no shard serves the range. A `stale` line means the
+target serves an older copy. Keep the map on hold in either case.
+`repair` refuses to proceed. For a range that a repair set aside,
+`Admin::clear_aside` can reopen it or drop its rows if `check` confirms
+another shard serves the whole range. Supply the row count from `check`.
+
+To let a Rust keeper split and merge shards by size, call
+`Admin::auto(policy)`. By default it splits a shard above 64 MiB. It
+merges neighbours whose combined size stays below `merge_below` for
+`merge_after` readings. If the policy stops, read the `auto` field of
+`Admin::summary()`, correct the cause and call `auto` again. Use
+`auto_off()` to turn it off.
+
+## Moving actors by load
+
+Enable `wasmkeep serve --rebalance-by-load` or set
+`rebalance-by-load = true` under `[process]` one node at a time. Only
+nodes with it enabled receive these moves. After five minutes of
+sustained imbalance, a busier node can move ordinary actors to lighter
+nodes, at most one start every three seconds. Moves home take priority.
+Watch `wasmkeep_load_moves_total{outcome}` and
+`wasmkeep_load_moves_paused{reason}`. These moves do not yet appear in
+`cluster status`.
+
+## Monitoring and troubleshooting
+
+- A process serving several apps reads each node's heartbeat once per
+  round. `wasmkeep_listing_seconds` now measures rounds per process.
+  `wasmkeep_heartbeat_age_milliseconds` excludes all of the process's
+  own nodes. Expect fewer samples on a process serving several apps.
+- PostgreSQL transaction calls cut short before an answer now count as
+  `unknown_outcome` in `wasmkeep_connect_calls_total`. Track rollback
+  time with `wasmkeep_connect_rollback_seconds{binding}`.
+- A request carrying `x-wasmkeep-take` or `x-wasmkeep-alarm-handoff`
+  without a valid node signature now gets 503 on every port. Check the
+  node log for the cause and the clocks on both nodes.
+- If a local database belongs to another actor, the node refuses to
+  open it and logs both actor addresses.
+- If `wasmkeep_witness_acquired_not_set_below_total` increases, look
+  for the ownership record's key in the node's warning. The node
+  still accepts the record.
 
 ## One change marker per app: fewer reads at rest after the finalize
 

@@ -1744,6 +1744,8 @@ const char *wk_shard_line_format(const wk_shard_line *l, char *out, size_t size)
       snprintf(out, size, "change %" PRIu64 " %" PRIu64 " %s", l->shard, l->op, l->step);
       break;
     case WK_SHARD_LINE_NOT_HELD: snprintf(out, size, "not-held %" PRIu64, l->shard); break;
+    case WK_SHARD_LINE_LOST: snprintf(out, size, "lost %" PRIu64 " %" PRIu64 " %s", l->shard, l->op, sp); break;
+    case WK_SHARD_LINE_STALE: snprintf(out, size, "stale %" PRIu64 " %" PRIu64 " %s", l->shard, l->op, sp); break;
     default: snprintf(out, size, "?");
   }
   return out;
@@ -1795,6 +1797,8 @@ static void extend_line(line_list *l, const wk_shard_line *x) {
                memcmp(last->shards, x->shards, sizeof(uint64_t) * x->shard_count) == 0;
       else if (x->kind == WK_SHARD_LINE_UNNAMED)
         same = last->shard == x->shard && strcmp(last->named, x->named) == 0;
+      else if (x->kind == WK_SHARD_LINE_LOST || x->kind == WK_SHARD_LINE_STALE)
+        same = last->shard == x->shard && last->op == x->op;
       if (same) {
         /* A range's count is the range's, not the segment's. */
         last->span.hi = x->span.hi;
@@ -1872,6 +1876,64 @@ static bool activated_or_named(const analysis *a, const wk_shard_change_view *c,
   return activated || named;
 }
 
+/* Past its commit, a change's range is the target's (#786). The target
+ * holds the copy sealed in the source's round, which the source opens
+ * again. */
+static bool reopens(const analysis *a, const wk_shard_change_view *c) {
+  uint64_t t;
+  if (!is_shard(a->names, c->peer, &t)) return false;
+  const wk_shard_view *v = seen_view(a, t);
+  if (!v || !v->has_change) return false;
+  const wk_shard_change_view *tc = &v->change;
+  bool same_op = (!tc->has_op && !c->has_op) || (tc->has_op && c->has_op && tc->op == c->op);
+  return !tc->source && same_op && strcmp(tc->step, "incoming") == 0 && tc->sealed != 0 && tc->sealed == c->round;
+}
+
+/* The newer of a found moving shard's change (-1: none) and shard n's: an
+ * older one is a row a restore brought back with its shard. */
+static int64_t newer(const analysis *a, int64_t found, uint64_t n) {
+  if (found < 0) return (int64_t)n;
+  const wk_shard_change_view *f = &seen_view(a, (uint64_t)found)->change, *c = &seen_view(a, n)->change;
+  return c->has_op && (!f->has_op || c->op > f->op) ? (int64_t)n : found;
+}
+
+static bool past_seal(const char *step) {
+  return strcmp(step, "sealed") == 0 || strcmp(step, "committed") == 0 || strcmp(step, "cleaning") == 0 ||
+         strcmp(step, "finishing") == 0;
+}
+
+/* The moving shard whose change, past its seal, the server of p serves
+ * from before it: no row of the change, not ended (-1: none). */
+static int64_t stale_at(const analysis *a, uint64_t p, uint64_t server) {
+  int64_t found = -1;
+  for (uint64_t n = 0; n < a->count; n++) {
+    if (!moving_at(a, n)) continue;
+    const wk_shard_change_view *c = &seen_view(a, n)->change;
+    uint64_t t;
+    if (!span_contains(c->span, p) || !past_seal(c->step)) continue;
+    if (!is_shard(a->names, c->peer, &t) || t != server) continue;
+    const wk_shard_view *v = seen_view(a, server);
+    if (!v || !c->has_op || v->ended >= c->op) continue;
+    if (v->has_change && !v->change.source && v->change.has_op && v->change.op == c->op) continue;
+    found = newer(a, found, n);
+  }
+  return found;
+}
+
+/* The moving shard whose change past its commit left p to a target that
+ * serves none of it (-1: none). */
+static int64_t lost_at(const analysis *a, uint64_t p) {
+  int64_t found = -1;
+  for (uint64_t n = 0; n < a->count; n++) {
+    if (!moving_at(a, n)) continue;
+    const wk_shard_change_view *c = &seen_view(a, n)->change;
+    if (span_contains(c->span, p) && (strcmp(c->step, "cleaning") == 0 || strcmp(c->step, "finishing") == 0) &&
+        !reopens(a, c))
+      found = newer(a, found, n);
+  }
+  return found;
+}
+
 void wk_shard_analyze(const wk_shard_names *names, wk_shard_report *r) {
   analysis a = {names, r, r->has_highest ? sat_add(r->highest, 1) : r->shard_count};
   const wk_directory_map *m = r->map;
@@ -1916,7 +1978,7 @@ void wk_shard_analyze(const wk_shard_names *names, wk_shard_report *r) {
   size_t unique = 0;
   for (size_t i = 0; i < cut_count; i++)
     if (i == 0 || cuts[i] != cuts[unique - 1]) cuts[unique++] = cuts[i];
-  line_list two = {0}, none = {0}, unnamed = {0};
+  line_list two = {0}, none = {0}, lost = {0}, stale = {0}, unnamed = {0};
   uint64_t *serving = xrealloc(NULL, sizeof *serving * (a.count ? (size_t)min64(a.count, 1u << 20) : 1));
   for (size_t i = 0; i < unique; i++) {
     uint64_t lo = cuts[i];
@@ -1944,9 +2006,26 @@ void wk_shard_analyze(const wk_shard_names *names, wk_shard_report *r) {
       x.shards = list;
       x.shard_count = serving_count;
       extend_line(&two, &x);
-    } else if (serving_count == 0 && !in_change) {
-      x.kind = WK_SHARD_LINE_UNSERVED;
-      extend_line(&none, &x);
+    } else if (serving_count == 0) {
+      int64_t mv = lost_at(&a, lo);
+      if (mv >= 0) {
+        const wk_shard_change_view *c = &seen_view(&a, (uint64_t)mv)->change;
+        x.kind = WK_SHARD_LINE_LOST;
+        x.shard = (uint64_t)mv;
+        x.op = c->has_op ? c->op : 0;
+        extend_line(&lost, &x);
+      } else if (!in_change) {
+        x.kind = WK_SHARD_LINE_UNSERVED;
+        extend_line(&none, &x);
+      }
+    } else {
+      int64_t mv = stale_at(&a, lo, serving[0]);
+      if (mv >= 0) {
+        x.kind = WK_SHARD_LINE_STALE;
+        x.shard = (uint64_t)mv;
+        x.op = seen_view(&a, (uint64_t)mv)->change.op;
+        extend_line(&stale, &x);
+      }
     }
     for (size_t k = 0; m && k < serving_count; k++) {
       if (strcmp(wk_shard_address(names, serving[k], addr), named) == 0) continue;
@@ -1967,8 +2046,10 @@ void wk_shard_analyze(const wk_shard_names *names, wk_shard_report *r) {
   free(cuts);
   append_lines(&lines, &two);
   append_lines(&lines, &none);
+  append_lines(&lines, &lost);
+  append_lines(&lines, &stale);
   append_lines(&lines, &unnamed);
-  free(two.v), free(none.v), free(unnamed.v);
+  free(two.v), free(none.v), free(lost.v), free(stale.v), free(unnamed.v);
   /* Incoming ranges no change brings, and aside ranges. */
   for (uint64_t n = 0; n < a.count; n++) {
     const wk_shard_view *v = seen_view(&a, n);
@@ -2200,6 +2281,16 @@ bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r,
     if (r->lines[i].kind == WK_SHARD_LINE_NOT_HELD) {
       snprintf(text, sizeof text, "shard %" PRIu64 " is not held: repair runs only while the hold names the map",
                r->lines[i].shard);
+      return shard_fail(err, WK_SHARD_REFUSED, text);
+    }
+  /* A range lost or stale (#786) is the operator's: no rule brings its
+   * writes back, and finishing its change would hide it. */
+  for (size_t i = 0; i < r->line_count; i++)
+    if (r->lines[i].kind == WK_SHARD_LINE_LOST || r->lines[i].kind == WK_SHARD_LINE_STALE) {
+      snprintf(text, sizeof text,
+               "%s: the range's writes are on no shard that serves it; restore its shards first (the target to "
+               "after it opened the range, or the source to before its cleaning), then check again",
+               wk_shard_line_format(&r->lines[i], line, sizeof line));
       return shard_fail(err, WK_SHARD_REFUSED, text);
     }
   const wk_directory_map *m = r->map;
