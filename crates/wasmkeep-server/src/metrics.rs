@@ -481,6 +481,10 @@ pub(crate) struct Metrics {
     /// Levels that came back on the store their record names, with no
     /// record write (ADR 0046).
     pub(crate) witness_resumes: AtomicU64,
+    /// Acquisitions whose record was not set below its generation, which
+    /// none should write: the tenure falls back to counting that record as
+    /// its "no witness" (ADR 0046, #684).
+    pub(crate) witness_acquired_not_set_below: AtomicU64,
     /// Tails resolved, by how (`covered`, `uploaded`), and the segments a
     /// takeover uploaded from a witness (ADR 0046).
     pub(crate) witness_tails: Family<AtomicU64>,

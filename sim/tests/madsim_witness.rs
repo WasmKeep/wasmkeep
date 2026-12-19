@@ -3187,6 +3187,14 @@ enum RwCase {
     /// copies land, or not, on whatever the record is; the owner stops and
     /// the takeover seals the store the record names, still there.
     NoneOnceAfterNaming,
+    /// A takeover tenure inherits a known head from a released record
+    /// (#684): its acquired record names no witness, with the inherited
+    /// `set-at`. It names a store after its restore, the first try of that
+    /// write still in flight, and that store leaves with nothing
+    /// acknowledged: the "no witness" it writes then carries the acquired
+    /// record's head, so `set-at` (the generation) is the only line that
+    /// differs from the acquired record. The late copy never lands on it.
+    TakenOverNoneOnce,
 }
 /// The cases [`rewrite_simulate`] picks from by seed. The case of #579
 /// runs on its own seeds ([`rewrite_simulate_in`]), so that adding it left
@@ -3235,6 +3243,8 @@ enum RwMutant {
     /// A `peer-held` acquisition names its witness in the record it
     /// writes, before its restore.
     NamedAtAcquisition,
+    /// A rewritten record keeps the `set-at` its tenure acquired with.
+    KeepsSetAt,
 }
 impl RwMutant {
     fn owner(self) -> OwnersFault {
@@ -3250,6 +3260,7 @@ impl RwMutant {
     fn taker(self) -> OwnersFault {
         match self {
             Self::AcquireUnconditional => OwnersFault::AcquireUnconditional,
+            Self::KeepsSetAt => OwnersFault::RewriteKeepsSetAt,
             _ => OwnersFault::None,
         }
     }
@@ -4430,6 +4441,75 @@ fn rewrite_simulate_in(seed: u64, mutant: RwMutant, case: RwCase) -> RwOut {
                 }
                 x.taken_over("b", "j1").await;
             }
+            RwCase::TakenOverNoneOnce => {
+                // A first tenure acknowledges at the bucket and is
+                // released: its record has a known head, no witness and no
+                // tail.
+                let mut first = Holder::first(&x, None).await;
+                first.writes(&x, 1 + rng.below(3), 0);
+                first.drain(&x);
+                let ended = hold_cell::end(&first.cell).unwrap();
+                assert_eq!(fresh(&first.o).release(&ended).await, Released::Released);
+                // Taken over: the acquisition inherits that head, set in
+                // generation 1, and names no witness.
+                let (t, cell, head) = x
+                    .take_over("b", "j1")
+                    .await
+                    .expect("the bucket holds every segment");
+                assert!(matches!(head, rh::Position::Known { .. }), "{head:?}");
+                let acquired = x.mem.get(KEY).await.unwrap().unwrap().0;
+                let mut h = Holder::strict(&x, t, cell, head);
+                {
+                    let hold = h.cell.lock().unwrap();
+                    let hold = hold.as_ref().unwrap();
+                    assert_eq!(hold.generation, 2);
+                    assert_eq!(hold.head.inherited.map(|r| r.set_at), Some(1));
+                    assert_eq!(hold.head.peers.witness, None);
+                    assert!(
+                        !hold.head.peers.named.has(None),
+                        "the acquired record is not the tenure's \"no witness\""
+                    );
+                }
+                // Named after the restore; the first try of that write is
+                // still in flight, conditioned on the acquired record.
+                assert_eq!(
+                    h.rewrite(&x, Some(a_ref), Delivery::Twin).await,
+                    Some(Rewritten::Written)
+                );
+                // The store leaves with nothing acknowledged: "no witness",
+                // at the head the tenure acquired with.
+                h.queue.end_level();
+                h.drain(&x);
+                assert_eq!(
+                    h.rewrite(&x, None, Delivery::Prompt).await,
+                    Some(Rewritten::Written)
+                );
+                let rewritten = x.mem.get(KEY).await.unwrap().unwrap().0;
+                let lines = |b: &[u8]| -> Vec<String> {
+                    String::from_utf8(b.to_vec())
+                        .unwrap()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect()
+                };
+                let (before, after) = (lines(&acquired), lines(&rewritten));
+                assert_eq!(before.len(), after.len(), "{before:?} {after:?}");
+                let differing: Vec<_> = before.iter().zip(&after).filter(|(b, a)| b != a).collect();
+                if mutant == RwMutant::None {
+                    // The critical byte case: one line apart.
+                    assert_eq!(differing.len(), 1, "{before:?} {after:?}");
+                    assert!(differing[0].0.starts_with("set-at "), "{differing:?}");
+                    assert_eq!(differing[0].1, "set-at 2", "{differing:?}");
+                }
+                // The late copy of the first rewrite never lands on it.
+                x.land_late();
+                x.record_is_the_holders(&h).await;
+                // Strict from here: writes wait for the bucket.
+                let kept = rng.below(2);
+                h.writes(&x, kept + rng.below(2), kept);
+                h.stop(&x);
+                x.taken_over("a", "i1").await;
+            }
             RwCase::NoneOnceAfterNaming => {
                 let named = takeover::named_at_acquisition(true, || Some(a_ref));
                 assert_eq!(named, None);
@@ -4815,5 +4895,52 @@ fn a_second_no_witness_is_caught() {
     assert!(
         caught * 2 >= seeds() as usize,
         "a second \"no witness\" was caught on {caught} seeds only"
+    );
+}
+
+/// #684: a takeover tenure that inherited a known head names a store after
+/// its restore, which leaves with nothing acknowledged. Its "no witness"
+/// differs from the record it acquired with in `set-at` alone; the late
+/// copy of its first rewrite, conditioned on that record, never lands on
+/// it, and the next takeover serves every acknowledged write.
+#[test]
+fn a_taken_over_tenure_writes_no_witness_set_at_its_generation() {
+    let mut total = RwOut::default();
+    for seed in 0..seeds() {
+        let out = rewrite_simulate_in(seed, RwMutant::None, RwCase::TakenOverNoneOnce);
+        assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        total.acknowledged += out.acknowledged;
+        total.written += out.written;
+        total.written_none += out.written_none;
+        total.served += out.served;
+        total.late_dead += out.late_dead;
+    }
+    assert!(
+        total.acknowledged > 0
+            && total.written as u64 == seeds()
+            && total.written_none as u64 == seeds()
+            && total.served as u64 >= 2 * seeds()
+            && total.late_dead as u64 >= seeds(),
+        "{total:?}"
+    );
+    println!("{total:?}");
+}
+
+/// A rewrite that keeps the acquired `set-at` writes, as its "no witness",
+/// the very bytes the tenure acquired with: the late copy of the write
+/// conditioned on them lands on it, every time.
+#[test]
+fn a_rewrite_that_keeps_the_acquired_set_at_is_caught() {
+    let caught = (0..seeds())
+        .filter(|&seed| {
+            rewrite_simulate_in(seed, RwMutant::KeepsSetAt, RwCase::TakenOverNoneOnce).violation
+                == Some(STALE_LANDED)
+        })
+        .count();
+    println!("KeepsSetAt: caught on {caught} seeds");
+    assert_eq!(
+        caught as u64,
+        seeds(),
+        "a rewrite keeping the acquired set-at was caught on {caught} seeds only"
     );
 }

@@ -187,6 +187,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_witness_backlog_waits_total` | counter | none | Writes a witness held that waited for the bucket at the backlog's bounds. |
 | `wasmkeep_witness_rewrites_total` | counter | `why` (`tail`, `unnamed`, `gone`, `leaving`, `silent`), `to` (`witness`, `none`), `outcome` (`written`, `conflict`, `unresolved`) | Second writes of an ownership record by its holder, at its generation, to name another witness or none. |
 | `wasmkeep_witness_resumes_total` | counter | none | Levels that came back on the witness their record names, with no record write. |
+| `wasmkeep_witness_acquired_not_set_below_total` | counter | none | Acquisitions whose ownership record was not set below its generation, which none should write; each with a `WARN` line. |
 | `wasmkeep_witness_takeover_waits_total` | counter | `reason` (`no_answer`, `other_store`, `refused`, `bucket`, `not_a_chain`) | Takeovers that waited for the store of the tail their record carries. |
 | `wasmkeep_witness_tails_total` | counter | `outcome` (`covered`, `uploaded`) | Tails resolved before a restore. |
 | `wasmkeep_witness_tail_segments_total` | counter | none | Segments a takeover uploaded from a witness's store. |

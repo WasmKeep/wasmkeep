@@ -2552,6 +2552,37 @@ pub struct Naming {
     pub drained_own: Option<u64>,
 }
 
+/// What an [`Owners`] reports through [`Owners::with_report`], for the
+/// server's counters and logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OwnersEvent {
+    /// An acquisition wrote a recorded head that is not set below its
+    /// generation (#684). No acquisition should: it writes an inherited
+    /// requirement's `set-at`, or 0, and every requirement was set by an
+    /// earlier tenure. Debug builds assert it; a release build counts the
+    /// tenure's acquired record as its "no witness", as before #681, so the
+    /// tenure cannot write "no witness" after naming a store (it stays
+    /// spent, naming that store, if the store leaves). Not a refusal: the
+    /// record was written and is sound; only the tenure's options narrow.
+    AcquiredNotSetBelow {
+        /// The record's key.
+        key: String,
+        /// The tenure's generation.
+        generation: u64,
+        /// The `set-at` the acquisition wrote.
+        set_at: u64,
+    },
+}
+
+/// What [`Owners::with_report`] takes.
+struct OwnersReport(Box<dyn Fn(&OwnersEvent) + Send + Sync>);
+
+impl std::fmt::Debug for OwnersReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OwnersReport")
+    }
+}
+
 /// Deliberate faults in [`Owners`], for a simulation's broken variants
 /// only (simulation builds).
 #[cfg(madsim)]
@@ -2579,6 +2610,9 @@ pub enum OwnersFault {
     NoneAgain,
     /// A rewritten record keeps the head its hold inherited.
     RewriteKeepsHead,
+    /// A rewritten record keeps the `set-at` its hold acquired with (the
+    /// inherited requirement's, or 0), not its generation.
+    RewriteKeepsSetAt,
     /// A record is written again while acknowledged writes may be on its
     /// witness only.
     RewriteWithBacklog,
@@ -2638,6 +2672,8 @@ pub struct Owners<B, C> {
     fault: OwnersFault,
     /// The newest node lease bodies the process has read.
     reads: std::sync::Arc<NewestReads>,
+    /// Called on every [`OwnersEvent`] (counters, logs).
+    report: Option<OwnersReport>,
 }
 
 impl<B: Bucket, C: Clock> Owners<B, C> {
@@ -2664,9 +2700,19 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             witness_format_at: std::sync::atomic::AtomicU64::new(0),
             rewrite_floor: std::sync::atomic::AtomicBool::new(false),
             reads: std::sync::Arc::default(),
+            report: None,
             #[cfg(madsim)]
             fault: OwnersFault::None,
         }
+    }
+
+    /// Calls `report` on every [`OwnersEvent`] (counters, logs). It is
+    /// called synchronously, under no lock of this value, and changes
+    /// nothing it reports on.
+    #[must_use]
+    pub fn with_report(mut self, report: impl Fn(&OwnersEvent) + Send + Sync + 'static) -> Self {
+        self.report = Some(OwnersReport(Box::new(report)));
+        self
     }
 
     /// A simulation's broken variant (simulation builds only).
@@ -2983,7 +3029,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
                     named: crate::hold_cell::Named::acquired(
                         attempted.witness().copied(),
                         attempted.tail().copied(),
-                        Self::set_below(attempted),
+                        self.set_below(key, attempted),
                     ),
                     ..Default::default()
                 },
@@ -2996,13 +3042,25 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// an inherited requirement's `set-at`, or 0, while a rewrite sets it
     /// at the generation. Then a rewritten "no witness" never has the
     /// acquired record's bytes, and the tenure may write one.
-    fn set_below(attempted: &OwnerRecord) -> bool {
-        let below = attempted
-            .recorded
-            .as_ref()
-            .is_some_and(|r| r.set_at < attempted.generation);
+    ///
+    /// One that carries a recorded head not set below its generation is
+    /// reported ([`OwnersEvent::AcquiredNotSetBelow`]) before debug builds
+    /// assert: in a release build the tenure then counts its acquired
+    /// record as its "no witness" (#681's symptom, made visible).
+    fn set_below(&self, key: &str, attempted: &OwnerRecord) -> bool {
+        let Some(recorded) = attempted.recorded.as_ref() else {
+            return false;
+        };
+        let below = recorded.set_at < attempted.generation;
+        if !below && let Some(report) = &self.report {
+            (report.0)(&OwnersEvent::AcquiredNotSetBelow {
+                key: key.to_owned(),
+                generation: attempted.generation,
+                set_at: recorded.set_at,
+            });
+        }
         debug_assert!(
-            attempted.recorded.is_none() || below,
+            below,
             "an acquisition's recorded head is set below its generation: {attempted:?}"
         );
         below
@@ -3439,12 +3497,26 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// `attempt`: this holder, the same generation, the attempt's pointer
     /// and head. The head is a lower bound set at the hold's generation: a
     /// takeover inherits it, and does not restore below it.
-    fn rewritten(&self, generation: u64, attempt: &crate::hold_cell::Attempt) -> OwnerRecord {
+    fn rewritten(
+        &self,
+        generation: u64,
+        inherited: Option<&Requirement>,
+        attempt: &crate::hold_cell::Attempt,
+    ) -> OwnerRecord {
+        let set_at = generation;
+        #[cfg(madsim)]
+        let set_at = if self.fault == OwnersFault::RewriteKeepsSetAt {
+            inherited.map_or(0, |r| r.set_at)
+        } else {
+            set_at
+        };
+        #[cfg(not(madsim))]
+        let _ = inherited;
         self.mine(
             generation,
             Some(RecordedHead {
                 head: attempt.head,
-                set_at: generation,
+                set_at,
                 completeness: crate::recorded_head::Completeness::LowerBound,
                 idle_since_ms: attempt.idle_since_ms,
                 witness: attempt.witness,
@@ -3462,7 +3534,9 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             return None;
         }
         let attempt = hold.head.peers.rewrite.filter(|a| a.sent)?;
-        let body = checked(&self.rewritten(hold.generation, &attempt)).ok()?;
+        let body =
+            checked(&self.rewritten(hold.generation, hold.head.inherited.as_ref(), &attempt))
+                .ok()?;
         match self.bucket.get(&hold.key).await {
             Ok(Some((found, version))) if found == body => Some(version),
             _ => None,
@@ -3536,15 +3610,20 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             cell.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
-                .and_then(|h| h.head.peers.rewrite.map(|a| (h.generation, a)))
+                .and_then(|h| {
+                    h.head
+                        .peers
+                        .rewrite
+                        .map(|a| (h.generation, h.head.inherited, a))
+                })
         };
-        let Some((generation, attempt)) = peek(cell) else {
+        let Some((generation, inherited, attempt)) = peek(cell) else {
             return Rewritten::NotSent;
         };
         if !self.recorded_head() || !self.may_rewrite(attempt.witness.is_some()) {
             return Rewritten::NotSent;
         }
-        let Ok(body) = checked(&self.rewritten(generation, &attempt)) else {
+        let Ok(body) = checked(&self.rewritten(generation, inherited.as_ref(), &attempt)) else {
             return Rewritten::NotSent;
         };
         let Ok(hold) = crate::hold_cell::rewrite_sending(cell, &lease_valid) else {
@@ -3896,6 +3975,52 @@ mod tests {
         ] {
             assert_eq!(OwnerRecord::decode(&r.encode()), Some(r));
         }
+    }
+
+    /// #684: an acquisition record not set below its generation, which no
+    /// acquisition writes, is reported before debug builds assert, and a
+    /// release build falls back to counting it as the tenure's "no
+    /// witness". One set below, or with no recorded head, is not reported.
+    #[test]
+    fn an_acquisition_not_set_below_its_generation_is_reported() {
+        use crate::lease::tests::{At, Mem};
+        use std::cell::Cell;
+        use std::sync::Arc;
+        use std::sync::Mutex;
+        let mem = Mem::default();
+        let t = Cell::new(1_000);
+        let seen: Arc<Mutex<Vec<OwnersEvent>>> = Arc::default();
+        let into = Arc::clone(&seen);
+        let a = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg())
+            .with_report(move |e| into.lock().unwrap().push(e.clone()));
+        let record = |set_at: Option<u64>| OwnerRecord {
+            holder: Some(("a".into(), "i1".into())),
+            generation: 5,
+            recorded: set_at.map(|set_at| RecordedHead {
+                set_at,
+                ..RecordedHead::UNKNOWN
+            }),
+        };
+        assert!(a.set_below("owners/x", &record(Some(0))));
+        assert!(a.set_below("owners/x", &record(Some(4))));
+        assert!(!a.set_below("owners/x", &record(None)));
+        assert!(seen.lock().unwrap().is_empty());
+        let at = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            a.set_below("owners/x", &record(Some(5)))
+        }));
+        // Debug builds assert after reporting; a release build falls back.
+        assert_eq!(at.is_err(), cfg!(debug_assertions), "{at:?}");
+        if let Ok(below) = at {
+            assert!(!below);
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [OwnersEvent::AcquiredNotSetBelow {
+                key: "owners/x".into(),
+                generation: 5,
+                set_at: 5,
+            }]
+        );
     }
 
     #[test]

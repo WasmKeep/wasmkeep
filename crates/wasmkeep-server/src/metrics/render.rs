@@ -120,6 +120,12 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         "wasmkeep_witness_resumes_total {}",
         m.witness_resumes.load(Ordering::Relaxed)
     );
+    counter(
+        &mut out,
+        "wasmkeep_witness_acquired_not_set_below_total",
+        "Acquisitions whose ownership record was not set below its generation, which none should write; the tenure then cannot write \"no witness\" after naming a store.",
+        m.witness_acquired_not_set_below.load(Ordering::Relaxed),
+    );
     head(
         &mut out,
         "wasmkeep_witness_tails_total",
