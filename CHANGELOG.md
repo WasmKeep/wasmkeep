@@ -181,6 +181,13 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **Connect follow-ups.** A call on a PostgreSQL transaction while the
+  node's timer rolls it back now answers `timeout`, as one on an expired
+  transaction does, not "a call on this transaction is already in
+  flight". The reset after a `COMMIT` that answered is waited for no
+  longer than the call has left (at most 1 s, as before). The docs say
+  which rollbacks `wasmkeep_connect_rollback_seconds` observes, and the
+  MySQL page gives the order of the password replacement and the cut.
 - **`repair` no longer drops a target's copy when it cancels a change**
   (#830, ADR 0049, amendment of 2026-12-19). When a shard was put back
   behind its change's target and the keeper no longer held the grant,
