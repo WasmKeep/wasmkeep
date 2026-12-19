@@ -1,8 +1,9 @@
 //! The model test of ADR 0049, section 9's `repair`: a test per row of the
 //! section, and restores of each actor of a map to each earlier step of a
 //! split and of a merge. After every event of a repair, at most one shard
-//! serves any point; after it, no row a shard held is gone; once it is
-//! clean and the hold is lifted, the map and the shards agree.
+//! serves any point; after it, no write is lost (a row deleted is one a
+//! serving range holds at a higher version); once it is clean and the hold
+//! is lifted, the map and the shards agree.
 use super::*;
 use crate::shard::repair::{self, RepairIo, RepairStep};
 use std::collections::BTreeSet;
@@ -27,19 +28,45 @@ impl World {
             now: self.now.get(),
         }
     }
-    /// Every row any shard's database holds, whatever its ranges say.
-    fn rows(&self) -> BTreeSet<(Vec<u8>, Vec<u8>)> {
+    /// Every row any shard's database holds, whatever its ranges say: its
+    /// key, value and version.
+    fn rows(&self) -> BTreeSet<(Vec<u8>, Vec<u8>, u64)> {
         let mut out = BTreeSet::new();
         for n in 0..SHARDS {
             let rows = self
                 .ctx(&shard(n), true)
-                .query("SELECT key, value FROM wasmkeep_shard_kv", &[])
+                .query("SELECT key, value, version FROM wasmkeep_shard_kv", &[])
                 .unwrap();
             for r in rows {
                 out.insert((
                     node::blob(r.first()).unwrap(),
                     node::blob(r.get(1)).unwrap(),
+                    node::int(r.get(2)).unwrap(),
                 ));
+            }
+        }
+        out
+    }
+    /// The highest version of each key that a shard holds in a range it
+    /// serves.
+    fn served(&self) -> BTreeMap<Vec<u8>, u64> {
+        let mut out = BTreeMap::new();
+        for n in 0..SHARDS {
+            let mut ctx = self.ctx(&shard(n), true);
+            let ranges = node::ranges_in(&mut ctx).unwrap().0;
+            let rows = ctx
+                .query("SELECT key, version FROM wasmkeep_shard_kv", &[])
+                .unwrap();
+            for r in rows {
+                let key = node::blob(r.first()).unwrap();
+                let version = node::int(r.get(1)).unwrap();
+                let p = directory::point(&key);
+                let serving = ranges
+                    .iter()
+                    .any(|g| g.state == State::Serving && g.lo <= p && g.hi.is_none_or(|h| p < h));
+                if serving && out.get(&key).is_none_or(|v| *v < version) {
+                    out.insert(key, version);
+                }
             }
         }
         out
@@ -197,9 +224,20 @@ impl RepairIo for Io<'_> {
     }
 }
 /// Holds the map, repairs it, and checks what the record promises: at most
-/// one server at every event, no row a shard held gone. Returns the last
+/// one server at every event, and no write lost. A row the repair deletes
+/// may go only if, after it, a `serving` range holds its key at a strictly
+/// higher version: an older copy, which the protocol takes away (a
+/// committed source cleans what its target serves). A deleted row newer
+/// than what is served after is a write lost (#830). Returns the last
 /// report and the steps taken.
-fn repair_held(w: &World, _c: &Clients) -> (Report, Vec<String>) {
+fn repair_held(w: &World, c: &Clients) -> (Report, Vec<String>) {
+    match try_repair_held(w, c) {
+        Ok(r) => r,
+        Err((e, steps)) => panic!("repair: {e:?} after {steps:?}"),
+    }
+}
+/// [`repair_held`], a refusal returned with the steps taken before it.
+fn try_repair_held(w: &World, _c: &Clients) -> Result<(Report, Vec<String>), (Error, Vec<String>)> {
     let before = w.rows();
     w.set_hold(Some("m"));
     let mut io = Io {
@@ -211,6 +249,7 @@ fn repair_held(w: &World, _c: &Clients) -> (Report, Vec<String>) {
     };
     let report = match repair::run(&Names::new("kv", "m"), &mut io) {
         Ok(r) => r,
+        Err(e @ Error::Refused(_)) => return Err((e, io.steps)),
         Err(e) => {
             let rows: Vec<String> = (0..3)
                 .map(|n| {
@@ -235,10 +274,17 @@ fn repair_held(w: &World, _c: &Clients) -> (Report, Vec<String>) {
         io.steps
             .push(format!("held move alarms unpaced: {}", io.moved_pages));
     }
-    let after = w.rows();
-    let gone: Vec<_> = before.difference(&after).collect();
-    assert!(gone.is_empty(), "rows deleted by the repair: {gone:?}");
-    (report, io.steps)
+    let (after, served) = (w.rows(), w.served());
+    let gone: Vec<_> = before
+        .difference(&after)
+        .filter(|(key, _, version)| served.get(key).is_none_or(|v| v <= version))
+        .collect();
+    assert!(
+        gone.is_empty(),
+        "rows deleted by the repair after {:?}, none served after at a higher version: a write lost (#830): {gone:?}",
+        io.steps
+    );
+    Ok((report, io.steps))
 }
 /// The hold lifted: the map settles, and every key is served by the one
 /// shard the map names; nothing is left moving.
@@ -580,13 +626,22 @@ fn a_key_deleted_during_the_copy_stays_deleted_when_the_target_is_put_back() {
 /// Restores of each actor (the source, the target, the keeper and the
 /// directory) to each earlier step of a split and of a merge, the others
 /// left at the end: held, repaired, at most one server at every event, no
-/// row deleted; once clean and lifted, the map and the shards agree. What
-/// no rule can choose is left in the report.
+/// write lost (see [`repair_held`]); once clean and lifted, the map and the
+/// shards agree. What no rule can choose is left in the report. A range
+/// `check` reads as `lost` or `stale` at the restore (#786) is the
+/// operator's: repair refuses it whole, before any step, and names it.
+/// One history of each by default; `WASMKEEP_SHARD_SEEDS` runs more, as
+/// the TypeScript sweep does (N seeds: N / 60 + 1 histories of each).
 #[test]
 fn restores_of_each_actor_to_each_earlier_step() {
+    let histories = std::env::var("WASMKEEP_SHARD_SEEDS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| *n > 0)
+        .map_or(1, |n| n / 60 + 1);
     let mut outcomes: BTreeMap<String, u64> = BTreeMap::new();
-    for merge in [false, true] {
-        let seed = if merge { 80 } else { 81 };
+    for (h, merge) in (0..histories).flat_map(|h| [(h, false), (h, true)]) {
+        let seed = if merge { 80 } else { 81 } + 2 * h;
         let (f, c) = frames(seed, merge);
         let end = f.len() - 1;
         let actors = [
@@ -611,11 +666,38 @@ fn restores_of_each_actor_to_each_earlier_step() {
         }
         for (last, case) in cases {
             {
-                let context = format!("merge={merge} last={last} {case:?}");
+                let context = format!("seed={seed} merge={merge} last={last} {case:?}");
                 let back: Vec<(&str, &Frame)> =
                     case.iter().map(|(n, t)| (n.as_str(), &f[*t])).collect();
                 let w = restored(seed, &f[last], &back);
-                let (report, steps) = repair_held(&w, &c);
+                w.set_hold(Some("m"));
+                let gone: Vec<String> = w
+                    .report(Some(SHARDS - 1))
+                    .lines
+                    .iter()
+                    .filter(|l| matches!(l, Line::Lost { .. } | Line::Stale { .. }))
+                    .map(ToString::to_string)
+                    .collect();
+                let at_restore = w.rows();
+                let (report, steps) = match try_repair_held(&w, &c) {
+                    Ok(r) => r,
+                    Err((Error::Refused(m), steps))
+                        if gone
+                            .first()
+                            .is_some_and(|g| m.starts_with(&format!("{g}: "))) =>
+                    {
+                        assert!(steps.is_empty(), "{context}: {steps:?} before the refusal");
+                        assert!(
+                            w.rows() == at_restore,
+                            "{context}: rows changed before the refusal"
+                        );
+                        let kind = gone[0].split(' ').next().unwrap().to_owned();
+                        *outcomes.entry(kind).or_default() += 1;
+                        continue;
+                    }
+                    Err((e, steps)) => panic!("{context}: repair: {e:?} after {steps:?}"),
+                };
+                assert!(gone.is_empty(), "{context}: repaired past {gone:?}");
                 if report.clean() {
                     lifted(&w, &c, &context);
                     *outcomes.entry("clean".into()).or_default() += 1;
@@ -643,5 +725,5 @@ fn restores_of_each_actor_to_each_earlier_step() {
         outcomes.get("clean").copied().unwrap_or(0) > 0,
         "{outcomes:?}"
     );
-    eprintln!("restores: {outcomes:?}");
+    eprintln!("restores ({histories} of each history): {outcomes:?}");
 }
