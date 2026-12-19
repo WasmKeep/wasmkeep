@@ -279,6 +279,23 @@ node: have the nodes announce names their certificates carry
 (`cluster-announce-hostname` and `cluster-preferred-endpoint-type
 hostname`), or IP addresses in their certificates.
 
+A cluster's replication is asynchronous too, so a failover can lose
+writes a primary acknowledged before its replica took them, and writes a
+primary cut off from most of the cluster took before its
+`cluster-node-timeout` passed and it stopped taking them, whatever the
+client does. The node sends a slot's commands to the primary its map
+names until that primary redirects or refuses them or its connection
+breaks; it adds no bound of its own, so the cluster's
+`cluster-node-timeout` is the bound. What an actor sees: a write
+acknowledged and then lost answered success, and nothing tells it later.
+A call cut by the primary's death answers `unknown-outcome` once a byte
+may have left, or `unavailable` if nothing was sent; an atomic block
+cut by a kill answers `unknown-outcome`, and ran whole or not at all
+([what a kill inside a block leaves](#what-a-kill-inside-a-block-leaves)).
+A keyed rerun then goes to the slot's new primary. Keep writes keyed
+([the failure model](#the-failure-model)), and set
+`min-replicas-to-write` on the primaries if losing them matters.
+
 No node's address reaches the guest, a log line or a metric. A replica is
 never read from: every call goes to a primary.
 
