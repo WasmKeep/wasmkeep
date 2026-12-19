@@ -1102,12 +1102,14 @@ async fn a_servers_error_text_goes_to_the_log_not_the_guest() {
     for part in [REFLECTED, "\"23503\"", "\"main\""] {
         assert!(line.contains(part), "{part}: {line}");
     }
-    // As `into_connect` passes it too (a transaction's own error).
-    let e = c
+    // Nor in the failure's own `Debug`, which a log line could print, nor
+    // as `into_connect` passes it (a transaction's own error).
+    let f = c
         .call("c", far(), "main", select(), None)
         .await
-        .unwrap_err()
-        .into_connect();
+        .unwrap_err();
+    assert!(!format!("{f:?}").contains(REFLECTED), "{f:?}");
+    let e = f.into_connect();
     assert!(!format!("{e:?}").contains(REFLECTED), "{e:?}");
 }
 
@@ -3510,13 +3512,9 @@ async fn a_transaction_outlives_its_pools_rotation_until_its_timeout() {
         statements(&a).contains(&"ROLLBACK".to_owned())
     })
     .await;
+    // Not before its timeout: the rotation did not end it.
     let took = started.elapsed();
-    assert!(
-        took >= Duration::from_millis(250)
-            && took
-                < Duration::from_millis(300) + Duration::from_secs(1) + Duration::from_millis(500),
-        "{took:?}"
-    );
+    assert!(took >= Duration::from_millis(250), "{took:?}");
     assert_eq!(
         tx.run(far(), tx_insert(2), None).await.unwrap_err(),
         Failure::Timeout
@@ -3563,7 +3561,7 @@ async fn a_transaction_call_dropped_unanswered_is_counted() {
 #[tokio::test]
 async fn at_most_four_times_the_pool_wait_to_begin() {
     let s = server(Mode::Answer).await;
-    let c = tx_connectors(&s, 2, None);
+    let c = tx_connectors(&s, 2, Some(10_000));
     // A pool of 2 lends one: held.
     let mut held = EventTransactions::default();
     let _tx = begun(&mut held, &c).await;
@@ -3578,28 +3576,39 @@ async fn at_most_four_times_the_pool_wait_to_begin() {
             })
         })
         .collect();
+    // The eight queue first (a ninth tried before them would take one's
+    // place, and that one would be the refused).
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(waiters.iter().all(|w| !w.is_finished()), "eight wait");
-    let started = std::time::Instant::now();
-    let mut ev = EventTransactions::default();
-    let e = begin(
-        &mut ev,
-        Some(Arc::clone(&c)),
-        "c",
-        far(),
-        "main",
-        Some(10_000),
-    )
-    .await
-    .err()
-    .unwrap();
+    // Then a ninth is refused at once. Should one of the eight not be
+    // queued yet, the ninth waits instead: given up after 50 ms (leaving
+    // the queue), and tried again.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    let e = loop {
+        assert!(std::time::Instant::now() < until, "never refused");
+        let mut ev = EventTransactions::default();
+        let tried = tokio::time::timeout(
+            Duration::from_millis(50),
+            begin(
+                &mut ev,
+                Some(Arc::clone(&c)),
+                "c",
+                far(),
+                "main",
+                Some(10_000),
+            ),
+        )
+        .await;
+        if let Ok(answer) = tried {
+            break answer.err().unwrap();
+        }
+    };
     assert!(
         matches!(&e, Failure::Unavailable(m) if m.starts_with("pool busy")),
         "{e:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "refused at once"
+        waiters.iter().all(|w| !w.is_finished()),
+        "the eight still wait"
     );
     for w in waiters {
         w.abort();

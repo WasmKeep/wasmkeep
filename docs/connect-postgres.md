@@ -393,7 +393,9 @@ in the node's log`. Its `detail` is always empty. The server's own
 message and detail, which a compromised server could fill with the
 binding's credentials, never reach the guest: they go to the node's log
 at `info`, one line per error, with the app, the binding and the
-SQLSTATE, and can quote row values. Match on `sqlstate`, never on the
+SQLSTATE, bounded to 4 KiB. They can quote row values, and a server that
+reflected the credentials would put them there: the log is the
+operator's. Match on `sqlstate`, never on the
 text. An SQLSTATE that is not five characters of `0-9` and `A-Z` is
 given as `XX000`.
 

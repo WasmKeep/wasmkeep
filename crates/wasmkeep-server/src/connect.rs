@@ -27,7 +27,10 @@
 //!    whose state is unknown is closed, never reused.
 //!
 //! No part of a URL is in a log line, a metric, a trace or an error: errors
-//! name the binding and a reason from a fixed list.
+//! name the binding and a reason from a fixed list. The one exception is
+//! what a SQL server writes into its own error's text, which the node logs
+//! for the operator, bounded, and never gives the guest
+//! ([`server_error`]): a server that reflects the password puts it there.
 
 pub(crate) mod breaker;
 mod endpoints;

@@ -26,10 +26,21 @@ const MYSQL_UNKNOWN: &str = "HY000";
 
 /// A server's SQL error: the guest's record, with the node's text only,
 /// and the server's own text, for the log.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct ServerError<E> {
     guest: E,
     server: String,
+}
+
+/// The guest's record and the server text's length, never the text: a
+/// `{:?}` of a failure must not carry it past [`ServerError::server_text`].
+impl<E: std::fmt::Debug> std::fmt::Debug for ServerError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerError")
+            .field("guest", &self.guest)
+            .field("server", &format_args!("({} bytes)", self.server.len()))
+            .finish()
+    }
 }
 
 impl<E> std::ops::Deref for ServerError<E> {
@@ -280,6 +291,7 @@ mod tests {
             Some(&format!("Key (k)=({SECRET}) already exists.")),
         );
         assert!(e.server_text().contains(SECRET));
+        assert!(!format!("{e:?}").contains(SECRET), "{e:?}");
         let g = e.into_guest();
         assert_eq!(g.sqlstate, "23505");
         assert_eq!(

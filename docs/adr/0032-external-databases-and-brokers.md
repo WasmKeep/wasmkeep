@@ -830,7 +830,10 @@ per app, reserved at start.
   connector. It is not in `env.get`, in any log line, metric, trace
   attribute (ADR 0044: a connector span carries the binding, the kind,
   the outcome and the duration, never SQL, a parameter or a server
-  message), error, `wasmkeep secrets` output or export. A backup copies
+  message), error, `wasmkeep secrets` output or export (since
+  2026-12-18, a SQL server's error text is logged as the server wrote
+  it: one that reflects the password puts it in the log; see the
+  amendment of that date). A backup copies
   the sealed set, never the key (ADR 0033). An error while connecting
   reaches the guest as `unavailable` with one fixed text, whatever the
   cause, so a binding cannot be used to learn which internal names and
@@ -1519,7 +1522,12 @@ bounded to 4 KiB and escaped as other text from outside the node is
 (`crate::logging::text`). This reverses section 9's "never logged": the
 line can quote row values (a duplicate key's value, a constraint's
 row), which the operator, who holds the URL, can read in the database
-anyway. It is still in no metric, trace attribute or span (ADR 0044).
+anyway, and the database user and the client's host. It is also the one
+exception to "the password is in no log line": a server that writes the
+binding's credentials into its error text puts them in the log, which is
+the operator's, never the guest's. The text is bounded to 4 KiB (the
+server's whole message and detail in practice). It is still in no metric,
+trace attribute or span (ADR 0044).
 
 **By construction.** The wire parsers return a `ServerError`, which
 holds the guest's record and the server's text apart; only the record
