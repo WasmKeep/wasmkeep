@@ -1798,7 +1798,11 @@ from A1 to A10, it is here.
     protection needs both sides on 0.17.
   - The cost: an attempt delivered late (after its retry left) also
     reads as another history, and the source empties the target and
-    copies the range again. That costs a copy, never a row.
+    copies the range again. That costs a copy, never a row, only while
+    the target is behind the source. A target ahead of its source (it
+    took pages of a history the source's restore took back) holds rows
+    the source no longer has, and the reset deletes them: it costs rows
+    ([#835](https://github.com/WasmKeep/wasmkeep/issues/835)).
   - Either way, as for a target behind the copy (section 9), the source
     empties the target and copies again. Every reset takes a new round,
     past both the source's and the target's; `reset` carries it after the
@@ -1833,3 +1837,76 @@ from A1 to A10, it is here.
   clean `check` and the shard the map names serving every part of the
   range; `reopen` is refused when another shard serves any of it.
 - **Not built yet**: A9's node tests and cell M7.
+
+## Amendment of 2026-12-19: a cancel never drops the target's copy
+
+Issue [#830](https://github.com/WasmKeep/wasmkeep/issues/830). No WIT
+change, host call, format row, gate or wire change: the plan emits a
+step every shard already serves (`aside S lo-hi end N`), before the one
+it emitted alone until now.
+
+- **What happened.** The amendment of 2026-12-16 cancels, under the hold,
+  a source's change that is `closed`, `sealed` or `copying`, when the
+  keeper does not hold it (`ungranted`) or it is `behind`. The cancel's
+  drop empties the target's `incoming` copy. When the source was the one
+  put back, that copy can hold rows the source sent from the history the
+  restore took back: writes acknowledged after the source's restore
+  point. They were deleted, and `check` then read clean. Section 9 kept
+  an `incoming` range "the only copy left" only when no change brings it;
+  a change the repair cancels brings it, so the rule did not apply.
+- **The rule, for the cancel arm.** When `repair` cancels a change, it
+  never drops a copy that may hold rows newer than what the source serves
+  after its restore. When it cancels a change
+  whose target holds a copy of that op it has not opened (the target's
+  change of the op at `incoming`), it sets the target's range aside
+  first, ending that change in the same step, as it does for an
+  `incoming` range no change brings. The source's drop then finds the op
+  ended at the target and deletes nothing. The copy is kept, listed by
+  `check` (an `aside` line, which does not block), and the operator's:
+  export it, compare it with what the source serves, rewrite what is
+  newer, then `clear_aside`'s `drop`.
+- **Why on every such cancel.** The plan reads only `check`'s report.
+  The target's round does not tell a source put back inside its round
+  (the amendment of 2026-12-18, #686 item 1), and the source's mark of
+  its last page is not in `inspect`. Nothing in the report tells a source
+  put back from a keeper put back, so a map where only the keeper went
+  back, whose source holds everything its target does, gets the aside
+  too. That costs the operator a `clear_aside`, never a row.
+- **Not for a source already `cancelling`.** It stopped sending before
+  its restore point, so every row its target holds was in the source
+  when sent, and the source deletes no row of the range: the target's
+  copy is never newer than what the source serves.
+- **When the map names the target** (a source put back to `copying`, the
+  map past the commit), the source's range serves again, the target
+  holds an aside copy, and the next round's rule for a range the map
+  gives to a shard that holds some of it sets the source's range aside
+  too: `check` then reports the range served by none. Neither copy is
+  complete (the target's was not sealed, the source's lacks what it
+  lost); no rule can choose, and it is the operator's, as
+  `docs/deploy/backup-and-restore.md` says.
+- **The model.** The Rust sweep of restores now runs more histories with
+  `WASMKEEP_SHARD_SEEDS` (N seeds: N / 60 + 1 of each kind, as the
+  TypeScript sweep), handles `repair`'s refusal of a `lost` or `stale`
+  range (no step ran, no row changed), and checks the row rule both
+  sweeps share: a row the repair deletes may go only if, after it, a
+  `serving` range holds its key at a strictly higher version. At 420
+  seeds it failed before this change (a target's copy of `key5` at
+  version 39, the only row of the key, dropped by `adopt 0 1 cancel`)
+  and passes after it. Over those 8 histories of each kind, 527 cases
+  in Rust and 411 in TypeScript that read clean before now end `none`,
+  the case above where the map names the target (checked on the directed
+  case `a_cancelled_changes_target_copy_is_set_aside_not_dropped`, from
+  that failure; the counts are not broken down further). The larger runs
+  take minutes: run them in release (`cargo nextest run --release`), as
+  the default nextest timeout ends a debug run.
+- **Not changed here.** This amendment covers the cancel arm only. Two
+  other paths still empty a target's copy that is ahead of its source,
+  and [#835](https://github.com/WasmKeep/wasmkeep/issues/835) tracks
+  them:
+  - the commit arm: a fenced source put back behind a target that took a
+    later round is taken on from its commit, its `open` is refused as not
+    sealed, and the guard empties the target;
+  - after the hold is lifted: a source put back to `asked` or `copying`
+    while the keeper still grants its change reads as a `change`, which
+    the repair leaves alone, and the protocol's guard (#686 item 1) then
+    empties the target's copy and copies again.

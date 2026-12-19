@@ -11,7 +11,8 @@ import { cancelNow, holdsRange } from './shard-change';
 import { lineText, reportClean, type Line, type ShardView, type ChangeView } from './shard-restore';
 
 /** How a repair takes over a change the keeper does not hold: `cancel`
- * (before its seal, its target not activated: cancelled by the protocol),
+ * (before its seal, its target not activated: cancelled by the protocol; a
+ * copy the target has not opened is set aside first, #830),
  * `commit` (the map names its target, or it is past its commit: on from its
  * commit at the map's version), `forget` (its target activated under
  * another history, or it never had its grant: the row forgotten, its range
@@ -236,6 +237,16 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
                 how = opened || serves ? forget : ungranted ? 'cancel' : undefined;
                 break;
         }
+        // A cancel drops the target's copy, which may hold rows newer than
+        // what the source serves (#830): a source put back, even inside its
+        // round, sent them from the history the restore took back, and no
+        // line of `check` tells that apart from a keeper put back. A copy it
+        // has not opened is set aside first, its change ended with it: kept,
+        // reported, the operator's (the source's drop then finds the op
+        // ended there and deletes nothing). One cancelling already sent its
+        // target nothing past what it holds.
+        if (how === 'cancel' && c.step !== 'cancelling' && t !== undefined && tc?.step === 'incoming')
+            steps.push({ kind: 'aside', shard: t, lo: tc.lo, hi: tc.hi, op });
         if (how)
             steps.push({ kind: 'adopt', shard: n, op, how, version: map.version });
     });

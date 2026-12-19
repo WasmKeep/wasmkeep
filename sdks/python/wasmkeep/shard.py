@@ -1515,6 +1515,16 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
                 how = forget
             elif ungranted:
                 how = "cancel"
+        # A cancel drops the target's copy, which may hold rows newer than
+        # what the source serves (#830): a source put back, even inside its
+        # round, sent them from the history the restore took back, and no
+        # line of check tells that apart from a keeper put back. A copy it
+        # has not opened is set aside first, its change ended with it: kept,
+        # reported, the operator's (the source's drop then finds the op ended
+        # there and deletes nothing). One cancelling already sent its target
+        # nothing past what it holds.
+        if how == "cancel" and c.step != "cancelling" and tc is not None and tc.step == "incoming":
+            steps.append(Step("aside", shard=names.shard_number(c.peer), lo=tc.lo, hi=tc.hi, op=op))
         if how:
             steps.append(Step("adopt", shard=n, op=op, how=how, version=m.version))
     # Incoming ranges no change brings: opened when sealed and the map names
