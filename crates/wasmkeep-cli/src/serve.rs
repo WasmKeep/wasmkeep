@@ -384,6 +384,15 @@ pub(super) struct ServeArgs {
     #[arg(long)]
     pub(super) no_rebalance: bool,
 
+    /// Move running actors from a node that has stayed well above its app's
+    /// fill for five minutes to lighter nodes of the app, one at a time
+    /// (ADR 0057): off by default, and off anyway with --no-placement or
+    /// --no-rebalance. Announces `load-moves`; only nodes announcing it
+    /// receive such moves. `[process] rebalance-by-load = true` in a node
+    /// file says the same.
+    #[arg(long)]
+    pub(super) rebalance_by_load: bool,
+
     /// Withhold the capability word `witness` (ADR 0046): this node holds no
     /// other node's writes, and while it is live no new tenure of the app
     /// names a witness (a `peer-held` class's next tenures acknowledge at
@@ -982,6 +991,7 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
             cluster.placement = !args.no_placement;
             cluster.wasi3 = args.experimental_wasi_0_3;
             cluster.rebalance = !args.no_rebalance;
+            cluster.rebalance_by_load = args.rebalance_by_load;
             cluster.withhold_witness = args.no_witness;
             if let Some((tenant, name)) = &args.app {
                 cluster.app = format!("{tenant}/{name}");

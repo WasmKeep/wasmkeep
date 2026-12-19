@@ -35,6 +35,25 @@ from: they ship in the next release, not in 0.16.1.
   `Admin::clear_aside` reopens a range a repair set aside on the shard the
   map names for it, or drops its rows once `check` shows another shard
   serving all of it, given the row count `check` reported.
+- **Moving running actors by load**, off by default (`serve
+  --rebalance-by-load`, `[process] rebalance-by-load = true`; ADR 0057).
+  A node that stays above its app's fill for five minutes, by a quarter
+  over a lighter node, moves ordinary actors to lighter nodes with the
+  owner's move: one start per 3 s at most, two moves in flight shared
+  with the rebalance's moves home (which go first), the same socket
+  budget, and no actor moved again within ten minutes of a take. Spread
+  actors, actors kept apart, actors in an event, with more than 100
+  sockets or resident under five minutes stay. Paused as the rebalance
+  is, while a live node's load is too old, and while a move home can
+  start. Nodes with it on announce the word `load-moves` and write
+  `above=` on the load line; only they receive such moves, so a cluster
+  can turn it on node by node. Metrics: `wasmkeep_load_moves_started_total`,
+  `wasmkeep_load_moves_total{outcome}`,
+  `wasmkeep_load_moves_kept_total{reason}`,
+  `wasmkeep_load_moves_paused{reason}`,
+  `wasmkeep_load_moves_above_seconds` and
+  `wasmkeep_load_moves_sockets_closed_total`. `cluster status` does not
+  show it yet.
 
 ### Changed
 

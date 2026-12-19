@@ -2961,6 +2961,7 @@ fn node_lease_of(
         can_remove_records: false,
         can_wasi3: false,
         can_pool_total: false,
+        can_load_moves: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,

@@ -95,6 +95,9 @@ pub(super) enum MoveEnd {
     Busy,
     /// Not done because the target refused the take or did not answer.
     Refused,
+    /// Not done because the target found no such actor: deleted meanwhile
+    /// (ADR 0057, failure cases). The target is not to blame.
+    Gone,
     /// Not done because the target answered `503`, or refused this node's
     /// handshake, for the take's retries: alive, not ready. Backed off,
     /// not suspected.
@@ -692,7 +695,8 @@ pub(super) fn parked_end(
         }
         TakeAnswer::HeldBy(_) => MoveEnd::Busy,
         TakeAnswer::Unavailable(_) => MoveEnd::Unavailable,
-        TakeAnswer::NoSuchActor | TakeAnswer::Failed(_) => MoveEnd::Refused,
+        TakeAnswer::NoSuchActor => MoveEnd::Gone,
+        TakeAnswer::Failed(_) => MoveEnd::Refused,
     }
 }
 
@@ -1140,7 +1144,11 @@ pub(super) async fn move_resident(
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, ?answer, "move: the target asked to retry, or refused the handshake, for the take's whole time; tried again later");
             return (MoveEnd::Unavailable, closed);
         }
-        TakeAnswer::NoSuchActor | TakeAnswer::Failed(_) => {
+        TakeAnswer::NoSuchActor => {
+            tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, "move: the target found no such actor (deleted meanwhile)");
+            return (MoveEnd::Gone, closed);
+        }
+        TakeAnswer::Failed(_) => {
             tracing::info!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, ?answer, "move: the target did not take the actor; tried again later");
             return (MoveEnd::Refused, closed);
         }

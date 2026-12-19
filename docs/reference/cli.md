@@ -215,6 +215,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--no-alarms` |  | Never fire an actor's alarms on this node: no delivery, no sweep of the cluster's alarm index. |
 | `--no-placement` |  | Never send a wake-up of an actor nobody holds to a lighter node, nor receive one (ADR 0041): this process's node ids keep every actor they wake and do not announce `place`. |
 | `--no-rebalance` |  | Never move a spread actor (a big room's edge) to its home node after a node rejoins (ADR 0040, section 14): it stays where it woke until it wakes again. |
+| `--rebalance-by-load` |  | Move running actors from a node that has stayed well above its app's fill for five minutes to lighter nodes of the app, one at a time (ADR 0057): off by default, and off anyway with --no-placement or --no-rebalance. |
 | `--no-witness` |  | Withhold the capability word `witness` (ADR 0046): this node holds no other node's writes, and while it is live no new tenure of the app names a witness (a `peer-held` class's next tenures acknowledge at the bucket), and a deploy of such a ... |
 | `--experimental-wasi-0-3` |  | Run actor classes built for WASI 0.3, an experimental world (docs/wasi-0-3.md): for code you trust. |
 | `--writes <CLASS=MODE>` |  | How a class given with --actor writes, as CLASS=MODE: `strict` (the default), `batched` (ADR 0034: plain writes are uploaded behind the events) or `peer-held` (ADR 0046: a write is acknowledged once another node holds it, when the app's ... |

@@ -40,6 +40,8 @@ fn peer(place: bool, seen: Option<Load>, written_at: u64) -> Peer {
         can_blobs: true,
         instance: Some("beef".into()),
         can_place: place,
+        can_load_moves: false,
+        pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: seen.map(|load| Seen {
             load,

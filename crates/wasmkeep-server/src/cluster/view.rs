@@ -2046,6 +2046,15 @@ pub(crate) struct RebalancePeer {
     pub(crate) suspected: bool,
     /// The process its heartbeat names.
     pub(crate) instance: Option<String>,
+    /// It announces `load-moves` (ADR 0057, section 10).
+    pub(crate) load_moves: bool,
+    /// Its last load while usable for the trigger of moves by load.
+    pub(crate) usable: Option<wasmkeep_cluster::placement::RoomLoad>,
+    /// Which heartbeat its load is from: `k` of moves by load is counted
+    /// per heartbeat.
+    pub(crate) beat: String,
+    /// Its pool claims, by binding.
+    pub(crate) pool_claims: std::collections::BTreeMap<String, u32>,
 }
 
 /// Tests: runs a rebalance pass inside the view refresh in which node
@@ -2185,6 +2194,17 @@ impl Cluster {
         self.rebalance_settings
     }
 
+    /// Whether running actors are moved by load (ADR 0057): the setting,
+    /// with placement and rebalancing on.
+    pub(crate) fn load_moves_on(&self) -> bool {
+        self.load_moves
+    }
+
+    /// The constants of moves by load.
+    pub(crate) fn load_move_settings(&self) -> wasmkeep_cluster::rebalance::by_load::Settings {
+        self.load_move_settings
+    }
+
     /// The live peers of this node's app, with what the rebalance pass
     /// reads of each.
     pub(crate) fn rebalance_peers(&self) -> Vec<RebalancePeer> {
@@ -2233,6 +2253,16 @@ impl Cluster {
                     .map(|l| wasmkeep_cluster::placement::RoomLoad::from(*l)),
                 suspected: suspects.contains(id),
                 instance: peer.instance.clone(),
+                load_moves: peer.can_load_moves,
+                usable: peer
+                    .seen
+                    .as_ref()
+                    .and_then(|s| s.usable(period))
+                    .map(|l| wasmkeep_cluster::placement::RoomLoad::from(*l)),
+                beat: peer.seen.as_ref().map_or_else(String::new, |s| {
+                    format!("{}/{}", s.beat.0.as_deref().unwrap_or("-"), s.beat.1)
+                }),
+                pool_claims: peer.pool_claims.clone(),
             })
             .collect();
         #[cfg(feature = "test-hooks")]
