@@ -39,7 +39,7 @@ SDK=wasmkeep-c-sdk-@VERSION@   # this directory
 CC=${CC:-$WASI_SDK/bin/clang}
 SYSROOT=${SYSROOT:-$WASI_SDK/share/wasi-sysroot}
 "$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug -I"$SDK" -I"$SDK/gen" \
-  app.c "$SDK/wasmkeep.c" "$SDK/wasmkeep_kv.c" "$SDK/wasmkeep_wire.c" "$SDK/wasmkeep_workflow.c" \
+  app.c "$SDK/wasmkeep.c" "$SDK/wasmkeep_kv.c" "$SDK/wasmkeep_wire.c" "$SDK/wasmkeep_workflow.c" "$SDK/wasmkeep_patterns.c" \
   "$SDK/gen/actor.c" "$SDK/gen/actor_component_type.o" -o actor.wasm
 ```
 

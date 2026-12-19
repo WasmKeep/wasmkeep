@@ -336,6 +336,21 @@ void wk_call_response_free(wk_call_response *response) {
   memset(response, 0, sizeof *response);
 }
 
+size_t wk_call_response_header_count(const wk_call_response *response) {
+  const wasmkeep_actor_actors_response_t *raw = response->raw_;
+  return raw ? raw->headers.len : 0;
+}
+
+bool wk_call_response_header(const wk_call_response *response, size_t i, wk_bytes *name, wk_bytes *value) {
+  const wasmkeep_actor_actors_response_t *raw = response->raw_;
+  if (!raw || i >= raw->headers.len) return false;
+  name->ptr = (const char *)raw->headers.ptr[i].f0.ptr;
+  name->len = raw->headers.ptr[i].f0.len;
+  value->ptr = (const char *)raw->headers.ptr[i].f1.ptr;
+  value->len = raw->headers.ptr[i].f1.len;
+  return true;
+}
+
 /* ---------------------------------------------------------------- HTTP */
 
 typedef struct request_state {

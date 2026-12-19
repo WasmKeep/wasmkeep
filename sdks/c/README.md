@@ -7,7 +7,9 @@ plus the key-value and queue clients ([`wasmkeep_kv.h`](wasmkeep_kv.h),
 included by `wasmkeep.h`; [`wasmkeep_kv.c`](wasmkeep_kv.c),
 [`wasmkeep_wire.c`](wasmkeep_wire.c)) and the workflow client
 ([`wasmkeep_workflow.h`](wasmkeep_workflow.h), also included;
-[`wasmkeep_workflow.c`](wasmkeep_workflow.c)); it works from C++ too.
+[`wasmkeep_workflow.c`](wasmkeep_workflow.c)) and the scaling patterns'
+callers ([`wasmkeep_patterns.h`](wasmkeep_patterns.h), also included;
+[`wasmkeep_patterns.c`](wasmkeep_patterns.c)); it works from C++ too.
 
 ```c
 #include "wasmkeep.h"
@@ -48,7 +50,7 @@ wit-bindgen c crates/wasmkeep-wit/wit --world actor --out-dir gen
 # on Arch, clang, lld, wasi-libc, wasi-compiler-rt and wasm-component-ld work with SYSROOT=/usr/share/wasi-sysroot.
 CC=${CC:-$WASI_SDK/bin/clang}; SYSROOT=${SYSROOT:-$WASI_SDK/share/wasi-sysroot}
 "$CC" --target=wasm32-wasip2 --sysroot="$SYSROOT" -O2 -mexec-model=reactor -Wl,--strip-debug -Igen -Isdks/c \
-  app.c sdks/c/wasmkeep.c sdks/c/wasmkeep_kv.c sdks/c/wasmkeep_wire.c sdks/c/wasmkeep_workflow.c \
+  app.c sdks/c/wasmkeep.c sdks/c/wasmkeep_kv.c sdks/c/wasmkeep_wire.c sdks/c/wasmkeep_workflow.c sdks/c/wasmkeep_patterns.c \
   gen/actor.c gen/actor_component_type.o -o actor.wasm
 wasmkeep serve --actor hits=actor.wasm
 ```
@@ -155,6 +157,32 @@ workflow status and clients with the host's C compiler.
 broken streams, unavailable bodies, allocation failures and repeated reads.
 It needs `wit-bindgen` to generate the C declarations.
 
+## Scaling patterns
+
+The callers of the aggregation tree
+([ADR 0047](../../docs/adr/0047-aggregation-trees-on-the-directory.md)) and
+the sharded map ([ADR 0049](../../docs/adr/0049-sharding-on-the-directory.md)),
+whose node classes stay Rust or TypeScript: `wk_directory` (a map's
+lookup), `wk_aggregate` (adds, reads, setup, list, stats), `wk_kv_map` (the
+key-value calls on a sharded map) and `wk_shard_admin` (setup, split,
+merge, boundary moves, status, check, repair and the keeper's policy). The
+wire, routes, retries and errors are the Go SDK's; results that hold
+memory have a `_free` function.
+
+```c
+static wk_kv_map users;
+users = wk_kv_map_client("kv", "users");  /* the route Directory by default */
+wk_kv_error err;
+uint64_t version;
+if (!wk_kv_map_put(&users, wk_str("user:42"), wk_str("Ada"), &version, &err))
+  return wk_reply(err.kind == WK_KV_CLOSED ? 503 : 502, "%s\n", err.message);
+```
+
+The guide is [Key-value and queues](../../docs/kv-and-queues.md#c). Its
+`test/run.sh` runs every shared vector file
+([`conformance/patterns`](../../conformance/patterns/README.md)) under the
+sanitizers.
+
 ## Workflows
 
 The client side of [ADR 0019](../../docs/adr/0019-workflows-as-an-sdk-pattern.md)'s
@@ -179,5 +207,5 @@ wk_workflow_status_free(&s);
 The guide is [Workflows](../../docs/workflows.md#c); the jobs app's
 order routes use it.
 
-Examples: [counter](../../examples/c-counter), [chat room](../../examples/c-chat-room), [jobs](../../examples/c-jobs).
+Examples: [counter](../../examples/c-counter), [chat room](../../examples/c-chat-room), [jobs](../../examples/c-jobs), [sharded key-value](../../examples/c-sharded-kv).
 For Zig, see the [Zig SDK](../zig), built on this one.

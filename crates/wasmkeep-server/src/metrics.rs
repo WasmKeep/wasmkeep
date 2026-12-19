@@ -1137,16 +1137,45 @@ pub(crate) enum Unavailable {
     /// The actor's activation was cut (its wall clock, a lease lapse, a
     /// stop) before it was ready.
     Activation,
+    /// An `actors.call` whose callee's event was cut (its wall clock, a
+    /// lease lapse, a failed batched upload, a stop's deadline) before it
+    /// answered: its instance was dropped mid call (#814).
+    Cut,
+    /// An `actors.call` whose callee's guest trapped, or whose event the
+    /// host failed, before it answered (#814).
+    Trapped,
+    /// An `actors.call` whose callee's guest returned without setting a
+    /// response (#814).
+    NoResponse,
+    /// An `actors.call` whose callee's event panicked (a host bug, which
+    /// the mailbox contains), or whose event task did (#814).
+    Panicked,
+    /// An `actors.call` refused because the node is stopping (its
+    /// mailboxes closed): the event never ran (#814).
+    Stopping,
+    /// An `actors.call` whose event was dropped with its actor while the
+    /// node stopped, or whose event task the runtime cancelled: it may
+    /// have partly run (#814).
+    Interrupted,
+    /// An `actors.call` whose callee's state could not be created (#814).
+    Init,
 }
 
 impl Unavailable {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Unconfigured,
         Self::Existence,
         Self::Ownership,
         Self::Refused,
         Self::Deploy,
         Self::Activation,
+        Self::Cut,
+        Self::Trapped,
+        Self::NoResponse,
+        Self::Panicked,
+        Self::Stopping,
+        Self::Interrupted,
+        Self::Init,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -1157,7 +1186,23 @@ impl Unavailable {
             Self::Refused => "refused",
             Self::Deploy => "deploy",
             Self::Activation => "activation",
+            Self::Cut => "cut",
+            Self::Trapped => "trapped",
+            Self::NoResponse => "no_response",
+            Self::Panicked => "panicked",
+            Self::Stopping => "stopping",
+            Self::Interrupted => "interrupted",
+            Self::Init => "init",
         }
+    }
+
+    /// Whether the event started and ended without an answer (#814),
+    /// rather than being refused before it ran: it may have partly run.
+    pub(crate) fn unanswered(self) -> bool {
+        matches!(
+            self,
+            Self::Cut | Self::Trapped | Self::NoResponse | Self::Panicked | Self::Interrupted
+        )
     }
 }
 

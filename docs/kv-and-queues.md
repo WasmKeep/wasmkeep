@@ -159,6 +159,9 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
 - **Python** calls a map from 0.16: `kv.MapClient("kv", "users")` and
   `shard.Admin("kv", "users")` ([Python](#python)). The classes stay Rust
   or TypeScript.
+- **C and Zig** call a map from 0.17: `wk_kv_map_client("kv", "users")`
+  and `wk_shard_admin_of("kv", "users")` ([C](#c)), `wk.kv.MapClient` and
+  `wk.shard.Admin` ([Zig](#zig)). The classes stay Rust or TypeScript.
 - **Versions**: from 0.16 the map's wire (`wasmkeep-shard/v1/`) is frozen,
   so shards and callers built from different SDK releases work together
   and can be rebuilt in any order
@@ -550,8 +553,8 @@ The C SDK ([`sdks/c`](../sdks/c), declared in `wasmkeep_kv.h`, which
 client, the `wk_queue` client and `wk_queue_handle_delivery` for push
 consumers, speaking the same protocol to the same Rust classes.
 [`examples/c-jobs`](../examples/c-jobs) is the jobs app in C. Compile
-`wasmkeep_kv.c`, `wasmkeep_wire.c` and `wasmkeep_workflow.c` with
-`wasmkeep.c` (the examples' `build.sh` do).
+`wasmkeep_kv.c`, `wasmkeep_wire.c`, `wasmkeep_workflow.c` and
+`wasmkeep_patterns.c` with `wasmkeep.c` (the examples' `build.sh` do).
 
 ```c
 #include "wasmkeep.h"
@@ -617,6 +620,39 @@ differences:
 `wk_response_header(&r, "etag", v)` adds a header to a response (the
 jobs app's `etag`).
 
+From 0.17 the C SDK also calls a [store on a map](#a-store-on-a-map-preview)
+and an aggregation tree (declared in `wasmkeep_patterns.h`), whose classes
+stay Rust or TypeScript: `wk_kv_map` is the mapped client, `wk_shard_admin`
+the operator's calls, `wk_directory` reads a map, and `wk_aggregate` adds
+to a tree ([`examples/c-sharded-kv`](../examples/c-sharded-kv)):
+
+```c
+wk_shard_admin admin = wk_shard_admin_of("kv", "users");
+wk_shard_error serr;
+uint64_t have;
+wk_shard_admin_setup(&admin, 8, &have, &serr);         /* repeat on WK_SHARD_NOT_BUILT */
+static wk_kv_map users;                                 /* owns a snapshot route's map */
+users = wk_kv_map_client("kv", "users");
+wk_kv_map_route_shape(&users, 8);
+wk_kv_map_put(&users, wk_str("user:42"), wk_str("Ada"), &v1, &err);  /* WK_KV_CLOSED after retry_for_ms */
+wk_shard_report report;
+wk_shard_admin_check(&admin, &highest, &report, &serr); /* after a restore; wk_shard_report_clean */
+wk_shard_report_free(&report);
+
+wk_aggregate views = wk_aggregate_client("views");
+wk_aggregate_route_leaves(&views, 8);
+wk_aggregate_amount amounts[] = {{"total", 1}};
+wk_aggregate_error aerr;
+wk_aggregate_add(&views, wk_str(client_ip), amounts, 1, &aerr);
+```
+
+The calls, routes, errors and retries are Go's (`wk_shard_admin_split`,
+`_merge`, `_move_boundary`, `_cancel`, `_summary`, `_source`, `_sizes`,
+`wk_shard_admin_get_status`, `_repair`, `_policy`, `_auto`), in C terms:
+results that hold memory have a `_free` function, and the clients borrow
+their names. `wk_call_response_header` reads a call's response headers,
+which the aggregation client needs for `x-wasmkeep-outcome`.
+
 ## Zig
 
 The Zig SDK ([`sdks/zig`](../sdks/zig)) wraps the C clients, with Zig
@@ -667,6 +703,27 @@ The differences from Rust are the C ones, in Zig terms:
 - **A delivery handler** returns an `Outcome`, or an error union of one:
   an error makes `handleDelivery` return it, so `fetch` answers 500 and the
   queue retries the batch with its backoff.
+
+From 0.17 the Zig SDK also wraps the C SDK's pattern callers:
+`wk.kv.MapClient` (with `error.Closed`), `wk.shard.Admin`,
+`wk.directory.Client` and `wk.aggregate.Client`
+([`examples/zig-sharded-kv`](../examples/zig-sharded-kv)):
+
+```zig
+const admin = wk.shard.Admin.init("kv", "users");     // comptime constants are fine
+const views = wk.aggregate.Client.init("views").routeLeaves(8);
+var users: wk.kv.MapClient = undefined;                // owns a snapshot route's map
+
+fn example() !void {
+    _ = try admin.setup(8);                           // repeat on error.NotBuilt
+    users = wk.kv.MapClient.init("kv", "users");
+    users.routeShape(8);
+    _ = try users.put("user:42", "Ada");
+    try views.add("10.0.0.7", &.{.{ .series = "total", .amount = 1 }});
+    var report = try admin.check(highest);            // report.clean(), report.line(i, &buf)
+    defer report.deinit();
+}
+```
 
 ## D
 

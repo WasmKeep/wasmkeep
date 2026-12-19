@@ -37,7 +37,7 @@ $ZIG translate-c -target wasm32-wasi -lc -I "$SDK/c/gen" -I "$SDK/c" "$SDK/c/was
 # A 1 MiB stack: Zig's default (16 MiB) is reserved in every actor's memory.
 $ZIG build-exe -target wasm32-wasi -fno-entry -mexec-model=reactor -rdynamic -O ReleaseSmall --stack 1048576 \
   -lc -I "$SDK/c/gen" -I "$SDK/c" \
-  "$SDK/c/wasmkeep.c" "$SDK/c/wasmkeep_kv.c" "$SDK/c/wasmkeep_wire.c" "$SDK/c/wasmkeep_workflow.c" \
+  "$SDK/c/wasmkeep.c" "$SDK/c/wasmkeep_kv.c" "$SDK/c/wasmkeep_wire.c" "$SDK/c/wasmkeep_workflow.c" "$SDK/c/wasmkeep_patterns.c" \
   "$SDK/c/gen/actor.c" "$SDK/c/gen/actor_component_type.o" \
   --dep wasmkeep -Mroot=app.zig \
   --dep wasmkeep_c -Mwasmkeep="$SDK/zig/wasmkeep.zig" \

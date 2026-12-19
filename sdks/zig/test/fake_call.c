@@ -27,6 +27,16 @@ void wk_call_response_free(wk_call_response *r) {
   memset(r, 0, sizeof *r);
 }
 
+/* The fake's answers carry no header. */
+size_t wk_call_response_header_count(const wk_call_response *r) {
+  (void)r;
+  return 0;
+}
+bool wk_call_response_header(const wk_call_response *r, size_t i, wk_bytes *name, wk_bytes *value) {
+  (void)r, (void)i, (void)name, (void)value;
+  return false;
+}
+
 /* The queue's delivery handler (wasmkeep_kv.c) links against these; the
  * tests here do not use it. */
 const char *wk_request_header(wk_request *req, const char *name) {

@@ -1,0 +1,3 @@
+gen/
+sharded_kv.wasm
+.zig-cache/

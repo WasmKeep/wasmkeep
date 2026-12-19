@@ -28,10 +28,24 @@ impl ServiceInner {
     /// Counts an event this node cannot run now, by cause, and logs why
     /// at WARN with the actor: the first of each cause in a minute, then
     /// one line with how many more (#663). `kind`: `request` or `call`.
+    /// An event that started and ended without an answer (#814) is
+    /// counted and limited the same way, with a line of its own.
     pub(super) fn not_now(&self, address: &ActorAddress, refused: &NotNow, kind: &'static str) {
         crate::metrics::unavailable(refused.cause);
         let cause = refused.cause.label();
-        if self.not_now_warns.allow(&self.app_labels, cause) {
+        if !self.not_now_warns.allow(&self.app_labels, cause) {
+            return;
+        }
+        if refused.cause.unanswered() {
+            crate::traces::warn!(
+                app = %crate::logging::named(&self.app_name),
+                actor = %crate::logging::actor(address),
+                kind = %kind,
+                cause = %cause,
+                why = %crate::logging::text(&refused.why),
+                "the actor's event ended without an answer; it may have partly run"
+            );
+        } else {
             crate::traces::warn!(
                 app = %crate::logging::named(&self.app_name),
                 actor = %crate::logging::actor(address),

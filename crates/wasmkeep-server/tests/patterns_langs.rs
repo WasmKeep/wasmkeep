@@ -1,6 +1,7 @@
 //! The pattern callers of the other languages against the Rust node
 //! classes (ADR 0047, ADR 0049): a front in Go (`tests/guests/go-patterns`,
-//! TinyGo and standard Go) writes to a sharded map while the map is split
+//! TinyGo and standard Go), C (`examples/c-sharded-kv`) and Zig
+//! (`examples/zig-sharded-kv`) writes to a sharded map while the map is split
 //! and merged under its writes, then reads every key back and checks the
 //! map; it also adds to an aggregation tree while the tree grows. The node
 //! classes are those of `examples/sharded-kv` (`kv`, `directory`) and the
@@ -336,6 +337,32 @@ async fn go_standard() {
     let (addr, stop) = start(data.path(), &app).await;
     map_under_split("componentize-go", addr).await;
     tree_under_growth("componentize-go", addr).await;
+    let _ = stop.send(());
+}
+
+/// C (`examples/c-sharded-kv/build.sh`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn c() {
+    let Some(app) = prebuilt("examples/c-sharded-kv", "sharded_kv.wasm") else {
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let (addr, stop) = start(data.path(), &app).await;
+    map_under_split("c", addr).await;
+    tree_under_growth("c", addr).await;
+    let _ = stop.send(());
+}
+
+/// Zig (`examples/zig-sharded-kv/build.sh`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zig() {
+    let Some(app) = prebuilt("examples/zig-sharded-kv", "sharded_kv.wasm") else {
+        return;
+    };
+    let data = tempfile::tempdir().unwrap();
+    let (addr, stop) = start(data.path(), &app).await;
+    map_under_split("zig", addr).await;
+    tree_under_growth("zig", addr).await;
     let _ = stop.send(());
 }
 
