@@ -305,6 +305,8 @@ async fn each_answer_to_a_placed_hop_is_handled_as_the_table_says() {
     );
     assert_eq!(header_of(hop, "x-wasmkeep-forwarded"), Some("1"), "{hop}");
     // Backed off for a heartbeat horizon: the next wake stays, unsent.
+    // A runner that reaches the next wake only once the horizon passed.
+    tokio::time::sleep(Duration::from_millis(600)).await;
     let r = wake(&a, "kept-0").await;
     assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
     assert_eq!(fake.hops().len(), 1);
