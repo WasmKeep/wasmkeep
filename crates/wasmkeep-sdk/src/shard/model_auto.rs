@@ -444,6 +444,8 @@ fn a_policy_on_without_an_alarm_is_woken_by_any_keeper_event() {
 ///
 /// - No reading starts a change while `check` (the whole inventory)
 ///   reports the map unclean.
+/// - A change a reading starts runs: the source's `begin` is granted for
+///   that decision (its mark recorded) before the policy is turned off.
 /// - A map clean at the restore keeps one server per point after every
 ///   event; with the policy then off and every change run out, it settles:
 ///   each key served by the shard the map names, no row outside a range.
@@ -573,6 +575,31 @@ fn restore_case(last: &Frame, c: &Clients, who: &str, back: &Frame, case: &str) 
             started = true;
             break;
         }
+    }
+    if started {
+        // The change runs: the source's `begin` is granted, for this
+        // decision (its mark recorded), before the policy is turned off.
+        let marks = w.auto_marks().len();
+        let mut n = 0;
+        while w.auto_marks().len() == marks && n < 400 {
+            let Some((at, name)) = w.next_alarm() else {
+                break;
+            };
+            w.now.set(w.now.get().max(at));
+            w.fire(&name);
+            if clean {
+                one_server(&w, c, case);
+            }
+            n += 1;
+        }
+        assert_eq!(
+            w.auto_marks().len(),
+            marks + 1,
+            "{case}: the started change was never granted: {:?}, keeper busy {}",
+            w.auto(),
+            w.keeper_busy()
+        );
+        what = "started, granted".into();
     }
     if what == "no change" && !clean {
         // Neither stopped nor started over an unclean map: the keeper holds a
@@ -953,6 +980,68 @@ fn three_refused_starts_stop_the_policy() {
     }
     let st = r.w.auto();
     assert_eq!(stopped(&st), Some("refused"), "{st:?}");
+    assert!(!r.w.any_change_row());
+    assert!(r.w.auto_marks().is_empty());
+}
+
+/// A split's source without the `middle` route (an SDK before 0.17: 404)
+/// or whose store names no middle (501) counts as refused: three readings
+/// and the policy stops, `refused`, having started nothing.
+#[test]
+fn a_source_without_a_middle_stops_the_policy_refused() {
+    let r = grown(45);
+    r.w.faults(true);
+    let n = std::rc::Rc::new(Cell::new(0u32));
+    r.w.f.borrow_mut().script = Some(Box::new({
+        let n = n.clone();
+        move |_, _, op, _| {
+            if op == "middle" {
+                n.set(n.get() + 1);
+                if n.get() % 2 == 1 {
+                    Fate::Answer(404, "not a shard path")
+                } else {
+                    Fate::Answer(501, "the store names no middle")
+                }
+            } else {
+                Fate::Deliver
+            }
+        }
+    }));
+    for k in 0..3 {
+        r.w.now.set(r.w.now.get() + 100);
+        r.w.read_now();
+        let st = r.w.auto();
+        if k < 2 {
+            assert!(st.found.starts_with("refused: middle: "), "{st:?}");
+            assert_eq!(stopped(&st), None);
+        }
+    }
+    r.w.f.borrow_mut().script = None;
+    let st = r.w.auto();
+    assert_eq!(stopped(&st), Some("refused"), "{st:?}");
+    assert_eq!(n.get(), 3);
+    assert!(!r.w.any_change_row());
+    assert!(r.w.auto_marks().is_empty());
+}
+
+/// A shard whose `inspect` reports no size (a store that does not count)
+/// stops the policy, `no size`, before it decides.
+#[test]
+fn a_shard_with_no_size_stops_the_policy() {
+    let r = grown(46);
+    r.w.faults(true);
+    r.w.f.borrow_mut().script = Some(Box::new(|_, _, op, _| {
+        if op == "inspect" {
+            Fate::NoSizes
+        } else {
+            Fate::Deliver
+        }
+    }));
+    r.w.now.set(r.w.now.get() + 100);
+    r.w.read_now();
+    r.w.f.borrow_mut().script = None;
+    let st = r.w.auto();
+    assert_eq!(stopped(&st), Some("no size"), "{st:?}");
     assert!(!r.w.any_change_row());
     assert!(r.w.auto_marks().is_empty());
 }

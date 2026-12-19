@@ -64,6 +64,11 @@ enum Fate {
     BumpThenDeliver,
     /// Every late call runs first, then this one.
     LateFirst,
+    /// Never reaches the callee; the caller gets this answer.
+    Answer(u16, &'static str),
+    /// Runs at the callee; its `inspect` answer comes back with no sizes
+    /// (a store that does not count).
+    NoSizes,
     /// Runs now, and again later: an exact duplicate.
     Duplicate,
 }
@@ -553,6 +558,16 @@ impl Env for Ctx<'_> {
             Fate::LostAfter => {
                 let _ = self.w.deliver(&self.me, to, op, &body);
                 Err("timed out".into())
+            }
+            Fate::Answer(status, text) => Ok((status, text.as_bytes().to_vec())),
+            Fate::NoSizes => {
+                let (status, answer) = self.w.deliver(&self.me, to, op, &body)?;
+                let mut view =
+                    super::restore::ShardView::decode(&answer).map_err(|e| format!("{e:?}"))?;
+                for r in &mut view.ranges {
+                    r.bytes = None;
+                }
+                Ok((status, view.encode()))
             }
             Fate::Deliver | Fate::Random => self.w.deliver(&self.me, to, op, &body),
         }
