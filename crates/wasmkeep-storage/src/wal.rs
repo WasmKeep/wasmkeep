@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 use crate::ltx::{DbChecksum, lock_pgno, page_checksum};
 
 mod batched;
+#[cfg(test)]
+mod snapshot_tests;
 pub use batched::{
     BoundaryChanges, BoundaryPlan, DEFAULT_SEGMENT_BYTES, WalBoundary, estimated_segment_bytes,
 };
@@ -409,7 +411,66 @@ impl WalCapture {
     /// Every page of the main file, which must be up to date (just
     /// checkpointed with nothing uncaptured). Fails if its checksum differs
     /// from the one the capture tracked: the capture missed something.
+    ///
+    /// The file is read once, page by page, and each page is checked
+    /// before it is kept: what is shipped is what was verified, and memory
+    /// holds the pages once, never a second copy of the whole file.
     pub fn snapshot(&self) -> Result<Changes, CaptureError> {
+        let io = |source| CaptureError::Io {
+            path: self.db_path.clone(),
+            source,
+        };
+        let file = File::open(&self.db_path).map_err(io)?;
+        let len = file.metadata().map_err(io)?.len();
+        let size = self.page_size as usize;
+        if size == 0 || len % size as u64 != 0 {
+            return Err(CaptureError::Torn {
+                len,
+                page_size: self.page_size,
+            });
+        }
+        if len / size as u64 != self.page_sums.len() as u64 {
+            return Err(CaptureError::Lost(
+                "the database differs from what was captured",
+            ));
+        }
+        let mut reader = std::io::BufReader::with_capacity(size * 16, file);
+        let lock = lock_pgno(self.page_size);
+        let mut sum = DbChecksum::default();
+        let mut pages = BTreeMap::new();
+        for (i, &captured) in self.page_sums.iter().enumerate() {
+            let mut page = vec![0u8; size];
+            reader.read_exact(&mut page).map_err(io)?;
+            let pgno = u32::try_from(i + 1).unwrap_or(u32::MAX);
+            if pgno == lock {
+                continue;
+            }
+            let found = page_checksum(pgno, &page);
+            if found != captured {
+                return Err(CaptureError::Lost("a page differs from what was captured"));
+            }
+            sum = DbChecksum::from_value(sum.value() ^ found);
+            pages.insert(pgno, page);
+        }
+        if sum != self.db {
+            return Err(CaptureError::Lost(
+                "the database differs from what was captured",
+            ));
+        }
+        Ok(Changes {
+            commit: self.pages(),
+            page_size: self.page_size,
+            pages,
+            pre_apply: DbChecksum::default(),
+            post_apply: self.db,
+        })
+    }
+
+    /// The snapshot as it was before it read the file once: one read to
+    /// verify, a second to copy. Kept as the oracle the single read is
+    /// tested against.
+    #[cfg(test)]
+    fn snapshot_two_reads(&self) -> Result<Changes, CaptureError> {
         let fresh = Self::start(&self.db_path, self.page_size)?;
         if fresh.db != self.db || fresh.page_sums.len() != self.page_sums.len() {
             return Err(CaptureError::Lost(
