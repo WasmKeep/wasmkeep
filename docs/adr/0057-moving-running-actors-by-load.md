@@ -814,4 +814,11 @@ difference, it is said here.
   nothing moves. Not yet as cluster tests: the long event, the deleted
   actor's take, the take's record over time, sockets closed with
   `1012`, the pool share, an operator's move within the rest time; the
-  rule's unit tests cover their decisions.
+  rule's unit tests cover their decisions. They are tracked in
+  [issue #799](https://github.com/WasmKeep/wasmkeep/issues/799), and are
+  needed before the setting can be on by default.
+- **Off is inert.** With the setting off the pass returns before the
+  rule: no count, no `above=` key, no metrics, and take records pruned at
+  the stay as before. On, the actors are read only once the node has
+  been above for the time, as of the previous pass, so the first move
+  starts one pass after the 300 s are reached.

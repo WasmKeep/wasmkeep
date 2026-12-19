@@ -495,9 +495,14 @@ pub(super) fn tick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: 
         pass.backoff
             .retain(|_, b| b.until + BACKOFF_MAX > tokio::time::Instant::now());
     }
-    // A take older than the stay and the rest time no longer counts: each
-    // rule checks its own (ADR 0057, section 3).
-    let keep = settings.stay.max(cluster.load_move_settings().rest);
+    // A take older than the stay no longer counts; with moves by load on,
+    // one older than the stay and the rest time: each rule checks its own
+    // (ADR 0057, section 3). Off, nothing changes.
+    let keep = if cluster.load_moves_on() {
+        settings.stay.max(cluster.load_move_settings().rest)
+    } else {
+        settings.stay
+    };
     lock(&inner.rebalance.taken).retain(|_, at| at.elapsed() < keep);
     kick(inner, cluster, awaiting);
 }
@@ -526,7 +531,20 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
         .map(|h| crate::cluster::encode_address(&h.address))
         .collect();
     // Read before the pass's lock, as the spread actors are.
-    let ordinary = if cluster.load_moves_on() {
+    // Only once this node has been above long enough, as of the last
+    // pass: the pass that crosses the time starts its first move one pass
+    // later.
+    let past = cluster.load_moves_on() && {
+        let now = inner.rebalance.epoch.elapsed();
+        let above_for = cluster.load_move_settings().above_for;
+        inner
+            .rebalance
+            .pass()
+            .trigger
+            .above_for(now)
+            .is_some_and(|a| a >= above_for)
+    };
+    let ordinary = if past {
         held_ordinary(inner, cluster)
     } else {
         Vec::new()
@@ -666,7 +684,9 @@ fn by_load_pass(
     homing: bool,
     held: Vec<Ordinary>,
 ) {
-    if !cluster.rebalance_on() {
+    // Off is inert: no count, no key, no metrics.
+    if !cluster.load_moves_on() {
+        inner.rebalance.above.store(u64::MAX, Ordering::Relaxed);
         return;
     }
     let settings = cluster.load_move_settings();
@@ -755,9 +775,6 @@ fn by_load_pass(
         verdict.above_for.map_or(u64::MAX, |a| a.as_secs()),
         Ordering::Relaxed,
     );
-    if !local.on {
-        return;
-    }
     crate::metrics::load_moves_state(
         &inner.app_labels,
         verdict.paused,
@@ -938,6 +955,8 @@ async fn move_by_load(
     target: &str,
 ) -> (MoveEnd, u64) {
     if !cluster.holds_here(address) {
+        // Counted, as every start ends with an outcome.
+        crate::metrics::load_move(&inner.app_labels, outcome(MoveEnd::Busy), 0);
         return (MoveEnd::Busy, 0);
     }
     // `rebalance/` keeps the attempt wanted without an operator's request.
