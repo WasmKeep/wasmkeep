@@ -2157,15 +2157,24 @@ impl Held {
     }
 }
 
-/// The port [`closed_port`] holds refuses connects, cannot be taken by
-/// another binder (with or without `SO_REUSEADDR`) while held, and
-/// becomes a listener that accepts on the same port.
+/// The port [`closed_port`] holds refuses connects at once (a connect
+/// left unanswered would wait out every caller's deadline instead), cannot
+/// be taken by another binder while held (on Linux, not even by one that
+/// sets `SO_REUSEADDR`), and becomes a listener that accepts on the same
+/// port.
 #[tokio::test]
 async fn a_held_port_refuses_connects_and_nobody_else_can_take_it() {
     let held = closed_port();
     let at = dead(held.port());
-    assert!(tokio::net::TcpStream::connect(at).await.is_err());
+    let refused = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(at))
+        .await
+        .expect("a connect to the held port is neither refused nor taken within 2 s");
+    assert_eq!(
+        refused.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
     assert!(std::net::TcpListener::bind(at).is_err());
+    #[cfg(target_os = "linux")]
     assert!(TcpListener::bind(at).await.is_err());
     let listener = held.listen();
     assert_eq!(listener.local_addr().unwrap(), at);
