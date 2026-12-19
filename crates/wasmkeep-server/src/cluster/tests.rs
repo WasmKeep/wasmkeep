@@ -6551,6 +6551,8 @@ struct SlowNodeReads {
     others_delay_ms: std::sync::atomic::AtomicU64,
     /// Reads of `nodes/` objects, counted.
     node_gets: std::sync::atomic::AtomicU64,
+    /// Reads of each `nodes/` object, counted by key.
+    gets_by_key: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     /// Reads of peers' `nodes/` objects (not `nodes/a`) in flight now, and
     /// the most at once.
     node_gets_in_flight: std::sync::atomic::AtomicU64,
@@ -6604,6 +6606,12 @@ impl ObjectStore for SlowNodeReads {
         if key.starts_with("nodes/") {
             use std::sync::atomic::Ordering::SeqCst;
             self.node_gets.fetch_add(1, SeqCst);
+            *self
+                .gets_by_key
+                .lock()
+                .unwrap()
+                .entry(key.to_owned())
+                .or_default() += 1;
             // Peers' objects only: the node's own start check reads its own.
             let peer = key != "nodes/a";
             if peer {
@@ -7671,6 +7679,343 @@ async fn a_fence_another_app_read_reaches_this_apps_failover_wait() {
         "{:?}",
         blog.failover.verdict("b")
     );
+}
+
+/// The runtimes of one process read each node's heartbeat once a round
+/// between them, not once each (ADR 0020, amendment of 2026-12-18): one
+/// task of the process reads, and every runtime applies each read as it
+/// lands, so each keeps its own view at the age it had when it read
+/// alone. The runtime whose cluster made the process's transport stopping
+/// does not stop those reads: the other's trust keeps being renewed.
+#[tokio::test]
+async fn the_runtimes_of_a_process_share_one_read_of_each_heartbeat() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let store = Arc::new(SlowNodeReads::default());
+    let process = super::process::NodeProcess::new();
+    let runtime = |id: &str, app: &str| {
+        let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        config.heartbeat = Duration::from_millis(100);
+        config.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+        config.process = Some(Arc::clone(&process));
+        Cluster::new(&config, &StateRoot::new("", "t", app)).unwrap()
+    };
+    // Two peers of another process, renewing every 100 ms.
+    let writer = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move {
+            loop {
+                for (id, instance) in [("c", "f00d"), ("d", "d00d")] {
+                    let body = node_lease_body(id, "live", instance, now_ms());
+                    store
+                        .inner
+                        .put(
+                            &StorePath::from(format!("nodes/{id}")),
+                            body.into_bytes().into(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
+    let shop = runtime("shop-1", "shop");
+    let blog = runtime("blog-1", "blog");
+    for c in [&shop, &blog] {
+        let mut identity = c.identity.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            identity.wait_for(|s| *s == super::identity::Identity::Unique),
+        )
+        .await
+        .expect("a runtime never started")
+        .unwrap();
+    }
+    let trusts = |c: &Cluster, id: &str| c.trust_ends.lock().unwrap().get(id).map(|t| t.0);
+    let settled = std::time::Instant::now();
+    while [&shop, &blog]
+        .iter()
+        .any(|c| trusts(c, "c").is_none() || trusts(c, "d").is_none())
+    {
+        assert!(settled.elapsed() < Duration::from_secs(5), "no view");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Four nodes (shop-1, blog-1, c, d) for 20 rounds: 80 reads shared,
+    // 160 read apart, and each runtime's listing (every ten rounds) reads
+    // every body as well.
+    let before = store.node_gets.load(SeqCst);
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    let gets = store.node_gets.load(SeqCst) - before;
+    eprintln!("{gets} reads of nodes/ in 20 rounds of two runtimes of one process");
+    assert!(
+        gets <= 120,
+        "{gets} reads of nodes/ in 20 rounds of two runtimes of one process"
+    );
+    // The runtime that made the transport stops: the other's trust in c
+    // is still renewed each round.
+    shop.leave_process();
+    drop(shop);
+    let stopped = now_ms();
+    let renewed = std::time::Instant::now();
+    while trusts(&blog, "c").is_none_or(|w| w <= stopped + 200) {
+        assert!(
+            renewed.elapsed() < Duration::from_millis(2_000),
+            "blog's view stopped with shop"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    writer.abort();
+}
+
+/// The early reads are planned again each time the process's round
+/// lands, as they were after a runtime's own round (ADR 0020, amendments
+/// of 2026-11-20 and 2026-12-18): a peer whose trust ends between two
+/// rounds is read a lead before it ends, not at the runtime's next
+/// period. With 1 s periods, c's trust (3.1 s) is made to end half a
+/// period after the next round, and c writes again just after that round:
+/// only an early read planned from that round's landing renews it in time.
+#[tokio::test]
+async fn a_trust_ending_between_two_rounds_is_read_early_in_time() {
+    let store = Arc::new(SlowNodeReads::default());
+    let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+    let mut config = ClusterConfig::new("a", "http://a", shared);
+    config.heartbeat = Duration::from_secs(1);
+    // A 5 s lease: c, unchanged for 2.9 s, is not fenced meanwhile.
+    config.lease = LeaseConfig::new(5_000, 200, 200, 100).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let mut identity = a.identity.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        identity.wait_for(|s| *s == super::identity::Identity::Unique),
+    )
+    .await
+    .expect("a never started")
+    .unwrap();
+    // Just after a round of the process was issued: the next one is about
+    // a period away.
+    let joined = std::time::Instant::now();
+    let issued = loop {
+        assert!(joined.elapsed() < Duration::from_secs(5), "no round");
+        if let Some(next) = a.transport.next_round()
+            && next > tokio::time::Instant::now() + Duration::from_millis(900)
+        {
+            break next;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+    let round_ms =
+        now_ms() + u64::try_from((issued - tokio::time::Instant::now()).as_millis()).unwrap();
+    let put_c = |at: u64| {
+        let store = Arc::clone(&store);
+        async move {
+            let body = node_lease_body("c", "live", "f00d", at);
+            store
+                .inner
+                .put(&StorePath::from("nodes/c"), body.into_bytes().into())
+                .await
+                .unwrap();
+        }
+    };
+    let trusted = |a: &Cluster| a.trust_ends.lock().unwrap().get("c").copied();
+    // c's trust ends 500 ms after the next round.
+    let first = round_ms + 500 - 3_100;
+    put_c(first).await;
+    a.want_listing();
+    let seen = std::time::Instant::now();
+    while trusted(&a).is_none() {
+        assert!(seen.elapsed() < Duration::from_millis(500), "c not seen");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(trusted(&a), Some((first, first + 3_100)));
+    // c writes again 300 ms after the next round.
+    let second = round_ms + 300;
+    tokio::time::sleep(Duration::from_millis(second.saturating_sub(now_ms()))).await;
+    put_c(second).await;
+    // Renewed by the end of the first trust, give or take a loaded runner
+    // (the next round is 1 s after the last).
+    tokio::time::sleep(Duration::from_millis(
+        (first + 3_100 + 300).saturating_sub(now_ms()),
+    ))
+    .await;
+    assert_eq!(
+        trusted(&a).map(|t| t.0),
+        Some(second),
+        "c's trust was not renewed before it ended"
+    );
+}
+
+/// A single runtime of its own, its process's rounds joined: started,
+/// past its first round.
+async fn joined_runtime(store: &Arc<SlowNodeReads>, every: Duration, ttl_ms: u64) -> Arc<Cluster> {
+    let shared: Arc<dyn ObjectStore> = Arc::clone(store) as Arc<dyn ObjectStore>;
+    let mut config = ClusterConfig::new("a", "http://a", shared);
+    config.heartbeat = every;
+    config.lease = LeaseConfig::new(ttl_ms, 200, 200, 100).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let mut identity = a.identity.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(40),
+        identity.wait_for(|s| *s == super::identity::Identity::Unique),
+    )
+    .await
+    .expect("a never started")
+    .unwrap();
+    let joined = std::time::Instant::now();
+    while a.transport.rounds.runtimes(|_| true).is_empty() {
+        assert!(joined.elapsed() < Duration::from_secs(10), "a never joined");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    a
+}
+
+/// The process's rounds ending (a panic in them) leaves each runtime to
+/// read the nodes itself, every period of its own, as it did alone: its
+/// view, failovers and twin check are no later than before (ADR 0020,
+/// amendment of 2026-12-18; ADR 0038, section 3). With the listings held
+/// up, d (written once) is still read about once a period.
+#[tokio::test]
+async fn a_process_whose_rounds_ended_still_reads_each_node_every_period() {
+    let store = Arc::new(SlowNodeReads::default());
+    let body = node_lease_body("d", "live", "d00d", now_ms());
+    store
+        .inner
+        .put(&StorePath::from("nodes/d"), body.into_bytes().into())
+        .await
+        .unwrap();
+    let a = joined_runtime(&store, Duration::from_millis(200), 5_000).await;
+    // No listing lands from now on.
+    store
+        .list_nodes_delay_ms
+        .store(60_000, std::sync::atomic::Ordering::SeqCst);
+    a.transport.end_rounds();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let gets_of_d = || {
+        store
+            .gets_by_key
+            .lock()
+            .unwrap()
+            .get("nodes/d")
+            .copied()
+            .unwrap_or(0)
+    };
+    let before = gets_of_d();
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let gets = gets_of_d() - before;
+    assert!(
+        gets >= 3,
+        "d read {gets} times in five periods once the process's rounds ended"
+    );
+}
+
+/// Each round of the process is timed in `wasmkeep_listing_seconds`, as
+/// each runtime's round was (docs/monitoring.md): once a period.
+#[tokio::test]
+async fn each_round_of_the_process_is_timed() {
+    let store = Arc::new(SlowNodeReads::default());
+    let _a = joined_runtime(&store, Duration::from_millis(100), 5_000).await;
+    let before = crate::metrics::METRICS.listing_seconds.count();
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let rounds = crate::metrics::METRICS.listing_seconds.count() - before;
+    assert!(rounds >= 5, "{rounds} rounds timed in ten periods");
+}
+
+/// A runtime with a shorter period that joins between two rounds is read
+/// at its own period from then on, not after the longer period the
+/// rounds were waiting out.
+#[tokio::test]
+async fn a_shorter_period_joining_between_two_rounds_is_read_at_once() {
+    let store = Arc::new(SlowNodeReads::default());
+    let a = joined_runtime(&store, Duration::from_secs(2), 6_000).await;
+    let mut landed = a.transport.rounds_landed();
+    landed.borrow_and_update();
+    tokio::time::timeout(Duration::from_secs(5), landed.changed())
+        .await
+        .expect("no round landed")
+        .unwrap();
+    // Just after a round: the next is 2 s away. A runtime of 200 ms joins.
+    let token = a.transport.rounds.join("x", 200, Arc::downgrade(&a));
+    a.transport.round_joined.notify_one();
+    let next = tokio::time::timeout(Duration::from_millis(800), landed.changed()).await;
+    a.transport.rounds.leave(token);
+    assert!(
+        next.is_ok(),
+        "the runtime of 200 ms waited out the rounds' 2 s period"
+    );
+}
+
+/// `wasmkeep_heartbeat_age_milliseconds` counts the peers' heartbeats
+/// just read, once for the process, leaving out every node id the
+/// process runs (whichever runtime issued the read).
+#[test]
+fn the_heartbeat_age_leaves_out_every_node_id_of_the_process() {
+    let body = |id: &str, at: u64| {
+        let text = format!(
+            "wasmkeep-node 3\nlive beef\n{at}\n{id}\nhttp://{id}\n0.0.0\nt/\n\n\nserving\n\ntake\n"
+        );
+        NodeInfo::decode(text.as_bytes()).unwrap()
+    };
+    let all = [
+        body("shop-1", 1_000),
+        body("blog-1", 1_100),
+        body("c", 1_200),
+        body("d", 1_300),
+    ];
+    let fresh = ["shop-1", "blog-1", "c"].map(str::to_owned);
+    let ages = super::view::heartbeat_ages(&all, &fresh, &["shop-1", "blog-1"], 2_000);
+    assert_eq!(ages, [800]);
+}
+
+/// A read one runtime of a process makes is applied to every runtime in
+/// the process's rounds as it lands, and a read issued before one already
+/// applied changes nothing for any of them (ADR 0020, amendment of
+/// 2026-12-18): no runtime judges a peer by a body older than the newest
+/// the process has, whichever runtime read it.
+#[tokio::test]
+async fn a_read_of_one_runtime_reaches_the_others_and_an_older_one_none() {
+    use super::process::{HeartbeatRead, Heartbeats};
+    use wasmkeep_cluster::failover::Verdict;
+    let store = Arc::new(SlowNodeReads::default());
+    let process = super::process::NodeProcess::new();
+    let runtime = |id: &str, app: &str| {
+        let shared: Arc<dyn ObjectStore> = Arc::clone(&store) as Arc<dyn ObjectStore>;
+        let mut config = ClusterConfig::new(id, format!("http://{id}"), shared);
+        config.heartbeat = Duration::from_millis(100);
+        // A 3 h ttl, so nothing runs in the background.
+        config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 100).unwrap();
+        config.process = Some(Arc::clone(&process));
+        Cluster::new(&config, &StateRoot::new("", "t", app)).unwrap()
+    };
+    let shop = runtime("shop-1", "shop");
+    let blog = runtime("blog-1", "blog");
+    // Both in the process's rounds, as their heartbeat loops join them.
+    for c in [&shop, &blog] {
+        c.transport.rounds.join(&c.node_id, 100, Arc::downgrade(c));
+    }
+    let read = |written_at: u64| {
+        let body = node_lease_body("c", "live", "f00d", written_at);
+        Heartbeats::Read(vec![(
+            "c".to_owned(),
+            HeartbeatRead::Found(Box::new(NodeInfo::decode(body.as_bytes()).unwrap())),
+        )])
+    };
+    let trusts = |c: &Cluster| c.trust_ends.lock().unwrap().get("c").map(|t| t.0);
+    let (older, newer) = (now_ms() - 50, now_ms());
+    let issued_first = std::time::Instant::now();
+    let issued_last = issued_first + Duration::from_millis(1);
+    // Shop's later read lands first: blog has it too, without reading.
+    shop.apply_heartbeats(read(newer), issued_last);
+    assert_eq!(trusts(&blog), Some(newer));
+    assert_eq!(blog.failover.verdict("c"), Verdict::Forward);
+    // A read issued before it lands late, by either runtime: neither
+    // moves back.
+    shop.apply_heartbeats(read(older), issued_first);
+    blog.apply_heartbeats(read(older), issued_first);
+    for c in [&shop, &blog] {
+        assert_eq!(trusts(c), Some(newer), "{}", c.node_id);
+        assert_eq!(c.failover.verdict("c"), Verdict::Forward);
+    }
 }
 
 /// Past the cap on reads in flight, hung reads do not queue behind one

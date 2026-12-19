@@ -16,7 +16,7 @@ use wasmkeep_cluster::lease::BucketError;
 use wasmkeep_cluster::membership::NodeInfo;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
 
-use super::{Clients, ClusterConfig, ClusterPlaintext};
+use super::{Clients, Cluster, ClusterConfig, ClusterPlaintext};
 use crate::cluster_tls::{ClusterConnector, ClusterTls};
 
 /// A node process: what its apps share. Made with [`NodeProcess::new`]
@@ -191,7 +191,17 @@ impl NodeProcess {
                             .with_report(report_lease_read),
                     ),
                     instances: Mutex::default(),
+                    rounds: wasmkeep_cluster::membership::SharedReads::new(),
+                    round_joined: Arc::new(tokio::sync::Notify::new()),
+                    round: Mutex::default(),
+                    landed: tokio::sync::watch::Sender::new(0),
+                    early_ended: tokio::sync::watch::Sender::new(0),
+                    round_task: Mutex::default(),
                 });
+                // The process's rounds of heartbeat reads: its own task,
+                // held by no runtime (ADR 0020, amendment of 2026-12-18).
+                let task = tokio::spawn(super::view::round_loop(Arc::downgrade(&t)));
+                *t.round_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.abort_handle());
                 *slot = Some(Arc::clone(&t));
                 t
             }
@@ -225,6 +235,17 @@ pub(crate) struct Joined {
 }
 
 impl Joined {
+    /// Whether this place is still the node id's in the process: false
+    /// once it left (a stopped runtime).
+    pub(crate) fn current(&self) -> bool {
+        self.process
+            .joined
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&self.node)
+            == Some(&self.place)
+    }
+
     /// The process.
     pub(crate) fn process(&self) -> &Arc<NodeProcess> {
         &self.process
@@ -294,6 +315,52 @@ pub(crate) struct Transport {
     /// after another ([`Transport::note_instance`]): a heartbeat of an
     /// earlier one is a stopped predecessor's, never a twin's.
     instances: Mutex<std::collections::HashMap<String, Vec<String>>>,
+    /// The runtimes the process's rounds of heartbeat reads apply to
+    /// (ADR 0020, amendment of 2026-12-18): one task of the process
+    /// ([`super::view::round_loop`]) reads each node once a round for all
+    /// of them, and every read of the process is applied to each.
+    pub(super) rounds: wasmkeep_cluster::membership::SharedReads<std::sync::Weak<Cluster>>,
+    /// Wakes the rounds when a runtime joins.
+    pub(super) round_joined: Arc<tokio::sync::Notify>,
+    /// The rounds as they go ([`RoundState`]).
+    round: Mutex<RoundState>,
+    /// Counts the rounds landed: each runtime plans its early reads again
+    /// from the trust each one renewed.
+    landed: tokio::sync::watch::Sender<u64>,
+    /// Counts the early reads of the process that ended: a runtime that
+    /// waited for another's ([`wasmkeep_cluster::membership::EarlyReads`])
+    /// plans again.
+    early_ended: tokio::sync::watch::Sender<u64>,
+    /// The task of the rounds ([`super::view::round_loop`]), ended with
+    /// the transport.
+    round_task: Mutex<Option<tokio::task::AbortHandle>>,
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        // The rounds wait for a runtime to join while none is: they end
+        // here, not on their next wake.
+        if let Some(task) = self
+            .round_task
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+}
+
+/// The process's rounds of heartbeat reads as they go.
+#[derive(Debug, Default)]
+struct RoundState {
+    /// When the next round is issued.
+    next: Option<tokio::time::Instant>,
+    /// When the last round was issued, and when the last one landed.
+    issued_at: Option<tokio::time::Instant>,
+    landed_at: Option<tokio::time::Instant>,
+    /// Whether the last round's reads all answered.
+    failed: bool,
 }
 
 /// Counts what the process's newest lease reads report, and warns, at most
@@ -369,6 +436,79 @@ pub(super) enum Heartbeats {
 }
 
 impl Transport {
+    /// When the process's next round of heartbeat reads is issued, if it
+    /// is still to come.
+    pub(super) fn next_round(&self) -> Option<tokio::time::Instant> {
+        let next = self.round.lock().unwrap_or_else(|p| p.into_inner()).next;
+        next.filter(|n| *n > tokio::time::Instant::now())
+    }
+
+    /// A round issued now, the next one at `next`.
+    pub(super) fn round_issued(&self, next: tokio::time::Instant) {
+        let mut round = self.round.lock().unwrap_or_else(|p| p.into_inner());
+        round.next = Some(next);
+        round.issued_at = Some(tokio::time::Instant::now());
+    }
+
+    /// The next round moved to `next` (a runtime with a shorter period
+    /// joined).
+    pub(super) fn round_moved(&self, next: tokio::time::Instant) {
+        self.round.lock().unwrap_or_else(|p| p.into_inner()).next = Some(next);
+    }
+
+    /// The round landed; `ok` if every read answered.
+    pub(super) fn round_landed(&self, ok: bool) {
+        {
+            let mut round = self.round.lock().unwrap_or_else(|p| p.into_inner());
+            round.failed = !ok;
+            round.landed_at = Some(tokio::time::Instant::now());
+        }
+        self.landed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// How long since a round was last issued or landed (ms), if one ever
+    /// was ([`wasmkeep_cluster::membership::SharedReads::rounds_stalled`]).
+    pub(super) fn rounds_quiet_ms(&self) -> Option<u64> {
+        let round = self.round.lock().unwrap_or_else(|p| p.into_inner());
+        let last = round.issued_at.max(round.landed_at)?;
+        Some(u64::try_from(last.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
+
+    /// The early reads of `read` ended, those of `failed` without an
+    /// answer ([`wasmkeep_cluster::membership::SharedReads::early_reads_ended`]).
+    pub(super) fn early_reads_ended(&self, read: &[String], failed: &[String]) {
+        self.rounds.early_reads_ended(read, failed);
+        self.early_ended.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Changes each time early reads of the process end.
+    pub(super) fn early_reads_watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.early_ended.subscribe()
+    }
+
+    /// Changes each time a round lands ([`Self::round_landed`]).
+    pub(super) fn rounds_landed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.landed.subscribe()
+    }
+
+    /// Ends the process's rounds, as a panic in them would.
+    #[cfg(test)]
+    pub(super) fn end_rounds(&self) {
+        if let Some(task) = self
+            .round_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
+
+    /// Whether the last round's reads all answered (true before any).
+    pub(super) fn last_round_ok(&self) -> bool {
+        !self.round.lock().unwrap_or_else(|p| p.into_inner()).failed
+    }
+
     /// Notes that a runtime of node `id` runs under `instance` in this
     /// process. Its runtimes run one at a time (a node id joins the process
     /// once), so every earlier instance noted for `id` has stopped.
