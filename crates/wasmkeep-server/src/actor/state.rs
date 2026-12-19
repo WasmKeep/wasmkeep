@@ -1906,7 +1906,7 @@ impl ActorState {
     }
 
     /// ADR 0054, section 3, amendment 16: a hold whose restore found the
-    /// actor deleted (a delete's own database at its head) is noted, so
+    /// actor deleted (at the reset or its fence) is noted, so
     /// that its release, if it wrote, clears the entries an earlier release
     /// left in the ended index; otherwise idle expiry would skip the actor,
     /// written again, until the removal pass judged it.
@@ -1920,7 +1920,17 @@ impl ActorState {
         let replaced = db
             .meta("replaced")
             .map_err(|e| format!("reading the delete mark: {e}"))?;
-        if wasmkeep_cluster::expiry::deleted_at_head(replaced.as_deref(), head) {
+        // Only a hint for clearing the index on a write. Removal itself
+        // must also prove the parent link and the complete history.
+        let Some(reset) = wasmkeep_cluster::expiry::delete_position(replaced.as_deref()) else {
+            return Ok(());
+        };
+        if reset == head
+            || (reset.txid.checked_add(1) == Some(head.txid)
+                && reset.generation < head.generation
+                // Only a hint: a read error means not noted.
+                && db.only_delete_fence(head.generation).unwrap_or(false))
+        {
             cluster.note_woke_ended(&cluster.owner_key(&self.address), generation);
         }
         Ok(())

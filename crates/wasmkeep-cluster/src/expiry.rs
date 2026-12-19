@@ -349,16 +349,20 @@ pub fn etag(raw: &str) -> &str {
 /// has nothing left to delete.
 #[must_use]
 pub fn deleted_at_head(replaced: Option<&str>, head: crate::replication::SegmentId) -> bool {
-    let Some(rest) = replaced.and_then(|r| r.strip_prefix("delete ")) else {
-        return false;
-    };
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    let [txid, ms, generation] = fields.as_slice() else {
-        return false;
-    };
-    ms.parse::<u64>().is_ok()
-        && txid.parse::<u64>().ok() == Some(head.txid)
-        && generation.parse::<u64>().ok() == Some(head.generation)
+    delete_position(replaced) == Some(head)
+}
+
+/// The reset named by a well-formed delete label, before any later writes.
+#[must_use]
+pub fn delete_position(replaced: Option<&str>) -> Option<crate::replication::SegmentId> {
+    let mut fields = replaced?.strip_prefix("delete ")?.split_whitespace();
+    let txid = fields.next()?.parse().ok()?;
+    fields.next()?.parse::<u64>().ok()?;
+    let generation = fields.next()?.parse().ok()?;
+    fields
+        .next()
+        .is_none()
+        .then_some(crate::replication::SegmentId { generation, txid })
 }
 
 #[cfg(test)]

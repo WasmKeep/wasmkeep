@@ -210,6 +210,13 @@ The text under a version's heading is its GitHub release text
   listing over 256 KiB. CI runs the Zig SDK's unit tests, the C sanitizer
   run stops on undefined behaviour, and the adapter inspection fails when
   `wasm-tools print` fails.
+- **A deleted actor can be removed after another holder fenced its
+  pending delete** (#661). The removal pass now recognizes a single
+  fence directly above the delete when the restored database still
+  holds only the delete and fence state. For older actors missing an
+  ended entry, `wasmkeep cluster records backfill` now includes this
+  history shape for the pass to check.
+
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither

@@ -255,7 +255,7 @@ impl ActorState {
             .await
             .map_err(|e| format!("reading the database: {e}"))?;
         let history = history_keys(cluster, &self.address).await?;
-        Ok(ended_shape(head, replaced.as_deref(), history))
+        judge_history(head, replaced.as_deref(), history, self.db.as_deref_mut())
     }
 
     /// Steps 3 to 7 of a removal under the hold this job has (ADR 0054,
@@ -358,6 +358,39 @@ pub(super) async fn history_keys(
         .await
         .map_err(|e| format!("listing the history: {e}"))?;
     Ok(listed.into_iter().map(|(key, _)| key).collect())
+}
+
+/// A fence can share its segment with guest writes. Prove both the
+/// history and the restored contents before accepting it (#661).
+fn judge_history(
+    head: SegmentId,
+    replaced: Option<&str>,
+    history: Vec<String>,
+    db: Option<&mut ActorDb>,
+) -> Result<Result<Vec<String>, &'static str>, String> {
+    if history.len() == 3 {
+        let listing = Listing::from_keys(history.iter().map(String::as_str));
+        if let Some((reset, child)) = removal::possible_fence(&listing, history.len()) {
+            // A label naming the child cannot prove a fenced reset.
+            // Do not send this ambiguous shape through erase_again.
+            if child == head
+                && deleted_at_head(replaced, reset)
+                && let Some(db) = db
+                && db
+                    .only_delete_fence(head.generation)
+                    .map_err(|e| e.to_string())?
+            {
+                return Ok(Ok(history));
+            }
+            // A label naming the head itself is a delete's own proof, as
+            // for every other history: a reset that landed without its
+            // snapshot is erased again (ended_shape), not kept for good.
+            if !deleted_at_head(replaced, head) {
+                return Ok(Err("written"));
+            }
+        }
+    }
+    Ok(ended_shape(head, replaced, history))
 }
 
 /// Whether a restored actor at `head`, whose database's `replaced` meta is
@@ -912,6 +945,132 @@ mod tests {
         assert!(young.skips("c", "z", 1, 40));
     }
     use wasmkeep_cluster::replication::{Segment, segment_key, snapshot_key};
+
+    const RESET: SegmentId = SegmentId {
+        generation: 4,
+        txid: 9,
+    };
+    const FENCE: SegmentId = SegmentId {
+        generation: 5,
+        txid: 10,
+    };
+    const DELETE: &str = "delete 9 1700000000000 4";
+
+    fn fenced_history() -> Vec<String> {
+        vec![
+            segment_key(&Segment {
+                id: RESET,
+                parent_generation: 3,
+            }),
+            snapshot_key(RESET),
+            segment_key(&Segment {
+                id: FENCE,
+                parent_generation: RESET.generation,
+            }),
+        ]
+    }
+
+    fn assert_kept(
+        head: SegmentId,
+        label: &str,
+        history: Vec<String>,
+        change: impl FnOnce(&mut ActorDb),
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Storage::new(
+            StorageConfig::new(tmp.path()),
+            wasmkeep_storage::StateDir {
+                dir: "actors".into(),
+                scratch: "scratch".into(),
+                tenant: "t".into(),
+            },
+        );
+        let mut db = storage.open("c", "a").unwrap();
+        db.set_meta("owner_fence", "5").unwrap();
+        db.set_meta("operator_delete", "1 id").unwrap();
+        assert_eq!(
+            judge_history(FENCE, Some(DELETE), fenced_history(), Some(&mut db)).unwrap(),
+            Ok(fenced_history())
+        );
+        change(&mut db);
+        assert_eq!(
+            judge_history(head, Some(label), history, Some(&mut db)).unwrap(),
+            Err("written")
+        );
+    }
+
+    #[test]
+    fn removal_keeps_batched_guest_write() {
+        assert_kept(FENCE, DELETE, fenced_history(), |db| {
+            db.exec("CREATE TABLE guest (n)", &[]).unwrap();
+        });
+    }
+
+    #[test]
+    fn removal_keeps_write_after_wake() {
+        // Same generation and fence row, but the restored head is ahead of the listing.
+        assert_kept(
+            SegmentId {
+                generation: 5,
+                txid: 11,
+            },
+            DELETE,
+            fenced_history(),
+            |_| {},
+        );
+    }
+
+    #[test]
+    fn removal_keeps_two_fences() {
+        let second = SegmentId {
+            generation: 6,
+            txid: 11,
+        };
+        let mut history = fenced_history();
+        history.push(segment_key(&Segment {
+            id: second,
+            parent_generation: FENCE.generation,
+        }));
+        assert_kept(second, DELETE, history, |db| {
+            db.set_meta("owner_fence", "6").unwrap()
+        });
+    }
+
+    /// A label naming the child (the head) is no fence: the history goes
+    /// to `ended_shape`, which erases again a reset whose snapshot was
+    /// lost to a crash, as it did before the fence rule.
+    #[test]
+    fn a_child_label_is_erased_again_not_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Storage::new(
+            StorageConfig::new(tmp.path()),
+            wasmkeep_storage::StateDir {
+                dir: "actors".into(),
+                scratch: "scratch".into(),
+                tenant: "t".into(),
+            },
+        );
+        let mut db = storage.open("c", "a").unwrap();
+        db.set_meta("owner_fence", "5").unwrap();
+        db.set_meta("operator_delete", "1 id").unwrap();
+        assert_eq!(
+            judge_history(
+                FENCE,
+                Some("delete 10 1700000000000 5"),
+                fenced_history(),
+                Some(&mut db)
+            )
+            .unwrap(),
+            Err("erase")
+        );
+    }
+
+    #[test]
+    fn removal_keeps_fenced_idle_expiry() {
+        assert_kept(FENCE, DELETE, fenced_history(), |db| {
+            db.delete_meta("operator_delete").unwrap()
+        });
+    }
 
     #[test]
     fn only_an_empty_database_by_construction_has_ended() {

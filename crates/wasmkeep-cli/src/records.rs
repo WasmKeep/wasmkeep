@@ -5,7 +5,7 @@
 //! nor the removal pass knows it. The command lists the app's `owners/`
 //! page by page and, for each record not written for the age, lists the
 //! first page of its actor's history: an empty one, or the two objects a
-//! delete or a compaction leaves (one segment and the snapshot at it), get
+//! delete or a compaction leaves, optionally followed by a possible fence, get
 //! an entry at the record's generation (one read of the record for it).
 //! It never removes anything: the nodes judge each entry under a hold, and
 //! a compacted live actor costs one acquisition and one restore, once,
@@ -271,7 +271,7 @@ enum Judged {
     Entry(String),
     /// Held, carrying a pointer, or a removal's mark: left alone.
     Held,
-    /// History beyond the two objects, unreadable, or gone: left alone.
+    /// History outside the candidate shapes, unreadable, or gone: left alone.
     Other,
 }
 
@@ -318,8 +318,8 @@ async fn judge(
 
 /// Whether a history's first page (`more`: it has another) is an ended
 /// actor's shape as a listing shows it: empty, or one segment and the
-/// snapshot at the same position (a delete's, or a compaction's: only a
-/// restore under a hold tells the two apart).
+/// snapshot at the same position, with at most one possible fence (only a
+/// restore under a hold decides).
 fn ended_shaped<'k>(more: bool, keys: impl Iterator<Item = &'k str>) -> bool {
     if more {
         return false;
@@ -333,6 +333,7 @@ fn ended_shaped<'k>(more: bool, keys: impl Iterator<Item = &'k str>) -> bool {
     ) {
         (0, [], []) => true,
         (2, [segment], [snapshot]) => segment.id == *snapshot,
+        (3, _, _) => removal::possible_fence(&listing, keys.len()).is_some(),
         _ => false,
     }
 }
@@ -410,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_empty_history_or_two_objects_at_one_position_are_ended_shaped() {
+    fn backfill_includes_a_possible_fence_directly_above_a_snapshot() {
         let at = SegmentId {
             generation: 3,
             txid: 5,
@@ -429,6 +430,21 @@ mod tests {
             false,
             [seg.as_str(), snap.as_str()].into_iter()
         ));
+        let child = |parent_generation| {
+            segment_key(&Segment {
+                id: SegmentId {
+                    generation: 5,
+                    txid: 6,
+                },
+                parent_generation,
+            })
+        };
+        for (parent, expected) in [(3, true), (4, false)] {
+            let fence = child(parent);
+            let keys = [fence.as_str(), snap.as_str(), seg.as_str()];
+            assert_eq!(ended_shaped(false, keys.into_iter()), expected);
+            assert!(!ended_shaped(true, keys.into_iter()));
+        }
         assert!(!ended_shaped(
             true,
             [seg.as_str(), snap.as_str()].into_iter()

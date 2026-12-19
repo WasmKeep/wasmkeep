@@ -4,7 +4,9 @@ This page is for an operator moving a cluster from 0.16.x. The previous
 page is [upgrading to 0.16.0](upgrading-to-0.16.md).
 
 A rolling upgrade from 0.16.1 to 0.17.0 is supported. The mixed-version
-check passed.
+check passed. During the roll, an older remover treats a delete followed
+by a fence as `written` and clears its ended entry. The actor is kept.
+Run `wasmkeep cluster records backfill` again after upgrading the last node.
 
 ## What 0.17.0 changes for an operator
 
