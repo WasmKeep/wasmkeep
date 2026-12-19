@@ -158,6 +158,17 @@ test("a script can write then answer an error", () => {
   );
 });
 
+test("only script and function commands make a server error uncertain", () => {
+  reset();
+  for (const name of ["eval", "EvalSha", "EVAL_RO", "EVALSHA_RO", "FCALL", "fcall_ro", "EVALX"]) {
+    next.error = { tag: "server", val: "ERR failed" };
+    assert.throws(
+      () => redis.command("cache", [enc(name), "body", "0"]),
+      (e: unknown) => e instanceof redis.RedisError && e.kind === "server" && e.unknownOutcome === (name !== "EVALX"),
+    );
+  }
+});
+
 test("command's errors: the server's, or the connection's", () => {
   reset();
   next.error = { tag: "server", val: "WRONGTYPE Operation against a key holding the wrong kind of value" };
@@ -170,7 +181,7 @@ test("command's errors: the server's, or the connection's", () => {
       e.detail.startsWith("WRONGTYPE") &&
       e.message === "server: WRONGTYPE Operation against a key holding the wrong kind of value" &&
       !e.safeToRetry &&
-      e.unknownOutcome,
+      !e.unknownOutcome,
   );
   next.error = { tag: "connect", val: { tag: "unavailable", val: "pool busy" } };
   assert.throws(

@@ -382,8 +382,9 @@ redis://:password@sentinel-1:26379,sentinel-2:26379,sentinel-3:26379/0
   sentinels are asked again. The URL's user needs `ROLE` (it is in
   `@admin`; the default user has it).
 - **After a failover.** A write sent to a server that became a replica
-  answers its `READONLY` error: the command did not run, and it is not
-  sent again (a script's own error can read the same after it wrote).
+  returns `READONLY`. A plain command did not run. A script or function
+  can return the same error after writing, so its outcome is unknown.
+  The host does not resend either kind of command.
   That connection is closed. An `atomic` block queued there answers
   `unavailable`: none of it ran. The sentinels are asked again after a
   call that met trouble (a connect that failed, a connection that broke,
@@ -436,7 +437,8 @@ holds: **every external write must be safe to run twice.**
 
 | Error | What it means | Run it again? |
 | --- | --- | --- |
-| `server` (`command` only) | The server answered an error; the command did not run | After fixing the cause |
+| `server` (plain `command`) | The command did not run | After fixing the cause |
+| `server` (`EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `FCALL`, `FCALL_RO`) | Unknown outcome. A script or function can write before returning an error | Only if keyed |
 | `not-allowed` | No such binding, another kind, the class is not listed, no URL, a refused command, a block the server refused, or a server outside the policy that a cluster or a sentinel named; nothing ran | No |
 | `unavailable` | Nothing of the call ran: `pool busy`, `breaker open`, `node busy`, `not held`, the connect failed, or the server refused a block for now (loading, busy, a cluster's slot migrating or down), or a cluster's slot kept moving | Yes, it cannot run twice |
 | `timeout` | The deadline passed after the call was sent: what it changes may have happened, and may still | Only if keyed |

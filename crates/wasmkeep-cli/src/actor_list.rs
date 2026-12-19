@@ -138,6 +138,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn names_in_a_bucket_prefix_with_a_percent_sign() {
+        let root = StateRoot::new("team%blue", "acme", "shop");
+        let key = Key::from(root.bucket_key(Family::History, "kv"));
+        let encoded = wasmkeep_storage::encode_segment("room/a%b");
+        let actor = Key::from(root.bucket_key(Family::History, &format!("kv/{encoded}")));
+        assert_eq!(
+            names_in(&format!("{key}/"), [format!("{actor}/")]).unwrap(),
+            ["room/a%b"]
+        );
+    }
+
+    #[test]
     fn names_come_from_the_folders_and_a_hashed_one_is_an_error() {
         let folder = "p/state/t/a/actors/kv/";
         let names = names_in(

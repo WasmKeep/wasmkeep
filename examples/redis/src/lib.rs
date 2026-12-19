@@ -66,6 +66,7 @@ fn with_retry<T>(mut call: impl FnMut() -> Result<T, Error>) -> Result<T, Error>
     for _ in 0..ATTEMPTS {
         match call() {
             Ok(v) => return Ok(v),
+            Err(e @ Error::Server(_)) => return Err(unknown.unwrap_or(e)),
             Err(e) if e.is_unknown_outcome() => {
                 unknown.get_or_insert(e);
             }
@@ -77,7 +78,9 @@ fn with_retry<T>(mut call: impl FnMut() -> Result<T, Error>) -> Result<T, Error>
 }
 
 fn failed(e: &Error) -> Answer {
-    if e.is_unknown_outcome() {
+    if matches!(e, Error::Server(_)) {
+        answer(500, format!("{e}\n"))
+    } else if e.is_unknown_outcome() {
         Answer {
             status: 503,
             text: format!("outcome unknown ({e}): resend with the same Idempotency-Key\n"),

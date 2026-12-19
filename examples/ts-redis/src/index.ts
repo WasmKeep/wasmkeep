@@ -41,6 +41,7 @@ function withRetry<T>(call: () => T): T {
       return call();
     } catch (e) {
       if (!(e instanceof redis.RedisError)) throw e;
+      if (e.kind === "server" && !e.unknownOutcome) throw unknown ?? e;
       if (e.unknownOutcome) unknown ??= e;
       else if (e.safeToRetry) last = e;
       else throw unknown ?? e;
@@ -51,6 +52,7 @@ function withRetry<T>(call: () => T): T {
 
 function failed(e: unknown): ActorResponse {
   if (!(e instanceof redis.RedisError)) throw e;
+  if (e.kind === "server" && !e.unknownOutcome) return { status: 500, body: `${e.message}\n` };
   if (e.unknownOutcome) {
     return {
       status: 503,

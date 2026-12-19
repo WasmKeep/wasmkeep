@@ -22,8 +22,8 @@
 //! Replies come back as a [`Value`] tree. **What an error means**
 //! ([`Error`]): [`Error::is_safe_to_retry`] when nothing of the call
 //! reached the server (`unavailable`); [`Error::is_unknown_outcome`] when
-//! what it changes may have happened (`server`, `timeout`, `unknown-outcome`,
-//! `too-large`: a Redis reply is read after its command ran). The host
+//! what it changes may have happened (`timeout`, `unknown-outcome`,
+//! `too-large`, and `server` only for scripts and functions). The host
 //! never sends a command twice: a retry is the caller's, and a write
 //! retried after an unknown outcome must be keyed (`SET key value NX`).
 //!
@@ -181,9 +181,10 @@ pub fn command_with<A: Args + ?Sized>(
     args: &A,
     options: &Options,
 ) -> Result<Value, Error> {
-    wit::command(binding, &args.args(), *options)
+    let args = args.args();
+    wit::command(binding, &args, *options)
         .map(|r| Value::from_nodes(&r.nodes))
-        .map_err(Error::lift)
+        .map_err(|e| Error::lift(e, args.first().map_or(&[], Vec::as_slice)))
 }
 
 /// Several commands in one round trip, in order, not atomic: another
@@ -259,8 +260,8 @@ impl Default for Options {
 /// Why a call failed (ADR 0032, section 10).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
-    /// The server answered an error to [`command`]: `WRONGTYPE ...`. A
-    /// script or function can write before returning an error.
+    /// The server answered an error to [`command`]: `WRONGTYPE ...`.
+    /// A plain command did not run.
     /// The text is the server's first word (when it is 1 to 16
     /// letters `A-Z`, else `ERR`) and the node's own text
     /// (`WRONGTYPE wrong kind of value for the command; the server's text
@@ -269,6 +270,9 @@ pub enum Error {
     /// error results, for [`Value::Error`] and for a block refused while
     /// queueing.
     Server(String),
+    /// A server error from a script or function. The text follows the
+    /// same rules as [`Error::Server`], but writes may have happened.
+    ScriptServer(String),
     /// The binding does not exist, is not a Redis binding, this class is
     /// not listed in its `classes`, it has no URL, or the command was
     /// refused before anything was sent (a blocking command, one that
@@ -294,8 +298,23 @@ pub enum Error {
 }
 
 impl Error {
-    fn lift(e: wit::Error) -> Self {
+    fn lift(e: wit::Error, command: &[u8]) -> Self {
+        const SCRIPTS: [&str; 6] = [
+            "EVAL",
+            "EVALSHA",
+            "EVAL_RO",
+            "EVALSHA_RO",
+            "FCALL",
+            "FCALL_RO",
+        ];
         match e {
+            wit::Error::Server(s)
+                if SCRIPTS
+                    .iter()
+                    .any(|name| command.eq_ignore_ascii_case(name.as_bytes())) =>
+            {
+                Self::ScriptServer(s)
+            }
             wit::Error::Server(s) => Self::Server(s),
             wit::Error::Connect(e) => Self::lift_connect(e),
         }
@@ -315,7 +334,7 @@ impl Error {
     /// `timeout`, `unknown-outcome` or `too-large`.
     pub fn kind(&self) -> &'static str {
         match self {
-            Self::Server(_) => "server",
+            Self::Server(_) | Self::ScriptServer(_) => "server",
             Self::NotAllowed(_) => "not-allowed",
             Self::Unavailable(_) => "unavailable",
             Self::Timeout => "timeout",
@@ -329,7 +348,7 @@ impl Error {
     pub fn is_unknown_outcome(&self) -> bool {
         matches!(
             self,
-            Self::Server(_) | Self::Timeout | Self::UnknownOutcome(_) | Self::TooLarge
+            Self::ScriptServer(_) | Self::Timeout | Self::UnknownOutcome(_) | Self::TooLarge
         )
     }
 
@@ -343,7 +362,7 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Server(s) => write!(f, "server: {s}"),
+            Self::Server(s) | Self::ScriptServer(s) => write!(f, "server: {s}"),
             Self::NotAllowed(s) => write!(f, "not allowed: {s}"),
             Self::Unavailable(s) => write!(f, "unavailable: {s}"),
             Self::Timeout => f.write_str("timeout: the call may have run"),
@@ -361,9 +380,29 @@ mod tests {
 
     #[test]
     fn a_script_can_write_then_answer_an_error() {
-        // INCR followed by redis.error_reply("ERR ...") reaches us as Server.
-        let e = Error::lift(wit::Error::Server("ERR script failed".into()));
-        assert!(e.is_unknown_outcome());
+        for name in [
+            "eval",
+            "EvalSha",
+            "EVAL_RO",
+            "EVALSHA_RO",
+            "FCALL",
+            "fcall_ro",
+        ] {
+            let e = Error::lift(
+                wit::Error::Server("ERR script failed".into()),
+                name.as_bytes(),
+            );
+            assert_eq!(e.kind(), "server");
+            assert!(e.is_unknown_outcome());
+            assert!(!e.is_safe_to_retry());
+        }
+    }
+
+    #[test]
+    fn a_plain_server_error_did_not_run() {
+        let e = Error::lift(wit::Error::Server("WRONGTYPE bad key".into()), b"GET");
+        assert_eq!(e, Error::Server("WRONGTYPE bad key".into()));
+        assert!(!e.is_unknown_outcome());
         assert!(!e.is_safe_to_retry());
     }
 
