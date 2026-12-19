@@ -9,6 +9,10 @@ The text under a version's heading is its GitHub release text
 
 ## Unreleased
 
+The heartbeat-reads change under "Changed" and a fix to the tutorial
+scripts' check-output reading merged after the commit 0.16.1 was cut
+from: they ship in the next release, not in 0.16.1.
+
 ### Added
 
 - **A map can reshard itself, by size** (ADR 0049, amendment of
@@ -31,6 +35,23 @@ The text under a version's heading is its GitHub release text
   `Admin::clear_aside` reopens a range a repair set aside on the shard the
   map names for it, or drops its rows once `check` shows another shard
   serving all of it, given the row count `check` reported.
+
+### Changed
+
+- **A process with several apps reads each node's heartbeat once a round,
+  not once per app** (ADR 0020, amendment of 2026-12-18; ADR 0038). One
+  task of the process reads every node for all its runtimes, and each
+  runtime applies every read as it lands and keeps its own verdicts. With
+  two apps on three processes, the reads of `nodes/*` drop from 4 to 2
+  GET/s per process (apps × nodes a round, not apps² × nodes). A runtime
+  that stops does not stop the reads for the others, and should the
+  process's reads stop (a fault in them), each runtime reads the nodes
+  itself after a period and a quarter, as before. No format or protocol
+  change; a process with one app reads as before, with one more round as
+  it starts. `wasmkeep_listing_seconds` now times each round of the
+  process, and `wasmkeep_heartbeat_age_milliseconds` is observed once per
+  read for the process, leaving out all of its node ids (each app's
+  runtime used to observe its siblings' heartbeats too).
 
 ### Fixed
 
@@ -255,20 +276,6 @@ The text under a version's heading is its GitHub release text
     `packages.lock.json` pins every NuGet package by content hash; CI
     restores in locked mode and installs exactly .NET SDK 10.0.405, whose
     runtime patch the lock file records.
-- **A process with several apps reads each node's heartbeat once a round,
-  not once per app** (ADR 0020, amendment of 2026-12-18; ADR 0038). One
-  task of the process reads every node for all its runtimes, and each
-  runtime applies every read as it lands and keeps its own verdicts. With
-  two apps on three processes, the reads of `nodes/*` drop from 4 to 2
-  GET/s per process (apps × nodes a round, not apps² × nodes). A runtime
-  that stops does not stop the reads for the others, and should the
-  process's reads stop (a fault in them), each runtime reads the nodes
-  itself after a period and a quarter, as before. No format or protocol
-  change; a process with one app reads as before, with one more round as
-  it starts. `wasmkeep_listing_seconds` now times each round of the
-  process, and `wasmkeep_heartbeat_age_milliseconds` is observed once per
-  read for the process, leaving out all of its node ids (each app's
-  runtime used to observe its siblings' heartbeats too).
 
 ### Fixed
 
