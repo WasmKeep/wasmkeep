@@ -31,7 +31,10 @@
 - Amended 2026-12-18 (after 0.16.1): no text of a SQL server's error
   reaches the guest, which gets its codes and the node's text; the
   server's text goes to the node's log (section 9); see "Amendment of
-  2026-12-18: a SQL error carries the node's text" at the end.
+  2026-12-18: a SQL error carries the node's text" at the end; and a
+  rollback-duration histogram, and a transaction's calls counted and
+  traced as plain calls are ("Amendment of 2026-12-18: transactions'
+  follow-ups").
 - Amended 2026-12-15 (0.16.0): a binding may narrow where its
   credentials go (`allow-connection`); see "Amendment of 2026-12-15:
   where a binding's credentials may go" at the end.
@@ -1528,3 +1531,29 @@ guest only by a change to that type.
 and error number to answer, and the rows, column names and command tags
 it returns are the guest's data. A Redis server's error (`server`) is
 still passed as sent.
+
+## Amendment of 2026-12-18: transactions' follow-ups
+
+Built after 0.16.1 (#631).
+
+- **A pool retired by a new URL or a deploy without the binding** still
+  lets a transaction it lent run to its end, as the amendment of
+  2026-12-15 says: at most `transaction-timeout-ms` (10 s) and the
+  `ROLLBACK`'s second. That stays, and is now pinned by a test and said
+  in the guide. Ending it at a rotation would turn every password
+  rotation into failed transactions, and the old URL's credentials stay
+  valid until the operator revokes them after the rotation (the guide's
+  order). A tombstone, which ends the app, still ends them at once.
+- **`wasmkeep_connect_rollback_seconds{binding}`**, a histogram: how long
+  each rollback the node ran took, from its `ROLLBACK` (or the close of a
+  connection it could not send one on) until the connection was given
+  back or closed. Its tail shows a server slow to roll back, at
+  `ROLLBACK_WAIT` (a second).
+- **A transaction's calls are counted and traced as plain calls are.**
+  `begin`, a statement and `commit` each count in
+  `wasmkeep_connect_calls_total` when they end and, dropped before they
+  answer (an event cut at its wall time), as `unknown_outcome`, which
+  they were not before; each runs in a `connect` span with the binding,
+  the kind and the outcome. A lent connection still shows as `in_use` in
+  `wasmkeep_connect_pool_connections`; `wasmkeep_connect_lent_connections`
+  is the count of those lent.

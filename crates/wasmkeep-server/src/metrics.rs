@@ -823,6 +823,9 @@ pub(crate) struct Metrics {
     pub(crate) connect_lent_connections: Family<std::sync::atomic::AtomicI64>,
     /// How long `begin` waited for a connection.
     pub(crate) connect_begin_wait_seconds: Family<Histogram>,
+    /// How long a rollback the node sent took, until its connection was
+    /// given back or closed.
+    pub(crate) connect_rollback_seconds: Family<Histogram>,
     /// Transactions rolled back, by binding and `reason`
     /// ([`CONNECT_ROLLBACK_REASONS`]).
     pub(crate) connect_rollbacks: Family<AtomicU64>,
@@ -1019,6 +1022,15 @@ pub(crate) fn connect_begin_wait(app: &str, binding: &str, waited: Duration) {
         .connect_begin_wait_seconds
         .get_in(app, &[("binding", binding)])
         .observe(waited);
+}
+
+/// A rollback of a transaction of `binding` took `took`, until its
+/// connection was given back or closed.
+pub(crate) fn connect_rollback_time(app: &str, binding: &str, took: Duration) {
+    METRICS
+        .connect_rollback_seconds
+        .get_in(app, &[("binding", binding)])
+        .observe(took);
 }
 
 /// A transaction of `binding` rolled back, for `reason`

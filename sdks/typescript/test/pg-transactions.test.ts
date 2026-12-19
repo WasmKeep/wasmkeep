@@ -82,3 +82,29 @@ test("errors are PgErrors: a lost commit is an unknown outcome, a too-large answ
     (e: unknown) => e instanceof pg.PgError && e.kind === "not-allowed" && !e.safeToRetry,
   );
 });
+
+// #631: on an engine without `Symbol.dispose`, host resources are let go
+// by `Symbol.for("dispose")`. Node has `Symbol.dispose` and cannot lose it
+// (it is not configurable), so the symbol is chosen as such an engine
+// chooses it, and given to the transaction.
+test("without Symbol.dispose, the fallback symbol lets go of the handle", () => {
+  const fallback = Symbol.for("dispose");
+  assert.equal(pgTransactions.disposeSymbol({}), fallback);
+  assert.equal(pgTransactions.disposeSymbol(), Symbol.dispose);
+  const seen: string[] = [];
+  // A host resource as the bindings make it there: no `Symbol.dispose`.
+  const resource = {
+    commit: () => seen.push("commit"),
+    [fallback]: () => seen.push("drop"),
+  };
+  const tx = new pgTransactions.Transaction(resource as never, fallback);
+  tx.commit();
+  assert.deepEqual(seen, ["commit", "drop"]);
+  tx.close();
+  assert.deepEqual(seen, ["commit", "drop"], "let go once");
+  // What such an engine's `using` calls lets go of an open one.
+  const open = new pgTransactions.Transaction(resource as never, fallback);
+  (open as unknown as Record<symbol, () => void>)[fallback]!();
+  assert.deepEqual(seen, ["commit", "drop", "drop"]);
+  assert.throws(() => open.exec("SELECT 1"), (e: unknown) => e instanceof pg.PgError && e.kind === "not-allowed");
+});

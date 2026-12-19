@@ -23,8 +23,19 @@ The text under a version's heading is its GitHub release text
   `0-9` and `A-Z` is given as `XX000` (PostgreSQL) or `HY000` (MySQL).
   Code that matched the message text matches `sqlstate` or `code` now.
 
+### Added
+
+- **`wasmkeep_connect_rollback_seconds{binding}`** (#631): how long each
+  rollback of a PostgreSQL transaction across calls took, until its
+  connection was given back or closed.
+
 ### Fixed
 
+- **A PostgreSQL transaction's call dropped before it answered is
+  counted** (#631): as `unknown_outcome` in
+  `wasmkeep_connect_calls_total`, as a plain call is when its event is cut
+  at its wall time. A transaction's `begin`, statements and `commit` also
+  get a `connect` trace span each, as plain calls do.
 - **A MySQL `KILL QUERY` names the whole session id** (#608). A session
   reads `CONNECTION_ID()` when it opens, in the round trip of its
   settings, instead of keeping the handshake's id, which carries only the

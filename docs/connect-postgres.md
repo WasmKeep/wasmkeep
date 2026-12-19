@@ -311,7 +311,11 @@ What the node holds to, whatever the code does:
   closed (the app is deleted, or the node stops), an open transaction is
   rolled back at once, not at its timeout: a statement running in it is
   cancelled and answers `unknown-outcome` (nothing of the transaction is
-  kept), and its handle answers `not-allowed` from then on.
+  kept), and its handle answers `not-allowed` from then on. A new URL
+  ([rotating the URL](#rotating-the-url)) or a deploy without the binding
+  does not end it: it runs on its connection, to the old server, until
+  its `commit`, its `rollback` or its time limit (at most 10 s, and the
+  `ROLLBACK`'s second), and only then is that connection closed.
 - **`commit` reports what happened**: ok only on the server's own
   `COMMIT`; a `sql` error (a deferred constraint, or a transaction a
   statement's error had aborted: the server rolls those back) means
@@ -513,7 +517,9 @@ host are the same operation:
 2. `wasmkeep secrets set --connection main` with the new URL. Each node
    follows within a few seconds: it builds a new pool, the old one takes
    no new call, closes its idle connections, finishes the calls it is
-   running and closes. Until then both pools are open.
+   running and closes. A transaction across calls the old pool lent runs
+   on there until it ends, within its `transaction-timeout-ms` (at most
+   10 s) and a second for its rollback. Until then both pools are open.
 3. Wait until every node connects with the new URL
    (`wasmkeep_connect_connects_total{outcome="ok"}` growing on each node,
    and no `auth` failures; a node opens connections on its first call
@@ -699,7 +705,11 @@ allowlist, `tls`, `auth`, `failed`). Also per binding:
 (`primary`: a new connection went to another host than the last, as
 after a [failover](#failover)), the [breaker](#when-the-server-is-down)'s
 state and trips, and for [transactions](#transactions-across-calls)
-`wasmkeep_connect_lent_connections`, `wasmkeep_connect_begin_wait_seconds`
+`wasmkeep_connect_lent_connections` (lent connections, which the pool
+counts as `in_use`), `wasmkeep_connect_begin_wait_seconds`,
+`wasmkeep_connect_rollback_seconds` (how long each rollback the node sent
+took, until its connection was given back or closed: at most about a
+second, `ROLLBACK`'s wait)
 and `wasmkeep_connect_rollbacks_total{reason}` (`rollback`, `timeout`,
 `event_end`, `dropped`, `commit_refused` for a `COMMIT` that rolled back
 (refused, or after an earlier error), `broken` for a call on it that broke, timed out or passed a

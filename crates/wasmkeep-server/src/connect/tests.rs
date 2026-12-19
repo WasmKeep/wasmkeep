@@ -3441,6 +3441,171 @@ async fn the_node_rolls_back_at_the_timeout_and_later_calls_time_out() {
     eventually("cancelled", || s.seen.cancels.load(Ordering::SeqCst) == 1).await;
 }
 
+/// `main` on `url` for app `app` (pool 2, transactions `tx_ms` long), as
+/// an `Arc`, its URL a secret that a rotation can change.
+fn sealed_tx(app: &str, policy: ConnectPolicy, url: &str, tx_ms: u32) -> Arc<AppConnectors> {
+    let c = AppConnectors::new(
+        crate::metrics::app_labels("t", app),
+        policy,
+        BTreeMap::new(),
+    );
+    let mut b = binding(2, &["c"]);
+    b.transaction_timeout_ms = Some(tx_ms);
+    c.set_bindings(BTreeMap::from([("main".to_owned(), b)]));
+    c.set_sealed(BTreeMap::from([("main".to_owned(), url.to_owned())]));
+    Arc::new(c)
+}
+
+/// #631: how long each rollback the node sends takes, until its
+/// connection is given back or closed, is a histogram per binding.
+#[tokio::test]
+async fn each_rollback_is_timed() {
+    let s = server(Mode::Answer).await;
+    let c = sealed_tx("rollback-time", opened(s.addr), &plain_url(s.addr), 200);
+    let count = || {
+        series(
+            "wasmkeep_connect_rollback_seconds_count",
+            "rollback-time",
+            "binding=\"main\"",
+        )
+    };
+    assert_eq!(count(), None);
+    // The guest's own rollback.
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.rollback().await.unwrap();
+    assert_eq!(count().as_deref(), Some("1"));
+    drop(tx);
+    drop(ev);
+    // The node's, at the transaction's timeout.
+    let mut ev = EventTransactions::default();
+    let _tx = begun(&mut ev, &c).await;
+    eventually("timed at the timeout", || count().as_deref() == Some("2")).await;
+    assert_eq!(c.counts("main"), Some((1, 0, 0)), "given back");
+}
+
+/// #631: a pool retired by a new URL takes no new call, but a transaction
+/// it lent runs on there, to its commit or, at the latest, its timeout
+/// (`transaction-timeout-ms`, at most 10 s) and the rollback's second.
+#[tokio::test]
+async fn a_transaction_outlives_its_pools_rotation_until_its_timeout() {
+    let a = server(Mode::Answer).await;
+    let b = server(Mode::Answer).await;
+    let c = sealed_tx(
+        "rotated-tx",
+        opening(&[a.addr, b.addr]),
+        &plain_url(a.addr),
+        300,
+    );
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let started = std::time::Instant::now();
+    c.set_sealed(BTreeMap::from([("main".to_owned(), plain_url(b.addr))]));
+    // The lent connection, on the old URL's server, still serves it.
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    assert!(statements(&a).contains(&"INSERT INTO t VALUES (1)".to_owned()));
+    assert!(statements(&b).is_empty(), "{:?}", statements(&b));
+    // Left alone, it ends at its timeout, rolled back on the old server.
+    eventually("rolled back by the timer", || {
+        statements(&a).contains(&"ROLLBACK".to_owned())
+    })
+    .await;
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(250)
+            && took
+                < Duration::from_millis(300) + Duration::from_secs(1) + Duration::from_millis(500),
+        "{took:?}"
+    );
+    assert_eq!(
+        tx.run(far(), tx_insert(2), None).await.unwrap_err(),
+        Failure::Timeout
+    );
+    drop(tx);
+    drop(ev);
+    // The next transaction begins on the new URL's server.
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.commit(far()).await.unwrap();
+    assert!(statements(&b).contains(&"COMMIT".to_owned()));
+    assert!(!statements(&a).contains(&"COMMIT".to_owned()));
+}
+
+/// #631: a call of a transaction dropped before it answered (its event
+/// cut at its wall time) is counted, as `unknown_outcome`, as a plain
+/// call is.
+#[tokio::test]
+async fn a_transaction_call_dropped_unanswered_is_counted() {
+    let s = server(Mode::StallInTransaction).await;
+    let c = sealed_tx("tx-dropped", opened(s.addr), &plain_url(s.addr), 5_000);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let calls = |outcome: &str| {
+        series(
+            "wasmkeep_connect_calls_total",
+            "tx-dropped",
+            &format!("outcome=\"{outcome}\""),
+        )
+    };
+    assert_eq!(calls("ok").as_deref(), Some("1"), "the begin");
+    let cut = tokio::time::timeout(
+        Duration::from_millis(100),
+        tx.run(far(), tx_insert(1), None),
+    )
+    .await;
+    assert!(cut.is_err(), "the server never answers");
+    assert_eq!(calls("unknown_outcome").as_deref(), Some("1"));
+}
+
+/// #631: transactions waiting to begin on a binding whose lendable
+/// connections are all lent are at most `4 x pool`: the next is refused
+/// at once, `pool busy`.
+#[tokio::test]
+async fn at_most_four_times_the_pool_wait_to_begin() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, None);
+    // A pool of 2 lends one: held.
+    let mut held = EventTransactions::default();
+    let _tx = begun(&mut held, &c).await;
+    let waiters: Vec<_> = (0..8)
+        .map(|_| {
+            let c = Arc::clone(&c);
+            tokio::spawn(async move {
+                let mut ev = EventTransactions::default();
+                begin(&mut ev, Some(c), "c", far(), "main", Some(10_000))
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(waiters.iter().all(|w| !w.is_finished()), "eight wait");
+    let started = std::time::Instant::now();
+    let mut ev = EventTransactions::default();
+    let e = begin(
+        &mut ev,
+        Some(Arc::clone(&c)),
+        "c",
+        far(),
+        "main",
+        Some(10_000),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&e, Failure::Unavailable(m) if m.starts_with("pool busy")),
+        "{e:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "refused at once"
+    );
+    for w in waiters {
+        w.abort();
+    }
+}
+
 #[tokio::test]
 async fn a_lost_commit_answer_is_an_unknown_outcome() {
     let s = server(Mode::CutAtCommit).await;

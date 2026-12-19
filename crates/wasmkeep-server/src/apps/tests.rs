@@ -1744,6 +1744,99 @@ async fn a_mysql_connection_and_its_import_are_gated() {
     app.check_imports(None, &given, &[]).await.unwrap();
 }
 
+/// #631: at the server's deploy check, a component importing
+/// `wasmkeep:connect/postgres-transactions` is refused beside a node of
+/// 0.14 (which cannot link the interface), before the finalize at 0.15,
+/// and beside a node of 0.15 that does not announce
+/// `connect-postgres-transactions`; accepted once every live node does on
+/// an app finalized at 0.15. A plain `wasmkeep:connect/postgres` import is
+/// not held back by it.
+#[tokio::test]
+async fn a_postgres_transactions_import_is_refused_before_the_finalize() {
+    use wasmkeep_cluster::app_format::floor::{self, Minor};
+    let (fourteen, fifteen) = (
+        Minor {
+            major: 0,
+            minor: 14,
+        },
+        Minor {
+            major: 0,
+            minor: 15,
+        },
+    );
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let floor_at = |m: Minor| {
+        let store = Arc::clone(&store);
+        async move {
+            store
+                .put(
+                    &"formats/default/shop/floor".into(),
+                    floor::encode(m).into(),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    floor_at(fourteen).await;
+    let every = "take front handoff ends flush rate_limits assets blobs apart recorded-head connect connect-redis";
+    heartbeat_of(&store, "old", "0.14.1", every).await;
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop")
+        .as_version(fifteen)
+        .with_connections_built(true);
+    let plain = [(
+        "counter".to_owned(),
+        StorageImports {
+            connect: true,
+            ..StorageImports::default()
+        },
+    )];
+    let importing = StorageImports {
+        connect: true,
+        connect_postgres_transactions: true,
+        ..StorageImports::default()
+    };
+    let given = [("counter".to_owned(), importing)];
+    let refused = |e: String| {
+        assert!(
+            e.contains("class counter imports `wasmkeep:connect/postgres-transactions`"),
+            "{e}"
+        );
+        e
+    };
+    // A node of 0.14: named.
+    let e = refused(
+        app.check_imports(None, &given, &[])
+            .await
+            .unwrap_err()
+            .to_string(),
+    );
+    assert!(e.contains("old (0.14.1)"), "{e}");
+    app.check_imports(None, &plain, &[]).await.unwrap();
+    // Every node at 0.15 with the word, the floor still at 0.14: the
+    // finalize.
+    let words = format!("{every} connect-mysql connect-nats connect-postgres-transactions");
+    heartbeat_of(&store, "old", "0.15.0", &words).await;
+    let e = refused(
+        app.check_imports(None, &given, &[])
+            .await
+            .unwrap_err()
+            .to_string(),
+    );
+    assert!(e.contains("floor") && e.contains("finalize"), "{e}");
+    floor_at(fifteen).await;
+    // A node of 0.15 without the word: named with it.
+    heartbeat_of(&store, "old", "0.15.0", every).await;
+    let e = refused(
+        app.check_imports(None, &given, &[])
+            .await
+            .unwrap_err()
+            .to_string(),
+    );
+    assert!(e.contains("`connect-postgres-transactions`"), "{e}");
+    heartbeat_of(&store, "old", "0.15.0", &words).await;
+    app.check_imports(None, &given, &[]).await.unwrap();
+}
+
 /// A real component importing `wasmkeep:connect/mysql` is read as such.
 #[test]
 fn a_component_importing_mysql_is_read_as_such() {

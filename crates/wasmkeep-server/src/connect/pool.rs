@@ -891,24 +891,37 @@ impl AppConnectors {
         result
     }
 
-    /// Counts one call of a transaction across calls, as [`Self::call`]
-    /// counts its own.
-    pub(super) fn record(
+    /// Runs one call of a transaction across calls (`begin`, a statement,
+    /// `commit`), counted as [`Self::call`] counts its own: when it ends,
+    /// or as `unknown_outcome` when it is dropped first (its event cut at
+    /// its wall time, #631), and inside a `connect` span.
+    pub(super) async fn counted<T>(
         &self,
         binding: &str,
-        result: Result<(), &Failure>,
-        started: std::time::Instant,
-    ) {
+        call: impl std::future::Future<Output = Result<T, Failure>>,
+    ) -> Result<T, Failure> {
         let (label, kind) = (self.label(binding), ConnectionKind::Postgres.name());
-        let outcome = match result {
-            Ok(()) => "ok",
-            Err(f) => {
-                crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
-                f.log_server_text(&self.app, label);
-                f.outcome()
-            }
+        let mut record = Recorded {
+            app: &self.app,
+            binding: label,
+            kind,
+            started: std::time::Instant::now(),
+            outcome: None,
         };
-        crate::metrics::connect_call(&self.app, label, kind, outcome, started.elapsed());
+        let mut span = crate::traces::connect(label, kind);
+        let result = span.run(call).await;
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(f) => f.outcome(),
+        };
+        span.attribute("outcome", outcome);
+        record.outcome = Some(outcome);
+        drop(record);
+        if let Err(f) = &result {
+            crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
+            f.log_server_text(&self.app, label);
+        }
+        result
     }
 
     /// How long a `begin` on `binding` waited for its connection.
@@ -1957,7 +1970,22 @@ pub(super) struct Lent {
     own_end: Instant,
 }
 
+/// What times a lent connection's rollback ([`Lent::timer`]).
+pub(super) struct RollbackTimer(Arc<Pool>);
+
+impl RollbackTimer {
+    /// A rollback of the lending pool's binding took `took`.
+    pub(super) fn rolled_back_in(&self, took: Duration) {
+        crate::metrics::connect_rollback_time(&self.0.app, &self.0.binding, took);
+    }
+}
+
 impl Lent {
+    /// What times this connection's rollback, once it is gone.
+    pub(super) fn timer(&self) -> RollbackTimer {
+        RollbackTimer(Arc::clone(&self.pool))
+    }
+
     /// The session.
     pub(super) fn wire(&mut self) -> Option<&mut wire::Conn> {
         match self.conn.as_mut().map(|c| &mut c.link) {
