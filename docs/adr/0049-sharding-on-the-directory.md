@@ -1469,9 +1469,14 @@ This is not `check`, and some states it cannot see at all:
   ([#786](https://github.com/WasmKeep/wasmkeep/issues/786)). The source
   has cleaned its rows (`cleaning`, `finishing`); the target, put back
   to before it opened the range, serves none of it. `check` reports the
-  range `lost <source> <op> <range>`, which blocks, so the policy stops
-  and the map is never read clean while those writes are missing. Two
-  cases are not lost. A target holding the copy sealed in the source's
+  range `lost <source> <op> <range>`, which blocks: the map is never read
+  clean while those writes are missing. The policy, which reads no shard
+  while it holds a grant (A6), waits under the source's grant and stops
+  on the `grant` line once it has been held past `give_up_after` and 15
+  minutes more. A source still `cleaning` deletes no more of its rows:
+  each batch sends `open` again first, and a target that has not opened
+  the range refuses it, so what the source still holds stays to export
+  or to copy again. Two cases are not lost. A target holding the copy sealed in the source's
   round has every row: `check` reads the change in progress, and the
   source, whose `done` is answered `not open`, sends `open` again. A
   source still `committed` holds its rows: its `open` is refused as not
@@ -1746,7 +1751,8 @@ from A1 to A10, it is here.
   `open` calls were lost back to every earlier frame, from the first
   frame of each step past the commit: a `committed` source copies
   again, a target holding the sealed copy is opened again, and every
-  other is `lost`. `repair` does not clear a `lost` line: past its commit
+  other is `lost`, its source deleting no row in any alarm (TypeScript
+  runs the same case from a source `cleaning`). `repair` does not clear a `lost` line: past its commit
   with the keeper or the map put back, it still finishes the change
   (`Adopt::Commit`), and the range then reads `none`.
 - The model is synchronous: A6's crossing of a reading and an operator's

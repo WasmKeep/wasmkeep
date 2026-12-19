@@ -153,7 +153,9 @@ from: they ship in the next release, not in 0.16.1.
   no shard serves it. The new line `lost SOURCE OP RANGE` blocks, in the
   Rust, TypeScript, Go and Python analysers; the map no longer reads
   clean while those writes are missing. A target holding the copy sealed
-  in the source's round is opened again instead.
+  in the source's round is opened again instead. A source cleaning its
+  rows sends `open` again before each batch, so it deletes nothing more
+  once its target no longer serves the range (Rust and TypeScript).
 - **`repair` sets a range aside only when the map names the source for
   none of it** (#686): a range it names in part serves again instead.
   Rust, TypeScript, Go and Python planners, with a shared vector.
