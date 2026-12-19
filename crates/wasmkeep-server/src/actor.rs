@@ -1092,6 +1092,14 @@ impl ActorService {
         self.inner.rebalance.passes_holding()
     }
 
+    /// Tests: wait until a call or upgrade needs a heartbeat to retry.
+    #[cfg(feature = "test-hooks")]
+    pub async fn retry_wait_for_tests(&self) {
+        if let Some(cluster) = &self.inner.cluster {
+            cluster.retry_wait.notified().await;
+        }
+    }
+
     /// Tests: takes on this node (take calls it receives, ADR 0017, and its
     /// own as a move's target) wait from now on while `held`, as a slow
     /// take would; `false` lets them all go on.

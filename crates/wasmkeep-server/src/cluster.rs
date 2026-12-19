@@ -743,6 +743,9 @@ pub(crate) struct Cluster {
     /// the `written_at` of that write: the rebalance pass waits for them
     /// (ADR 0040, section 14, amendment of 2026-11-28).
     away_nodes: Mutex<Vec<(String, u64)>>,
+    /// Tests: a call or upgrade is waiting to retry after a refusal.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) retry_wait: tokio::sync::Notify,
     /// Tests: holds a view refresh where a stopped node comes back
     /// ([`view::ViewGap`]).
     #[cfg(feature = "test-hooks")]
@@ -1255,6 +1258,8 @@ impl Cluster {
             trust_ends: Mutex::new(HashMap::new()),
             stopped_nodes: Mutex::default(),
             away_nodes: Mutex::default(),
+            #[cfg(feature = "test-hooks")]
+            retry_wait: tokio::sync::Notify::new(),
             #[cfg(feature = "test-hooks")]
             view_gap: view::ViewGap::default(),
             #[cfg(feature = "test-hooks")]
@@ -2149,6 +2154,8 @@ impl Cluster {
     /// latency (readiness allows half a period for it; this, a whole one).
     /// `false` if the heartbeat did not land.
     async fn heartbeat_lands_then_two_periods(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        self.retry_wait.notify_one();
         let landed = tokio::time::timeout(
             self.heartbeat_every.saturating_mul(2),
             self.heartbeat_landed.notified(),
