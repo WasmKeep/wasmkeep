@@ -1133,7 +1133,8 @@ impl Cluster {
                 NODES_PREFIX,
                 config.lease,
             )
-            .with_reads(Arc::clone(&transport.lease_reads)),
+            .with_reads(Arc::clone(&transport.lease_reads))
+            .with_report(report_owners_event),
             witness_gate: Mutex::new(None),
             local_witness: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -2964,6 +2965,28 @@ impl CallFailure {
                 "node {node} refused this node's certificate (this node's heartbeat is not live there)"
             ),
             Self::Other(message) => message,
+        }
+    }
+}
+
+/// Counts and logs what the ownership records report. An acquisition not
+/// set below its generation is never expected (debug builds assert it): a
+/// warning each time, with the record's key.
+fn report_owners_event(event: &wasmkeep_cluster::node_lease::OwnersEvent) {
+    use wasmkeep_cluster::node_lease::OwnersEvent;
+    match event {
+        OwnersEvent::AcquiredNotSetBelow {
+            key,
+            generation,
+            set_at,
+        } => {
+            crate::metrics::inc(&crate::metrics::METRICS.witness_acquired_not_set_below);
+            tracing::warn!(
+                key = %crate::logging::text(key),
+                generation,
+                set_at,
+                "an acquisition wrote an ownership record not set below its generation: this tenure cannot write \"no witness\" after naming a store, and may stay naming it if it leaves (ADR 0046, #684)"
+            );
         }
     }
 }

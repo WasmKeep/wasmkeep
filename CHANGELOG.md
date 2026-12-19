@@ -54,6 +54,12 @@ from: they ship in the next release, not in 0.16.1.
   `wasmkeep_load_moves_above_seconds` and
   `wasmkeep_load_moves_sockets_closed_total`. `cluster status` does not
   show it yet.
+- **`wasmkeep_witness_acquired_not_set_below_total`** (#684): an
+  acquisition whose ownership record is not set below its generation,
+  which none should write, is counted and logged as a `WARN` with the
+  record's key. Such a tenure counts its acquired record as its "no
+  witness", so it cannot write one after naming a store that then leaves.
+  Debug builds still assert it never happens; nothing is refused.
 
 ### Changed
 
@@ -71,6 +77,12 @@ from: they ship in the next release, not in 0.16.1.
   process, and `wasmkeep_heartbeat_age_milliseconds` is observed once per
   read for the process, leaving out all of its node ids (each app's
   runtime used to observe its siblings' heartbeats too).
+- ADR 0046 states what the rule of #681 leaves: after its one "no
+  witness", a tenure that names a new store which then leaves is `spent`
+  and keeps naming it (`cluster forget` refuses that node) until the actor
+  moves or hibernates. The witness simulation gains the case where a
+  rewritten "no witness" differs from the acquired record in `set-at`
+  alone, with its mutant.
 
 ### Fixed
 

@@ -1538,7 +1538,8 @@ A tenure lost after it is the case W1 to W8 already cover.
   whenever nothing was acknowledged between them, so the second is still
   refused (`spent`). `Named::acquired` takes the acquisition record's
   `set-at` into account (an acquisition record that is not set below its
-  generation still counts, and debug builds assert it never happens).
+  generation still counts, and debug builds assert it never happens;
+  release builds report it, amendment of 2026-12-18).
 - Mixed versions: a node of `0.15` beside one of `0.16` names at
   acquisition; both records are ones every release since `0.13` reads and
   writes. Nothing on the wire or in a format changes.
@@ -1707,6 +1708,70 @@ all its steps dropped.
   rule of 2026-12-12, the real store fails that check. A schedule (one
   step, then the app created again with a tenure of the same name, then
   the next step) catches the mutant of a step that does not judge again.
+
+## Amendment (2026-12-18): what W4 after the restore leaves
+
+Three follow-ups to the amendment of 2026-12-14 (#684). Nothing changes on
+the wire, on disk or in what a node writes.
+
+### The residual, stated
+
+A tenure writes "no witness" at most once in its rewrites. So after that
+one "no witness", a tenure that names a store it has not named yet, and
+then sees that store leave with no other to name, is `spent`: it keeps
+the record that names the leaving store. While it does, `wasmkeep cluster
+forget` refuses that node, and if the owner then stops uncleanly, calls
+answer 503 until that store answers again or the loss is accepted. It
+takes two stores lost under one tenure (one dropped to "no witness", a
+new one named and lost too), whatever the cluster's size. Since a
+tenure names each store at most once, the second must be another store:
+with one eligible peer, that peer coming back under a new store id (its
+data directory emptied) after the first loss, and then leaving too. Moving the
+actor (`wasmkeep actor move`) or letting it hibernate ends the tenure,
+and the next one starts fresh. `docs/cluster-operations.md` tells an
+operator the same.
+
+It stays: closing it means a second rewritten "no witness" whose bytes
+differ from the first's, which needs a field that changes between them
+(a counter in the record, a format change) or a rule that the second is
+written only once something was acknowledged in between, which the
+tenure does not track. Neither is worth a format change for a case that
+needs two losses under one tenure.
+
+### The fallback made visible
+
+`Named::acquired` relies on the acquired record being set below its
+generation. Every acquisition writes an inherited requirement's `set-at`,
+or 0, and a requirement was set by an earlier tenure, so it always is;
+debug builds assert it. That rests on the app's follow gate, not on the
+local evidence's rules: on a node that follows its app (started with
+`--app`), no actor is acquired while the app was deleted, or
+created again since this node prepared its local files, or not checked for
+that since its lease was last valid (`Cluster::app_refusal`, the follower's
+`still_ours`), so local evidence of a dead incarnation never meets a
+recreated app's record. A release build that met one that is not would
+count that record as the tenure's "no witness", #681's symptom. It is
+now reported before the assertion (`Owners::with_report`,
+`OwnersEvent::AcquiredNotSetBelow`): the node counts it in
+`wasmkeep_witness_acquired_not_set_below_total` and logs a `WARN` line
+with the record's key, its generation and its `set-at`. It refuses
+nothing: the record written is sound, only the tenure's choices narrow.
+
+### The critical bytes, simulated
+
+The case of 2026-12-14 acquires at generation 1 with an unknown head, so
+its "no witness" differs from the acquired record in the head too.
+`sim/tests/madsim_witness.rs` gains the case where `set-at` is the only
+line apart: a first tenure acknowledges at the bucket and is released, a
+takeover inherits that known head (set in generation 1) and names no
+witness, names a store after its restore with the first try of that
+write still in flight, and writes "no witness" when the store leaves with
+nothing acknowledged. The case checks that the two records differ in the
+`set-at` line alone, that the late copy never lands, and that the next
+takeover serves every acknowledged write. Its mutant, a rewrite that
+keeps the acquired `set-at`, writes the acquired bytes again, and the
+late copy lands on them: caught on every seed. The node's unit test
+(`node_lease::tests`) checks the report and the fallback.
 
 ## Not settled
 
