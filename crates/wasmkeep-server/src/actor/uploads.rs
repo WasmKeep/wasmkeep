@@ -672,6 +672,22 @@ impl ActorState {
         self.live.is_none() && self.db.is_none() && self.held.as_ref().is_some_and(Held::captures)
     }
 
+    /// Before any opening of the database file while no connection is
+    /// held: refused, and the hold given up, if the connection was lost
+    /// under a batched hold. Opened again, the file would start a new
+    /// capture whose first checkpoint moves the commits no segment holds
+    /// into the main file, and the flushes after it would find nothing
+    /// pending (#812). Also after database work that ended without giving
+    /// its connection back. The next event restores from the bucket.
+    pub(super) fn refuse_lost_database(&mut self) -> Result<(), String> {
+        if !self.database_lost() {
+            return Ok(());
+        }
+        let reason = "the database closed under its batched hold";
+        self.abandon(reason);
+        Err(format!("{REPLICATION_STOPPED}: {reason}"))
+    }
+
     /// The actor's database, wherever it is now.
     pub(super) fn db_at(&mut self) -> DbAt<'_> {
         if let Some(live) = self.live.as_mut() {

@@ -528,6 +528,45 @@ async fn an_event_after_the_connection_was_lost_gives_the_hold_up_instead_of_reo
     f.mailboxes.hibernate(&address);
 }
 
+/// The jobs that read the database without an instance (the WebSocket
+/// upgrade's alarm probe, a move's take, an operator delete, a blob sweep's
+/// judgement, an alarm's check for state) do not open the file again under
+/// a batched hold that lost its connection either: they give the hold up,
+/// and no flush after them reports it flushed (#812). Before, each opened
+/// it and kept the connection, which the next `prepare` adopted: its new
+/// capture's checkpoint took the marked commits, and the flush forgot the
+/// marks and reported `Flushed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_without_an_instance_gives_a_lost_database_up_instead_of_reopening() {
+    let f = fixture().await;
+    for opener in ["alarm", "delete_marks", "restore_meta", "without_state"] {
+        let address = ActorAddress::new("t", "c", opener).unwrap();
+        let got = f
+            .mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    restored(s).await;
+                    commit_and_mark(s).await;
+                    lose_connection(s);
+                    match opener {
+                        "alarm" => s.arm_committed_alarm().await,
+                        "delete_marks" => drop(s.delete_marks().await),
+                        "restore_meta" => drop(s.restore_meta(OPERATOR_RESTORE_KEY).await),
+                        _ => drop(s.without_state().await),
+                    }
+                    let reopened = s.db.is_some();
+                    let held = s.held.is_some();
+                    let barrier = s.flush_to_barrier(None).await;
+                    (reopened, held, barrier)
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, (false, false, None), "{opener}");
+        f.mailboxes.hibernate(&address);
+    }
+}
+
 /// `prepare` failing after it took the kept database (here instantiating
 /// a component without the actor's exports) gives the connection back,
 /// still capturing in batched mode under the hold, instead of closing it

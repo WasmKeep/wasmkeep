@@ -2130,20 +2130,13 @@ impl ActorState {
         self.stepped = false;
         self.switch_writes().await?;
         if self.live.is_none() {
+            // A batched hold whose database closed while its capture token
+            // lived (it ends only at a barrier, before any close there):
+            // the connection was lost under the hold, with commits that may
+            // be in no segment. Never opened again under it (#812).
+            self.refuse_lost_database()?;
             let mut db = match self.db.take() {
                 Some(db) => db,
-                // A batched hold whose database closed while its capture
-                // token lived (it ends only at a barrier, before any close
-                // there): the connection was lost under the hold, with
-                // commits that may be in no segment. Opening the file again
-                // would start a new capture, whose first checkpoint moves
-                // them into the main file as if replicated (#812). Given
-                // up: the next event restores from the bucket.
-                None if self.database_lost() => {
-                    let reason = "the database closed under its batched hold";
-                    self.abandon(reason);
-                    return Err(format!("{REPLICATION_STOPPED}: {reason}"));
-                }
                 None => {
                     // A host panic can retire the old mailbox while its
                     // blocking worker still owns this actor's connection.
@@ -2493,7 +2486,14 @@ impl ActorState {
         // the hold once it ended (#812).
         if (trapped || delete || fresh_each_event) && !self.drop_instance().await {
             // The worker failed: the hold is given up and the database
-            // gone, as for a failure at the top. Nothing is deleted.
+            // gone, as for a failure at the top. A delete asked for is not
+            // recorded, as when `delete_recorded` fails: given up, the
+            // actor's data stays the bucket's, and it counts as a failed
+            // delete. (A durable delete never gets here: it skips the
+            // replication that could leave work running.)
+            if delete {
+                crate::metrics::delete_failed("self");
+            }
             return None;
         }
         // The alarm entry a batched hold's database names is not the

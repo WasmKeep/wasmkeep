@@ -231,16 +231,21 @@ restored under another actor's name`.
   opening it for Y is refused. Nothing is rewritten and nothing of X is touched; X still serves.
   No WasmKeep command writes such a copy (`backup restore` reads the archive of the same app).
 - **What does not fix it:** removing the node's local files of Y alone: the next restore replays
-  the same copied history and is refused again. Removing the copied objects alone: a restore
-  that finds nothing in the bucket keeps the node's local database (as for one from before the
-  node joined a cluster), and that database is the copy. `wasmkeep actor delete` of Y fails at
-  the same open (it reads the database's delete and alarm marks), and a move of Y answers busy on
-  every attempt.
-- **Do:** both, in this order. Remove the copied objects from Y's prefix in the bucket. Then,
-  once Y's hold has ended (it hibernates once idle, or drain the node), remove Y's local files on
-  every node that restored it: the database file the log line names, and the files beside it
-  whose names start with that file's name (its WAL and the others kept with it). The next event
-  restores Y empty, from its own prefix.
+  the same copied history and is refused again. `wasmkeep actor delete` of Y fails at the same
+  open (it reads the database's delete and alarm marks), and a move of Y answers busy on every
+  attempt.
+- **Do:** remove the copied objects from Y's prefix in the bucket. Once Y's hold has ended (it
+  hibernates once idle, or drain the node), the next restore finds an empty history:
+  - With the app's upgrade floor at 0.15 or later (the floor that turns on the removal of ended
+    actors, [ADR 0054](adr/0054-ownership-records-that-are-removed.md)), that restore sets the
+    local copy aside itself, as `Y.db.replaced`, and Y serves again, empty.
+  - Below that floor, a restore over an empty history keeps the node's local database (as for one
+    from before the node joined a cluster), and that database is the copy. On every node that
+    restored Y, while Y is not held there, remove exactly these four files, the first being the
+    database file the log line names: `Y.db`, `Y.db-wal`, `Y.db-shm` and `Y.db.replica`. Never
+    remove the files named `Y.db.replaced*`: they are earlier copies a restore set aside and may
+    hold data found nowhere else; keep them, or move them out of the data directory. Never match
+    the files by a prefix of the name: another actor's file name can start with Y's.
 
 ## Signature refusals
 

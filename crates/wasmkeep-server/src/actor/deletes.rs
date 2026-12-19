@@ -218,6 +218,8 @@ impl ActorState {
                 .await
                 .map_err(|e| format!("{e:#}"))??
         } else {
+            // Never opened again under a batched hold that lost it (#812).
+            self.refuse_lost_database()?;
             let db = match self.db.take() {
                 Some(db) => db,
                 None => {
@@ -238,13 +240,21 @@ impl ActorState {
             // captured yet: work dropped before it runs (a runtime shutting
             // down) closes it without the live-hold check (#757, #812).
             let work = super::host::Unrun::new(db);
-            let (db, out) = tokio::task::spawn_blocking(move || {
+            let ran = tokio::task::spawn_blocking(move || {
                 let mut db = work.run();
                 let out = read(&mut db);
                 (db, out)
             })
-            .await
-            .map_err(|e| e.to_string())?;
+            .await;
+            let (db, out) = match ran {
+                Ok(ran) => ran,
+                // The connection went with the work: a batched hold that
+                // lost it is given up now, not left for a later open.
+                Err(e) => {
+                    self.refuse_lost_database()?;
+                    return Err(e.to_string());
+                }
+            };
             self.db = Some(db);
             out?
         };
