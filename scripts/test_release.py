@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -212,6 +213,9 @@ class Assets(unittest.TestCase):
                 assets[name] = digest
         return assets
 
+    def test_duplicate_checksum(self):
+        self.assertTrue(rb.check_assets(self.SUMS * 2, self.assets()))
+
     def test_as_listed(self):
         self.assertEqual(rb.check_assets(self.SUMS, self.assets()), [])
         self.assertEqual(rb.check_assets(self.SUMS.replace('  counter', ' *counter'), self.assets()), [])
@@ -369,6 +373,8 @@ class TagAt(unittest.TestCase):
         root = Path(tmp.name)
         self.work, self.origin, bin_dir = root / 'work', root / 'origin.git', root / 'bin'
         bin_dir.mkdir()
+        (bin_dir / 'cosign').write_text('#!/bin/sh\nexit 1\n')
+        (bin_dir / 'cosign').chmod(0o755)
         (bin_dir / 'gh').write_text(FAKE_GH)
         (bin_dir / 'gh').chmod(0o755)
         self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
@@ -803,6 +809,99 @@ class Script(unittest.TestCase):
         text = (HERE / 'release.sh').read_text()
         # Commands only: the header comment says what it never does.
         cls.code = '\n'.join(line for line in text.splitlines() if not line.lstrip().startswith('#'))
+
+    def test_same_tag_object(self):
+        self.assertIn('git rev-parse "refs/tags/$name"', self.code)
+        self.assertIn('= "$remote_object"', self.code)
+
+    def test_publish_gate_checks_both_tags(self):
+        gate = (HERE.parent / '.github/workflows/publish.yml').read_text().split('  packages:')[0]
+        self.assertIn('for name in "$TAG" "sdks/go/$TAG"', gate)
+        self.assertIn('verify-sums.sh', gate)
+        loop = re.search(r'(?ms)^ +for name in .*?^ +done$', gate)[0]
+        fixture = '''
+TAG=v1.2.3 SHA=release GH_REPO=WasmKeep/wasmkeep
+gh() {
+  case $2 in
+    */ref/tags/v1.2.3) echo "tag primary" ;;
+    */tags/primary) echo "$TAG true valid commit release" ;;
+    */ref/tags/sdks/go/v1.2.3) echo "$GO_REF" ;;
+    */tags/module) echo "$GO_TAG" ;;
+    *) return 1 ;;
+  esac
+}
+'''
+        signed = 'sdks/go/v1.2.3 true valid commit release'
+        for ref, tag, ok in [('tag module', signed, True), ('commit release', signed, False),
+                             ('tag module', signed.replace('true', 'false'), False),
+                             ('tag module', signed.replace('release', 'other'), False),
+                             ('tag module', signed.replace('sdks/go/', ''), False)]:
+            result = subprocess.run(['bash', '-eu', '-c', fixture + loop], capture_output=True,
+                                    env=dict(os.environ, GO_REF=ref, GO_TAG=tag))
+            self.assertEqual(result.returncode == 0, ok, (ref, tag, result.stderr))
+
+    def test_missing_cosign(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for tool in ('dirname', 'python3'):
+                (Path(tmp) / tool).symlink_to(shutil.which(tool))
+            for step in ('tag', 'verify'):
+                result = subprocess.run([shutil.which('bash'), str(HERE / 'release.sh'), step, '1.2.3'],
+                                        env=dict(os.environ, PATH=tmp), text=True, capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('cosign 3 is required:', result.stderr)
+
+    def test_tarball_output(self):
+        code = self.code[self.code.index('verify() {'):self.code.index('  check npm npm_check')]
+        code += '''
+  check tarball tarball_check
+  return "$failed"
+}
+require_cosign() { :; }
+uname() { echo Linux x86_64; }
+gh() { :; }
+bash() { echo 'Verified OK' >&2; return "$status"; }
+tar() {
+  mkdir "$dir/${file%.tar.gz}"
+  printf '%s\\n' '#!/bin/sh' 'echo wasmkeep 1.2.3' > "$dir/${file%.tar.gz}/wasmkeep"
+  chmod +x "$dir/${file%.tar.gz}/wasmkeep"
+}
+version=1.2.3 tag=v1.2.3 REPO=test
+verify
+'''
+        for status in (0, 1):
+            result = subprocess.run(['bash', '-eu', '-c', code], env=dict(os.environ, status=str(status)),
+                                    text=True, capture_output=True)
+            self.assertEqual(result.returncode, status, result.stderr)
+            if status:
+                self.assertIn('cannot verify', result.stderr)
+                self.assertIn('Verified OK', result.stderr)
+            else:
+                self.assertEqual(result.stdout.split(), 'ok tarball wasmkeep 1.2.3 (SHA-256 as in SHA256SUMS)'.split())
+
+    def test_signed_manifest(self):
+        self.assertEqual(self.code.count('bash scripts/verify-sums.sh'), 2)
+        self.assertIn('tar -xzf "$dir/$file" -C "$dir" ||', self.code)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / 'file').write_bytes(b'')
+            digest = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+            stub = path / 'cosign'
+            stub.write_text("""#!/bin/sh
+echo "$@"
+exit "$STATUS"
+""")
+            stub.chmod(0o755)
+            for status, name, ok in [('0', 'file', True), ('1', 'file', False), ('0', 'file.extra', False)]:
+                (path / 'SHA256SUMS').write_text(f'{digest}  {name}\n')
+                result = subprocess.run(['bash', str(HERE / 'verify-sums.sh'), 'v1.2.3', tmp, 'file'],
+                                        env=dict(os.environ, PATH=tmp + ':' + os.environ['PATH'], STATUS=status),
+                                        text=True, capture_output=True)
+                self.assertEqual(result.returncode == 0, ok, result.stderr)
+                self.assertIn('verify-blob --bundle SHA256SUMS.sigstore.json', result.stdout)
+                self.assertIn('--certificate-identity https://github.com/WasmKeep/wasmkeep/'
+                              '.github/workflows/release.yml@refs/tags/v1.2.3 ', result.stdout)
+                self.assertIn('--certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS',
+                              result.stdout)
 
     def test_never(self):
         for pattern in (r'--no-gpg-sign', r'-c\s+user\.', r'-c\s+(gpg|commit|tag)\.', r'user\.signingkey',

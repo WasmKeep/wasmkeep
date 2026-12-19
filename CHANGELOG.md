@@ -184,6 +184,10 @@ The text under a version's heading is its GitHub release text
   cancel only: a change `repair` takes on from its commit, and the
   protocol's own guard after the hold is lifted, can still empty a target
   copy that is ahead of its source (#835).
+- Release and mixed-version checks now require cosign 3 to verify the
+  signed checksums. The mixed-version check preserves unmarked source
+  directories and extracts the verified binary afresh on every run.
+
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither

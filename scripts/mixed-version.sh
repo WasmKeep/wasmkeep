@@ -115,12 +115,13 @@
 # used and nothing is overridden: the next-minor mode once the workspace
 # version is ahead of OLD_VERSION, the same-minor mode otherwise.
 #
-# Needs gh (signed in), cargo with wasm32-wasip2, node (with a global
+# Needs gh (signed in), cosign 3, cargo with wasm32-wasip2, node (with a global
 # WebSocket, 22 or later), curl (with --aws-sigv4), jq, and uv (for uvx)
 # or moto_server. It downloads the old release once into
 # target/mixed-version/cache/ and checks its SHA-256 against the release's
-# SHA256SUMS and the value pinned below (or given). Everything it writes
-# stays under target/mixed-version/ (or MIXED_VERSION_DIR); the run's data
+# SHA256SUMS and the value pinned below (or given). MIXED_VERSION_OLD_SRC names a new
+# directory outside the checkout for old guest sources, or a completed
+# extraction from a previous run of the same version. The run's data
 # is removed at the end unless MIXED_VERSION_KEEP=1. Nodes and moto are
 # stopped by the PIDs this script started, never by name.
 #
@@ -204,10 +205,13 @@ NODES=(a b c)
 base=${MIXED_VERSION_PORT_BASE:-18100}
 mv_dir=${MIXED_VERSION_DIR:-$root/target/mixed-version}
 cache=$mv_dir/cache
-run=$mv_dir/run
 started_at=$SECONDS
 
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "the $old_short binary used here is for Linux x86_64" >&2; exit 1; }
+require_cosign() {
+  command -v cosign >/dev/null || { echo 'cosign 3 is required: install it to verify SHA256SUMS' >&2; exit 1; }
+}
+require_cosign
 for tool in gh cargo node curl jq; do
   command -v "$tool" >/dev/null || { echo "needs $tool" >&2; exit 1; }
 done
@@ -250,22 +254,31 @@ begin() { # begin STEP: the steps that follow are counted under it
 step=setup
 
 # ---------------------------------------------------------------- binaries
+mkdir -p "$mv_dir"
+run=$(mktemp -d "$mv_dir/run.XXXXXX")
+trap 'rm -rf "$run"' EXIT
 # Downloads a release's Linux x86_64 archive once, checks it against the
 # release's SHA256SUMS, and on every run (a cached archive included: the
 # pin is the gate's) against the pinned hash: the binary in RELEASE_BIN.
 fetch_release() { # fetch_release VERSION SHA256
   local asset=wasmkeep-${1#v}-x86_64-unknown-linux-gnu.tar.gz dir=$cache/$1
-  RELEASE_BIN=$dir/${asset%.tar.gz}/wasmkeep
-  if [ ! -x "$RELEASE_BIN" ]; then
-    mkdir -p "$dir"
-    gh release download "$1" --repo WasmKeep/wasmkeep --pattern "$asset" \
-      --pattern SHA256SUMS --dir "$dir" --clobber
-    (cd "$dir" && sha256sum --ignore-missing --strict -c SHA256SUMS)
-    echo "$2  $dir/$asset" | sha256sum --strict -c -
-    tar -xzf "$dir/$asset" -C "$dir"
+  local unpack got
+  mkdir -p "$dir"
+  if [ ! -f "$dir/$asset" ]; then
+    gh release download "$1" --repo WasmKeep/wasmkeep --pattern "$asset" --dir "$dir"
   fi
+  if [ ! -f "$dir/SHA256SUMS" ] || [ ! -f "$dir/SHA256SUMS.sigstore.json" ]; then
+    gh release download "$1" --repo WasmKeep/wasmkeep --pattern SHA256SUMS \
+      --pattern SHA256SUMS.sigstore.json --dir "$dir" --clobber
+  fi
+  bash scripts/verify-sums.sh "$1" "$dir" "$asset"
   echo "$2  $dir/$asset" | sha256sum --strict --quiet -c - \
     || { echo "$dir/$asset does not match the pinned SHA-256" >&2; exit 2; }
+  unpack=$(mktemp -d "$run/$1.XXXXXX")
+  tar -xzf "$dir/$asset" -C "$unpack"
+  RELEASE_BIN=$unpack/${asset%.tar.gz}/wasmkeep
+  got=$("$RELEASE_BIN" --version)
+  [ "$got" = "wasmkeep ${1#v}" ] || { echo "$1 reports '$got'" >&2; exit 2; }
 }
 fetch_release "$OLD_VERSION" "$OLD_SHA256"
 old_bin=$RELEASE_BIN
@@ -282,7 +295,7 @@ if [ -n "$NEW_VERSION" ]; then
     --features wasmkeep-cluster/test-version --target-dir "$mv_dir/build"
   new_bin=$mv_dir/build/release/wasmkeep
 else
-  cargo build --release --locked -p wasmkeep-cli
+  cargo build --release --locked -p wasmkeep-cli --target-dir "$root/target"
   new_bin=$root/target/release/wasmkeep
 fi
 old_label=$("$old_bin" --version | cut -d' ' -f2)
@@ -432,12 +445,19 @@ label() {
 # Outside this checkout: inside it, the old crates would inherit this
 # workspace's version (version.workspace) instead of their own.
 old_src=${MIXED_VERSION_OLD_SRC:-${XDG_CACHE_HOME:-$HOME/.cache}/wasmkeep-mixed-version/src-$OLD_VERSION}
-if [ ! -f "$old_src/.complete" ]; then
-  rm -rf "$old_src"; mkdir -p "$old_src"
+create_old_src() (
+  if [ -e "$old_src" ] || [ -L "$old_src" ]; then
+    echo "need a new directory for the old source: $old_src" >&2
+    exit 2
+  fi
+  parent=$(dirname -- "$old_src")
+  mkdir -p -- "$parent"
+  stage=$(mktemp -d -- "$parent/.old-src.XXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
   git archive "$OLD_VERSION" crates/wasmkeep-sdk crates/wasmkeep-wit \
     crates/wasmkeep-server/tests/guests/room-scaling \
     crates/wasmkeep-server/tests/guests/room-scaling-front rust-toolchain.toml \
-    | tar -x -C "$old_src"
+    | tar -x -C "$stage"
   # The old crates inherit their version and settings from the old
   # workspace root: keep it, with only the members extracted here.
   git show "$OLD_VERSION:Cargo.toml" | python3 -c '
@@ -445,10 +465,15 @@ import re, sys
 s = sys.stdin.read()
 s = re.sub(r"(?ms)^members\s*=\s*\[.*?\]", "members = [\"crates/wasmkeep-sdk\", \"crates/wasmkeep-wit\"]", s, count=1)
 s = re.sub(r"(?ms)^default-members\s*=\s*\[.*?\]\n?", "", s)
-sys.stdout.write(s)' > "$old_src/Cargo.toml"
-  touch "$old_src/.complete"
+sys.stdout.write(s)' > "$stage/Cargo.toml"
+  touch "$stage/.complete"
+  mv -nT -- "$stage" "$old_src"
+  [ ! -d "$stage" ] || { echo "old source appeared during extraction: $old_src" >&2; exit 2; }
+)
+if [ ! -f "$old_src/.complete" ]; then
+  create_old_src
 fi
-guest() { (cd "$1" && cargo build -j 4 --release --locked --target wasm32-wasip2 -q); }
+guest() { (cd "$1" && cargo build -j 4 --release --locked --target wasm32-wasip2 --target-dir "$PWD/target" -q); }
 guest "$old_src/crates/wasmkeep-server/tests/guests/room-scaling"
 guest "$old_src/crates/wasmkeep-server/tests/guests/room-scaling-front"
 guest crates/wasmkeep-server/tests/guests/room-scaling
@@ -460,7 +485,6 @@ new_room=$root/crates/wasmkeep-server/tests/guests/room-scaling/$rel/room_scalin
 test_actor=$root/crates/wasmkeep-server/tests/guests/test-actor/$rel/test_actor.wasm
 
 # ---------------------------------------------------------------- the run
-rm -rf "$run"; mkdir -p "$run"; chmod 700 "$run"
 : > "$report"
 moto_pid=; clients_pid=; small_pid=; probe_pid=; bg_pid=; sink_pid=; held_writer=
 cleanup() {
@@ -3102,6 +3126,22 @@ if [ $gated = 1 ]; then
 
 fi
 
+# Below the floor, each poll reads the tombstone before current. Require
+# two successful reads after readiness: the first is unconditional even
+# with premature marker gating. No other client uses this app until delete.
+marker_ready() {
+  local code
+  tail -n +"$1" "$run/moto.log" | awk -v path="/mixed-version/apps/$SIDE_APP/" '
+    index($0, "GET " path "changed ") { gated=1 }
+    index($0, "GET " path "current ") && /" 200 / { reads++ }
+    END { exit gated || reads < 2 }' || return 1
+  code=$(s3 "apps/$SIDE_APP/changed" --no-fail -o /dev/null -w '%{http_code}') || return 1
+  [ "$code" = 404 ]
+}
+deleted_exit() {
+  [ "$1" = 1 ] && tail -n +"$2" "$run/d.log" | grep -F 'the app was deleted (wasmkeep app delete)' >/dev/null
+}
+
 if [ $gate_marker = 1 ]; then
   # ---------------------------------------------------------------- a delete by the old CLI
   # ADR 0028, amendment of 2026-12-18: a node of 0.17 reads an app's
@@ -3118,19 +3158,32 @@ if [ $gate_marker = 1 ]; then
   if wait_ready d 90; then
     req POST d /actor/t/kept/durable
     [ "$RS" = 200 ] || fail "t/kept on node d (new) in $SIDE_APP: $RS $RB"
-    if [ -z "$(s3obj "apps/$SIDE_APP/changed")" ]; then pass "$SIDE_APP has no change marker: only the $old_short CLI wrote to it"
-    else fail "$SIDE_APP has a change marker, though only the $old_short CLI wrote to it"; fi
-    old app delete --app "$SIDE_APP" --bucket "$BUCKET" --wait 60 > "$run/gone-delete.txt" 2>&1 &
-    del_pid=$!
-    t0=$SECONDS
-    while [ $((SECONDS - t0)) -lt 30 ] && kill -0 "${pid[d]}" 2>/dev/null; do sleep 0.2; done
-    took=$((SECONDS - t0))
-    if ! kill -0 "${pid[d]}" 2>/dev/null && [ "$took" -le 10 ]; then
-      pass "node d (new) stopped ${took}s after the $old_short CLI's app delete began, with no marker"
-    else fail "node d (new) still served $SIDE_APP ${took}s after the $old_short CLI's app delete began"; fi
-    wait "$del_pid"; RC=$?
-    if [ "$RC" = 0 ]; then pass "$old_short CLI app delete of $SIDE_APP: $(tail -n 1 "$run/gone-delete.txt")"
-    else fail "$old_short CLI app delete of $SIDE_APP: exit $RC: $(tr '\n' ' ' < "$run/gone-delete.txt" | cut -c1-400)"; fi
+    moto_from=$(( $(wc -l < "$run/moto.log") + 1 ))
+    ready=0
+    for _ in {1..60}; do
+      if marker_ready "$moto_from"; then ready=1; break; fi
+      sleep 0.25
+    done
+    if [ "$ready" != 1 ]; then
+      fail "$SIDE_APP: expected repeated full reads and HTTP 404 for the change marker"
+    else
+      pass "$SIDE_APP polled twice with no change marker"
+      log_from=$(( $(wc -l < "$run/d.log") + 1 ))
+      old app delete --app "$SIDE_APP" --bucket "$BUCKET" --wait 60 > "$run/gone-delete.txt" 2>&1 &
+      del_pid=$!
+      t0=$SECONDS
+      while [ $((SECONDS - t0)) -lt 30 ] && kill -0 "${pid[d]}" 2>/dev/null; do sleep 0.2; done
+      took=$((SECONDS - t0))
+      if ! kill -0 "${pid[d]}" 2>/dev/null && [ "$took" -le 10 ]; then
+        wait "${pid[d]}"; RC=$?
+        if deleted_exit "$RC" "$log_from"; then
+          pass "node d (new) stopped ${took}s after the $old_short CLI's app delete began, with no marker"
+        else fail "node d (new) exited unexpectedly (exit $RC, see d.log)"; fi
+      else fail "node d (new) still served $SIDE_APP ${took}s after the $old_short CLI's app delete began"; fi
+      wait "$del_pid"; RC=$?
+      if [ "$RC" = 0 ]; then pass "$old_short CLI app delete of $SIDE_APP: $(tail -n 1 "$run/gone-delete.txt")"
+      else fail "$old_short CLI app delete of $SIDE_APP: exit $RC: $(tr '\n' ' ' < "$run/gone-delete.txt" | cut -c1-400)"; fi
+    fi
   fi
   if kill -0 "${pid[d]}" 2>/dev/null; then stop_node d; else wait "${pid[d]}" 2>/dev/null; pid[d]=; fi
   sleep 26
