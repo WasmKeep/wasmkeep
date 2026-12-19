@@ -264,7 +264,23 @@ The text under a version's heading is its GitHub release text
   another actor's name served reads, then answered every write with 503
   "local database is ahead of the bucket" without saying why. Each event
   now fails with an actor error whose log line names the database, the
-  actor it belongs to and the actor it was opened for.
+  actor it belongs to and the actor it was opened for. Removing the
+  node's local files is no remedy, and neither is `actor delete`, which
+  fails at the same open: the bucket prefix must be fixed
+  ([Troubleshooting](docs/troubleshooting.md#a-database-that-belongs-to-another-actor)).
+- **The remaining paths that could close a batched hold's database under
+  it now keep the connection or give the hold up** (#812). An event's end
+  that dropped the instance (a trap, a delete, a WASI 0.3 event) after a
+  clean stop's deadline cut its capture's hand-off now waits for that
+  work, as #757 did for the other sites. An activation that failed after
+  taking the kept database (reading its metadata, starting capture or the
+  first snapshot, or a component missing the actor's exports) gives the
+  connection back. As a backstop, a batched hold whose database closed
+  while its capture was on, or with boundaries marked and not captured,
+  is given up (counted `failure`) instead of reported flushed, and the
+  next event restores from the bucket instead of opening the file again
+  under the hold. The read of an operator delete's marks, dropped by a
+  shutting-down runtime, no longer trips the debug check.
 - **Local evidence of an actor's head is dropped on a record below its
   generation** (ADR 0035, hardening of 2026-12-18). A process that kept
   an actor's head from a hold, then read the actor's record at a lower

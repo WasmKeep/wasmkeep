@@ -374,8 +374,17 @@ pub(super) async fn pump(
                 .then(|| db.next_bounded_capture())
                 .flatten()
         })
-        .await?
-        .flatten();
+        .await?;
+    // No database open: its marked commits, if any, are in no segment and
+    // can no longer be captured. Never forgotten as captured (#812).
+    let Some(plan) = plan else {
+        if replica.unacknowledged_events() > 0 {
+            return Err(format!(
+                "{REPLICATION_STOPPED}: the database closed with boundaries not captured"
+            ));
+        }
+        return Ok(true);
+    };
     let Some(plan) = plan else {
         // The database has nothing left to capture: its count holds.
         replica.forget_marked();
@@ -655,6 +664,14 @@ impl ActorState {
         }
     }
 
+    /// Whether the actor's database is closed under a hold whose capture
+    /// token lives: its connection was lost with commits that may be in no
+    /// segment. The token ends only at a `Flushed` barrier (or before a
+    /// deleted database closes), so no clean close leaves it (#812).
+    pub(super) fn database_lost(&self) -> bool {
+        self.live.is_none() && self.db.is_none() && self.held.as_ref().is_some_and(Held::captures)
+    }
+
     /// The actor's database, wherever it is now.
     pub(super) fn db_at(&mut self) -> DbAt<'_> {
         if let Some(live) = self.live.as_mut() {
@@ -785,6 +802,14 @@ impl ActorState {
                 tracing::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "batched capture could not start");
                 return Some(Barrier::GaveUp(Dropped::Failure));
             }
+            // The database closed while the hold's capture token lived
+            // (the token ends only at a barrier, before any close there):
+            // its connection was lost under the hold, with commits that
+            // may be in no segment. Never `Flushed` (#812).
+            if self.database_lost() {
+                tracing::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), "the database closed under its batched hold; the hold is given up");
+                return Some(Barrier::GaveUp(Dropped::Failure));
+            }
             // No completion jobs: the step before a drop applies them
             // itself, and a job it posted would cut it short (the mailbox
             // serves a job that arrives during the step first).
@@ -893,6 +918,12 @@ impl ActorState {
     /// token. A strict hold, or one not restored, has nothing to do.
     pub(super) async fn ensure_batched_capture(&mut self) -> Result<(), String> {
         if self.batched_replica().is_none() {
+            return Ok(());
+        }
+        // No database open (a hold restored, nothing opened yet): nothing
+        // to enable, and no token is made, so a live token always means a
+        // database was captured under it (`database_lost`, #812).
+        if self.live.is_none() && self.db.is_none() {
             return Ok(());
         }
         let Some(held) = self.held.as_mut() else {

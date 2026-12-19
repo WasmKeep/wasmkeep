@@ -234,8 +234,12 @@ impl ActorState {
                     .map_err(|e| e.to_string())??
                 }
             };
+            // A batched hold's resident database may hold commits not
+            // captured yet: work dropped before it runs (a runtime shutting
+            // down) closes it without the live-hold check (#757, #812).
+            let work = super::host::Unrun::new(db);
             let (db, out) = tokio::task::spawn_blocking(move || {
-                let mut db = db;
+                let mut db = work.run();
                 let out = read(&mut db);
                 (db, out)
             })

@@ -220,6 +220,25 @@ app no longer has. A bucket outage does not make a node behind: every node keeps
 
 Every flag and its default is in the [CLI reference](reference/cli.md).
 
+## A database that belongs to another actor
+
+Every event of an actor answers 500 `actor error`, and its `event failed` log line says
+`database ... belongs to actor TENANT/CLASS/X, not TENANT/CLASS/Y: its history was copied or
+restored under another actor's name`.
+
+- **Cause:** the objects under actor Y's prefix in the bucket are another actor's history, copied
+  there by hand. The restore replays them as they are, so the database records X's address, and
+  opening it for Y is refused. Nothing is rewritten and nothing of X is touched; X still serves.
+  No WasmKeep command writes such a copy (`backup restore` reads the archive of the same app).
+- **What does not fix it:** removing the node's local files of Y. The next restore replays the
+  same copied history and is refused again. `wasmkeep actor delete` of Y fails the same way: it
+  opens the database to read its delete and alarm marks, and a move of Y answers busy on every
+  attempt.
+- **Do:** fix the bucket prefix. Put Y's own history back under it (the objects that were there
+  before the copy), or remove the copied objects. The fix is in the bucket, never on a node. A
+  node that holds Y keeps its restored copy until that hold ends (Y hibernates once idle, or
+  the node is drained); the next restore reads the fixed prefix.
+
 ## Signature refusals
 
 Calls between nodes (forwards, takes, alarm hand-offs, the ingress proofs) carry an HMAC signature
