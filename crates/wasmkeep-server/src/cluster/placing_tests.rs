@@ -451,3 +451,27 @@ async fn asking_first_charges_nothing() {
         ));
     }
 }
+
+/// Section 5's budget forgets nodes gone from the view (issue #848), as
+/// the moves by load's does: a node replaced under a new id leaves no
+/// credit behind, and nodes coming and going grow nothing.
+#[tokio::test(start_paused = true)]
+async fn the_budget_forgets_nodes_gone_from_the_view() {
+    let a = placing_node("a").await;
+    let x = actor("x");
+    for i in 0..5 {
+        let id = format!("b{i}");
+        set_peer(&a, &id, peer(true, Some(load(0, 10)), 1));
+        assert!(matches!(
+            a.choose_placement(&x, load(50, 50), true),
+            Choice::Place { .. }
+        ));
+        a.peers.write().unwrap().remove(&id);
+    }
+    // Any choice that reads the view prunes it, one that keeps included.
+    assert_eq!(
+        a.choose_placement(&x, load(19, 81), true),
+        Choice::Keep("floor")
+    );
+    assert_eq!(a.placing.budget_nodes(), 0);
+}
