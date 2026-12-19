@@ -608,7 +608,7 @@ you do.
      held, with nothing restored, is cancelled too: rerun it after the
      repair.
    - On a report `check` reads clean, two other changes in progress are
-     ended under the hold too (0.17): one still asking for its grant that
+     ended under the hold too (0.17.1): one still asking for its grant that
      the keeper does not grant is forgotten, as a refusal would; and a
      `sealed` source whose target opened the range, the directory naming
      that target, is finished from its commit, as it would be once the
@@ -616,7 +616,7 @@ you do.
      ask again.
    - On a clean report with a shard not held, `repair` returns the report
      and changes nothing; any other failure to plan is an error, never a
-     clean map (0.17).
+     clean map (0.17.1).
 
    It runs `check` again after its steps and returns the last report;
    run it again if it says a move is still running.

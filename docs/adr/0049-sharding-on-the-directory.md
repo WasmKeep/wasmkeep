@@ -1984,9 +1984,10 @@ clean report too.
   names that shard. When the copy is the only one left, reopening is
   still allowed. Before, it reopened the copy whenever the map named its
   shard and no shard served the range, and once `check` read clean the
-  source's fuller copy could be dropped. A copy reopened takes the
-  version of the map its shard knows, or at least 1 (#850): once it
-  serves, it no longer reads as never opened.
+  source's fuller copy could be dropped. A reopen raises any range it
+  reopens, not only a copy never opened, to the version of the map its
+  shard knows, and at least 1 (`max(version, 1, meta)`, #850): once it
+  serves, a copy never opened no longer reads as never opened.
 - **The model.** Both sweeps of restores run a third kind of history: a
   split with one reopening (its first last page lost, the clock past the
   close budget, then writes to keys of the upper half that only the new

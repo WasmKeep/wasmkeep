@@ -7,6 +7,24 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.17.1 (unreleased)
+
+### Fixed
+
+- **`repair` on a clean report raises a plan error other than a refusal**
+  (#850). The loop that plans on a clean report (#835) returned the
+  report on any error of the plan, in all five SDKs; it now does so only
+  when the plan is refused (a shard not held), and raises any other
+  error instead of reading a map as clean. `Admin::clear_aside` now
+  raises any range it reopens to the map version its shard knows
+  (`max(version, 1, meta)`), not only a copy that was never opened: a
+  reopened copy no longer reads as never opened (version 0). The C SDK
+  adds `wk_shard_repair_run`, the loop over a `wk_shard_repair_io`, for
+  tests; Go, Python and C test the loop over a fake io. ADR 0049 and the
+  runbook name the two other actions `repair` takes on a clean report,
+  and the ADR a cause of a target round ahead of its source with no
+  restore.
+
 ## 0.17.0 (unreleased)
 
 ### Added
@@ -289,19 +307,6 @@ The text under a version's heading is its GitHub release text
   is not held, and a source that cancelled itself before the hold, can
   still lose a target's newer copy, until the guard itself sets the
   copy aside.
-- **`repair` on a clean report raises a plan error other than a refusal**
-  (#850). The loop that plans on a clean report (#835) returned the
-  report on any error of the plan, in all five SDKs; it now does so only
-  when the plan is refused (a shard not held), and raises any other
-  error instead of reading a map as clean. `Admin::clear_aside`, when it
-  reopens a copy that was never opened, now gives the range the map's
-  version this shard knows (at least 1): the reopened copy no longer
-  reads as never opened (version 0). The C SDK adds
-  `wk_shard_repair_run`, the loop over a `wk_shard_repair_io`, for tests;
-  Go, Python and C test the loop over a fake io. ADR 0049 and the
-  runbook name the two other actions `repair` takes on a clean report,
-  and the ADR a cause of a target round ahead of its source with no
-  restore.
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither
