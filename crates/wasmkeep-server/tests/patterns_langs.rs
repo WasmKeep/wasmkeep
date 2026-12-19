@@ -229,6 +229,77 @@ async fn map_under_split(engine: &str, addr: SocketAddr) {
     );
 }
 
+/// Keys at the SDK's length limit stay whole (two keys differing in their
+/// last byte are two keys, whatever the front's path buffer), a key past it
+/// is refused, and a listing past 256 KiB comes back whole (C and Zig).
+async fn long_keys_and_big_listing(engine: &str, addr: SocketAddr) {
+    let c = client();
+    let api = format!("http://{addr}/actor/app/main");
+    for len in 1019..=1025usize {
+        let stem = "q".repeat(len - 1);
+        let (a, b) = (format!("{stem}a"), format!("{stem}b"));
+        if len > 1024 {
+            assert_eq!(
+                send(&c, "PUT", format!("{api}/kv/{a}"), "v").await.0,
+                414,
+                "{engine} PUT {len}"
+            );
+            assert_eq!(
+                send(&c, "GET", format!("{api}/kv/{a}"), "").await.0,
+                414,
+                "{engine} GET {len}"
+            );
+            continue;
+        }
+        assert_eq!(
+            send(&c, "PUT", format!("{api}/kv/{a}"), "va").await.0,
+            200,
+            "{engine} {len}"
+        );
+        assert_eq!(
+            send(&c, "PUT", format!("{api}/kv/{b}"), "vb").await.0,
+            200,
+            "{engine} {len}"
+        );
+        assert_eq!(
+            send(&c, "GET", format!("{api}/kv/{a}"), "").await,
+            (200, "va".into()),
+            "{engine} {len}"
+        );
+        assert_eq!(
+            send(&c, "GET", format!("{api}/kv/{b}"), "").await,
+            (200, "vb".into()),
+            "{engine} {len}"
+        );
+        // Deleting one leaves the other (and any shorter key) alone.
+        assert_eq!(
+            send(&c, "DELETE", format!("{api}/kv/{a}"), "").await,
+            (200, "1\n".into()),
+            "{engine} {len}"
+        );
+        assert_eq!(
+            send(&c, "GET", format!("{api}/kv/{b}"), "").await,
+            (200, "vb".into()),
+            "{engine} {len}"
+        );
+    }
+    // 300 keys of 1,000 bytes: 300 KB of listing.
+    let mut keys = Vec::new();
+    for i in 0..300 {
+        let key = format!("big-{i:04}{}", "k".repeat(1000 - 8));
+        assert_eq!(
+            send(&c, "PUT", format!("{api}/kv/{key}"), "v").await.0,
+            200,
+            "{engine} {i}"
+        );
+        keys.push(key);
+    }
+    let (status, listed) = send(&c, "GET", format!("{api}/kv?prefix=big-"), "").await;
+    assert_eq!(status, 200, "{engine}");
+    assert_eq!(listed.len(), 300 * 1001, "{engine}: the listing is whole");
+    assert_eq!(listed.lines().collect::<Vec<_>>(), keys, "{engine}");
+}
+
 /// The aggregation tree `views`: adds from four fronts while setup grows
 /// the tree from 2 to 8 leaves (directory splits), every add counted once.
 async fn tree_under_growth(engine: &str, addr: SocketAddr) {
@@ -349,6 +420,7 @@ async fn c() {
     let data = tempfile::tempdir().unwrap();
     let (addr, stop) = start(data.path(), &app).await;
     map_under_split("c", addr).await;
+    long_keys_and_big_listing("c", addr).await;
     tree_under_growth("c", addr).await;
     let _ = stop.send(());
 }
@@ -362,6 +434,7 @@ async fn zig() {
     let data = tempfile::tempdir().unwrap();
     let (addr, stop) = start(data.path(), &app).await;
     map_under_split("zig", addr).await;
+    long_keys_and_big_listing("zig", addr).await;
     tree_under_growth("zig", addr).await;
     let _ = stop.send(());
 }

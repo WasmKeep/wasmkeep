@@ -100,3 +100,65 @@ test "the default policy passes its own check" {
     bad.max_shards = 0;
     try std.testing.expect(wk.shard.checkPolicy(&bad) != null);
 }
+
+test "the policy's shard bound is the directory's" {
+    var p = wk.shard.defaultPolicy();
+    try std.testing.expect(wk.shard.checkPolicy(&p) == null);
+    p.max_shards = 65;
+    try std.testing.expect(wk.shard.checkPolicy(&p) == null);
+    p.max_shards = 4096;
+    try std.testing.expect(wk.shard.checkPolicy(&p) == null);
+    p.max_shards = 4097;
+    try std.testing.expectEqualStrings("max_shards must be 1 to 4096", wk.shard.checkPolicy(&p).?);
+}
+
+test "a report line stays inside its buffer" {
+    const Raw = @TypeOf(@as(wk.shard.Report, undefined).raw);
+    const Line = std.meta.Child(@TypeOf(@as(Raw, undefined).lines));
+    const shards = [_]u64{ 1, 22, 333, 4444 };
+    var line = std.mem.zeroes(Line);
+    line.kind = wk.c.WK_SHARD_LINE_TWO;
+    line.span.unbounded = true;
+    line.shards = &shards;
+    line.shard_count = shards.len;
+    var report = wk.shard.Report{ .raw = std.mem.zeroes(Raw) };
+    report.raw.lines = &line;
+    report.raw.line_count = 1;
+    var full: [128]u8 = undefined;
+    const want = report.line(0, &full);
+    try std.testing.expectEqualStrings("two 0-max 1,22,333,4444", want);
+    // An empty buffer: nothing written, nothing scanned.
+    var empty: [0]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), report.line(0, &empty).len);
+    // Exact-size buffers from the heap: a write or scan past one is caught.
+    for (1..want.len + 3) |size| {
+        const buf = try std.testing.allocator.alloc(u8, size);
+        defer std.testing.allocator.free(buf);
+        @memset(buf, 'x');
+        const got = report.line(0, buf);
+        try std.testing.expectEqualStrings(want[0..@min(size - 1, want.len)], got);
+    }
+}
+
+test "a cloned map client owns its own snapshot" {
+    var users = wk.kv.MapClient.init("kv", "m");
+    defer users.deinit();
+    var entry = std.mem.zeroes(wk.c.wk_directory_entry);
+    entry.target = "kv/m.0";
+    entry.version = 1;
+    entry.unbounded = true;
+    var map = wk.directory.Map{ .raw = std.mem.zeroes(wk.c.wk_directory_map) };
+    map.raw.version = 1;
+    map.raw.entries = &entry;
+    map.raw.count = 1;
+    users.routeSnapshot(&map);
+    var copy = users.clone();
+    defer copy.deinit();
+    try std.testing.expect(copy.raw.has_snapshot);
+    try std.testing.expect(copy.raw.snapshot.entries != users.raw.snapshot.entries);
+    // A change of route frees the old snapshot; the copy keeps its own.
+    users.routeShape(2);
+    try std.testing.expect(!users.raw.has_snapshot);
+    try std.testing.expectEqual(@as(usize, 1), copy.raw.snapshot.count);
+    try std.testing.expectEqualStrings("kv/m.0", std.mem.sliceTo(copy.raw.snapshot.entries[0].target, 0));
+}

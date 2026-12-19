@@ -13,14 +13,14 @@ var ready = false;
 const admin = wk.shard.Admin.init("kv", "users");
 const views = wk.aggregate.Client.init("views").routeDirectory();
 
-/// The answer, built up.
-var out_buf: [256 * 1024]u8 = undefined;
-var out_len: usize = 0;
+/// The answer, built up: it grows to what the answer needs (a listing of
+/// 1,000 keys of 1,024 bytes is about a megabyte), never cut short. A
+/// failed allocation traps, as the C SDK's does.
+const gpa = std.heap.c_allocator;
+var out: std.ArrayList(u8) = .empty;
 
 fn put(bytes: []const u8) void {
-    const n = @min(bytes.len, out_buf.len - out_len);
-    @memcpy(out_buf[out_len..][0..n], bytes[0..n]);
-    out_len += n;
+    out.appendSlice(gpa, bytes) catch @trap();
 }
 
 fn param(query: []const u8, name: []const u8) ?u64 {
@@ -36,6 +36,7 @@ fn kvFailed(err: wk.kv.Error) wk.Response {
     return switch (err) {
         error.Conflict => wk.reply(409, "conflict\n", .{}),
         error.Closed => wk.reply(503, "closed\n", .{}),
+        error.KeyTooLong => wk.reply(414, "key longer than {d} bytes\n", .{wk.kv.max_key_len}),
         else => wk.reply(502, "{s}\n", .{wk.kv.lastError()}),
     };
 }
@@ -70,7 +71,7 @@ fn reportReply(r: *wk.shard.Report) wk.Response {
     }
     const clean = r.clean();
     put(if (clean) "clean\n" else "not clean\n");
-    return wk.replyBytes(if (clean) 200 else 409, "text/plain", out_buf[0..out_len]);
+    return wk.replyBytes(if (clean) 200 else 409, "text/plain", out.items);
 }
 
 fn adminRoute(op: []const u8, query: []const u8) wk.Response {
@@ -108,7 +109,7 @@ fn adminRoute(op: []const u8, query: []const u8) wk.Response {
                 put(std.fmt.bufPrint(&line, "{s} -\n", .{name}) catch unreachable);
             }
         }
-        return wk.replyBytes(200, "text/plain", out_buf[0..out_len]);
+        return wk.replyBytes(200, "text/plain", out.items);
     } else if (std.mem.eql(u8, op, "check") or std.mem.eql(u8, op, "repair")) {
         const highest = param(query, "highest");
         var r = if (std.mem.eql(u8, op, "repair") and highest != null)
@@ -126,7 +127,7 @@ pub fn fetch(req: *wk.Request) !wk.Response {
         users.routeShape(2);
         ready = true;
     }
-    out_len = 0;
+    out.clearRetainingCapacity();
     const q = std.mem.indexOfScalar(u8, req.path, '?');
     const path = if (q) |i| req.path[0..i] else req.path;
     const query = if (q) |i| req.path[i + 1 ..] else "";
@@ -141,7 +142,7 @@ pub fn fetch(req: *wk.Request) !wk.Response {
             put(keys.at(i));
             put("\n");
         }
-        return wk.replyBytes(200, "text/plain", out_buf[0..out_len]);
+        return wk.replyBytes(200, "text/plain", out.items);
     }
     if (std.mem.startsWith(u8, path, "/admin/")) return adminRoute(path[7..], query);
     if (std.mem.startsWith(u8, path, "/hit/") and post) {

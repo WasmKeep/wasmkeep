@@ -274,6 +274,13 @@ pub const MapClient = struct {
         c.wk_kv_map_route_directory(&self.raw);
     }
 
+    /// An independent client (a snapshot route's map is copied deeply);
+    /// call `deinit` on both. Never copy a `MapClient` by assignment: the
+    /// copies would share one snapshot.
+    pub fn clone(self: *const MapClient) MapClient {
+        return .{ .raw = c.wk_kv_map_copy(&self.raw) };
+    }
+
     /// How long a request follows the map through refusals.
     pub fn retryFor(self: *MapClient, ms: u64) void {
         self.raw.retry_for_ms = ms;

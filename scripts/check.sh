@@ -255,8 +255,10 @@ if $full || $sdk_ts || $sdk_py || $sdk_go || $sdk_c || $sdk_zig || $sdk_d || $sd
   fi
   # The Zig SDK's clients over the C SDK, natively.
   if [ -f sdks/zig/test/run.sh ] && { $full || $sdk_c || $sdk_zig; }; then
-    if command -v zig >/dev/null 2>&1; then sdks/zig/test/run.sh
-    else skip 'Zig (zig not installed)'; fi
+    # $ZIG may hold a command and its arguments (ZIG="python -m ziglang"), as sdks/zig/test/run.sh reads it.
+    # shellcheck disable=SC2086
+    if ${ZIG:-zig} version >/dev/null 2>&1; then sdks/zig/test/run.sh
+    else skip 'Zig (no zig on PATH, and ZIG does not run)'; fi
   fi
   # The D and MoonBit request-body readers, built as core modules and run
   # under Node against a fake host (sdks/test/fake-http.mjs).

@@ -184,6 +184,18 @@ The text under a version's heading is its GitHub release text
   cancel only: a change `repair` takes on from its commit, and the
   protocol's own guard after the hold is lifted, can still empty a target
   copy that is ahead of its source (#835).
+- **C and Zig scaling-pattern callers: bounds, ownership and limits.**
+  `wk_shard_line_format` (Zig `Report.line`) no longer reads or writes past
+  a zero-length or small buffer; a mapped listing keeps at most `limit` keys
+  while it merges the shards' pages and refuses a page larger than asked;
+  a snapshot-routed `wk_kv_map` is single-owner (new `wk_kv_map_copy`, Zig
+  `MapClient.clone`) and frees its old snapshot on a change of route; a
+  routing hint with an embedded NUL names no shard; and the policy check
+  accepts `max_shards` up to 4,096, as the Rust SDK does. The C and Zig
+  sharded-kv examples no longer truncate a key over 1,019 bytes or a
+  listing over 256 KiB. CI runs the Zig SDK's unit tests, the C sanitizer
+  run stops on undefined behaviour, and the adapter inspection fails when
+  `wasm-tools print` fails.
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither
