@@ -70,6 +70,8 @@ def read_logs(paths):
             rec[outcome] += 1
 
     sent, resolved = set(), set()
+    # k161 patch (2026-12-19): each probe log's adds go to that log's page, not to the last log's.
+    page_of, acked_by = {}, {}
     for path in paths:
         with open(path, encoding="utf-8") as handle:
             for number, line in enumerate(handle, 1):
@@ -88,6 +90,7 @@ def read_logs(paths):
                     bump("paid", event["outcome"])
                 elif kind == "start" and event.get("probe"):
                     probes["page"] = event["page"]
+                    page_of[path] = event["page"]
                 elif kind == "probe-sent":
                     sent.add((path, event["n"]))
                 if kind in ("visible", "not-visible", "probe-err") and "n" in event:
@@ -97,23 +100,27 @@ def read_logs(paths):
                     if (event.get("leaf") or 0) >= FAN_IN:
                         probes["visible_under_middle"].append(event["visible_s"])
                     probes["acked"] += 1
+                    acked_by[path] = acked_by.get(path, 0) + 1
                 elif kind == "not-visible":
                     probes["not_visible"] += 1
                     probes["acked"] += 1
+                    acked_by[path] = acked_by.get(path, 0) + 1
                 elif kind == "probe-err":
                     probes["errors"] += 1
                     # A probe add without an answer may still count.
                     if event.get("outcome") == "unknown":
                         bump("total", "unknown")
-                        bump(f"page:{probes.get('page', '?')}", "unknown")
-    page = probes.get("page")
-    probes["unresolved"] = len(sent - resolved)
-    for _ in range(probes["unresolved"]):
+                        bump(f"page:{page_of.get(path, '?')}", "unknown")
+    unresolved = sent - resolved
+    probes["unresolved"] = len(unresolved)
+    for path, _n in unresolved:
         bump("total", "unknown")
-        bump(f"page:{page or '?'}", "unknown")
-    if page is not None and probes["acked"]:
-        for name in ("total", f"page:{page}"):
-            series.setdefault(name, {"ack": 0, "unknown": 0})["ack"] += probes["acked"]
+        bump(f"page:{page_of.get(path, '?')}", "unknown")
+    for path, n in acked_by.items():
+        page = page_of.get(path)
+        if page is not None and n:
+            for name in ("total", f"page:{page}"):
+                series.setdefault(name, {"ack": 0, "unknown": 0})["ack"] += n
     return series, probes
 
 

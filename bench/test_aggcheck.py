@@ -72,6 +72,20 @@ class Judge(unittest.TestCase):
         self.assertEqual(self.series["paid"], {"ack": 1, "unknown": 1})
         self.assertEqual(self.series["page:probe"], {"ack": 2, "unknown": 0})
 
+    def test_each_probe_log_credits_its_own_page(self):
+        rehearsal = [
+            json.dumps({"t": "start", "probe": True, "page": "rehearsal"}),
+            json.dumps({"t": "visible", "n": 1, "visible_s": 1.0}),
+            json.dumps({"t": "probe-sent", "n": 2}),  # unresolved in this log
+        ]
+        self.paths[1:1] = logs(rehearsal)
+        series, probes = aggcheck.read_logs(self.paths)
+        counts = dict(GOOD, total=7, **{"page:rehearsal": 1})
+        report = aggcheck.judge(series, counts, {"gaps": 0}, probes, False, None)
+        self.assertTrue(report["ok"], report["problems"])
+        self.assertEqual(series["page:rehearsal"], {"ack": 1, "unknown": 1})
+        self.assertEqual(series["page:probe"], {"ack": 2, "unknown": 0})
+
     def test_a_good_root_passes(self):
         report = self.judge(GOOD)
         self.assertTrue(report["ok"], report["problems"])
