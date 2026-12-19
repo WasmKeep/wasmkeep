@@ -14,13 +14,10 @@ use std::sync::{Arc, Mutex, Weak};
 
 /// What the pool asks of a member mailbox.
 pub(crate) trait Member: Send + Sync {
-    /// Residents it holds (reservations not yet returned).
-    fn resident(&self) -> usize;
-    /// Its least recently active idle resident not being evicted: when it
-    /// was last active (ms), if any.
-    fn oldest_idle(&self) -> Option<u64>;
-    /// Asks that resident to hibernate.
-    fn evict_oldest(&self);
+    /// Last activity of the oldest idle candidate above the floor.
+    fn oldest_idle(&self, floor: usize) -> Option<u64>;
+    /// Rechecks the floor and marks a victim under one registry lock.
+    fn evict_oldest(&self, floor: usize) -> bool;
     /// Slots already on their way back (evicting, or closing).
     fn returning(&self) -> usize;
     /// Its callers waiting for a slot.
@@ -262,11 +259,14 @@ impl ResidentPool {
         }
         let victim = members
             .iter()
-            .filter(|(m, floor)| m.resident() > *floor)
-            .filter_map(|(m, _)| Some((m.oldest_idle()?, m)))
-            .min_by_key(|(last, _)| *last);
-        if let Some((_, m)) = victim {
-            m.evict_oldest();
+            .filter_map(|(m, floor)| Some((m.oldest_idle(*floor)?, m, *floor)))
+            .min_by_key(|(last, _, _)| *last);
+        if let Some((_, m, floor)) = victim {
+            if !m.evict_oldest(floor) {
+                // The candidate changed during the scan. Another member
+                // may still have an idle resident, with no wake-up due.
+                self.released();
+            }
             return;
         }
         // No member above its floor has an idle resident (every member at
@@ -275,9 +275,8 @@ impl ResidentPool {
         if let Some((m, _)) = members
             .iter()
             .find(|(m, _)| std::ptr::eq(Arc::as_ptr(m).cast::<()>(), caller))
-            && m.oldest_idle().is_some()
         {
-            m.evict_oldest();
+            m.evict_oldest(0);
         }
     }
 
