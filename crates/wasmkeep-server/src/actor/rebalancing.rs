@@ -878,35 +878,53 @@ fn held_ordinary(inner: &ServiceInner, cluster: &Cluster) -> Vec<Ordinary> {
         .collect();
     let app_deleted = inner.tombstone_seen.load(Ordering::Acquire);
     // Whether each class spreads or is kept apart: never moved by load.
+    // `apart` is set on both classes of a pair (`Placing::companion` reads
+    // an entry either way round), so this covers each side.
     let fixed: HashMap<String, bool> = read(&inner.classes)
         .iter()
         .map(|(name, c)| (name.clone(), c.spread || c.apart.is_some()))
         .collect();
-    let moving = lock(&inner.moves);
-    let restoring = lock(&inner.restoring);
-    let taken = lock(&inner.rebalance.taken);
-    let taking = lock(&inner.rebalance.taking);
-    addresses
+    // The reads that take other locks first (the mailboxes', the
+    // sockets', the cluster's, the connectors'), each on its own; then the
+    // four busy maps together, as `held_spread` holds them, calling into
+    // nothing else.
+    let mut pools: HashMap<String, Vec<String>> = HashMap::new();
+    let read: Vec<Ordinary> = addresses
         .into_iter()
         .filter_map(|address| {
             let fixed = *fixed.get(address.class())?;
+            let resident_for = inner.mailboxes.resident_for(&address)?;
             let named = (address.class().to_owned(), address.name().to_owned());
             Some(Ordinary {
-                resident_for: inner.mailboxes.resident_for(&address)?,
-                taken: taken.get(&address).map(|at| at.elapsed()),
+                resident_for,
+                taken: None,
                 fixed,
                 busy: app_deleted
-                    || moving.contains_key(&address)
-                    || restoring.contains_key(&address)
-                    || taking.contains_key(&address)
                     || requested.contains(&named)
                     || deleting.contains(&named)
                     || cluster.is_parked(&address),
                 in_event: inner.mailboxes.busy(&address),
                 sockets: u64::try_from(inner.sockets.of(&address, None).len()).unwrap_or(u64::MAX),
-                pools: inner.connectors.totals_of(address.class()),
+                pools: pools
+                    .entry(address.class().to_owned())
+                    .or_insert_with(|| inner.connectors.totals_of(address.class()))
+                    .clone(),
                 address,
             })
+        })
+        .collect();
+    let moving = lock(&inner.moves);
+    let restoring = lock(&inner.restoring);
+    let taken = lock(&inner.rebalance.taken);
+    let taking = lock(&inner.rebalance.taking);
+    read.into_iter()
+        .map(|mut o| {
+            o.taken = taken.get(&o.address).map(|at| at.elapsed());
+            o.busy = o.busy
+                || moving.contains_key(&o.address)
+                || restoring.contains_key(&o.address)
+                || taking.contains_key(&o.address);
+            o
         })
         .collect()
 }

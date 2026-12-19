@@ -62,6 +62,16 @@ async fn fill(node: &Node, id: &str, names: &[String]) {
     }
 }
 
+/// Moves by load of this test's process that ended `moved` (nextest runs
+/// each test in a process of its own).
+fn moved_total() -> u64 {
+    let series = r#"wasmkeep_load_moves_total{tenant="default",app="default",outcome="moved"}"#;
+    let page = wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default());
+    page.lines()
+        .find_map(|l| l.strip_prefix(series)?.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 fn names(prefix: &str, n: usize) -> Vec<String> {
     (0..n).map(|i| format!("{prefix}{i}")).collect()
 }
@@ -179,6 +189,7 @@ async fn a_rejoining_node_is_filled_by_moves_and_nothing_flaps() {
     // Five and four of twelve: neither is above the other by a quarter.
     until_quiet(&[&a, &b], Duration::from_secs(2), Duration::from_secs(20)).await;
     let before = starts(&[&a, &b]);
+    let moved_before = moved_total();
     // c rejoins empty: 9 of 36, a fill of 250; a and b are above.
     let c = load_node("c", dirs[2].path(), &store, true).await;
     settle().await;
@@ -190,13 +201,19 @@ async fn a_rejoining_node_is_filled_by_moves_and_nothing_flaps() {
     )
     .await;
     let moved = starts(&[&a, &b, &c]) - before;
-    // Three actors were above the fill (two on a, one on b); a start that
-    // ended busy is tried again, so a few more starts than that, never a
-    // move back from c.
+    // Three actors were above the fill (two on a, one on b). A sender
+    // still counts an actor whose move is in flight, so with two in flight
+    // it can send one more than its excess: c may pass the fill by one per
+    // sender (ADR 0057, section 4's overshoot, `2(N - 1)` of it), seen
+    // here as four done and 3/2/4. Every move goes toward c, none back. A
+    // start can end `busy` and be tried again, so starts are bounded more
+    // loosely.
+    let done = moved_total() - moved_before;
     let residents = [&a, &b, &c].map(|n| n.service.resident());
-    assert!(moved <= 6, "{moved} moves, residents {residents:?}");
+    assert!(done <= 5, "{done} moves done, residents {residents:?}");
+    assert!(moved <= 6, "{moved} started, residents {residents:?}");
     assert!(
-        residents.iter().all(|r| (2..=4).contains(r)),
+        residents.iter().all(|r| (2..=5).contains(r)),
         "{residents:?}"
     );
     assert_eq!(c.service.load_moves_started_for_tests(), 0);
