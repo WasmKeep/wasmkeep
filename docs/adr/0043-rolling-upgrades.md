@@ -1490,9 +1490,10 @@ the writer: `keys: app change marker` (since 0.17, no word; [ADR
 0028, amendment of 2026-12-18](0028-actors-that-end.md#amendment-of-2026-12-18-one-change-marker-per-app-017)).
 Every 0.17 writer writes the marker below the floor too, since no older
 node reads it; a node relies on it (reads the app's keys only when it
-changed) only once the app's floor is 0.17, when no writer that does not
-write it may write to the app. `cluster upgrade finalize` at 0.17 writes
-each app's marker.
+changed) only once the app's floor is 0.17. The floor refuses most
+writers older than 0.17. The upgrade page lists the
+[exceptions](../deploy/upgrading-to-0.17.md#one-change-marker-per-app-fewer-reads-at-rest-after-the-finalize).
+`cluster upgrade finalize` at 0.17 writes each app's marker.
 
 ## Not settled
 

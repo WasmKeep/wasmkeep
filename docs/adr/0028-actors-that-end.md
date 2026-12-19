@@ -674,9 +674,11 @@ reads the marker again a period later.
   a resumed run), so the nodes still stop within a period or two of it.
 - **A format with a floor.** A CLI of 0.16 writes no marker. Nodes rely
   on it only once the app's upgrade floor is 0.17 (`wasmkeep cluster
-  upgrade finalize`), which refuses every writer older than 0.17 (ADR
-  0043, sections 3 and 5); until then they read the six keys every
-  period, so a 0.16 CLI's delete is seen within a period during the roll.
+  upgrade finalize`). The floor refuses most writers older than 0.17
+  (ADR 0043, sections 3 and 5). The upgrade page lists the
+  [exceptions](../deploy/upgrading-to-0.17.md#one-change-marker-per-app-fewer-reads-at-rest-after-the-finalize).
+  Until the finalize, nodes read the six keys every period, so a 0.16
+  CLI's delete is seen within a period during the roll.
   A node reads the floor every minute until it finds 0.17, then reads
   the keys once more at its next period. A request of a 0.16 CLI sent
   before the finalize and landing after it is seen within the minute.

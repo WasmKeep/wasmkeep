@@ -21,10 +21,11 @@
 //!
 //! **A format with a floor** ([`crate::upgrade::APP_CHANGE_MARKER`]):
 //! writers of 0.16 do not write the marker. A node relies on it only once
-//! the app's upgrade floor is at [`SINCE`] ([`in_force`]), so once no
-//! writer older than 0.17 may write to the app (ADR 0043, sections 3 and
-//! 5); until then it reads the six every period as before, and a 0.16
-//! CLI's delete is seen within a period. The floor only goes up, so a node
+//! the app's upgrade floor is at [`SINCE`] ([`in_force`]) (ADR 0043, sections
+//! 3 and 5). The floor refuses most writers older than 0.17. See
+//! `docs/deploy/upgrading-to-0.17.md` for the exceptions. Until then a
+//! node reads the six every period as before, and a 0.16 CLI's delete
+//! is seen within a period. The floor only goes up, so a node
 //! reads it until it finds it at [`SINCE`], then no more.
 //!
 //! What is never relied on: the marker's body (any change counts, its
