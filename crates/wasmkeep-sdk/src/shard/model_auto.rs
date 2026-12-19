@@ -852,6 +852,48 @@ fn an_aside_range_is_reopened_or_dropped_only_under_the_hold() {
     assert_eq!(aside(lo, auto::AsideHow::Drop { rows: 0 }).0, 409);
 }
 
+/// #850: a copy never opened (version 0, a target's copy set aside with
+/// its change), reopened once it is the only copy, takes the map's version
+/// the shard knows (at least 1): it no longer reads as never opened.
+#[test]
+fn a_reopened_copy_never_opened_takes_the_maps_version() {
+    let r = Run::new(36, small());
+    let me = shard(0);
+    let (ranges, known) = node::ranges_in(&mut r.w.ctx(&me, true)).unwrap();
+    let (lo, hi) = (ranges[0].lo, ranges[0].hi);
+    {
+        let mut c = r.w.ctx(&me, true);
+        let n = c
+            .exec(
+                "UPDATE wasmkeep_shard_ranges SET state = 'aside', version = 0 WHERE lo = ?1",
+                &[node::pt(lo)],
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        // The shard knows a later map than its range's: the reopen takes it.
+        c.exec(
+            "UPDATE wasmkeep_shard_meta SET version = ?1 WHERE id = 1",
+            &[Value::Integer(known as i64 + 4)],
+        )
+        .unwrap();
+        c.flush().unwrap();
+    }
+    r.w.set_hold(Some("m"));
+    let (s, b) =
+        r.w.deliver(
+            DRIVER,
+            &me,
+            "aside",
+            &auto::encode_aside(lo, hi, auto::AsideHow::Reopen),
+        )
+        .unwrap();
+    assert_eq!((s, Reader::new(&b).u64()), (200, Some(1)));
+    let (ranges, _) = node::ranges_in(&mut r.w.ctx(&me, true)).unwrap();
+    let x = ranges.iter().find(|x| x.lo == lo).unwrap();
+    assert_eq!(x.state, State::Serving);
+    assert_eq!(x.version, known + 4, "{ranges:?}");
+}
+
 // ---------------------------------------------------------------------
 // M2: each stop of A4 that a fault sweep does not reach, run directed.
 

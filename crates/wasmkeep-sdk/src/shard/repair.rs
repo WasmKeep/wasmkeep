@@ -964,6 +964,10 @@ pub(crate) trait RepairIo {
     fn apply(&mut self, step: &RepairStep) -> Result<(), Error>;
     /// Waits a little; `false` once the repair's time is out.
     fn wait(&mut self) -> bool;
+    /// The plan of a report: [`plan`] (a test replaces it).
+    fn plan(&mut self, names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
+        plan(names, report)
+    }
 }
 /// Whether a change the repair started or took over is still running: a
 /// source's change of the kind `move`.
@@ -994,14 +998,17 @@ pub(crate) fn run(names: &Names, io: &mut impl RepairIo) -> Result<Report, Error
         // A clean report may still hold a change the hold must end (#835:
         // a source put back inside its copy, the keeper still granting,
         // its target holding a copy the guard would empty once the hold is
-        // lifted). Its plan runs when it has a step past the counters.
+        // lifted). Its plan runs when it has a step past the counters. A
+        // refused plan (a shard not held) leaves it as it is; any other
+        // error is raised (#850).
         let steps = if report.clean() {
-            match plan(names, &report) {
+            match io.plan(names, &report) {
                 Ok(s) if s.iter().any(|s| !matches!(s, RepairStep::Raise { .. })) => s,
-                _ => return Ok(report),
+                Ok(_) | Err(Error::Refused(_)) => return Ok(report),
+                Err(e) => return Err(e),
             }
         } else {
-            plan(names, &report)?
+            io.plan(names, &report)?
         };
         if last.as_ref() == Some(&steps) {
             return Ok(report);

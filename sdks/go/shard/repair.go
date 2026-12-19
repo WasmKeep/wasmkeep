@@ -1,6 +1,7 @@
 package shard
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/wasmkeep/wasmkeep/sdks/go/internal/wire"
@@ -522,30 +523,65 @@ func (a *Admin) Repair(highest uint64) (Report, error) {
 		return Report{}, err
 	}
 	deadline := a.io.NowMs() + setupForMs
+	return repairRun(a.names, repairIo{
+		report: func() (Report, error) { return a.Check(&highest) },
+		apply:  a.applyStep,
+		wait: func() bool {
+			if a.io.NowMs() >= deadline {
+				return false
+			}
+			a.io.SleepMs(50)
+			return true
+		},
+	})
+}
+
+// repairIo is what a repair's loop reaches: check, a step's call, a wait
+// (false once the repair's time is out), and the plan (RepairPlan when
+// nil; a test sets it).
+type repairIo struct {
+	report func() (Report, error)
+	apply  func(Step) error
+	wait   func() bool
+	plan   func(Names, Report) ([]Step, error)
+}
+
+// repairRun is the repair's loop (ADR 0049, section 9): check, the plan,
+// its steps (one move at a time, waited for), then check again, until the
+// report is clean with nothing to end (#835) or a plan repeats.
+func repairRun(names Names, io repairIo) (Report, error) {
+	plan := io.plan
+	if plan == nil {
+		plan = RepairPlan
+	}
 	last := ""
 	for {
-		report, err := a.Check(&highest)
+		report, err := io.report()
 		if err != nil {
 			return Report{}, err
 		}
 		if repairing(report) {
-			if a.io.NowMs() >= deadline {
+			if !io.wait() {
 				return Report{}, errorOf(NotBuilt, "repair is moving a range; run repair again")
 			}
-			a.io.SleepMs(50)
 			continue
 		}
 		// A clean report may still hold a change the hold must end (#835:
 		// a source put back inside its copy, the keeper still granting,
 		// its target holding a copy the guard would empty once the hold is
-		// lifted). Its plan runs when it has a step past the counters.
-		steps, err := RepairPlan(a.names, report)
+		// lifted). Its plan runs when it has a step past the counters. A
+		// refused plan (a shard not held) leaves it as it is; any other
+		// error is raised (#850).
+		steps, err := plan(names, report)
 		if report.Clean() {
+			if errors.Is(err, ErrRefused) {
+				return report, nil
+			}
 			acts := false
 			for _, s := range steps {
 				acts = acts || s.Kind != Raise
 			}
-			if err != nil || !acts {
+			if err == nil && !acts {
 				return report, nil
 			}
 		}
@@ -567,7 +603,7 @@ func (a *Admin) Repair(highest uint64) (Report, error) {
 			if s.Kind == Move && busy {
 				continue
 			}
-			if err := a.applyStep(s); err != nil {
+			if err := io.apply(s); err != nil {
 				return Report{}, err
 			}
 			if s.Kind == Move {

@@ -1320,9 +1320,12 @@ pub(crate) fn aside<E: Env, S: Store>(
     };
     match how {
         0 => {
+            // Served again under the map this shard knows: at its version,
+            // or at least 1, so that a copy never opened (version 0) no
+            // longer reads as never opened once it serves (#850).
             transaction(env, false, |db| {
                 db.exec(
-                    "UPDATE wasmkeep_shard_ranges SET state = 'serving', held = 0 WHERE lo = ?1 AND hi IS ?2 AND state = 'aside'",
+                    "UPDATE wasmkeep_shard_ranges SET state = 'serving', held = 0, version = max(version, 1, coalesce((SELECT version FROM wasmkeep_shard_meta WHERE id = 1), 0)) WHERE lo = ?1 AND hi IS ?2 AND state = 'aside'",
                     &[pt(lo), opt_pt(hi)],
                 )
                 .map_err(sql)?;
