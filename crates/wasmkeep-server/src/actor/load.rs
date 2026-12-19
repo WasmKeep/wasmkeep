@@ -124,6 +124,12 @@ pub(super) fn load_source(
                 .as_ref()
                 .filter(|c| c.rebalance_on())
                 .and_then(|_| inner.rebalance.misplaced()),
+            // ADR 0057, section 10: only with moves by load on.
+            above: inner
+                .cluster
+                .as_ref()
+                .filter(|c| c.load_moves_on())
+                .map(|_| inner.rebalance.above()),
             ..load
         }
     })
@@ -151,6 +157,7 @@ pub(super) fn rooms(inner: &ServiceInner) -> Load {
         )),
         socket_room: Some(inner.sockets.session_room()),
         misplaced: None,
+        above: None,
     }
 }
 

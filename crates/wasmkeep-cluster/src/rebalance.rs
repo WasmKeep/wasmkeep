@@ -14,6 +14,8 @@ use crate::membership::DrainState;
 use crate::placement::{RoomLoad, best, fill};
 use std::time::Duration;
 
+pub mod by_load;
+
 /// How long a peer is seen `serving` without a break before it is a
 /// target: three heartbeat periods, the freshness horizon of ADR 0041.
 pub const SETTLE_PERIODS: u32 = 3;
@@ -261,22 +263,7 @@ pub fn decide<'a>(
         moves: Vec::new(),
         skipped: Vec::new(),
     };
-    let mine = minor(local.version);
-    verdict.paused = if !local.on {
-        Some(Pause::Off)
-    } else if local.draining || peers.iter().any(|p| p.drain_requested) {
-        Some(Pause::Draining)
-    } else if peers.iter().any(|p| p.drain != Some(DrainState::Serving))
-        || local.away.iter().any(|(_, ago)| *ago < settings.away)
-    {
-        Some(Pause::NotServing)
-    } else if mine.is_none() || peers.iter().any(|p| minor(p.version) != mine) {
-        Some(Pause::Versions)
-    } else if !local.lease_valid {
-        Some(Pause::Lease)
-    } else {
-        None
-    };
+    verdict.paused = pause(&local, peers, settings);
     if verdict.paused.is_some() {
         return verdict;
     }
@@ -310,6 +297,28 @@ pub fn decide<'a>(
         }
     }
     verdict
+}
+
+/// Why the pass may start nothing now, if so: the pauses of ADR 0040,
+/// section 14, read from one view. Moves by load (ADR 0057, section 6)
+/// pause for the same reasons, from the same view.
+pub fn pause(local: &Local<'_>, peers: &[Peer<'_>], settings: Settings) -> Option<Pause> {
+    let mine = minor(local.version);
+    if !local.on {
+        Some(Pause::Off)
+    } else if local.draining || peers.iter().any(|p| p.drain_requested) {
+        Some(Pause::Draining)
+    } else if peers.iter().any(|p| p.drain != Some(DrainState::Serving))
+        || local.away.iter().any(|(_, ago)| *ago < settings.away)
+    {
+        Some(Pause::NotServing)
+    } else if mine.is_none() || peers.iter().any(|p| minor(p.version) != mine) {
+        Some(Pause::Versions)
+    } else if !local.lease_valid {
+        Some(Pause::Lease)
+    } else {
+        None
+    }
 }
 
 /// ADR 0041, section 4's candidate conditions: a fresh load with both room

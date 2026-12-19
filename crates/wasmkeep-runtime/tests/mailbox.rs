@@ -1691,3 +1691,45 @@ fn an_actor_spawned_while_the_runtime_shuts_down_does_not_deadlock() {
         .expect("submit deadlocked on the mailbox registry");
     assert_eq!(resident, 0, "the dropped actor stayed registered");
 }
+
+/// ADR 0057: what a pass of moves by load reads of an actor. Busy while a
+/// job runs and while one waits behind it, idle between; resident for as
+/// long as its mailbox has been registered, and nothing once it hibernated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_while_a_job_runs_or_waits_and_resident_since_its_wake_up() {
+    let f = fixture(MailboxConfig::default());
+    let a = addr("busy");
+    assert!(!f.mailboxes.busy(&a));
+    assert_eq!(f.mailboxes.resident_for(&a), None);
+    f.mailboxes.submit(&a, increment).await.unwrap();
+    assert!(!f.mailboxes.busy(&a), "idle between events");
+    let first = f.mailboxes.resident_for(&a).unwrap();
+    let (go, wait) = oneshot::channel::<()>();
+    let entered = Arc::new(Notify::new());
+    let e = Arc::clone(&entered);
+    let running = tokio::spawn(f.mailboxes.submit(&a, move |_state: &mut Counter| {
+        Box::pin(async move {
+            e.notify_one();
+            let _ = wait.await;
+        })
+    }));
+    entered.notified().await;
+    assert!(f.mailboxes.busy(&a), "a job runs");
+    let queued = tokio::spawn(f.mailboxes.submit(&a, increment));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(f.mailboxes.busy(&a));
+    go.send(()).unwrap();
+    running.await.unwrap().unwrap();
+    queued.await.unwrap().unwrap();
+    assert!(!f.mailboxes.busy(&a));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(f.mailboxes.resident_for(&a).unwrap() >= first + Duration::from_millis(30));
+    f.mailboxes.hibernate(&a);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while f.mailboxes.contains(&a) {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(f.mailboxes.resident_for(&a), None);
+    assert!(!f.mailboxes.busy(&a));
+}

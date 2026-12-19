@@ -54,6 +54,8 @@ async fn receiver(refuse: bool, secret: bool) -> Arc<Cluster> {
         can_blobs: true,
         instance: None,
         can_place: false,
+        can_load_moves: false,
+        pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,
         version: String::new(),

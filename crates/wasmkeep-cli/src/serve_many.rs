@@ -443,6 +443,7 @@ async fn start_runtime(
     cluster.placement = !args.no_placement;
     cluster.wasi3 = args.experimental_wasi_0_3;
     cluster.rebalance = !args.no_rebalance;
+    cluster.rebalance_by_load = args.rebalance_by_load;
     cluster.withhold_witness = args.no_witness;
     cluster.app = format!("{tenant}/{name}");
     cluster.cluster_tls = args

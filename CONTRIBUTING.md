@@ -87,7 +87,8 @@ Actions) is split so that a pull request waits about a quarter of an hour:
   three nodes moved one at a time from the previous release to the
   candidate and one moved back
   ([the mixed-version check](docs/releasing.md#the-mixed-version-check)).
-  It gates a patch release's tag. It runs on a workstation, alone, and is
+  It gates the tag of a release that changes cluster behaviour (the
+  protocol, a bucket format or the cluster code). It runs on a workstation, alone, and is
   not part of CI or of `check.sh`.
 - **A release** needs a passing run on its commit.
 

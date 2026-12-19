@@ -124,6 +124,11 @@ pub struct NodeInfo {
     /// only such a node is a candidate, or counts in `N`. `false` from
     /// nodes that predate it, and from a process with placement off.
     pub can_place: bool,
+    /// It has moves by load on (heartbeat line 11, `load-moves`, ADR 0057,
+    /// section 10): only such a node starts them, and only such a node is
+    /// a target. `false` from nodes that predate it, and with the setting
+    /// off.
+    pub can_load_moves: bool,
     /// It reads manifest format 8, the per-class placement keys `apart` and
     /// `spread` (heartbeat line 11, `apart`, ADR 0043, section 2): a deploy
     /// that writes one is refused while a live node lacks it. `false` from
@@ -270,6 +275,11 @@ pub struct Load {
     /// section 14, amendment of 2026-11-26), counted whether or not its
     /// rebalance pass may run; `None` from a node of a version before it.
     pub misplaced: Option<u64>,
+    /// For how long this node has been above for moves by load (ADR 0057,
+    /// section 10), in seconds: written `above=<seconds|->` by a node with
+    /// the setting on, `Some(None)` for `-` (not above, or cannot tell);
+    /// `None` when not written. For `cluster status` only.
+    pub above: Option<Option<u64>>,
 }
 
 impl Load {
@@ -296,6 +306,9 @@ impl Load {
                 line.push_str(&format!(" {key}={n}"));
             }
         }
+        if let Some(above) = self.above {
+            line.push_str(&format!(" above={}", rate(above)));
+        }
         line
     }
 
@@ -312,6 +325,7 @@ impl Load {
         }
         let (mut actors, mut sockets, mut events, mut front) = (None, None, None, None);
         let (mut actor_room, mut socket_room, mut misplaced) = (None, None, None);
+        let mut above = None;
         for word in words {
             let Some((key, value)) = word.split_once('=') else {
                 continue;
@@ -324,12 +338,13 @@ impl Load {
                 "actor_room" => &mut actor_room,
                 "socket_room" => &mut socket_room,
                 "misplaced" => &mut misplaced,
+                "above" => &mut above,
                 _ => continue,
             };
             if slot.is_some() {
                 return None;
             }
-            let rate = key == "events_per_min" || key == "front_per_min";
+            let rate = key == "events_per_min" || key == "front_per_min" || key == "above";
             *slot = Some(if rate && value == "-" {
                 None
             } else {
@@ -344,6 +359,7 @@ impl Load {
             actor_room: actor_room.flatten(),
             socket_room: socket_room.flatten(),
             misplaced: misplaced.flatten(),
+            above,
         })
     }
 }
@@ -511,6 +527,7 @@ impl NodeInfo {
             can_recorded_head: words.can_recorded_head,
             can_multi_app: words.can_multi_app,
             can_place: words.can_place,
+            can_load_moves: words.can_load_moves,
             can_apart: words.can_apart,
             can_genfloor: words.can_genfloor,
             can_witness: words.can_witness,
@@ -550,7 +567,7 @@ impl NodeInfo {
     /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`,
     /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`, `connect-nats`,
     /// `connect-postgres-transactions`,
-    /// `records-removed`, `traces`, `wasi3`, `pool-total`).
+    /// `records-removed`, `traces`, `wasi3`, `pool-total`, `load-moves`).
     /// Readers ignore words they do not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
@@ -584,6 +601,7 @@ impl NodeInfo {
             (self.can_trace, "traces"),
             (self.can_wasi3, "wasi3"),
             (self.can_pool_total, crate::pool_total::WORD),
+            (self.can_load_moves, crate::rebalance::by_load::WORD),
         ]
         .into_iter()
         .filter_map(|(has, word)| has.then_some(word))
@@ -627,6 +645,7 @@ impl NodeInfo {
             can_recorded_head: words.contains(&"recorded-head"),
             can_multi_app: words.contains(&"multi-app"),
             can_place: words.contains(&"place"),
+            can_load_moves: words.contains(&crate::rebalance::by_load::WORD),
             can_apart: words.contains(&"apart"),
             can_genfloor: words.contains(&"genfloor"),
             can_witness: words.contains(&"witness"),
@@ -759,6 +778,8 @@ pub struct Membership<D, C> {
     load_source: std::sync::OnceLock<LoadFn>,
     /// Published on line 11 as `place` (ADR 0041, section 9).
     place: bool,
+    /// Published on line 11 as `load-moves` (ADR 0057, section 10).
+    load_moves: bool,
     /// Published on line 11 as `wasi3` (ADR 0048, amendment, section 6).
     wasi3: bool,
     /// Published on line 11 as `traces` (ADR 0044, section 4).
@@ -801,6 +822,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             load_source: std::sync::OnceLock::new(),
             pool_claims: std::sync::Mutex::default(),
             place: false,
+            load_moves: false,
             wasi3: false,
             traces: false,
             witness_store: std::sync::OnceLock::new(),
@@ -855,6 +877,14 @@ impl<D: Directory, C: Clock> Membership<D, C> {
     #[must_use]
     pub fn with_place(mut self, place: bool) -> Self {
         self.place = place;
+        self
+    }
+
+    /// Announces `load-moves` on line 11 (ADR 0057, section 10): this
+    /// node has moves by load on.
+    #[must_use]
+    pub fn with_load_moves(mut self, on: bool) -> Self {
+        self.load_moves = on;
         self
     }
 
@@ -1024,6 +1054,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_recorded_head: true,
             can_multi_app: true,
             can_place: self.place,
+            can_load_moves: self.load_moves,
             can_apart: true,
             // Only a node of the version that reads the generation floor
             // (ADR 0045, section 5): one of an older version, or one whose
@@ -1864,6 +1895,7 @@ mod tests {
             can_remove_records: false,
             can_wasi3: false,
             can_pool_total: false,
+            can_load_moves: false,
             pool_claims: Default::default(),
             witness_store: None,
             can_trace: false,
@@ -1935,6 +1967,7 @@ mod tests {
             can_remove_records: false,
             can_wasi3: false,
             can_pool_total: false,
+            can_load_moves: false,
             pool_claims: Default::default(),
             witness_store: None,
             can_trace: false,
@@ -2223,6 +2256,7 @@ mod tests {
             can_remove_records: false,
             can_wasi3: false,
             can_pool_total: false,
+            can_load_moves: false,
             pool_claims: Default::default(),
             witness_store: None,
             can_trace: false,
@@ -2246,6 +2280,7 @@ mod tests {
                 actor_room: None,
                 socket_room: None,
                 misplaced: None,
+                above: None,
             }),
             ..tls_node()
         }
@@ -2632,6 +2667,7 @@ mod tests {
                 actor_room: None,
                 socket_room: None,
                 misplaced: None,
+                above: None,
             })
         };
         assert_eq!(read("load actors=1 sockets=2"), ok(1, 2, None));
@@ -2736,6 +2772,7 @@ mod tests {
             actor_room: Some(95),
             socket_room: Some(930),
             misplaced: Some(3),
+            above: None,
         };
         let line = load.line();
         assert_eq!(
@@ -2756,6 +2793,46 @@ mod tests {
         }
     }
 
+    /// ADR 0057, section 10: `above=<seconds|->` after the other keys,
+    /// written only by a node with moves by load on; older readers skip
+    /// it, and the word `load-moves` is a capability word like the others.
+    #[test]
+    fn the_load_line_carries_above_and_older_readers_skip_it() {
+        let mut load = Load {
+            actors: 5,
+            sockets: 0,
+            events_per_min: None,
+            front_per_min: None,
+            actor_room: Some(95),
+            socket_room: Some(930),
+            misplaced: Some(0),
+            above: Some(Some(312)),
+        };
+        let line = load.line();
+        assert_eq!(
+            line,
+            "load actors=5 sockets=0 events_per_min=- front_per_min=- actor_room=95 socket_room=930 misplaced=0 above=312"
+        );
+        assert_eq!(Load::parse(&line), Some(load));
+        assert_eq!(frozen_parse_0_9(&line), Some((5, 0, Some(95), Some(930))));
+        load.above = Some(None);
+        assert!(load.line().ends_with(" above=-"));
+        assert_eq!(Load::parse(&load.line()), Some(load));
+        load.above = None;
+        assert!(!load.line().contains("above"));
+        assert_eq!(Load::parse(&load.line()).unwrap().above, None);
+        assert_eq!(Load::parse("load actors=1 sockets=2 above=x"), None);
+        assert_eq!(Load::parse("load actors=1 sockets=2 above=1 above=2"), None);
+        assert!(NodeInfo::words(Some("take place load-moves")).can_load_moves);
+        assert!(!NodeInfo::words(Some("take place")).can_load_moves);
+        let on = NodeInfo {
+            can_load_moves: true,
+            ..loaded_node()
+        };
+        assert!(on.announces(crate::rebalance::by_load::WORD));
+        assert!(!loaded_node().announces(crate::rebalance::by_load::WORD));
+    }
+
     #[test]
     fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         let load = Load {
@@ -2766,6 +2843,7 @@ mod tests {
             actor_room: Some(88),
             socket_room: Some(997),
             misplaced: None,
+            above: None,
         };
         let line = load.line();
         assert_eq!(
@@ -2795,6 +2873,7 @@ mod tests {
             can_remove_records: false,
             can_wasi3: false,
             can_pool_total: false,
+            can_load_moves: false,
             pool_claims: Default::default(),
             witness_store: None,
             can_trace: false,
@@ -2842,6 +2921,7 @@ mod tests {
         let opted_in = NodeInfo {
             can_wasi3: true,
             can_pool_total: false,
+            can_load_moves: false,
             pool_claims: Default::default(),
             ..loaded_node()
         };
@@ -2882,6 +2962,7 @@ mod tests {
             can_remove_records: false,
             can_wasi3: false,
             can_pool_total: false,
+            can_load_moves: false,
             pool_claims: Default::default(),
             can_trace: true,
             ..loaded_node()
@@ -3005,6 +3086,7 @@ mod tests {
             actor_room: None,
             socket_room: None,
             misplaced: None,
+            above: None,
         };
         a.set_load(load);
         let body = format3(
@@ -3039,6 +3121,7 @@ mod tests {
             actor_room: None,
             socket_room: None,
             misplaced: None,
+            above: None,
         }));
         let line = |a: &Membership<&Mem, At<'_>>| {
             String::from_utf8(a.lease_payload())

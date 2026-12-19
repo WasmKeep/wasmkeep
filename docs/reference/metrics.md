@@ -142,6 +142,12 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_rebalance_moves_total` | counter | app, `outcome` (`moved`, `taken_elsewhere`, `busy`, `failed`) | Moves of a spread actor to its home. |
 | `wasmkeep_rebalance_sockets_closed_total` | counter | app | Sockets those moves closed with 1012. |
 | `wasmkeep_rebalance_paused` | gauge | app, `reason` | 1 for the reason the rebalance is paused. |
+| `wasmkeep_load_moves_started_total` | counter | app | Moves of running actors by load started ([ADR 0057](../adr/0057-moving-running-actors-by-load.md)). |
+| `wasmkeep_load_moves_total` | counter | app, `outcome` (`moved`, `taken_elsewhere`, `busy`, `failed`) | Moves by load that ended. |
+| `wasmkeep_load_moves_kept_total` | counter | app, `reason` (`rate`, `in_flight`, `sockets`, `no_target`, `share`, `rest`, `young`, `event`, `held`, `pool`) | Passes above in which an actor or the node was held back, each reason once per pass. |
+| `wasmkeep_load_moves_paused` | gauge | app, `reason` | 1 for the reason moves by load are paused. |
+| `wasmkeep_load_moves_above_seconds` | gauge | app | For how long this node has been above its app's fill. |
+| `wasmkeep_load_moves_sockets_closed_total` | counter | app | Sockets moves by load closed with 1012. |
 
 ## Bucket, restore and history
 

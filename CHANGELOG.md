@@ -9,6 +9,55 @@ The text under a version's heading is its GitHub release text
 
 ## Unreleased
 
+The heartbeat-reads change under "Changed" and a fix to the tutorial
+scripts' check-output reading merged after the commit 0.16.1 was cut
+from: they ship in the next release, not in 0.16.1.
+
+### Added
+
+- **`wasmkeep_connect_rollback_seconds{binding}`** (#631): how long each
+  rollback of a PostgreSQL transaction across calls took, until its
+  connection was given back or closed.
+- **A map can reshard itself, by size** (ADR 0049, amendment of
+  2026-12-18). `Admin::auto(policy)` gives a map a policy: at each
+  interval its keeper reads every shard's size and splits a shard above
+  `split_above` (64 MiB by default), or merges two neighbours that stayed
+  under `merge_below` together for `merge_after` readings, one change at
+  a time and never within `gap` of the last. An automatic change is an
+  ordinary one, which the keeper asks of itself. Off by default. The
+  policy stops rather than insist (a held map, an unclean `check`, a
+  single key larger than `split_above`, a change not committed, too many
+  shard numbers), and `Admin::summary()` says why in its new `auto`
+  field; only `auto` starts it again, and `auto_off()` turns it off. The
+  keeper's rows are a new pattern, `shard.auto` version 1, created at
+  the next `init`; the keeper's and shards' tables are unchanged, and an
+  SDK of 0.16 ignores the new ones. TypeScript, Go and Python have the
+  `Admin` calls and the summary's field; the policy runs on a Rust
+  keeper only.
+- **An `aside` range can be cleared** (#686). For a held map,
+  `Admin::clear_aside` reopens a range a repair set aside on the shard the
+  map names for it, or drops its rows once `check` shows another shard
+  serving all of it, given the row count `check` reported.
+- **Moving running actors by load**, off by default (`serve
+  --rebalance-by-load`, `[process] rebalance-by-load = true`; ADR 0057).
+  A node that stays above its app's fill for five minutes, by a quarter
+  over a lighter node, moves ordinary actors to lighter nodes with the
+  owner's move: one start per 3 s at most, two moves in flight shared
+  with the rebalance's moves home (which go first), the same socket
+  budget, and no actor moved again within ten minutes of a take. Spread
+  actors, actors kept apart, actors in an event, with more than 100
+  sockets or resident under five minutes stay. Paused as the rebalance
+  is, while a live node's load is too old, and while a move home can
+  start. Nodes with it on announce the word `load-moves` and write
+  `above=` on the load line; only they receive such moves, so a cluster
+  can turn it on node by node. Metrics: `wasmkeep_load_moves_started_total`,
+  `wasmkeep_load_moves_total{outcome}`,
+  `wasmkeep_load_moves_kept_total{reason}`,
+  `wasmkeep_load_moves_paused{reason}`,
+  `wasmkeep_load_moves_above_seconds` and
+  `wasmkeep_load_moves_sockets_closed_total`. `cluster status` does not
+  show it yet.
+
 ### Changed
 
 - **A SQL server's error text no longer reaches the guest** (#608, ADR
@@ -42,32 +91,20 @@ The text under a version's heading is its GitHub release text
   one more statement when it opens (`SELECT CONNECTION_ID()`, in the
   round trip of its settings), and its connect now fails if the server
   answers that with anything but one number or an error.
-
-### Added
-
-- **A map can reshard itself, by size** (ADR 0049, amendment of
-  2026-12-18). `Admin::auto(policy)` gives a map a policy: at each
-  interval its keeper reads every shard's size and splits a shard above
-  `split_above` (64 MiB by default), or merges two neighbours that stayed
-  under `merge_below` together for `merge_after` readings, one change at
-  a time and never within `gap` of the last. An automatic change is an
-  ordinary one, which the keeper asks of itself. Off by default. The
-  policy stops rather than insist (a held map, an unclean `check`, a
-  single key larger than `split_above`, a change not committed, too many
-  shard numbers), and `Admin::summary()` says why in its new `auto`
-  field; only `auto` starts it again, and `auto_off()` turns it off. The
-  keeper's rows are a new pattern, `shard.auto` version 1, created at
-  the next `init`; the keeper's and shards' tables are unchanged, and an
-  SDK of 0.16 ignores the new ones. TypeScript, Go and Python have the
-  `Admin` calls and the summary's field; the policy runs on a Rust
-  keeper only.
-- **An `aside` range can be cleared** (#686). For a held map,
-  `Admin::clear_aside` reopens a range a repair set aside on the shard the
-  map names for it, or drops its rows once `check` shows another shard
-  serving all of it, given the row count `check` reported.
-- **`wasmkeep_connect_rollback_seconds{binding}`** (#631): how long each
-  rollback of a PostgreSQL transaction across calls took, until its
-  connection was given back or closed.
+- **A process with several apps reads each node's heartbeat once a round,
+  not once per app** (ADR 0020, amendment of 2026-12-18; ADR 0038). One
+  task of the process reads every node for all its runtimes, and each
+  runtime applies every read as it lands and keeps its own verdicts. With
+  two apps on three processes, the reads of `nodes/*` drop from 4 to 2
+  GET/s per process (apps × nodes a round, not apps² × nodes). A runtime
+  that stops does not stop the reads for the others, and should the
+  process's reads stop (a fault in them), each runtime reads the nodes
+  itself after a period and a quarter, as before. No format or protocol
+  change; a process with one app reads as before, with one more round as
+  it starts. `wasmkeep_listing_seconds` now times each round of the
+  process, and `wasmkeep_heartbeat_age_milliseconds` is observed once per
+  read for the process, leaving out all of its node ids (each app's
+  runtime used to observe its siblings' heartbeats too).
 
 ### Fixed
 
@@ -102,6 +139,28 @@ The text under a version's heading is its GitHub release text
   lookup per row through the `(point, key)` index, which read every value's
   overflow pages. Same answers; a query-plan test checks the shape on the
   host's SQLite and node's.
+- **A take or an alarm hand-off whose signature does not verify is
+  refused, on every port** (issue #484, item 2; ADR 0043's table,
+  amendment of 2026-12-18). On a port other than the cluster port, with
+  `--cluster-plaintext accept`, such a request (from a peer whose clock
+  was more than a minute off, for one) had its marker stripped and was
+  served as a client's request: a guest's 200 then read as "held" or
+  "armed" to the sending node. Any request carrying `x-wasmkeep-take` or
+  `x-wasmkeep-alarm-handoff` that is not a verified node call now gets a
+  503, which a take retries and then reports as the node unavailable.
+  The node logs why, once a minute per cause (no signature, no secret
+  loaded yet, the public port under `refuse`, or a bad, expired or
+  misaddressed signature). A client sending either header also gets the
+  503 now, where it was served before.
+- **The cooldowns of actors refused here are bounded** (issue #484,
+  item 4). An actor whose takeover waited on a recorded head that was
+  not visible, or on its witness's store, kept its entry until it
+  activated on this node again, for the life of the process. Past 10,000
+  entries, a refusal of a new actor now drops those whose last step ended
+  more than a minute ago (at most one such sweep every 5 seconds). An actor still cooling down is never dropped;
+  one dropped starts its backoff again from the first step, and an idle
+  expiry pass then reads its record's last write as its idle origin, so
+  it expires later, never sooner.
 
 ## 0.16.1 (2026-12-19)
 
@@ -304,20 +363,6 @@ The text under a version's heading is its GitHub release text
     `packages.lock.json` pins every NuGet package by content hash; CI
     restores in locked mode and installs exactly .NET SDK 10.0.405, whose
     runtime patch the lock file records.
-- **A process with several apps reads each node's heartbeat once a round,
-  not once per app** (ADR 0020, amendment of 2026-12-18; ADR 0038). One
-  task of the process reads every node for all its runtimes, and each
-  runtime applies every read as it lands and keeps its own verdicts. With
-  two apps on three processes, the reads of `nodes/*` drop from 4 to 2
-  GET/s per process (apps × nodes a round, not apps² × nodes). A runtime
-  that stops does not stop the reads for the others, and should the
-  process's reads stop (a fault in them), each runtime reads the nodes
-  itself after a period and a quarter, as before. No format or protocol
-  change; a process with one app reads as before, with one more round as
-  it starts. `wasmkeep_listing_seconds` now times each round of the
-  process, and `wasmkeep_heartbeat_age_milliseconds` is observed once per
-  read for the process, leaving out all of its node ids (each app's
-  runtime used to observe its siblings' heartbeats too).
 
 ### Fixed
 

@@ -771,7 +771,8 @@ bucket controls the cluster, as with the call secret.
 - **Refusing plain HTTP** (`--cluster-plaintext refuse`, the default): a node's call
   then counts only on the cluster port. A signed call arriving on
   `--listen` is treated as a client's (access rules apply, no calling
-  actor, `internal` classes refused), and peers without a cluster
+  actor, `internal` classes refused; a take or an alarm hand-off, which
+  only a verified node call may carry, gets a 503), and peers without a cluster
   listener are not used: requests and WebSockets for actors they own get
   a 503 from this node and `actors.call` to them fails (it logs which
   peers it skips, once a minute). Clients are served on `--listen` as

@@ -1,8 +1,9 @@
 # 0057. Moving running actors by load
 
-- Status: accepted (2026-12-18, proposed and reviewed the same day), not
-  built. Statements marked *(inferred)* were not read in the code;
-  numbers marked *(chosen)* are first values, not measured.
+- Status: accepted (2026-12-18, proposed and reviewed the same day),
+  built behind `--rebalance-by-load`, off by default; see
+  [As built](#as-built). Statements marked *(inferred)* were not read in
+  the code; numbers marked *(chosen)* are first values, not measured.
 - Milestone: `0.17` (the releases that follow `0.16`): this record, then
   the build behind a setting that is off.
 - Follows: [ADR 0041](0041-placement-at-wake-up.md) (the load line, the
@@ -745,3 +746,79 @@ that ships it.
   stopping short of it (ADR 0041's `N - 2` effect).
 - The trigger's arithmetic for unequal capacities and for several nodes
   above at once: worked by hand for the cases of section 4 only.
+
+## As built
+
+The numbers are the record's. Where the code or the simulation forced a
+difference, it is said here.
+
+- **Where it lives.** The pure rule is
+  `wasmkeep_cluster::rebalance::by_load::decide`, beside
+  `rebalance::decide`, whose pause computation it shares
+  (`rebalance::pause`). The node calls it from the rebalance pass
+  (`actor/rebalancing.rs`), after the moves home, under the same lock; a
+  move by load is the owner's move (`move_resident`) keyed
+  `rebalance/load/<address>`, kept wanted by the `rebalance/` prefix.
+- **The setting.** `serve --rebalance-by-load` and `[process]
+  rebalance-by-load = true`. It is on only with placement and
+  rebalancing on; the word `load-moves` is announced only then, and the
+  load key `above=` written only then (`-` while unknown).
+- **What the build adds**, as the record listed: the mailbox now says
+  when an actor became resident (`Mailboxes::resident_for`, from its
+  mailbox's registration) and whether a job runs or waits
+  (`Mailboxes::busy`, advisory); the take's record is pruned at the
+  longer of the stay and the rest time; a take answered "no such actor"
+  ends a move as `Gone`, which neither suspects nor backs off the target
+  (moves home included); the busy set reads moves, restores, takes,
+  move requests, delete intents, the app's tombstone, parked holds and
+  the move's own backoff; `k` is counted per peer heartbeat with
+  placement's `Budget`.
+- **Metrics.** Section 11's five, and one more:
+  `wasmkeep_load_moves_started_total`, the moves started, so that starts
+  can be read against ends. `wasmkeep_load_moves_kept_total` counts each
+  reason at most once per pass, not once per actor. `outcome="failed"`
+  also counts a take refused as "no such actor".
+- **Not built in this change:** `cluster status`'s word (section 11);
+  the node publishes `above=`, and the status line reading it follows.
+- **The share's rounding at rest.** With `t` floored as well as the
+  share, a node can stay above `m` with every other node within `N - 1`
+  residents of `t` and a share of 0 everywhere: at a capacity of 100 and
+  `N = 5` the simulation saw up to 15 residents above `m` at rest
+  (about `(N - 1)^2`). Property 7 is checked with that exception (every
+  node under `m` within `N - 1` of `t`), besides the `N - 2` slack. The
+  record's "Not verified" item on small capacities is so confirmed;
+  L1's band at 3,000 residents is unaffected.
+- **What bounds the overshoot.** One start per pass, one per 3 s, and
+  two in flight bound it before `k` and the share do: the simulation's
+  largest overshoot with the real rule was 1 resident, far under
+  `(3 + 2)(N - 1)`, so no arrival check was added. The mutation "the
+  share removed" alone does not fail property 6 for that reason; the
+  named mutant also removes the pace and the in-flight count, runs a
+  pass every second and makes moves last 10 to 20 s, and then fails it
+  (overshoot up to 31).
+- **Simulation** (`sim/tests/madsim_load_moves.rs`, 200 seeds by
+  default): properties 2 to 8 and the joiner for `N` from 2 to 8.
+  Property 1 is the node-lease model's (`madsim_node_lease`); property
+  10 (`homing`) and the case of two apps sharing a resident pool are not
+  simulated, nor is the mutation "`homing` on every misplaced actor".
+  At 200 seeds the real rule fails none, with no actor moved again
+  within the rest time; the rest time removed fails property 3 on 125
+  seeds (1,330 actors moved again within 600 s, 640 of them straight
+  back to the node they left); freshness ignored fails 2 on 189; the
+  time above removed fails 4 on 200; suspicion as a pause fails 7 (the
+  band, the record's 9) on 186.
+- **Cluster tests** (`tests/cluster/load_moves.rs`): a hot node evens
+  out and stops; a rejoining node is filled and nothing moves back; a
+  drain asked during a move holds every actor once with no write lost
+  and starts no more moves; off, or toward a node without the word,
+  nothing moves. Not yet as cluster tests: the long event, the deleted
+  actor's take, the take's record over time, sockets closed with
+  `1012`, the pool share, an operator's move within the rest time; the
+  rule's unit tests cover their decisions. They are tracked in
+  [issue #799](https://github.com/WasmKeep/wasmkeep/issues/799), and are
+  needed before the setting can be on by default.
+- **Off is inert.** With the setting off the pass returns before the
+  rule: no count, no `above=` key, no metrics, and take records pruned at
+  the stay as before. On, the actors are read only once the node has
+  been above for the time, as of the previous pass, so the first move
+  starts one pass after the 300 s are reached.

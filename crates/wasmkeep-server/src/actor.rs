@@ -1070,6 +1070,19 @@ impl ActorService {
         self.inner.rebalance.taken_ago(&address)
     }
 
+    /// Tests: how many moves by load this node started so far (ADR 0057).
+    #[cfg(feature = "test-hooks")]
+    pub fn load_moves_started_for_tests(&self) -> u64 {
+        self.inner.rebalance.load_starts()
+    }
+
+    /// Tests: for how long this node has been above for moves by load, in
+    /// seconds, as of its last pass.
+    #[cfg(feature = "test-hooks")]
+    pub fn load_moves_above_for_tests(&self) -> Option<u64> {
+        self.inner.rebalance.above()
+    }
+
     /// Tests: how many rebalance passes of this node found a spread actor
     /// held here so far.
     #[cfg(feature = "test-hooks")]

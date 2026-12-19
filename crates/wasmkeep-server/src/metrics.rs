@@ -557,6 +557,20 @@ pub(crate) struct Metrics {
     /// 1 for the reason the rebalance pass is paused, 0 for the others (a
     /// gauge, by `reason`).
     pub(crate) rebalance_paused: Family<AtomicU64>,
+    /// Moves by load started (ADR 0057).
+    pub(crate) load_moves_started: Family<AtomicU64>,
+    /// Moves by load that ended, by `outcome`.
+    pub(crate) load_moves: Family<AtomicU64>,
+    /// Passes above in which an actor or the node was held back by a
+    /// limit, by `reason`.
+    pub(crate) load_moves_kept: Family<AtomicU64>,
+    /// 1 for the reason moves by load are paused (a gauge, by `reason`).
+    pub(crate) load_moves_paused: Family<AtomicU64>,
+    /// For how long this node has been above, in seconds (a gauge; 0 when
+    /// it is not).
+    pub(crate) load_moves_above_seconds: Family<AtomicU64>,
+    /// Sockets moves by load closed with 1012.
+    pub(crate) load_moves_sockets_closed: Family<AtomicU64>,
     /// Requests kept until a dead node's actor could be taken over, by
     /// kind (`request`, `websocket`) and how the wait ended.
     pub(crate) failover_waits: Family<AtomicU64>,
@@ -1658,6 +1672,44 @@ pub(crate) fn rebalance_state(
             .get_in(app, &[("reason", reason.as_str())])
             .store(u64::from(paused == Some(reason)), Ordering::Relaxed);
     }
+}
+/// The pass of moves by load (ADR 0057, section 11): why it is paused, if
+/// it is, for how long the node has been above, and the reasons something
+/// was held back in this pass.
+pub(crate) fn load_moves_state(
+    app: &str,
+    paused: Option<wasmkeep_cluster::rebalance::by_load::Pause>,
+    above: Option<Duration>,
+    kept: &[wasmkeep_cluster::rebalance::by_load::Kept],
+) {
+    for reason in wasmkeep_cluster::rebalance::by_load::Pause::ALL {
+        METRICS
+            .load_moves_paused
+            .get_in(app, &[("reason", reason.as_str())])
+            .store(u64::from(paused == Some(reason)), Ordering::Relaxed);
+    }
+    METRICS
+        .load_moves_above_seconds
+        .get_in(app, &[])
+        .store(above.map_or(0, |a| a.as_secs()), Ordering::Relaxed);
+    for reason in kept {
+        inc(&METRICS
+            .load_moves_kept
+            .get_in(app, &[("reason", reason.as_str())]));
+    }
+}
+/// A move by load started.
+pub(crate) fn load_move_started(app: &str) {
+    inc(&METRICS.load_moves_started.get_in(app, &[]));
+}
+/// A move by load ended: `moved`, `taken_elsewhere`, `busy` or `failed`,
+/// having closed `sockets`.
+pub(crate) fn load_move(app: &str, outcome: &str, sockets: u64) {
+    inc(&METRICS.load_moves.get_in(app, &[("outcome", outcome)]));
+    METRICS
+        .load_moves_sockets_closed
+        .get_in(app, &[])
+        .fetch_add(sockets, Ordering::Relaxed);
 }
 /// A rebalance move ended: `moved`, `taken_elsewhere` or `failed`, having
 /// closed `sockets`.

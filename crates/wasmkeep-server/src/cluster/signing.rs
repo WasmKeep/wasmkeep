@@ -125,6 +125,62 @@ pub(crate) fn hop_refusal(headers: &hyper::HeaderMap) -> Response<HyperOutgoingB
     refuse_if_placed(headers, unavailable("this hop is refused; retry\n"))
 }
 
+/// The markers only a node's verified call may carry: a take (ADR 0017)
+/// and an alarm hand-off (ADR 0014). Honoured on a verified call;
+/// refused on any other request, on every port (#484, item 2), never
+/// stripped and served as a client's: the sender of a take reads a 200
+/// as "held", and of a hand-off as "armed".
+pub(crate) const HOP_MARKERS: [&str; 2] = [TAKE, ALARM_HANDOFF];
+
+/// Whether `headers` carry a hop marker ([`HOP_MARKERS`]).
+pub(crate) fn carries_hop_marker(headers: &hyper::HeaderMap) -> bool {
+    HOP_MARKERS.iter().any(|m| headers.contains_key(*m))
+}
+
+/// Why a request with a hop marker is not a node's call: no signature.
+pub(super) const MARKER_UNSIGNED: &str =
+    "a take or alarm hand-off marker without a node's signature";
+/// The same: a signature, but no secret loaded to check it.
+pub(super) const MARKER_NO_SECRET: &str =
+    "a take or alarm hand-off marker before the cluster secret was loaded";
+/// The same: a signature on the public port, where no call is a node's
+/// (`--cluster-plaintext refuse`).
+pub(super) const MARKER_PUBLIC_PORT: &str = "a take or alarm hand-off marker on the public port (--cluster-plaintext refuse: node calls count only on the cluster port)";
+/// The same: a signature that does not verify off the cluster port.
+pub(super) const MARKER_BAD_SIGNATURE: &str = "a take or alarm hand-off marker under a bad, expired or misaddressed signature (clock skew? another cluster's secret?)";
+
+impl Cluster {
+    /// The answer to a request carrying a hop marker ([`HOP_MARKERS`])
+    /// that is not a verified node call (#484, item 2): 503, as a hop
+    /// refused ([`hop_refusal`]), on every port. A sender's take retries a
+    /// 503 and then reports the node unavailable, never "held"; a
+    /// hand-off reports it failed. Logs the cause, at most once a minute
+    /// per cause, with nothing the request chose.
+    pub(crate) fn refuse_unverified_marker<B>(
+        &self,
+        req: &Request<B>,
+    ) -> Response<HyperOutgoingBody> {
+        let on_cluster_port = req.extensions().get::<ArrivedOnClusterPort>().is_some();
+        let why = if !req.headers().contains_key(INTERNAL) {
+            MARKER_UNSIGNED
+        } else if self.secret.get().is_none() {
+            MARKER_NO_SECRET
+        } else if self.refuse_plaintext && !on_cluster_port {
+            MARKER_PUBLIC_PORT
+        } else {
+            MARKER_BAD_SIGNATURE
+        };
+        if self.refusal_log_due_now(why) {
+            tracing::warn!(
+                reason = why,
+                on_cluster_port,
+                "a request marked as a node's take or alarm hand-off is not a verified node call: refused with 503"
+            );
+        }
+        hop_refusal(req.headers())
+    }
+}
+
 /// The path a hop's signature covers: as the request arrived, query
 /// included, before routing cut `/actor/<class>/<name>` off it.
 pub(crate) fn hop_path<B>(req: &Request<B>) -> &str {

@@ -129,6 +129,8 @@ mod ingress_limits;
 mod legacy_layout;
 #[path = "listings.rs"]
 mod listings;
+#[path = "load_moves.rs"]
+mod load_moves;
 #[path = "node_leases.rs"]
 mod node_leases;
 #[path = "placement.rs"]
