@@ -968,37 +968,45 @@ fn begin<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Err
 /// back to an older round: it is emptied too, and the source moves past
 /// that round.
 ///
-/// So is a target that holds a page this source never sent (`have` past the
-/// mark the source records before each page): its pages came from the
-/// history the restore took back, in this round or another, and a source
+/// So is a target that holds a page this source never sent: the source
+/// records, before each attempt at a page, its `seq` and its id, and a
+/// target past that `seq`, or at it with another page's id, took a page
+/// from the history the restore took back (in this round or another, or
+/// another attempt at the same `seq` that carried later writes). A source
 /// that went on from that target's cursor would leave rows of that history
 /// in its copy, never sent again.
 pub(crate) fn behind(row: &ChangeRow, p: &Progress) -> bool {
     p.have < row.pages || erased(row, p)
 }
 /// Whether the target's copy holds pages of a history this source does
-/// not have (#686): a round past its own, or a page past the last it sent.
+/// not have (#686): a round past its own, a page past the last it tried,
+/// or at it but another attempt's.
 fn erased(row: &ChangeRow, p: &Progress) -> bool {
-    p.round.is_some_and(|r| r > row.round) || sent_of(row).is_some_and(|s| p.have > s)
+    p.round.is_some_and(|r| r > row.round)
+        || sent_of(row).is_some_and(|(s, id)| p.have > s || (p.have == s && p.last_id != id))
 }
-/// The source's mark: the highest `seq` it sent in this copy, kept in its
-/// row's `last_id` (a source reads no other use of it) as 8 bytes, in the
+/// The mark's tag: a source's `last_id` holds no other value that starts
+/// with it (a source before 0.17 kept a target's page id there, 16 random
+/// bytes).
+const SENT: &[u8] = b"wk-sent:";
+/// The source's mark: the `seq` and id of its last attempt at a page, kept
+/// in its row's `last_id` (which a source uses for nothing else), in the
 /// bucket before the page leaves, since the source flushes before every
 /// page. `None`: a row of a source before 0.17, whose mark is set by its
 /// next page.
-fn sent_of(row: &ChangeRow) -> Option<u64> {
-    <[u8; 8]>::try_from(row.last_id.as_slice())
-        .ok()
-        .map(u64::from_be_bytes)
+fn sent_of(row: &ChangeRow) -> Option<(u64, &[u8])> {
+    let rest = row.last_id.strip_prefix(SENT)?;
+    let seq = u64::from_be_bytes(rest.get(..8)?.try_into().ok()?);
+    Some((seq, &rest[8..]))
 }
-/// Records `seq` in the source's mark before the flush that precedes its
-/// page.
-fn mark_sent(db: &mut dyn Db, row: &mut ChangeRow, seq: u64) -> Result<(), Error> {
-    if sent_of(row).is_none_or(|s| s < seq) {
-        row.last_id = seq.to_be_bytes().to_vec();
-        save(db, row)?;
-    }
-    Ok(())
+fn sent_mark(seq: u64, id: &[u8]) -> Vec<u8> {
+    [SENT, &seq.to_be_bytes(), id].concat()
+}
+/// Records the attempt at page `seq` with `id` in the source's mark, before
+/// the flush that precedes the page.
+fn mark_sent(db: &mut dyn Db, row: &mut ChangeRow, seq: u64, id: &[u8]) -> Result<(), Error> {
+    row.last_id = sent_mark(seq, id);
+    save(db, row)
 }
 /// Empties the target's range (`reset`, a page of rows per call), then
 /// starts the copy again from the start. A source past the seal stays
@@ -1017,7 +1025,10 @@ fn reset_target<E: Env>(
     theirs: Option<u64>,
 ) -> Result<Next, Error> {
     let target = peer(row)?;
-    match env.call(&target, "reset", u64s(&[op_of(row)?])) {
+    // The new round goes with `reset`, and the target keeps it as it empties
+    // the range: a late page of the copy it held is refused from then on.
+    let round = row.round.max(theirs.unwrap_or(0)).saturating_add(1);
+    match env.call(&target, "reset", u64s(&[op_of(row)?, round])) {
         Ok((200, body)) if body == u64s(&[1]) => {}
         Ok((200, _)) => return Ok(Next::Yield),
         _ => return failed(env, row, now),
@@ -1025,14 +1036,14 @@ fn reset_target<E: Env>(
     row.have = Some(0);
     row.cursor = Vec::new();
     // A new copy: nothing of it sent yet.
-    row.last_id = 0u64.to_be_bytes().to_vec();
+    row.last_id = sent_mark(0, &[]);
     row.pages = 0;
     row.walked = None;
     row.started = now;
     // Past the seal stays past it (never reopened); otherwise no seal of the
     // new round is seen yet.
     let past_seal = row.sealed == row.round;
-    row.round = row.round.max(theirs.unwrap_or(0)).saturating_add(1);
+    row.round = round;
     row.sealed = if past_seal { row.round } else { 0 };
     if matches!(row.step, Step::Sealed | Step::Committed) {
         row.step = Step::Closed;
@@ -1134,13 +1145,18 @@ fn send<E: Env>(env: &mut E, row: &ChangeRow, page: &Page) -> Option<Progress> {
         _ => None,
     }
 }
-fn new_page(env: &mut impl Env, row: &ChangeRow) -> Result<Page, Error> {
+/// A page of the next `seq`, with a new id, recorded in the source's mark
+/// (#686); the caller flushes before it leaves.
+fn new_page(env: &mut impl Env, row: &mut ChangeRow) -> Result<Page, Error> {
+    let seq = row.have.ok_or_else(corrupt)? + 1;
+    let id = env.random().to_vec();
+    mark_sent(env, row, seq, &id)?;
     Ok(Page {
         op: op_of(row)?,
         lo: row.lo,
         hi: row.hi,
-        seq: row.have.ok_or_else(corrupt)? + 1,
-        id: env.random().to_vec(),
+        seq,
+        id,
         after: row.cursor.clone(),
         end: Vec::new(),
         last: 0,
@@ -1159,7 +1175,7 @@ fn walk<E: Env, S: Store>(
     row: &mut ChangeRow,
     now: u64,
 ) -> Result<Next, Error> {
-    mark_sent(env, row, row.have.ok_or_else(corrupt)? + 1)?;
+    let mut page = new_page(env, row)?;
     if !flush(env)? {
         return uploading(now);
     }
@@ -1172,7 +1188,6 @@ fn walk<E: Env, S: Store>(
         config.page_rows.clamp(1, PAGE_ROWS),
         config.page_bytes,
     )?;
-    let mut page = new_page(env, row)?;
     page.end = match (more, rows.last()) {
         (true, Some(last)) => walk_cursor(last.point, &last.key),
         _ => WALKED.to_vec(),
@@ -1237,11 +1252,10 @@ fn send_delta<E: Env>(
     all: bool,
     now: u64,
 ) -> Result<Next, Error> {
-    mark_sent(env, row, row.have.ok_or_else(corrupt)? + 1)?;
+    let mut page = new_page(env, row)?;
     if !flush(env)? {
         return uploading(now);
     }
-    let mut page = new_page(env, row)?;
     page.after = WALKED.to_vec();
     page.end = WALKED.to_vec();
     page.rows = rows;
@@ -1463,6 +1477,12 @@ fn clean<E: Env, S: Store>(
         // after its `done`).
         Ok((409, body)) if body.starts_with(b"stale: that change has ended here") => {}
         _ => return failed(env, row, now),
+    }
+    // A guard that passes ends the backoff of one that failed (a target
+    // still uploading answers 503).
+    if row.backoff != 0 {
+        succeeded(row);
+        save(env, row)?;
     }
     if store.delete_range(env, row.lo, row.hi, config.clean_rows.max(1))? > 0 {
         return Ok(Next::Yield);
@@ -2141,7 +2161,10 @@ fn target_reset<E: Env, S: Store>(
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
     let batch = config.clean_rows.max(1);
-    let op = one(body, 1)?[0];
+    let mut r = Reader::new(body);
+    let op = num(&mut r)?;
+    // The source's new round, after the `op`, from 0.17 (#686).
+    let round = r.u64().unwrap_or(0);
     let row = match target_row(env, caller, op)? {
         Ok(Some(row)) => Some(row),
         Ok(None) => return text_answer(409, "stale: that change has ended here"),
@@ -2152,6 +2175,12 @@ fn target_reset<E: Env, S: Store>(
         if row.step == Step::Open {
             return text_answer(409, "open: an opened range is never reset");
         }
+        // A reset of a round this target already holds is done: it emptied
+        // the range for that round, and a late or repeated call would empty
+        // the copy that came after it (a source before 0.17 sends none).
+        if round != 0 && round <= row.round {
+            return Ok((200, u64s(&[1])));
+        }
         if store.delete_range(env, row.lo, row.hi, batch)? == batch {
             return Ok((200, u64s(&[0])));
         }
@@ -2159,6 +2188,7 @@ fn target_reset<E: Env, S: Store>(
         row.cursor = Vec::new();
         row.last_id = Vec::new();
         row.sealed = 0;
+        row.round = row.round.max(round);
         save(env, &row)?;
     }
     if !flush(env)? {

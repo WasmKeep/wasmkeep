@@ -141,34 +141,36 @@ function begin(env: Env, r: ChangeRow, now: bigint): Next {
  * back to an older round: it is emptied too, and the source moves past
  * that round.
  *
- * So is a target that holds a page this source never sent (`have` past the
- * mark the source records before each page): its pages came from the
- * history the restore took back, in this round or another, and a source
- * that went on from that target's cursor would leave rows of that history
- * in its copy, never sent again. */
+ * So is a target that holds a page this source never sent: the source
+ * records, before each attempt at a page, its `seq` and its id, and a target
+ * past that `seq`, or at it with another page's id, took a page from the
+ * history the restore took back (in this round or another, or another
+ * attempt at the same `seq` that carried later writes). A source that went
+ * on from that target's cursor would leave rows of that history in its
+ * copy, never sent again. */
 export function behind(r: ChangeRow, p: Progress): boolean { return p.have < r.pages || erased(r, p); }
 /** Whether the target's copy holds pages of a history this source does not
- * have (#686): a round past its own, or a page past the last it sent. */
+ * have (#686): a round past its own, a page past the last it tried, or at it
+ * but another attempt's. */
 function erased(r: ChangeRow, p: Progress): boolean {
     const sent = sentOf(r);
-    return (p.round !== undefined && p.round > r.round) || (sent !== undefined && p.have > sent);
+    return (p.round !== undefined && p.round > r.round) || (sent !== undefined && (p.have > sent.seq || (p.have === sent.seq && !eq(p.lastId, sent.id))));
 }
-/** The source's mark: the highest `seq` it sent in this copy, kept in its
- * row's `lastId` (a source reads no other use of it) as 8 bytes, in the
- * bucket before the page leaves, since the source flushes before every
- * page. undefined: a row of a source before 0.17, whose mark is set by its
- * next page. */
-function sentOf(r: ChangeRow): bigint | undefined {
-    return r.lastId.length === 8 ? new DataView(r.lastId.buffer, r.lastId.byteOffset, 8).getBigUint64(0) : undefined;
+/** The mark's tag: a source's `lastId` holds no other value that starts with
+ * it (a source before 0.17 kept a target's page id there, 16 random bytes). */
+const SENT = new TextEncoder().encode('wk-sent:');
+/** The source's mark: the `seq` and id of its last attempt at a page, kept in
+ * its row's `lastId` (which a source uses for nothing else), in the bucket
+ * before the page leaves, since the source flushes before every page.
+ * undefined: a row of a source before 0.17, whose mark is set by its next
+ * page. */
+function sentOf(r: ChangeRow): { seq: bigint; id: Uint8Array } | undefined {
+    const b = r.lastId, n = SENT.length;
+    if (b.length < n + 8 || !eq(b.subarray(0, n), SENT))
+        return undefined;
+    return { seq: new DataView(b.buffer, b.byteOffset + n, 8).getBigUint64(0), id: b.subarray(n + 8) };
 }
-/** Records `seq` in the source's mark before the flush that precedes its page. */
-function markSent(env: Env, r: ChangeRow, seq: bigint): void {
-    const sent = sentOf(r);
-    if (sent === undefined || sent < seq) {
-        r.lastId = u64s(seq);
-        saveChange(env, r);
-    }
-}
+const sentMark = (seq: bigint, id: Uint8Array): Uint8Array => { const b = new Uint8Array(SENT.length + 8 + id.length); b.set(SENT); b.set(u64s(seq), SENT.length); b.set(id, SENT.length + 8); return b; };
 /** Empties the target's range (`reset`, a page of rows per call), then
  * starts the copy again from the start. A source past the seal stays closed
  * and sends the copy and the seal again, never reopening.
@@ -180,7 +182,10 @@ function markSent(env: Env, r: ChangeRow, seq: bigint): void {
  * page, and a page of a history the restore took back (#686). That is not a
  * reopening, and does not count toward the reopen limit. */
 function resetTarget(env: Env, r: ChangeRow, now: bigint, theirs?: bigint): Next {
-    const a = callOrFail(env, peer(r), 'reset', u64s(opOf(r)));
+    // The new round goes with `reset`, and the target keeps it as it empties
+    // the range: a late page of the copy it held is refused from then on.
+    const other = theirs ?? 0n, round = sat((r.round > other ? r.round : other) + 1n);
+    const a = callOrFail(env, peer(r), 'reset', u64s(opOf(r), round));
     if (a?.status !== 200)
         return failed(env, r, now);
     if (!eq(a.body, u64s(1n)))
@@ -188,14 +193,14 @@ function resetTarget(env: Env, r: ChangeRow, now: bigint, theirs?: bigint): Next
     r.have = 0n;
     r.cursor = new Uint8Array();
     // A new copy: nothing of it sent yet.
-    r.lastId = u64s(0n);
+    r.lastId = sentMark(0n, new Uint8Array());
     r.pages = 0n;
     r.walked = undefined;
     r.started = now;
     // Past the seal stays past it (never reopened); otherwise no seal of the
     // new round is seen yet.
-    const pastSeal = r.sealed === r.round, other = theirs ?? 0n;
-    r.round = sat((r.round > other ? r.round : other) + 1n);
+    const pastSeal = r.sealed === r.round;
+    r.round = round;
     r.sealed = pastSeal ? r.round : 0n;
     if (r.step === 'sealed' || r.step === 'committed')
         r.step = 'closed';
@@ -255,15 +260,20 @@ function send(env: Env, r: ChangeRow, page: Page): Progress | undefined {
         throw e;
     }
 }
+/** A page of the next `seq`, with a new id, recorded in the source's mark
+ * (#686); the caller flushes before it leaves. */
 function newPage(env: Env, r: ChangeRow): Page {
-    return { op: opOf(r), lo: r.lo, hi: r.hi, seq: (r.have ?? corrupt()) + 1n, id: env.random(), after: r.cursor, end: new Uint8Array(), last: 0n, seal: new Uint8Array(), rows: [], absent: [], round: r.round };
+    const seq = (r.have ?? corrupt()) + 1n, id = env.random();
+    r.lastId = sentMark(seq, id);
+    saveChange(env, r);
+    return { op: opOf(r), lo: r.lo, hi: r.hi, seq, id, after: r.cursor, end: new Uint8Array(), last: 0n, seal: new Uint8Array(), rows: [], absent: [], round: r.round };
 }
 function walk(env: Env, store: Store, config: Config, r: ChangeRow, now: bigint): Next {
-    markSent(env, r, (r.have ?? corrupt()) + 1n);
+    const page = newPage(env, r);
     if (!flush(env))
         return now + 50n;
     const [rows, more] = store.rowsAfter(env, r.lo, r.hi, parseCursor(r.cursor), Math.max(1, Math.min(config.pageRows, PAGE_ROWS)), config.pageBytes);
-    const page = newPage(env, r), last = rows.at(-1);
+    const last = rows.at(-1);
     page.end = more && last ? walkCursor(last.point, last.key) : WALKED;
     page.rows = rows;
     const p = send(env, r, page);
@@ -307,10 +317,9 @@ export function deltaPage(db: Db, store: Store, c: Config): DeltaPage {
     return p;
 }
 function sendDelta(env: Env, r: ChangeRow, d: DeltaPage, last: bigint, seal: Uint8Array, now: bigint): Next {
-    markSent(env, r, (r.have ?? corrupt()) + 1n);
+    const page = newPage(env, r);
     if (!flush(env))
         return now + 50n;
-    const page = newPage(env, r);
     Object.assign(page, { after: WALKED, end: WALKED, rows: d.rows, absent: d.absent, last, seal });
     const p = send(env, r, page);
     if (!p)
@@ -430,6 +439,12 @@ function clean(env: Env, store: Store, c: Config, r: ChangeRow, now: bigint): Ne
     const a = callOrFail(env, peer(r), 'open', u64s(opOf(r), r.round, r.version ?? corrupt()));
     if (a?.status !== 200 && !(a?.status === 409 && new TextDecoder().decode(a.body).startsWith('stale: that change has ended here')))
         return failed(env, r, now);
+    // A guard that passes ends the backoff of one that failed (a target
+    // still uploading answers 503).
+    if (r.backoff !== 0n) {
+        succeeded(r);
+        saveChange(env, r);
+    }
     if (store.deleteRange(env, r.lo, r.hi, Math.max(c.cleanRows, 1)) > 0n)
         return 'yield';
     const v = r.version ?? corrupt();
@@ -687,7 +702,9 @@ function targetDrop(env: Env, store: Store, c: Config, caller: string, body: Uin
  * starts again; answers 1 once done. A target with no row for the change
  * has nothing to empty. Never an opened range. */
 function targetReset(env: Env, store: Store, c: Config, caller: string, body: Uint8Array): Reply {
-    const batch = Math.max(c.cleanRows, 1), op = one(body)[0];
+    const batch = Math.max(c.cleanRows, 1), rd = new Reader(body), op = num(rd);
+    // The source's new round, after the `op`, from 0.17 (#686).
+    const round = rd.u64() ?? 0n;
     let r = targetRow(env, caller, op);
     if (!r)
         return textReply(409, 'stale: that change has ended here');
@@ -699,12 +716,19 @@ function targetReset(env: Env, store: Store, c: Config, caller: string, body: Ui
     if (r) {
         if (r.step === 'open')
             return textReply(409, 'open: an opened range is never reset');
+        // A reset of a round this target already holds is done: it emptied
+        // the range for that round, and a late or repeated call would empty
+        // the copy that came after it (a source before 0.17 sends none).
+        if (round !== 0n && round <= r.round)
+            return { status: 200, body: u64s(1n) };
         if (store.deleteRange(env, r.lo, r.hi, batch) === BigInt(batch))
             return { status: 200, body: u64s(0n) };
         r.have = 0n;
         r.cursor = new Uint8Array();
         r.lastId = new Uint8Array();
         r.sealed = 0n;
+        if (round > r.round)
+            r.round = round;
         saveChange(env, r);
     }
     return flush(env) ? { status: 200, body: u64s(1n) } : textReply(503, 'not durable: still uploading');
