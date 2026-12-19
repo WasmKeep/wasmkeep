@@ -140,6 +140,20 @@ from: they ship in the next release, not in 0.16.1.
   the next runtime due reads the peer itself. A runtime still waiting for
   another's early read when its period ends also plans that read again
   in its next period.
+- **A source put back by a restore never leaves its target a copy of the
+  history the restore took back** (#686): `page` and `progress` carry the
+  source's round after the fields of 0.16, a target refuses a page or an
+  `open` of an older round, and a source empties a target whose copy is
+  past the last page it sent or past its round, then copies again. A
+  source records that page in its change row before the page leaves.
+  Rust and TypeScript. A target of 0.15 refuses the new pages; upgrade
+  every shard before resharding.
+- **`check` reports a range lost when a restore puts its target back
+  behind a committed source** (#786): its source has cleaned the rows and
+  no shard serves it. The new line `lost SOURCE OP RANGE` blocks, in the
+  Rust, TypeScript, Go and Python analysers; the map no longer reads
+  clean while those writes are missing. A target holding the copy sealed
+  in the source's round is opened again instead.
 - **`repair` sets a range aside only when the map names the source for
   none of it** (#686): a range it names in part serves again instead.
   Rust, TypeScript, Go and Python planners, with a shared vector.
