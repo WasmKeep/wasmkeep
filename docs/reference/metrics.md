@@ -71,6 +71,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `wasmkeep_events_total` | counter | app, `class`, `kind`, `outcome` | Events run. |
+| `wasmkeep_wasi3_pending_discards_total` | counter | app, `class` | Instances discarded because WASI 0.3 work remained pending at event end. |
 | `wasmkeep_event_duration_seconds` | histogram | app, `class`, `kind` (`fetch`, `alarm`, `websocket`, `other`) | How long guest events ran. |
 | `wasmkeep_event_fuel` | histogram | app, `class` | Wasmtime fuel units consumed per guest event; excludes host work. |
 | `wasmkeep_event_cuts_total` | counter | `reason` (`wall`, `lease`, `replica`, `stop`) | Events stopped by the host. |

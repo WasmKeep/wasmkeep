@@ -332,6 +332,12 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
             v.load(Ordering::Relaxed)
         );
     });
+    family(
+        &mut out,
+        "wasmkeep_wasi3_pending_discards_total",
+        "Instances discarded for pending WASI 0.3 work, by tenant, app and class.",
+        &m.wasi3_pending_discards,
+    );
     head(
         &mut out,
         "wasmkeep_event_duration_seconds",

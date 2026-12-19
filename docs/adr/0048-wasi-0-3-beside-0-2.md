@@ -351,6 +351,37 @@ is read again, and is unchanged from 50.0.4:
   stays the candidate route (#615); taking it is a change of its own, so
   0.16 still discards a 0.3 instance after every event.
 
+### Detecting unfinished calls on Wasmtime 50.0.5 (#615)
+
+The pin in `Cargo.lock` supports section 4 through notifications. In
+`~/.cargo/registry/src/*/wasmtime-50.0.5/src/runtime/component/`:
+
+- `concurrent/task_group_hook.rs:73-103` exposes `Store::task_group_hook`
+  and `StoreContextMut::task_group_hook` with the `task-group-hook` feature.
+  Count `TaskGroupHook::handle_start` and subtract
+  `TaskGroupHook::handle_finish` per store. The latter includes transitive
+  subtasks and outstanding guest handles. `handle_enter` and `handle_exit`
+  describe scheduling only. Poisoning also finishes groups, so a trap
+  still forces discard. Revisit coverage if Wasmtime adds `thread.set-task`.
+- `concurrent.rs:1053-1114` has hidden test helpers
+  `Store::assert_concurrent_state_empty` and
+  `Store::concurrent_state_table_size` and their `StoreContextMut` forms.
+  `ConcurrentInstanceState::pending_is_empty` (line 5661) is internal
+  (`mod.rs:107`). The `task_exit` example in `mod.rs:372-382` has no
+  implementation in the pinned component macro or WIT binding generator.
+
+In `crates/wasmkeep-server/src/actor/state.rs`, both the successful
+`ActorState::prepare` path after init and `ActorState::finish` previously
+discarded every 0.3 instance. Check the count at those boundaries. For
+HTTP this is after `wasi3::serve` has collected the body. Never drive the
+store further to wait for a group.
+
+An idle store can still hold a cached worker fiber (`concurrent.rs:5768`).
+That fiber is available for reuse and does not indicate pending guest work.
+The stack pool already reserves one stack per resident instance. The hook
+feature is compiled across the engine, so remeasure the 0.2 rows before
+release as required by section 1.
+
 ## Toolchains
 
 Which toolchains build a 0.3 component today. The probe is a world with

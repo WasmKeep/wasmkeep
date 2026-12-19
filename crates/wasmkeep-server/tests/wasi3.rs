@@ -193,6 +193,23 @@ async fn the_cpu_budget_and_the_wall_hold() {
     assert_eq!(value(addr, "POST", "/actor/t/a").await, 2);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn completed_work_keeps_instance_memory() {
+    let data = tempfile::tempdir().unwrap();
+    let addr = start(data.path(), &[("t", probe())]).await;
+    for count in 1..=3 {
+        assert_eq!(value(addr, "GET", "/actor/t/a?memory").await, count);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_work_discards_instance_memory() {
+    let data = tempfile::tempdir().unwrap();
+    let addr = start(data.path(), &[("t", probe())]).await;
+    assert_eq!(value(addr, "GET", "/actor/t/a?memory&bg=60000").await, 1);
+    assert_eq!(value(addr, "GET", "/actor/t/a?memory").await, 1);
+}
+
 /// Work a guest leaves when its event ends never runs (ADR 0048, section
 /// 4): the task's write is not in a later event, and the next event starts
 /// on a fresh instance.
@@ -399,8 +416,8 @@ fn stacks(engine: &wasmtime::Engine) -> (usize, u64) {
 /// actor does, so the stack pool sized to the instance pool is enough on
 /// an opted-in node. 100 concurrent requests to one actor never hold more
 /// than one; 24 actors each suspended mid-event (a wait on a 0.3 clock, a
-/// task left behind, an alarm set) hold one each; none is held after the
-/// events, the instances being discarded.
+/// task left behind, an alarm set) hold one each. Wasmtime caches a worker
+/// fiber per warm store. Discarded stores release theirs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_0_3_actor_holds_one_fiber_stack() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -444,16 +461,18 @@ async fn a_0_3_actor_holds_one_fiber_stack() {
     sampler.join().unwrap();
     assert!(peak.load(Ordering::Relaxed) <= 1, "{peak:?}");
 
+    assert_eq!(stacks(&engine), (1, 1));
+
     // 24 actors suspended mid-event at once, each in one of three ways.
     let tasks: Vec<_> = (0..ACTORS)
         .map(|i| {
-            let how = ["sleep=1500", "bg=50&sleep=1500", "alarm&sleep=1500"][(i % 3) as usize];
+            let how = ["sleep=1500", "bg=60000&sleep=1500", "alarm&sleep=1500"][(i % 3) as usize];
             let path = format!("/actor/t/a{i}?{how}");
             tokio::spawn(async move { request(addr, "POST", &path).await })
         })
         .collect();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while (stacks(&engine).0 as u64) < ACTORS {
+    while (stacks(&engine).0 as u64) < ACTORS + 1 {
         assert!(
             std::time::Instant::now() < deadline,
             "{:?}",
@@ -466,7 +485,7 @@ async fn a_0_3_actor_holds_one_fiber_stack() {
     // stacks, then check they are exactly one per instance.
     assert_eq!(
         (held as u64, instances),
-        (ACTORS, ACTORS),
+        (ACTORS + 1, ACTORS + 1), // The hot counter stays resident.
         "one stack per suspended 0.3 instance"
     );
     for t in tasks {
@@ -474,7 +493,15 @@ async fn a_0_3_actor_holds_one_fiber_stack() {
         assert_eq!(status, 200, "{body}");
     }
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while stacks(&engine) != (0, 0) {
+    // The counter and sleepers stay warm. The background tasks must
+    // lose their stores. The synchronous alarm may itself trap (see
+    // a_synchronous_hook_awaiting_a_0_3_import_leaves_the_node_serving).
+    let warm = (1 + ACTORS / 3)..=(1 + 2 * (ACTORS / 3));
+    loop {
+        let (held, instances) = stacks(&engine);
+        if warm.contains(&instances) && held as u64 == instances {
+            break;
+        }
         assert!(
             std::time::Instant::now() < deadline,
             "{:?}",

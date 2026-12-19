@@ -1,6 +1,7 @@
 //! Test-only actor built for WASI 0.3. `GET` returns the counter, `POST`
 //! adds one; the query adds a probe:
 //!
+//! - `memory`: increments and returns an instance-local counter
 //! - `spin`: burns guest CPU until the budget cuts it
 //! - `sleep=MS`: waits on a 0.3 clock first (a suspended task)
 //! - `bg=MS`: leaves a task that adds 1000 after MS, past the response
@@ -32,8 +33,11 @@ impl Guest for Actor {
             &[],
         )
         .map_err(|e| e.message)?;
-        storage::exec("INSERT OR IGNORE INTO counter (id, value) VALUES (1, 0)", &[])
-            .map_err(|e| e.message)?;
+        storage::exec(
+            "INSERT OR IGNORE INTO counter (id, value) VALUES (1, 0)",
+            &[],
+        )
+        .map_err(|e| e.message)?;
         Ok(())
     }
 
@@ -54,11 +58,13 @@ impl Guest for Actor {
 }
 
 fn param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
-    query.split('&').find_map(|pair| match pair.split_once('=') {
-        Some((k, v)) if k == name => Some(v),
-        None if pair == name => Some(""),
-        _ => None,
-    })
+    query
+        .split('&')
+        .find_map(|pair| match pair.split_once('=') {
+            Some((k, v)) if k == name => Some(v),
+            None if pair == name => Some(""),
+            _ => None,
+        })
 }
 
 impl Handler for Actor {
@@ -82,6 +88,12 @@ impl Handler for Actor {
                 monotonic_clock::wait_for(ms * 1_000_000).await;
                 let _ = storage::exec("UPDATE counter SET value = value + 1000 WHERE id = 1", &[]);
             });
+        }
+        if param(query, "memory").is_some() {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static COUNT: AtomicU32 = AtomicU32::new(0);
+            let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            return Ok(respond(200, count.to_string().into_bytes()));
         }
         if let Some(authority) = param(query, "fetch") {
             return Ok(respond(200, fetch(authority).await.into_bytes()));

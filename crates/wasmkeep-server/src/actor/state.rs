@@ -1191,7 +1191,7 @@ impl ActorState {
         live.start_event("request");
         let proxy = match &live.proxy {
             super::wasi3::Handler::P2(proxy) => proxy,
-            super::wasi3::Handler::P3(_) => {
+            super::wasi3::Handler::P3(..) => {
                 // Boxed: its future is large and rarely taken.
                 return Box::pin(self.request_wasi3(req, response_tx)).await;
             }
@@ -2166,6 +2166,8 @@ impl ActorState {
                 .map(|c| (Arc::clone(c), self.address.clone()));
             let (mut store, meter) = self.runtime.new_metered_async_store(host);
             let started = std::time::Instant::now();
+            let groups = super::wasi3::targets(self.runtime.engine(), self.class.pre.component())
+                .then(|| super::wasi3::Groups::install(&mut store));
             // Instantiation executes guest start functions, which can wait on
             // host I/O just like an event. Keep both the wall and ownership
             // guard active until all those functions return.
@@ -2209,8 +2211,7 @@ impl ActorState {
                 }
             };
             let core = ActorCore::new(&mut store, &instance).map_err(|e| format!("{e:#}"))?;
-            let wasi3 = super::wasi3::targets(self.runtime.engine(), self.class.pre.component());
-            let proxy = super::wasi3::Handler::new(&mut store, &instance, wasi3)
+            let proxy = super::wasi3::Handler::new(&mut store, &instance, groups)
                 .map_err(|e| format!("{e:#}"))?;
             self.live = Some(Live {
                 timing: Arc::clone(&self.timing),
@@ -2291,10 +2292,9 @@ impl ActorState {
             .map_err(|e| format!("{e:#}"))?
             .map_err(|e| e.to_string())?;
             live.store.data_mut().init_version = Some(version);
-            // A WASI 0.3 instance never outlives an event, `on-init`'s
-            // included (ADR 0048, section 4): the event that follows runs
-            // on a fresh instance, which finds `on-init` done.
-            if live.proxy.wasi3() {
+            // Init is an event too. A replacement finds init already recorded.
+            if live.proxy.pending() {
+                self.record_pending_discard();
                 self.drop_instance().await;
                 return Box::pin(self.prepare()).await;
             }
@@ -2302,6 +2302,15 @@ impl ActorState {
             self.finish_event(trapped).await;
         }
         Ok(outcome)
+    }
+
+    fn record_pending_discard(&self) {
+        crate::metrics::inc(
+            &crate::metrics::METRICS
+                .wasi3_pending_discards
+                .get_in(&self.app_labels, &[("class", self.address.class())]),
+        );
+        crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), "WASI 0.3 work pending at event end; instance discarded");
     }
 
     /// Rolls back a transaction left open, re-registers the committed alarm
@@ -2323,8 +2332,7 @@ impl ActorState {
         self.event_hold = self.hold_generation().or(self.event_hold);
         let live = self.live.as_mut()?;
         live.record_event(&self.app_labels, self.address.class(), trapped);
-        // A WASI 0.3 instance never outlives its event (ADR 0048, section 4).
-        let fresh_each_event = live.proxy.wasi3();
+        let pending = live.proxy.pending();
         // A wall-clock cut cancels the guest future, not spawn_blocking.
         // Recover its connection before rollback, replication, deletion or
         // another event can open this database again.
@@ -2415,7 +2423,10 @@ impl ActorState {
         if !delete {
             self.retire_alarm_entry(stale.take()).await;
         }
-        if (trapped || delete || fresh_each_event)
+        if pending && !trapped && !delete {
+            self.record_pending_discard();
+        }
+        if (trapped || delete || pending)
             && let Some(mut live) = self.live.take()
         {
             self.db = live.store.data_mut().db.take();
