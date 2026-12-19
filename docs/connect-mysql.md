@@ -183,8 +183,9 @@ server's is not five characters of `0-9` and `A-Z`) and the node's text
 (`duplicate key (integrity constraint violation); the server's text is
 in the node's log`). The server's message, which names the user and the
 client's host and can quote row values, goes to the node's log at
-`info`, with the same escaping, 4,096-byte cut, password replacement and
-rate as PostgreSQL's ([errors](connect-postgres.md#what-an-error-tells-you)).
+`info`, with the same escaping, password replacement (each whole
+occurrence, before the text is cut), 4,096-byte cut and rate as
+PostgreSQL's ([errors](connect-postgres.md#what-an-error-tells-you)).
 Match on `code` and `sqlstate`.
 
 **A timeout** closes the session and ends its statement with `KILL QUERY`

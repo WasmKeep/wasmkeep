@@ -135,6 +135,10 @@ struct Shared {
     /// (#627).
     narrowed: tokio::sync::watch::Receiver<bool>,
     state: tokio::sync::Mutex<State>,
+    /// Why the node is rolling it back now, while its rollback holds the
+    /// lock: what a call that finds the lock taken answers, in place of
+    /// "in flight".
+    ending: std::sync::Mutex<Option<Ended>>,
     timer: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
@@ -160,6 +164,17 @@ impl Shared {
         }
     }
 
+    /// What a call answers when it finds the transaction's lock taken: the
+    /// error of a transaction ended, if the node is rolling it back (the
+    /// timer's rollback is the same expiry as a call finds later), else
+    /// that a call is in flight.
+    fn locked(&self) -> Failure {
+        match *lock(&self.ending) {
+            Some(why) => why.failure(),
+            None => in_flight(),
+        }
+    }
+
     fn stop_timer(&self) {
         if let Some(timer) = lock(&self.timer).take() {
             timer.abort();
@@ -175,6 +190,7 @@ impl Shared {
                 return;
             };
             self.open.store(false, Ordering::SeqCst);
+            *lock(&self.ending) = Some(why);
             self.count_rollback(why);
             roll_back(*lent).await;
         }
@@ -216,6 +232,7 @@ impl Shared {
                 *state = State::Ended(Ended::TimedOut);
                 self.open.store(false, Ordering::SeqCst);
                 self.count_rollback(Ended::TimedOut);
+                *lock(&self.ending) = Some(Ended::TimedOut);
                 roll_back(*lent).await;
                 Err(Failure::Timeout)
             }
@@ -346,7 +363,7 @@ impl TxHandle {
             unreachable!("one statement")
         };
         let Ok(mut state) = shared.state.try_lock() else {
-            return Err(in_flight());
+            return Err(shared.locked());
         };
         let now = Instant::now();
         let asked = timeout_ms.map_or(super::pool::DEFAULT_TIMEOUT, |ms| {
@@ -463,7 +480,7 @@ impl TxHandle {
     async fn commit_counted(&self, event_deadline: Instant) -> Result<(), Failure> {
         let shared = &self.shared;
         let Ok(mut state) = shared.state.try_lock() else {
-            return Err(in_flight());
+            return Err(shared.locked());
         };
         if let State::Ended(why) = &*state {
             return Err(why.failure());
@@ -494,11 +511,13 @@ impl TxHandle {
                 shared.count_rollback(why);
                 // The outcome is known: the reset after it only decides
                 // whether the connection is reused. Through a pooler a
-                // COMMIT that kept nothing leaves no reset to trust.
+                // COMMIT that kept nothing leaves no reset to trust. The
+                // guest waits for it: no longer than the call has left (a
+                // connection whose reset is not answered then is closed),
+                // and never past `ROLLBACK_WAIT`.
+                let wait = ROLLBACK_WAIT.min(end.saturating_duration_since(Instant::now()));
                 let reset = match lent.wire() {
-                    Some(conn) => {
-                        tokio::time::timeout(ROLLBACK_WAIT, conn.reset_after(status)).await
-                    }
+                    Some(conn) => tokio::time::timeout(wait, conn.reset_after(status)).await,
                     None => Ok(false),
                 };
                 match reset {
@@ -552,7 +571,7 @@ impl TxHandle {
     pub(crate) async fn rollback(&self) -> Result<(), Failure> {
         let shared = &self.shared;
         let Ok(mut state) = shared.state.try_lock() else {
-            return Err(in_flight());
+            return Err(shared.locked());
         };
         let lent = shared.take(&mut state).await?;
         shared.ended(&mut state, Ended::RolledBack);
@@ -756,6 +775,7 @@ async fn begin_counted(
         revoked: AtomicBool::new(false),
         narrowed: lent.revocation(),
         state: tokio::sync::Mutex::new(State::Open(Box::new(lent))),
+        ending: std::sync::Mutex::new(None),
         timer: std::sync::Mutex::new(None),
     });
     // The node's own bound: rolled back at the deadline, whatever the guest
