@@ -160,6 +160,138 @@ async fn a_process_takes_several_apps_and_each_node_id_once() {
     shop.node_id_checked().await.unwrap();
 }
 
+/// Issue #815: a runtime whose start check is refused (another process
+/// still runs with its node id) frees its place in the process once its
+/// start guard is dropped, as a failed start drops it, so a retry in the
+/// same process starts as soon as the other process has released the id,
+/// not "already runs in this process" until every background task of
+/// the refused runtime has noticed it is gone (up to the expiry pass's
+/// 10 minutes).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_start_frees_its_place_for_the_next_try() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let other = node("a", da.path(), &store, Duration::from_secs(30)).await;
+    other.service.node_id_checked().await.unwrap();
+    settle().await;
+    let process = NodeProcess::new();
+    let build = || {
+        let runtime = Runtime::new(&RuntimeConfig {
+            max_instances: 16,
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        let component = runtime.compile(counter_wasm()).unwrap();
+        let config = {
+            let mut config = ActorConfig::new(db.path());
+            let mut cluster = ClusterConfig::new("a", "http://127.0.0.1:9", Arc::clone(&store));
+            cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+            cluster.heartbeat = Duration::from_millis(100);
+            cluster.process = Some(Arc::clone(&process));
+            config.cluster = Some(cluster);
+            config
+        };
+        ActorService::new(
+            runtime,
+            config,
+            vec![("counter".to_owned(), component, counter_wasm().to_vec())],
+        )
+    };
+    let refused = build().unwrap();
+    let starting = refused.starting();
+    let why = refused.node_id_checked().await.unwrap_err();
+    assert!(
+        why.starts_with("another process runs with this node id: "),
+        "{why}"
+    );
+    // As a failed start does: the runtime and its guard dropped.
+    drop((starting, refused));
+    // Its place is freed while the other process still runs.
+    let freed = tokio::time::timeout(Duration::from_secs(5), async {
+        while !process.serving().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        freed.is_ok(),
+        "still in the process: {:?}",
+        process.serving()
+    );
+    // The other process stops cleanly, releasing the id.
+    other.service.shutdown(Duration::from_secs(2)).await;
+    drop(other);
+    // The next try takes the place at once, and starts.
+    let again = build().unwrap_or_else(|e| panic!("the retry was refused: {e}"));
+    again.node_id_checked().await.unwrap();
+    assert_eq!(process.serving(), ["a"]);
+}
+
+/// Issue #815: a start that fails after its start check passed (as when
+/// `older_nodes` refuses), its node lease live and renewed: dropping its
+/// guard releases that lease (`released`, so the next start need not
+/// watch it for a ttl, nor take it for a twin) and frees its place; the
+/// next try in the process starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_failed_after_its_check_releases_its_lease_and_place() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let process = NodeProcess::new();
+    let build = || {
+        let runtime = Runtime::new(&RuntimeConfig {
+            max_instances: 16,
+            ..RuntimeConfig::default()
+        })
+        .unwrap();
+        let component = runtime.compile(counter_wasm()).unwrap();
+        let mut config = ActorConfig::new(data.path());
+        let mut cluster = ClusterConfig::new("a", "http://127.0.0.1:9", Arc::clone(&store));
+        cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+        cluster.heartbeat = Duration::from_millis(100);
+        cluster.process = Some(Arc::clone(&process));
+        config.cluster = Some(cluster);
+        ActorService::new(
+            runtime,
+            config,
+            vec![("counter".to_owned(), component, counter_wasm().to_vec())],
+        )
+    };
+    let failed = build().unwrap();
+    let starting = failed.starting();
+    failed.node_id_checked().await.unwrap();
+    // Live: its lease is written and renewed.
+    let key = object_store::path::Path::from("nodes/a");
+    let state = async || {
+        let body = store.get(&key).await.ok()?.bytes().await.ok()?;
+        wasmkeep_cluster::node_lease::NodeLeaseObject::decode(&body).map(|l| l.state)
+    };
+    assert_eq!(
+        state().await,
+        Some(wasmkeep_cluster::node_lease::NodeState::Live)
+    );
+    // A later step of the start fails.
+    drop((starting, failed));
+    let freed = tokio::time::timeout(Duration::from_secs(10), async {
+        while !process.serving().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        freed.is_ok(),
+        "still in the process: {:?}",
+        process.serving()
+    );
+    assert_eq!(
+        state().await,
+        Some(wasmkeep_cluster::node_lease::NodeState::Released)
+    );
+    let again = build().unwrap_or_else(|e| panic!("the retry was refused: {e}"));
+    again.node_id_checked().await.unwrap();
+    assert_eq!(process.serving(), ["a"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_ends_the_supervisor_without_a_reason() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

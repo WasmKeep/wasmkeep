@@ -199,6 +199,8 @@ async fn process_inner(
                 config.cluster = Some(cluster);
                 let service =
                     ActorService::new(runtime, config, classes).map_err(|e| e.to_string())?;
+                // As the CLI does: a failed start frees its place (#815).
+                let starting = service.starting();
                 let mut tasks = Vec::new();
                 if let Some((app, seq)) = follow {
                     service.set_deploy_seq(seq);
@@ -212,6 +214,7 @@ async fn process_inner(
                     .lock()
                     .unwrap()
                     .insert(d.node.to_owned(), service.clone());
+                starting.started();
                 Ok(AppRuntime {
                     app: wasmkeep_server::App {
                         front: None,
@@ -1137,6 +1140,57 @@ async fn an_app_removed_from_the_file_fails_over_and_the_other_resumes() {
             .status,
         421
     );
+    let r = to_reachable(p2.public, "blog.test", "POST", "/actor/counter/alice").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+}
+
+/// Issue #815: the first process started again as soon as its shop
+/// runtime reports not ready, while that runtime's stop (1.5 s,
+/// [`SlowStop`]) still renews its node lease. The new shop-1 runtime's
+/// start check rightly refuses; the refused runtime frees its place in
+/// the process, so the supervisor's next try starts once the old one has
+/// released, within the wait for every app to start (not "node shop-1
+/// already runs in this process" until that wait ends).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_started_again_while_its_last_one_stops_starts_once_it_released() {
+    if !over_tls() {
+        return;
+    }
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let slow = Arc::new(SlowStop {
+        inner: Arc::clone(&store),
+        slow: AtomicBool::new(false),
+        delay: Duration::from_millis(1_500),
+    });
+    let p1 = process(
+        &(Arc::clone(&slow) as Arc<dyn ObjectStore>),
+        d1.path(),
+        &SHOP_BLOG,
+    )
+    .await;
+    for host in ["shop.test", "blog.test"] {
+        let r = to_reachable(p1.public, host, "POST", "/actor/counter/alice").await;
+        assert_eq!((r.status, r.body.trim()), (200, "1"), "{host}");
+    }
+    let p2 = process(
+        &store,
+        d2.path(),
+        &[
+            def("shop-2", "acme", "shop", &["shop.test"]),
+            def("blog-2", "acme", "blog", &["blog.test"]),
+        ],
+    )
+    .await;
+    let shop1 = p1.service("shop-1").unwrap();
+    slow.slow.store(true, Ordering::SeqCst);
+    drop(p1);
+    eventually("p1 stopping", async || shop1.not_ready().is_some()).await;
+    drop(shop1);
+    // At once: every app of the new process starts (`process` waits).
+    let p1 = process(&store, d1.path(), &SHOP_BLOG[..1]).await;
+    let r = to_reachable(p1.public, "shop.test", "POST", "/actor/counter/alice").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
     let r = to_reachable(p2.public, "blog.test", "POST", "/actor/counter/alice").await;
     assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
 }

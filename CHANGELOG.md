@@ -199,6 +199,16 @@ The text under a version's heading is its GitHub release text
   it. The answer is used only when its low 32 bits are the handshake's id;
   otherwise (a proxy answering with its own session's id) the handshake's
   id is kept and the node warns once.
+- **An app runtime whose start fails frees its node id at once** in a
+  process serving several apps (#815). A start refused by the start
+  check (the node's previous process still stopping, for one) kept its
+  place in the process until every background loop holding its cluster
+  state woke and saw it was gone (up to the expiry pass's 10 minutes),
+  so the supervisor's retries failed with "node X already runs in this
+  process" even after the other process had released the id. A failed
+  start is now stopped as a stopped runtime is (its actors ended, its
+  node lease released), and its place freed, so the next try starts as
+  soon as the id is free.
 - **An early read of a peer's heartbeat that never ends no longer holds
   up the other apps of its process** (ADR 0020, amendment of
   2026-12-18). If such a read was cancelled or panicked, the read stayed

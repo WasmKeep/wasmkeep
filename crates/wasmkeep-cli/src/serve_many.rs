@@ -459,6 +459,9 @@ async fn start_runtime(
     config.cluster = Some(cluster);
     config.deploy_seq = current.seq;
     let service = ActorService::new(shared.runtime.clone(), config, classes)?;
+    // Until it is returned, a failed step below stops this runtime and
+    // frees its node id's place in the process for the next try (#815).
+    let starting = service.starting();
     // Leases name their holder by node id (ADR 0020).
     service
         .node_id_checked()
@@ -494,6 +497,7 @@ async fn start_runtime(
         tracing::error!(app = %format!("{tenant}/{name}"), error = %format!("{:#}", anyhow::Error::from(e)), "the deployed front does not instantiate: its requests will fail until a deploy replaces it");
     }
     tracing::info!(app = %format!("{tenant}/{name}"), node = %node_id, version = %current.version, "serving the deployed version");
+    starting.started();
     Ok(wasmkeep_server::Runtime {
         app: App {
             front: Some(front),

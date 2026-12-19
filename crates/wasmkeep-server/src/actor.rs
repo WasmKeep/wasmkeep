@@ -466,6 +466,31 @@ pub struct ActorService {
     inner: Arc<ServiceInner>,
 }
 
+/// An app runtime whose start has not completed ([`ActorService::starting`]):
+/// dropped before [`Starting::started`], it stops the runtime and frees its
+/// place in the process.
+#[allow(missing_debug_implementations)]
+pub struct Starting(Option<ActorService>);
+
+impl Starting {
+    /// The start completed: the runtime runs on, and stops as any other.
+    pub fn started(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        let Some(service) = self.0.take() else {
+            return;
+        };
+        // Its tasks run on a runtime: without one, nothing of it ran.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { service.stop_in_place().await });
+        }
+    }
+}
+
 struct ServiceInner {
     /// Its app's metric labels ([`crate::metrics::app_labels`]).
     app_labels: Arc<str>,
@@ -1478,6 +1503,34 @@ impl ActorService {
         if let Some(c) = &self.inner.cluster {
             c.leave_process();
         }
+    }
+
+    /// Stops this app runtime for good and then frees its node id's place
+    /// in its process (ADR 0038, section 3): marked as stopping, its
+    /// actors stopped and their leases released, its node lease released,
+    /// every actor ended, and only then [`Self::leave_process`], so the
+    /// next runtime of this node id never runs beside this one's actors.
+    pub async fn stop_in_place(&self) {
+        self.begin_shutdown();
+        self.shutdown(crate::http::SHUTDOWN_GRACE).await;
+        while !self.drained(Duration::from_secs(5)).await {
+            tracing::warn!(
+                still = self.resident(),
+                "the stopped runtime's actors have not all ended; the restart waits for them"
+            );
+        }
+        self.leave_process();
+    }
+
+    /// Guards the start of this app runtime in a process of several
+    /// (issue #815): until [`Starting::started`], dropping the guard (a
+    /// refused start check, or any other failed step) stops the runtime in
+    /// the background ([`Self::stop_in_place`]) and frees its place in the
+    /// process, so the next try need not wait for the background tasks
+    /// that still hold its cluster state to notice it is gone.
+    #[must_use = "dropping the guard at once stops the runtime"]
+    pub fn starting(&self) -> Starting {
+        Starting(Some(self.clone()))
     }
 
     /// Its app's metric labels ([`crate::metrics::app_labels`]).
