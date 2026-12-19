@@ -208,7 +208,11 @@ cache=$mv_dir/cache
 started_at=$SECONDS
 
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "the $old_short binary used here is for Linux x86_64" >&2; exit 1; }
-for tool in gh cosign cargo node curl jq; do
+require_cosign() {
+  command -v cosign >/dev/null || { echo 'cosign 3 is required: install it to verify SHA256SUMS' >&2; exit 1; }
+}
+require_cosign
+for tool in gh cargo node curl jq; do
   command -v "$tool" >/dev/null || { echo "needs $tool" >&2; exit 1; }
 done
 
@@ -441,15 +445,19 @@ label() {
 # Outside this checkout: inside it, the old crates would inherit this
 # workspace's version (version.workspace) instead of their own.
 old_src=${MIXED_VERSION_OLD_SRC:-${XDG_CACHE_HOME:-$HOME/.cache}/wasmkeep-mixed-version/src-$OLD_VERSION}
-create_old_src() {
-  mkdir -p "$(dirname "$old_src")" && mkdir -- "$old_src"
-}
-if [ ! -f "$old_src/.complete" ]; then
-  create_old_src || { echo "need a new directory for the old source: $old_src" >&2; exit 2; }
+create_old_src() (
+  if [ -e "$old_src" ] || [ -L "$old_src" ]; then
+    echo "need a new directory for the old source: $old_src" >&2
+    exit 2
+  fi
+  parent=$(dirname -- "$old_src")
+  mkdir -p -- "$parent"
+  stage=$(mktemp -d -- "$parent/.old-src.XXXXXX")
+  trap 'rm -rf -- "$stage"' EXIT
   git archive "$OLD_VERSION" crates/wasmkeep-sdk crates/wasmkeep-wit \
     crates/wasmkeep-server/tests/guests/room-scaling \
     crates/wasmkeep-server/tests/guests/room-scaling-front rust-toolchain.toml \
-    | tar -x -C "$old_src"
+    | tar -x -C "$stage"
   # The old crates inherit their version and settings from the old
   # workspace root: keep it, with only the members extracted here.
   git show "$OLD_VERSION:Cargo.toml" | python3 -c '
@@ -457,8 +465,13 @@ import re, sys
 s = sys.stdin.read()
 s = re.sub(r"(?ms)^members\s*=\s*\[.*?\]", "members = [\"crates/wasmkeep-sdk\", \"crates/wasmkeep-wit\"]", s, count=1)
 s = re.sub(r"(?ms)^default-members\s*=\s*\[.*?\]\n?", "", s)
-sys.stdout.write(s)' > "$old_src/Cargo.toml"
-  touch "$old_src/.complete"
+sys.stdout.write(s)' > "$stage/Cargo.toml"
+  touch "$stage/.complete"
+  mv -nT -- "$stage" "$old_src"
+  [ ! -d "$stage" ] || { echo "old source appeared during extraction: $old_src" >&2; exit 2; }
+)
+if [ ! -f "$old_src/.complete" ]; then
+  create_old_src
 fi
 guest() { (cd "$1" && cargo build -j 4 --release --locked --target wasm32-wasip2 --target-dir "$PWD/target" -q); }
 guest "$old_src/crates/wasmkeep-server/tests/guests/room-scaling"
