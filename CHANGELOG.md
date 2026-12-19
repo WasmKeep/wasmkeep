@@ -253,6 +253,12 @@ The text under a version's heading is its GitHub release text
 - `actor list` now reads bucket prefixes containing characters such as `%`.
 - Aggregate roots in Rust and TypeScript log directory setup failures and
   wait one flush interval before retrying.
+- A plain `delete-self` now counts as failed if replication gives up the
+  actor or the database worker fails before the reset is recorded.
+- An alarm that loses its batched hold while checking for state now
+  retries later instead of reopening the database and running the guest
+  without ownership.
+
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither

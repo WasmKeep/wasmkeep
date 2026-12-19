@@ -771,3 +771,212 @@ fn an_instance_finished_past_a_stop_deadline_keeps_its_database() {
         "the live-hold check tripped"
     );
 }
+
+// Fail the blocking read after the alarm's flush, or leave a failed worker
+// for the second drain in finish. Only the scoped mailbox job sees it.
+tokio::task_local! {
+    pub(super) static FAIL_ALARM_READ: ();
+    static FAIL_DELETE_DRAIN: ();
+}
+
+pub(super) fn fail_delete_drain_if_requested(s: &mut ActorState) {
+    if FAIL_DELETE_DRAIN.try_with(|_| ()).is_ok() {
+        fail_worker(s.live.as_mut().unwrap().store.data_mut());
+    }
+}
+
+fn fail_worker(host: &mut ActorHost) {
+    let work = super::host::Unrun::new(host.db.take().unwrap());
+    host.pending_db = Some(tokio::task::spawn_blocking(move || {
+        let _work = work;
+        panic!("database worker failed")
+    }));
+}
+
+fn self_deletes() -> (u64, u64) {
+    use std::sync::atomic::Ordering;
+    let m = &crate::metrics::METRICS;
+    let labels = &[("how", "self")];
+    (
+        m.actor_deletes.get(labels).load(Ordering::Relaxed),
+        m.actor_delete_failures.get(labels).load(Ordering::Relaxed),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_self_delete_fails_when_the_event_gives_the_hold_up() {
+    check_self_delete("replication").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_self_delete_fails_when_the_database_worker_fails() {
+    check_self_delete("last-drain").await;
+    check_self_delete("first-drain").await;
+}
+
+async fn check_self_delete(failure: &'static str) {
+    let f = fixture().await;
+    let wasm = super::admission_tests::guests::build_guest("tests/guests/test-actor", "test_actor");
+    let address = ActorAddress::new("t", "c", failure).unwrap();
+    let (done, failed) = self_deletes();
+    let result = f
+        .mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                with_guest(s, &wasm);
+                restored(s).await;
+                s.prepare().await.unwrap().unwrap();
+                let host = s.live.as_mut().unwrap().store.data_mut();
+                host.delete_requested = true;
+                let named = match failure {
+                    "replication" => {
+                        s.replica().unwrap().lock().await.fail("upload failed");
+                        s.finish(false, true).await
+                    }
+                    "first-drain" => {
+                        fail_worker(host);
+                        s.finish(false, true).await
+                    }
+                    _ => FAIL_DELETE_DRAIN.scope((), s.finish(false, true)).await,
+                };
+                (
+                    named.is_none(),
+                    s.held.is_none(),
+                    s.live.is_none(),
+                    s.db.is_none(),
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(self_deletes(), (done, failed + 1), "{failure}");
+    assert_eq!(result, (true, true, true, true), "{failure}");
+    f.mailboxes.hibernate(&address);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alarm_that_loses_the_database_defers_without_reopening() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "alarm-read").unwrap();
+    let wasm = super::admission_tests::guests::build_guest("tests/guests/test-actor", "test_actor");
+    let got = f
+        .mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                with_guest(s, &wasm);
+                restored(s).await;
+                Box::pin(FAIL_ALARM_READ.scope((), s.alarm(1, false, false))).await;
+                (
+                    s.held.is_none(),
+                    s.live.is_none(),
+                    s.db.is_none(),
+                    s.alarm_failures,
+                )
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, (true, true, true, 1));
+    f.mailboxes.hibernate(&address);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_database_at_drop_gives_up_even_without_marks() {
+    let f = fixture().await;
+    for (stepped, reason) in [(false, "panic"), (true, "unbarriered")] {
+        let address = ActorAddress::new("t", "c", reason).unwrap();
+        let count = || {
+            crate::metrics::METRICS
+                .plain_events_dropped
+                .get(&[("reason", reason)])
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = count();
+        f.mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    restored(s).await;
+                    s.db.as_mut()
+                        .unwrap()
+                        .exec("INSERT INTO t VALUES (1)", &[])
+                        .unwrap();
+                    lose_connection(s);
+                    s.stepped = stepped;
+                })
+            })
+            .await
+            .unwrap();
+        f.mailboxes.hibernate(&address);
+        let started = std::time::Instant::now();
+        while f.cluster.holds_here(&address) || count() == before {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "no drop counted for {reason}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(count() - before, 1, "{reason}");
+        assert!(!f.cluster.is_parked(&address));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removal_refuses_a_capturing_database() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "remove").unwrap();
+    let cluster = f.cluster.clone();
+    let got = f
+        .mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                let result = s.remove_under_hold(&cluster, vec![], "expiry").await;
+                let removal::Removal::Refused(why) = result else {
+                    panic!("removal did not refuse a live capture");
+                };
+                assert_eq!(why, "the actor's database is not at its barrier");
+                (s.held.as_ref().is_some_and(Held::captures), s.db.is_some())
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, (true, true));
+    f.mailboxes.hibernate(&address);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_worker_gives_up_the_hold_when_discarding_a_store() {
+    let f = fixture().await;
+    let wasm = super::admission_tests::guests::build_guest("tests/guests/test-actor", "test_actor");
+    for keep in [false, true] {
+        let address = ActorAddress::new("t", "c", if keep { "keep" } else { "drop" }).unwrap();
+        let wasm = wasm.clone();
+        let got = f
+            .mailboxes
+            .submit(&address, move |s: &mut ActorState| {
+                Box::pin(async move {
+                    with_guest(s, &wasm);
+                    restored(s).await;
+                    if keep {
+                        let mut host = ActorHost::new(
+                            s.db.take().unwrap(),
+                            Arc::clone(&s.sockets),
+                            crate::egress::EgressHooks::new(Arc::clone(&s.egress)),
+                        );
+                        fail_worker(&mut host);
+                        let (store, _) = s.runtime.new_metered_async_store(host);
+                        s.keep_store_db(store).await;
+                    } else {
+                        s.prepare().await.unwrap().unwrap();
+                        fail_worker(s.live.as_mut().unwrap().store.data_mut());
+                        assert!(!s.drop_instance().await);
+                    }
+                    (s.held.is_none(), s.live.is_none(), s.db.is_none())
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, (true, true, true), "keep={keep}");
+        f.mailboxes.hibernate(&address);
+    }
+}
