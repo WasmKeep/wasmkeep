@@ -136,6 +136,22 @@ pub(crate) fn late_reply_next(cmd: &str, key: &str, ms: u64) {
 pub(crate) fn clear_delays() {
     DELAYED.with(|d| d.borrow_mut().clear());
     LATE_REPLIES.with(|d| d.borrow_mut().clear());
+    CALM.with(|c| c.set(false));
+}
+
+thread_local! {
+    /// The random faults of [`Faults`] are drawn but not applied: a
+    /// simulation's quiet end, where only liveness is checked. Aimed
+    /// delays and late replies still apply. See [`calm`].
+    static CALM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Stops (or resumes) applying the random faults of [`Faults`], with the
+/// same random draws, so a simulation that never calls it keeps its fault
+/// schedule. [`clear_delays`] resumes them.
+#[allow(dead_code, reason = "not every simulation ends calm")]
+pub(crate) fn calm(on: bool) {
+    CALM.with(|c| c.set(on));
 }
 
 /// An aimed late reply for this request's command and key, taken.
@@ -271,14 +287,17 @@ pub(crate) async fn bucket_node_with(store: Store, faults: Faults) {
             continue;
         };
         let request = buf[..n].to_vec();
+        let calm = CALM.with(std::cell::Cell::get);
         let delay = aimed_delay(&request).or_else(|| {
             (faults.slow_one_in > 0
                 && madsim::rand::random::<u64>().is_multiple_of(faults.slow_one_in))
             .then(|| 300 + madsim::rand::random::<u64>() % 2_200)
+            .filter(|_| !calm)
         });
         let random_late = (faults.late_reply_one_in > 0
             && madsim::rand::random::<u64>().is_multiple_of(faults.late_reply_one_in))
-        .then(|| 300 + madsim::rand::random::<u64>() % 1_000);
+        .then(|| 300 + madsim::rand::random::<u64>() % 1_000)
+        .filter(|_| !calm);
         // After the random draws, so a simulation that aims none keeps its
         // fault schedule.
         let late = aimed_late_reply(&request).or(random_late);
