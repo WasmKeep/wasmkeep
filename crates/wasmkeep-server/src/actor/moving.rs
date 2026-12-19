@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use super::*;
 use crate::cluster::{HOLDER, LeaseReturn, TakeAnswer, parse_take};
@@ -62,6 +62,71 @@ pub(super) struct AwaitingRooms {
 impl AwaitingRooms {
     fn rooms(&self) -> std::sync::MutexGuard<'_, HashMap<ActorAddress, u64>> {
         self.rooms.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// A move job's claim on its attempt. The attempt's wait
+/// ([`MOVE_WAIT`]) covers the job's queueing and its start only: the job
+/// claims the attempt as it starts, and from then on the attempt waits for
+/// its result, however long its flush and its release take, and goes on
+/// with the take and the cleanup. An attempt whose wait ended first
+/// abandons the claim, and its job, if it runs later, does nothing. One
+/// or the other, never both.
+#[derive(Debug, Default)]
+pub(super) struct Claim {
+    state: AtomicU8,
+    /// Move jobs wait here, once claimed, while it holds `true` (test
+    /// hooks).
+    #[cfg(feature = "test-hooks")]
+    held: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+const CLAIM_OPEN: u8 = 0;
+const CLAIM_CLAIMED: u8 = 1;
+const CLAIM_ABANDONED: u8 = 2;
+
+impl Claim {
+    /// The job claims the attempt: `false` if the attempt abandoned it.
+    fn claim(&self) -> bool {
+        self.state
+            .compare_exchange(
+                CLAIM_OPEN,
+                CLAIM_CLAIMED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// The attempt, its wait over, abandons the claim: `false` if the job
+    /// claimed it first.
+    fn abandon(&self) -> bool {
+        self.state
+            .compare_exchange(
+                CLAIM_OPEN,
+                CLAIM_ABANDONED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// A claim whose job, once claimed, waits while `held` holds `true`.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn held_by(held: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self {
+            held: Some(held),
+            ..Self::default()
+        }
+    }
+
+    /// Tests: a claimed job waits here while its hold holds `true`.
+    #[cfg(feature = "test-hooks")]
+    async fn gate(&self) {
+        if let Some(held) = &self.held {
+            let mut held = held.clone();
+            let _ = held.wait_for(|h| !*h).await;
+        }
     }
 }
 
@@ -121,6 +186,10 @@ enum MoveOut {
     /// A socket is open or closing, or the alarm could not be read: tried
     /// again later, the lease kept.
     Busy,
+    /// A socket was still reserved: the job closed `closed` accepted
+    /// since the attempt's last look, counted with the attempt's own. As
+    /// [`Self::Busy`] otherwise.
+    Closing { closed: u64 },
     /// The actor held no lease here.
     NotHeld,
     /// The attempt was abandoned before the job ran.
@@ -254,23 +323,26 @@ impl ActorState {
         key: String,
         token: u64,
         active: Active,
+        claim: Arc<Claim>,
         keep: Keep,
     ) -> MoveOut {
         let out = self
-            .move_out(target, key, token, active, Arc::clone(&keep))
+            .move_out(target, key, token, active, &claim, Arc::clone(&keep))
             .await;
         self.sockets.keep_closing(&self.address, &keep);
         out
     }
 
     /// The owner's move job: after the queued events, record the move and
-    /// release the lease (the drain's hand-over steps).
+    /// release the lease (the drain's hand-over steps). It claims its
+    /// attempt first ([`Claim`]): from there the attempt waits for it.
     async fn move_out(
         &mut self,
         target: String,
         key: String,
         token: u64,
         active: Active,
+        claim: &Claim,
         keep: Keep,
     ) -> MoveOut {
         let current = active
@@ -278,18 +350,22 @@ impl ActorState {
             .unwrap_or_else(|p| p.into_inner())
             .get(&key)
             .copied();
-        if current != Some(token) {
+        if current != Some(token) || !claim.claim() {
             return MoveOut::Kept;
         }
+        #[cfg(feature = "test-hooks")]
+        claim.gate().await;
         if self.sockets.reserved_by(&self.address) > 0 {
             // The slots keep the actor pinned while one closes.
-            self.sockets.close_accepted_keeping(
+            let (closed, _) = self.sockets.close_accepted_keeping(
                 &self.address,
                 1012,
                 "actor moving; reconnect",
                 &keep,
             );
-            return MoveOut::Busy;
+            return MoveOut::Closing {
+                closed: u64::try_from(closed).unwrap_or(u64::MAX),
+            };
         }
         if !self.held.as_ref().is_some_and(Held::is_valid) {
             self.drop_hold(self.invalid_hold_reason());
@@ -915,6 +991,37 @@ pub(super) async fn submit_keeping<T: Send + 'static>(
     }
 }
 
+/// [`submit_keeping`] for a move job that claims its attempt ([`Claim`]):
+/// `wait` covers its queueing and its start only. Not started within it,
+/// the attempt abandons the claim and gets `None` (the job, if it runs
+/// later, does nothing); claimed by then, it waits for the job's result,
+/// however long the job runs.
+pub(super) async fn submit_claimed<T: Send + 'static>(
+    mailboxes: &Mailboxes<ActorState>,
+    sockets: &Sockets,
+    address: &ActorAddress,
+    keep: Keep,
+    wait: Duration,
+    claim: &Claim,
+    job: impl for<'a> FnOnce(&'a mut ActorState) -> BoxFuture<'a, T> + Send + 'static,
+) -> Option<T> {
+    let job = mailboxes.submit_if_resident(address, job);
+    tokio::pin!(job);
+    let ended = match tokio::time::timeout(wait, &mut job).await {
+        Ok(ended) => ended,
+        Err(_) if claim.abandon() => return None,
+        // Claimed: its release, if it gets there, is reported.
+        Err(_) => job.await,
+    };
+    match ended {
+        Ok(outcome) => Some(outcome),
+        Err(_) => {
+            sockets.keep_closing(address, &keep);
+            None
+        }
+    }
+}
+
 /// The loop of [`close_sockets_and_wait`]: every 20 ms, `tick` closes what
 /// was accepted since and says how many sockets are still reserved. Ends
 /// once none is, once `go_on` is false, or once the count has not fallen
@@ -974,10 +1081,17 @@ async fn wait_for_closes_through_blinks(
     let mut until: Option<tokio::time::Instant> = None;
     loop {
         let recovering = until.is_some();
-        let ended = wait_for_closes(limit, &mut tick, || {
+        let mut ended = wait_for_closes(limit, &mut tick, || {
             go_on() && target_ok() && (!recovering || worth())
         })
         .await;
+        // Nothing left to close (from the first look, for an actor with no
+        // socket) is done only while the move may still go on: otherwise
+        // it is called off as the wait would have been, the window kept
+        // for a move that closed sockets (ADR 0057, section 6).
+        if ended == Closes::Done && !(go_on() && target_ok()) {
+            ended = Closes::CalledOff;
+        }
         if recovering && !worth() {
             return Closes::CalledOff;
         }
@@ -1096,18 +1210,35 @@ pub(super) async fn move_resident(
         tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, closed, "move: called off while its sockets closed");
         return (MoveEnd::Busy, closed);
     }
-    let (to, active_job, job_keep) = (target.to_owned(), Arc::clone(active), Arc::clone(&keep));
-    // Busy past the wait, this attempt is abandoned (its token leaves
-    // `active` when the task ends), so the job, if it runs later, does
-    // nothing.
-    let Some(outcome) = submit_keeping(
+    // The job's release cannot be undone: still wanted, and the target
+    // still able to take actors, as the wait last saw them (ADR 0057,
+    // section 6).
+    if !(still_moving() && cluster.can_take(target)) {
+        tracing::debug!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), %target, closed, "move: called off before its job");
+        return (MoveEnd::Busy, closed);
+    }
+    #[cfg(feature = "test-hooks")]
+    let claim = Arc::new(Claim::held_by(inner.rebalance.move_jobs_held()));
+    #[cfg(not(feature = "test-hooks"))]
+    let claim = Arc::new(Claim::default());
+    let (to, active_job, job_claim, job_keep) = (
+        target.to_owned(),
+        Arc::clone(active),
+        Arc::clone(&claim),
+        Arc::clone(&keep),
+    );
+    // Not started within the wait, this attempt is abandoned, so the job,
+    // if it runs later, does nothing. Started, it is waited for: a job
+    // that released the actor is always followed by the take.
+    let Some(outcome) = submit_claimed(
         &inner.mailboxes,
         &inner.sockets,
         address,
         keep,
         MOVE_WAIT,
+        &claim,
         move |state: &mut ActorState| {
-            Box::pin(state.move_job(to, key, token, active_job, job_keep))
+            Box::pin(state.move_job(to, key, token, active_job, job_claim, job_keep))
         },
     )
     .await
@@ -1120,6 +1251,10 @@ pub(super) async fn move_resident(
         MoveOut::Expiring => {
             tracing::warn!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), "move: the release is pending (retried in the background); the move is tried again later");
             return (MoveEnd::Busy, closed);
+        }
+        // Closed by the job: counted once, with the attempt's.
+        MoveOut::Closing { closed: by_job } => {
+            return (MoveEnd::Busy, closed.saturating_add(by_job));
         }
         MoveOut::Busy | MoveOut::NotHeld | MoveOut::Kept => return (MoveEnd::Busy, closed),
     };
@@ -1342,6 +1477,58 @@ mod close_wait_tests {
         );
     }
 
+    /// A move with no socket to close, whose target can no longer take
+    /// actors or which is no longer wanted by the time it looks (ADR 0057,
+    /// section 6): called off, not done.
+    #[tokio::test(start_paused = true)]
+    async fn a_socketless_move_is_called_off_when_no_longer_possible_or_wanted() {
+        for (go_on, target_ok) in [(true, false), (false, true)] {
+            let ended = wait_for_closes_through_blinks(
+                LIMIT,
+                WINDOW,
+                || 0,
+                || go_on,
+                || target_ok,
+                || go_on,
+                || false,
+                || {},
+                || {},
+            )
+            .await;
+            assert_eq!(
+                ended,
+                Closes::CalledOff,
+                "go on {go_on}, target {target_ok}"
+            );
+        }
+    }
+
+    /// Sockets closed, the target blinking as the last one goes: the move
+    /// waits for it within the window, and is done once it is back.
+    #[tokio::test(start_paused = true)]
+    async fn a_target_blinking_as_the_last_socket_goes_is_waited_for() {
+        let start = tokio::time::Instant::now();
+        let (mut waits, mut backs) = (0, 0);
+        let ended = wait_for_closes_through_blinks(
+            LIMIT,
+            WINDOW,
+            falling(start, 1, vec![Duration::from_secs(1)]),
+            || true,
+            target_at(start, &[(900, 1500)]),
+            || true,
+            || true,
+            || waits += 1,
+            || backs += 1,
+        )
+        .await;
+        assert_eq!((ended, waits, backs), (Closes::Done, 1, 1));
+        assert!(
+            start.elapsed() >= Duration::from_millis(1500),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_flapping_target_cannot_spin_the_wait() {
         // Unavailable and available at every other look, a socket never
@@ -1394,15 +1581,15 @@ mod closing_slot_tests {
 
     const IDLE: Duration = Duration::from_millis(300);
 
-    struct Fixture {
-        mailboxes: Mailboxes<ActorState>,
-        sockets: Arc<Sockets>,
-        address: ActorAddress,
+    pub(super) struct Fixture {
+        pub(super) mailboxes: Mailboxes<ActorState>,
+        pub(super) sockets: Arc<Sockets>,
+        pub(super) address: ActorAddress,
         _dir: tempfile::TempDir,
     }
 
     /// A resident `edge/e1`, its idle timeout 300 ms, and its node's sockets.
-    async fn fixture() -> Fixture {
+    pub(super) async fn fixture() -> Fixture {
         fixture_queued(wasmkeep_runtime::MailboxConfig::default().queue_capacity).await
     }
 
@@ -1445,17 +1632,30 @@ mod closing_slot_tests {
     }
 
     impl Fixture {
-        fn keep(&self) -> Keep {
+        pub(super) fn keep(&self) -> Keep {
             Arc::new(self.mailboxes.pin(&self.address).expect("resident"))
         }
 
         async fn move_out(&self, token: u64, keep: &Keep) -> MoveOut {
+            self.move_out_claimed(token, keep, Arc::default()).await
+        }
+
+        /// [`Self::move_out`] under `claim`.
+        pub(super) async fn move_out_claimed(
+            &self,
+            token: u64,
+            keep: &Keep,
+            claim: Arc<Claim>,
+        ) -> MoveOut {
             let active: Active = Arc::default();
             active.lock().unwrap().insert("k".into(), 7);
             let job_keep = Arc::clone(keep);
             self.mailboxes
                 .submit_if_resident(&self.address, move |s: &mut ActorState| {
-                    Box::pin(s.move_out("b".into(), "k".into(), token, active, job_keep))
+                    Box::pin(async move {
+                        s.move_out("b".into(), "k".into(), token, active, &claim, job_keep)
+                            .await
+                    })
                 })
                 .await
                 .unwrap()
@@ -1468,7 +1668,14 @@ mod closing_slot_tests {
             let job_keep = Arc::clone(keep);
             self.mailboxes
                 .submit_if_resident(&self.address, move |s: &mut ActorState| {
-                    Box::pin(s.move_job("b".into(), "k".into(), token, active, job_keep))
+                    Box::pin(s.move_job(
+                        "b".into(),
+                        "k".into(),
+                        token,
+                        active,
+                        Arc::default(),
+                        job_keep,
+                    ))
                 })
                 .await
                 .unwrap()
@@ -1505,7 +1712,8 @@ mod closing_slot_tests {
         f.sockets.accept(conn.id);
         let keep = f.keep();
         let out = f.move_out(7, &keep).await;
-        assert!(matches!(out, MoveOut::Busy), "{out:?}");
+        // Counted, for the attempt's metric and socket budget.
+        assert!(matches!(out, MoveOut::Closing { closed: 1 }), "{out:?}");
         assert!(!f.sockets.has_open(&f.address), "closed by the job");
         drop(keep);
         f.kept_until_removed(conn.id).await;
@@ -1628,6 +1836,114 @@ mod closing_slot_tests {
         running.await.unwrap().unwrap();
         queued.await.unwrap().unwrap();
         f.kept_until_removed(pending.id).await;
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
+
+    use super::closing_slot_tests::{Fixture, fixture};
+    use super::*;
+
+    /// The attempt's wait in these tests.
+    const WAIT: Duration = Duration::from_millis(200);
+
+    /// A move job that started within the attempt's wait, and whose flush
+    /// or release then runs past it, is waited for: the attempt gets its
+    /// result (a release it must follow with the take), not `None`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_that_claimed_its_attempt_is_waited_for_past_the_wait() {
+        let f = fixture().await;
+        let claim = Arc::new(Claim::default());
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let job_claim = Arc::clone(&claim);
+        let submitted = submit_claimed(
+            &f.mailboxes,
+            &f.sockets,
+            &f.address,
+            f.keep(),
+            WAIT,
+            &claim,
+            move |_: &mut ActorState| {
+                let mut gate = gate.clone();
+                Box::pin(async move {
+                    if !job_claim.claim() {
+                        return "kept";
+                    }
+                    let _ = gate.wait_for(|open| *open).await;
+                    "released"
+                })
+            },
+        );
+        let opener = async {
+            tokio::time::sleep(WAIT * 5).await;
+            open.send_replace(true);
+        };
+        let (out, ()) = tokio::join!(submitted, opener);
+        assert_eq!(out, Some("released"));
+    }
+
+    /// A move job queued behind an event that runs past the attempt's
+    /// wait: the attempt gets `None` at the wait's end, and the job, once
+    /// it runs, finds its attempt abandoned and does nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_job_that_starts_after_the_wait_does_nothing() {
+        let f = fixture().await;
+        let (open, gate) = tokio::sync::watch::channel(false);
+        let event = tokio::spawn(f.mailboxes.submit_if_resident(
+            &f.address,
+            move |_: &mut ActorState| {
+                let mut gate = gate.clone();
+                Box::pin(async move {
+                    let _ = gate.wait_for(|open| *open).await;
+                })
+            },
+        ));
+        let claim = Arc::new(Claim::default());
+        let (job_claim, claimed) = (Arc::clone(&claim), Arc::new(AtomicU8::new(0)));
+        let job_claimed = Arc::clone(&claimed);
+        let started = tokio::time::Instant::now();
+        let out = submit_claimed(
+            &f.mailboxes,
+            &f.sockets,
+            &f.address,
+            f.keep(),
+            WAIT,
+            &claim,
+            move |_: &mut ActorState| {
+                Box::pin(async move {
+                    let n = if job_claim.claim() { 1 } else { 2 };
+                    job_claimed.store(n, Ordering::Release);
+                })
+            },
+        )
+        .await;
+        assert!(out.is_none());
+        assert!(started.elapsed() >= WAIT);
+        open.send_replace(true);
+        event.await.unwrap().unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while claimed.load(Ordering::Acquire) == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "the job never ran");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(claimed.load(Ordering::Acquire), 2, "claimed after the wait");
+    }
+
+    /// The move job of an abandoned attempt keeps the actor, its sockets
+    /// untouched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_move_job_of_an_abandoned_attempt_keeps_the_actor() {
+        let f: Fixture = fixture().await;
+        let conn = f.sockets.open(f.address.clone()).unwrap();
+        f.sockets.accept(conn.id);
+        let keep = f.keep();
+        let claim = Arc::new(Claim::default());
+        assert!(claim.abandon());
+        let out = f.move_out_claimed(7, &keep, claim).await;
+        assert!(matches!(out, MoveOut::Kept), "{out:?}");
+        assert!(f.sockets.has_open(&f.address), "closed by an abandoned job");
     }
 }
 

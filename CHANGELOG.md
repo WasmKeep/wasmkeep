@@ -217,6 +217,24 @@ The text under a version's heading is its GitHub release text
   ended entry, `wasmkeep cluster records backfill` now includes this
   history shape for the pass to check.
 
+- **A move whose job runs past the move's 30 s wait is followed
+  through.** The wait covered both the events queued before the move's
+  job and the job itself. A job that started in time but whose flush or
+  release ran past the wait could still release the actor's lease after
+  the move was reported `busy`: nobody sent the take, and the actor was
+  held by no node until its next event. The wait now covers only the
+  queue and the job's start. A job that has started is waited for, then
+  followed by the take and the usual cleanup, and the move reports how
+  it really ended. A job that starts after the wait does nothing. This
+  applies to an operator's move, a move home after a rejoin and a move
+  by load.
+- **A move of an actor with no socket checks that it may still go on.**
+  A move that found no socket to close went on without checking again
+  that it was still wanted and that its target could still take actors.
+  A drain asked meanwhile, or a target that started draining, did not
+  call it off (ADR 0057, section 6). It now checks both before the move's
+  job is queued. A move that already closed sockets keeps waiting, within
+  its window, for a target that blinks.
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither
