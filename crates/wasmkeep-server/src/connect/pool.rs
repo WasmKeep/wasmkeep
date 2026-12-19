@@ -1322,6 +1322,16 @@ impl AppConnectors {
         if let Ok(Ok((Err(f), _))) = &mut ran {
             f.redact(&pool.url.password);
         }
+        // The Redis server's error texts this call handed on in the node's
+        // words (#808), however it ended: to the log, with the password of
+        // the pool it ran on replaced.
+        if let Some(Link::Redis(conn)) = call.conn.as_mut().map(|c| &mut c.link) {
+            for mut e in conn.take_server_texts() {
+                e.redact(&pool.url.password);
+                self.server_text
+                    .log_redis(&e, &self.app, self.label(binding));
+            }
+        }
         match &ran {
             Ok(Ok(_)) => pool.answered(),
             Err(_) if own && call.sent && silent(heard.as_ref(), since) => pool.unanswered(),

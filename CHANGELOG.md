@@ -108,6 +108,28 @@ from: they ship in the next release, not in 0.16.1.
   one more statement when it opens (`SELECT CONNECTION_ID()`, in the
   round trip of its settings), and its connect now fails if the server
   answers that with anything but one number or an error.
+- **A Redis server's error text no longer reaches the guest** (#808, ADR
+  0032, amendment of 2026-12-19). As for SQL: a Redis or Valkey error
+  keeps its first word when it is 1 to 32 letters `A-Z` (`WRONGTYPE`,
+  `NOSCRIPT`, `BUSYGROUP`; else `ERR`), then the node's text, such as
+  `WRONGTYPE wrong kind of value for the command; the server's text is
+  in the node's log`. That holds for `command`'s `server` error, a
+  `pipeline`'s and an `atomic`'s results, an error inside an array and
+  a block refused at `MULTI` or while queueing (`command 1 was refused
+  while queueing: ERR ...`). The server's text goes to the node's log at
+  `info` with the app, the binding and the word, escaped, cut and with
+  the binding's password replaced as a SQL error's is, under the same
+  rate, which the two kinds share.
+
+  **Breaking for guests.** The message text changes and only the leading
+  word is kept: code that matched more than the first word (`ERR value
+  is not an integer`, a script's own `error_reply` text) matches the
+  word instead, and a script's error word of anything but capital
+  letters (`MYAPP_LIMIT`) reads `ERR`. The error strings of the Rust and
+  TypeScript SDKs change with it.
+
+  **For operators.** The node's log now holds Redis error texts at
+  `info`, which can quote keys and values.
 - **A process with several apps reads each node's heartbeat once a round,
   not once per app** (ADR 0020, amendment of 2026-12-18; ADR 0038). One
   task of the process reads every node for all its runtimes, and each

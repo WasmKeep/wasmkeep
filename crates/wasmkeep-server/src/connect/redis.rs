@@ -25,6 +25,13 @@
 //!   ([`cluster`]) the map learns it and the text is cut to `MOVED <slot>`
 //!   for the call's router; otherwise, or nested in a reply, the text is
 //!   a fixed one that names nothing.
+//! - every other error the server writes and the node hands on (a whole
+//!   reply, a result of a pipeline or a block, an error inside an array,
+//!   a refused `MULTI` or queued command) is cut where it is read, after
+//!   the node's own checks above: its first word if it is letters `A-Z`,
+//!   then the node's text ([`super::server_error`], #808). The server's
+//!   text waits on the connection for the pool to log, the binding's
+//!   password replaced.
 //!
 //! Nothing a caller may send changes the session (`SELECT`, `CLIENT`,
 //! `HELLO` and the rest are refused before anything is sent, [`refused`]),
@@ -38,6 +45,7 @@ use bytes::{Buf as _, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use wasmkeep_wit::wasmkeep::connect::redis::{Node, Reply};
 
+use super::RedisError;
 use super::policy::ConnectFailure;
 use super::wire::{Io, ReadError};
 use crate::secrets::Endpoint;
@@ -212,6 +220,10 @@ pub(super) struct Conn {
     /// they showed otherwise): a script could make the server connect to
     /// an address the node never allowed, so scripts are refused.
     scripts_open: bool,
+    /// The server's errors this call handed on in the node's words
+    /// ([`Self::cut`]): their own text, for the node's log, taken by the
+    /// pool once the call's answers are read ([`Self::take_server_texts`]).
+    server_texts: Vec<RedisError>,
 }
 
 /// The commands that run a script or a function on the server.
@@ -462,6 +474,7 @@ impl Conn {
             role_checked: tokio::time::Instant::now(),
             on_replica: false,
             scripts_open: true,
+            server_texts: Vec::new(),
         };
         // A startup answer is small: anything bigger is not Redis.
         let budget = || Budget::control(16, 4096);
@@ -742,6 +755,35 @@ impl Conn {
         text
     }
 
+    /// A server's error text as it is handed on (#808): its checked first
+    /// word and the node's text ([`RedisError::redis`]); the text itself
+    /// kept for the node's log. Called on what the server wrote only,
+    /// after the node's own checks read it.
+    fn cut(&mut self, text: String) -> String {
+        let e = RedisError::redis(text);
+        let guest = (*e).clone();
+        self.server_texts.push(e);
+        guest
+    }
+
+    /// [`Self::cut`], unless `text` is the node's own, which
+    /// [`Self::server_error`] made of a redirect: [`cluster::NOT_FOLLOWED`]
+    /// or a redirect cut to its kind and slot, which the cluster router
+    /// reads. A server's own text never reads as either but by being it
+    /// word for word, which says nothing.
+    fn cut_unless_node(&mut self, text: String) -> String {
+        if text == cluster::NOT_FOLLOWED || cluster::is_cut_redirect(&text) {
+            text
+        } else {
+            self.cut(text)
+        }
+    }
+
+    /// The server's texts of the errors handed on since last asked.
+    pub(super) fn take_server_texts(&mut self) -> Vec<RedisError> {
+        std::mem::take(&mut self.server_texts)
+    }
+
     /// After a call's answers were read: a redirect named a node the map
     /// does not know, so the map is asked for again (at most once a second
     /// for the binding), and the redirects that name a node it now knows
@@ -881,7 +923,15 @@ impl Conn {
                     if open.is_empty() {
                         // A whole reply too: one node of the answer.
                         budget.node()?;
-                        return Ok(Err(self.server_error(e)));
+                        let e = self.server_error(e);
+                        // A guest's answer gets the node's text (#808); a
+                        // control reply's is read by the node, which cuts
+                        // what it hands on ([`Self::atomic`]).
+                        return Ok(Err(if budget.framed {
+                            e
+                        } else {
+                            self.cut_unless_node(e)
+                        }));
                     }
                     // Sentinel mode: an `EXEC` result's `READONLY` says the
                     // server is a replica now, as a whole reply's does.
@@ -891,8 +941,10 @@ impl Conn {
                     // Nested (a script's table): never followed.
                     if cluster::is_redirect_code(&e) {
                         Node::Error(cluster::NOT_FOLLOWED.into())
-                    } else {
+                    } else if budget.framed {
                         Node::Error(e)
+                    } else {
+                        Node::Error(self.cut(e))
                     }
                 }
                 b':' => Node::Integer(number()?),
@@ -1043,7 +1095,7 @@ impl Conn {
             match self.read_reply(&mut control()).await? {
                 Ok(nodes) if matches!(nodes.as_slice(), [Node::Status(s)] if s == "OK") => {}
                 Ok(_) => return Err(ReadError::Protocol),
-                Err(e) => return Ok(Err(Refusal::Refused(e))),
+                Err(e) => return Ok(Err(Refusal::Refused(self.cut_unless_node(e)))),
             }
         }
         let mut out = Vec::new();
@@ -1054,6 +1106,7 @@ impl Conn {
             Ok(_) => return Err(ReadError::Protocol),
             Err(e) => {
                 let transient = TRANSIENT.iter().any(|t| code(&e) == Some(*t));
+                let e = self.cut_unless_node(e);
                 return Ok(Err(if transient {
                     Refusal::Transient(e)
                 } else {
@@ -1078,25 +1131,34 @@ impl Conn {
                 }
             }
         }
+        let before_exec = self.server_texts.len();
         let exec = self.read_reply(budget).await?;
         let nodes = match exec {
             Err(e) => {
+                // A command refused while queueing is the block's answer:
+                // `EXEC`'s own error (`EXECABORT`) is handed on nowhere,
+                // so not logged either.
+                if queued_error.is_some() {
+                    self.server_texts.truncate(before_exec);
+                }
                 return Ok(Err(match queued_error {
                     // A redirect while queueing (cluster mode): the block
                     // ran nowhere; its text alone, for the router.
                     Some((_, q)) if cluster::is_cut_redirect(&q) => Refusal::Refused(q),
                     Some((_, q)) if code(&q).is_some_and(|c| TRANSIENT_QUEUED.contains(&c)) => {
-                        Refusal::Transient(q)
+                        Refusal::Transient(self.cut_unless_node(q))
                     }
                     // Sentinel mode: queued on a server that became a
                     // replica; the block ran nowhere, and the next call
                     // goes to the primary the sentinels name.
                     Some((_, q)) if self.sentinel.is_some() && code(&q) == Some("READONLY") => {
-                        Refusal::Transient(q)
+                        Refusal::Transient(self.cut_unless_node(q))
                     }
                     Some((i, q)) => {
+                        let q = self.cut_unless_node(q);
                         Refusal::Refused(format!("command {i} was refused while queueing: {q}"))
                     }
+                    // `EXEC`'s own error, a guest's answer: already cut.
                     None => Refusal::Refused(e),
                 }));
             }
@@ -1280,6 +1342,7 @@ mod tests {
             role_checked: tokio::time::Instant::now(),
             on_replica: false,
             scripts_open: true,
+            server_texts: Vec::new(),
         };
         for script in [
             "EVAL",
@@ -1411,6 +1474,7 @@ mod tests {
             role_checked: tokio::time::Instant::now(),
             on_replica: false,
             scripts_open: false,
+            server_texts: Vec::new(),
         };
         conn.read_reply(&mut Budget::new(budget.0, budget.1)).await
     }
@@ -1435,7 +1499,31 @@ mod tests {
             role_checked: tokio::time::Instant::now(),
             on_replica: false,
             scripts_open: false,
+            server_texts: Vec::new(),
         }
+    }
+
+    /// #808: a control reply's error keeps the server's text, which the
+    /// node reads (the script probes, `READONLY`, a topology's "unknown
+    /// subcommand"), and nothing waits for the log; a guest's answer gets
+    /// the node's text, and the server's waits on the connection.
+    #[tokio::test]
+    async fn only_a_guests_answer_has_its_errors_cut() {
+        let text = "NOPERM User u has no permissions to run the 'migrate' command";
+        let mut conn = control_conn(format!("-{text}\r\n*1\r\n-{text}\r\n").into_bytes());
+        let control = conn.read_reply(&mut Budget::control(8, 1024)).await;
+        assert_eq!(control.unwrap().unwrap_err(), text);
+        assert!(conn.take_server_texts().is_empty());
+        let guest = conn.read_reply(&mut Budget::new(8, 1024)).await;
+        let nodes = guest.unwrap().unwrap();
+        same(
+            &nodes[1],
+            Node::Error("NOPERM no permission; the server's text is in the node's log".into()),
+        );
+        let texts = conn.take_server_texts();
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].server_text(), text);
+        assert!(conn.take_server_texts().is_empty(), "taken once");
     }
 
     #[tokio::test]
@@ -1534,6 +1622,7 @@ mod tests {
             role_checked: tokio::time::Instant::now(),
             on_replica: false,
             scripts_open: false,
+            server_texts: Vec::new(),
         };
         let moved = conn
             .read_reply(&mut Budget::new(10, 100))
@@ -1561,7 +1650,8 @@ mod tests {
                 Node::Bulk(b"a".to_vec()),
                 Node::Array(2),
                 Node::Integer(1),
-                Node::Error("ERR inner".into()),
+                // A guest's answer: the word and the node's text (#808).
+                Node::Error("ERR the server's text is in the node's log".into()),
             ],
         );
         assert_eq!(
@@ -1569,7 +1659,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap_err(),
-            "WRONGTYPE no"
+            "WRONGTYPE wrong kind of value for the command; the server's text is in the node's log"
         );
         same(
             reply_of(b"$-1\r\n", (10, 100)).await.unwrap().unwrap(),

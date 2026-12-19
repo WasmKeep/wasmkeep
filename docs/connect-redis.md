@@ -82,8 +82,8 @@ const block = redis.atomic("cache", [["INCR", "visits"], ["EXPIRE", "visits", 60
 ```
 
 - **`command`**: one command; its reply, or `Error::Server` with the
-  server's error (`WRONGTYPE ...`; in TypeScript a `RedisError` of kind
-  `server`).
+  server's error (`WRONGTYPE ...`, see [server errors](#server-errors);
+  in TypeScript a `RedisError` of kind `server`).
 - **`pipeline`**: several commands in one round trip, in order, not
   atomic: another client's command can run between two of them. One
   result each, its reply or the server's error.
@@ -103,6 +103,40 @@ flat list of nodes (the WIT's `reply`), which the SDK rebuilds. The
 default timeout is 2 s (`command_with` and the others take
 `Options::timeout_ms`; in TypeScript the last argument, `{ timeoutMs }`),
 never past the event's deadline. The node speaks RESP2.
+
+### Server errors
+
+No text a Redis server writes into an error reaches the guest,
+wherever the error is: `command`'s `server` error, a `pipeline`'s
+or an `atomic`'s result, an error inside an array, and a block refused
+at `MULTI` or while queueing. A server holds the binding's credentials,
+and one that is compromised could write them there, as a SQL server
+could ([PostgreSQL's errors](connect-postgres.md#what-an-error-tells-you)).
+The guest gets the error's first word, the part code matches on, then a
+text of the node's own:
+`WRONGTYPE wrong kind of value for the command; the server's text is in
+the node's log`, or `NOSCRIPT no script with that digest; ...`. The word
+is kept when it is 1 to 32 letters `A-Z` up to the first space (`ERR`,
+`WRONGTYPE`, `NOSCRIPT`, `BUSYGROUP`, a module's own); anything else
+becomes `ERR`. Match on the first word (`starts_with("WRONGTYPE ")`, or
+the text up to its first space), never on the rest. A script's own
+`redis.error_reply("MYAPP_LIMIT ...")` is cut the same way (`_` is not a
+letter, so it reads `ERR`): name a script's errors with letters only,
+or return a value instead of an error.
+
+The server's text goes to the node's log at `info`, one line per error
+handed on, with the app, the binding and the word, escaped as guest
+output is and cut at 4,096 bytes once escaped, the binding's password
+(8 bytes or more, also its start where the text was cut) replaced with
+`<password>`: the password of the pool the call ran on. A guest chooses
+much of that text (a script's error, a key it named) and one pipeline
+can answer a hundred errors, so these lines share the SQL connectors'
+rate: 50 a second per app (bursts of 100) and 1,000 for the process;
+past it they are dropped, and the next line logged is a warning with
+how many were. The node's own reading of an error is unchanged: a
+redirect (`MOVED`, `ASK`), `READONLY` in sentinel mode, a block refused
+for now (`LOADING`, `BUSY`, `TRYAGAIN`) and the script probes read the
+server's text before it is cut.
 
 At most 100 commands in a `pipeline` or an `atomic`, and 4 MiB of
 arguments. An answer is capped by the binding's `max-rows` (counted in
@@ -452,16 +486,17 @@ so a plain connection belongs on a private network the operator opened.
 name, the built-in roots and `--outbound-ca`. Redis's port is not on the
 blocked list.
 
-The password and the URL are in no log line, metric, trace or error. A
+The password and the URL are in no log line, metric, trace or error;
+the one place a server can put the password is its own error text,
+which goes to the node's log with the password replaced
+([server errors](#server-errors)). A
 connect that fails reaches the guest as `unavailable("the connection
 could not be opened")` whatever the cause; the cause (refused by policy,
 TLS, `auth`) goes to the operator's log and to
 `wasmkeep_connect_connects_total`. The server's answer to `AUTH` and
-`SELECT` is never logged or returned. A server error's text goes to the
-guest as the server sent it, since it can quote keys or values, and is
-never logged by the node; a redirect's (`MOVED`, `ASK`) is the one
-exception, since it names another node: the guest gets a fixed text
-instead.
+`SELECT` is never logged or returned. A server error reaches the guest
+as its first word and the node's text; a redirect (`MOVED`, `ASK`),
+which names another node, as a fixed text that names none.
 
 ## Pools
 

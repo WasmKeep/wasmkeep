@@ -1109,7 +1109,7 @@ Several commands as `MULTI` ... `EXEC` on one connection: run
 together, with no other client's command between them. One result
 each. As in Redis, a command that fails at run time does not undo
 the others. None runs, and the call returns an error with the
-server's text, when the server refuses `MULTI` (`unavailable` for
+server's first word, when the server refuses `MULTI` (`unavailable` for
 a server loading or busy, else `not-allowed`) or a command while
 queueing (`not-allowed`: a wrong number of arguments, no
 permission, out of memory). `unknown-outcome` and `timeout` mean

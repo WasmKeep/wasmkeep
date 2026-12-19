@@ -260,7 +260,13 @@ impl Default for Options {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
     /// The server answered an error to [`command`]: `WRONGTYPE ...`. The
-    /// command did not run.
+    /// command did not run. The text is the server's first word (when it
+    /// is 1 to 32 letters `A-Z`, else `ERR`) and the node's own text
+    /// (`WRONGTYPE wrong kind of value for the command; the server's text
+    /// is in the node's log`): match on the first word, never on the
+    /// rest. The same holds for a [`pipeline`]'s or an [`atomic`]'s
+    /// error results, for [`Value::Error`] and for a block refused while
+    /// queueing.
     Server(String),
     /// The binding does not exist, is not a Redis binding, this class is
     /// not listed in its `classes`, it has no URL, or the command was
