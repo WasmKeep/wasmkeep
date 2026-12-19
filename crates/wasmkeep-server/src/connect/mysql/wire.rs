@@ -756,9 +756,22 @@ impl Conn {
             return Err(ConnectFailure::Failed);
         }
         // An error keeps the handshake's id (exact below 2^32); an answer
-        // that is not one number fails the session.
+        // that is not one number fails the session. Behind a proxy the
+        // answer can be another session's id: it is taken only if its low
+        // 32 bits are the handshake's, the one case it widens.
         if let Some(id) = conn.read_id().await.map_err(|_| ConnectFailure::Failed)? {
-            conn.thread = id;
+            if id & u64::from(u32::MAX) == conn.thread {
+                conn.thread = id;
+            } else {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(
+                        "a MySQL session's CONNECTION_ID() is not its handshake's id (a \
+                         proxy?): KILL QUERY uses the handshake's"
+                    );
+                }
+            }
         }
         if probe {
             let read_only = conn.read_role().await.map_err(|_| ConnectFailure::Failed)?;
@@ -1732,12 +1745,17 @@ mod tests {
             .unwrap();
         assert_eq!(conn.thread, WHOLE, "not the handshake's 7");
         drop(serve.await.unwrap());
-        // An error answer keeps the handshake's id; anything else that is
-        // not one number fails the session.
+        // An error answer keeps the handshake's id, and so does another
+        // session's id (a proxy's own: its low 32 bits are not the
+        // handshake's); anything else that is not one number fails the
+        // session.
+        let other = ((1u64 << 32) + 8).to_string().into_bytes();
         for (answer, kept) in [
-            (Some(b"\xff\x28\x04#42000no".to_vec()), Some(7)),
-            (Some(ok()), None),
-            (None, None),
+            (Ok(b"\xff\x28\x04#42000no".to_vec()), Some(7)),
+            (Ok(ok()), None),
+            (Err(b"7; DROP".to_vec()), None),
+            (Err(b"99".to_vec()), Some(7)),
+            (Err(other), Some(7)),
         ] {
             let (client, mut server) = pipe();
             let serve = tokio::spawn(async move {
@@ -1749,8 +1767,8 @@ mod tests {
                 read_packet(&mut server).await.unwrap();
                 write_packet(&mut server, 1, &ok()).await;
                 match answer {
-                    Some(packet) => write_packet(&mut server, 1, &packet).await,
-                    None => one_value(&mut server, b"7; DROP").await,
+                    Ok(packet) => write_packet(&mut server, 1, &packet).await,
+                    Err(value) => one_value(&mut server, &value).await,
                 }
                 server
             });
