@@ -34,8 +34,8 @@
  * wk_bytes, names and series NUL-terminated strings (borrowed by the
  * clients: keep them alive), every call takes an optional error (NULL to
  * ignore it) and returns false (or -1) on failure, and what holds memory
- * has a _free function. The clients are plain values but not thread-safe;
- * an actor runs one event at a time. */
+ * has a _free function. The clients are plain values (except wk_kv_map,
+ * below) but not thread-safe; an actor runs one event at a time. */
 #ifndef WASMKEEP_PATTERNS_H
 #define WASMKEEP_PATTERNS_H
 
@@ -363,7 +363,13 @@ typedef enum wk_shard_route_kind {
  * not run, so the client reads the map and sends the request again, for at
  * most retry_for_ms, then reports WK_KV_CLOSED. A failed call or any other
  * answer is the request's: a write that may have run is never sent again.
- * No read cache. Free with wk_kv_map_free (for a snapshot route). */
+ * No read cache.
+ *
+ * Ownership: a snapshot route owns its map (an allocation), so a client is
+ * single-owner, not a plain value: do not copy it by assignment (the copies
+ * would share, refresh and free one allocation). Use wk_kv_map_copy for a
+ * second client, and call wk_kv_map_free on each client when done. Changing
+ * the route frees the snapshot the old route held. */
 typedef struct wk_kv_map {
   wk_shard_names names;
   wk_shard_route_kind route;
@@ -384,6 +390,9 @@ void wk_kv_map_route_shape(wk_kv_map *m, uint64_t n);
 /* Copies `map`. */
 void wk_kv_map_route_snapshot(wk_kv_map *m, const wk_directory_map *map);
 void wk_kv_map_route_directory(wk_kv_map *m);
+/* An independent copy (a snapshot route's map is copied deeply); free both. */
+wk_kv_map wk_kv_map_copy(const wk_kv_map *m);
+/* Frees what the client owns (a snapshot route's map); the client stays usable. */
 void wk_kv_map_free(wk_kv_map *m);
 
 /* As the kv client's: 1 and *entry (free it), 0 absent, -1 failed. */
@@ -543,7 +552,9 @@ typedef struct wk_shard_line {
 
 /* Whether the line makes the report unclean. */
 bool wk_shard_line_blocks(const wk_shard_line *l);
-/* The line as report-vectors.txt writes it, into out (size bytes). */
+/* The line as report-vectors.txt writes it, into out (size bytes): cut
+ * short, always NUL-terminated, when it does not fit; nothing is written
+ * (not even a terminator) when size is 0. Returns out. */
 const char *wk_shard_line_format(const wk_shard_line *l, char *out, size_t size);
 
 /* What wk_shard_admin_check found (ADR 0049, section 9). Free with

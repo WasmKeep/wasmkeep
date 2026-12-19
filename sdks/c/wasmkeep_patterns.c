@@ -858,7 +858,8 @@ bool wk_shard_parse_refusal(uint16_t status, const void *body, size_t len, wk_sh
     out->version = n;
     const uint8_t *h;
     size_t hn;
-    if (wk_read_bytes(&r, &h, &hn) && hn > 0 && wk_utf8_valid(h, hn)) {
+    /* A hint with an embedded NUL is none: a C string would name another shard than its bytes do. */
+    if (wk_read_bytes(&r, &h, &hn) && hn > 0 && wk_utf8_valid(h, hn) && memchr(h, 0, hn) == NULL) {
       out->hint.ptr = (const char *)h;
       out->hint.len = hn;
     }
@@ -1094,23 +1095,39 @@ wk_kv_map wk_kv_map_client(const char *class_name, const char *map) {
   return m;
 }
 
+/* Frees a snapshot the route no longer uses. */
+static void drop_snapshot(wk_kv_map *m) {
+  if (m->has_snapshot) wk_directory_map_free(&m->snapshot);
+  memset(&m->snapshot, 0, sizeof m->snapshot);
+  m->has_snapshot = false;
+}
+
 void wk_kv_map_route_shape(wk_kv_map *m, uint64_t n) {
+  drop_snapshot(m);
   m->route = WK_SHARD_ROUTE_SHAPE;
   m->shape = n;
 }
 
 void wk_kv_map_route_snapshot(wk_kv_map *m, const wk_directory_map *map) {
-  if (m->has_snapshot) wk_directory_map_free(&m->snapshot);
+  /* Copy first: `map` may be this client's own snapshot. */
+  wk_directory_map copy = wk_directory_map_copy(map);
+  drop_snapshot(m);
   m->route = WK_SHARD_ROUTE_SNAPSHOT;
-  m->snapshot = wk_directory_map_copy(map);
+  m->snapshot = copy;
   m->has_snapshot = true;
 }
 
-void wk_kv_map_route_directory(wk_kv_map *m) { m->route = WK_SHARD_ROUTE_DIRECTORY; }
+void wk_kv_map_route_directory(wk_kv_map *m) {
+  drop_snapshot(m);
+  m->route = WK_SHARD_ROUTE_DIRECTORY;
+}
 
-void wk_kv_map_free(wk_kv_map *m) {
-  if (m->has_snapshot) wk_directory_map_free(&m->snapshot);
-  m->has_snapshot = false;
+void wk_kv_map_free(wk_kv_map *m) { drop_snapshot(m); }
+
+wk_kv_map wk_kv_map_copy(const wk_kv_map *m) {
+  wk_kv_map c = *m;
+  if (m->has_snapshot) c.snapshot = wk_directory_map_copy(&m->snapshot);
+  return c;
 }
 
 static void kv_fail(wk_kv_error *err, wk_kv_error_kind kind, uint16_t status, const char *message) {
@@ -1309,8 +1326,10 @@ static void keys_push(wk_kv_keys *keys, const void *p, size_t n) {
   keys->keys[keys->count++] = wk_bytes_dup(p, n);
 }
 
-bool wk_kv_map_decode_listing(const void *p, size_t len, wk_shard_span **spans, size_t *span_count,
-                              wk_kv_keys *keys) {
+/* The listing's decoder with the bounds of a page: at most `limit` keys, each at most
+ * WK_KV_MAX_KEY_LEN, checked before a key is copied. */
+static bool decode_listing_bounded(const void *p, size_t len, wk_shard_span **spans, size_t *span_count,
+                                   wk_kv_keys *keys, uint32_t limit) {
   *spans = NULL;
   *span_count = 0;
   wk_reader r = wk_reader_of(p, len);
@@ -1329,12 +1348,12 @@ bool wk_kv_map_decode_listing(const void *p, size_t len, wk_shard_span **spans, 
   if (!wk_read_bytes(&r, &nested, &nn)) goto bad;
   wk_reader k = wk_reader_of(nested, nn);
   uint64_t count;
-  if (!wk_read_u64(&k, &count)) goto bad;
+  if (!wk_read_u64(&k, &count) || count > limit) goto bad;
   size_t before = keys->count;
   for (uint64_t i = 0; i < count; i++) {
     const uint8_t *key;
     size_t kn;
-    if (!wk_read_bytes(&k, &key, &kn)) {
+    if (!wk_read_bytes(&k, &key, &kn) || kn > WK_KV_MAX_KEY_LEN) {
       while (keys->count > before) free((void *)keys->keys[--keys->count].ptr);
       goto bad;
     }
@@ -1346,6 +1365,11 @@ bool wk_kv_map_decode_listing(const void *p, size_t len, wk_shard_span **spans, 
 bad:
   free(out);
   return false;
+}
+
+bool wk_kv_map_decode_listing(const void *p, size_t len, wk_shard_span **spans, size_t *span_count,
+                              wk_kv_keys *keys) {
+  return decode_listing_bounded(p, len, spans, span_count, keys, UINT32_MAX);
 }
 
 static int span_lo_cmp(const void *a, const void *b) {
@@ -1418,15 +1442,25 @@ bool wk_kv_map_list(wk_kv_map *m, wk_bytes prefix, const wk_bytes *after, uint32
       wk_shard_refusal a;
       wk_shard_span *s = NULL;
       size_t sn = 0;
+      wk_kv_keys page = {0};
       if (wk_shard_parse_refusal(r.status, r.body.ptr, r.body.len, &a)) {
         complete = false;
       } else if (r.status != 200) {
         kv_refused(err, r.status, r.body);
         failed = true;
-      } else if (!wk_kv_map_decode_listing(r.body.ptr, r.body.len, &s, &sn, out)) {
+      } else if (!decode_listing_bounded(r.body.ptr, r.body.len, &s, &sn, &page, limit)) {
+        /* Malformed, more keys than asked, or a key no store holds: not a shard's answer.
+         * The decoder dropped the keys it copied; the array is ours. */
+        wk_kv_keys_free(&page);
         kv_bad_reply(err);
         failed = true;
       } else {
+        /* Merge this page into the result now, keeping at most `limit` keys plus the page. */
+        out->keys = xrealloc(out->keys, sizeof(wk_bytes) * (out->count + page.count + 1));
+        if (page.count) memcpy(out->keys + out->count, page.keys, sizeof(wk_bytes) * page.count);
+        out->count += page.count;
+        free(page.keys);
+        wk_kv_merge_keys(out, limit);
         spans = xrealloc(spans, sizeof *spans * (span_count + sn + 1));
         memcpy(spans + span_count, s, sizeof *s * sn);
         span_count += sn;
@@ -1649,7 +1683,7 @@ const char *wk_shard_policy_check(const wk_shard_policy *p) {
   if (p->merge_after == 0 || p->reopen_limit == 0 || p->interval_ms == 0)
     return "merge_after, reopen_limit and interval must be above 0";
   if (p->gap_ms < p->interval_ms) return "gap must be at least one interval";
-  if (p->max_shards == 0 || p->max_shards > 64) return "max_shards must be 1 to 64";
+  if (p->max_shards == 0 || p->max_shards > WK_DIRECTORY_MAX_ENTRIES) return "max_shards must be 1 to 4096";
   if (p->min_shards > p->max_shards) return "min_shards must be at most max_shards";
   if (p->max_numbers != 0 && p->max_numbers < p->max_shards) return "max_numbers must be at least max_shards";
   if (p->interval_ms < 60000 || p->interval_ms > 3600000) return "interval must be 1 min to 1 h";
@@ -1713,6 +1747,7 @@ bool wk_shard_line_blocks(const wk_shard_line *l) {
 
 const char *wk_shard_line_format(const wk_shard_line *l, char *out, size_t size) {
   char sp[40];
+  if (size == 0) return out; /* nothing may be written, not even a terminator */
   wk_shard_span_format(l->span, sp);
   switch (l->kind) {
     case WK_SHARD_LINE_NO_NUMBER: snprintf(out, size, "no-number"); break;
@@ -1721,10 +1756,14 @@ const char *wk_shard_line_format(const wk_shard_line *l, char *out, size_t size)
     case WK_SHARD_LINE_SILENT: snprintf(out, size, "silent %" PRIu64, l->shard); break;
     case WK_SHARD_LINE_BEYOND: snprintf(out, size, "beyond %s", l->target); break;
     case WK_SHARD_LINE_TWO: {
-      snprintf(out, size, "two %s ", sp);
-      for (size_t i = 0; i < l->shard_count; i++) {
-        size_t at = strlen(out);
-        snprintf(out + at, size - at, "%s%" PRIu64, i ? "," : "", l->shards[i]);
+      /* Bounded offsets: snprintf returns the length it wanted, so clamp the offset at the
+       * end of the buffer instead of rescanning for a terminator. */
+      int w = snprintf(out, size, "two %s ", sp);
+      size_t at = w < 0 ? 0 : (size_t)w;
+      for (size_t i = 0; i < l->shard_count && at < size - 1; i++) {
+        w = snprintf(out + at, size - at, "%s%" PRIu64, i ? "," : "", l->shards[i]);
+        if (w < 0) break;
+        at += (size_t)w;
       }
       break;
     }

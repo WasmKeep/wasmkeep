@@ -11,7 +11,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 # Sanitizers when the compiler has them; plain -O1 otherwise, said in the
 # output. WASMKEEP_C_SANITIZERS=required (CI) fails instead.
-san=(-fsanitize=address,undefined -fno-omit-frame-pointer)
+san=(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
 if echo 'int main(void){return 0;}' | "$CC" -x c - "${san[@]}" -o "$out/probe" 2>/dev/null; then
   echo "C SDK unit tests: $CC, with the address and undefined-behaviour sanitizers"
 elif [ "${WASMKEEP_C_SANITIZERS:-}" = required ]; then

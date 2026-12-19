@@ -120,9 +120,13 @@ pub const Report = struct {
         return self.raw.line_count;
     }
 
-    /// Line i as the shared vectors write it, into buf.
+    /// Line i as the shared vectors write it, into buf; cut short (never
+    /// past buf) when buf is too small, empty when buf is empty.
     pub fn line(self: *const Report, i: usize, buf: []u8) []const u8 {
-        return std.mem.sliceTo(c.wk_shard_line_format(&self.raw.lines[i], buf.ptr, buf.len), 0);
+        if (buf.len == 0) return buf[0..0];
+        _ = c.wk_shard_line_format(&self.raw.lines[i], buf.ptr, buf.len);
+        // Bounded by buf: the formatter terminates inside it whenever buf is not empty.
+        return std.mem.sliceTo(buf, 0);
     }
 
     pub fn deinit(self: *Report) void {

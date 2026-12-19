@@ -1506,8 +1506,13 @@ static void list_answer(int index, const call_seen *c, reply *r) {
   wk_write_u64(&r->body, zero ? 1 : 0);
   if (zero) wk_write_u64(&r->body, 0), wk_write_u64(&r->body, 0), wk_write_u64(&r->body, 0);
   wk_writer keys = {0};
-  wk_write_u64(&keys, zero ? 2 : 0);
-  if (zero) wk_write_bytes(&keys, "b", 1), wk_write_bytes(&keys, "a", 1);
+  /* A shard answers at most the limit it was asked. */
+  const char *lim = strstr(c->path, "limit=");
+  uint64_t limit = lim ? strtoull(lim + 6, NULL, 10) : 2;
+  uint64_t n = !zero ? 0 : limit < 2 ? limit : 2;
+  wk_write_u64(&keys, n);
+  if (n > 0) wk_write_bytes(&keys, "b", 1);
+  if (n > 1) wk_write_bytes(&keys, "a", 1);
   wk_write_bytes(&r->body, keys.ptr, keys.len);
   free(keys.ptr);
 }
@@ -1908,6 +1913,238 @@ static void test_admin_summary_and_status(void) {
   fake_reset(NULL, NULL);
 }
 
+
+/* ------------------------------------------------ review fixes (0.17) */
+
+/* A report line is formatted inside its buffer, whatever its size (a
+ * heap buffer of exactly `size` bytes, so the sanitizer sees any write or
+ * read past it). */
+static void test_line_format_bounds(void) {
+  const uint64_t shards[] = {1, 22, 333, 4444};
+  wk_shard_line l;
+  memset(&l, 0, sizeof l);
+  l.kind = WK_SHARD_LINE_TWO;
+  l.span = span_of("0-max");
+  l.shards = shards;
+  l.shard_count = 4;
+  char want[128];
+  CHECK(wk_shard_line_format(&l, want, sizeof want) == want);
+  CHECK_STR(want, "two 0-max 1,22,333,4444", "two");
+  /* Size 0: nothing written, nothing read (a buffer with no terminator). */
+  char *raw = malloc(1);
+  raw[0] = 'x';
+  CHECK(wk_shard_line_format(&l, raw, 0) == raw && raw[0] == 'x');
+  free(raw);
+  size_t full = strlen(want);
+  for (size_t size = 1; size <= full + 2; size++) {
+    char *buf = malloc(size);
+    memset(buf, 'x', size);
+    CHECK(wk_shard_line_format(&l, buf, size) == buf);
+    size_t n = size - 1 < full ? size - 1 : full;
+    CHECK(buf[n] == 0 && memcmp(buf, want, n) == 0);
+    free(buf);
+  }
+  /* Every other kind, on a one-byte and a zero-length buffer. */
+  for (int kind = WK_SHARD_LINE_NO_NUMBER; kind <= WK_SHARD_LINE_STALE; kind++) {
+    l.kind = (wk_shard_line_kind)kind;
+    l.target = "kv/m.1";
+    l.named = "kv/m.2";
+    l.step = "sealed";
+    char *one = malloc(1);
+    one[0] = 'x';
+    CHECK(wk_shard_line_format(&l, one, 1) == one && one[0] == 0);
+    one[0] = 'x';
+    wk_shard_line_format(&l, one, 0);
+    CHECK(one[0] == 'x');
+    free(one);
+  }
+}
+
+/* The policy's bounds are the directory's: max_shards up to
+ * WK_DIRECTORY_MAX_ENTRIES (ADR 0049), as the Rust SDK checks. */
+static void test_policy_bounds(void) {
+  wk_shard_policy p = wk_shard_default_policy();
+  CHECK(p.max_shards == 64 && wk_shard_policy_check(&p) == NULL);
+  p.max_shards = 65;
+  CHECK(wk_shard_policy_check(&p) == NULL);
+  p.max_shards = WK_DIRECTORY_MAX_ENTRIES;
+  CHECK(wk_shard_policy_check(&p) == NULL);
+  p.max_shards = WK_DIRECTORY_MAX_ENTRIES + 1;
+  CHECK_STR(wk_shard_policy_check(&p) ? wk_shard_policy_check(&p) : "", "max_shards must be 1 to 4096", "over");
+  p.max_shards = 0;
+  CHECK(wk_shard_policy_check(&p) != NULL);
+}
+
+/* A hint with an embedded NUL names no shard: the client does not follow
+ * the part before the NUL. */
+static void nul_hint_answer(int index, const call_seen *c, reply *r) {
+  (void)c;
+  if (index == 0) {
+    r->status = 409;
+    wk_write_bytes(&r->body, "moved", 5);
+    wk_write_u64(&r->body, 9);
+    wk_write_bytes(&r->body, "kv/users.3\0suffix", 17);
+    return;
+  }
+  wk_write_u64(&r->body, 3);
+}
+
+static void test_nul_hint(void) {
+  wk_writer w = {0};
+  wk_write_bytes(&w, "moved", 5);
+  wk_write_u64(&w, 9);
+  wk_write_bytes(&w, "kv/users.3\0suffix", 17);
+  wk_shard_refusal a;
+  CHECK(wk_shard_parse_refusal(409, w.ptr, w.len, &a) && a.moved && a.version == 9 && a.hint.len == 0);
+  free(w.ptr);
+  fake_io fio;
+  memset(&fio, 0, sizeof fio);
+  two_shards(&fio.m);
+  wk_shard_io io = io_of(&fio);
+  wk_kv_map c = wk_kv_map_client("kv", "users");
+  wk_kv_map_route_shape(&c, 2);
+  c.io = &io;
+  fake_reset(nul_hint_answer, NULL);
+  uint64_t version = 0;
+  wk_kv_error err;
+  CHECK(wk_kv_map_put(&c, wk_str("a"), wk_str(""), &version, &err) && version == 3);
+  CHECK(fake.count == 2 && strcmp(fake.calls[1].address, "kv/users.3") != 0 && fio.lookups == 1);
+  wk_kv_map_free(&c);
+  fake_reset(NULL, NULL);
+}
+
+/* A snapshot route owns its map: copies are deep, a refresh and a change of
+ * route free what the client held, and the sanitizer sees any leak, use after
+ * free or double free. */
+static void moved_once_answer(int index, const call_seen *c, reply *r) {
+  (void)c;
+  if (index == 0) {
+    r->status = 409;
+    wk_write_bytes(&r->body, "moved", 5);
+    wk_write_u64(&r->body, 9);
+    wk_write_bytes(&r->body, "", 0);
+    return;
+  }
+  wk_write_u64(&r->body, 4);
+}
+
+static void test_snapshot_ownership(void) {
+  fake_io fio;
+  memset(&fio, 0, sizeof fio);
+  two_shards(&fio.m);
+  wk_shard_io io = io_of(&fio);
+  test_map old;
+  map_of(&old, "0:kv/users.0;8000000000000000:kv/users.1", ';', "", 1);
+  wk_kv_map c = wk_kv_map_client("kv", "users");
+  c.io = &io;
+  wk_kv_map_route_snapshot(&c, &old.map);
+  CHECK(c.route == WK_SHARD_ROUTE_SNAPSHOT && c.has_snapshot && c.snapshot.entries != old.map.entries);
+  wk_kv_map copy = wk_kv_map_copy(&c);
+  CHECK(copy.has_snapshot && copy.snapshot.entries != c.snapshot.entries && copy.snapshot.version == 1);
+  /* A refresh on one (the shard says the map moved past it) leaves the other whole. */
+  fake_reset(moved_once_answer, NULL);
+  uint64_t version = 0;
+  wk_kv_error err;
+  CHECK(wk_kv_map_put(&c, wk_str("a"), wk_str(""), &version, &err) && version == 4);
+  CHECK(c.snapshot.version == 2 && fio.lookups >= 1);
+  CHECK(copy.snapshot.version == 1 && copy.snapshot.count == 2 && strcmp(copy.snapshot.entries[1].target, "kv/users.1") == 0);
+  /* Freeing one leaves the other usable. */
+  wk_kv_map_free(&c);
+  CHECK(!c.has_snapshot);
+  fake_reset(moved_once_answer, NULL);
+  CHECK(wk_kv_map_put(&copy, wk_str("a"), wk_str(""), &version, &err) && version == 4);
+  /* A snapshot taken from the client's own map, and a change of route, free the old one. */
+  wk_kv_map_route_snapshot(&copy, &copy.snapshot);
+  CHECK(copy.has_snapshot && copy.snapshot.count == 2);
+  wk_kv_map_route_shape(&copy, 2);
+  CHECK(!copy.has_snapshot && copy.route == WK_SHARD_ROUTE_SHAPE);
+  wk_kv_map_route_snapshot(&copy, &old.map);
+  wk_kv_map_route_directory(&copy);
+  CHECK(!copy.has_snapshot && copy.route == WK_SHARD_ROUTE_DIRECTORY);
+  wk_kv_map_free(&copy);
+  wk_kv_map_free(&copy);
+  fake_reset(NULL, NULL);
+}
+
+/* A mapped listing keeps at most `limit` keys between pages, and refuses a
+ * page past what was asked. */
+#define LIST_SHARDS 8
+static struct {
+  wk_kv_keys *out;
+  size_t most;
+  uint32_t per_page, key_len;
+  int mode; /* 0 normal, 1 one key too many, 2 a key too long, 3 a page cut short */
+} lst;
+
+static void many_list_answer(int index, const call_seen *c, reply *r) {
+  (void)index;
+  if (lst.out && lst.out->count > lst.most) lst.most = lst.out->count;
+  int shard = atoi(strrchr(c->address, '.') + 1);
+  bool last = shard == LIST_SHARDS - 1;
+  wk_write_u64(&r->body, 1);
+  wk_write_u64(&r->body, (uint64_t)shard << 61);
+  if (last) wk_write_u64(&r->body, 0), wk_write_u64(&r->body, 0);
+  else wk_write_u64(&r->body, 1), wk_write_u64(&r->body, (uint64_t)(shard + 1) << 61);
+  wk_writer keys = {0};
+  uint32_t n = lst.per_page + (lst.mode == 1);
+  wk_write_u64(&keys, n);
+  /* Mode 3: the count says one more key than the page holds, after some decoded. */
+  for (uint32_t j = 0; j < n - (lst.mode == 3); j++) {
+    char key[2048];
+    size_t len = lst.mode == 2 ? WK_KV_MAX_KEY_LEN + 1 : lst.key_len;
+    snprintf(key, sizeof key, "k%02u%d", j, shard);
+    memset(key + strlen(key), 'z', len - strlen(key));
+    wk_write_bytes(&keys, key, len);
+  }
+  wk_write_bytes(&r->body, keys.ptr, keys.len);
+  free(keys.ptr);
+}
+
+static void test_mapped_list_bounded(void) {
+  fake_io fio;
+  memset(&fio, 0, sizeof fio);
+  char spec[1024] = "";
+  for (int i = 0; i < LIST_SHARDS; i++)
+    cat(spec, sizeof spec, "%s%llx:kv/users.%d", i ? ";" : "", (unsigned long long)i << 61, i);
+  map_of(&fio.m, spec, ';', "", 2);
+  wk_shard_io io = io_of(&fio);
+  wk_kv_map c = wk_kv_map_client("kv", "users");
+  c.io = &io;
+  wk_kv_keys keys;
+  wk_kv_error err;
+  memset(&lst, 0, sizeof lst);
+  lst.out = &keys;
+  lst.per_page = 5;
+  lst.key_len = 6;
+  keys.keys = NULL;
+  keys.count = 0;
+  fake_reset(many_list_answer, NULL);
+  CHECK(wk_kv_map_list(&c, wk_str(""), NULL, 5, &keys, &err) && keys.count == 5);
+  /* The 5 smallest of 40: k00 of shards 0 to 4. */
+  for (size_t i = 0; i < keys.count && i < 5; i++) {
+    char want[8];
+    snprintf(want, sizeof want, "k00%zu", i);
+    CHECK(keys.keys[i].len == 6 && memcmp(keys.keys[i].ptr, want, 4) == 0);
+  }
+  CHECK(fake.count == LIST_SHARDS && lst.most <= 5);
+  wk_kv_keys_free(&keys);
+  /* A shard that answers more than the limit, or a key no store holds, is no answer. */
+  for (int mode = 1; mode <= 3; mode++) {
+    lst.mode = mode;
+    lst.most = 0;
+    fake_reset(many_list_answer, NULL);
+    CHECK(!wk_kv_map_list(&c, wk_str(""), NULL, 5, &keys, &err) && err.kind == WK_KV_REFUSED && keys.count == 0);
+  }
+  /* Keys at the limit's length are fine. */
+  lst.mode = 0;
+  lst.key_len = WK_KV_MAX_KEY_LEN;
+  fake_reset(many_list_answer, NULL);
+  CHECK(wk_kv_map_list(&c, wk_str(""), NULL, 5, &keys, &err) && keys.count == 5 && keys.keys[0].len == WK_KV_MAX_KEY_LEN);
+  wk_kv_keys_free(&keys);
+  wk_kv_map_free(&c);
+  fake_reset(NULL, NULL);
+}
+
 int main(void) {
   test_point_vectors();
   test_directory_map();
@@ -1933,6 +2170,11 @@ int main(void) {
   test_next_boundary_step();
   test_policy();
   test_admin_summary_and_status();
+  test_line_format_bounds();
+  test_policy_bounds();
+  test_nul_hint();
+  test_snapshot_ownership();
+  test_mapped_list_bounded();
   if (failures) {
     fprintf(stderr, "%d of %d checks failed\n", failures, checks);
     return 1;

@@ -128,7 +128,9 @@ echo '-- crates/wasmkeep-server/tests/guests/c-fetch'
 crates/wasmkeep-server/tests/guests/c-fetch/build.sh
 for wasm in examples/c-counter/counter.wasm examples/c-chat-room/chat_room.wasm examples/c-jobs/jobs.wasm \
   examples/c-sharded-kv/sharded_kv.wasm crates/wasmkeep-server/tests/guests/c-fetch/c_fetch.wasm; do
-  hits=$(wasm-tools print "$wasm" | grep -c 'wasi_snapshot_preview1' || true)
+  # Print first: a failed print stops the script (set -e), and only grep's no-match is tolerated.
+  printed=$(wasm-tools print "$wasm")
+  hits=$(printf '%s\n' "$printed" | grep -c 'wasi_snapshot_preview1' || true)
   if [ "$hits" != 0 ]; then
     echo "$wasm carries the WASI 0.1 adapter" >&2
     exit 1

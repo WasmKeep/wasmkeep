@@ -179,9 +179,19 @@ if (!wk_kv_map_put(&users, wk_str("user:42"), wk_str("Ada"), &version, &err))
 ```
 
 The guide is [Key-value and queues](../../docs/kv-and-queues.md#c). Its
-`test/run.sh` runs every shared vector file
-([`conformance/patterns`](../../conformance/patterns/README.md)) under the
-sanitizers.
+`test/run.sh` runs the shared vector files
+([`conformance/patterns`](../../conformance/patterns/README.md)) the
+callers use: `directory/point`, `aggregate/{client,shape,wire,batch}`
+and `shard/{check,client,repair,report,shape,wire}`. It does not read the
+other files (the nodes' apply, flush, send, page, step and policy
+decisions), so the policy bounds, the report formatter's buffers, routing
+hints and the listing bounds are hand-written assertions in
+`test/patterns_test.c`. The tests run under the address and
+undefined-behaviour sanitizers, and a violation of either stops the run.
+Where the compiler has no sanitizers, `run.sh` builds without them and says
+so, unless `WASMKEEP_C_SANITIZERS=required` (as in CI) is set, which fails
+instead. A `wk_kv_map` owns its snapshot route's map: copy it with
+`wk_kv_map_copy`, never by assignment.
 
 ## Workflows
 

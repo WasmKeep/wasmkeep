@@ -32,8 +32,7 @@ typedef struct text {
   size_t len, cap;
 } text;
 
-static void put(text *t, const char *s) {
-  size_t n = strlen(s);
+static void put_n(text *t, const char *s, size_t n) {
   if (t->len + n + 1 > t->cap) {
     size_t cap = t->cap ? t->cap * 2 : 256;
     while (cap < t->len + n + 1) cap *= 2;
@@ -41,9 +40,12 @@ static void put(text *t, const char *s) {
     if (!t->ptr) abort();
     t->cap = cap;
   }
-  memcpy(t->ptr + t->len, s, n + 1);
+  memcpy(t->ptr + t->len, s, n);
+  t->ptr[t->len + n] = 0;
   t->len += n;
 }
+
+static void put(text *t, const char *s) { put_n(t, s, strlen(s)); }
 
 static wk_response reply_text(uint16_t status, text *t) {
   wk_response r = wk_reply_copy(status, "text/plain", t->ptr ? t->ptr : "", t->len);
@@ -82,9 +84,9 @@ static wk_response kv_failed(const wk_kv_error *err) {
   return wk_reply(502, "%s\n", err->message);
 }
 
-static wk_response kv_route(const char *method, const char *key, wk_request *req) {
+static wk_response kv_route(const char *method, wk_bytes k, wk_request *req) {
   wk_kv_error err;
-  wk_bytes k = wk_str(key);
+  if (k.len > WK_KV_MAX_KEY_LEN) return wk_reply(414, "key longer than %d bytes\n", WK_KV_MAX_KEY_LEN);
   if (strcmp(method, "PUT") == 0) {
     uint64_t version;
     if (!wk_kv_map_put(&users, k, wk_request_body(req), &version, &err)) return kv_failed(&err);
@@ -114,7 +116,7 @@ static wk_response list(const char *query) {
   if (!wk_kv_map_list(&users, wk_str(prefix), NULL, 1000, &keys, &err)) return kv_failed(&err);
   text t = {0};
   for (size_t i = 0; i < keys.count; i++) {
-    put(&t, keys.keys[i].ptr);
+    put_n(&t, keys.keys[i].ptr, keys.keys[i].len);
     put(&t, "\n");
   }
   wk_kv_keys_free(&keys);
@@ -188,9 +190,10 @@ static wk_aggregate views(void) {
   return a;
 }
 
-static wk_response hit(wk_request *req, const char *page) {
+static wk_response hit(wk_request *req, const char *page, size_t page_len) {
   char series[160];
-  snprintf(series, sizeof series, "page:%s", page);
+  if (page_len > sizeof series - sizeof "page:") return wk_reply(400, "page too long\n");
+  snprintf(series, sizeof series, "page:%.*s", (int)page_len, page);
   wk_aggregate_amount amounts[] = {{"total", 1}, {series, 1}};
   const char *key = wk_request_header(req, "x-key");
   wk_aggregate a = views();
@@ -201,17 +204,25 @@ static wk_response hit(wk_request *req, const char *page) {
 
 wk_response wk_fetch(wk_request *req) {
   setup_clients();
-  char path[1024];
-  snprintf(path, sizeof path, "%s", req->path);
-  char *query = strchr(path, '?');
-  if (query) *query++ = 0;
-  else query = "";
+  /* The request's own path, by its length: a key of any length the SDK allows (1,024 bytes) stays
+   * whole, and a longer one is refused, never cut. */
+  const char *path = req->path;
+  size_t plen = strcspn(path, "?");
+  const char *query = path[plen] ? path + plen + 1 : "";
   const char *m = req->method;
-  if (strncmp(path, "/kv/", 4) == 0) return kv_route(m, path + 4, req);
-  if (strcmp(path, "/kv") == 0 && strcmp(m, "GET") == 0) return list(query);
-  if (strncmp(path, "/admin/", 7) == 0) return admin_route(path + 7, query);
-  if (strncmp(path, "/hit/", 5) == 0 && strcmp(m, "POST") == 0) return hit(req, path + 5);
-  if (strcmp(path, "/tree/setup") == 0 && strcmp(m, "POST") == 0) {
+#define PATH_IS(lit) (plen == sizeof lit - 1 && memcmp(path, lit, plen) == 0)
+#define PATH_HAS(lit) (plen >= sizeof lit - 1 && memcmp(path, lit, sizeof lit - 1) == 0)
+  if (PATH_HAS("/kv/")) return kv_route(m, wk_bytes_of(path + 4, plen - 4), req);
+  if (PATH_IS("/kv") && strcmp(m, "GET") == 0) return list(query);
+  if (PATH_HAS("/admin/")) {
+    char op[32];
+    if (plen - 7 >= sizeof op) return wk_reply(404, "not found\n");
+    memcpy(op, path + 7, plen - 7);
+    op[plen - 7] = 0;
+    return admin_route(op, query);
+  }
+  if (PATH_HAS("/hit/") && strcmp(m, "POST") == 0) return hit(req, path + 5, plen - 5);
+  if (PATH_IS("/tree/setup") && strcmp(m, "POST") == 0) {
     uint64_t n = 0;
     param(query, "n", &n);
     wk_aggregate a = views();
@@ -219,7 +230,7 @@ wk_response wk_fetch(wk_request *req) {
     if (!wk_aggregate_setup(&a, (uint32_t)n, &err)) return wk_reply(502, "%s\n", err.message);
     return wk_reply(200, "ok\n");
   }
-  if (strcmp(path, "/tree/read") == 0) {
+  if (PATH_IS("/tree/read")) {
     const char *series[] = {"total", "page:a"};
     wk_aggregate_total totals[2];
     wk_aggregate a = views();
