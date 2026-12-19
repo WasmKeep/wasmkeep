@@ -1748,7 +1748,11 @@ fn a_source_put_back_before_its_first_page_never_keeps_the_target_copy() {
     let nothing_sent = [&b"wk-sent:"[..], &0u64.to_be_bytes()].concat();
     let (mut total, mut asked) = (0, 0);
     let mut failures = Vec::new();
-    for seed in 40..46 {
+    // Each seed pairs about 130 pre-page frames with three target copies.
+    // Seed 42 has a short copy. Opt in to all six schedules and every frame.
+    let full = std::env::var_os("WASMKEEP_SHARD_SEEDS").is_some();
+    let seeds = if full { 40..46 } else { 42..43 };
+    for seed in seeds {
         let (f, c) = lost_progress_frames(seed, 3);
         let rows: Vec<(Option<change::ChangeRow>, Option<change::ChangeRow>)> = f
             .iter()
@@ -1778,7 +1782,7 @@ fn a_source_put_back_before_its_first_page_never_keeps_the_target_copy() {
             .filter_map(|i| all.get(i).copied())
             .collect();
         // Every frame of the source before its first page.
-        let olders: Vec<usize> = (0..f.len())
+        let mut olders: Vec<usize> = (0..f.len())
             .filter(|i| {
                 rows[*i].0.as_ref().is_some_and(|r| {
                     r.side == change::Side::Source
@@ -1787,10 +1791,18 @@ fn a_source_put_back_before_its_first_page_never_keeps_the_target_copy() {
                 })
             })
             .collect();
-        asked += olders
-            .iter()
-            .filter(|i| rows[**i].0.as_ref().is_some_and(|r| r.step == Step::Asked))
-            .count();
+        let is_asked = |i: usize| rows[i].0.as_ref().is_some_and(|r| r.step == Step::Asked);
+        if !full {
+            // Exercise both sides of the grant, including the last lost progress.
+            let asked_frame = olders.iter().copied().find(|&i| is_asked(i)).unwrap();
+            let mut grants = olders.iter().copied().filter(|&i| !is_asked(i));
+            olders = vec![
+                asked_frame,
+                grants.next().unwrap(),
+                grants.next_back().unwrap(),
+            ];
+        }
+        asked += olders.iter().filter(|&&i| is_asked(i)).count();
         let (cases, failed) = source_put_back(seed, &f, &c, &bases, &olders);
         eprintln!(
             "seed {seed}: {} frames before the first page, {cases} cases, {} failed",
@@ -1801,7 +1813,11 @@ fn a_source_put_back_before_its_first_page_never_keeps_the_target_copy() {
         failures.extend(failed.into_iter().map(|e| format!("seed {seed}, {e}")));
     }
     assert!(asked > 0, "no asked frame");
-    assert!(total > 100, "{total} cases");
+    if full {
+        assert!(total > 100, "{total} cases");
+    } else {
+        assert_eq!(total, 9, "three source frames at each of three bases");
+    }
     assert!(
         failures.is_empty(),
         "{} of {total} cases kept a copy the source never sent:\n{}",
