@@ -51,20 +51,23 @@ pub(crate) fn unanswered(
         ),
         // Its state could not be created: the event never ran.
         Ok(Err(e @ MailboxError::Init { .. })) => NotNow::new(Unavailable::Init, e.to_string()),
-        // The node stopping: refused before it ran (`Closed`), or a queued
-        // or running event dropped with the actor's task.
-        Ok(Err(e @ (MailboxError::Closed(_) | MailboxError::Gone(_)))) if closed => {
-            NotNow::new(Unavailable::Stopping, e.to_string())
+        // The node stopping: a queued or running event dropped with the
+        // actor's task. It may have partly run, after a durable write:
+        // never a refusal.
+        Ok(Err(e @ MailboxError::Gone(_))) if closed => {
+            NotNow::new(Unavailable::Interrupted, e.to_string())
         }
         // Not stopping: the event panicked, and the mailbox contained it.
         Ok(Err(e @ MailboxError::Gone(_))) => NotNow::new(Unavailable::Panicked, e.to_string()),
-        // Never passed (see above); a closed mailbox races `closed`.
+        // Refused before it ran: the node stopping (`Closed`). A full
+        // queue or no capacity is never passed (see above).
         Ok(Err(e)) => NotNow::new(Unavailable::Stopping, e.to_string()),
         Err(e) if e.is_panic() => {
             NotNow::new(Unavailable::Panicked, "the call's event task panicked")
         }
+        // Its event may have run meanwhile.
         Err(_) => NotNow::new(
-            Unavailable::Stopping,
+            Unavailable::Interrupted,
             "the call's event task was cancelled (the runtime stopping)",
         ),
     }

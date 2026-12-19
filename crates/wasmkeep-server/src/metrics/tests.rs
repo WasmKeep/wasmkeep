@@ -475,6 +475,10 @@ fn the_alert_rules_use_only_metrics_that_exist() {
         ),
         ("wasmkeep_admission_unavailable_total", "cause=\"panicked\""),
         ("wasmkeep_admission_unavailable_total", "cause=\"stopping\""),
+        (
+            "wasmkeep_admission_unavailable_total",
+            "cause=\"interrupted\"",
+        ),
         ("wasmkeep_admission_unavailable_total", "cause=\"init\""),
     ] {
         assert!(

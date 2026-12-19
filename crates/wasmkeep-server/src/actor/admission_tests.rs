@@ -1531,7 +1531,6 @@ async fn a_call_whose_callee_cannot_start_names_the_cause() {
 /// returns without setting a response, and the event's task panicking or
 /// cancelled (a runtime shutting down).
 #[tokio::test]
-
 async fn every_unanswered_call_has_a_cause() {
     use super::routing::{Ended, unanswered};
     use crate::metrics::Unavailable;
@@ -1564,10 +1563,11 @@ async fn every_unanswered_call_has_a_cause() {
             Unavailable::Panicked,
             "stopped before answering",
         ),
+        // Dropped with its actor at a stop: it may have partly run.
         (
             Ok(Err(MailboxError::Gone(address.clone()))),
             true,
-            Unavailable::Stopping,
+            Unavailable::Interrupted,
             "stopped before answering",
         ),
         (
@@ -1577,10 +1577,51 @@ async fn every_unanswered_call_has_a_cause() {
             "shutting down",
         ),
         (Err(panicked), false, Unavailable::Panicked, "panicked"),
-        (Err(cancelled), true, Unavailable::Stopping, "cancelled"),
+        (Err(cancelled), true, Unavailable::Interrupted, "cancelled"),
     ] {
         let refused = unanswered(event, closed);
         assert_eq!(refused.cause, cause, "{}", refused.why);
         assert!(refused.why.contains(why), "{}", refused.why);
     }
+    // Only a call refused before it ran reads as a refusal.
+    for cause in Unavailable::ALL {
+        let refusal = matches!(
+            cause,
+            Unavailable::Unconfigured
+                | Unavailable::Existence
+                | Unavailable::Ownership
+                | Unavailable::Refused
+                | Unavailable::Deploy
+                | Unavailable::Activation
+                | Unavailable::Stopping
+                | Unavailable::Init
+        );
+        assert_eq!(cause.unanswered(), !refusal, "{}", cause.label());
+    }
+}
+
+/// Issue #814: an event that ran and ended with no answer (here dropped
+/// with its actor at a stop) is never logged as a retryable refusal, as
+/// one refused before it ran is.
+#[tokio::test]
+async fn an_interrupted_call_is_not_logged_as_retryable() {
+    use crate::metrics::Unavailable;
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &[]);
+    let (logs, _guard) = capture_logs();
+    let address = ActorAddress::new("default", "test", "callee").unwrap();
+    let interrupted =
+        super::routing::unanswered(Ok(Err(MailboxError::Gone(address.clone()))), true);
+    assert_eq!(interrupted.cause, Unavailable::Interrupted);
+    service.inner.not_now(&address, &interrupted, "call");
+    let lines = logs.lines("cause=interrupted");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("ended without an answer"), "{}", lines[0]);
+    assert!(lines[0].contains("may have partly run"), "{}", lines[0]);
+    assert!(!lines[0].contains("retryable"), "{}", lines[0]);
+    let stopping = super::routing::unanswered(Ok(Err(MailboxError::Closed(address.clone()))), true);
+    service.inner.not_now(&address, &stopping, "call");
+    let lines = logs.lines("cause=stopping");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("refused, retryable"), "{}", lines[0]);
 }

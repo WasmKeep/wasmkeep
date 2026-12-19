@@ -131,8 +131,12 @@ from: they ship in the next release, not in 0.16.1.
   - `trapped`: the guest trapped, or the host failed the event.
   - `no_response`: the guest returned without setting a response.
   - `panicked`: the event panicked.
+  - `interrupted`: the event was dropped with its actor while the node
+    stopped.
 
-  It is also logged at the rate-limited WARN of #663. A call refused
+  It is also logged at the rate-limited WARN of #663, with a line that
+  says the event may have partly run, never as a retryable refusal. A
+  call refused
   because the node is stopping (`stopping`), or because the callee's
   state could not be created (`init`), keeps its error text and is now
   counted and logged by cause too.

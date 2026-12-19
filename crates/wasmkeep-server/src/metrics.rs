@@ -1150,15 +1150,19 @@ pub(crate) enum Unavailable {
     /// An `actors.call` whose callee's event panicked (a host bug, which
     /// the mailbox contains), or whose event task did (#814).
     Panicked,
-    /// An `actors.call` refused or ended because the node is stopping (its
-    /// mailboxes closed, its runtime shutting down) (#814).
+    /// An `actors.call` refused because the node is stopping (its
+    /// mailboxes closed): the event never ran (#814).
     Stopping,
+    /// An `actors.call` whose event was dropped with its actor while the
+    /// node stopped, or whose event task the runtime cancelled: it may
+    /// have partly run (#814).
+    Interrupted,
     /// An `actors.call` whose callee's state could not be created (#814).
     Init,
 }
 
 impl Unavailable {
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Unconfigured,
         Self::Existence,
         Self::Ownership,
@@ -1170,6 +1174,7 @@ impl Unavailable {
         Self::NoResponse,
         Self::Panicked,
         Self::Stopping,
+        Self::Interrupted,
         Self::Init,
     ];
 
@@ -1186,6 +1191,7 @@ impl Unavailable {
             Self::NoResponse => "no_response",
             Self::Panicked => "panicked",
             Self::Stopping => "stopping",
+            Self::Interrupted => "interrupted",
             Self::Init => "init",
         }
     }
@@ -1195,7 +1201,7 @@ impl Unavailable {
     pub(crate) fn unanswered(self) -> bool {
         matches!(
             self,
-            Self::Cut | Self::Trapped | Self::NoResponse | Self::Panicked
+            Self::Cut | Self::Trapped | Self::NoResponse | Self::Panicked | Self::Interrupted
         )
     }
 }
