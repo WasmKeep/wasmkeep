@@ -8,7 +8,7 @@ import type { Map } from '../src/directory-state';
 import { holdNames } from '../src/shard-node';
 import { analyze, lineText, reportClean, encodeShardView, decodeShardView, shardViewSize, type ShardView, type RangeView } from '../src/shard-restore';
 import { boundaryStep } from '../src/shard-client';
-import { repairPlan, stepText, encodeStep, decodeStep, stepShard, type RepairStep } from '../src/shard-repair';
+import { repairPlan, repairRun, stepText, encodeStep, decodeStep, stepShard, type Checked, type RepairIo, type RepairStep } from '../src/shard-repair';
 const lines = (name: string) => readFileSync(`../../crates/wasmkeep-sdk/src/shard/${name}-vectors.txt`, 'utf8').split('\n').filter(l => l && !l.startsWith('#'));
 const hp = (v: string) => BigInt('0x' + v);
 function spanOf(s: string): [
@@ -123,21 +123,26 @@ test('a boundary moves by a split then a merge', () => {
     for (const [lo, at] of [[0xcn, 0xdn], [0n, 0n], [0n, 0xdn]])
         assert.throws(() => step('0-8:0,8-c:1,c-max:2', undefined, lo, at), e => e instanceof ShardError && e.kind === 'invalid', `${lo} ${at}`);
 });
+/** What check read, as repair-vectors.txt writes it
+ * (highest|shards|map|keeper), analyzed. */
+function repairReport(names: Names, p: string[]): Checked {
+    const highest = /^[0-9]+$/.test(p[0]) ? BigInt(p[0]) : undefined;
+    const shards = p[1].split(';').map(s => shardView(names, s));
+    const map = p[2] === '!' ? undefined : entriesOf(names, p[2]);
+    let keeper: KeeperStatus | undefined;
+    if (p[3] !== '!') {
+        const [grant, ended] = p[3].split('/'), g = grant.split(':');
+        keeper = { current: g.length >= 2 ? { op: BigInt(g[0]), source: names.shard(BigInt(g[1])), target: g[2] === undefined ? '' : names.shard(BigInt(g[2])), state: 'granted', begun: 0n } : undefined, lastEnded: BigInt(ended), changes: [] };
+    }
+    return { highest, lines: analyze(names, highest, shards, keeper, map), shards, keeper, map };
+}
 test('shared shard repair vectors: the plan of a repair', () => {
     const names = new Names('kv', 'm');
     let seen = 0;
     for (const line of lines('repair')) {
         const p = line.split('|');
         assert.equal(p.length, 5, line);
-        const highest = /^[0-9]+$/.test(p[0]) ? BigInt(p[0]) : undefined;
-        const shards = p[1].split(';').map(s => shardView(names, s));
-        const map = p[2] === '!' ? undefined : entriesOf(names, p[2]);
-        let keeper: KeeperStatus | undefined;
-        if (p[3] !== '!') {
-            const [grant, ended] = p[3].split('/'), g = grant.split(':');
-            keeper = { current: g.length >= 2 ? { op: BigInt(g[0]), source: names.shard(BigInt(g[1])), target: g[2] === undefined ? '' : names.shard(BigInt(g[2])), state: 'granted', begun: 0n } : undefined, lastEnded: BigInt(ended), changes: [] };
-        }
-        const report = { highest, lines: analyze(names, highest, shards, keeper, map), shards, keeper, map };
+        const report = repairReport(names, p);
         let got: string;
         try {
             got = repairPlan(names, report).map(stepText).join(';');
@@ -150,6 +155,52 @@ test('shared shard repair vectors: the plan of a repair', () => {
         seen++;
     }
     assert(seen >= 15, `${seen}`);
+});
+/** Clean: a copy in progress, the keeper granting, its target holding a
+ * copy (#835); its plan acts. */
+const CLEAN_ACTING = '1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|6:0/5';
+/** Clean, nothing in progress: its plan raises the counters only. */
+const CLEAN_RAISE = '1|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1';
+/** Clean, a shard not held: its plan is refused. */
+const CLEAN_REFUSED = '1|0-8000000000000000:serving;~8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1';
+test('the repair loop on a clean report', () => {
+    const names = new Names('kv', 'm');
+    const report = (l: string) => repairReport(names, l.split('|'));
+    const run = (ls: string[], planError?: Error) => {
+        const reports = ls.map(report), applied: string[] = [];
+        const io: RepairIo<Checked> = {
+            report: () => { const r = reports.shift(); assert(r, 'a report too many'); return r; },
+            apply: s => { applied.push(stepText(s)); },
+            wait: () => false,
+        };
+        if (planError)
+            io.plan = () => { throw planError; };
+        return { last: () => repairRun(names, io), applied, reports };
+    };
+    for (const l of [CLEAN_ACTING, CLEAN_RAISE, CLEAN_REFUSED])
+        assert(reportClean(report(l)), l);
+    // An acting plan is applied, then the next report, raise only, returned.
+    let r = run([CLEAN_ACTING, CLEAN_RAISE]);
+    assert.deepEqual(r.last().shards, report(CLEAN_RAISE).shards);
+    assert.deepEqual(r.applied, ['raise op=6 shard=2', 'aside 1 8000000000000000-max end 6', 'adopt 0 6 cancel']);
+    assert.equal(r.reports.length, 0);
+    // Raise only: returned, nothing applied.
+    r = run([CLEAN_RAISE]);
+    r.last();
+    assert.deepEqual(r.applied, []);
+    // A refused plan: returned, nothing applied.
+    r = run([CLEAN_REFUSED]);
+    assert.deepEqual(r.last().shards, report(CLEAN_REFUSED).shards);
+    assert.deepEqual(r.applied, []);
+    // Any other plan error is raised (#850), not taken for a clean map.
+    for (const e of [new ShardError('invalid', 'bad'), new ShardError('storage', 'corrupt'), new TypeError('a bug')]) {
+        r = run([CLEAN_RAISE], e);
+        assert.throws(() => r.last(), got => got === e);
+        assert.deepEqual(r.applied, []);
+    }
+    // Unclean, a refused plan is raised as before.
+    r = run(['-|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1']);
+    assert.throws(() => r.last(), e => e instanceof ShardError && e.kind === 'refused');
 });
 test('a repair step round trips through its call', () => {
     const steps: RepairStep[] = [

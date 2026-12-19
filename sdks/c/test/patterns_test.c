@@ -1726,6 +1726,170 @@ static void test_repair_vectors(void) {
   lines_free(&v);
 }
 
+/* The repair's loop over a fake io: reports given in turn (the parts the
+ * fake's, the lines the loop's to free), steps recorded, the plan
+ * optionally failing. Run under the sanitizers, a report the loop leaks or
+ * frees twice fails the run. */
+typedef struct fake_repair {
+  const char *const *specs;
+  size_t count, given;
+  report_parts parts[4];
+  char applied[1024];
+  wk_shard_error_kind plan_error; /* 0: the real plan */
+  bool apply_fails;
+  bool moving[4]; /* report i's shard 0 change is a move still running */
+  bool wait_ok;
+  int waits;
+} fake_repair;
+
+static bool shard_fail_test(wk_shard_error *err, const char *message) {
+  err->kind = WK_SHARD_CALL;
+  snprintf(err->message, sizeof err->message, "%s", message);
+  return false;
+}
+
+static bool fake_repair_report(void *ctx, wk_shard_report *out, wk_shard_error *err) {
+  fake_repair *f = ctx;
+  if (f->given == f->count) return shard_fail_test(err, "a report too many");
+  char *g[5], *own;
+  split(f->specs[f->given], '|', g, 5, &own);
+  report_of(&f->parts[f->given], g);
+  free(own);
+  if (f->moving[f->given]) f->parts[f->given].views[0].change.kind = "move";
+  *out = f->parts[f->given++].r;
+  return true;
+}
+
+static bool fake_repair_apply(void *ctx, const wk_shard_step *s, wk_shard_error *err) {
+  fake_repair *f = ctx;
+  char text[256];
+  cat(f->applied, sizeof f->applied, "%s%s", f->applied[0] ? ";" : "", wk_shard_step_format(s, text, sizeof text));
+  if (f->apply_fails) return shard_fail_test(err, "apply failed");
+  return true;
+}
+
+static bool fake_repair_wait(void *ctx) {
+  fake_repair *f = ctx;
+  f->waits++;
+  return f->wait_ok;
+}
+
+static bool fake_repair_plan(void *ctx, const wk_shard_names *n, const wk_shard_report *r, wk_shard_step **steps,
+                             size_t *count, wk_shard_error *err) {
+  fake_repair *f = ctx;
+  if (!f->plan_error) return wk_shard_repair_plan(n, r, steps, count, err);
+  err->kind = f->plan_error;
+  snprintf(err->message, sizeof err->message, "the plan failed");
+  return false;
+}
+
+/* Runs the loop over specs; *out the last report (freed here, after the
+ * caller's checks, by repair_done). */
+static bool repair_loop(fake_repair *f, const char *const *specs, size_t count, wk_shard_report *out,
+                        wk_shard_error *err) {
+  memset(f, 0, sizeof *f);
+  f->specs = specs, f->count = count;
+  wk_shard_repair_io io = {fake_repair_report, fake_repair_apply, fake_repair_wait, fake_repair_plan, f};
+  return wk_shard_repair_run(&M, &io, out, err);
+}
+
+static bool report_empty(const wk_shard_report *r) {
+  return !r->lines && !r->line_count && !r->shards && !r->keeper && !r->map && !r->mem_;
+}
+
+static void test_repair_loop_on_a_clean_report(void) {
+  /* Clean: a copy in progress, the keeper granting, its target holding a
+   * copy (#835); its plan acts. */
+  const char *acting = "1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-"
+                       "max:1;8000000000000000-max:incoming/tgt:6:incoming:8000000000000000-max:0:0|0-max:0|6:0/5";
+  /* Clean, nothing in progress: its plan raises the counters only. */
+  const char *raise = "1|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,"
+                      "8000000000000000-max:1|-/1";
+  /* Clean, a shard not held: its plan is refused. */
+  const char *refused = "1|0-8000000000000000:serving;~8000000000000000-max:serving|0-8000000000000000:0,"
+                        "8000000000000000-max:1|-/1";
+  const char *unclean = "-|0-8000000000000000:serving;8000000000000000-max:serving|0-8000000000000000:0,"
+                        "8000000000000000-max:1|-/1";
+  fake_repair *f = calloc(1, sizeof *f);
+  wk_shard_report out;
+  wk_shard_error err;
+  /* Each is clean but the last. */
+  const char *all[] = {acting, raise, refused, unclean};
+  for (size_t i = 0; i < 4; i++) {
+    char *g[5], *own;
+    split(all[i], '|', g, 5, &own);
+    report_of(&f->parts[0], g);
+    CHECK_LINE(wk_shard_report_clean(&f->parts[0].r) == (i < 3), all[i]);
+    wk_shard_report_free(&f->parts[0].r);
+    free(own);
+  }
+  /* An acting plan is applied, then the next report, raise only, returned. */
+  const char *two[] = {acting, raise};
+  CHECK(repair_loop(f, two, 2, &out, &err));
+  CHECK_STR(f->applied, "raise op=6 shard=2;aside 1 8000000000000000-max end 6;adopt 0 6 cancel", "acting");
+  CHECK(f->given == 2 && out.shards == f->parts[1].ptrs && out.line_count == f->parts[1].r.line_count);
+  wk_shard_report_free(&out);
+  /* Raise only: returned, nothing applied. */
+  CHECK(repair_loop(f, &raise, 1, &out, &err));
+  CHECK_STR(f->applied, "", "raise only");
+  CHECK(out.shards == f->parts[0].ptrs);
+  wk_shard_report_free(&out);
+  /* A refused plan: returned, nothing applied. */
+  CHECK(repair_loop(f, &refused, 1, &out, &err));
+  CHECK_STR(f->applied, "", "refused");
+  CHECK(out.shards == f->parts[0].ptrs && !out.shards[1]->held);
+  wk_shard_report_free(&out);
+  /* Any other plan error is raised (#850), not taken for a clean map: the
+   * report freed, *out empty. */
+  const wk_shard_error_kind kinds[] = {WK_SHARD_INVALID, WK_SHARD_STORAGE};
+  for (size_t i = 0; i < 2; i++) {
+    memset(f, 0, sizeof *f);
+    f->specs = &raise, f->count = 1, f->plan_error = kinds[i];
+    wk_shard_repair_io io = {fake_repair_report, fake_repair_apply, fake_repair_wait, fake_repair_plan, f};
+    err.kind = WK_SHARD_CLOSED;
+    CHECK(!wk_shard_repair_run(&M, &io, &out, &err));
+    CHECK(err.kind == kinds[i] && strcmp(err.message, "the plan failed") == 0);
+    CHECK(report_empty(&out) && f->given == 1);
+    CHECK_STR(f->applied, "", "plan error");
+  }
+  /* Unclean, a refused plan is raised as before. */
+  CHECK(!repair_loop(f, &unclean, 1, &out, &err));
+  CHECK(err.kind == WK_SHARD_REFUSED && report_empty(&out));
+  /* A step that fails: raised, the report and the plan freed. */
+  memset(f, 0, sizeof *f);
+  f->specs = &acting, f->count = 1, f->apply_fails = true;
+  wk_shard_repair_io io = {fake_repair_report, fake_repair_apply, fake_repair_wait, NULL, f};
+  CHECK(!wk_shard_repair_run(&M, &io, &out, &err));
+  CHECK(err.kind == WK_SHARD_CALL && report_empty(&out));
+  CHECK_STR(f->applied, "raise op=6 shard=2", "apply fails");
+  /* No report: raised, nothing to free. */
+  CHECK(!repair_loop(f, NULL, 0, &out, &err));
+  CHECK(err.kind == WK_SHARD_CALL && report_empty(&out));
+  /* The same plan twice: the second report returned, the first freed. */
+  const char *both = "1|0-max:serving;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1";
+  const char *again[] = {both, both};
+  CHECK(repair_loop(f, again, 2, &out, &err));
+  CHECK_STR(f->applied, "raise op=1 shard=2;aside 0 8000000000000000-max", "repeated");
+  CHECK(f->given == 2 && out.shards == f->parts[1].ptrs && !wk_shard_report_clean(&out));
+  wk_shard_report_free(&out);
+  /* A move still running: waited for, then the next report planned. */
+  const char *moved[] = {acting, raise};
+  memset(f, 0, sizeof *f);
+  f->specs = moved, f->count = 2, f->moving[0] = true, f->wait_ok = true;
+  io = (wk_shard_repair_io){fake_repair_report, fake_repair_apply, fake_repair_wait, NULL, f};
+  CHECK(wk_shard_repair_run(&M, &io, &out, &err));
+  CHECK(f->waits == 1 && f->given == 2 && out.shards == f->parts[1].ptrs);
+  CHECK_STR(f->applied, "", "moving");
+  wk_shard_report_free(&out);
+  /* ... and its time out: not built, the report freed, *out empty. */
+  memset(f, 0, sizeof *f);
+  f->specs = moved, f->count = 1, f->moving[0] = true;
+  io = (wk_shard_repair_io){fake_repair_report, fake_repair_apply, fake_repair_wait, NULL, f};
+  CHECK(!wk_shard_repair_run(&M, &io, &out, &err));
+  CHECK(err.kind == WK_SHARD_NOT_BUILT && f->waits == 1 && report_empty(&out));
+  free(f);
+}
+
 /* ------------------------------------------------- names, cuts, steps */
 
 static void test_names_and_widest_cut(void) {
@@ -2175,6 +2339,7 @@ int main(void) {
   test_mapped_list();
   test_report_vectors();
   test_repair_vectors();
+  test_repair_loop_on_a_clean_report();
   test_names_and_widest_cut();
   test_next_boundary_step();
   test_policy();
