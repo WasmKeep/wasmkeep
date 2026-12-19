@@ -7,6 +7,19 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## Unreleased
+
+### Fixed
+
+- **An early read of a peer's heartbeat that never ends no longer holds
+  up the other apps of its process** (ADR 0020, amendment of
+  2026-12-18). If such a read was cancelled or panicked, the read stayed
+  marked under way for that heartbeat, and the process's other runtimes
+  waited for it until the peer wrote again. It now counts as failed, so
+  the next runtime due reads the peer itself. A runtime still waiting for
+  another's early read when its period ends also plans that read again
+  in its next period.
+
 ## 0.16.1 (2026-12-19)
 
 ### Added
