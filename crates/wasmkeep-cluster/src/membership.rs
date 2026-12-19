@@ -1489,12 +1489,10 @@ impl<H: Clone> SharedReads<H> {
         self.lock().joined.values().map(|j| j.period_ms).min()
     }
 
-    /// Whether a runtime read every `period_ms` reads the nodes itself
-    /// this period: the process's rounds have been quiet (no round issued
-    /// or landed, and the runtime joined) for `quiet_ms` (`None`: no round
-    /// ever was), more than its period and a quarter, as when their task ended (a panic). Its view,
-    /// failovers and twin check are then no later than when it read
-    /// alone (ADR 0038, section 3).
+    /// A runtime reads alone after a period and a quarter without progress
+    /// while joined. Issuing a round, receiving a batch of reads or finishing
+    /// a round resets `quiet_ms` (`None` if there has been no progress).
+    /// This covers a stuck or ended reader task (ADR 0038, section 3).
     pub fn rounds_stalled(&self, quiet_ms: Option<u64>, period_ms: u64) -> bool {
         if self.fault == ReaderFault::NoFallback {
             return false;

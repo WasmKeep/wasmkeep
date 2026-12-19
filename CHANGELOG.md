@@ -216,6 +216,9 @@ The text under a version's heading is its GitHub release text
   holds only the delete and fence state. For older actors missing an
   ended entry, `wasmkeep cluster records backfill` now includes this
   history shape for the pass to check.
+- **Shared heartbeat reads with more than 32 node IDs.** Slow reads
+  could trigger a false stall warning and make each runtime repeat the
+  reads on its own. Each batch that lands now counts as progress.
 
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got

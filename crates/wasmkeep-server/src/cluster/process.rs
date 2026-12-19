@@ -356,9 +356,8 @@ impl Drop for Transport {
 struct RoundState {
     /// When the next round is issued.
     next: Option<tokio::time::Instant>,
-    /// When the last round was issued, and when the last one landed.
-    issued_at: Option<tokio::time::Instant>,
-    landed_at: Option<tokio::time::Instant>,
+    /// Last round issue, batch of reads landing, or round completion.
+    progress_at: Option<tokio::time::Instant>,
     /// Whether the last round's reads all answered.
     failed: bool,
 }
@@ -447,7 +446,7 @@ impl Transport {
     pub(super) fn round_issued(&self, next: tokio::time::Instant) {
         let mut round = self.round.lock().unwrap_or_else(|p| p.into_inner());
         round.next = Some(next);
-        round.issued_at = Some(tokio::time::Instant::now());
+        round.progress_at = Some(tokio::time::Instant::now());
     }
 
     /// The next round moved to `next` (a runtime with a shorter period
@@ -461,16 +460,23 @@ impl Transport {
         {
             let mut round = self.round.lock().unwrap_or_else(|p| p.into_inner());
             round.failed = !ok;
-            round.landed_at = Some(tokio::time::Instant::now());
+            round.progress_at = Some(tokio::time::Instant::now());
         }
         self.landed.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// How long since a round was last issued or landed (ms), if one ever
-    /// was ([`wasmkeep_cluster::membership::SharedReads::rounds_stalled`]).
+    /// A shared round may take several batches at the concurrency cap.
+    pub(super) fn round_progress(&self) {
+        self.round
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .progress_at = Some(tokio::time::Instant::now());
+    }
+
+    /// Milliseconds since the shared rounds last made progress, if ever.
     pub(super) fn rounds_quiet_ms(&self) -> Option<u64> {
         let round = self.round.lock().unwrap_or_else(|p| p.into_inner());
-        let last = round.issued_at.max(round.landed_at)?;
+        let last = round.progress_at?;
         Some(u64::try_from(last.elapsed().as_millis()).unwrap_or(u64::MAX))
     }
 
@@ -835,9 +841,7 @@ impl Transport {
 
     /// [`Self::read_each`]'s reads, each as it lands, in whatever order:
     /// a hung read holds up no other, and the next read is sent as soon
-    /// as any read in flight lands, so a round ends in about the slowest
-    /// read's time (at most one attempt) however many hang, and what
-    /// answered can be applied at once.
+    /// as any read in flight lands, so what answered can be applied at once.
     pub(super) fn read_stream(
         &self,
         ids: &[String],
