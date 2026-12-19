@@ -41,6 +41,12 @@ pub(crate) enum TakeAnswer {
     Unavailable(String),
 }
 
+/// Why a take can be sent again.
+pub(super) enum TakeRetry {
+    HandshakeRefused,
+    ServiceUnavailable,
+}
+
 /// How long a take may take (a restore can take a few seconds), its tries
 /// after a `503` or a refused handshake included.
 pub(super) const TAKE_TIMEOUT: Duration = Duration::from_secs(10);

@@ -1418,8 +1418,12 @@ ends:
   mover's certificate (it does not see the mover's heartbeat live yet,
   as just after either restarted), or the new connection handed the
   take back unsent, so the target never read it. It means "not ready",
-  and is sent again, newly signed, under the `503` rule above; refused
-  throughout, the take is `unavailable` (counted `busy`, the target
+  and is sent again, newly signed, under the `503` rule above. If the
+  first try ends this way, the 2 s begin when the refusal arrives. A
+  stall can otherwise spend the whole window in the first handshake
+  (#642). No later try restarts the window, and the 10 s deadline still
+  runs from the first send. Refused throughout, the take is
+  `unavailable` (counted `busy`, the target
   backed off for a heartbeat horizon, not suspected). The cold take of a
   socket follows the same rule. Nothing else changes on a first try: a
   connection that cannot be opened, no answer in time, a target no
@@ -1698,7 +1702,10 @@ within its retries, one answered `503` then `500` is `unavailable`, and a
 (amendment of 2026-12-15): `a_take_refused_at_the_handshake_is_sent_again_once_the_mover_is_live`
 (a take the home refused at the handshake is sent again and held once
 the mover's heartbeat is live there, the home neither suspected nor
-backed off) and
+backed off),
+`a_slow_handshake_refusal_still_gives_the_mover_time_to_retry`
+(the first refusal arrives five seconds into the take and the mover
+still retries successfully), and
 `a_take_refused_at_every_handshake_leaves_its_target_backed_off_not_suspected`
 (refused throughout, it is `unavailable` after its 2 s of retries, the
 home backed off, not suspected); an operator's move of an edge
