@@ -194,6 +194,13 @@ from: they ship in the next release, not in 0.16.1.
   "local database is ahead of the bucket" without saying why. Each event
   now fails with an actor error whose log line names the database, the
   actor it belongs to and the actor it was opened for.
+- **Local evidence of an actor's head is dropped on a record below its
+  generation** (ADR 0035, hardening of 2026-12-18). A process that kept
+  an actor's head from a hold, then read the actor's record at a lower
+  generation (the app deleted and created again under a node without
+  `--app`, its prefix removed by hand while the node ran), carried the
+  old incarnation's floor into the new record. It now carries nothing,
+  as on an absent record.
 
 ## 0.16.1 (2026-12-19)
 

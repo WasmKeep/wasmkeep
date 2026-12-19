@@ -286,12 +286,16 @@ impl LocalHeads {
     /// names another holder (not this node's process `node`/`instance`) at
     /// a strictly higher generation than the entry's, or names nobody at a
     /// strictly higher generation that this process never tried. A record
-    /// at the same or a lower generation and (by the caller never calling
-    /// this) an unreadable one or a failed read prove nothing. An absent
-    /// record drops the entry: only a delete, a whole-app replacement
-    /// or a removal (ADR 0054) removes a record, and each removes the
-    /// history it names. A record naming this process at a higher generation is its
-    /// own unresolved acquisition: it inherited the entry, and keeps it.
+    /// at the same generation and (by the caller never calling this) an
+    /// unreadable one or a failed read prove nothing. An absent record
+    /// drops the entry: only a delete, a whole-app replacement or a
+    /// removal (ADR 0054) removes a record, and each removes the history
+    /// it names. So does a record at a lower generation, whoever it names:
+    /// a key's generations only rise, so it was written after such a
+    /// removal (the app created again between two reads), and the entry's
+    /// history, floor and `set-at` are another incarnation's. A record
+    /// naming this process at a higher generation is its own unresolved
+    /// acquisition: it inherited the entry, and keeps it.
     pub fn prepare(
         &mut self,
         key: &str,
@@ -307,14 +311,20 @@ impl LocalHeads {
             self.by_key.remove(key);
             return None;
         }
-        if let (Some(entry), Some(record)) = (self.by_key.get(key), record)
-            && record.generation > entry.generation
-        {
-            let superseded = match &record.holder {
-                Some((n, i)) => !(n == node && i == instance),
-                None => !entry.attempts.contains(&record.generation),
+        if let (Some(entry), Some(record)) = (self.by_key.get(key), record) {
+            let retired = if record.generation < entry.generation {
+                // Another incarnation's record (#684): generations of one
+                // key never go down.
+                true
+            } else if record.generation > entry.generation {
+                match &record.holder {
+                    Some((n, i)) => !(n == node && i == instance),
+                    None => !entry.attempts.contains(&record.generation),
+                }
+            } else {
+                false
             };
-            if superseded {
+            if retired {
                 self.by_key.remove(key);
             }
         }
@@ -562,6 +572,27 @@ mod tests {
                 )
                 .is_some()
         );
+    }
+
+    /// A record below the entry's generation was written by another
+    /// incarnation of the key (the app deleted and created again between
+    /// two reads, its record gone and written anew): its history is not
+    /// the entry's, so the entry is retired, whoever the record names, and
+    /// the acquisition carries nothing of it (neither its floor nor its
+    /// `set-at`, which would be at or above the new generation).
+    #[test]
+    fn a_record_below_the_entrys_generation_retires_it() {
+        for holder in [None, Some(("b", "i2")), Some(("a", "i1"))] {
+            let mut heads = LocalHeads::default();
+            heads.register(&hold(7, Some(at(7, 12)), None));
+            assert!(
+                heads
+                    .prepare("owners/x", Some(&record(holder, 2)), 3, "a", "i1")
+                    .is_none(),
+                "{holder:?}"
+            );
+            assert!(heads.is_empty(), "{holder:?}");
+        }
     }
 
     /// A release that lands while an acquisition that read the entry is
