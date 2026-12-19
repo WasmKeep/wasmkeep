@@ -157,6 +157,9 @@
 #   `kind = "mysql"` connection and a `kind = "nats"` one, and for a
 #   postgres connection with `transaction-timeout-ms` (the binding of
 #   transactions across calls, a connection key of 0.15).
+#   From 0.15 to 0.16 the same for `pool-total` and `allow-connection`:
+#   after the finalize every node shows its pool claim for the first
+#   deploy and runs the version with the narrowed list for the second.
 #   MIXED_VERSION_PORT_BASE (default 18100): client ports BASE+1..4,
 #   cluster ports BASE+11..14, metrics BASE+21..24 (the fourth: node d,
 #   of the side app), moto BASE+50, BASE+60 for the env file probe and
@@ -321,6 +324,7 @@ gate_nats=0
 gate_pgtx=0
 gate_hosts=0
 gate_pooltotal=0
+gate_allowconnection=0
 connector=${MIXED_VERSION_CONNECTOR:-enabled}
 case $connector in enabled|absent) ;; *) echo "MIXED_VERSION_CONNECTOR is enabled or absent, not '$connector'" >&2; exit 2 ;; esac
 if [ $gated = 1 ]; then
@@ -360,6 +364,9 @@ if [ $gated = 1 ]; then
   # carries connectors.
   if minor_ge "$new_minor" 0.16 && ! minor_ge "$old_minor" 0.16 && [ "$connector" = enabled ]; then
     gate_pooltotal=1
+    # A binding's allow-connection (ADR 0032, amendment of 2026-12-15)
+    # has the same floor, with just the word `connect`.
+    gate_allowconnection=1
   fi
 fi
 # A holder's second write of its record (ADR 0046): from a floor of 0.13.
@@ -1443,7 +1450,7 @@ drain_room() { # drain_room ID
 # is removed), without the keys, or with them: `fan` kept apart from
 # `feed`, and `leaf` spread. With the keys the version is manifest format
 # 8, the first format behind the upgrade floor (ADR 0043, section 2).
-project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)] [CONNECTION (0, 1, redis, mysql, nats, pgtx or pooltotal)]
+project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)] [CONNECTION (0, 1, redis, mysql, nats, pgtx, pooltotal or allowconnection)]
   local apart="" spread="" held="" connection=""
   [ "$2" = 0 ] || { apart='apart-from = "feed"'; spread='spread = true'; }
   [ "${3:-0}" = 0 ] || held='writes = "peer-held"'
@@ -1454,6 +1461,7 @@ project_file() { # project_file DIR KEYS (0 or 1) [HELD (0 or 1)] [CONNECTION (0
     nats) connection=$'[connections.events]\nkind = "nats"\nclasses = ["t"]' ;;
     pgtx) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]\ntransaction-timeout-ms = 2000' ;;
     pooltotal) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]\npool-total = 8' ;;
+    allowconnection) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]\nallow-connection = ["10.0.1.0/24"]' ;;
     *) connection=$'[connections.main]\nkind = "postgres"\nclasses = ["t"]' ;;
   esac
   ! held_early || held='writes = "peer-held"'
@@ -1597,6 +1605,20 @@ pooltotal_refused() { # pooltotal_refused NAME
     pass "a deploy with pool-total is refused on a cluster of $(versions), nothing deployed: $OUT"
   else
     fail "a deploy with pool-total on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
+  fi
+}
+# A deploy of the file with a postgres connection whose `allow-connection` is
+# set (ADR 0032, amendment of 2026-12-15), which must be refused and
+# change nothing: its message in OUT.
+allowconnection_refused() { # allowconnection_refused NAME
+  local before after
+  before=$(current)
+  run_cli "$1" new deploy --project "$run/project/allowconnection" --bucket "$BUCKET" --yes
+  after=$(current)
+  if [ "$RC" != 0 ] && [ -n "$before" ] && [ "$after" = "$before" ]; then
+    pass "a deploy with allow-connection is refused on a cluster of $(versions), nothing deployed: $OUT"
+  else
+    fail "a deploy with allow-connection on a cluster of $(versions): exit $RC, current '$before' -> '$after': $OUT"
   fi
 }
 # The claims of the app's binding `main`, one per live node (`null` for a
@@ -2210,6 +2232,7 @@ if [ $gated = 1 ]; then
   project_file "$run/project/nats" 0 0 nats
   project_file "$run/project/pgtx" 0 0 pgtx
   project_file "$run/project/pooltotal" 0 0 pooltotal
+  project_file "$run/project/allowconnection" 0 0 allowconnection
   # The file without the keys is the app as it is: accepted beside the old
   # node, in a format it reads.
   run_cli deploy-file-plain new deploy --project "$run/project/plain" --bucket "$BUCKET" --yes
@@ -2289,6 +2312,14 @@ if [ $gated = 1 ]; then
     if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection total"* ]]; then
       pass "the pool-total deploy's refusal names node c ($old_label) and the connection total"
     else fail "the pool-total deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
+  fi
+  if [ $gate_allowconnection = 1 ]; then
+    # A connection line with `allow-connection` beside the old node, which
+    # refuses the line and the manifest with it: refused, naming it.
+    allowconnection_refused deploy-allowconnection-mixed
+    if [[ $OUT == *"c ($old_label"* ]] && [[ $OUT == *"connection allow"* ]]; then
+      pass "the allow-connection deploy's refusal names node c ($old_label) and the format \`connection allow\`"
+    else fail "the allow-connection deploy's refusal beside c ($old_label) does not name it: $OUT"; fi
   fi
   if [ $gate_hosts = 1 ]; then
     # A URL of several hosts beside the old node, which refuses it: not
@@ -2457,6 +2488,12 @@ if [ $gated = 1 ]; then
     if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
       pass "with every node new the pool-total deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
     else fail "with every node new the pool-total deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
+  fi
+  if [ $gate_allowconnection = 1 ]; then
+    allowconnection_refused deploy-allowconnection-unfinalized
+    if [[ $OUT == *"upgrade floor is $old_minor"* ]] && [[ $OUT == *"cluster upgrade finalize"* ]]; then
+      pass "with every node new the allow-connection deploy's refusal names the floor ($old_minor) and \`cluster upgrade finalize\`"
+    else fail "with every node new the allow-connection deploy's refusal does not name the floor $old_minor and finalize: $OUT"; fi
   fi
   if [ $gate_pgtx = 1 ]; then
     pgtx_refused deploy-pgtx-unfinalized
@@ -2794,6 +2831,25 @@ if [ $gated = 1 ]; then
       if [ "$sum" -le 8 ]; then pass "every live node shows a claim for main ($claims), summing to $sum of 8"
       else fail "the claims for main sum to $sum, above the total of 8: $claims"; fi
     else fail "not every live node shows a claim for main after the pool-total deploy: '$claims'"; fi
+    check_all
+    retries
+  fi
+  # ADR 0032, amendment of 2026-12-15: check the list in the manifest
+  # and wait for every node to run that very version.
+  if [ $gate_allowconnection = 1 ]; then
+    phase=gate
+    begin allowconnection-deploy
+    before=$(current); marks=$(log_marks)
+    run_cli deploy-allowconnection new deploy --project "$run/project/allowconnection" --bucket "$BUCKET" --yes
+    after=$(current)
+    if [ $finalized = 1 ] && [ "$RC" = 0 ] && [ "${after#* }" = 10 ] && [ "$after" != "$before" ]; then
+      pass "after the finalize the allow-connection deploy is accepted in manifest format 10"
+      binding=$(s3obj "apps/$APP/${after% *}/manifest" | grep '^connection main ')
+      if [[ $binding == "connection main postgres "*" t allow-connection=10.0.1.0/24" ]] \
+          && wait_running "${after% *}" 90 "$marks"; then
+        pass "every node runs ${after% *} with main narrowed to 10.0.1.0/24"
+      else fail "not every node runs ${after% *} with main narrowed to 10.0.1.0/24: '$binding'"; fi
+    else fail "the allow-connection deploy after the finalize: exit $RC, current '$before' -> '$after': $OUT"; fi
     check_all
     retries
   fi
