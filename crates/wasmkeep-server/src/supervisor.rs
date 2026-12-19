@@ -493,17 +493,18 @@ async fn run_app(
             t.abort();
         }
         // Not cut by a stop of the process: this runtime's stop completes.
-        actors.begin_shutdown();
-        actors.shutdown(crate::http::SHUTDOWN_GRACE).await;
         // Every actor of this runtime ends, its resources closed, before the
         // node id may start again over the same data directory: none of
-        // them writes beside the next runtime's.
-        while !actors.drained(std::time::Duration::from_secs(5)).await {
-            tracing::warn!(app = %slot.name, still = actors.resident(), "the stopped runtime's actors have not all ended; the restart waits for them");
+        // them writes beside the next runtime's. Its node id then leaves
+        // the process, whoever still holds the stopped service: the next
+        // start may take it.
+        {
+            use tracing::Instrument as _;
+            actors
+                .stop_in_place()
+                .instrument(tracing::info_span!("stop", app = %slot.name))
+                .await;
         }
-        // Its node id leaves the process now, whoever still holds the
-        // stopped service: the next start may take it.
-        actors.leave_process();
         drop(actors);
         if deleted {
             tracing::error!(app = %slot.name, "the app was deleted (wasmkeep app delete): this process no longer serves it");

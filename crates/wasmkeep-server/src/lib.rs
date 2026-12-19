@@ -53,7 +53,7 @@ pub use supervisor::{
 pub use access::{Access, AccessRules};
 #[doc(hidden)]
 pub use actor::hold_node_upload_budget;
-pub use actor::{ActorConfig, ActorService};
+pub use actor::{ActorConfig, ActorService, Starting};
 pub use cluster::{
     ClusterConfig, ClusterPlaintext, ClusterTlsConfig, DEFAULT_HEARTBEAT, IMPLICIT_APP_NAME,
     NodeProcess, failover_wait_default, heartbeat_horizon_ms, older_nodes_advice,
