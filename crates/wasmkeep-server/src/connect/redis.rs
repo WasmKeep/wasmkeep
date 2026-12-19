@@ -927,11 +927,14 @@ impl Conn {
                         // A guest's answer gets the node's text (#808); a
                         // control reply's is read by the node, which cuts
                         // what it hands on ([`Self::atomic`]).
-                        return Ok(Err(if budget.framed {
-                            e
-                        } else {
-                            self.cut_unless_node(e)
-                        }));
+                        if budget.framed {
+                            return Ok(Err(e));
+                        }
+                        let read = e.len();
+                        let e = self.cut_unless_node(e);
+                        // Charged as kept: the node's text can be longer.
+                        budget.bytes(e.len().saturating_sub(read))?;
+                        return Ok(Err(e));
                     }
                     // Sentinel mode: an `EXEC` result's `READONLY` says the
                     // server is a replica now, as a whole reply's does.
@@ -944,7 +947,11 @@ impl Conn {
                     } else if budget.framed {
                         Node::Error(e)
                     } else {
-                        Node::Error(self.cut(e))
+                        let raw = e.len();
+                        let e = self.cut(e);
+                        // Charged as kept: the node's text can be longer.
+                        budget.bytes(e.len().saturating_sub(raw))?;
+                        Node::Error(e)
                     }
                 }
                 b':' => Node::Integer(number()?),
@@ -1661,6 +1668,17 @@ mod tests {
                 .unwrap_err(),
             "WRONGTYPE wrong kind of value for the command; the server's text is in the node's log"
         );
+        // Charged as kept: the node's text is longer than the server's.
+        let kept = "ERR the server's text is in the node's log".len() as u64;
+        assert!(reply_of(b"-ERR x\r\n", (10, kept)).await.is_ok());
+        assert!(matches!(
+            reply_of(b"-ERR x\r\n", (10, kept - 1)).await,
+            Err(ReadError::TooLarge)
+        ));
+        assert!(matches!(
+            reply_of(b"*1\r\n-ERR x\r\n", (10, kept - 1)).await,
+            Err(ReadError::TooLarge)
+        ));
         same(
             reply_of(b"$-1\r\n", (10, 100)).await.unwrap().unwrap(),
             [Node::Nil],

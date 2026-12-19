@@ -96,7 +96,7 @@ impl ServerTextLog {
         tracing::info!(
             app = %crate::logging::named(app),
             binding,
-            error = error.word(),
+            error = error.logged_word(),
             server = %clean(text.as_bytes()),
             "connection {binding}: the server answered an error; the guest got its first word, \
              its text is only here"
@@ -307,8 +307,16 @@ impl ServerError<String> {
     }
 
     /// The word the guest kept.
-    pub(crate) fn word(&self) -> &str {
+    #[cfg(test)]
+    fn word(&self) -> &str {
         self.guest.split(' ').next().unwrap_or(REDIS_UNKNOWN)
+    }
+
+    /// The word for the log line: read again from the server's text once
+    /// [`Self::redact`] ran, so a password written as the word is not
+    /// logged beside its marker.
+    pub(crate) fn logged_word(&self) -> &str {
+        checked_word(&self.server).unwrap_or(REDIS_UNKNOWN)
     }
 }
 
@@ -656,6 +664,13 @@ mod tests {
         let mut e = ServerError::redis("ERR pw=longsecret9".into());
         e.redact("longsecret9");
         assert_eq!(e.server_text(), "ERR pw=<password>");
+        assert_eq!(e.logged_word(), "ERR");
+        // A password of capitals written as the word: the log's word is
+        // read from the redacted text, never the password.
+        let mut e = ServerError::redis("CAPITALSECRET rest".into());
+        e.redact("CAPITALSECRET");
+        assert_eq!(e.server_text(), "<password> rest");
+        assert_eq!(e.logged_word(), REDIS_UNKNOWN);
     }
 
     #[test]

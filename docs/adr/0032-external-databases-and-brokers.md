@@ -1599,7 +1599,9 @@ read more of the text does not. A block refused while queueing keeps the
 node's own prefix (`command 1 was refused while queueing: ERR ...`).
 
 **What the operator's log gets.** One line at `info` per error handed
-on, with the app, the binding's label and the word, the server's text
+on, with the app, the binding's label and the word (read again from the
+text once the password is replaced, so a password written as the word
+is not logged beside its marker), the server's text
 escaped, cut and with the password replaced exactly as a SQL error's
 is, under the same rate (the two kinds share one budget per app and one
 for the process). A guest chooses much of that text (a script's
@@ -1611,7 +1613,11 @@ answers of the handshake and the script probes) is not logged.
 **Where it is cut.** Where the reader hands a guest's answer on: a
 whole reply's error and an `error` node of a reply read under a guest's
 budget, and the refusals of a block, which are read under a control
-budget, cut when they become the block's answer. The node's own checks
+budget, cut when they become the block's answer. The node's text is
+charged against the answer's byte cap as kept: where it is longer than
+the server's, the difference is charged too, so a cluster pipeline,
+which weighs its parts' replies as kept, and one server agree. The
+texts waiting for the log are bounded by the same caps. The node's own checks
 read the text first and are unchanged: a redirect (cut to its kind and
 slot for the cluster router, or a fixed text), `READONLY` in sentinel
 mode, the transient refusals of a block, `NOAUTH` and the script
