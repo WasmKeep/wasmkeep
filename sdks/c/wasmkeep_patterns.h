@@ -521,6 +521,8 @@ typedef enum wk_shard_line_kind {
   WK_SHARD_LINE_ASIDE,         /* `shard` set `span` aside (not unclean) */
   WK_SHARD_LINE_CHANGE,        /* `shard`'s change `op` at `step`, resumed after the hold (not unclean) */
   WK_SHARD_LINE_NOT_HELD,      /* the hold does not name `shard` (not unclean) */
+  WK_SHARD_LINE_LOST,          /* `span`, which `shard`'s change `op` moved past its commit, is served by none */
+  WK_SHARD_LINE_STALE,         /* `span`, past `shard`'s change `op`'s seal, served by its target from before it */
 } wk_shard_line_kind;
 
 /* One line of a check's report; the fields its kind names are set. */

@@ -646,7 +646,8 @@ impl ActorState {
         chain: Chain,
         outside: bool,
         apart: bool,
-    ) where
+    ) -> Option<super::routing::Ended>
+    where
         B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
         B::Error: Into<wasmtime_wasi_http::Error>,
     {
@@ -673,36 +674,36 @@ impl ActorState {
         trace
             .run(async {
                 if self.abandoned(&response_tx) {
-                    return;
+                    return None;
                 }
                 let admission = self.admit(outside).await;
                 match admission {
                     Ok(Admitted::Yes) => {}
                     Ok(Admitted::Missing) => {
                         let _ = response_tx.send(Outcome::Missing);
-                        return;
+                        return None;
                     }
                     Ok(Admitted::Unconfigured(name)) => {
                         let _ = response_tx.send(Outcome::Refused(NotNow::new(
                             crate::metrics::Unavailable::Unconfigured,
                             format!("{name} is not set"),
                         )));
-                        return;
+                        return None;
                     }
                     Ok(Admitted::Forbidden) => {
                         let _ = response_tx.send(Outcome::Forbidden);
-                        return;
+                        return None;
                     }
                     Ok(Admitted::Unavailable(why)) => {
                         let _ = response_tx.send(Outcome::Refused(NotNow::new(
                             crate::metrics::Unavailable::Existence,
                             why,
                         )));
-                        return;
+                        return None;
                     }
                     Err(e) => {
                         let _ = response_tx.send(Outcome::Failed(e));
-                        return;
+                        return None;
                     }
                 }
                 // `apart`: a wake-up of this node's own, of an actor nobody holds
@@ -711,10 +712,10 @@ impl ActorState {
                 match ownership {
                     // Asked again after the wait for ownership (a takeover's restore
                     // can be long): whoever sent it may have gone meanwhile.
-                    Ok(()) if self.abandoned(&response_tx) => {}
+                    Ok(()) if self.abandoned(&response_tx) => return None,
                     // Boxed: the engine's asynchronous support (WASI 0.3) makes
                     // the guest call's future larger than clippy's bound.
-                    Ok(()) => Box::pin(self.request(req, response_tx, chain)).await,
+                    Ok(()) => return Box::pin(self.request(req, response_tx, chain)).await,
                     Err(OwnershipError::NotOwner { owner, .. }) => {
                         let _ = response_tx.send(Outcome::NotOwner(owner, req));
                     }
@@ -743,8 +744,10 @@ impl ActorState {
                         )));
                     }
                 }
+                // Every other way answers.
+                None
             })
-            .await;
+            .await
     }
 
     /// Starts an event: takes the class (with its sequence, rules and
@@ -1159,7 +1162,8 @@ impl ActorState {
         req: Request<B>,
         response_tx: oneshot::Sender<Outcome<B>>,
         chain: Chain,
-    ) where
+    ) -> Option<super::routing::Ended>
+    where
         B: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
         B::Error: Into<wasmtime_wasi_http::Error>,
     {
@@ -1177,12 +1181,12 @@ impl ActorState {
                 Outcome::Failed(e)
             };
             let _ = response_tx.send(outcome);
-            return;
+            return None;
         }
         self.install_call_context().await;
         let Some(live) = self.live.as_mut() else {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
-            return;
+            return None;
         };
         live.start_event("request");
         let proxy = match &live.proxy {
@@ -1203,6 +1207,10 @@ impl ActorState {
                     .swap(false, std::sync::atomic::Ordering::SeqCst)
             });
 
+        // Whether the answer was handed over (served, or failed with why):
+        // otherwise its sender is dropped with the event, and the caller
+        // learns why from what this returns (#814).
+        let mut answered = false;
         let outcome = async {
             let req = live
                 .store
@@ -1229,28 +1237,42 @@ impl ActorState {
             tokio::select! {
                 // Response set: hand it over, then let the guest finish
                 // (it may still be streaming the body).
-                () = &mut forward => handle.await,
+                () = &mut forward => {
+                    answered = true;
+                    handle.await
+                }
                 // The guest returned or trapped first. A response it set is
                 // already queued and is delivered by one more poll; if it set
                 // none, the outparam lives in the store and would never
                 // resolve, so stop waiting (the caller gets a 500 now).
                 handled = &mut handle => {
-                    let _ = tokio::time::timeout(Duration::ZERO, forward).await;
+                    answered = tokio::time::timeout(Duration::ZERO, forward).await.is_ok();
                     handled
                 }
             }
         };
-        let result = match limit(self.limits.wall, self.held.as_ref(), outcome).await {
-            Ok(r) => r.map_err(|e| {
+        use super::routing::Ended;
+        let limited = limit(self.limits.wall, self.held.as_ref(), outcome).await;
+        let (result, ended) = match limited {
+            Ok(Ok(())) => (Ok(()), (!answered).then_some(Ended::NoResponse)),
+            Ok(Err(e)) => {
                 log_table_full(&self.app_name, &self.address, "fetch", &e);
-                format!("{e:#}")
-            }),
-            Err(cut) => Err(format!("event {cut}")),
+                // The caller gets the trap, in one line: the guest's
+                // backtrace is in this node's log (below).
+                let trap = e.root_cause().to_string().replace('\n', " ");
+                let e = format!("{e:#}");
+                (Err(e), (!answered).then_some(Ended::Trapped(trap)))
+            }
+            Err(cut) => (
+                Err(format!("event {cut}")),
+                (!answered).then_some(Ended::Cut(cut)),
+            ),
         };
         if let Err(e) = &result {
             crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %crate::logging::text(e), "guest trapped; instance discarded");
         }
         self.finish_event(result.is_err()).await;
+        ended
     }
 
     /// Switches to the current version of this actor's class if it was

@@ -7,11 +7,7 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## Unreleased
-
-The heartbeat-reads change under "Changed" and a fix to the tutorial
-scripts' check-output reading merged after the commit 0.16.1 was cut
-from: they ship in the next release, not in 0.16.1.
+## 0.17.0 (unreleased)
 
 ### Added
 
@@ -155,10 +151,12 @@ from: they ship in the next release, not in 0.16.1.
   alone, with its mutant.
 - **One change marker per app: a node at rest reads one key of its app a
   period, not six** (ADR 0056, option 3; ADR 0028, amendment of
-  2026-12-18). Every command that writes `current`, the tombstone, a restore's fence, `recreated`,
-  `restored` or `secrets/current` then rewrites
-  `apps/<tenant>/<app>/changed`, and fails if it cannot. Once the app's
-  upgrade floor is 0.17, nodes read the six keys only when the marker
+  2026-12-18). Every command that writes `current`, the tombstone, a
+  restore's fence, `recreated`, `restored` or `secrets/current` then
+  rewrites `apps/<tenant>/<app>/changed`, and fails if it cannot.
+  To raise the app's upgrade floor to 0.17, run
+  `wasmkeep cluster upgrade finalize` with the 0.17 CLI and `--yes`.
+  Once the floor is raised, nodes read the six keys only when the marker
   changed, at their start and once a minute: about 0.43 GET/s per app and
   node at rest instead of 2, almost none of them answered "not found".
   Before the finalize nothing changes, so a delete by a 0.16 `wasmkeep` is
@@ -169,6 +167,26 @@ from: they ship in the next release, not in 0.16.1.
 
 ### Fixed
 
+- **An `actors.call` whose callee gave no answer now says why** (#814).
+  If the callee's event ended without answering, the caller got
+  `failed:callee unavailable` with no cause, and the node neither
+  counted nor logged it. The caller now gets
+  `failed:callee unavailable: <why>`, and the node counts it in
+  `wasmkeep_admission_unavailable_total` by one of these causes:
+  - `cut`: the callee's wall clock, a lease lapse, a failed batched
+    upload, or a stop's deadline cut the event.
+  - `trapped`: the guest trapped, or the host failed the event.
+  - `no_response`: the guest returned without setting a response.
+  - `panicked`: the event panicked.
+  - `interrupted`: the event was dropped with its actor while the node
+    stopped.
+
+  It is also logged at the rate-limited WARN of #663, with a line that
+  says the event may have partly run, never as a retryable refusal. A
+  call refused
+  because the node is stopping (`stopping`), or because the callee's
+  state could not be created (`init`), keeps its error text and is now
+  counted and logged by cause too.
 - **A PostgreSQL transaction's call dropped before it answered is
   counted** (#631): as `unknown_outcome` in
   `wasmkeep_connect_calls_total`, as a plain call is when its event is cut
