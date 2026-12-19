@@ -43,12 +43,18 @@
 //! the unit tests only: here the last remover starts with no memory, so
 //! it sweeps.
 //!
-//! The paged runs are also made with a released lease of node `c` written
-//! again every 5 to 15 s, each version due for a sweep: since #600 a node
-//! that a record keeps is not swept for again, and these sweeps keep
-//! judgments from the sweeps before, which a judgment kept whatever its
-//! `ETag` needs to be caught. They are checked for the rules only: the
-//! sweeps for `c` take the short window in which `a`'s lease is released.
+//! The paged runs are also made with a node `c` that every 5 to 15 s
+//! writes its lease live, writes its own record naming it, frees it (for
+//! the first 30 to 50 s) or leaves it, and releases its lease: each
+//! released version is due for a sweep, and the record is judged naming
+//! nobody first, then names `c` for good. Since #600 a node that a record keeps is not
+//! swept for again, so these sweeps are what keep judgments from the
+//! sweeps before, and a judgment kept whatever its `ETag` frees `c`'s
+//! lease while its record names it. These runs have a gentler bucket (one
+//! request in 40 slow, one in 100 answered late) and removers that do not
+//! die, so sweeps end and a remover keeps its judgments from one to the
+//! next. They are checked for the rules only: the sweeps for `c` take the
+//! short window in which `a`'s lease is released.
 //!
 //! Two fixed scenarios beside the seeded runs: a remover held between its
 //! read of a mark and its delete while another ends it and the node starts
@@ -106,6 +112,9 @@ const SEEDED: u64 = 1 << 40;
 /// The record naming `b` that a sweep meets first, when the run frees
 /// `b` ([`Workload::frees_b`]).
 const B_FIRST: &str = "state/acme/blog/owners/c/w";
+/// The record node `c` writes, when its lease churns
+/// ([`Workload::churn`]).
+const C_RECORD: &str = "state/acme/blog/owners/c/zc";
 
 /// The remover's settings: no period beyond the window of `cluster
 /// forget`, and the hold-back scaled to these timings (40 s).
@@ -131,10 +140,14 @@ struct Workload {
     /// by a sweep, so what blocks `b`); it is freed during the run, and
     /// `x` some time later: `b`'s lease must then be removed (#600).
     frees_b: bool,
-    /// Node `c`'s released lease is written again every 5 to 15 s by a
-    /// node of its own, so its new versions need sweeps all run long,
-    /// with judgments kept from the sweeps before (since #600 a node that
-    /// a record keeps is no longer swept for again).
+    /// Node `c`, every 5 to 15 s: its lease written live, its record
+    /// ([`C_RECORD`]) written naming it then freed (for the first 30 to
+    /// 50 s) or left naming it, and its lease released. Each released
+    /// version needs a sweep, with judgments kept from the sweeps before
+    /// (since #600 a node that a record keeps is no longer swept for
+    /// again), and a judgment of the record kept whatever its `ETag` frees
+    /// `c`'s lease while the record names it. With it, a gentler bucket
+    /// and removers that do not die.
     churn: bool,
 }
 
@@ -483,8 +496,8 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
                     bucket_node_with(
                         Arc::clone(&store),
                         bucket::Faults {
-                            slow_one_in: 8,
-                            late_reply_one_in: 20,
+                            slow_one_in: if workload.churn { 40 } else { 8 },
+                            late_reply_one_in: if workload.churn { 100 } else { 20 },
                         },
                     )
                 }
@@ -589,8 +602,14 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
             })
             .build();
 
-        // Node `c`: its released lease written again and again, each
-        // version due for a sweep. Never over a removal's mark.
+        // Node `c`: again and again, its lease written live, its record
+        // (`C_RECORD`) written naming it, then freed (for the first 30 to
+        // 50 s) or left naming it (a release whose answer was lost), and
+        // its lease released, each released version due for a sweep. The record is
+        // written while the lease is live, as a node does, and the lease
+        // released only once a late write of the record has landed (the
+        // bucket applies a slow request within 2.5 s): a record naming `c`
+        // is never written after its release. Never over a removal's mark.
         let c_restarting = Arc::clone(&restarting);
         let _c = workload.churn.then(|| {
             handle
@@ -603,23 +622,46 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
                         let bucket =
                             EpBucket::connect_with_timeout(Duration::from_millis(1_000)).await;
                         let key = format!("{NODES}c");
+                        let lease = |state, i: u64, at| {
+                            NodeLeaseObject {
+                                state,
+                                instance: Some(format!("c{i}")),
+                                written_at_ms: at,
+                            }
+                            .encode_with(&payload("c"))
+                        };
+                        let put = async |key: &str, body: Vec<u8>| match bucket.get(key).await {
+                            Ok(Some((old, v))) if forgotten(&old).is_none() => {
+                                bucket.replace(key, body, &v).await.ok()
+                            }
+                            Ok(None) => bucket.create(key, body).await.ok(),
+                            _ => None,
+                        };
+                        // Until then each hold of `c`'s record is released;
+                        // from then on it stays (its answer lost).
+                        let frees_until =
+                            env.now() + 30_000 + madsim::rand::random::<u64>() % 20_000;
                         let mut i = 0u64;
                         while restarting.load(Ordering::SeqCst) {
                             i += 1;
-                            let lease = NodeLeaseObject {
-                                state: NodeState::Released,
-                                instance: Some(format!("c{i}")),
-                                written_at_ms: env.now().saturating_sub(60_000),
-                            };
-                            let body = lease.encode_with(&payload("c"));
-                            match bucket.get(&key).await {
-                                Ok(Some((old, v))) if forgotten(&old).is_none() => {
-                                    let _ = bucket.replace(&key, body, &v).await;
+                            let live = lease(NodeState::Live, i, env.now());
+                            if let Some(v) = put(&key, live).await {
+                                let record = |holder: bool| {
+                                    OwnerRecord {
+                                        holder: holder.then(|| ("c".into(), format!("c{i}"))),
+                                        generation: i,
+                                        recorded: None,
+                                    }
+                                    .encode()
+                                };
+                                let _ = put(C_RECORD, record(true)).await;
+                                if env.now() < frees_until {
+                                    let _ = put(C_RECORD, record(false)).await;
                                 }
-                                Ok(None) => {
-                                    let _ = bucket.create(&key, body).await;
-                                }
-                                _ => {}
+                                sleep(Duration::from_millis(3_000)).await;
+                                let released =
+                                    lease(NodeState::Released, i, env.now().saturating_sub(60_000));
+                                let _ = bucket.replace(&key, released, &v).await;
                             }
                             sleep(Duration::from_millis(
                                 5_000 + madsim::rand::random::<u64>() % 10_000,
@@ -724,10 +766,13 @@ fn simulate(seed: u64, variant: Variant, workload: Workload, duration: Duration)
                     shared.lock().unwrap().b_freed = true;
                 }
             }
+            // With `c` churning, removers keep what they judged: the run is
+            // about judgments kept from sweep to sweep.
+            let die_one_in = if workload.churn { 0 } else { 3 };
             if current.is_none() {
                 n += 1;
                 let dies = Arc::new(AtomicBool::new(false));
-                current = Some((start_remover(n, 3, Arc::clone(&dies)), dies));
+                current = Some((start_remover(n, die_one_in, Arc::clone(&dies)), dies));
             }
             if let Some((id, dies)) = &current
                 && dies.load(Ordering::SeqCst)

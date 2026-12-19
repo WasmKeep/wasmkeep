@@ -71,7 +71,8 @@
 //! A lease a sweep found named keeps the key of what named it (the first
 //! record naming its node, or the first object that is not a record) for
 //! the version that sweep answered for (#600). Due again at that version,
-//! that key alone is read, [`BLOCKER_READS`] keys a round at most: while
+//! that key alone is read, [`BLOCKER_READS`] keys a round at most, the
+//! longest unread first (none waits for good past the bound): while
 //! it still names the node, or is still not a record, the lease is held
 //! back again and begins no sweep. A crashed node that records still name
 //! thus costs one read per hold-back, not a sweep of the prefix. Gone, or
@@ -139,8 +140,10 @@ pub const SCAN_PARALLEL: usize = 8;
 pub const JUDGED_MAX: usize = 1_000_000;
 
 /// Records read per round, at most, to see whether the record that kept a
-/// lease at its last sweep still names its node ([`Remover`], #600): the
-/// leases past it wait for the next round.
+/// lease at its last sweep still names its node ([`Remover`], #600), at
+/// least one. The keys read longest ago (or never) go first: the leases
+/// of the keys past it come first in the next rounds, so with *K* such
+/// keys each is read within *K* / 64 rounds of its lease being due.
 pub const BLOCKER_READS: usize = 64;
 
 /// How often the remover runs a round: a lease's ttl plus grace (15 s at
@@ -215,7 +218,7 @@ pub struct Scan {
     /// Judgments kept, at most: [`JUDGED_MAX`].
     pub judged_max: usize,
     /// Records that kept a lease read again per round, at most:
-    /// [`BLOCKER_READS`].
+    /// [`BLOCKER_READS`] (0 reads one).
     pub blocker_reads: usize,
 }
 
@@ -408,6 +411,21 @@ struct Judged {
     tag: u128,
     names: Box<[String]>,
     sweep: u64,
+}
+
+/// What a sweep found naming a lease's node, kept for the lease's version
+/// (#600).
+#[derive(Debug, Clone)]
+struct Blocked {
+    /// The lease's version that sweep answered for.
+    version: Version,
+    /// The key of what named the node: a record, or an object that is not
+    /// one.
+    by: String,
+    /// When it was recorded or last read, in [`Remover::turns`]: past the
+    /// bound of a round, the longest unread keys are read first, so none
+    /// waits for good.
+    turn: u64,
 }
 
 /// A sweep of the records under way.
@@ -659,7 +677,9 @@ pub struct Remover {
     /// or an object that is not a record). When the lease is due again at
     /// that version, that key alone is read: while it still names the
     /// node, the lease is held back again with no sweep (#600).
-    blocked_by: HashMap<String, (Version, String)>,
+    blocked_by: HashMap<String, Blocked>,
+    /// Turns given out to [`Blocked::turn`], one per key recorded or read.
+    turns: u64,
     /// The sweep under way, if any.
     sweep: Option<Sweep>,
     /// Sweeps begun so far.
@@ -735,22 +755,33 @@ impl Remover {
         round: &mut Round,
         in_time: &impl Fn() -> bool,
     ) -> Result<(BTreeSet<String>, HashSet<String>), BucketError> {
-        let mut by_key: BTreeMap<String, Vec<(String, Version)>> = BTreeMap::new();
+        // By key: the longest unread turn of its leases, and the leases.
+        type Leases = Vec<(String, Version)>;
+        let mut by_key: BTreeMap<String, (u64, Leases)> = BTreeMap::new();
         for (_, lease, version) in due {
-            let Some((at, by)) = self.blocked_by.get(lease) else {
+            let Some(blocked) = self.blocked_by.get(lease) else {
                 continue;
             };
-            if at == version {
-                by_key
-                    .entry(by.clone())
-                    .or_default()
-                    .push((lease.clone(), version.clone()));
+            if &blocked.version == version {
+                let entry = by_key
+                    .entry(blocked.by.clone())
+                    .or_insert((blocked.turn, Vec::new()));
+                entry.0 = entry.0.min(blocked.turn);
+                entry.1.push((lease.clone(), version.clone()));
             } else {
                 // Written since that sweep: judged by a sweep again.
                 self.blocked_by.remove(lease);
             }
         }
-        let by_key: Vec<(String, Vec<(String, Version)>)> = by_key.into_iter().collect();
+        // The longest unread first: past the bound, the keys not read
+        // this round are read first in the next ones (a lowest-key order
+        // would leave the highest keys unread for good).
+        let mut by_key: Vec<(String, (u64, Leases))> = by_key.into_iter().collect();
+        by_key.sort_by(|a, b| (a.1.0, &a.0).cmp(&(b.1.0, &b.0)));
+        let by_key: Vec<(String, Leases)> = by_key
+            .into_iter()
+            .map(|(key, (_, leases))| (key, leases))
+            .collect();
         let mut kept = BTreeSet::new();
         let mut at = 0;
         while at < by_key.len() {
@@ -762,6 +793,7 @@ impl Remover {
                     settings
                         .scan
                         .blocker_reads
+                        .max(1)
                         .saturating_sub(round.blocker_reads),
                 )
                 .min(by_key.len() - at);
@@ -789,6 +821,10 @@ impl Remover {
                             Some(Some(names)) => names.iter().any(|n| n == node),
                         };
                     if still {
+                        self.turns += 1;
+                        if let Some(blocked) = self.blocked_by.get_mut(lease) {
+                            blocked.turn = self.turns;
+                        }
                         kept.insert(lease.clone());
                     } else {
                         self.blocked_by.remove(lease);
@@ -1150,7 +1186,13 @@ impl Remover {
                     // What named it, read alone when it is due again.
                     match sweep.blockers.get(&node).or(sweep.unreadable.as_ref()) {
                         Some(by) => {
-                            self.blocked_by.insert(key.clone(), (version, by.clone()));
+                            self.turns += 1;
+                            let blocked = Blocked {
+                                version,
+                                by: by.clone(),
+                                turn: self.turns,
+                            };
+                            self.blocked_by.insert(key.clone(), blocked);
                         }
                         None => {
                             self.blocked_by.remove(&key);

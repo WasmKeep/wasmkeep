@@ -1411,7 +1411,12 @@ What the build found, and what it changed in the record above.
     version that sweep answered for, the key of what named it (the first
     record naming the node, or the first object that is not a record).
     Due again at that version, that key alone is read, 64 keys a round
-    at most (the rest wait a round), with the sweep's parallelism: while
+    at most (at least one), with the sweep's parallelism. The key read
+    longest ago (or never) goes first, so the keys past the bound are the
+    first read in the next rounds: with *K* such keys each is read within
+    about *K* / 64 rounds of its lease being due (a lowest-key order would
+    leave the highest keys unread for good once more than about 64 times
+    a hold-back's rounds still name their nodes). While
     it still names the node (holder, witness or tail), or is still not a
     record, the lease is held back again and no sweep is begun for it.
     Gone, or naming the node no longer, the key is forgotten and the lease
