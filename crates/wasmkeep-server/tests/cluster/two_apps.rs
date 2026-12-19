@@ -1104,12 +1104,30 @@ async fn an_app_removed_from_the_file_fails_over_and_the_other_resumes() {
     )
     .await;
     // p1 stops (a clean stop releases its records), and starts again
-    // without blog.
+    // without blog, once its stop has ended: as a process started again
+    // after the last one exited. A runtime reports not ready as its stop
+    // begins and renews its node lease until its actors have ended, and
+    // a runtime of the same node id started meanwhile rightly refuses.
     let shop1 = p1.service("shop-1").unwrap();
     slow.slow.store(true, Ordering::SeqCst);
     drop(p1);
     eventually("p1 stopped", async || shop1.not_ready().is_some()).await;
     drop(shop1);
+    for node in ["shop-1", "blog-1"] {
+        use object_store::ObjectStoreExt as _;
+        let key = object_store::path::Path::from(format!("nodes/{node}"));
+        eventually("p1's node leases released", async || {
+            let Ok(got) = store.get(&key).await else {
+                return false;
+            };
+            let Ok(body) = got.bytes().await else {
+                return false;
+            };
+            wasmkeep_cluster::node_lease::NodeLeaseObject::decode(&body)
+                .is_some_and(|l| l.state == wasmkeep_cluster::node_lease::NodeState::Released)
+        })
+        .await;
+    }
     let p1 = process(&store, d1.path(), &SHOP_BLOG[..1]).await;
     let r = to_reachable(p1.public, "shop.test", "POST", "/actor/counter/alice").await;
     assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
