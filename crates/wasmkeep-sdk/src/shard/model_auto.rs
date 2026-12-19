@@ -1699,3 +1699,113 @@ fn a_source_put_back_between_two_attempts_of_a_page_never_keeps_the_later_one() 
         failures.join("\n")
     );
 }
+
+/// The frames of an automatic split whose source loses its first
+/// `progress` calls: it stays granted, with no page sent, for several
+/// alarms.
+fn lost_progress_frames(seed: u64, lost: u32) -> (Vec<Frame>, Clients) {
+    let mut r = Run::new(seed, small());
+    r.w.set_auto(Policy {
+        split_above: 200,
+        merge_below: 0,
+        max_shards: 2,
+        ..small_policy()
+    });
+    r.w.faults(true);
+    r.w.f.borrow_mut().script = Some(Box::new({
+        let mut n = 0;
+        move |_, _, op, _| {
+            if op == "progress" && n < lost {
+                n += 1;
+                return Fate::LostBefore;
+            }
+            Fate::Deliver
+        }
+    }));
+    let mut out = vec![r.w.frame()];
+    let mut started = false;
+    for _ in 0..5_000 {
+        let done = r.go(1, 3);
+        out.push(r.w.frame());
+        started |= r.w.any_change_row();
+        if started && done && r.w.quiescent() && r.w.map().entries.len() == 2 {
+            r.w.faults(false);
+            return (out, r.c);
+        }
+    }
+    panic!("the split did not end: {:?}", r.w.auto());
+}
+
+/// #686, item 1, before the first page (the second review of #801): a
+/// source put back to a frame where it has sent no page of the copy, asked
+/// (`start` flushes the row) or granted with its first `progress` calls
+/// lost, while the target holds pages of the same round. With no page
+/// sent, the source must not take the target's `have` and cursor as its
+/// own.
+#[test]
+fn a_source_put_back_before_its_first_page_never_keeps_the_target_copy() {
+    let (source, target) = (shard(0), shard(1));
+    let nothing_sent = [&b"wk-sent:"[..], &0u64.to_be_bytes()].concat();
+    let (mut total, mut asked) = (0, 0);
+    let mut failures = Vec::new();
+    for seed in 40..46 {
+        let (f, c) = lost_progress_frames(seed, 3);
+        let rows: Vec<(Option<change::ChangeRow>, Option<change::ChangeRow>)> = f
+            .iter()
+            .map(|fr| {
+                let w = restored(seed, fr, &[]);
+                (w.change_row(&source), w.change_row(&target))
+            })
+            .collect();
+        let granted = |r: &change::ChangeRow| {
+            r.op.is_some()
+                && matches!(
+                    r.step,
+                    Step::Copying | Step::Closed | Step::Sealed | Step::Committed
+                )
+        };
+        let all: Vec<usize> = (0..f.len())
+            .filter(|i| {
+                rows[*i].0.as_ref().is_some_and(granted)
+                    && rows[*i]
+                        .1
+                        .as_ref()
+                        .is_some_and(|t| t.step == Step::Incoming && t.have.unwrap_or(0) > 0)
+            })
+            .collect();
+        let bases: BTreeSet<usize> = [0, all.len() / 2, all.len().saturating_sub(1)]
+            .into_iter()
+            .filter_map(|i| all.get(i).copied())
+            .collect();
+        // Every frame of the source before its first page.
+        let olders: Vec<usize> = (0..f.len())
+            .filter(|i| {
+                rows[*i].0.as_ref().is_some_and(|r| {
+                    r.side == change::Side::Source
+                        && (r.step == Step::Asked || granted(r))
+                        && (r.last_id.is_empty() || r.last_id == nothing_sent)
+                })
+            })
+            .collect();
+        asked += olders
+            .iter()
+            .filter(|i| rows[**i].0.as_ref().is_some_and(|r| r.step == Step::Asked))
+            .count();
+        let (cases, failed) = source_put_back(seed, &f, &c, &bases, &olders);
+        eprintln!(
+            "seed {seed}: {} frames before the first page, {cases} cases, {} failed",
+            olders.len(),
+            failed.len()
+        );
+        total += cases;
+        failures.extend(failed.into_iter().map(|e| format!("seed {seed}, {e}")));
+    }
+    assert!(asked > 0, "no asked frame");
+    assert!(total > 100, "{total} cases");
+    assert!(
+        failures.is_empty(),
+        "{} of {total} cases kept a copy the source never sent:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

@@ -691,3 +691,95 @@ test('model: a source put back between two attempts of a page never keeps the la
     assert.deepEqual(failures, [], `${failures.length} of ${cases} cases`);
 });
 
+/** #686, item 1, before the first page: a source put back to a copy where it
+ * has sent no page of the change, asked or granted with its first
+ * `progress` calls lost, while the target holds pages of the same round.
+ * With no page sent, the source must not take the target's `have` and
+ * cursor as its own: once every alarm has run, each key reads what the
+ * source held. */
+test('model: a source put back before its first page never keeps the target copy (#686)', () => {
+    const value = (w: World, name: string, key: Uint8Array): string | undefined => {
+        const r = KvStore.row(w.env(name), key);
+        if (!r)
+            return;
+        const rd = new Reader(r.data);
+        rd.u64();
+        rd.u64();
+        return hex(rd.bytes()!);
+    };
+    const keys = Array.from({ length: 16 }, (_, i) => toBytes('k' + i));
+    const nothingSent = new Uint8Array([...new TextEncoder().encode('wk-sent:'), 0, 0, 0, 0, 0, 0, 0, 0]);
+    const before = (w: World): boolean => {
+        const r = loadChange(w.env('kv/m.0'));
+        return !!r && r.side === 'source' && (r.step === 'asked' || (r.op !== undefined && r.step === 'copying'))
+            && (r.lastId.length === 0 || hex(r.lastId) === hex(nothingSent));
+    };
+    const history = (seed: number): { copies: [unknown, string][]; w: World } => {
+        const w = new World(seed, 16);
+        w.config = { ...w.config, giveUpAfterMs: 0n };
+        let lost = 0;
+        w.script = (_f, _to, op) => {
+            if (op === 'progress' && lost < 3) {
+                lost++;
+                return 'before';
+            }
+            return 'deliver';
+        };
+        const copies: [unknown, string][] = [];
+        for (const key of keys)
+            w.put(key, toBytes('a'));
+        w.start(split);
+        for (let i = 0; i < 600; i++) {
+            if (before(w))
+                copies.push([w.bucketOf('kv/m.0'), loadChange(w.env('kv/m.0'))!.step]);
+            if (!w.step())
+                break;
+            // Every key written after each event: the target's pages carry
+            // values the earlier copies of the source never held.
+            for (const key of keys)
+                w.put(key, toBytes(`h${i}`));
+            const t = loadChange(w.env('kv/m.1'));
+            if (t && (t.have ?? 0n) >= 2n)
+                return { copies, w };
+        }
+        throw new Error('the target never took two pages');
+    };
+    let cases = 0, asked = 0;
+    const failures: string[] = [];
+    for (const seed of [5, 6, 7, 8]) {
+        const probe = history(seed);
+        const n = probe.copies.length;
+        probe.w.close();
+        for (let k = 0; k < n; k++) {
+            const { copies, w } = history(seed);
+            try {
+                const [copy, step] = copies[k];
+                if (step === 'asked')
+                    asked++;
+                w.putBack('kv/m.0', copy as never);
+                const expected = keys.map(key => value(w, 'kv/m.0', key));
+                for (let i = 0; i < 3000; i++) {
+                    for (const [name] of w.actors)
+                        wakeIfLost(w.env(name));
+                    if (!w.step())
+                        break;
+                }
+                for (const [name] of w.actors)
+                    assert.equal(loadChange(w.env(name)), undefined, `${name} still changing`);
+                keys.forEach((key, i) => {
+                    const named = lookup(w.directory.map, point(key)).target;
+                    if (value(w, named, key) !== expected[i])
+                        failures.push(`seed ${seed}, copy ${k} (${step}): k${i} on ${named}`);
+                });
+                cases++;
+            }
+            finally {
+                w.close();
+            }
+        }
+    }
+    assert(asked > 0, 'no asked copy');
+    assert(cases >= 8, `${cases} cases`);
+    assert.deepEqual(failures, [], `${failures.length} of ${cases} cases`);
+});
+
