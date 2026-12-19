@@ -164,16 +164,18 @@ const STDOUT: usize = 0;
 const STDERR: usize = 1;
 const NAMES: [&str; 2] = ["stdout", "stderr"];
 
-/// A token bucket: `rate` a second, up to twice that saved up.
+/// A token bucket: `rate` a second, up to twice that saved up. Also the
+/// budget of the connectors' lines of server error text
+/// ([`crate::connect::server_error::ServerTextLog`]).
 #[derive(Debug)]
-struct Bucket {
+pub(crate) struct Bucket {
     rate: f64,
     tokens: f64,
     at: Instant,
 }
 
 impl Bucket {
-    fn new(rate: u32) -> Self {
+    pub(crate) fn new(rate: u32) -> Self {
         let rate = f64::from(rate.max(1));
         Self {
             rate,
@@ -182,7 +184,7 @@ impl Bucket {
         }
     }
 
-    fn take(&mut self) -> bool {
+    pub(crate) fn take(&mut self) -> bool {
         let now = now();
         let refill = now.duration_since(self.at).as_secs_f64() * self.rate;
         self.tokens = (self.tokens + refill).min(self.rate * 2.0);
@@ -318,7 +320,7 @@ impl Drop for Output {
 /// `\"`), and cut so that the whole value, quotes included, is at most
 /// [`MAX_LINE`] bytes; the cut falls between characters, never inside an
 /// escape.
-fn clean(line: &[u8]) -> String {
+pub(crate) fn clean(line: &[u8]) -> String {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     // Escaping never shortens text: nothing past this is shown.
     let line = &line[..line.len().min(MAX_LINE)];

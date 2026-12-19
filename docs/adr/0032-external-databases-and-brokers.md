@@ -1518,16 +1518,19 @@ user and the client's host (`'user'@'10.0.0.7'`).
 **What the operator's log gets.** One line at `info` per SQL error a
 call or a transaction's call answers, with the app, the binding's label,
 the SQLSTATE, the MySQL number and the server's message and detail,
-bounded to 4 KiB and escaped as other text from outside the node is
-(`crate::logging::text`). This reverses section 9's "never logged": the
+escaped as guest output is (`guest_log::clean`) and cut at 4,096 bytes
+once escaped. A guest chooses much of that text (`SELECT '...'::int`)
+and one event can fail many calls, so these lines have a rate of their
+own, as guest output has: 50 a second per app (bursts of 100) and 1,000
+for the process, dropped past it and counted in a warning logged with
+the next line that is. This reverses section 9's "never logged": the
 line can quote row values (a duplicate key's value, a constraint's
 row), which the operator, who holds the URL, can read in the database
-anyway, and the database user and the client's host. It is also the one
-exception to "the password is in no log line": a server that writes the
-binding's credentials into its error text puts them in the log, which is
-the operator's, never the guest's. The text is bounded to 4 KiB (the
-server's whole message and detail in practice). It is still in no metric,
-trace attribute or span (ADR 0044).
+anyway, and the database user and the client's host. The binding's
+password, if the text quotes it verbatim, is replaced with `<password>`
+first; other credentials a server writes into its text (or the password
+transformed) reach the log, which is the operator's, never the guest's.
+It is still in no metric, trace attribute or span (ADR 0044).
 
 **By construction.** The wire parsers return a `ServerError`, which
 holds the guest's record and the server's text apart; only the record

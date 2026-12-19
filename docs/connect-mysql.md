@@ -183,7 +183,9 @@ server's is not five characters of `0-9` and `A-Z`) and the node's text
 (`duplicate key (integrity constraint violation); the server's text is
 in the node's log`). The server's message, which names the user and the
 client's host and can quote row values, goes to the node's log at
-`info`. Match on `code` and `sqlstate`.
+`info`, with the same escaping, 4,096-byte cut, password replacement and
+rate as PostgreSQL's ([errors](connect-postgres.md#errors-and-retries)).
+Match on `code` and `sqlstate`.
 
 **A timeout** closes the session and ends its statement with `KILL QUERY`
 on a second connection to the same checked address, with the same login
@@ -201,9 +203,11 @@ cut before its `COMMIT` is rolled back by the server when the session
 closes; one whose `COMMIT` left and got no answer before the call's
 timeout answers `unknown-outcome`: it may have been kept. `KILL
 QUERY` names the session by the id `CONNECTION_ID()` answered when it
-opened (in the round trip of its settings; the handshake carries only the
-low 32 bits, and MySQL 8 issues larger ids; a server that answers it with
-an error keeps the handshake's id):
+opened, in the round trip of its settings (the handshake's id is a
+32-bit field). The answer is used only when its low 32 bits are the
+handshake's id; a server that answers with an error, or with another id
+(a proxy's own session), keeps the handshake's id, and the node warns
+once:
 behind a proxy that shares one address between several servers it can
 reach another server's session of the same user, so point a binding at a
 server, or at a proxy that keeps a client's id to one server.

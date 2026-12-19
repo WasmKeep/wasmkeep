@@ -18,10 +18,25 @@ The text under a version's heading is its GitHub release text
   is in the node's log`; PostgreSQL's `detail` is always empty. A
   compromised server could have written the binding's credentials into
   that text. The server's message and detail go to the node's log at
-  `info`, one line per error, with the app, the binding and the codes;
-  they can quote row values. A SQLSTATE that is not five characters of
-  `0-9` and `A-Z` is given as `XX000` (PostgreSQL) or `HY000` (MySQL).
-  Code that matched the message text matches `sqlstate` or `code` now.
+  `info`, one line per error, with the app, the binding and the codes,
+  escaped, cut at 4,096 bytes once escaped, with the binding's password
+  replaced; a guest chooses much of that text, so these lines have their
+  own rate (50 a second per app, 1,000 per process), and those past it
+  are dropped and counted in a warning.
+
+  **Breaking for guests.** An error's `message` is the node's text, and
+  PostgreSQL's `detail` is always none: constraint names, `RAISE` and
+  `SIGNAL` messages no longer reach the guest. Code that read them uses
+  its own SQLSTATEs (`RAISE ... USING ERRCODE`, `SIGNAL SQLSTATE`) or
+  MySQL error numbers instead, and matches `sqlstate` or `code`, never
+  the text. The error strings of the Rust and TypeScript SDKs change with
+  it. A SQLSTATE that is not five characters of `0-9` and `A-Z` is given
+  as `XX000` (PostgreSQL) or `HY000` (MySQL).
+
+  **For operators.** The node's log now holds what those texts quote at
+  `info`: row values, and MySQL's `'user'@'host'`. A MySQL session sends
+  one more statement when it opens (`SELECT CONNECTION_ID()`, in the
+  round trip of its settings).
 
 ### Added
 
@@ -56,11 +71,13 @@ The text under a version's heading is its GitHub release text
   `wasmkeep_connect_calls_total`, as a plain call is when its event is cut
   at its wall time. A transaction's `begin`, statements and `commit` also
   get a `connect` trace span each, as plain calls do.
-- **A MySQL `KILL QUERY` names the whole session id** (#608). A session
-  reads `CONNECTION_ID()` when it opens, in the round trip of its
-  settings, instead of keeping the handshake's id, which carries only the
-  low 32 bits: past 2^32 (MySQL 8 issues such ids) the kill of a timed-out
-  statement named another session, or none.
+- **A MySQL `KILL QUERY` names the session's id as `CONNECTION_ID()`
+  answers it** (#608). A session reads `CONNECTION_ID()` when it opens, in
+  the round trip of its settings: the handshake's id is a 32-bit field,
+  and neither MySQL nor MariaDB documents that a session's id stays within
+  it. The answer is used only when its low 32 bits are the handshake's id;
+  otherwise (a proxy answering with its own session's id) the handshake's
+  id is kept and the node warns once.
 - **An early read of a peer's heartbeat that never ends no longer holds
   up the other apps of its process** (ADR 0020, amendment of
   2026-12-18). If such a read was cancelled or panicked, the read stayed

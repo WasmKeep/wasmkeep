@@ -1082,7 +1082,14 @@ const REFLECTED: &str = "reflected-pw-5e1";
 #[tokio::test(flavor = "current_thread")]
 async fn a_servers_error_text_goes_to_the_log_not_the_guest() {
     let s = server(Mode::LateError).await;
-    let c = connectors_for(opened(s.addr), &plain_url(s.addr), 2);
+    // A password the text does not quote: one it quotes is replaced
+    // (`the_bindings_password_is_replaced_in_a_logged_server_text`).
+    let url = format!(
+        "postgres://user:unquoted@{}:{}/db?sslmode=disable",
+        s.addr.ip(),
+        s.addr.port()
+    );
+    let c = connectors_for(opened(s.addr), &url, 2);
     let (e, logs) = logged(c.call("c", far(), "main", select(), None)).await;
     let wasmkeep_wit::wasmkeep::connect::postgres::Error::Sql(e) = e.unwrap_err().into_wit() else {
         panic!("not a SQL error");
@@ -1111,6 +1118,75 @@ async fn a_servers_error_text_goes_to_the_log_not_the_guest() {
     assert!(!format!("{f:?}").contains(REFLECTED), "{f:?}");
     let e = f.into_connect();
     assert!(!format!("{e:?}").contains(REFLECTED), "{e:?}");
+}
+
+/// #608 (review): a server error that quotes the binding's own password
+/// (a guest's `SELECT` of it in a cast) has it replaced before the node
+/// logs the text.
+#[tokio::test]
+async fn the_bindings_password_is_replaced_in_a_logged_server_text() {
+    let s = server(Mode::LateError).await;
+    let url = format!(
+        "postgres://user:{REFLECTED}@{}:{}/db?sslmode=disable",
+        s.addr.ip(),
+        s.addr.port()
+    );
+    let c = connectors_for(opened(s.addr), &url, 2);
+    let (e, logs) = logged(c.call("c", far(), "main", select(), None)).await;
+    assert!(e.is_err());
+    let line = logs
+        .lines()
+        .find(|l| l.contains("the server answered an error"))
+        .unwrap_or_else(|| panic!("no line: {logs}"));
+    assert!(!line.contains(REFLECTED), "{line}");
+    assert!(line.contains("deferred password=<password>"), "{line}");
+}
+
+/// #608 (review): a guest chooses a server error's text (`SELECT
+/// '<4 KiB>'::int`) and one event can fail many calls, so the node's lines
+/// of that text are budgeted, per app and per process, with a count of
+/// those dropped, and cut at [`crate::guest_log::MAX_LINE`] bytes once
+/// escaped.
+#[tokio::test(flavor = "current_thread")]
+async fn server_error_lines_are_budgeted_and_cut_after_escaping() {
+    let c = connectors_for(opened(dead(1)), &plain_url(dead(1)), 2);
+    // A control character takes six bytes escaped (`\u0001`).
+    let f = Failure::Sql(super::PgError::postgres(
+        "22P02",
+        &"\u{1}".repeat(4000),
+        None,
+    ));
+    let ((), logs) = logged(async {
+        for _ in 0..1_000 {
+            c.log_server_error(&f, "main", "main");
+        }
+    })
+    .await;
+    let lines: Vec<&str> = logs
+        .lines()
+        .filter(|l| l.contains("the server answered an error"))
+        .collect();
+    let burst = 2 * super::server_error::APP_RATE as usize;
+    assert!(
+        !lines.is_empty() && lines.len() <= burst + 1,
+        "{} lines of 1000",
+        lines.len()
+    );
+    for line in &lines {
+        let escaped = line.matches("\\u0001").count() * 6;
+        assert!(
+            escaped > crate::guest_log::MAX_LINE - 12 && escaped <= crate::guest_log::MAX_LINE,
+            "{escaped} bytes of escapes"
+        );
+    }
+    // Once the budget refills, the next line says how many were dropped.
+    std::thread::sleep(Duration::from_millis(200));
+    let ((), logs) = logged(async { c.log_server_error(&f, "main", "main") }).await;
+    let dropped = 1_000 - lines.len();
+    assert!(
+        logs.contains("not logged: over the rate") && logs.contains(&dropped.to_string()),
+        "{logs}"
+    );
 }
 
 /// Captures what the node logs while `f` runs.

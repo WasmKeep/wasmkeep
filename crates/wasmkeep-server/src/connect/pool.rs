@@ -336,6 +336,8 @@ pub(crate) struct AppConnectors {
     /// Set once by [`Self::close_all`]: the transactions the pools lent
     /// end at once ([`super::pg_tx`], #631).
     closed: tokio::sync::watch::Sender<bool>,
+    /// The app's budget of server error lines in the log (#608).
+    server_text: super::server_error::ServerTextLog,
     /// Called as `set_bindings` starts (tests: what holds the class lock
     /// then).
     #[cfg(test)]
@@ -446,6 +448,7 @@ impl AppConnectors {
             managed: AtomicBool::new(false),
             lease: Arc::default(),
             closed: tokio::sync::watch::Sender::new(false),
+            server_text: super::server_error::ServerTextLog::default(),
             #[cfg(test)]
             on_bindings: Mutex::default(),
         }
@@ -886,7 +889,7 @@ impl AppConnectors {
         drop(record);
         if let Err(f) = &result {
             crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
-            f.log_server_text(&self.app, label);
+            self.log_server_error(f, binding, label);
         }
         result
     }
@@ -919,9 +922,27 @@ impl AppConnectors {
         drop(record);
         if let Err(f) = &result {
             crate::metrics::connect_error(&self.app, label, kind, f.error_kind());
-            f.log_server_text(&self.app, label);
+            self.log_server_error(f, binding, label);
         }
         result
+    }
+
+    /// Logs a SQL server's error text for the operator, within the app's
+    /// budget and the process's (#608), with the binding's own password
+    /// replaced if the text quotes it; `label` is its metrics label.
+    pub(crate) fn log_server_error(&self, failure: &Failure, binding: &str, label: &str) {
+        if failure
+            .server_text()
+            .is_none_or(|(_, _, text)| text.is_empty())
+        {
+            return;
+        }
+        let password = lock(&self.state)
+            .pools
+            .get(binding)
+            .map(|pool| pool.url.password.clone())
+            .unwrap_or_default();
+        self.server_text.log(failure, &self.app, label, &password);
     }
 
     /// How long a `begin` on `binding` waited for its connection.

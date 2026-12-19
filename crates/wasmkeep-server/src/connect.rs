@@ -148,27 +148,14 @@ impl Failure {
         }
     }
 
-    /// Logs a SQL server's own text for the operator (#608): the guest
-    /// got the codes and the node's text. `binding` is the metrics'
-    /// label, a declared binding's name.
-    pub(crate) fn log_server_text(&self, app: &str, binding: &str) {
-        let (sqlstate, code, text) = match self {
-            Self::Sql(e) => (e.sqlstate.as_str(), None, e.server_text()),
-            Self::Mysql(e) => (e.sqlstate.as_str(), Some(e.code), e.server_text()),
-            _ => return,
-        };
-        if text.is_empty() {
-            return;
+    /// A SQL server's error: its SQLSTATE, MySQL's number and the
+    /// server's own text, for the node's log ([`server_error::ServerTextLog`]).
+    pub(crate) fn server_text(&self) -> Option<(&str, Option<u16>, &str)> {
+        match self {
+            Self::Sql(e) => Some((e.sqlstate.as_str(), None, e.server_text())),
+            Self::Mysql(e) => Some((e.sqlstate.as_str(), Some(e.code), e.server_text())),
+            _ => None,
         }
-        tracing::info!(
-            app = %crate::logging::named(app),
-            binding,
-            sqlstate,
-            code,
-            server = %crate::logging::text(text),
-            "connection {binding}: the server answered an error; the guest got its codes, \
-             its text is only here"
-        );
     }
 
     /// The error every connector shares; a server's error, which only

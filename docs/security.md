@@ -166,6 +166,14 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   line, reorder what a terminal shows or send terminal escapes. What it
   prints is its choice, secrets included, so the node's log is as
   sensitive as the actors make it.
+- A SQL server's error text (PostgreSQL, MySQL) never reaches the guest,
+  which gets the codes and a text of the node's own; it goes to the
+  node's log, where a guest can choose much of it (`SELECT '...'::int`).
+  Those lines have their own rate, 50 a second per app (bursts of 100)
+  and 1,000 per process, dropped past it and counted in a warning; the
+  text is escaped as guest output is and cut at 4,096 bytes once escaped,
+  and the binding's password, quoted verbatim, is replaced. It can name
+  the database user and client host and quote row values.
 
 **SQLite sandbox** (`crates/wasmkeep-storage/src/db.rs`)
 - No `ATTACH`, `VACUUM`, extensions, `fts3_tokenizer`, or temporary

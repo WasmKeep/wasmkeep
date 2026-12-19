@@ -42,7 +42,10 @@ wasmkeep secrets unset --bucket s3://b/prod --app acme/shop --key k --connection
 ```
 
 `env.get` never returns it, in any class or the front, and it is in no
-log line, metric, trace or error. The URL is
+log line, metric, trace or error. A server's error text is logged
+([errors](#what-an-error-tells-you)), and a password it quotes verbatim is
+replaced with `<password>` first; the user, host or database it names
+are not. The URL is
 `postgres://` (or `postgresql://`) followed by `user:password@host:port/database`
 (the port optional), with only these
 parameters: `sslmode` (`disable`, `require`, `verify-ca`, `verify-full`),
@@ -393,9 +396,14 @@ in the node's log`. Its `detail` is always empty. The server's own
 message and detail, which a compromised server could fill with the
 binding's credentials, never reach the guest: they go to the node's log
 at `info`, one line per error, with the app, the binding and the
-SQLSTATE, bounded to 4 KiB. They can quote row values, and a server that
-reflected the credentials would put them there: the log is the
-operator's. Match on `sqlstate`, never on the
+SQLSTATE, the text escaped as guest output is and cut at 4,096 bytes
+once escaped, the binding's password replaced with `<password>`. A
+guest chooses much of that text (`SELECT '...'::int`), so these lines
+have their own rate: 50 a second per app (bursts of 100) and 1,000 for
+the process; past it they are dropped, and the next line logged is a
+warning with how many were. They can quote row values and the user, and
+a server that reflected other credentials would put them there: the log
+is the operator's. Match on `sqlstate`, never on the
 text. An SQLSTATE that is not five characters of `0-9` and `A-Z` is
 given as `XX000`.
 

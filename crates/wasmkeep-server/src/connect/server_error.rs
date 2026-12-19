@@ -6,15 +6,108 @@
 //! table and the codes, which are checked first (a SQLSTATE is five
 //! characters of `0-9` and `A-Z`, a MySQL error number is a number), and
 //! PostgreSQL's `detail` is `none`. The server's text goes to the node's
-//! log only, bounded and escaped ([`crate::logging::text`]), with the app
-//! and the binding: for the operator, who also sees the rows.
+//! log only ([`ServerTextLog`]): escaped and cut as guest output is,
+//! within a rate of its own, with the binding's password replaced, and
+//! with the app and the binding: for the operator, who also sees the rows.
 //!
 //! [`ServerError`] holds both halves, and only the guest's half leaves it
 //! ([`ServerError::into_guest`]): what the wire reads cannot reach the
 //! guest without going through here.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
 use wasmkeep_wit::wasmkeep::connect::mysql as wit_mysql;
 use wasmkeep_wit::wasmkeep::connect::postgres;
+
+use crate::guest_log::{Bucket, clean};
+
+/// Lines of server error text a second for one app's connectors (bursts
+/// of twice that): a guest chooses the text (`SELECT '<4 KiB>'::int`) and
+/// one event can fail many calls, so these lines are budgeted as guest
+/// output is ([`crate::guest_log`]).
+pub(crate) const APP_RATE: u32 = 50;
+/// The same, for every app of the process together.
+pub(crate) const NODE_RATE: u32 = 1_000;
+
+/// `text` with each verbatim `password` replaced by `<password>`.
+fn redacted<'a>(text: &'a str, password: &str) -> std::borrow::Cow<'a, str> {
+    if password.is_empty() || !text.contains(password) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.replace(password, "<password>"))
+}
+
+/// The process's budget, over the apps' own.
+fn node_budget() -> &'static Mutex<Bucket> {
+    static NODE: OnceLock<Mutex<Bucket>> = OnceLock::new();
+    NODE.get_or_init(|| Mutex::new(Bucket::new(NODE_RATE)))
+}
+
+/// One app's lines of server error text: its budget, then the
+/// process's, and how many were dropped since the last line logged.
+#[derive(Debug)]
+pub(crate) struct ServerTextLog {
+    app: Mutex<Bucket>,
+    dropped: AtomicU64,
+}
+
+impl Default for ServerTextLog {
+    fn default() -> Self {
+        Self {
+            app: Mutex::new(Bucket::new(APP_RATE)),
+            dropped: AtomicU64::new(0),
+        }
+    }
+}
+
+impl ServerTextLog {
+    /// Logs `failure`'s server text, if it has one, for `app`'s `binding`
+    /// (the metrics' label): one `info` line, the text with `password`
+    /// (the binding's, if not empty) replaced, escaped and cut at
+    /// [`crate::guest_log::MAX_LINE`] bytes; within the budgets, else
+    /// counted, and the count logged with the next line that is.
+    pub(crate) fn log(&self, failure: &super::Failure, app: &str, binding: &str, password: &str) {
+        let Some((sqlstate, code, text)) = failure.server_text() else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        if !self.take() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
+        if dropped > 0 {
+            tracing::warn!(
+                app = %crate::logging::named(app),
+                binding,
+                dropped,
+                "connection {binding}: {dropped} server error texts not logged: over the rate"
+            );
+        }
+        tracing::info!(
+            app = %crate::logging::named(app),
+            binding,
+            sqlstate,
+            code,
+            server = %clean(redacted(text, password).as_bytes()),
+            "connection {binding}: the server answered an error; the guest got its codes, \
+             its text is only here"
+        );
+    }
+
+    /// A line from the app's budget, then the process's.
+    fn take(&self) -> bool {
+        let take = |b: &Mutex<Bucket>| {
+            b.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        };
+        take(&self.app) && take(node_budget())
+    }
+}
 
 /// The most of a server's text kept for the log, in bytes.
 const MAX_SERVER_TEXT: usize = 4096;
