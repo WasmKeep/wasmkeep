@@ -199,17 +199,22 @@ async fn a_deleted_actor_is_removed_then_unknown_then_created_above_it() {
 /// section 2), its record and history kept for good.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_request_listed_after_its_end_leaves_the_actor_removable() {
-    replay_delete(true).await;
+    replay_delete(true, false).await;
 }
 
 /// #661: the carrier stopped after the reset but before writing the outcome.
 /// The next hold must fence, and the removal pass must still remove it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_fenced_without_an_outcome_is_removed() {
-    replay_delete(false).await;
+    replay_delete(false, false).await;
 }
 
-async fn replay_delete(outcome: bool) {
+#[tokio::test(flavor = "multi_thread")]
+async fn rewriting_a_fenced_delete_clears_its_entry_on_release() {
+    replay_delete(false, true).await;
+}
+
+async fn replay_delete(outcome: bool, rewrite: bool) {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let flaky = Arc::new(Flaky::new(
         Arc::clone(&shared),
@@ -219,7 +224,8 @@ async fn replay_delete(outcome: bool) {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     // Old enough only once the request was taken again.
     let age = |config: &mut ActorConfig| {
-        config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(6);
+        config.cluster.as_mut().unwrap().ended_record_age =
+            Duration::from_secs(if rewrite { 86400 } else { 6 });
     };
     let a = removing("a", da.path(), &store, age).await;
     settle().await;
@@ -252,7 +258,7 @@ async fn replay_delete(outcome: bool) {
     if !outcome {
         shared.delete(&done).await.unwrap();
     }
-    let _b = removing("b", db.path(), &store, age).await;
+    let b = removing("b", db.path(), &store, age).await;
     within(
         "the request taken again",
         Duration::from_secs(20),
@@ -275,6 +281,28 @@ async fn replay_delete(outcome: bool) {
     } else {
         assert!(shared.head(&done).await.is_ok());
         assert!(segments.len() > 1, "missing fence: {segments:?}");
+    }
+    if rewrite {
+        // The record stays too young for the removal pass to clear the entry.
+        released(&shared, "left").await;
+        within("fence entry", Duration::from_secs(20), async || {
+            entries(&shared, "t", "left")
+                .await
+                .iter()
+                .any(|g| *g > carried)
+        })
+        .await;
+        create_at(&b, "left").await;
+        released(&shared, "left").await;
+        within(
+            "entry cleared on release",
+            Duration::from_secs(20),
+            async || entries(&shared, "t", "left").await.is_empty(),
+        )
+        .await;
+        let r = send(b.addr, "GET", "/actor/t/left/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
+        return;
     }
     let ended = format!("{}/", test_key(Family::Ended, "t/left"));
     let history = format!("{}/", test_key(Family::History, "t/left"));

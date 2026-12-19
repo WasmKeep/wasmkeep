@@ -814,6 +814,52 @@ mod tests {
         })
     }
 
+    fn fence_candidate(generation: u64, snapshot: SegmentId) -> Option<(SegmentId, SegmentId)> {
+        let keys = [seg(9, 4, 3), seg(10, generation, 4), snapshot_key(snapshot)];
+        possible_fence(
+            &Listing::from_keys(keys.iter().map(String::as_str)),
+            keys.len(),
+        )
+    }
+
+    #[test]
+    fn removal_keeps_same_generation() {
+        let reset = SegmentId {
+            generation: 4,
+            txid: 9,
+        };
+        assert!(fence_candidate(5, reset).is_some());
+        assert_eq!(fence_candidate(4, reset), None);
+    }
+
+    #[test]
+    fn removal_keeps_lower_generation() {
+        assert_eq!(
+            fence_candidate(
+                3,
+                SegmentId {
+                    generation: 4,
+                    txid: 9
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn removal_keeps_child_snapshot() {
+        assert_eq!(
+            fence_candidate(
+                5,
+                SegmentId {
+                    generation: 5,
+                    txid: 10
+                }
+            ),
+            None
+        );
+    }
+
     #[test]
     fn a_mark_is_never_read_as_a_record() {
         let mark = Mark {

@@ -1693,7 +1693,8 @@ impl ActorDb {
             conn.query_row(
                 "SELECT EXISTS(SELECT 1 FROM main._wasmkeep_meta
                                WHERE key = 'owner_fence' AND value = ?1)
-                    AND EXISTS(SELECT 1 FROM main._wasmkeep_meta WHERE key = 'operator_delete')
+                    AND EXISTS(SELECT 1 FROM main._wasmkeep_meta WHERE key = 'operator_delete' AND value <> '')
+                    AND (SELECT user_version FROM pragma_user_version) = 0
                     AND NOT EXISTS(SELECT 1 FROM main._wasmkeep_alarm)
                     AND NOT EXISTS(SELECT 1 FROM main.sqlite_schema
                         WHERE name NOT IN ('_wasmkeep_meta', 'sqlite_autoindex__wasmkeep_meta_1',
@@ -2263,6 +2264,58 @@ mod tests {
             tenant: "t".into(),
         };
         crate::Storage::new(config, state).open("c", "a").unwrap()
+    }
+
+    fn assert_fence_kept(change: impl FnOnce(&mut ActorDb)) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        db.set_meta("owner_fence", "5").unwrap();
+        db.set_meta("operator_delete", "1 id").unwrap();
+        assert!(db.only_delete_fence(5).unwrap());
+        change(&mut db);
+        assert!(!db.only_delete_fence(5).unwrap());
+    }
+
+    #[test]
+    fn removal_keeps_missing_marker() {
+        assert_fence_kept(|db| {
+            db.delete_meta("operator_delete").unwrap();
+        });
+    }
+
+    #[test]
+    fn removal_keeps_empty_marker() {
+        assert_fence_kept(|db| {
+            db.set_meta("operator_delete", "").unwrap();
+        });
+    }
+
+    #[test]
+    fn removal_keeps_alarm() {
+        assert_fence_kept(|db| {
+            db.set_alarm(42).unwrap();
+        });
+    }
+
+    #[test]
+    fn removal_keeps_deploy_seq() {
+        assert_fence_kept(|db| {
+            db.set_meta("deploy_seq", "1").unwrap();
+        });
+    }
+
+    #[test]
+    fn removal_keeps_alarm_indexed() {
+        assert_fence_kept(|db| {
+            db.set_meta("alarm_indexed", "1").unwrap();
+        });
+    }
+
+    #[test]
+    fn removal_keeps_user_version() {
+        assert_fence_kept(|db| {
+            db.exec("PRAGMA user_version = 7", &[]).unwrap();
+        });
     }
 
     #[test]

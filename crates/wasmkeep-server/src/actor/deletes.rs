@@ -147,6 +147,15 @@ impl ActorState {
                     && before.txid.checked_add(1) == Some(head.txid)
                     && let Ok(label) = self.restore_meta("replaced").await
                     && wasmkeep_cluster::expiry::deleted_at_head(label.as_deref(), before)
+                    // A batched flush can include guest writes in the fence itself.
+                    && match (self.live.as_mut(), self.db.as_mut()) {
+                        (Some(live), _) => matches!(
+                            with_db(&mut live.store, move |db| db.only_delete_fence(head.generation)).await,
+                            Ok(Ok(true))
+                        ),
+                        (None, Some(db)) => matches!(db.only_delete_fence(head.generation), Ok(true)),
+                        (None, None) => false,
+                    }
                 {
                     self.note_ended_shape_at(head);
                 }
