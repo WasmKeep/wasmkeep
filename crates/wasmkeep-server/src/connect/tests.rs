@@ -1140,7 +1140,7 @@ async fn the_url_is_in_no_log_line_metric_or_error() {
     // A list of hosts: the first refuses the connection, the second is
     // refused by the policy. Neither name is told.
     let s = server(Mode::Answer).await;
-    let held = closed_port();
+    let held = closed_port().await;
     let (port, down) = (s.addr.port(), held.port());
     let policy = ConnectPolicy::allowing(vec![format!("127.0.0.1:{down}").parse().unwrap()])
         .resolving_with(move |_, p| Ok(vec![SocketAddr::from(([127, 0, 0, 1], p))]));
@@ -2132,28 +2132,69 @@ fn a_request_under_the_caps_lifts_under_the_call_bound() {
     );
 }
 
-/// A loopback port nothing listens on, held by a socket bound to it and
-/// not listening: a connect to it is refused, and no other test (nextest
-/// runs them in parallel processes) can take it meanwhile, as one could
-/// once a listener that found a free port was dropped. The socket sets no
-/// `SO_REUSEADDR`, so even a binder that sets it is refused.
-/// [`Held::listen`] makes it the server that comes back on that port.
-fn closed_port() -> Held {
+/// A loopback port nothing listens on, held so that a connect to it is
+/// refused and no other test (nextest runs them in parallel processes) can
+/// take it meanwhile, as one could once a listener that found a free port
+/// was dropped. [`Held::listen`] makes it the server that comes back on
+/// that port.
+///
+/// On Linux a socket bound to it and not listening holds it. It sets no
+/// `SO_REUSEADDR`, so even a binder that sets it is refused, and it becomes
+/// the listener itself. macOS does not refuse a connect to such a socket:
+/// it leaves it unanswered, so every call to the port waited out its
+/// deadline. Elsewhere the port is held by a socket bound to it and
+/// connected to a listener of its own. No connect from another socket
+/// matches that one, so those connects are refused, and the port stays in
+/// use for a binder without `SO_REUSEADDR` and for the choice of a free
+/// port.
+async fn closed_port() -> Held {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let socket = {
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = peer.local_addr().unwrap();
+        let (holder, accepted) = tokio::join!(socket.connect(to), peer.accept());
+        (holder.unwrap(), accepted.unwrap().0)
+    };
     Held(socket)
 }
 
+#[cfg(target_os = "linux")]
 struct Held(tokio::net::TcpSocket);
 
+/// The connected socket that holds the port, and its peer.
+#[cfg(not(target_os = "linux"))]
+struct Held((TcpStream, TcpStream));
+
 impl Held {
+    #[cfg(target_os = "linux")]
     fn port(&self) -> u16 {
         self.0.local_addr().unwrap().port()
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn port(&self) -> u16 {
+        self.0.0.local_addr().unwrap().port()
+    }
+
     /// The server back on the port: no window in which another can take it.
+    #[cfg(target_os = "linux")]
     fn listen(self) -> TcpListener {
         self.0.listen(128).unwrap()
+    }
+
+    /// The server back on the port, bound beside the connected socket
+    /// that holds it (`SO_REUSEADDR` allows that), which then goes: no
+    /// window in which another can take it.
+    #[cfg(not(target_os = "linux"))]
+    fn listen(self) -> TcpListener {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind(dead(self.port())).unwrap();
+        let listener = socket.listen(128).unwrap();
+        drop(self);
+        listener
     }
 }
 
@@ -2164,7 +2205,7 @@ impl Held {
 /// port.
 #[tokio::test]
 async fn a_held_port_refuses_connects_and_nobody_else_can_take_it() {
-    let held = closed_port();
+    let held = closed_port().await;
     let at = dead(held.port());
     let refused = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(at))
         .await
@@ -2190,7 +2231,7 @@ async fn a_held_port_refuses_connects_and_nobody_else_can_take_it() {
 #[tokio::test]
 async fn every_host_of_a_list_is_checked_before_it_is_connected_to() {
     let s = server(Mode::Answer).await;
-    let held = closed_port();
+    let held = closed_port().await;
     let down = held.port();
     let url = format!(
         "postgres://user:pw@127.0.0.1:{down},127.0.0.1:{}/db?sslmode=disable",
@@ -2734,7 +2775,7 @@ async fn a_call_cut_by_a_failover_is_unknown_once_sent_and_unavailable_before() 
     );
     assert_eq!(dying.seen.messages.load(Ordering::SeqCst), 1);
     // The primary gone for good, the standby not yet promoted.
-    let held = closed_port();
+    let held = closed_port().await;
     let down = held.port();
     let gone: SocketAddr = format!("127.0.0.1:{down}").parse().unwrap();
     let addrs = [gone, standby.addr];
@@ -2811,7 +2852,7 @@ async fn a_read_only_binding_refuses_writes_before_connecting_and_reads_read_onl
     assert_eq!(ran(&primary, "SELECT 1"), 0);
     // No standby answers: the primary serves, on the second round.
     let primary = server(Mode::Answer).await;
-    let held = closed_port();
+    let held = closed_port().await;
     let down = held.port();
     let gone: SocketAddr = format!("127.0.0.1:{down}").parse().unwrap();
     let addrs = [primary.addr, gone];
@@ -3604,7 +3645,7 @@ fn dead(port: u16) -> SocketAddr {
 /// address: the probe after the pause reaches it.
 #[tokio::test]
 async fn a_dead_postgres_opens_the_breaker_and_a_live_one_closes_it() {
-    let held = closed_port();
+    let held = closed_port().await;
     let port = held.port();
     let at = dead(port);
     let c = sealed_connectors("breaker-pg", "postgres", opened(at), &plain_url(at));
@@ -3691,7 +3732,7 @@ fn set() -> Work {
 /// The same for Redis, through the same pool path.
 #[tokio::test]
 async fn a_dead_redis_opens_the_breaker_and_a_live_one_closes_it() {
-    let held = closed_port();
+    let held = closed_port().await;
     let port = held.port();
     let at = dead(port);
     let url = format!("redis://127.0.0.1:{port}");
@@ -3708,7 +3749,7 @@ async fn a_dead_redis_opens_the_breaker_and_a_live_one_closes_it() {
 /// the open one of the old URL refuses nothing on the new.
 #[tokio::test]
 async fn a_new_url_starts_with_a_closed_breaker() {
-    let held = closed_port();
+    let held = closed_port().await;
     let port = held.port();
     let at = dead(port);
     let s = server(Mode::Answer).await;
@@ -3837,7 +3878,7 @@ async fn refusals_by_the_allowlist_never_open_the_breaker() {
 /// while it is open, and through once the binding answers again.
 #[tokio::test]
 async fn begin_is_refused_while_the_breaker_is_open() {
-    let held = closed_port();
+    let held = closed_port().await;
     let port = held.port();
     let at = dead(port);
     let c = Arc::new(sealed_connectors(
@@ -4043,7 +4084,7 @@ async fn a_mysql_break_at_the_prepare_is_unavailable_and_after_the_execution_unk
 /// the failed connects built.
 #[tokio::test]
 async fn a_half_open_probe_does_not_wait_out_the_connect_backoff() {
-    let held = closed_port();
+    let held = closed_port().await;
     let port = held.port();
     let at = dead(port);
     let c = sealed_connectors("probe-backoff", "postgres", opened(at), &plain_url(at));
@@ -4063,7 +4104,7 @@ async fn a_half_open_probe_does_not_wait_out_the_connect_backoff() {
 /// node never dials and authenticates at the app's call rate.
 #[tokio::test]
 async fn probes_refused_by_the_login_are_spaced_by_the_backoff() {
-    let held = closed_port();
+    let held = closed_port().await;
     let port = held.port();
     let at = dead(port);
     let c = sealed_connectors("probe-refused", "postgres", opened(at), &plain_url(at));
@@ -4367,7 +4408,7 @@ async fn a_short_call_waits_half_its_time_then_takes_a_spare_connection() {
 #[tokio::test]
 async fn a_failing_endpoint_closes_no_healthy_connection_while_backing_off() {
     let (a, b) = (server(Mode::Answer).await, server(Mode::Answer).await);
-    let held = closed_port();
+    let held = closed_port().await;
     let dead_port = held.port();
     let loopback = || ConnectPolicy::allowing(vec!["127.0.0.1/32".parse().unwrap()]);
     let c = Arc::new(connectors_for(loopback(), &plain_url(a.addr), 2).steering(by_port));
