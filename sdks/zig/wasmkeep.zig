@@ -26,7 +26,9 @@
 //! needed.
 //!
 //! Key-value and queue clients (ADR 0015): `wk.kv` and `wk.queue`, below;
-//! the workflow client (ADR 0019): `wk.workflow`.
+//! the workflow client (ADR 0019): `wk.workflow`; the scaling patterns'
+//! callers (ADR 0040, 0047, 0049): `wk.directory`, `wk.aggregate`,
+//! `wk.shard` and `wk.kv.MapClient`.
 //!
 //! This wraps the C SDK (sdks/c); see examples/zig-counter/build.sh for the
 //! build.
@@ -455,6 +457,20 @@ pub const queue = @import("queue.zig");
 /// starts, queries, signals and cancels instances of a workflow class. See
 /// workflow.zig.
 pub const workflow = @import("workflow.zig");
+
+// ---------------------------------------------------- scaling patterns
+
+/// A directory actor's map (ADR 0040) and a key's point:
+/// `wk.directory.Client`, `wk.directory.point`. See directory.zig.
+pub const directory = @import("directory.zig");
+
+/// An aggregation tree's client (ADR 0047): `wk.aggregate.Client`. See
+/// aggregate.zig.
+pub const aggregate = @import("aggregate.zig");
+
+/// A sharded map's admin (ADR 0049): `wk.shard.Admin`; its key-value
+/// calls are `wk.kv.MapClient`. See shard.zig.
+pub const shard = @import("shard.zig");
 
 // --------------------------------------------------------------- hooks
 
