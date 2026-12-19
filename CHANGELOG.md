@@ -121,10 +121,11 @@ from: they ship in the next release, not in 0.16.1.
   then dropped the instance (its class gone or replaced by new code, a
   newer deploy already on the actor, a failed activation, or a WASI 0.3
   instance after `on-init`), the connection stayed with the cut work and
-  closed on its own once that work ended. The next instance then opened
-  the file again and checkpointed the commits not yet captured into the
-  main file, where no segment holds them. The instance now waits for that
-  work and keeps the connection. Database work a shutting-down runtime
+  closed on its own once that work ended, under the hold. The next
+  instance would then open the file again and start a new capture, whose
+  first checkpoint moves the commits not yet captured into the main file,
+  where no segment holds them. The instance now waits for that work and
+  keeps the connection. Database work a shutting-down runtime
   drops before it runs no longer trips the debug check on a database
   closed under a live hold: the process is ending, and the commits stay
   in the WAL for the next hold.
