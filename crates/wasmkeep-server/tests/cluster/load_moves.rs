@@ -348,7 +348,15 @@ async fn load_rule_deleted_before_take_does_not_penalize_the_target() {
     fill(&a, "a", &names("z", 3)).await;
     resting(&a, 3).await;
     fill(&a, "a", &names("x", 1)).await;
-    let b = load_node("b", db.path(), &store, true).await;
+    // Starting b compiles Wasm synchronously. Keep a's only runtime
+    // thread free to renew its one-second leases during a slow compile.
+    let path = db.path().to_owned();
+    let bucket = Arc::clone(&store);
+    let b = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(load_node("b", &path, &bucket, true))
+    })
+    .await
+    .unwrap();
     b.service.hold_takes_for_tests(true);
     eventually("take waiting after release", async || {
         b.service.takes_held_for_tests() > 0
