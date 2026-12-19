@@ -115,6 +115,19 @@ impl ActorService {
             return text_response(StatusCode::FORBIDDEN, "a hand-off's relay is not a call\n");
         }
         let internal = signed_body.is_some();
+        // A take's or an alarm hand-off's marker is honoured on a verified
+        // node call only, and refused on any other request, on every port
+        // (#484, item 2; ADR 0043's table, amended 2026-12-18): before
+        // anything that answers (a 404 or 403 the sender reads as an
+        // answer), places or forwards it. Served as a client's, its 200
+        // would read as "held" or "armed" to a sender whose signature this
+        // node could not check.
+        if !internal && crate::cluster::carries_hop_marker(req.headers()) {
+            return match &self.inner.cluster {
+                Some(cluster) => cluster.refuse_unverified_marker(&req),
+                None => crate::cluster::hop_refusal(req.headers()),
+            };
+        }
         // A hop from a node of another app (or of an older version) is
         // refused before anything else, its body unread (ADR 0022). The
         // header never reaches a guest.

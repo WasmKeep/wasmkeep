@@ -9246,3 +9246,64 @@ async fn a_round_floor_is_not_trusted_after_a_lapse() {
         );
     }
 }
+
+/// Issue #484, item 4: the cooldowns of actors refused here are bounded.
+/// Past [`COOLDOWNS_MAX`] entries, a new refusal drops those whose last
+/// step ended more than [`COOLDOWN_KEPT`] ago; one still cooling, or just
+/// ended, is kept, whatever the count.
+#[tokio::test(start_paused = true)]
+async fn cooldowns_past_the_cap_forget_only_the_actors_long_done_cooling() {
+    let pending = Pending::default();
+    for i in 0..COOLDOWNS_MAX - 1 {
+        pending.refused(&format!("old/{i}"));
+    }
+    // A long cooldown: six refusals in a row, the last step 30 s.
+    for _ in 0..6 {
+        pending.witness_wait("long");
+    }
+    assert_eq!(pending.cooldowns_len(), COOLDOWNS_MAX);
+    // The first steps (a second, with up to 20 percent more) ended more
+    // than the margin ago; the long one's last step (30 s or a bit more)
+    // ended less than that ago.
+    tokio::time::advance(Duration::from_secs(3) + COOLDOWN_KEPT).await;
+    assert!(pending.was_refused("old/0"));
+    // A new actor refused at the cap: the old entries go.
+    pending.refused("new");
+    assert_eq!(pending.cooldowns_len(), 2);
+    assert!(!pending.was_refused("old/0"));
+    assert!(pending.was_refused("long"));
+    assert!(pending.was_refused("new"));
+    // Its backoff kept its step: the next is 30 s again.
+    pending.witness_wait("long");
+    let (left, why) = pending.cooldown("long").unwrap();
+    assert!(left >= Duration::from_secs(30), "{left:?}");
+    assert_eq!(why, Cooldown::Witness);
+}
+
+/// The cap never drops an actor still cooling down or just done: an
+/// incident refusing far more actors than the cap within a minute keeps
+/// them all, sweeps at most once per [`COOLDOWN_SWEEP_EVERY`], and once
+/// they are done the next new refusal drops them all.
+#[tokio::test(start_paused = true)]
+async fn cooldowns_past_the_cap_keep_every_actor_still_cooling() {
+    let pending = Pending::default();
+    for i in 0..3 * COOLDOWNS_MAX {
+        pending.refused(&format!("a/{i}"));
+    }
+    assert_eq!(pending.cooldowns_len(), 3 * COOLDOWNS_MAX);
+    // Every step has ended, but not by more than the margin.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(pending.cooldown("a/0").is_none());
+    pending.refused("b");
+    assert_eq!(pending.cooldowns_len(), 3 * COOLDOWNS_MAX + 1);
+    assert!(pending.was_refused("a/0"));
+    // Past the margin: the next new refusal sweeps them, however far past
+    // the cap the incident took the map.
+    tokio::time::advance(COOLDOWN_KEPT + Duration::from_secs(5)).await;
+    assert!(pending.was_refused("a/0"));
+    pending.refused("c");
+    assert!(!pending.was_refused("a/0"));
+    assert!(!pending.was_refused("b"));
+    assert!(pending.was_refused("c"));
+    assert_eq!(pending.cooldowns_len(), 1);
+}

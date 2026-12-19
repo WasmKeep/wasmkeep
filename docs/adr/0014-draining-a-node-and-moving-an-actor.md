@@ -264,8 +264,10 @@ again on a later pass. The job, still queued, runs when its turn comes.
 
 - is honoured only on a verified signed call whose signature covers the
   marker, so it cannot be added or stripped in transit. The marker is
-  stripped from every client request and every guest's call, so neither
-  can arm another actor's alarm;
+  stripped from every guest's call, and any request that is not a
+  verified node call and carries it is refused with 503 (amended
+  2026-12-18, issue #484; before, a client's was stripped and served), so
+  neither can arm another actor's alarm;
 - answers 403 for another tenant (the body names it), and 404 for a
   class the node does not serve, like any call;
 - answers 409 while the node is draining itself;
