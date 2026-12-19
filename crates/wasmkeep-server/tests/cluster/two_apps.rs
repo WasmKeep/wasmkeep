@@ -995,9 +995,83 @@ async fn start_without_waiting(store: &Arc<dyn ObjectStore>, data: &Path, defs: 
     process_pooled_quiet(store, data, defs).await
 }
 
+/// A bucket whose writes outside `nodes/` take `delay` once `slow` is set:
+/// a runtime stopping then takes that long to end its actors (their last
+/// uploads), as on a loaded runner, and renews its node lease meanwhile.
+#[derive(Debug)]
+struct SlowStop {
+    inner: Arc<dyn ObjectStore>,
+    slow: AtomicBool,
+    delay: Duration,
+}
+
+impl std::fmt::Display for SlowStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "slow-stop")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for SlowStop {
+    async fn put_opts(
+        &self,
+        p: &object_store::path::Path,
+        b: object_store::PutPayload,
+        o: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        if self.slow.load(Ordering::SeqCst) && !p.as_ref().starts_with("nodes/") {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.inner.put_opts(p, b, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(p, o).await
+    }
+    async fn get_opts(
+        &self,
+        p: &object_store::path::Path,
+        o: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(p, o).await
+    }
+    fn delete_stream(
+        &self,
+        p: futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(p)
+    }
+    fn list(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(p)
+    }
+    async fn list_with_delimiter(
+        &self,
+        p: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(p).await
+    }
+    async fn copy_opts(
+        &self,
+        a: &object_store::path::Path,
+        b: &object_store::path::Path,
+        o: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(a, b, o).await
+    }
+}
+
 /// ADR 0038, tests: a process started again with one app removed from its
 /// node file: that app's actors fail over to its other node, the other
-/// app's resume on this one.
+/// app's resume on this one. The first process takes 1.5 s to stop
+/// ([`SlowStop`]).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_removed_from_the_file_fails_over_and_the_other_resumes() {
     if !over_tls() {
@@ -1005,7 +1079,17 @@ async fn an_app_removed_from_the_file_fails_over_and_the_other_resumes() {
     }
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let p1 = process(&store, d1.path(), &SHOP_BLOG).await;
+    let slow = Arc::new(SlowStop {
+        inner: Arc::clone(&store),
+        slow: AtomicBool::new(false),
+        delay: Duration::from_millis(1_500),
+    });
+    let p1 = process(
+        &(Arc::clone(&slow) as Arc<dyn ObjectStore>),
+        d1.path(),
+        &SHOP_BLOG,
+    )
+    .await;
     for host in ["shop.test", "blog.test"] {
         let r = to_reachable(p1.public, host, "POST", "/actor/counter/alice").await;
         assert_eq!((r.status, r.body.trim()), (200, "1"), "{host}");
@@ -1022,6 +1106,7 @@ async fn an_app_removed_from_the_file_fails_over_and_the_other_resumes() {
     // p1 stops (a clean stop releases its records), and starts again
     // without blog.
     let shop1 = p1.service("shop-1").unwrap();
+    slow.slow.store(true, Ordering::SeqCst);
     drop(p1);
     eventually("p1 stopped", async || shop1.not_ready().is_some()).await;
     drop(shop1);
