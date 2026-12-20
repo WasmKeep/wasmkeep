@@ -23,6 +23,8 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- Secrets commands and follower logs report bucket-error categories without
+  copying raw provider diagnostics, response bodies or request URLs.
 - **Idle refused-actor cooldowns are swept without another refusal**
   (#484). The expiry timer also removes entries whose last step ended
   more than a minute ago. Forgetting an entry can only delay expiry.
