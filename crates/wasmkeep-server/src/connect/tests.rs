@@ -3915,6 +3915,60 @@ async fn a_call_during_the_timers_rollback_times_out() {
     assert_eq!(tx.rollback().await.unwrap_err(), Failure::Timeout);
 }
 
+/// The timer can own the next lock turn before it resumes to send
+/// ROLLBACK. Calls in that handoff have already passed the deadline.
+#[tokio::test]
+async fn a_call_while_the_expired_timer_waits_for_the_statement_times_out() {
+    let s = server(Mode::StallAtRollback).await;
+    let c = tx_connectors(&s, 2, Some(200));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let mut statement = Box::pin(tx.run(far(), tx_insert(1), None));
+    assert!(futures_util::poll!(statement.as_mut()).is_pending());
+    assert!(matches!(
+        tx.rollback().await,
+        Err(Failure::NotAllowed(ref why)) if why.contains("in flight")
+    ));
+    eventually("insert sent", || statements(&s).len() == 2).await;
+    // Leave the answered statement unpolled while the timer queues for
+    // its lock. Completing it and making the next call do not yield.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    statement.await.unwrap();
+    assert_eq!(tx.rollback().await, Err(Failure::Timeout));
+    assert_eq!(tx.commit(far()).await, Err(Failure::Timeout));
+    assert_eq!(
+        tx.run(far(), tx_insert(2), None).await.unwrap_err(),
+        Failure::Timeout
+    );
+    eventually("the timer sent ROLLBACK", || {
+        statements(&s).contains(&"ROLLBACK".to_owned())
+    })
+    .await;
+    assert_eq!(tx.rollback().await, Err(Failure::Timeout));
+}
+
+/// A timer queued behind a COMMIT cannot replace its known outcome.
+#[tokio::test]
+async fn a_commit_answer_wins_over_the_timer_waiting_for_its_lock() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, Some(200));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let mut commit = Box::pin(tx.commit(far()));
+    assert!(futures_util::poll!(commit.as_mut()).is_pending());
+    eventually("COMMIT sent", || {
+        statements(&s).contains(&"COMMIT".to_owned())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    commit.await.unwrap();
+    let ended = Failure::NotAllowed("the transaction has ended: it was committed".into());
+    assert_eq!(tx.rollback().await, Err(ended.clone()));
+    assert_eq!(tx.commit(far()).await, Err(ended.clone()));
+    assert_eq!(tx.run(far(), tx_insert(1), None).await.unwrap_err(), ended);
+    assert!(!statements(&s).contains(&"ROLLBACK".to_owned()));
+}
+
 /// The reset after a `COMMIT` that answered is waited for no longer than
 /// the call has left: the guest is not held past its deadline for it.
 #[tokio::test]

@@ -182,7 +182,8 @@ The text under a version's heading is its GitHub release text
 ### Fixed
 
 - **Connect follow-ups.** A call on a PostgreSQL transaction while the
-  node's timer rolls it back now answers `timeout`, as one on an expired
+  node's timer rolls it back, including while the timer waits for the
+  preceding statement, now answers `timeout`, as one on an expired
   transaction does, not "a call on this transaction is already in
   flight". The reset after a `COMMIT` that answered is waited for no
   longer than the call has left (at most 1 s, as before). The docs say
