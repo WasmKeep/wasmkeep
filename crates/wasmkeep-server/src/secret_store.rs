@@ -29,7 +29,8 @@ pub const RETENTION: Duration = Duration::from_secs(3600);
 /// Attempts at a change before giving up on a busy app.
 const ATTEMPTS: usize = 16;
 
-/// Why reading or changing an app's secrets failed. Never holds a value.
+/// Why reading or changing an app's secrets failed. Bucket diagnostics
+/// constructed here retain error categories, never opaque provider text.
 #[derive(Debug, thiserror::Error)]
 pub enum SecretStoreError {
     /// The bucket refused or did not answer.
@@ -50,7 +51,26 @@ pub enum SecretStoreError {
 }
 
 fn bucket(e: object_store::Error) -> SecretStoreError {
-    SecretStoreError::Bucket(e.to_string())
+    SecretStoreError::Bucket(bucket_description(&e).into())
+}
+
+/// Provider errors can contain response bodies, URLs and credential-provider
+/// diagnostics. Keep the typed category without retaining their payloads,
+/// including in Debug output and the follower's direct Bucket logging.
+fn bucket_description(e: &object_store::Error) -> &'static str {
+    match e {
+        object_store::Error::NotFound { .. } => "object not found",
+        object_store::Error::InvalidPath { .. } => "invalid object path",
+        object_store::Error::NotSupported { .. } => "operation not supported",
+        object_store::Error::AlreadyExists { .. } => "object already exists",
+        object_store::Error::Precondition { .. } => "request precondition failed",
+        object_store::Error::NotModified { .. } => "object not modified",
+        object_store::Error::NotImplemented { .. } => "operation not implemented",
+        object_store::Error::PermissionDenied { .. } => "permission denied",
+        object_store::Error::Unauthenticated { .. } => "authentication failed",
+        object_store::Error::UnknownConfigurationKey { .. } => "invalid provider configuration",
+        _ => "provider request failed",
+    }
 }
 
 /// One sealed object, as listed.
@@ -286,7 +306,8 @@ impl SecretStore {
                 Ok(()) => Ok(Some(next)),
                 Err(e) => Err(SecretStoreError::Bucket(format!(
                     "seq {next} is current; only the write of the app's change marker failed \
-                     ({e}), so its nodes may take up to a minute to open it"
+                     ({}), so its nodes may take up to a minute to open it",
+                    bucket_description(&e)
                 ))),
             },
             // The new object stays as an orphan, skipped by the next `seq`
@@ -625,6 +646,92 @@ mod tests {
     use object_store::memory::InMemory;
 
     use super::*;
+
+    #[test]
+    fn bucket_diagnostics_keep_categories_without_provider_text() {
+        const MARKER: &str = "synthetic-provider-private-marker";
+        let source = || std::io::Error::other(MARKER).into();
+        let path = || format!("https://provider.invalid/object?token={MARKER}");
+        let cases = [
+            (
+                object_store::Error::Generic {
+                    store: MARKER,
+                    source: source(),
+                },
+                "provider request failed",
+            ),
+            (
+                object_store::Error::NotFound {
+                    path: path(),
+                    source: source(),
+                },
+                "object not found",
+            ),
+            (
+                object_store::Error::PermissionDenied {
+                    path: path(),
+                    source: source(),
+                },
+                "permission denied",
+            ),
+            (
+                object_store::Error::Unauthenticated {
+                    path: path(),
+                    source: source(),
+                },
+                "authentication failed",
+            ),
+            (
+                object_store::Error::AlreadyExists {
+                    path: path(),
+                    source: source(),
+                },
+                "object already exists",
+            ),
+            (
+                object_store::Error::Precondition {
+                    path: path(),
+                    source: source(),
+                },
+                "request precondition failed",
+            ),
+            (
+                object_store::Error::NotModified {
+                    path: path(),
+                    source: source(),
+                },
+                "object not modified",
+            ),
+            (
+                object_store::Error::NotSupported { source: source() },
+                "operation not supported",
+            ),
+            (
+                object_store::Error::NotImplemented {
+                    operation: MARKER.into(),
+                    implementer: MARKER.into(),
+                },
+                "operation not implemented",
+            ),
+            (
+                object_store::Error::UnknownConfigurationKey {
+                    store: MARKER,
+                    key: MARKER.into(),
+                },
+                "invalid provider configuration",
+            ),
+        ];
+        for (provider, category) in cases {
+            let error = bucket(provider);
+            let display = error.to_string();
+            assert!(!display.contains(MARKER), "provider text reached Display");
+            assert!(
+                !format!("{error:?}").contains(MARKER),
+                "provider text retained in Debug"
+            );
+            assert_eq!(display, format!("bucket: {category}"));
+        }
+    }
 
     fn app(store: &Arc<dyn ObjectStore>) -> SecretStore {
         SecretStore::new(Arc::clone(store), "prod", "acme", "shop")
