@@ -1,12 +1,17 @@
-# Upgrading to 0.17.0
+# Upgrading to 0.17
 
-This page is for an operator moving a cluster from 0.16.x. The previous
-page is [upgrading to 0.16.0](upgrading-to-0.16.md).
+This page covers upgrades from 0.16.x and patch upgrades within 0.17.
+The previous page is [upgrading to 0.16.0](upgrading-to-0.16.md).
 
 A rolling upgrade from 0.16.1 to 0.17.0 is supported. The mixed-version
 check passed. During the roll, an older remover treats a delete followed
 by a fence as `written` and clears its ended entry. The actor is kept.
 Run `wasmkeep cluster records backfill` again after upgrading the last node.
+
+A rolling upgrade from either 0.16.1 or 0.17.0 to **0.17.1** is supported;
+both mixed-version checks passed. A patch upgrade from 0.17.0 does not
+change the app's upgrade floor. The 0.16-to-0.17 finalization and backfill
+steps below still apply when upgrading directly from 0.16.1.
 
 ## What 0.17.0 changes for an operator
 
@@ -80,6 +85,12 @@ target serves an older copy. Keep the map on hold in either case.
 `repair` refuses to proceed. For a range that a repair set aside,
 `Admin::clear_aside` can reopen it or drop its rows if `check` confirms
 another shard serves the whole range. Supply the row count from `check`.
+
+The remaining restore-safety cases in
+[#835](https://github.com/WasmKeep/wasmkeep/issues/835) and
+[#836](https://github.com/WasmKeep/wasmkeep/issues/836) are still open in
+0.17.1. The patch does not make restoring an unheld map safe; keep the
+hold, check and repair procedure above.
 
 To let a Rust keeper split and merge shards by size, call
 `Admin::auto(policy)`. By default it splits a shard above 64 MiB. It
