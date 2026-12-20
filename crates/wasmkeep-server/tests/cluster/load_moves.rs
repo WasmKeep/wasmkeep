@@ -151,6 +151,88 @@ async fn each_held_once(store: &Arc<dyn ObjectStore>, via: &Node, names: &[Strin
     }
 }
 
+/// Whether a fully fresh view leaves no load move possible, with every
+/// actor eligible. Small capacities can stop above the mean when every
+/// target's share rounds down to zero (ADR 0057, As built).
+fn load_balanced(residents: &[usize; 3]) -> bool {
+    use wasmkeep_cluster::rebalance::by_load;
+
+    if residents.iter().any(|&n| n > ROOM) {
+        return false;
+    }
+    let loads = residents.map(|n| (n as u64, (ROOM - n) as u64));
+    let m = by_load::cluster_fill(loads[0], &loads[1..]);
+    loads.iter().enumerate().all(|(i, &(actors, _))| {
+        let s = actors * 1000 / ROOM as u64;
+        let mut peers = loads.iter().enumerate().filter(|(j, _)| *j != i);
+        !by_load::above(
+            s,
+            m,
+            peers.clone().map(|(_, (n, _))| n * 1000 / ROOM as u64),
+        ) || peers.all(|(_, &(n, room))| {
+            by_load::room_for_one(n, room, 0, m.min(s * 4 / 5), loads.len() as u64) != (true, true)
+        })
+    })
+}
+
+/// Observe a stopped distribution beyond both the take rest and the time
+/// above. A quiet start counter alone could hide a move still in flight,
+/// or a receiver waiting for its rest before giving an overshoot back.
+async fn settled_load_balance(nodes: &[&Node; 3], total: usize) -> [usize; 3] {
+    let began = std::time::Instant::now();
+    let quiet = settings().rest + settings().above_for + settings().start_every;
+    let mut stable = None;
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = starts(nodes);
+        let residents = nodes.map(|n| n.service.resident());
+        let ended: u64 = ["moved", "taken_elsewhere", "busy", "failed"]
+            .into_iter()
+            .map(outcome)
+            .sum();
+        if started == starts(nodes)
+            && started == ended
+            && residents.iter().sum::<usize>() == total
+            && load_balanced(&residents)
+        {
+            match stable {
+                Some((previous, previous_starts, since))
+                    if previous == residents && previous_starts == started =>
+                {
+                    if std::time::Instant::now().duration_since(since) >= quiet {
+                        return residents;
+                    }
+                }
+                _ => stable = Some((residents, started, std::time::Instant::now())),
+            }
+        } else {
+            stable = None;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(30),
+            "load moves did not settle: {started} started, {ended} ended, residents {residents:?}"
+        );
+    }
+}
+
+#[test]
+fn small_capacity_balance_allows_zero_shares() {
+    // Nine actors in three nodes of twelve slots. A receiver can overshoot
+    // to five while heartbeat loads lag. Each lighter peer then has a gap
+    // of one to t=3: its share split between two senders rounds to zero.
+    assert_eq!(
+        wasmkeep_cluster::rebalance::by_load::room_for_one(2, 10, 0, 250, 3),
+        (true, false)
+    );
+    for residents in [[2, 5, 2], [5, 2, 2], [2, 2, 5], [4, 3, 2], [3, 3, 3]] {
+        assert!(load_balanced(&residents), "{residents:?}");
+    }
+    // A gap of two leaves a positive share, so these must still move.
+    for residents in [[9, 0, 0], [6, 2, 1], [1, 6, 2]] {
+        assert!(!load_balanced(&residents), "{residents:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hot_node_gives_actors_away_until_even_and_then_stops() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -166,31 +248,21 @@ async fn a_hot_node_gives_actors_away_until_even_and_then_stops() {
     let b = load_node("b", dirs[1].path(), &store, true).await;
     let c = load_node("c", dirs[2].path(), &store, true).await;
     settle().await;
-    // 9 of 36: the app's fill is 250, three each. a gives six away.
+    // 9 of 36: the app's fill is 250. Check progress first; heartbeat lag
+    // and rounded shares need not leave exactly three actors on each node.
     eventually("a gives actors away", async || {
-        a.service.resident() <= 4 && b.service.resident() >= 2 && c.service.resident() >= 2
+        a.service.resident() < all.len() && b.service.resident() > 0 && c.service.resident() > 0
     })
     .await;
-    until_quiet(
-        &[&a, &b, &c],
-        Duration::from_secs(3),
-        Duration::from_secs(30),
-    )
-    .await;
-    assert_eq!(
-        b.service.load_moves_started_for_tests() + c.service.load_moves_started_for_tests(),
-        0,
-        "a lighter node moved an actor"
-    );
-    let residents = [&a, &b, &c].map(|n| n.service.resident());
+    // A receiver may itself become above after an overshoot. It may give
+    // actors back after their rest, but must then stop: unchanged counts
+    // and no new starts throughout the observation rule out ping-pong.
+    let residents = settled_load_balance(&[&a, &b, &c], all.len()).await;
     assert_eq!(residents.iter().sum::<usize>(), 9, "{residents:?}");
-    assert!(
-        residents.iter().all(|r| (2..=4).contains(r)),
-        "{residents:?}"
-    );
-    // At the fill, a no longer counts itself above. At four of twelve with
-    // a lighter node at two it still does, with a share of 0 left for the
-    // lighter nodes (t floored: ADR 0057, As built), and starts nothing.
+    assert!(load_balanced(&residents), "{residents:?}");
+    // At or below the mean, a no longer counts itself above. At four or
+    // five of twelve it can still be above, but every target's share is
+    // zero (t floored: ADR 0057, As built), so it starts nothing.
     if residents[0] <= 3 {
         assert!(a.service.load_moves_above_for_tests().is_none());
     }
