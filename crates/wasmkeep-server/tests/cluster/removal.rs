@@ -209,6 +209,88 @@ async fn a_delete_fenced_without_an_outcome_is_removed() {
     replay_delete(false, false).await;
 }
 
+/// Dropping a test node signals shutdown; an accepted delete can still
+/// observe the removed outcome and write it back under its existing hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopping_carrier_can_recreate_a_removed_delete_outcome() {
+    for wait_for_stop in [false, true] {
+        let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let flaky = Arc::new(Flaky::new(
+            Arc::clone(&shared),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let retain = |config: &mut ActorConfig| {
+            config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(86400);
+        };
+        let a = removing("a", da.path(), &store, retain).await;
+        settle().await;
+        let r = send(
+            a.addr,
+            "POST",
+            "/actor/v/maker/call?to=t/left&path=%2Fdurable",
+            "",
+        )
+        .await;
+        assert_eq!((r.status, r.body.trim()), (200, "200:1"));
+        flaky.fail_request_deletes.store(true, Ordering::SeqCst);
+        let key = request_delete_of(&shared, "t", "left").await;
+        let done = object_store::path::Path::from(format!("{key}.done"));
+        within("first outcome", Duration::from_secs(20), async || {
+            shared.head(&done).await.is_ok()
+        })
+        .await;
+        wait_delete_recorded(&shared, "left").await;
+        let reset = history_of(&shared, "left").await;
+        let (entered, held) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        *flaky.hold_next_list_of.lock().unwrap() = Some(HeldListing {
+            prefix: key.as_ref().rsplit_once('/').unwrap().0.to_owned(),
+            entered,
+            release: wait,
+        });
+        tokio::time::timeout(Duration::from_secs(20), held)
+            .await
+            .expect("the carrier did not recheck the delete outcome")
+            .unwrap();
+        drop(a);
+        assert_eq!(stopping_on(da.path()), 1);
+        if !wait_for_stop {
+            shared.delete(&done).await.unwrap();
+        }
+        release.send(()).unwrap();
+        if wait_for_stop {
+            after_stopped(da.path()).await;
+            shared.delete(&done).await.unwrap();
+        } else {
+            within(
+                "outcome recreated by A",
+                Duration::from_secs(20),
+                async || shared.head(&done).await.is_ok(),
+            )
+            .await;
+            assert_eq!(history_of(&shared, "left").await, reset);
+            after_stopped(da.path()).await;
+        }
+        // Only A saw the injected failed request deletes and held listing.
+        let b = removing("b", db.path(), &shared, retain).await;
+        within("request ended by B", Duration::from_secs(20), async || {
+            shared.head(&key).await.is_err()
+        })
+        .await;
+        assert!(shared.head(&done).await.is_ok());
+        let history = history_of(&shared, "left").await;
+        if wait_for_stop {
+            assert!(history.1.len() > 1, "missing successor fence: {history:?}");
+        } else {
+            assert_eq!(history, reset, "an already ended delete needs no fence");
+        }
+        drop(b);
+        after_stopped(db.path()).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rewriting_a_fenced_delete_clears_its_entry_on_release() {
     replay_delete(false, true).await;
@@ -255,6 +337,9 @@ async fn replay_delete(outcome: bool, rewrite: bool) {
     // finds it carried out.
     tokio::time::sleep(Duration::from_secs(1)).await;
     drop(a);
+    // Dropping signals shutdown: an accepted delete can still recreate
+    // its outcome under this hold until the node has finished stopping.
+    after_stopped(da.path()).await;
     if !outcome {
         shared.delete(&done).await.unwrap();
     }

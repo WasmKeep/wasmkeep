@@ -372,6 +372,81 @@ async fn the_bucket_knows_which_actors_have_alarms() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_retry_is_listed_before_its_original_alarm_entry_is_retired() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&shared),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let data = tempfile::tempdir().unwrap();
+    let a = node_configured(
+        "a",
+        data.path(),
+        &store,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config| {
+            config.alarm_retry_initial = Duration::from_secs(60);
+            config.alarm_retry_max = Duration::from_secs(60);
+        },
+    )
+    .await;
+    settle().await;
+    assert_eq!(
+        send(a.addr, "POST", "/actor/t/x/fail-next?n=1", "")
+            .await
+            .status,
+        200
+    );
+    let (entered, held) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    *flaky.hold_next_alarm_delete.lock().unwrap() = Some(HeldAlarmDelete {
+        entered,
+        release: wait,
+    });
+    let original_due = epoch_ms() + 200;
+    assert_eq!(
+        send(
+            a.addr,
+            "POST",
+            &format!("/actor/t/x/alarm?at={original_due}"),
+            "",
+        )
+        .await
+        .status,
+        200
+    );
+    let original = tokio::time::timeout(Duration::from_secs(20), held)
+        .await
+        .expect("the retry never retired its original entry")
+        .unwrap();
+    let during = alarm_index(&shared, |_| true).await;
+    release.send(()).unwrap();
+    assert_eq!(during.len(), 2, "the old entry has not retired: {during:?}");
+    assert!(during.iter().any(|key| key == original.as_ref()));
+    assert_eq!(entry_due(original.as_ref()), original_due);
+    let retry = alarm_index(&shared, |keys| {
+        keys.len() == 1 && entry_due(&keys[0]) > original_due
+    })
+    .await;
+    assert_eq!(retry.len(), 1, "only the retry remains: {retry:?}");
+    assert!(entry_due(&retry[0]) > original_due);
+    assert_eq!(
+        send(a.addr, "GET", "/actor/t/x/attempts", "")
+            .await
+            .body
+            .trim(),
+        "1"
+    );
+    drop(a);
+    after_stopped(data.path()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_failing_alarm_is_retried_by_its_owner_not_taken_over() {
     // a's handler fails twice; a retries with backoff (1 s, then 2 s) and
     // hibernates in between, releasing the lease. Its retries are listed in
@@ -401,16 +476,29 @@ async fn a_failing_alarm_is_retried_by_its_owner_not_taken_over() {
     settle().await;
 
     send(a.addr, "POST", "/actor/t/x/fail-next?n=2", "").await;
-    send(a.addr, "POST", "/actor/t/x/alarm?in=200", "").await;
+    let started = tokio::time::Instant::now();
+    let original_due = epoch_ms() + 200;
+    send(
+        a.addr,
+        "POST",
+        &format!("/actor/t/x/alarm?at={original_due}"),
+        "",
+    )
+    .await;
     // After the first failure the index lists the retry only: the entry
-    // for the original time was replaced, not left behind.
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let listed = alarm_index(&store, |_| true).await;
+    // for the original time was replaced, not left behind. Publication
+    // precedes retirement, so wait out their valid two-entry interval.
+    let listed = alarm_index(&store, |keys| {
+        keys.len() == 1 && entry_due(&keys[0]) > original_due
+    })
+    .await;
     assert_eq!(listed.len(), 1, "one entry, the retry: {listed:?}");
+    assert!(entry_due(&listed[0]) > original_due, "{listed:?}");
     // Attempts at ~0.2 s and ~1.2 s fail; the next is due at ~3.2 s. At
     // 2.4 s the original time is 2.2 s overdue (past ttl + grace), so a
     // sweep keyed on it would already have run a third attempt.
-    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    // Waiting for the index must not move this checkpoint past a retry.
+    tokio::time::sleep_until(started + Duration::from_millis(2_400)).await;
     let r = send(a.addr, "GET", "/actor/t/x/attempts", "").await;
     assert_eq!(r.body.trim(), "2", "the backoff held");
     tokio::time::sleep(Duration::from_millis(3_600)).await;

@@ -1692,6 +1692,42 @@ fn an_actor_spawned_while_the_runtime_shuts_down_does_not_deadlock() {
     assert_eq!(resident, 0, "the dropped actor stayed registered");
 }
 
+async fn wait_until_idle(mailboxes: &Mailboxes<Counter>, address: &ActorAddress) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mailboxes.busy(address) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the mailbox stayed busy after its jobs finished");
+}
+
+/// The job sends its reply before the mailbox finishes its observer and
+/// publishes idle. Hold that interval open without a scheduling sleep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_reply_precedes_the_mailbox_becoming_idle() {
+    let f = fixture(MailboxConfig::default());
+    let a = addr("finishing");
+    let (entered, finished) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(Some((entered, wait)));
+    f.mailboxes.observe_jobs(move |_, _, timing| {
+        if matches!(timing, wasmkeep_runtime::JobTiming::Finished { .. })
+            && let Some((entered, wait)) = gate.lock().unwrap().take()
+        {
+            let _ = entered.send(());
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    });
+    assert_eq!(f.mailboxes.submit(&a, increment).await.unwrap(), 1);
+    finished.await.unwrap();
+    let busy_after_reply = f.mailboxes.busy(&a);
+    release.send(()).unwrap();
+    assert!(busy_after_reply, "the Finished observer still runs");
+    wait_until_idle(&f.mailboxes, &a).await;
+    assert!(!f.mailboxes.busy(&a));
+}
+
 /// ADR 0057: what a pass of moves by load reads of an actor. Busy while a
 /// job runs and while one waits behind it, idle between; resident for as
 /// long as its mailbox has been registered, and nothing once it hibernated.
@@ -1702,6 +1738,7 @@ async fn busy_while_a_job_runs_or_waits_and_resident_since_its_wake_up() {
     assert!(!f.mailboxes.busy(&a));
     assert_eq!(f.mailboxes.resident_for(&a), None);
     f.mailboxes.submit(&a, increment).await.unwrap();
+    wait_until_idle(&f.mailboxes, &a).await;
     assert!(!f.mailboxes.busy(&a), "idle between events");
     let first = f.mailboxes.resident_for(&a).unwrap();
     let (go, wait) = oneshot::channel::<()>();
@@ -1721,6 +1758,7 @@ async fn busy_while_a_job_runs_or_waits_and_resident_since_its_wake_up() {
     go.send(()).unwrap();
     running.await.unwrap().unwrap();
     queued.await.unwrap().unwrap();
+    wait_until_idle(&f.mailboxes, &a).await;
     assert!(!f.mailboxes.busy(&a));
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(f.mailboxes.resident_for(&a).unwrap() >= first + Duration::from_millis(30));
