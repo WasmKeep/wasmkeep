@@ -594,6 +594,15 @@ impl ServiceInner {
                     }
                     _ = &mut writer => {
                         writer_ended = true;
+                        // A server close can finish its writer before this
+                        // select observes the closing notification. The
+                        // registry publishes that close before waking the
+                        // writer: keep the slot until the client replies or
+                        // the close wait expires, just as the notified arm.
+                        if !self.sockets.is_open(&address, id) {
+                            closed_by_us = Some(tokio::time::Instant::now() + self.close_wait);
+                            continue;
+                        }
                         break;
                     }
                     next = tokio::time::timeout(wait, stream.next()) => next,
@@ -901,6 +910,64 @@ mod tests {
     use super::super::admission_tests::guests;
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+
+    #[tokio::test]
+    async fn a_writer_finishing_the_server_close_still_waits_for_the_client() {
+        let wasm = guests::build_guest("tests/guests/test-actor", "test_actor");
+        let runtime = crate::test_runtime();
+        let component = guests::compile(&runtime, &wasm);
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ActorConfig::new(dir.path());
+        config.websocket_close_wait = Duration::from_secs(60);
+        let service =
+            ActorService::new(runtime, config, vec![("t".into(), component, wasm)]).unwrap();
+        let address = ActorAddress::new("default", "t", "closing").unwrap();
+        let permit = Arc::new(service.inner.sockets.reserve().unwrap());
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let handshake = tokio::spawn(tokio_tungstenite::accept_async(server_io));
+        let (mut client, _) = tokio_tungstenite::client_async("ws://t/", client_io)
+            .await
+            .unwrap();
+        let ws = handshake.await.unwrap().unwrap();
+        let mut accepted = service
+            .inner
+            .accept_socket(address.clone(), "/echo".into(), Opener::Outside, None, None)
+            .await
+            .unwrap();
+        assert!(accepted.refusal.is_none());
+        let id = accepted.id;
+        // Make the writer win before the reader observes its closing wake,
+        // as when that wake arrives after select polled it as Pending.
+        // The registry's close state and the real writer are unchanged.
+        accepted.closing = Arc::new(tokio::sync::Notify::new());
+        let inner = Arc::clone(&service.inner);
+        let mut server = tokio::spawn(async move {
+            inner.run_socket(accepted, ws, permit).await;
+        });
+        service
+            .inner
+            .sockets
+            .close(&address, id, 1012, "moving".into());
+        let frame = client.next().await.unwrap().unwrap();
+        assert!(matches!(frame, WsMessage::Close(Some(frame)) if u16::from(frame.code) == 1012));
+        // Withhold the client's queued close reply. Virtual time lets the
+        // writer finish without relying on thread timing or a real sleep.
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut server)
+                .await
+                .is_err(),
+            "the writer's completion ended the socket before the client's close reply"
+        );
+        assert_eq!(service.inner.sockets.reserved_by(&address), 1);
+        client.flush().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(service.inner.sockets.reserved_by(&address), 0);
+        assert_eq!(service.inner.sockets.budget.in_use(), 0);
+    }
 
     #[tokio::test]
     async fn websocket_actor_close_reaches_nonreading_client_with_full_queue() {
