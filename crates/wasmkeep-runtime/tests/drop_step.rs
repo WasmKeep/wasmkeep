@@ -211,7 +211,7 @@ async fn an_eviction_abandoned_for_a_job_still_happens_after_it() {
 /// so events meet steps as they start and end. With several worker
 /// threads most slow steps lose to the next event (nine in ten here), and
 /// a run could see none finish; every 500 events the submitter also waits
-/// for a step to finish, so steps that end and states rebuilt after them
+/// for hibernation to finish, so steps that end and states rebuilt after them
 /// are part of every run.
 async fn race(mode: Mode) {
     let f = fixture(idle(Duration::from_millis(1)), mode);
@@ -221,16 +221,7 @@ async fn race(mode: Mode) {
         f.mailboxes.submit(&a, increment).await.unwrap();
         served += 1;
         if i % 500 == 499 {
-            let before = f.finished.load(Ordering::SeqCst);
-            let mut waited = Duration::ZERO;
-            while f.finished.load(Ordering::SeqCst) == before {
-                assert!(
-                    waited < Duration::from_secs(10),
-                    "no step finished when idle"
-                );
-                tokio::time::sleep(Duration::from_millis(2)).await;
-                waited += Duration::from_millis(2);
-            }
+            pause_after_jobs(&f).await;
         } else if i % 5 == 0 {
             tokio::time::sleep(Duration::from_micros(700 + (i % 7) * 100)).await;
         }
@@ -247,6 +238,44 @@ async fn race(mode: Mode) {
     let live = f.live.load(Ordering::SeqCst);
     assert!(live <= 1);
     assert!(f.finished.load(Ordering::SeqCst) >= created - live);
+}
+
+async fn pause_after_jobs(f: &Fixture) {
+    // The last event's answer can be read after its state already went.
+    // Wait for departure, not an increase in a counter sampled too late.
+    // `drained` includes the actor task and state, not just its queue.
+    assert!(
+        f.mailboxes.drained(Duration::from_secs(10)).await,
+        "the actor never hibernated while idle"
+    );
+    assert_eq!(f.live.load(Ordering::SeqCst), 0);
+    assert_eq!(f.mailboxes.steps_running(), 0);
+    assert!(f.finished.load(Ordering::SeqCst) >= f.created.load(Ordering::SeqCst));
+}
+
+/// The submitting task can resume after the mailbox already hibernated.
+/// Its pause must accept that completed step instead of waiting for a new
+/// one that has no resident state to run on.
+#[tokio::test(start_paused = true)]
+async fn a_race_pause_accepts_a_step_that_already_finished() {
+    for mode in [Mode::Instant, Mode::Yielding] {
+        let f = fixture(idle(Duration::from_millis(1)), mode);
+        let a = addr("a");
+        // Submission queues the event immediately. Leave its answer unread
+        // until its state and actor task have both gone.
+        let answer = f.mailboxes.submit(&a, increment);
+        assert!(f.mailboxes.drained(Duration::from_secs(1)).await);
+        assert_eq!(answer.await.unwrap(), 1);
+        assert_eq!(f.finished.load(Ordering::SeqCst), 1);
+        assert_eq!(f.live.load(Ordering::SeqCst), 0);
+        pause_after_jobs(&f).await;
+        assert_eq!(f.finished.load(Ordering::SeqCst), 1);
+        // The next batch still rebuilds, with just one state at a time.
+        assert_eq!(f.mailboxes.submit(&a, increment).await.unwrap(), 1);
+        assert_eq!(f.created.load(Ordering::SeqCst), 2);
+        assert_eq!(f.most.load(Ordering::SeqCst), 1);
+        pause_after_jobs(&f).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
