@@ -607,6 +607,27 @@ const char *wk_shard_step_format(const wk_shard_step *s, char *out, size_t size)
 bool wk_shard_repair_plan(const wk_shard_names *n, const wk_shard_report *r, wk_shard_step **steps,
                           size_t *count, wk_shard_error *err);
 
+/* What the repair's loop reaches (wk_shard_admin_repair's, through the
+ * admin): check, a step's call, a wait (false once the repair's time is
+ * out), and the plan (NULL: wk_shard_repair_plan). For tests. */
+typedef struct wk_shard_repair_io {
+  /* A report the loop owns (it calls wk_shard_report_free on each one it
+   * does not return). */
+  bool (*report)(void *ctx, wk_shard_report *out, wk_shard_error *err);
+  bool (*apply)(void *ctx, const wk_shard_step *s, wk_shard_error *err);
+  bool (*wait)(void *ctx);
+  bool (*plan)(void *ctx, const wk_shard_names *n, const wk_shard_report *r, wk_shard_step **steps, size_t *count,
+               wk_shard_error *err);
+  void *ctx;
+} wk_shard_repair_io;
+/* The repair's loop (ADR 0049, section 9): check, the plan, its steps (one
+ * move at a time, waited for), then check again, until the report is clean
+ * with nothing to end (#835) or a plan repeats; *out is the last report
+ * (free it). On a clean report a refused plan (a shard not held) returns
+ * it; any other error is raised (#850). On false *out is empty. */
+bool wk_shard_repair_run(const wk_shard_names *n, const wk_shard_repair_io *io, wk_shard_report *out,
+                         wk_shard_error *err);
+
 /* A shard's size, as status reports it (has_size false: the shard did not
  * answer, or its store does not count). */
 typedef struct wk_shard_size {

@@ -1235,44 +1235,22 @@ class Admin:
         again)."""
         self.names.validate()
         deadline = self.io.now_ms() + _SETUP_FOR_MS
-        last = None
-        while True:
-            report = self.check(highest)
-            if any(v and v.change and v.change.source and v.change.kind == "move" for v in report.shards):
-                if self.io.now_ms() >= deadline:
-                    raise ShardError("not-built", "repair is moving a range; run repair again")
-                self.io.sleep_ms(50)
-                continue
-            # A clean report may still hold a change the hold must end
-            # (#835: a source put back inside its copy, the keeper still
-            # granting, its target holding a copy the guard would empty once
-            # the hold is lifted). Its plan runs when it has a step past the
-            # counters.
-            if report.clean:
-                try:
-                    steps = repair_plan(self.names, report)
-                except ShardError:
-                    return report
-                if all(s.kind == "raise" for s in steps):
-                    return report
+
+        def wait() -> bool:
+            if self.io.now_ms() >= deadline:
+                return False
+            self.io.sleep_ms(50)
+            return True
+
+        def apply(step: "Step") -> None:
+            if step.kind == "raise":
+                self._call(self.names.keeper(), "raise", Writer().u64(step.op).u64(step.shard).finish())
+            elif step.kind == "abandon":
+                self._call(self.names.keeper(), "abandon", Writer().u64(step.op).finish())
             else:
-                steps = repair_plan(self.names, report)
-            key = ";".join(str(s) for s in steps)
-            if key == last:
-                return report
-            busy = report.keeper is not None and report.keeper.current is not None and not any(s.kind == "abandon" for s in steps)
-            for step in steps:
-                if step.kind == "move" and busy:
-                    continue
-                if step.kind == "raise":
-                    self._call(self.names.keeper(), "raise", Writer().u64(step.op).u64(step.shard).finish())
-                elif step.kind == "abandon":
-                    self._call(self.names.keeper(), "abandon", Writer().u64(step.op).finish())
-                else:
-                    self._call(self.names.shard(step.shard), "repair", encode_step(step))
-                if step.kind == "move":
-                    break
-            last = key
+                self._call(self.names.shard(step.shard), "repair", encode_step(step))
+
+        return _repair_run(self.names, lambda: self.check(highest), apply, wait)
 
     def move_boundary(self, lo: int, at: int) -> None:
         """Moves the boundary at the end of the entry at `lo` to `at`: a split
@@ -1623,6 +1601,56 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
                 elif not tv.change and not v.change:
                     steps.append(Step("move", shard=n, lo=x[0], hi=x[1]))
     return steps
+
+
+def _repair_run(
+    names: Names,
+    check: Callable[[], Report],
+    apply: Callable[[Step], None],
+    wait: Callable[[], bool],
+    plan: Optional[Callable[[Names, Report], List[Step]]] = None,
+) -> Report:
+    """The repair's loop (ADR 0049, section 9): `check`, the plan, its steps
+    (one move at a time, waited for), then `check` again, until the report
+    is clean with nothing to end (#835) or a plan repeats. `wait` waits a
+    little, False once the repair's time is out; `plan` is `repair_plan`
+    unless a test replaces it."""
+    plan = plan or repair_plan
+    last = None
+    while True:
+        report = check()
+        if any(v and v.change and v.change.source and v.change.kind == "move" for v in report.shards):
+            if not wait():
+                raise ShardError("not-built", "repair is moving a range; run repair again")
+            continue
+        # A clean report may still hold a change the hold must end (#835: a
+        # source put back inside its copy, the keeper still granting, its
+        # target holding a copy the guard would empty once the hold is
+        # lifted). Its plan runs when it has a step past the counters. A
+        # refused plan (a shard not held) leaves it as it is; any other
+        # error is raised (#850).
+        if report.clean:
+            try:
+                steps = plan(names, report)
+            except ShardError as e:
+                if e.kind != "refused":
+                    raise
+                return report
+            if all(s.kind == "raise" for s in steps):
+                return report
+        else:
+            steps = plan(names, report)
+        key = ";".join(str(s) for s in steps)
+        if key == last:
+            return report
+        busy = report.keeper is not None and report.keeper.current is not None and not any(s.kind == "abandon" for s in steps)
+        for step in steps:
+            if step.kind == "move" and busy:
+                continue
+            apply(step)
+            if step.kind == "move":
+                break
+        last = key
 
 
 def encode_step(s: Step) -> Optional[bytes]:

@@ -7,6 +7,24 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.17.1 (unreleased)
+
+### Fixed
+
+- **`repair` on a clean report raises a plan error other than a refusal**
+  (#850). The loop that plans on a clean report (#835) returned the
+  report on any error of the plan, in all five SDKs; it now does so only
+  when the plan is refused (a shard not held), and raises any other
+  error instead of reading a map as clean. `Admin::clear_aside` now
+  raises any range it reopens to the map version its shard knows
+  (`max(version, 1, meta)`), not only a copy that was never opened: a
+  reopened copy no longer reads as never opened (version 0). The C SDK
+  adds `wk_shard_repair_run`, the loop over a `wk_shard_repair_io`, for
+  tests; Go, Python and C test the loop over a fake io. ADR 0049 and the
+  runbook name the two other actions `repair` takes on a clean report,
+  and the ADR a cause of a target round ahead of its source with no
+  restore.
+
 ## 0.17.0 (unreleased)
 
 ### Added
@@ -215,8 +233,8 @@ The text under a version's heading is its GitHub release text
   ends with the range served by none: neither copy is complete, and
   `docs/deploy/backup-and-restore.md` says what to do. This covers the
   cancel only: a change `repair` takes on from its commit, and the
-  protocol's own guard after the hold is lifted, can still empty a target
-  copy that is ahead of its source (#835).
+  protocol's own guard after the hold is lifted, could still empty a
+  target copy that is ahead of its source (#835, below).
 - **C and Zig scaling-pattern callers: bounds, ownership and limits.**
   `wk_shard_line_format` (Zig `Report.line`) no longer reads or writes past
   a zero-length or small buffer; a mapped listing keeps at most `limit` keys
@@ -270,9 +288,6 @@ The text under a version's heading is its GitHub release text
 - An alarm that loses its batched hold while checking for state now
   retries later instead of reopening the database and running the guest
   without ownership.
-
-  protocol's own guard after the hold is lifted, could still empty a
-  target copy that is ahead of its source: the next entry (#835).
 - **`repair` no longer lets a target's copy ahead of its source be
   emptied** (#835, ADR 0049, second amendment of 2026-12-19). A source
   put back past a reopening, behind a target that took the new round's

@@ -92,6 +92,11 @@
 # sealed, its target activated, the map put back before the commit: on
 # from its commit too; the target is then moved back by the protocol
 1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:sealed:8000000000000000-max:1;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-max:0|4:0/3|raise op=4 shard=2;adopt 0 4 committed 1
+# (#850) two of a clean report's plans past the counters, which the loop
+# applies: an ask with no grant is forgotten; sealed, its target opened,
+# the map naming it, the keeper granting, on from its commit
+1|0-8000000000000000:serving/src:-:asked:0-8000000000000000:-;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:1|-/1|raise op=1 shard=2;adopt 0 0 forget
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:sealed:8000000000000000-max:1;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|4:0/3|raise op=4 shard=2;adopt 0 4 committed 1
 # copying (before its fence), its target activated: forgotten; the map
 # naming the target, its copy is set aside in the same step
 1|0-8000000000000000:serving,8000000000000000-max:serving/src:4:copying:8000000000000000-max:1;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-8000000000000000:0,8000000000000000-max:1|4:0/3|raise op=4 shard=2;adopt 0 4 forget-aside

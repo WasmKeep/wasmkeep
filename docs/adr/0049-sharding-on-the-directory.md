@@ -1931,7 +1931,20 @@ clean report too.
   open; the target refuses a copy not sealed in its round, and the
   protocol's guard (#686 item 1) empties a target found ahead of its
   source. A target at the source's round, or an earlier one, is not
-  ahead: the arm is unchanged there.
+  ahead: the arm is unchanged there. A target can also be a round
+  ahead with no restore (#850): `reset_target` sends `reset` with the
+  new round, the target empties its range and keeps that round, and the
+  source saves the round only after the target's answer. A source that
+  crashes between the target's answer and its own save comes back at
+  the old round, behind its target. The arm then cancels the change and
+  sets aside a copy that holds nothing (the target takes the new round
+  in the transaction that deletes the old copy's last rows, and refuses
+  the old round's pages from then on): no row is lost (the source keeps
+  every row of the range, and serves it again once cancelled), and the
+  change can be asked again; the operator drops the empty copy with
+  `clear_aside`. Telling this
+  case apart needs the count of the target's rows in its view, which
+  the plan does not read.
 - **After the hold is lifted.** A source put back inside its copy while
   the keeper still grants the change reads, in `check`, as a change in
   progress, which does not block. The repair left it alone; once the
@@ -1954,7 +1967,16 @@ clean report too.
   cancelled by `repair` once its target holds a copy, the copy set
   aside and the operator's: a copy and a `clear_aside`, never a row.
   The repair is for a map after a restore; the hold already stops a
-  change from moving on.
+  change from moving on. Two other plans of a clean report have a step
+  past the counters, and the loop now applies them too (#850): a source
+  `asked` (no op yet) that the keeper does not grant is forgotten
+  (`adopt S 0 forget`), as a refusal would; and a source `sealed` whose
+  target opened the op, the map naming that target, is taken on from
+  its commit under the hold (`adopt S N committed V`), as the protocol
+  would once the hold is lifted. Neither moves a row. A plan refused on
+  a clean report (a shard not held, which does not block) leaves the
+  report as it is; any other error of the plan is raised, never read
+  as a clean map (#850).
 - **`clear_aside` refuses a copy never opened.** A target's copy set
   aside with its change has version 0: it never served, and lacks what
   was never sent to it. `Admin::clear_aside` no longer reopens such a
@@ -1962,7 +1984,10 @@ clean report too.
   names that shard. When the copy is the only one left, reopening is
   still allowed. Before, it reopened the copy whenever the map named its
   shard and no shard served the range, and once `check` read clean the
-  source's fuller copy could be dropped.
+  source's fuller copy could be dropped. A reopen raises any range it
+  reopens, not only a copy never opened, to the version of the map its
+  shard knows, and at least 1 (`max(version, 1, meta)`, #850): once it
+  serves, a copy never opened no longer reads as never opened.
 - **The model.** Both sweeps of restores run a third kind of history: a
   split with one reopening (its first last page lost, the clock past the
   close budget, then writes to keys of the upper half that only the new
