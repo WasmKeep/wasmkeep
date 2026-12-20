@@ -127,25 +127,18 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn('madsim', calls)
 
-    def test_a_wit_copy_that_differs_fails(self):
-        self.write('crates/wasmkeep-wit/wit/actor.wit', 'world actor {}\n')
-        self.write('sdks/typescript/wit/actor.wit', 'world actor {}\n')
-        result, _ = self.run_check()
+    def test_wit_copies_are_checked_even_when_the_directories_are_missing(self):
+        # The strict checker's real files and drift cases are covered by
+        # test_sync_wit.py; the runner must invoke it without directory guards.
+        result, calls = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.write('sdks/typescript/wit/actor.wit', 'world other {}\n')
-        result, _ = self.run_check()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('npm run sync', result.stderr)
+        self.assertIn('python3 -I scripts/sync-wit.py --check', calls)
 
-    def test_a_rust_sdk_wit_copy_that_differs_fails(self):
-        self.write('crates/wasmkeep-wit/wit/deps/io.wit', 'package wasi:io;\n')
-        self.write('crates/wasmkeep-sdk/wit/deps/io.wit', 'package wasi:io;\n')
-        result, _ = self.run_check()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.write('crates/wasmkeep-sdk/wit/deps/io.wit', 'package wasi:other;\n')
-        result, _ = self.run_check()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('crates/wasmkeep-sdk/wit differs', result.stderr)
+    def test_a_wit_check_failure_stops_before_builds(self):
+        self.write('crates/wasmkeep-server/src/error.rs', '')
+        result, calls = self.run_check(fail='python3 -I scripts/sync-wit.py --check')
+        self.assertEqual(result.returncode, 9, result.stderr)
+        self.assertNotIn('cargo ', calls)
 
     def test_a_version_without_a_changelog_section_fails(self):
         self.write('Cargo.toml', '[workspace.package]\nversion = "1.3.0"\nrust-version = "1.97"\n')
@@ -569,20 +562,8 @@ exit 0
         self.assertNotIn('c-sdk-tests', calls)
         self.assertNotIn('go test ./...', calls)
 
-    def test_go_wit_copy_must_match_the_host(self):
-        self.write('crates/wasmkeep-wit/wit/actor.wit', 'world actor {}\n')
-        self.write('sdks/go/wit/actor.wit', 'world actor {}\n')
-        # The world the Go SDK adds for TinyGo is not part of the copy.
-        self.write('sdks/go/wit/tinygo.wit', 'world actor-tinygo {}\n')
-        result, _ = self.run_check()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.write('sdks/go/wit/actor.wit', 'world other {}\n')
-        result, _ = self.run_check()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn('sdks/go/wit differs', result.stderr)
-
     def test_failure_propagates(self):
-        for failure in ('check-benchmark-paths.py', 'check-docs.py', 'test_check_runner.py',
+        for failure in ('check-benchmark-paths.py', 'check-docs.py', 'sync-wit.py --check', 'test_check_runner.py',
                         'cargo clippy', 'cargo clippy -p wasmkeep-sim', 'cargo nextest run',
                         'cargo test -p wasmkeep-sim',
                         'cargo +1.97 check', 'cargo deny check', 'go test', 'npm test'):

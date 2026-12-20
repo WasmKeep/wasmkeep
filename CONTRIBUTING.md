@@ -92,6 +92,22 @@ retain the broad recommendation; Git lookup errors exit nonzero. Intermediate
 commit dependency deltas are not certified. Every report keeps `route: broad`:
 this diagnostic does not change the smoke runner, `check.sh`, or hosted CI.
 
+The WIT files are edited in one place, `crates/wasmkeep-wit/wit`. The Rust,
+TypeScript, Go and Python SDKs each ship a tracked copy, because a published
+package cannot read files outside its own directory; the Go copy adds
+`tinygo.wit`, whose text is in `scripts/sync-wit.py`. After a WIT change, or to
+repair a copy, never edit the copies by hand:
+
+```sh
+python3 scripts/sync-wit.py           # rewrite every copy that differs
+python3 scripts/sync-wit.py --check   # report changed, missing or extra files
+```
+
+`./scripts/check.sh` runs the second form on every change. This syncs the WIT
+only: the bindings generated from it are refreshed by `npm run sync` in
+`sdks/typescript` and by `sdks/go/scripts/generate.sh`, which also sync their
+own copy.
+
 Before merging, run the affected checks and the light `./scripts/check.sh`
 on the final change, then require the branch-protection checks on its latest
 commit and merge-queue entry. Keep code, tests and documentation for one topic

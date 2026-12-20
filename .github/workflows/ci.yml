@@ -943,7 +943,7 @@ jobs:
       - name: Python SDK (unit tests, WIT in sync, wheel built and installed)
         run: |
           sdks/python/test/run.sh
-          diff -r crates/wasmkeep-wit/wit sdks/python/wasmkeep/wit
+          python3 -I scripts/sync-wit.py --check --sdk python
           pip install --require-hashes --only-binary=:all: -r scripts/requirements/packaging.txt
           sdks/python/scripts/package.sh "$RUNNER_TEMP/python-package"
           cp "$RUNNER_TEMP/python-package/counter.wasm" examples/py-counter/counter.wasm
