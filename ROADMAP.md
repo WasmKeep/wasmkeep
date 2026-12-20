@@ -16,7 +16,7 @@ a guarantee that every item will ship in the next version.
 
 **0.17.1: reliability and security fixes, unreleased.** The patch follows
 0.17.0's opt-in automatic resharding and moves by load. Its merged work is
-listed in [0.17.1's changelog](CHANGELOG.md#0171-unreleased):
+listed in [0.17.1's changelog](CHANGELOG.md#0171-2026-12-20):
 
 - Actor moves and drains recheck whether a destination can receive the
   actor and handle long-running or interrupted move tasks correctly.
