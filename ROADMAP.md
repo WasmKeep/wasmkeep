@@ -1,145 +1,135 @@
 # Roadmap
 
-What is being worked on, what comes after, and what is already built.
-Dates are not promised; the order is, and features come before speed.
-For what each release contained, see the [changelog](CHANGELOG.md); for
-the numbers behind every claim here, [benchmarks](docs/benchmarks.md).
+What is released, what is being worked on, and what still needs a design
+or evidence. WasmKeep is **pre-alpha**: releases are for trying it, side
+projects and staging, not production use. The latest published release is
+[0.17.0](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.0)
+(2026-12-20).
 
-WasmKeep is **pre-alpha**. Its releases so far, `0.1.0`, `0.2.0`,
-`0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0`, `0.13.0`, `0.13.1`, `0.14.0`, `0.14.1`, `0.15.0` and `0.15.1`, are pre-releases for trying it,
-side projects and staging.
+The [changelog](CHANGELOG.md) records shipped changes and merged work for
+the next release. The [upgrade guides](docs/deploy/upgrading-to-0.17.md)
+state compatibility requirements; [benchmarks](docs/benchmarks.md) hold
+measured results. This roadmap describes priorities, not release dates or
+a guarantee that every item will ship in the next version.
 
 ## Now
 
-`0.16.0`: **the scaling patterns settled and checked.** Aggregation trees
-([ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md)) and
-sharded maps ([ADR 0049](docs/adr/0049-sharding-on-the-directory.md))
-get a settled interface, callers in more languages, and a way to check
-and repair them after a restore. Nothing is released yet; the last
-release is `0.15.1`, which fixed a witness taken for one that left, a
-deleted actor taken by a second node, and a NATS request left
-subscribed ([changelog](CHANGELOG.md)). How to move to 0.16 will be on
-its [upgrading page](docs/deploy/upgrading-to-0.16.md).
+**0.17.1: reliability and security fixes, unreleased.** The patch follows
+0.17.0's opt-in automatic resharding and moves by load. Its merged work is
+listed in [0.17.1's changelog](CHANGELOG.md#0171-unreleased):
 
-1. **One interface for aggregation trees and sharded maps**: a caller
-   of any SDK version reaches a node of any other, so an app can
-   rebuild its classes and its callers in any order.
-2. **Sharded maps you can check and repair**: `check` after a restore
-   says which ranges are served twice, by none or in doubt, a hold
-   stops the shards while you look, `repair` puts them right, a
-   boundary moves on request, and `status` shows each shard's size.
-3. **Callers in Go and Python** for the directory, aggregation, the
-   mapped key-value store and the shard admin.
-4. **Pool limits for a whole cluster**: one bound on a binding's
-   connections across all nodes, not per node
-   ([ADR 0055](docs/adr/0055-pool-limits-for-a-whole-cluster.md)).
-5. **Wasmtime stays on 50.x (50.0.5)**. 51.0.1 was measured against 0.15 and
-   held: one restore row was 1.2 % slower with no cause found, and 51
-   brings nothing 0.16 needs. 0.17 moves to Wasmtime 52. The WASI 0.3
-   re-check on 51.0.1 is in
-   [ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md).
-6. **A large room under node kills**, shown to hold, and the fixes it
-   called for.
-7. **Follow-ups** to witness stores, the removal of ended actors'
-   records, expiry and the connectors.
-8. **Both patterns keep "preview" in 0.16.** Sharded maps: their tests
-   pass on three servers (splits and merges under kills lost and doubled
-   nothing), but the latency target (p99 at or below 500 ms) was not met
-   on a bucket whose own durable write is 0.42 s at p99
-   ([#727](https://github.com/WasmKeep/wasmkeep/issues/727)).
-   Aggregation trees: on TypeScript nodes a root stops applying past
-   about 150 new series per apply under the default 50 ms CPU budget
-   ([#728](https://github.com/WasmKeep/wasmkeep/issues/728)); a fix that
-   guarantees progress is planned for 0.16.1.
+- Actor moves and drains recheck whether a destination can receive the
+  actor and handle long-running or interrupted move tasks correctly.
+- Shard repair propagates plan errors and restores reopened ranges'
+  versions correctly.
+- Secret-store errors omit raw provider diagnostics; TypeScript build
+  tooling removes a vulnerable archive dependency.
+- Refused-actor cooldowns expire, marker refusals have bounded warnings
+  and a metric, and misplaced tracing options are rejected.
+- Release verification, mixed-version checks and CI fixtures are hardened.
 
-0.16 measures for regressions only; targets, comparisons and speed
-work are 0.17's.
+The patch is ready to release when its selected commit passes the
+[release gates](docs/releasing.md), including the relevant cluster
+compatibility checks. A new API, protocol or storage-format floor belongs
+in a minor release, not in this patch. This page does not mark pending
+work as shipped; the changelog and published tag are the release record.
+
+**Restore safety remains open.** Restoring a shard without first holding
+its map, or a source cancelling before the hold, can still lose a target's
+newer copy ([#836](https://github.com/WasmKeep/wasmkeep/issues/836),
+[#835](https://github.com/WasmKeep/wasmkeep/issues/835)). Follow the
+[hold, check and repair procedure](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
+The remaining fix is not included in 0.17.1's merged work. Its release
+number depends on the compatibility contract of the completed design.
 
 ## Next
 
-After `0.16.0`, in this order. The first names a direction: it needs its
-design record accepted first, and it changes place if a user's need or a
-measurement says so.
+**Maintainability follow-up, provisionally 0.17.2.** Reduce duplicated
+maintenance work and make large modules and release tooling easier to
+change. Preserve existing SDK interfaces, generated artifacts and
+compatibility checks. Each change must identify what it removes or
+simplifies and validate the affected behavior; moving files alone is not
+an improvement. This is a proposed batch, not a published release or a
+promise of new features. Any change requiring a new API or format moves
+to a minor release.
 
-1. `0.17.0`: **scaling that runs itself.** The removal of ended actors
-   keeps up with fast churn (more work per pass when a backlog exists,
-   and fair across classes); resharding and moves started automatically,
-   slowly and within limits, on top of `0.16`'s on-request tools; a
-   single large room past 10,000 clients, by moving the room's own
-   housekeeping out of its mailbox; NATS subscriptions that wake actors.
-   Languages: the C and C++ SDK moves to the native `wasm32-wasip2`
-   target, `wasmkeep build` checks and packages components from any
-   language, and a C# SDK arrives at the Experimental tier.
+**Finish the existing safety and acceptance work before widening
+claims.** These tracks can progress beside the maintenance work; they do
+not all gate the same patch:
 
-Performance targets on dedicated hardware, the comparison with celld on
-a cloud bucket and a run against AWS S3 come last, right before `1.0`,
-on the finished feature set, followed by one optimization pass. Until
-then, every release is checked for regressions on three small nodes and
-one bucket, and its numbers say so.
+| Track | Remaining work | Completion evidence |
+| --- | --- | --- |
+| Shard restore safety | Preserve newer target data in the cases tracked by [#836](https://github.com/WasmKeep/wasmkeep/issues/836) | A reviewed compatibility contract and restore/cancellation coverage in both implementing SDKs |
+| Moves by load | Keep the feature off by default while [#799](https://github.com/WasmKeep/wasmkeep/issues/799) remains open | Cumulative socket-budget coverage across live moves, plus ADR 0057's L1 and L4 cells passing on two releases |
+| Durable formats and upgrades | Complete the outstanding actor-local and SDK compatibility work in [#480](https://github.com/WasmKeep/wasmkeep/issues/480) | Documented migration and rollback behavior, with cross-version and cross-language tests where applicable |
+| Scaling patterns | Keep preview limits visible and validate improvements against the workloads in [ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md) and [ADR 0049](docs/adr/0049-sharding-on-the-directory.md) | Published measurements meeting each pattern's acceptance criteria |
+| Storage efficiency | Finish and measure the remaining work in [ADR 0056](docs/adr/0056-storage-efficiency.md) | Request and object counts attributed by family, compared with the stated model and prior release |
 
-Required before a stable `1.0`: within `1.x`, every upgrade is rolling,
-one node at a time. Each release above proves it once more.
+Wasmtime remains at 50.0.5 in 0.17.0. A later engine update needs its own
+validation; the old promise to move to 52 in 0.17 no longer describes the
+released version. WASI 0.3 remains experimental
+([ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md)).
 
 ## After that
 
-Not before the releases above.
+Feature releases are scoped after their designs and dependencies are
+settled. No version number or delivery date is assigned to these items:
 
-- **Actor state encrypted in the bucket**, per app and opt-in (L)
+- **Actor state encrypted in the bucket**, per app and opt-in
   ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md),
   proposed).
-- **Asynchronous variants of `wasmkeep:actor`** for components built
-  for WASI 0.3 (L)
-  ([ADR 0052](docs/adr/0052-asynchronous-variants-of-wasmkeep-actor.md),
+- **Asynchronous variants of `wasmkeep:actor`** for components built for
+  WASI 0.3 ([ADR 0052](docs/adr/0052-asynchronous-variants-of-wasmkeep-actor.md),
   proposed).
-- **A component loaded at run time** (a user's plugin, a tenant's
-  script, generated code) with only the capabilities its caller grants,
-  designed once for both WASI worlds
-  ([ADR 0053](docs/adr/0053-a-component-loaded-at-run-time.md),
-  proposed).
-- **Languages, continued**: TypeScript, Python and TinyGo on the 0.3
-  world as their tools build such components; Java, Kotlin and PHP
-  cannot produce an actor yet, and languages that need Wasm garbage
-  collection wait on a decision of their own
-  ([tiers](docs/languages.md)).
-- An idea needing a design first: a bucket per app, so that an app's
-  data can stay in its owner's account or a chosen country (the cluster
-  itself keeps one bucket).
+- **A component loaded at run time**, with only the capabilities its
+  caller grants, designed for both WASI worlds
+  ([ADR 0053](docs/adr/0053-a-component-loaded-at-run-time.md), proposed).
+- **Languages, continued:** TypeScript, Python and TinyGo on the 0.3
+  world as their tools support it; more SDK coverage where a workload
+  needs it. Current support is in the [language tiers](docs/languages.md).
+
+Before stable **1.0**, finish the compatibility contract for rolling
+upgrades within 1.x, one node at a time; validate upgrade and failure
+behavior; and complete the operator documentation. Performance targets
+on dedicated hardware, comparisons with celld on a cloud bucket and AWS
+S3 measurements follow the finished feature set, then an optimization
+pass. Routine regression checks continue meanwhile, with the hardware,
+workload and limitations stated alongside every result.
 
 ## Later, on demand
 
-These do not block the releases above. Each needs a concrete workload
-or an explicit owner decision.
+These need a concrete workload or an explicit scope decision. They do
+not block the patch and maintenance batches above.
 
-- **Automatic resharding**, on `0.12.0`'s sharding, only if resharding
-  by hand turns out to be needed often.
-- **More change-feed sinks** (M) after PostgreSQL, using the same
-  ordering and resume contract.
-- **Automatic moves of running actors** (L), slowly and within
-  limits, only if placement at wake-up and spread classes are not
-  enough.
-- **More of `wasmkeep:connect`**: NATS subscriptions (messages that wake
-  actors), connectors beyond the four above, and a `wasi:sockets` grant
-  per class for a protocol no connector covers
+- **More change-feed sinks** after PostgreSQL, using the same ordering
+  and resume contract.
+- **More of `wasmkeep:connect`:** NATS subscriptions that wake actors,
+  connectors beyond the existing four, and a `wasi:sockets` grant per
+  class for a protocol no connector covers
   ([ADR 0032](docs/adr/0032-external-databases-and-brokers.md)).
-- **Google Cloud Storage and Azure Blob Storage** (L) are on hold
-  until the owner says otherwise
+- **Google Cloud Storage and Azure Blob Storage**, on hold
   ([ADR 0031](docs/adr/0031-google-cloud-storage-and-azure-blob-buckets.md)).
-- **Isolation tiers per app** (L each): a sandboxed process per app,
-  then a launcher supplied by the operator for a microVM or another
-  isolation system. Both reuse the supervisor and the same three
-  ports, with local sockets between processes. WasmKeep does not
-  manage microVMs or choose a tenant's tier. Each tier documents
-  what it protects against.
-- **Whole-app point-in-time restore** (L), with an explicit
-  cross-actor consistency contract.
-- **Multi-region** (L): an actor's home region, a cluster and bucket
-  per region. Until then, keep a cluster near its bucket
+- **Isolation tiers per app:** a sandboxed process per app, then an
+  operator-supplied launcher for a microVM or another isolation system.
+  Each tier must document what it protects against; WasmKeep does not
+  manage microVMs or choose a tenant's tier.
+- **Whole-app point-in-time restore with an explicit cross-actor
+  consistency contract.** Existing backups and restores do not promise
+  an application-wide consistent transaction.
+- **A bucket per app**, so its data can stay in its owner's account or
+  a chosen country; this needs a design first.
+- **Multi-region:** an actor's home region, a cluster and bucket per
+  region. Until then, keep a cluster near its bucket
   ([why](docs/deploy/three-nodes.md#one-region)).
-- **Other demand-led work** (S–L): additional client and guest
-  languages, native key-value or queue interfaces, vector search,
-  cron triggers, built-in TLS and a Helm chart.
-- **M5, raw Linux workloads** (L): programs rather than components,
-  behind the same routing and storage API.
+- **Other demand-led work:** additional client and guest languages,
+  native key-value or queue interfaces, vector search, cron triggers,
+  built-in TLS and a Helm chart.
+- **M5, raw Linux workloads:** programs rather than components, behind
+  the same routing and storage API.
+
+Automatic resharding and moves by load are already opt-in features of
+0.17.0, not demand-led proposals. Their limits and remaining acceptance
+work are described above.
 
 ## Not planned
 
@@ -509,6 +499,28 @@ Started alongside M3; what is left of it is under [Now](#now) and
   that left, a deleted actor taken by a second node is removed again, and
   a NATS request answered "no responders" no longer leaves a
   subscription behind.
+
+- In `0.16.0`, aggregation and sharding wire contracts with shared
+  conformance vectors, Go and Python callers, shard hold/check/repair
+  tools and boundary moves; cluster-wide connection-pool limits and
+  binding-scoped connection destinations
+  ([changelog](CHANGELOG.md#0160-2026-12-18),
+  [upgrading](docs/deploy/upgrading-to-0.16.md)). The scaling patterns
+  remain preview.
+- In `0.16.1`, aggregation progress under the default CPU budget,
+  cheaper alarm-index updates, fairer removal of ended actors, improved
+  shard-copy scheduling and status, outbound HTTP in Python/C/Zig, and
+  `wasmkeep build` for supported reactor modules
+  ([changelog](CHANGELOG.md#0161-2026-12-19)).
+- In `0.17.0`, opt-in automatic resharding on a Rust keeper and moves of
+  running actors by load; C and Zig scaling-pattern callers; shard
+  repair that preserves copies under the documented hold procedure;
+  shared heartbeat reads, a change marker per app after finalization,
+  single-read snapshots, and connector-error hardening
+  ([changelog](CHANGELOG.md#0170-2026-12-20),
+  [upgrading](docs/deploy/upgrading-to-0.17.md)). The remaining restore
+  limitation is tracked by #836 above; neither automatic feature is on
+  by default.
 
 ## Stretch goal: the benchmark showdown
 
