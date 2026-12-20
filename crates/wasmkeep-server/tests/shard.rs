@@ -200,6 +200,10 @@ async fn a_held_map_refuses_keys_and_check_names_what_a_restore_doubled_and_repa
 /// (keeper and directory only) follows it without asking a shard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_range_a_source_keeps_answers_while_it_copies_the_other() {
+    assert_eq!(
+        RuntimeConfig::default().cpu_budget,
+        Duration::from_millis(50)
+    );
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep_server=warn,wasmkeep_runtime=warn")
         .with_test_writer()
@@ -207,7 +211,79 @@ async fn the_range_a_source_keeps_answers_while_it_copies_the_other() {
     let guest = guests::build_guest("../wasmkeep-sdk/tests/shard-guest", "shard_guest");
     let data = tempfile::tempdir().unwrap();
     let server = start(data.path(), &guest).await;
-    command(server.addr, "kept-during-copy").await;
+    // The synthetic client makes hundreds of calls. Each bounded command
+    // is its own event, while every actor keeps the default 50 ms budget.
+    async fn kept(addr: SocketAddr, cmd: &str) -> String {
+        let (status, body) =
+            request(addr, &format!("/actor/driver/main/test/kept/{cmd}"), None).await;
+        assert_eq!(status, 200, "{cmd}: {body}");
+        body
+    }
+    async fn workload(addr: SocketAddr) {
+        assert_eq!(kept(addr, "setup").await, "ok");
+        let mut acked = [0u64; 74];
+        for index in 0..acked.len() {
+            assert_eq!(kept(addr, &format!("seed/{index}")).await, "ok");
+        }
+        let slow_page_ms = kept(addr, "slow").await.parse::<u64>().unwrap();
+        const PAGE_EVENTS: u64 = 9;
+        let began = std::time::Instant::now();
+        let op = kept(addr, "split").await.parse::<u64>().unwrap();
+        let (mut fast, mut total, mut slowest, mut pages) = (0u64, 0u64, 0u64, 0u64);
+        for round in 1.. {
+            for index in 0..10 {
+                let took = kept(
+                    addr,
+                    &format!("request/{index}/{round}/{}", acked[64 + index]),
+                )
+                .await
+                .parse::<u64>()
+                .unwrap();
+                if index % 2 == 0 {
+                    acked[64 + index] = round;
+                }
+                total += 1;
+                fast += u64::from(took < slow_page_ms / 2);
+                slowest = slowest.max(took);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let progress = kept(addr, "source").await;
+            if progress == "done" {
+                break;
+            }
+            pages = pages.max(progress.parse::<u64>().unwrap());
+            assert!(round <= 300, "the split did not end");
+        }
+        let took = began.elapsed().as_millis();
+        // Eight walk pages and the last page, each held at the target. HTTP
+        // between events adds pacing overhead but is outside each call's timing;
+        // it adds an uncounted gap and may reduce the number sampled. Keep the
+        // same minimum count and maximum slow count.
+        assert!(
+            took >= u128::from(8 * slow_page_ms),
+            "the copy took {took} ms ({pages} pages seen)"
+        );
+        let slow = total - fast;
+        assert!(
+            slow <= PAGE_EVENTS + 4 && total >= 3 * PAGE_EVENTS,
+            "{slow} of {total} requests took {} ms or more during a copy of {took} ms ({pages} pages seen, slowest {slowest} ms)",
+            slow_page_ms / 2
+        );
+        let keeper = kept(addr, &format!("ended/{op}")).await;
+        for route in 0..2 {
+            for (index, value) in acked.iter().enumerate() {
+                assert_eq!(
+                    kept(addr, &format!("verify/{route}/{index}/{value}")).await,
+                    "ok"
+                );
+            }
+        }
+        assert_eq!(kept(addr, "finish").await, keeper);
+    }
+    // Retain the original command's wall timeout across the whole workload.
+    tokio::time::timeout(Duration::from_secs(30), workload(server.addr))
+        .await
+        .expect("kept-during-copy timed out");
     server.stop().await;
 }
 

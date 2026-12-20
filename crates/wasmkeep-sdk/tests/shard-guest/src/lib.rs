@@ -686,19 +686,8 @@ const SLOW_PAGE_MS: u64 = 200;
 fn mono_ms() -> u64 {
     wasmkeep_sdk::wasi::clocks::monotonic_clock::now() / 1_000_000
 }
-/// ADR 0049, section 6: while the source copies a range page by page, the
-/// range it keeps answers. Each page takes [`SLOW_PAGE_MS`] at the target,
-/// and the copy takes at least eight of them. A steady client's writes and
-/// reads of the kept range during the change wait for a page about once
-/// per page event (at most those nine plus four take half a page or more),
-/// and at least three of them are answered per page event: with the next
-/// page due at once, nearly every request waited for a page. The change ends with every
-/// write where the map says. The progress is read with `source`, which
-/// counts no size.
-fn kept_during_copy() -> Result<(), String> {
-    let admin = Admin::new("kv", "kept");
-    expect(admin.setup(1), Ok::<u64, shard::Error>(1))?;
-    let c = Client::on_map("kv", "kept").route(Route::Shape(1));
+/// The same deterministic 64 moving and ten kept keys for each driver event.
+fn kept_keys() -> Vec<String> {
     let (mut moving, mut kept) = (Vec::new(), Vec::new());
     for i in 0.. {
         let k = format!("m{i}");
@@ -713,90 +702,119 @@ fn kept_during_copy() -> Result<(), String> {
             break;
         }
     }
-    let mut acked = std::collections::BTreeMap::new();
-    for k in moving.iter().chain(&kept) {
-        c.put(k, b"0").map_err(err)?;
-        acked.insert(k.clone(), "0".to_owned());
-    }
-    expect(
-        call("kv/kept.1", "POST", &format!("/test/slow/{SLOW_PAGE_MS}"))?.status,
-        200,
-    )?;
-    let began = mono_ms();
-    let op = admin.split(0, HALF).map_err(err)?;
-    let (mut fast, mut total, mut slowest, mut pages) = (0u64, 0u64, 0u64, 0u64);
-    for round in 1.. {
-        for k in &kept {
-            // Writes and reads in turn, one request every 20 ms or so (the
-            // driver's whole loop is one event, inside its CPU budget).
-            // With the next page due at once, each found a page ahead of it.
+    moving.extend(kept);
+    moving
+}
+
+/// The host drives this workload in bounded events. Seeding, each live
+/// request and each final read get their own 50 ms CPU budget, as a real
+/// client would; the test's aggregate loop must not share one event budget.
+fn kept_during_copy(command: &str) -> Result<String, String> {
+    let admin = Admin::new("kv", "kept");
+    let mut args = command.split('/');
+    let step = args.next().unwrap_or_default();
+    let mut number =
+        || -> Result<u64, String> { args.next().ok_or("missing argument")?.parse().map_err(err) };
+    match step {
+        "setup" => expect(admin.setup(1), Ok::<u64, shard::Error>(1))?,
+        "seed" => {
+            let keys = kept_keys();
+            let key = keys.get(number()? as usize).ok_or("bad key index")?;
+            Client::on_map("kv", "kept")
+                .route(Route::Shape(1))
+                .put(key, b"0")
+                .map_err(err)?;
+        }
+        "slow" => {
+            expect(
+                call("kv/kept.1", "POST", &format!("/test/slow/{SLOW_PAGE_MS}"))?.status,
+                200,
+            )?;
+            return Ok(SLOW_PAGE_MS.to_string());
+        }
+        "split" => return admin.split(0, HALF).map(|op| op.to_string()).map_err(err),
+        "request" => {
+            let index = number()? as usize;
+            let round = number()?;
+            let value = number()?.to_string();
+            let keys = kept_keys();
+            let key = keys.get(64 + index).ok_or("bad kept index")?;
+            let c = Client::on_map("kv", "kept").route(Route::Shape(1));
             let t = mono_ms();
-            if total % 2 == 0 {
-                let value = format!("{round}");
-                c.put(k, &value).map_err(err)?;
-                acked.insert(k.clone(), value);
+            if index % 2 == 0 {
+                c.put(key, round.to_string()).map_err(err)?;
             } else {
                 expect(
-                    c.get(k).map_err(err)?.map(|e| e.value),
-                    acked.get(k).map(|v| v.clone().into_bytes()),
+                    c.get(key).map_err(err)?.map(|e| e.value),
+                    Some(value.into_bytes()),
                 )?;
             }
-            let took = mono_ms().saturating_sub(t);
-            total += 1;
-            fast += u64::from(took < SLOW_PAGE_MS / 2);
-            slowest = slowest.max(took);
-            wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(20_000_000).block();
+            // Measure only the same SDK call as before, excluding the host's
+            // HTTP round trip and preparation of this driver event.
+            return Ok(mono_ms().saturating_sub(t).to_string());
         }
-        let s = admin.source().map_err(err)?;
-        if s.keeper.current.is_none() {
-            break;
+        "source" => {
+            let s = admin.source().map_err(err)?;
+            return Ok(if s.keeper.current.is_none() {
+                "done".into()
+            } else {
+                s.source
+                    .and_then(|s| s.change)
+                    .map_or(0, |c| c.pages)
+                    .to_string()
+            });
         }
-        let seen = s.source.and_then(|s| s.change).map_or(0, |c| c.pages);
-        pages = pages.max(seen);
-        if round > 300 {
-            return Err("the split did not end".into());
-        }
-    }
-    let took = mono_ms().saturating_sub(began);
-    expect(call("kv/kept.1", "POST", "/test/slow/0")?.status, 200)?;
-    let summary = admin.summary().map_err(err)?;
-    expect(summary.keeper.last_ended, op)?;
-    expect(summary.map.entries.len(), 2)?;
-    // 64 rows in pages of 8, each held at the target: the copy ran (the
-    // walk's eight pages, then the last one; `pages` is the count the
-    // source showed while copying, 0 if no poll fell in the copy).
-    const PAGE_EVENTS: u64 = 9;
-    if took < 8 * SLOW_PAGE_MS {
-        return Err(format!("the copy took {took} ms ({pages} pages seen)"));
-    }
-    let slow = total - fast;
-    if slow > PAGE_EVENTS + 4 || total < 3 * PAGE_EVENTS {
-        return Err(format!(
-            "{slow} of {total} requests to the kept range took {} ms or more during a copy of {took} ms ({pages} pages seen, slowest {slowest} ms)",
-            SLOW_PAGE_MS / 2
-        ));
-    }
-    for route in [Route::Shape(2), Route::Directory] {
-        let c = Client::on_map("kv", "kept").route(route);
-        for (k, v) in &acked {
+        "verify" => {
+            let route = if number()? == 0 {
+                Route::Shape(2)
+            } else {
+                Route::Directory
+            };
+            let keys = kept_keys();
+            let key = keys.get(number()? as usize).ok_or("bad key index")?;
+            let value = number()?.to_string();
             expect(
-                c.get(k).map_err(err)?.map(|e| e.value),
-                Some(v.clone().into_bytes()),
+                Client::on_map("kv", "kept")
+                    .route(route)
+                    .get(key)
+                    .map_err(err)?
+                    .map(|e| e.value),
+                Some(value.into_bytes()),
             )?;
         }
-        expect(c.list("m", None, 1000).map_err(err)?.len(), acked.len())?;
+        "ended" => {
+            let op = number()?;
+            expect(call("kv/kept.1", "POST", "/test/slow/0")?.status, 200)?;
+            let summary = admin.summary().map_err(err)?;
+            expect(summary.keeper.last_ended, op)?;
+            expect(summary.map.entries.len(), 2)?;
+            return Ok(format!("{:?}", summary.keeper));
+        }
+        "finish" => {
+            for route in [Route::Shape(2), Route::Directory] {
+                expect(
+                    Client::on_map("kv", "kept")
+                        .route(route)
+                        .list("m", None, 1000)
+                        .map_err(err)?
+                        .len(),
+                    74,
+                )?;
+            }
+            let sizes = admin.sizes().map_err(err)?;
+            expect(
+                sizes.iter().map(|s| s.rows).collect::<Vec<_>>(),
+                vec![Some(10), Some(64)],
+            )?;
+            let status = admin.status().map_err(err)?;
+            expect(status.shards, sizes)?;
+            // The host compares this complete keeper snapshot with `ended`,
+            // taken before the final reads, just as the single-event test did.
+            return Ok(format!("{:?}", status.keeper));
+        }
+        _ => return Err("unknown kept command".into()),
     }
-    // `sizes` counts what each shard holds; `status` is the two calls and
-    // the sizes.
-    let sizes = admin.sizes().map_err(err)?;
-    expect(
-        sizes.iter().map(|s| s.rows).collect::<Vec<_>>(),
-        vec![Some(10), Some(64)],
-    )?;
-    let status = admin.status().map_err(err)?;
-    expect(status.shards, sizes)?;
-    expect(status.keeper, summary.keeper)?;
-    Ok(())
+    Ok("ok".into())
 }
 /// The map client names the shard that answered and the map version that
 /// shard served the key under (`MapClient::last_answered`, the shard's
@@ -1081,7 +1099,13 @@ impl http::Guest for Guest {
                 "held-check" => held_check(),
                 "held-repair" => held_repair(),
                 "after-repair" => after_repair(),
-                "kept-during-copy" => kept_during_copy(),
+                cmd if cmd.starts_with("kept/") => {
+                    let (status, body) = match kept_during_copy(&cmd[5..]) {
+                        Ok(body) => (200, body),
+                        Err(e) => (500, format!("error: {e}")),
+                    };
+                    return http::respond(o, status, "text/plain", body.as_bytes());
+                }
                 "answered-during-split" => answered_during_split(),
                 "hint-through-node" => hint_through_node(),
                 _ => Err("unknown command".into()),

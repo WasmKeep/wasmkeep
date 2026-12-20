@@ -6253,7 +6253,9 @@ async fn a_missing_link_past_the_bound_is_a_corruption() {
         )
         .await
         .unwrap();
-    let a = fast_node("a", &store);
+    // This checks missing-link discovery, not lease timing: synchronous
+    // SQLite work or a busy runner must not expire the setup's snapshot hold.
+    let a = stall_tolerant_node("a", &store);
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
@@ -6279,8 +6281,10 @@ async fn a_missing_link_past_the_bound_is_a_corruption() {
     let mut db = storage.open("c", "x").unwrap();
     db.exec("CREATE TABLE t(v)", &[]).unwrap();
     db.start_capture().unwrap();
+    let snapshot = db.snapshot().unwrap();
+    busy_runner_stall();
     replica
-        .ship_snapshot(&db.snapshot().unwrap(), SnapshotKind::First)
+        .ship_snapshot(&snapshot, SnapshotKind::First)
         .await
         .unwrap();
     for v in 1..4 {
