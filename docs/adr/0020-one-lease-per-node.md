@@ -655,7 +655,7 @@ one slow bucket from holding everything up:
 | Fences at once (`FENCE_CONCURRENCY`) | 8 | fences run on a task of their own, beside the listing, so a hung fence never delays the listing and the pins it refreshes |
 | Pending entries at once (`PENDING_CONCURRENCY`) | 32 | after a lapse with thousands of holds, a pass one at a time took minutes; a drain and a shutdown wait on it |
 | Refusals in a row before a pass stops | 32 | a refusing or throttling bucket gets no burst of thousands of writes beside the node lease's renewals |
-| A foreground release (`RELEASE_TRIES`) | 1 s, then parked | hibernation and hand-overs do not wait on a slow bucket; the background retries keep the full attempt |
+| A foreground release (`RELEASE_TRIES`) | 1 s of tries, then parked; before them, up to one lease attempt for a rewrite under way and, for a hold that keeps a pointer, two lease-attempt reads of the witness gate (ADR 0046): up to three lease attempts plus 1 s in all | hibernation and hand-overs do not wait on a slow bucket; the background retries keep the full attempt |
 | A handed alarm looked at again (`handed_recheck_ms`) | 30 s, or twice ttl plus grace | the sender's release may be pending; its record frees on the release or a fence |
 
 ## Consequences

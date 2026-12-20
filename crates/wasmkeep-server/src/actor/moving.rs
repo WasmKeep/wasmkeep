@@ -41,6 +41,44 @@ const AWAITING_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// does nothing.
 pub(super) type Active = Arc<Mutex<HashMap<String, u64>>>;
 
+/// An attempt's entry in [`Active`], its key with its token: removed when
+/// dropped, however the attempt's task ends (a panic included), unless a
+/// later attempt put its own token there since.
+pub(super) struct ActiveEntry {
+    active: Active,
+    key: String,
+    token: u64,
+}
+
+impl ActiveEntry {
+    /// Lists `key` with `token`, replacing any earlier attempt's.
+    pub(super) fn insert(active: &Active, key: String, token: u64) -> Self {
+        active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key.clone(), token);
+        Self::listed(active, key, token)
+    }
+
+    /// The entry of `key` with `token`, listed already.
+    fn listed(active: &Active, key: String, token: u64) -> Self {
+        Self {
+            active: Arc::clone(active),
+            key,
+            token,
+        }
+    }
+}
+
+impl Drop for ActiveEntry {
+    fn drop(&mut self) {
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        if active.get(&self.key) == Some(&self.token) {
+            active.remove(&self.key);
+        }
+    }
+}
+
 /// Parked rooms whose move waits on their record (ADR 0024, section 3):
 /// the parked entry is gone (its release was sent), but the record may
 /// still name this node, so the target cannot take the room yet and the
@@ -87,7 +125,7 @@ const CLAIM_ABANDONED: u8 = 2;
 
 impl Claim {
     /// The job claims the attempt: `false` if the attempt abandoned it.
-    fn claim(&self) -> bool {
+    pub(super) fn claim(&self) -> bool {
         self.state
             .compare_exchange(
                 CLAIM_OPEN,
@@ -100,7 +138,7 @@ impl Claim {
 
     /// The attempt, its wait over, abandons the claim: `false` if the job
     /// claimed it first.
-    fn abandon(&self) -> bool {
+    pub(super) fn abandon(&self) -> bool {
         self.state
             .compare_exchange(
                 CLAIM_OPEN,
@@ -192,7 +230,9 @@ enum MoveOut {
     Closing { closed: u64 },
     /// The actor held no lease here.
     NotHeld,
-    /// The attempt was abandoned before the job ran.
+    /// The attempt was abandoned before the job ran, or, after the flush,
+    /// the node drains or the target can no longer take actors: the lease
+    /// kept.
     Kept,
 }
 
@@ -392,6 +432,18 @@ impl ActorState {
         let Ok(alarm) = self.alarm_from_database().await else {
             return MoveOut::Busy; // read again on the next attempt
         };
+        // The release cannot be undone, and the attempt last looked before
+        // queuing this job, up to the queue's wait and the flush ago: a
+        // node that drains since (its hand-over moves the actor), or a
+        // target that can no longer take actors, keeps it here, held,
+        // rather than leave it unowned until its next event (issue #848).
+        if self
+            .cluster
+            .as_ref()
+            .is_none_or(|c| c.draining() || !c.can_take(&target))
+        {
+            return MoveOut::Kept;
+        }
         let until_ms =
             now_ms().saturating_add(u64::try_from(MOVE_DEADLINE.as_millis()).unwrap_or(u64::MAX));
         // Recorded before the release: from here every event goes to the
@@ -411,6 +463,9 @@ impl ActorState {
             return MoveOut::NotHeld;
         };
         let barrier = hold.barrier();
+        // Up to a lease attempt for a rewrite under way, two for the
+        // witness gate's reads, then 1 s of tries (`LeaseHold::release`):
+        // the attempt, which claimed this job, waits for all of it.
         match hold.release(barrier).returned().await {
             LeaseReturn::Released | LeaseReturn::Superseded => MoveOut::Released { alarm },
             LeaseReturn::Pending => {
@@ -570,6 +625,8 @@ pub(super) async fn moves_pass(
             }
             active.insert(key.clone(), token);
         }
+        // Unlisted when the task ends, however it ends.
+        let entry = ActiveEntry::listed(active, key, token);
         let (inner, cluster, active, awaiting) = (
             Arc::clone(inner),
             Arc::clone(cluster),
@@ -577,11 +634,8 @@ pub(super) async fn moves_pass(
             Arc::clone(awaiting),
         );
         tokio::spawn(async move {
+            let _entry = entry;
             move_one(&inner, &cluster, &active, &awaiting, &intent, token).await;
-            let mut active = active.lock().unwrap_or_else(|p| p.into_inner());
-            if active.get(&key) == Some(&token) {
-                active.remove(&key);
-            }
         });
     }
 }
@@ -964,38 +1018,17 @@ pub(super) enum Pinned {
     Gone,
 }
 
-/// Queues a move's or a hand-over's `job` on `address`, the attempt
-/// holding `keep` (the actor's resident pin) until the job's result is
-/// known. Queued, the job holds its own copy until it ends and leaves it
-/// to the actor's slots still closing or pending. A job refused (a full
-/// mailbox) or never run (the state gone) drops its copy unused, so the
-/// attempt leaves its own to those slots instead. Its result, or `None`
-/// if it was refused, never ran, or did not end within `wait` (the queued
-/// job still holds its copy then).
-pub(super) async fn submit_keeping<T: Send + 'static>(
-    mailboxes: &Mailboxes<ActorState>,
-    sockets: &Sockets,
-    address: &ActorAddress,
-    keep: Keep,
-    wait: Duration,
-    job: impl for<'a> FnOnce(&'a mut ActorState) -> BoxFuture<'a, T> + Send + 'static,
-) -> Option<T> {
-    let job = mailboxes.submit_if_resident(address, job);
-    match tokio::time::timeout(wait, job).await {
-        Ok(Ok(outcome)) => Some(outcome),
-        Ok(Err(_)) => {
-            sockets.keep_closing(address, &keep);
-            None
-        }
-        Err(_) => None,
-    }
-}
-
-/// [`submit_keeping`] for a move job that claims its attempt ([`Claim`]):
-/// `wait` covers its queueing and its start only. Not started within it,
-/// the attempt abandons the claim and gets `None` (the job, if it runs
-/// later, does nothing); claimed by then, it waits for the job's result,
-/// however long the job runs.
+/// Queues a move's or a hand-over's `job` on `address`, a job that claims
+/// its attempt ([`Claim`]) as it starts, the attempt holding `keep` (the
+/// actor's resident pin) until the job's result is known. `wait` covers
+/// the job's queueing and its start only. Not started within it, the
+/// attempt abandons the claim and gets `None` (the job, if it runs later,
+/// does nothing, and still holds its copy of the pin until then); claimed
+/// by then, it waits for the job's result, however long the job runs.
+/// Queued, the job holds its own copy until it ends and leaves it to the
+/// actor's slots still closing or pending. A job refused (a full mailbox)
+/// or never run (the state gone) drops its copy unused, so the attempt
+/// leaves its own to those slots instead, and gets `None`.
 pub(super) async fn submit_claimed<T: Send + 'static>(
     mailboxes: &Mailboxes<ActorState>,
     sockets: &Sockets,
@@ -1585,6 +1618,7 @@ mod closing_slot_tests {
         pub(super) mailboxes: Mailboxes<ActorState>,
         pub(super) sockets: Arc<Sockets>,
         pub(super) address: ActorAddress,
+        pub(super) cluster: Arc<Cluster>,
         _dir: tempfile::TempDir,
     }
 
@@ -1598,6 +1632,7 @@ mod closing_slot_tests {
         let store: Arc<dyn object_store::ObjectStore> =
             Arc::new(object_store::memory::InMemory::new());
         let cluster = node(&store).await;
+        let node_cluster = Arc::clone(&cluster);
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new(
             StorageConfig::new(dir.path()),
@@ -1627,6 +1662,7 @@ mod closing_slot_tests {
             mailboxes,
             sockets,
             address,
+            cluster: node_cluster,
             _dir: dir,
         }
     }
@@ -1636,7 +1672,7 @@ mod closing_slot_tests {
             Arc::new(self.mailboxes.pin(&self.address).expect("resident"))
         }
 
-        async fn move_out(&self, token: u64, keep: &Keep) -> MoveOut {
+        pub(super) async fn move_out(&self, token: u64, keep: &Keep) -> MoveOut {
             self.move_out_claimed(token, keep, Arc::default()).await
         }
 
@@ -1822,12 +1858,13 @@ mod closing_slot_tests {
             f.mailboxes
                 .submit_if_resident(&f.address, |_: &mut ActorState| Box::pin(async {})),
         );
-        let refused = submit_keeping(
+        let refused = submit_claimed(
             &f.mailboxes,
             &f.sockets,
             &f.address,
             keep,
             Duration::from_secs(5),
+            &Claim::default(),
             |_: &mut ActorState| Box::pin(async {}),
         )
         .await;
@@ -1944,6 +1981,136 @@ mod claim_tests {
         let out = f.move_out_claimed(7, &keep, claim).await;
         assert!(matches!(out, MoveOut::Kept), "{out:?}");
         assert!(f.sockets.has_open(&f.address), "closed by an abandoned job");
+    }
+
+    /// `f`'s actor restored under a batched hold of its node.
+    async fn held(f: &Fixture) {
+        f.mailboxes
+            .submit(&f.address, |s: &mut ActorState| {
+                Box::pin(crate::actor::batched_state_tests::restored(s))
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Whether `f`'s actor holds a valid lease, and whether a move of it
+    /// is recorded.
+    async fn holds_and_recorded(f: &Fixture) -> (bool, bool) {
+        f.mailboxes
+            .submit(&f.address, |s: &mut ActorState| {
+                Box::pin(async move {
+                    let holds = s.held.as_ref().is_some_and(Held::is_valid);
+                    let recorded = s.moves.lock().unwrap().contains_key(&s.address);
+                    (holds, recorded)
+                })
+            })
+            .await
+            .unwrap()
+    }
+
+    /// The move job's last look before its release (issue #848): the
+    /// attempt checked before queuing it, but the flush and the queue can
+    /// take long. A node that started draining meanwhile, or a target that
+    /// can no longer take actors, keeps the actor here, its lease held and
+    /// no move recorded, instead of releasing it to a take that would be
+    /// refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_job_keeps_the_actor_if_the_node_drains_or_the_target_cannot_take() {
+        // The target is not in the view.
+        let f = fixture().await;
+        held(&f).await;
+        let out = f.move_out(7, &f.keep()).await;
+        assert!(matches!(out, MoveOut::Kept), "{out:?}");
+        assert_eq!(holds_and_recorded(&f).await, (true, false));
+
+        // The node drains.
+        f.cluster.add_take_peer_for_tests("b");
+        f.cluster.set_draining_for_tests(true);
+        let out = f.move_out(7, &f.keep()).await;
+        assert!(matches!(out, MoveOut::Kept), "{out:?}");
+        assert_eq!(holds_and_recorded(&f).await, (true, false));
+
+        // Neither: released, the move recorded.
+        f.cluster.set_draining_for_tests(false);
+        let out = f.move_out(7, &f.keep()).await;
+        assert!(matches!(out, MoveOut::Released { .. }), "{out:?}");
+        assert_eq!(holds_and_recorded(&f).await, (false, true));
+    }
+
+    /// A drain's hand-over job claims its attempt as a move job does
+    /// (issue #848): one whose attempt's wait ended before it started
+    /// keeps the actor, its sockets untouched, while the node still
+    /// drains. The attempt dropped its closing mark at that wait's end; a
+    /// job that ran on would close a socket accepted since, past the
+    /// mark, and release the actor.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_hand_over_job_of_an_abandoned_attempt_keeps_the_actor() {
+        let f = fixture().await;
+        held(&f).await;
+        f.cluster.add_take_peer_for_tests("b");
+        f.cluster.set_draining_for_tests(true);
+        let conn = f.sockets.open(f.address.clone()).unwrap();
+        f.sockets.accept(conn.id);
+        let claim = Arc::new(Claim::default());
+        assert!(claim.abandon());
+        let keep = f.keep();
+        let out = f
+            .mailboxes
+            .submit_if_resident(&f.address, move |s: &mut ActorState| {
+                Box::pin(s.hand_over_job(keep, claim))
+            })
+            .await
+            .unwrap();
+        assert!(matches!(out, drain::HandOver::Kept), "{out:?}");
+        assert!(f.sockets.has_open(&f.address), "closed by an abandoned job");
+        assert_eq!(holds_and_recorded(&f).await, (true, false));
+
+        // Claimed, the same job hands the actor over once its socket went.
+        f.sockets.remove(conn.id);
+        let (keep, claim) = (f.keep(), Arc::new(Claim::default()));
+        let out = f
+            .mailboxes
+            .submit_if_resident(&f.address, move |s: &mut ActorState| {
+                Box::pin(s.hand_over_job(keep, claim))
+            })
+            .await
+            .unwrap();
+        assert!(matches!(out, drain::HandOver::Done { .. }), "{out:?}");
+    }
+}
+
+#[cfg(test)]
+mod active_tests {
+    #![allow(clippy::unwrap_used, clippy::panic)] // test code
+
+    use super::*;
+
+    /// An attempt's entry in the moves under way goes with its task, a
+    /// panic included (issue #848): before, the key stayed listed, and no
+    /// later pass started that move again.
+    #[tokio::test]
+    async fn an_attempt_whose_task_panics_leaves_no_entry() {
+        let active: Active = Arc::default();
+        let entry = ActiveEntry::insert(&active, "k".into(), 1);
+        let task = tokio::spawn(async move {
+            let _entry = entry;
+            panic!("a move task panics");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(active.lock().unwrap().is_empty());
+    }
+
+    /// An entry a later attempt replaced is that attempt's: the earlier
+    /// one leaves it.
+    #[test]
+    fn an_entry_replaced_by_a_later_attempt_stays() {
+        let active: Active = Arc::default();
+        let first = ActiveEntry::insert(&active, "k".into(), 1);
+        let second = ActiveEntry::insert(&active, "k".into(), 2);
+        drop(first);
+        assert_eq!(active.lock().unwrap().get("k"), Some(&2));
+        drop(second);
+        assert!(active.lock().unwrap().is_empty());
     }
 }
 
