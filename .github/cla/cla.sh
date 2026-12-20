@@ -40,6 +40,32 @@ summary() {
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then cat >> "$GITHUB_STEP_SUMMARY"; else cat; fi
 }
 
+# Retry only temporary gateway failures on reads. Buffer each entire response:
+# a paginated read can fail after printing pages, which must not be combined
+# with the next attempt. Writes keep their existing, explicit conflict policy.
+api_read() {
+  local dir attempt rc
+  dir=$(mktemp -d "$work/read.XXXXXX") || return 1
+  for attempt in 1 2 3; do
+    if gh api -X GET "$@" > "$dir/out" 2> "$dir/err"; then
+      cat "$dir/err" >&2
+      rc=0
+      cat "$dir/out" || rc=$?
+      rm -rf "$dir"
+      return "$rc"
+    else
+      rc=$?
+    fi
+    if [ "$attempt" -eq 3 ] || ! grep -Eq 'HTTP (502|503|504)([^0-9]|$)' "$dir/err"; then
+      cat "$dir/err" >&2
+      rm -rf "$dir"
+      return "$rc"
+    fi
+    echo "GitHub read temporarily unavailable; retrying ($attempt/2)." >&2
+    if ! sleep "$attempt"; then rm -rf "$dir"; return 1; fi
+  done
+}
+
 # A store is an object whose signedContributors is an array of records, each
 # with a positive integer id and a string name; the other known fields, when
 # present, have their type. Records written before the CLA revision was kept
@@ -72,7 +98,7 @@ valid_store() {
 # Returns 1 with the reason in $work/store.err when it cannot be read or is
 # not a valid store.
 read_store() {
-  if ! gh api "repos/$REPO/contents/$SIGNATURES_PATH?ref=$SIGNATURES_BRANCH" \
+  if ! api_read "repos/$REPO/contents/$SIGNATURES_PATH?ref=$SIGNATURES_BRANCH" \
       > "$work/store.json" 2> "$work/store.api"; then
     echo "the signature store ($SIGNATURES_PATH on $SIGNATURES_BRANCH) could not be read: $(tail -n 1 "$work/store.api")" > "$work/store.err"
     return 1
@@ -147,14 +173,14 @@ COMMITS_JQ='.[] | {
 collect() { # pr head
   local pr=$1 head=$2 q count listed
   : > "$work/contributors.jsonl"
-  if ! gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+  if ! api_read --paginate "repos/$REPO/pulls?state=open&per_page=100" \
        --jq '.[] | "\(.number) \(.head.sha)"' > "$work/open_heads.txt"; then
     echo "the list of open pull requests could not be read" > "$work/why"; return 1
   fi
   { echo "$pr"; awk -v h="$head" '$2 == h { print $1 }' "$work/open_heads.txt"; } \
     | sort -un > "$work/sharing.txt"
   while read -r q; do
-    if ! gh api "repos/$REPO/pulls/$q" > "$work/q.json" \
+    if ! api_read "repos/$REPO/pulls/$q" > "$work/q.json" \
        || ! jq -e '(.head.sha | strings) and (.commits | numbers) and (.user.id | numbers)' "$work/q.json" > /dev/null; then
       echo "pull request #$q could not be read" > "$work/why"; return 1
     fi
@@ -170,7 +196,7 @@ collect() { # pr head
     if [ "$count" -gt 250 ]; then
       echo "#$q has $count commits; the check reads at most 250" > "$work/why"; return 3
     fi
-    if ! gh api --paginate "repos/$REPO/pulls/$q/commits?per_page=100" --jq "$COMMITS_JQ" \
+    if ! api_read --paginate "repos/$REPO/pulls/$q/commits?per_page=100" --jq "$COMMITS_JQ" \
          > "$work/commits.jsonl"; then
       echo "the commits of #$q could not be read completely" > "$work/why"; return 1
     fi
@@ -222,7 +248,7 @@ judge() {
 evaluate() { # pr
   local pr=$1 attempt head state now store_sha rc
   for attempt in 1 2 3 4 5; do
-    if ! gh api "repos/$REPO/pulls/$pr" > "$work/pr.json" \
+    if ! api_read "repos/$REPO/pulls/$pr" > "$work/pr.json" \
        || ! state=$(jq -er '.state | strings' "$work/pr.json") \
        || ! head=$(jq -er '.head.sha | strings' "$work/pr.json"); then
       echo "::error title=CLA not checked::#$pr could not be read."
@@ -266,7 +292,7 @@ evaluate() { # pr
       return 1
     fi
     # The head must still be the one judged, right before publishing.
-    if ! now=$(gh api "repos/$REPO/pulls/$pr" --jq '.head.sha'); then
+    if ! now=$(api_read "repos/$REPO/pulls/$pr" --jq '.head.sha'); then
       post_error "$head" "CLA not checked: the pull request could not be read again."
       return 1
     fi
@@ -347,7 +373,7 @@ report() { # pr head
 # runs from (the default branch for a comment): its sha-256, its git blob
 # sha and its "Version x.y." line when it has one.
 cla_revision() {
-  gh api "repos/$REPO/contents/$CLA_PATH?ref=$SCRIPT_REF" > "$work/doc.json" || return 1
+  api_read "repos/$REPO/contents/$CLA_PATH?ref=$SCRIPT_REF" > "$work/doc.json" || return 1
   jq -er '.content | strings' "$work/doc.json" | base64 -d > "$work/cla.md" || return 1
   [ -s "$work/cla.md" ] || return 1
   jq -n --arg path "$CLA_PATH" --arg sha "$(jq -r '.sha' "$work/doc.json")" \
@@ -431,7 +457,7 @@ record() {
 # returns 1.
 signer_prs() {
   : > "$work/signer_prs"
-  gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+  api_read --paginate "repos/$REPO/pulls?state=open&per_page=100" \
     --jq '.[] | "\(.number) \(.user.id)"' > "$work/open.txt" || return 1
   local number opener
   while read -r number opener; do
@@ -440,7 +466,7 @@ signer_prs() {
       echo "$number" >> "$work/signer_prs"
       continue
     fi
-    gh api --paginate "repos/$REPO/pulls/$number/commits?per_page=100" --jq "$COMMITS_JQ" \
+    api_read --paginate "repos/$REPO/pulls/$number/commits?per_page=100" --jq "$COMMITS_JQ" \
       > "$work/signer_commits.jsonl" || return 1
     if jq -se --argjson id "$USER_ID" 'any(.[]; .id == $id or any(.coauthors[]; .id == $id))' \
          "$work/signer_commits.jsonl" > /dev/null; then
@@ -469,7 +495,7 @@ case "${1:-}" in
     fi
     ;;
   sign)
-    if ! state=$(gh api "repos/$REPO/pulls/$PR" --jq '.state'); then
+    if ! state=$(api_read "repos/$REPO/pulls/$PR" --jq '.state'); then
       echo "::error::#$PR could not be read: nothing recorded."
       exit 1
     fi
@@ -478,7 +504,7 @@ case "${1:-}" in
       exit 0
     fi
     if ! record; then
-      if head=$(gh api "repos/$REPO/pulls/$PR" --jq '.head.sha'); then
+      if head=$(api_read "repos/$REPO/pulls/$PR" --jq '.head.sha'); then
         post_error "$head" "CLA: the signature of $NAME could not be recorded; comment the phrase again."
       fi
       exit 1

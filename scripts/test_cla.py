@@ -45,6 +45,14 @@ if body_file:
     log["body"] = json.load(open(body_file))
 with open(os.environ["FAKE_GH_LOG"], "a") as f:
     f.write(json.dumps(log) + "\n")
+failures = state.get("failures", {}).get(method + " " + path, [])
+if failures:
+    failure = failures.pop(0)
+    with open(os.environ["FAKE_GH_STATE"], "w") as f:
+        json.dump(state, f)
+    sys.stdout.write(failure.get("stdout", ""))
+    sys.stderr.write(f"gh: request failed (HTTP {failure['status']})\n")
+    sys.exit(1)
 route = path.split("?")[0].split("/")[3:]
 repo = os.environ["FAKE_GH_REPO"]
 assert path.startswith("repos/" + repo + "/"), path
@@ -104,6 +112,9 @@ class Queue(unittest.TestCase):
         gh = bin_dir / "gh"
         gh.write_text(f"#!{sys.executable}\n" + FAKE_GH)
         gh.chmod(0o755)
+        sleep = bin_dir / "sleep"
+        sleep.write_text("#!/bin/sh\nexit 0\n")
+        sleep.chmod(0o755)
         self.bin = bin_dir
         self.log = self.dir / "gh.log"
         self.state_file = self.dir / "state.json"
@@ -134,6 +145,66 @@ class Queue(unittest.TestCase):
         statuses = [(c["path"].rsplit("/", 1)[1], c["body"]["state"])
                     for c in calls if c["method"] == "POST"]
         return proc, statuses
+
+    def signed_state(self, failures):
+        return {
+            "pulls": {"762": pull(762, HEAD, SIGNER)},
+            "commits": {"762": [commit(HEAD, SIGNER)]},
+            "store": store([SIGNER["id"]]),
+            "failures": failures,
+        }
+
+    def calls_to(self, method, path):
+        return [c for c in map(json.loads, self.log.read_text().splitlines())
+                if c["method"] == method and c["path"] == path]
+
+    def test_temporary_read_failure_recovers_before_evaluation(self):
+        path = f"repos/{REPO}/pulls/762"
+        proc, statuses = self.run_queue(self.signed_state({
+            "GET " + path: [{"status": 503}],
+        }))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(statuses, [(HEAD, "success"), (ENTRY, "success")])
+
+    def test_failed_paginated_output_is_discarded_before_retry(self):
+        path = f"repos/{REPO}/pulls?state=open&per_page=100"
+        proc, statuses = self.run_queue(self.signed_state({
+            "GET " + path: [{"status": 502, "stdout": '{"incomplete":'}],
+        }))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(len(self.calls_to("GET", path)), 2)
+        self.assertEqual(statuses, [(HEAD, "success"), (ENTRY, "success")])
+
+    def test_persistent_temporary_failure_stops_after_three_reads(self):
+        path = f"repos/{REPO}/pulls/762"
+        proc, statuses = self.run_queue(self.signed_state({
+            "GET " + path: [{"status": 504}] * 4,
+        }))
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(len(self.calls_to("GET", path)), 3)
+        self.assertEqual(statuses, [(ENTRY, "error")])
+
+    def test_permanent_read_failures_are_not_retried(self):
+        path = f"repos/{REPO}/pulls/762"
+        for code in (401, 403, 404):
+            with self.subTest(code=code):
+                if self.log.exists():
+                    self.log.unlink()
+                proc, statuses = self.run_queue(self.signed_state({
+                    "GET " + path: [{"status": code}],
+                }))
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(len(self.calls_to("GET", path)), 1)
+                self.assertEqual(statuses, [(ENTRY, "error")])
+
+    def test_status_writes_are_not_retried(self):
+        path = f"repos/{REPO}/statuses/{HEAD}"
+        proc, statuses = self.run_queue(self.signed_state({
+            "POST " + path: [{"status": 503}],
+        }))
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(len(self.calls_to("POST", path)), 1)
+        self.assertEqual(statuses, [(HEAD, "success")])
 
     def test_real_shaped_ref_evaluates_the_current_head(self):
         # The ref's SHA is the base, which differs from the head: the
