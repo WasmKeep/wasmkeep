@@ -9,7 +9,25 @@ The text under a version's heading is its GitHub release text
 
 ## 0.17.1 (unreleased)
 
+### Added
+
+- **`wasmkeep_unverified_markers_refused_total`** (#484): actor requests
+  and WebSocket upgrades refused by the take or alarm hand-off marker
+  check, including on standalone nodes.
+
+### Changed
+
+- **`serve --node-file` rejects the three trace flags** (#484). Move
+  `otlp-endpoint`, `trace-sample` and `trace-trust-incoming` to
+  `[process]` before upgrading. Previously the file silently took precedence.
+
 ### Fixed
+
+- **Idle refused-actor cooldowns are swept without another refusal**
+  (#484). The expiry timer also removes entries whose last step ended
+  more than a minute ago. Forgetting an entry can only delay expiry.
+- **A bad actor-marker signature produces one warning per cause per
+  minute** (#484), including early refusals, instead of duplicate warnings.
 
 - **`repair` on a clean report raises a plan error other than a refusal**
   (#850). The loop that plans on a clean report (#835) returned the
@@ -103,9 +121,6 @@ The text under a version's heading is its GitHub release text
   torn, and a page count or a page that differs from the capture loses
   the capture, as before. No format changes; snapshots are byte for byte
   the same.
-- **`serve --node-file` rejects the three trace flags** (#484). Move
-  `otlp-endpoint`, `trace-sample` and `trace-trust-incoming` to
-  `[process]` before upgrading. Previously the file silently took precedence.
 
 - The Rust and TypeScript Redis clients now report an unknown outcome
   for server errors from `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `FCALL`
@@ -436,17 +451,13 @@ The text under a version's heading is its GitHub release text
   The node logs why, once a minute per cause (no signature, no secret
   loaded yet, the public port under `refuse`, or a bad, expired or
   misaddressed signature). A client sending either header also gets the
-  503 now, where it was served before. The marker check counts refusals
-  in `wasmkeep_unverified_markers_refused_total` and logs a bad signature
-  off the cluster port only once per cause per minute.
+  503 now, where it was served before.
 - **The cooldowns of actors refused here are bounded** (issue #484,
   item 4). An actor whose takeover waited on a recorded head that was
   not visible, or on its witness's store, kept its entry until it
   activated on this node again, for the life of the process. Past 10,000
   entries, a refusal of a new actor now drops those whose last step ended
-  more than a minute ago (at most one such sweep every 5 seconds).
-  The idle expiry timer also sweeps old entries without a new refusal.
-  An actor still cooling down is never dropped;
+  more than a minute ago (at most one such sweep every 5 seconds). An actor still cooling down is never dropped;
   one dropped starts its backoff again from the first step, and an idle
   expiry pass then reads its record's last write as its idle origin, so
   it expires later, never sooner.
