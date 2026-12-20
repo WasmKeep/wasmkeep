@@ -1234,6 +1234,19 @@ async fn durable_write_survives_failover(name: &str) {
     eprintln!("failover took {:?}", started.elapsed());
 }
 
+#[derive(Debug)]
+struct HeldListing {
+    prefix: String,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+#[derive(Debug)]
+struct HeldAlarmDelete {
+    entered: oneshot::Sender<object_store::path::Path>,
+    release: oneshot::Receiver<()>,
+}
+
 /// A bucket that can be cut off, as seen from one node.
 #[derive(Debug)]
 struct Flaky {
@@ -1295,6 +1308,8 @@ struct Flaky {
     /// Every alarm-index delete waits this many ms before it is sent: the
     /// caller's request is still open meanwhile (unlike `hold_alarm_deletes`).
     delay_alarm_deletes_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Hold one alarm-entry DELETE until released, without acknowledging it.
+    hold_next_alarm_delete: Arc<std::sync::Mutex<Option<HeldAlarmDelete>>>,
     held: Arc<std::sync::atomic::AtomicU32>,
     applied: Arc<std::sync::atomic::AtomicU32>,
     release: tokio::sync::watch::Sender<bool>,
@@ -1311,6 +1326,8 @@ struct Flaky {
     /// The next listing of exactly this prefix fails (a 5xx a later
     /// listing gets past); taken back to `None` when it does.
     fail_next_list_of: Arc<std::sync::Mutex<Option<String>>>,
+    /// Hold one exact listing before the underlying bucket sees it.
+    hold_next_list_of: std::sync::Mutex<Option<HeldListing>>,
     /// Fail membership reads without disrupting lease renewal or actor writes.
     fail_node_list: Arc<AtomicBool>,
     /// Every read of a lease object waits this many ms first.
@@ -1396,6 +1413,7 @@ impl Flaky {
     fn new(inner: Arc<dyn ObjectStore>, down: Arc<AtomicBool>) -> Self {
         Self {
             delay_alarm_deletes_ms: Arc::default(),
+            hold_next_alarm_delete: Arc::default(),
             no_handoff_word: Arc::default(),
             frozen_node_load: std::sync::Mutex::default(),
             lease_gets: Arc::default(),
@@ -1404,6 +1422,7 @@ impl Flaky {
             lease_get_release: std::sync::Mutex::default(),
             fail_control_list: Arc::default(),
             fail_next_list_of: Arc::default(),
+            hold_next_list_of: std::sync::Mutex::new(None),
             fail_node_list: Arc::default(),
             delay_lease_get_ms: Arc::default(),
             delay_node_gets_ms: Arc::default(),
@@ -1931,6 +1950,7 @@ impl ObjectStore for Flaky {
         let hang = Arc::clone(&self.hang_history_deletes);
         let hung = Arc::clone(&self.history_deletes_hung);
         let delay = Arc::clone(&self.delay_alarm_deletes_ms);
+        let next_alarm_delete = Arc::clone(&self.hold_next_alarm_delete);
         let unannounced = Arc::clone(&self.restore_requests_ended_without_outcome);
         let (inner, hold, held, applied, release) = (
             Arc::clone(&self.inner),
@@ -1945,6 +1965,7 @@ impl ObjectStore for Flaky {
                 let hang = hang.load(Ordering::SeqCst);
                 let hung = Arc::clone(&hung);
                 let delay = delay.load(Ordering::SeqCst);
+                let next_alarm_delete = Arc::clone(&next_alarm_delete);
                 let unannounced = Arc::clone(&unannounced);
                 let (inner, hold, held, applied, mut release) = (
                     Arc::clone(&inner),
@@ -1955,6 +1976,15 @@ impl ObjectStore for Flaky {
                 );
                 async move {
                     let path = location?;
+                    let held_delete = if path.as_ref().starts_with(&test_key(Family::Alarms, "")) {
+                        next_alarm_delete.lock().unwrap().take()
+                    } else {
+                        None
+                    };
+                    if let Some(HeldAlarmDelete { entered, release }) = held_delete {
+                        let _ = entered.send(path.clone());
+                        let _ = release.await;
+                    }
                     if hang
                         && (path.as_ref().contains("/wal/") || path.as_ref().contains("/snapshot/"))
                     {
@@ -2018,6 +2048,30 @@ impl ObjectStore for Flaky {
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
     {
         use futures_util::StreamExt as _;
+        let held = {
+            let mut held = self.hold_next_list_of.lock().unwrap();
+            if held
+                .as_ref()
+                .is_some_and(|held| prefix.is_some_and(|prefix| prefix.as_ref() == held.prefix))
+            {
+                held.take()
+            } else {
+                None
+            }
+        };
+        if let Some(HeldListing {
+            entered, release, ..
+        }) = held
+        {
+            let (inner, prefix) = (Arc::clone(&self.inner), prefix.cloned());
+            return futures_util::stream::once(async move {
+                let _ = entered.send(());
+                let _ = release.await;
+                inner.list(prefix.as_ref())
+            })
+            .flatten()
+            .boxed();
+        }
         let control = prefix.is_some_and(|p| p.as_ref().starts_with("control"));
         let armed = {
             let mut armed = self.fail_next_list_of.lock().unwrap();
