@@ -6,9 +6,8 @@
 //! changed, and every minute. The "stops serving within" bounds of
 //! `app_delete.rs` are unchanged, and hold on the marker too.
 //!
-//! This build's minor version is below the marker's floor, so the nodes
-//! here are put on the marker by a test hook
-//! (`apps::change_marker_in_force`), as a floor of 0.17 would.
+//! Tests can force the marker through `apps::change_marker_in_force`,
+//! independently of this build's minor version, as a floor of 0.17 would.
 
 use super::app_delete::{A_FEW_PERIODS, app_node_following, deploy};
 use super::*;
@@ -27,7 +26,7 @@ fn app_ref(store: &Arc<dyn ObjectStore>) -> AppRef {
 /// lands a tombstone with `delete_on_refuse` (an `app delete` meanwhile),
 /// and removes the object `lose_on_refuse` names (a collector's delete).
 #[derive(Debug)]
-struct Watched {
+pub(super) struct Watched {
     inner: Arc<dyn ObjectStore>,
     reads: Arc<std::sync::Mutex<std::collections::BTreeMap<String, usize>>>,
     refuse: Arc<std::sync::atomic::AtomicBool>,
@@ -37,7 +36,7 @@ struct Watched {
 
 impl Watched {
     #[allow(clippy::type_complexity)]
-    fn over(
+    pub(super) fn over(
         inner: &Arc<dyn ObjectStore>,
     ) -> (
         Arc<dyn ObjectStore>,
@@ -199,7 +198,7 @@ impl ObjectStore for Watched {
 }
 
 /// The reads of `apps/default/shop/<tail>` so far.
-fn reads_of(
+pub(super) fn reads_of(
     reads: &std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
     tail: &str,
 ) -> usize {
