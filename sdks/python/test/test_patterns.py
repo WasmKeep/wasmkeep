@@ -489,8 +489,11 @@ class Shard(unittest.TestCase):
             if change:
                 f = change.split(":")
                 lo, hi = span(f[3])
+                # A field "rN" past the peer gives the round (1 if none).
+                rnd = next((int(x[1:]) for x in f[5:] if x.startswith("r")), 1)
+                sealed = int(f[5]) if len(f) > 5 and not f[5].startswith("r") else 0
                 v.change = shard.ChangeView(
-                    f[0] == "src", None if f[1] == "-" else int(f[1]), f[2], "", lo, hi, "" if f[4] == "-" else M.shard(int(f[4])), round=1, sealed=int(f[5]) if len(f) > 5 else 0
+                    f[0] == "src", None if f[1] == "-" else int(f[1]), f[2], "", lo, hi, "" if f[4] == "-" else M.shard(int(f[4])), round=rnd, sealed=sealed
                 )
             out.append(v)
         return out
@@ -506,8 +509,9 @@ class Shard(unittest.TestCase):
             grant, last = f[3].split("/")
             current = None
             if grant != "-":
-                op, s = grant.split(":")
-                current = shard.Granted(int(op), M.shard(int(s)), "", "", 0, None)
+                # "op:source", or "op:source:target".
+                op, s, *t = grant.split(":")
+                current = shard.Granted(int(op), M.shard(int(s)), M.shard(int(t[0])) if t else "", "", 0, None)
             keeper = shard.KeeperStatus(current, int(last), [])
         shards = self.views(f[1])
         return shard.Report(highest, shard.analyze(M, highest, shards, keeper, m), shards, keeper, m)

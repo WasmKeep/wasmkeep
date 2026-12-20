@@ -805,7 +805,9 @@ impl Admin {
     /// Clears the `aside` range of shard `shard` that starts at `lo` (#686,
     /// item 4), for a held map only: reopens it when the map names that
     /// shard for all of it, or deletes its rows when the map names other
-    /// shards for all of it and `check` finds each part served once. Runs
+    /// shards for all of it and `check` finds each part served once. A copy
+    /// never opened (a target's, set aside with its change) is not reopened
+    /// while another shard holds a range over it (#835). Runs
     /// `check` first (with the bucket's highest shard number, as
     /// [`Admin::repair`]) and sends the count of rows it reported, so rows
     /// written since are never deleted. Deleting is the one deletion outside
@@ -820,104 +822,8 @@ impl Admin {
         how: auto::AsideHow,
     ) -> Result<(), Error> {
         let report = self.check(Some(highest))?;
-        let Some((hi, rows)) = report.lines.iter().find_map(|l| match l {
-            Line::Aside {
-                shard: s,
-                lo: l,
-                hi,
-                rows,
-            } if *s == shard && *l == lo => Some((*hi, *rows)),
-            _ => None,
-        }) else {
-            return Err(Error::Refused("check finds no such aside range".into()));
-        };
-        let map = report
-            .map
-            .clone()
-            .ok_or_else(|| Error::Refused("no map".into()))?;
+        let (hi, how) = aside_decision(&self.names, &report, shard, lo, how)?;
         let me = self.names.shard(shard);
-        let over: Vec<&directory::Entry> = map
-            .entries
-            .iter()
-            .filter(|e| e.lo < hi.unwrap_or(u64::MAX) && lo < e.hi.unwrap_or(u64::MAX))
-            .collect();
-        let end = |h: Option<u64>| h.map_or(u128::from(u64::MAX) + 1, u128::from);
-        let overlaps = |a: u64, b: Option<u64>| u128::from(a) < end(hi) && u128::from(lo) < end(b);
-        // Whether shard `n` serves all of `[a, b)`, by its own ranges.
-        let serves = |n: u64, a: u64, b: Option<u64>| -> bool {
-            let Some(Some(v)) = report.shards.get(n as usize) else {
-                return false;
-            };
-            let mut ranges: Vec<&restore::RangeView> = v
-                .ranges
-                .iter()
-                .filter(|r| r.state == State::Serving)
-                .collect();
-            ranges.sort_by_key(|r| r.lo);
-            let mut at = u128::from(a);
-            for r in ranges {
-                if u128::from(r.lo) <= at && at < end(r.hi) {
-                    at = end(r.hi);
-                }
-            }
-            at >= end(b)
-        };
-        let how = match how {
-            auto::AsideHow::Reopen => {
-                if !over.iter().all(|e| e.target == me) {
-                    return Err(Error::Refused(
-                        "the map does not name that shard for all of the range".into(),
-                    ));
-                }
-                // Nobody else serves any of it: reopened, it is served once.
-                let elsewhere = report.shards.iter().enumerate().any(|(n, v)| {
-                    n as u64 != shard
-                        && v.as_ref().is_some_and(|v| {
-                            v.ranges
-                                .iter()
-                                .any(|r| r.state == State::Serving && overlaps(r.lo, r.hi))
-                        })
-                });
-                if elsewhere {
-                    return Err(Error::Refused(
-                        "another shard already serves part of the range".into(),
-                    ));
-                }
-                auto::AsideHow::Reopen
-            }
-            auto::AsideHow::Drop { .. } => {
-                // No line that blocks, and every part of the range served
-                // by the shard the map names there.
-                if !report.clean() {
-                    return Err(Error::Refused(
-                        "check is not clean: drop an aside range only from a clean map".into(),
-                    ));
-                }
-                let covered = over.iter().all(|e| {
-                    let a = e.lo.max(lo);
-                    let b = match (e.hi, hi) {
-                        (Some(x), Some(y)) => Some(x.min(y)),
-                        (x, None) => x,
-                        (None, y) => y,
-                    };
-                    e.target != me
-                        && self
-                            .names
-                            .shard_number(&e.target)
-                            .is_some_and(|n| serves(n, a, b))
-                });
-                if over.is_empty() || !covered {
-                    return Err(Error::Refused(
-                        "another shard does not serve all of the range".into(),
-                    ));
-                }
-                auto::AsideHow::Drop {
-                    rows: rows.ok_or_else(|| {
-                        Error::Refused("the store does not count the range's rows".into())
-                    })?,
-                }
-            }
-        };
         let body = auto::encode_aside(lo, hi, how);
         let deadline = crate::now_ms().saturating_add(SETUP_FOR_MS);
         loop {
@@ -1044,8 +950,8 @@ impl Admin {
     }
     /// After a restore, with the map held (ADR 0049, section 9): `check`
     /// with `highest`, then the record's one rule, until the report is
-    /// clean or nothing more can be done by it. The directory decides who
-    /// serves, rows travel only by the protocol (a move, the one change a
+    /// clean, with no change left to end (#835), or nothing more can be
+    /// done by it. The directory decides who serves, rows travel only by the protocol (a move, the one change a
     /// held shard steps), and nothing is deleted outside it: of two copies
     /// it sets aside the one the directory does not name, and keeps an
     /// `incoming` range it cannot open. Returns the last report: what is
@@ -1117,6 +1023,144 @@ impl Admin {
         self.names.validate()?;
         Ok(directory::Client::new(self.names.directory()).entries()?)
     }
+}
+
+/// What `Admin::clear_aside` sends for the `aside` range of `shard` at `lo`,
+/// decided from `check`'s report: the range's end and the call, or why it
+/// is refused. A pure function of the report, tested on the model.
+#[cfg(feature = "actor")]
+pub(crate) fn aside_decision(
+    names: &Names,
+    report: &restore::Report,
+    shard: u64,
+    lo: u64,
+    how: auto::AsideHow,
+) -> Result<(Option<u64>, auto::AsideHow), Error> {
+    let Some((hi, rows)) = report.lines.iter().find_map(|l| match l {
+        Line::Aside {
+            shard: s,
+            lo: l,
+            hi,
+            rows,
+        } if *s == shard && *l == lo => Some((*hi, *rows)),
+        _ => None,
+    }) else {
+        return Err(Error::Refused("check finds no such aside range".into()));
+    };
+    let map = report
+        .map
+        .clone()
+        .ok_or_else(|| Error::Refused("no map".into()))?;
+    let me = names.shard(shard);
+    let over: Vec<&directory::Entry> = map
+        .entries
+        .iter()
+        .filter(|e| e.lo < hi.unwrap_or(u64::MAX) && lo < e.hi.unwrap_or(u64::MAX))
+        .collect();
+    let end = |h: Option<u64>| h.map_or(u128::from(u64::MAX) + 1, u128::from);
+    let overlaps = |a: u64, b: Option<u64>| u128::from(a) < end(hi) && u128::from(lo) < end(b);
+    // Whether shard `n` serves all of `[a, b)`, by its own ranges.
+    let serves = |n: u64, a: u64, b: Option<u64>| -> bool {
+        let Some(Some(v)) = report.shards.get(n as usize) else {
+            return false;
+        };
+        let mut ranges: Vec<&restore::RangeView> = v
+            .ranges
+            .iter()
+            .filter(|r| r.state == State::Serving)
+            .collect();
+        ranges.sort_by_key(|r| r.lo);
+        let mut at = u128::from(a);
+        for r in ranges {
+            if u128::from(r.lo) <= at && at < end(r.hi) {
+                at = end(r.hi);
+            }
+        }
+        at >= end(b)
+    };
+    let how = match how {
+        auto::AsideHow::Reopen => {
+            if !over.iter().all(|e| e.target == me) {
+                return Err(Error::Refused(
+                    "the map does not name that shard for all of the range".into(),
+                ));
+            }
+            // Nobody else serves any of it: reopened, it is served once.
+            let elsewhere = report.shards.iter().enumerate().any(|(n, v)| {
+                n as u64 != shard
+                    && v.as_ref().is_some_and(|v| {
+                        v.ranges
+                            .iter()
+                            .any(|r| r.state == State::Serving && overlaps(r.lo, r.hi))
+                    })
+            });
+            if elsewhere {
+                return Err(Error::Refused(
+                    "another shard already serves part of the range".into(),
+                ));
+            }
+            // A copy never opened (version 0, a target's incoming copy set
+            // aside) lacks what its source never sent it (#835): reopened
+            // while another shard holds a range over it, in any state, it
+            // would serve without rows only that one holds. It may be
+            // reopened once it is the only copy.
+            let never_opened = report
+                .shards
+                .get(shard as usize)
+                .and_then(Option::as_ref)
+                .and_then(|v| {
+                    v.ranges
+                        .iter()
+                        .find(|r| r.state == State::Aside && r.lo == lo)
+                })
+                .is_some_and(|r| r.version == 0);
+            let other = report.shards.iter().enumerate().find(|(n, v)| {
+                *n as u64 != shard
+                    && v.as_ref()
+                        .is_some_and(|v| v.ranges.iter().any(|r| overlaps(r.lo, r.hi)))
+            });
+            if never_opened && let Some((n, _)) = other {
+                return Err(Error::Refused(format!(
+                    "the range was never opened on {me}, and {} holds a range over it: \
+                     reopen or export that copy first",
+                    names.shard(n as u64)
+                )));
+            }
+            auto::AsideHow::Reopen
+        }
+        auto::AsideHow::Drop { .. } => {
+            // No line that blocks, and every part of the range served
+            // by the shard the map names there.
+            if !report.clean() {
+                return Err(Error::Refused(
+                    "check is not clean: drop an aside range only from a clean map".into(),
+                ));
+            }
+            let covered = over.iter().all(|e| {
+                let a = e.lo.max(lo);
+                let b = match (e.hi, hi) {
+                    (Some(x), Some(y)) => Some(x.min(y)),
+                    (x, None) => x,
+                    (None, y) => y,
+                };
+                e.target != me
+                    && names
+                        .shard_number(&e.target)
+                        .is_some_and(|n| serves(n, a, b))
+            });
+            if over.is_empty() || !covered {
+                return Err(Error::Refused(
+                    "another shard does not serve all of the range".into(),
+                ));
+            }
+            auto::AsideHow::Drop {
+                rows: rows.ok_or_else(|| {
+                    Error::Refused("the store does not count the range's rows".into())
+                })?,
+            }
+        }
+    };
+    Ok((hi, how))
 }
 
 #[cfg(feature = "actor")]

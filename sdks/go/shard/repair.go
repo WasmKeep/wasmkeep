@@ -208,7 +208,25 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 			s = c.Span
 		}
 		activated := grant != nil && activatedAt(grant.Target, grant.Op, s)
-		if asking && (grant == nil || activated) {
+		// The grant's target holding a copy of the grant's op (#835): the
+		// source, put back to before it learnt the op, would find that
+		// copy ahead of it once the hold is lifted, and the guard would
+		// empty it. The copy is set aside, its change ended, and the ask
+		// forgotten.
+		copied := false
+		if grant != nil {
+			if t, ok := names.ShardNumber(grant.Target); ok {
+				if tv := shardView(grant.Target); tv != nil {
+					if tc := tv.Change; tc != nil && !tc.Source && tc.Op != nil && *tc.Op == grant.Op && tc.Step == "incoming" {
+						copied = true
+						if asking {
+							steps = append(steps, Step{Kind: SetAside, Shard: t, Span: tc.Span, Op: grant.Op})
+						}
+					}
+				}
+			}
+		}
+		if asking && (grant == nil || activated || copied) {
 			steps = append(steps, Step{Kind: Adopt, Shard: n, How: "forget", Version: m.Version})
 		}
 	}
@@ -275,6 +293,8 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 				forget = "forget"
 			}
 		}
+		// The target holds a copy of this op it has not opened (#835).
+		copied := tc != nil && tc.Step == "incoming"
 		how := ""
 		switch c.Step {
 		// Past its commit, but the keeper or the map put back: it ends under
@@ -292,6 +312,13 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 		// names that knows it or holds nothing of the range.
 		case "closed", "sealed":
 			switch {
+			// Its target's copy of a later round (#835): the source was put
+			// back past a reopening, and the copy holds rows of the round it
+			// lost. Taken on from its commit, the target would refuse its
+			// open as not sealed and the guard would empty the copy:
+			// cancelled instead, the copy set aside first.
+			case copied && tc.Round > c.Round:
+				how = "cancel"
 			case opened || (named && !ended && (knows || !holds)):
 				how = "commit"
 			case serves:
@@ -303,7 +330,12 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 			switch {
 			case opened || serves:
 				how = forget
-			case ungranted:
+			// Ungranted, or its target holding a copy (#835): a source put
+			// back inside its copy, the keeper still granting, would find
+			// that copy ahead of it once the hold is lifted, and the guard
+			// would empty it. Cancelled under the hold, the copy set aside
+			// first. One whose target holds nothing is left alone.
+			case ungranted || copied:
 				how = "cancel"
 			}
 		}
@@ -478,8 +510,8 @@ func repairing(r Report) bool {
 
 // Repair runs after a restore, with the map held, once check has read
 // every shard up to highest: it applies the record's one rule until the
-// report is clean or nothing more can be done by it. The directory decides
-// who serves, rows travel only by the protocol (a move, the one change a
+// report is clean, with no change left to end (#835), or nothing more can
+// be done by it. The directory decides who serves, rows travel only by the protocol (a move, the one change a
 // held shard steps), and nothing is deleted outside it: of two copies it
 // sets aside the one the directory does not name, and keeps an incoming
 // range it cannot open. Returns the last report: what is left in it is the
@@ -503,10 +535,20 @@ func (a *Admin) Repair(highest uint64) (Report, error) {
 			a.io.SleepMs(50)
 			continue
 		}
-		if report.Clean() {
-			return report, nil
-		}
+		// A clean report may still hold a change the hold must end (#835:
+		// a source put back inside its copy, the keeper still granting,
+		// its target holding a copy the guard would empty once the hold is
+		// lifted). Its plan runs when it has a step past the counters.
 		steps, err := RepairPlan(a.names, report)
+		if report.Clean() {
+			acts := false
+			for _, s := range steps {
+				acts = acts || s.Kind != Raise
+			}
+			if err != nil || !acts {
+				return report, nil
+			}
+		}
 		if err != nil {
 			return Report{}, err
 		}

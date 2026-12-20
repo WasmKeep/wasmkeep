@@ -1408,8 +1408,15 @@ fn shard_view(names: &Names, s: &str) -> Option<ShardView> {
             lo,
             hi,
             peer: p[4].parse().map_or(String::new(), |n| names.shard(n)),
-            round: 1,
-            sealed: p.get(5).map_or(0, |s| s.parse().unwrap()),
+            // A field "rN" past the peer gives the round (1 if none).
+            round: p[5.min(p.len())..]
+                .iter()
+                .find_map(|f| f.strip_prefix('r'))
+                .map_or(1, |r| r.parse().unwrap()),
+            sealed: p
+                .get(5)
+                .filter(|s| !s.starts_with('r'))
+                .map_or(0, |s| s.parse().unwrap()),
         }
     });
     Some(ShardView {
@@ -1608,13 +1615,17 @@ fn repair_vectors() {
         let keeper = (p[3] != "!").then(|| {
             let (grant, ended) = p[3].split_once('/').unwrap();
             KeeperStatus {
-                current: grant.split_once(':').map(|(op, n)| Granted {
-                    op: op.parse().unwrap(),
-                    source: names.shard(n.parse().unwrap()),
-                    target: String::new(),
-                    state: "granted".into(),
-                    begun: 0,
-                    ended: None,
+                // "op:source", or "op:source:target".
+                current: grant.split_once(':').map(|(op, rest)| {
+                    let (n, t) = rest.split_once(':').unwrap_or((rest, ""));
+                    Granted {
+                        op: op.parse().unwrap(),
+                        source: names.shard(n.parse().unwrap()),
+                        target: t.parse().map_or(String::new(), |t| names.shard(t)),
+                        state: "granted".into(),
+                        begun: 0,
+                        ended: None,
+                    }
                 }),
                 last_ended: ended.parse().unwrap(),
                 changes: vec![],
