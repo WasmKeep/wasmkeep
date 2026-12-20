@@ -135,6 +135,10 @@ struct Shared {
     /// (#627).
     narrowed: tokio::sync::watch::Receiver<bool>,
     state: tokio::sync::Mutex<State>,
+    /// A pending end or the final outcome: what a call that finds the
+    /// state lock taken answers. Published before an end queues for the
+    /// lock; a call already holding it can still record its own outcome.
+    ending: std::sync::Mutex<Option<Ended>>,
     timer: std::sync::Mutex<Option<tokio::task::AbortHandle>>,
 }
 
@@ -160,6 +164,17 @@ impl Shared {
         }
     }
 
+    /// What a call answers when it finds the transaction's lock taken: the
+    /// error of a transaction ended, if the node is rolling it back (the
+    /// timer's rollback is the same expiry as a call finds later), else
+    /// that a call is in flight.
+    fn locked(&self) -> Failure {
+        match *lock(&self.ending) {
+            Some(why) => why.failure(),
+            None => in_flight(),
+        }
+    }
+
     fn stop_timer(&self) {
         if let Some(timer) = lock(&self.timer).take() {
             timer.abort();
@@ -169,14 +184,22 @@ impl Shared {
     /// Ends the transaction if it is still open (`why`), rolling it back;
     /// waits for a call in flight on it to end first.
     async fn end(&self, why: Ended) {
+        // The mutex can reserve its next turn for us before this task
+        // resumes. Calls during that handoff must see the pending end,
+        // while an outcome already recorded by the holder takes priority.
+        lock(&self.ending).get_or_insert(why);
         let mut state = self.state.lock().await;
         if let State::Open(_) = &*state {
             let State::Open(lent) = std::mem::replace(&mut *state, State::Ended(why)) else {
                 return;
             };
-            self.open.store(false, Ordering::SeqCst);
+            self.ended(&mut state, why);
             self.count_rollback(why);
             roll_back(*lent).await;
+        } else if let State::Ended(why) = &*state {
+            // A call dropped while holding the connection leaves Broken
+            // in state without going through `ended`.
+            *lock(&self.ending) = Some(*why);
         }
     }
 
@@ -192,29 +215,25 @@ impl Shared {
                 Err(why.failure())
             }
             State::Open(lent) if self.revoked.load(Ordering::SeqCst) => {
-                *state = State::Ended(Ended::WithItsEvent);
-                self.open.store(false, Ordering::SeqCst);
+                self.ended(state, Ended::WithItsEvent);
                 self.count_rollback(Ended::WithItsEvent);
                 roll_back(*lent).await;
                 Err(Ended::WithItsEvent.failure())
             }
             State::Open(lent) if *self.narrowed.borrow() => {
-                *state = State::Ended(Ended::Narrowed);
-                self.open.store(false, Ordering::SeqCst);
+                self.ended(state, Ended::Narrowed);
                 self.count_rollback(Ended::Narrowed);
                 roll_back(*lent).await;
                 Err(Ended::Narrowed.failure())
             }
             State::Open(lent) if *self.connectors.closing().borrow() => {
-                *state = State::Ended(Ended::Closed);
-                self.open.store(false, Ordering::SeqCst);
+                self.ended(state, Ended::Closed);
                 self.count_rollback(Ended::Closed);
                 roll_back(*lent).await;
                 Err(Ended::Closed.failure())
             }
             State::Open(lent) if Instant::now() >= self.deadline => {
-                *state = State::Ended(Ended::TimedOut);
-                self.open.store(false, Ordering::SeqCst);
+                self.ended(state, Ended::TimedOut);
                 self.count_rollback(Ended::TimedOut);
                 roll_back(*lent).await;
                 Err(Failure::Timeout)
@@ -225,6 +244,7 @@ impl Shared {
 
     fn ended(&self, state: &mut State, why: Ended) {
         *state = State::Ended(why);
+        *lock(&self.ending) = Some(why);
         self.open.store(false, Ordering::SeqCst);
     }
 
@@ -238,7 +258,10 @@ impl Shared {
         let lent = match self.state.try_lock() {
             Ok(mut state) => {
                 match std::mem::replace(&mut *state, State::Ended(Ended::WithItsEvent)) {
-                    State::Open(lent) => Some(lent),
+                    State::Open(lent) => {
+                        *lock(&self.ending) = Some(Ended::WithItsEvent);
+                        Some(lent)
+                    }
                     ended @ State::Ended(_) => {
                         *state = ended;
                         None
@@ -346,7 +369,7 @@ impl TxHandle {
             unreachable!("one statement")
         };
         let Ok(mut state) = shared.state.try_lock() else {
-            return Err(in_flight());
+            return Err(shared.locked());
         };
         let now = Instant::now();
         let asked = timeout_ms.map_or(super::pool::DEFAULT_TIMEOUT, |ms| {
@@ -463,7 +486,7 @@ impl TxHandle {
     async fn commit_counted(&self, event_deadline: Instant) -> Result<(), Failure> {
         let shared = &self.shared;
         let Ok(mut state) = shared.state.try_lock() else {
-            return Err(in_flight());
+            return Err(shared.locked());
         };
         if let State::Ended(why) = &*state {
             return Err(why.failure());
@@ -494,10 +517,14 @@ impl TxHandle {
                 shared.count_rollback(why);
                 // The outcome is known: the reset after it only decides
                 // whether the connection is reused. Through a pooler a
-                // COMMIT that kept nothing leaves no reset to trust.
+                // COMMIT that kept nothing leaves no reset to trust. The
+                // guest waits for it: no longer than the call has left (a
+                // connection whose reset is not answered then is closed),
+                // and never past `ROLLBACK_WAIT`.
+                let reset_end = end.min(Instant::now() + ROLLBACK_WAIT);
                 let reset = match lent.wire() {
                     Some(conn) => {
-                        tokio::time::timeout(ROLLBACK_WAIT, conn.reset_after(status)).await
+                        tokio::time::timeout_at(reset_end, conn.reset_after(status)).await
                     }
                     None => Ok(false),
                 };
@@ -552,7 +579,7 @@ impl TxHandle {
     pub(crate) async fn rollback(&self) -> Result<(), Failure> {
         let shared = &self.shared;
         let Ok(mut state) = shared.state.try_lock() else {
-            return Err(in_flight());
+            return Err(shared.locked());
         };
         let lent = shared.take(&mut state).await?;
         shared.ended(&mut state, Ended::RolledBack);
@@ -756,6 +783,7 @@ async fn begin_counted(
         revoked: AtomicBool::new(false),
         narrowed: lent.revocation(),
         state: tokio::sync::Mutex::new(State::Open(Box::new(lent))),
+        ending: std::sync::Mutex::new(None),
         timer: std::sync::Mutex::new(None),
     });
     // The node's own bound: rolled back at the deadline, whatever the guest

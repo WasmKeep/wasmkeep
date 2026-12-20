@@ -100,6 +100,11 @@ enum Mode {
     /// SQLSTATE 08P01 at `ERROR`, the session kept (`ReadyForQuery`
     /// follows), as PostgreSQL answers a bind that does not fit.
     ProtocolError,
+    /// As `Answer`, but a `ROLLBACK`, once read, is never answered: the
+    /// client's wait for it runs to its bound.
+    StallAtRollback,
+    /// As `Answer`, but `DISCARD ALL`, once read, is never answered.
+    StallAtReset,
 }
 
 #[derive(Default)]
@@ -472,6 +477,11 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 }
                 if sql == "ROLLBACK" {
                     in_tx = false;
+                    if mode == Mode::StallAtRollback {
+                        let mut sink = [0u8; 256];
+                        while socket.read(&mut sink).await? > 0 {}
+                        return Ok(());
+                    }
                 }
                 if sql == "COMMIT" {
                     in_tx = false;
@@ -527,6 +537,11 @@ async fn run_session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     out.extend(ready(b'I'));
                     socket.write_all(&out).await?;
                     continue;
+                }
+                if sql == "DISCARD ALL" && mode == Mode::StallAtReset {
+                    let mut sink = [0u8; 256];
+                    while socket.read(&mut sink).await? > 0 {}
+                    return Ok(());
                 }
                 let mut out = complete(&sql);
                 out.extend(ready(b'I'));
@@ -3875,6 +3890,106 @@ async fn the_node_rolls_back_at_the_timeout_and_later_calls_time_out() {
         Failure::Timeout
     );
     eventually("cancelled", || s.seen.cancels.load(Ordering::SeqCst) == 1).await;
+}
+
+/// A call on a transaction whose timer is rolling it back answers what a
+/// call on an expired one does (`timeout`), not "already in flight".
+#[tokio::test]
+async fn a_call_during_the_timers_rollback_times_out() {
+    let s = server(Mode::StallAtRollback).await;
+    let c = tx_connectors(&s, 2, Some(200));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    eventually("the timer's ROLLBACK is in flight", || {
+        statements(&s).contains(&"ROLLBACK".to_owned())
+    })
+    .await;
+    // Its answer never comes: the rollback holds the transaction for its
+    // wait.
+    assert_eq!(
+        tx.run(far(), tx_insert(2), None).await.unwrap_err(),
+        Failure::Timeout
+    );
+    assert_eq!(tx.commit(far()).await.unwrap_err(), Failure::Timeout);
+    assert_eq!(tx.rollback().await.unwrap_err(), Failure::Timeout);
+}
+
+/// The timer can own the next lock turn before it resumes to send
+/// ROLLBACK. Calls in that handoff have already passed the deadline.
+#[tokio::test]
+async fn a_call_while_the_expired_timer_waits_for_the_statement_times_out() {
+    let s = server(Mode::StallAtRollback).await;
+    let c = tx_connectors(&s, 2, Some(200));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let mut statement = Box::pin(tx.run(far(), tx_insert(1), None));
+    assert!(futures_util::poll!(statement.as_mut()).is_pending());
+    assert!(matches!(
+        tx.rollback().await,
+        Err(Failure::NotAllowed(ref why)) if why.contains("in flight")
+    ));
+    eventually("insert sent", || statements(&s).len() == 2).await;
+    // Leave the answered statement unpolled while the timer queues for
+    // its lock. Completing it and making the next call do not yield.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    statement.await.unwrap();
+    assert_eq!(tx.rollback().await, Err(Failure::Timeout));
+    assert_eq!(tx.commit(far()).await, Err(Failure::Timeout));
+    assert_eq!(
+        tx.run(far(), tx_insert(2), None).await.unwrap_err(),
+        Failure::Timeout
+    );
+    eventually("the timer sent ROLLBACK", || {
+        statements(&s).contains(&"ROLLBACK".to_owned())
+    })
+    .await;
+    assert_eq!(tx.rollback().await, Err(Failure::Timeout));
+}
+
+/// A timer queued behind a COMMIT cannot replace its known outcome.
+#[tokio::test]
+async fn a_commit_answer_wins_over_the_timer_waiting_for_its_lock() {
+    let s = server(Mode::Answer).await;
+    let c = tx_connectors(&s, 2, Some(200));
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    let mut commit = Box::pin(tx.commit(far()));
+    assert!(futures_util::poll!(commit.as_mut()).is_pending());
+    eventually("COMMIT sent", || {
+        statements(&s).contains(&"COMMIT".to_owned())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    commit.await.unwrap();
+    let ended = Failure::NotAllowed("the transaction has ended: it was committed".into());
+    assert_eq!(tx.rollback().await, Err(ended.clone()));
+    assert_eq!(tx.commit(far()).await, Err(ended.clone()));
+    assert_eq!(tx.run(far(), tx_insert(1), None).await.unwrap_err(), ended);
+    assert!(!statements(&s).contains(&"ROLLBACK".to_owned()));
+}
+
+/// The reset after a `COMMIT` that answered is waited for no longer than
+/// the call has left: the guest is not held past its deadline for it.
+#[tokio::test]
+async fn the_reset_after_a_commit_is_bound_by_the_calls_deadline() {
+    let s = server(Mode::StallAtReset).await;
+    let c = tx_connectors(&s, 2, None);
+    let mut ev = EventTransactions::default();
+    let tx = begun(&mut ev, &c).await;
+    tx.run(far(), tx_insert(1), None).await.unwrap();
+    let started = std::time::Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    // The COMMIT was answered: its outcome is the answer, however the
+    // reset fares.
+    tx.commit(deadline).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "{:?}",
+        started.elapsed()
+    );
+    // The connection whose reset went unanswered is closed, not reused.
+    eventually("closed", || c.counts("main") == Some((0, 0, 0))).await;
 }
 
 /// `main` on `url` for app `app` (pool 2, transactions `tx_ms` long), as
