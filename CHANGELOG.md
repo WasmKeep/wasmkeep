@@ -24,6 +24,9 @@ The text under a version's heading is its GitHub release text
   runbook name the two other actions `repair` takes on a clean report,
   and the ADR a cause of a target round ahead of its source with no
   restore.
+- Release and mixed-version checks now require cosign 3 to verify the
+  signed checksums. The mixed-version check preserves unmarked source
+  directories and extracts the verified binary afresh on every run.
 
 ## 0.17.0 (unreleased)
 

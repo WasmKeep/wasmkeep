@@ -404,7 +404,10 @@ def check_assets(sums_text, assets):
         parts = line.split(maxsplit=1)
         if len(parts) != 2 or not re.fullmatch(r'[0-9a-f]{64}', parts[0]):
             return [f'SHA256SUMS: not a checksum line: {line!r}']
-        sums[parts[1].lstrip('*')] = parts[0]
+        name = parts[1].removeprefix('*')
+        if name in sums:
+            return [f'SHA256SUMS: duplicate file: {name}']
+        sums[name] = parts[0]
     if not sums:
         return ['SHA256SUMS lists no file']
     signed = set(sums) | {'SHA256SUMS'}
