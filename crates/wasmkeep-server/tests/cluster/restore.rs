@@ -58,15 +58,30 @@ async fn restore_fence_stops_nodes_and_invalidates_offline_files() {
     .await;
     assert_eq!(read(other.addr, "unrelated").await, "0");
     let dir = tempfile::tempdir().unwrap();
-    let (node, follows) = app_node_following("restore-node", dir.path(), &store)
+    let (watched, reads, _) = super::change_marker::Watched::over(&store);
+    let (node, follows) = app_node_following("restore-node", dir.path(), &watched)
         .await
         .unwrap();
     assert_eq!(read(node.addr, "old").await, "0");
+    // The second marker read follows the initial full read. Publishing
+    // after it cannot be noticed incidentally by that initial scan.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while super::change_marker::reads_of(&reads, "changed") < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the restore follower never completed its initial full read");
     store
         .put(
             &Key::from("apps/default/shop/restoring"),
             b"run".to_vec().into(),
         )
+        .await
+        .unwrap();
+    // Like the restore executor, announce the fence after writing it:
+    // from floor 0.17 the follower otherwise waits for its minute fallback.
+    wasmkeep_server::apps::announce_change(store.as_ref(), "", "default", "shop")
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), node.service.app_deleted())
@@ -88,6 +103,9 @@ async fn restore_fence_stops_nodes_and_invalidates_offline_files() {
     // that synthetic request, then drive the real CLI executor end to end.
     store
         .delete(&Key::from("apps/default/shop/restoring"))
+        .await
+        .unwrap();
+    wasmkeep_server::apps::announce_change(store.as_ref(), "", "default", "shop")
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
