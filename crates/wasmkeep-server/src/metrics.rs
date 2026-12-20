@@ -689,6 +689,8 @@ pub(crate) struct Metrics {
     /// Node calls refused because their signature did not hold: bad,
     /// expired, or made for another node id.
     pub(crate) signatures_bad: AtomicU64,
+    /// Actor requests and upgrades refused by the hop marker check.
+    pub(crate) unverified_markers_refused: AtomicU64,
     /// WebSockets this node closed with 1012 because it no longer owned
     /// their actor, by how it found out (`event`, `sweep`, `lease_lapse`,
     /// `drain`, `move`).

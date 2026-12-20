@@ -9,7 +9,25 @@ The text under a version's heading is its GitHub release text
 
 ## 0.17.1 (unreleased)
 
+### Added
+
+- **`wasmkeep_unverified_markers_refused_total`** (#484): actor requests
+  and WebSocket upgrades refused by the take or alarm hand-off marker
+  check, including on standalone nodes.
+
+### Changed
+
+- **`serve --node-file` rejects the three trace flags** (#484). Move
+  `otlp-endpoint`, `trace-sample` and `trace-trust-incoming` to
+  `[process]` before upgrading. Previously the file silently took precedence.
+
 ### Fixed
+
+- **Idle refused-actor cooldowns are swept without another refusal**
+  (#484). The expiry timer also removes entries whose last step ended
+  more than a minute ago. Forgetting an entry can only delay expiry.
+- **A bad actor-marker signature produces one warning per cause per
+  minute** (#484), including early refusals, instead of duplicate warnings.
 
 - **`repair` on a clean report raises a plan error other than a refusal**
   (#850). The loop that plans on a clean report (#835) returned the

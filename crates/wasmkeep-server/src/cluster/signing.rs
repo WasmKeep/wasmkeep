@@ -161,14 +161,14 @@ impl Cluster {
         req: &Request<B>,
     ) -> Response<HyperOutgoingBody> {
         let on_cluster_port = req.extensions().get::<ArrivedOnClusterPort>().is_some();
-        let why = if !req.headers().contains_key(INTERNAL) {
-            MARKER_UNSIGNED
-        } else if self.secret.get().is_none() {
-            MARKER_NO_SECRET
-        } else if self.refuse_plaintext && !on_cluster_port {
-            MARKER_PUBLIC_PORT
-        } else {
-            MARKER_BAD_SIGNATURE
+        let why = match req.headers().get(INTERNAL) {
+            None => MARKER_UNSIGNED,
+            Some(_) if self.secret.get().is_none() => MARKER_NO_SECRET,
+            Some(_) if self.refuse_plaintext && !on_cluster_port => MARKER_PUBLIC_PORT,
+            // A non-text header never reached signature verification.
+            Some(given) if given.to_str().is_err() => MARKER_BAD_SIGNATURE,
+            // check_hop already logged the bad signature.
+            Some(_) => return hop_refusal(req.headers()),
         };
         if self.refusal_log_due_now(why) {
             tracing::warn!(
@@ -795,7 +795,15 @@ impl Cluster {
                 if on_cluster_port {
                     return HopCheck::Refused(BAD_SIGNATURE);
                 }
-                self.note_refused(BAD_SIGNATURE_WHY);
+                // Log at verification: routing can stop before the actor
+                // handler (e.g. an oversized body or malformed path).
+                self.note_refused(
+                    if path.starts_with("/actor/") && carries_hop_marker(headers) {
+                        MARKER_BAD_SIGNATURE
+                    } else {
+                        BAD_SIGNATURE_WHY
+                    },
+                );
                 HopCheck::Outside
             }
         }

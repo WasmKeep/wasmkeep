@@ -685,6 +685,12 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
         "Node calls refused because their signature did not hold (bad, expired or misaddressed).",
         m.signatures_bad.load(Ordering::Relaxed),
     );
+    counter(
+        &mut out,
+        "wasmkeep_unverified_markers_refused_total",
+        "Actor requests and upgrades refused for an unverified take or alarm hand-off marker.",
+        m.unverified_markers_refused.load(Ordering::Relaxed),
+    );
     family(
         &mut out,
         "wasmkeep_websocket_owner_closes_total",
