@@ -196,6 +196,10 @@ The text under a version's heading is its GitHub release text
   longer than the call has left (at most 1 s, as before). The docs say
   which rollbacks `wasmkeep_connect_rollback_seconds` observes, and the
   MySQL page gives the order of the password replacement and the cut.
+- **A server-closed WebSocket keeps its slot until the client replies or
+  the close wait expires**, even when its writer finishes before the
+  reader observes the close notification. A load move or drain can no
+  longer pass that socket's close wait because of this race.
 - **`repair` no longer drops a target's copy when it cancels a change**
   (#830, ADR 0049, amendment of 2026-12-19). When a shard was put back
   behind its change's target and the keeper no longer held the grant,
