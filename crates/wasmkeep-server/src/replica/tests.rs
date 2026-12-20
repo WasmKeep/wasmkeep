@@ -2158,7 +2158,8 @@ fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
 /// starts (the actor, the generation, its source and the witness its
 /// record names) and one when it ends (duration, head and segments), and
 /// nothing per segment: an activation is never silent at INFO.
-#[tokio::test]
+// Keep the real lease renewing while synchronous SQLite setup runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_acquired_restore_logs_one_line_at_its_start_and_one_at_its_end() {
     use crate::cluster::LeaseHold;
     use wasmkeep_cluster::lease::LeaseConfig;

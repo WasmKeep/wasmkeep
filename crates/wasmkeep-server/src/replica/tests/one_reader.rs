@@ -1056,7 +1056,8 @@ async fn the_listing_that_seeds_a_first_generation_is_made_again_when_silent() {
 /// hold: its listing goes silent once, one of its reads is refused once
 /// and one's body ends short once. It lists again, reads both objects
 /// again, and verifies the same head as the replica that wrote them.
-#[tokio::test]
+// Keep the real lease renewing while synchronous SQLite setup runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restore_gets_past_a_silent_listing_a_refused_read_and_a_short_body() {
     use crate::cluster::LeaseHold;
     use crate::replica::{Replica, SnapshotKind};

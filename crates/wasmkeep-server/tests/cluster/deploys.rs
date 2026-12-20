@@ -1494,10 +1494,11 @@ async fn an_unreadable_local_marker_keeps_the_app_and_makes_the_node_not_ready()
         .await
         .unwrap();
     let dir = tempfile::tempdir().unwrap();
+    let (watched, reads, _) = super::change_marker::Watched::over(&store);
     let (_a, service) = node_app(
         "a",
         dir.path(),
-        &store,
+        &watched,
         Duration::from_secs(30),
         Duration::from_millis(100),
     )
@@ -1517,6 +1518,15 @@ async fn an_unreadable_local_marker_keeps_the_app_and_makes_the_node_not_ready()
         }
     };
     wait_for(None).await;
+    // Finish the initial full read before changing either marker, so it
+    // cannot incidentally discover the synthetic recreation below.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while super::change_marker::reads_of(&reads, "changed") < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the deploy follower never completed its initial full read");
     // As after a `--recreate`: the local copy first, then the bucket's.
     let local = service.local_app_dir().to_path_buf();
     std::fs::create_dir_all(&local).unwrap();
@@ -1528,6 +1538,10 @@ async fn an_unreadable_local_marker_keeps_the_app_and_makes_the_node_not_ready()
     std::fs::write(local.join("kept"), b"state").unwrap();
     std::fs::remove_file(local.join(".recreated")).unwrap();
     std::fs::create_dir(local.join(".recreated")).unwrap();
+    // A recreate announces its changed key. Do so after making the local
+    // marker unreadable, so the follower cannot consume the announcement
+    // while that marker still reads successfully.
+    app.announce_change().await.unwrap();
     wait_for(Some("cannot apply the deployed version")).await;
     assert_eq!(std::fs::read(local.join("kept")).unwrap(), b"state");
     std::fs::remove_dir(local.join(".recreated")).unwrap();
