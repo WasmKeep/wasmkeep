@@ -23,6 +23,33 @@ The text under a version's heading is its GitHub release text
 
 ### Fixed
 
+- **Moves and drains: follow-ups** (#848).
+  - A move's job checks once more, after its flush and just before it
+    releases the actor, that the node is not draining and that the
+    target can still take actors. The last check ran before the job was
+    queued, up to the queue's wait and the flush earlier. If the target
+    started draining meanwhile, it refused the take, and the actor was
+    held by no node until its next event. The job now keeps the actor
+    instead, and the move is tried again later.
+  - A drain's hand-over waits for its job as a move does: its 30 s cover
+    the queue and the job's start, and a job that started is waited for
+    while the actor stays marked closing. Before, a hand-over whose job
+    ran past the wait dropped that mark while the job still flushed. A
+    client reconnecting in that gap opened a socket that the next pass
+    closed with 1012, and that socket's close event was lost. A job that
+    starts after the wait now does nothing, and the next pass hands the
+    actor over.
+  - A move task that panics now gives back its slot among the moves
+    under way and its socket reservation. Before, both were kept for
+    good, and the actor was never moved again by that node. The
+    reservation is charged in full, since what the move closed is
+    unknown.
+  - Placement's per-peer budget forgets nodes gone from the view, as
+    the budget of moves by load does. A cluster whose nodes keep coming
+    back under new ids no longer grows it.
+- TypeScript build tooling updates weval to 0.5.2, removing the vulnerable
+  `tar` dependency and its archive helpers from the npm lockfile (#863).
+  SDK interfaces and runtime behavior are unchanged.
 - Secrets commands and follower logs report bucket-error categories without
   copying raw provider diagnostics, response bodies or request URLs.
 - **Idle refused-actor cooldowns are swept without another refusal**
@@ -48,7 +75,7 @@ The text under a version's heading is its GitHub release text
   signed checksums. The mixed-version check preserves unmarked source
   directories and extracts the verified binary afresh on every run.
 
-## 0.17.0 (unreleased)
+## 0.17.0 (2026-12-20)
 
 ### Added
 
@@ -330,30 +357,6 @@ The text under a version's heading is its GitHub release text
   is not held, and a source that cancelled itself before the hold, can
   still lose a target's newer copy, until the guard itself sets the
   copy aside.
-- **Moves and drains: follow-ups** (#848).
-  - A move's job checks once more, after its flush and just before it
-    releases the actor, that the node is not draining and that the
-    target can still take actors. The last check ran before the job was
-    queued, up to the queue's wait and the flush earlier. If the target
-    started draining meanwhile, it refused the take, and the actor was
-    held by no node until its next event. The job now keeps the actor
-    instead, and the move is tried again later.
-  - A drain's hand-over waits for its job as a move does: its 30 s cover
-    the queue and the job's start, and a job that started is waited for
-    while the actor stays marked closing. Before, a hand-over whose job
-    ran past the wait dropped that mark while the job still flushed. A
-    client reconnecting in that gap opened a socket that the next pass
-    closed with 1012, and that socket's close event was lost. A job that
-    starts after the wait now does nothing, and the next pass hands the
-    actor over.
-  - A move task that panics now gives back its slot among the moves
-    under way and its socket reservation. Before, both were kept for
-    good, and the actor was never moved again by that node. The
-    reservation is charged in full, since what the move closed is
-    unknown.
-  - Placement's per-peer budget forgets nodes gone from the view, as
-    the budget of moves by load does. A cluster whose nodes keep coming
-    back under new ids no longer grows it.
 - **An `actors.call` whose callee gave no answer now says why** (#814).
   If the callee's event ended without answering, the caller got
   `failed:callee unavailable` with no cause, and the node neither

@@ -2,8 +2,9 @@
 
 - Status: accepted (2026-12-18; proposed 2026-12-15) for its `0.17` stage
   ([section 5](#5-staging-and-measurement)): the targets of section 2 and
-  the options staged there are what `0.17` builds toward. Nothing is built
-  yet. The later stage is listed and not decided. A design record: it sets
+  the options staged there are what `0.17` builds toward. Parts shipped in
+  0.16.1 and 0.17.0; see the implementation status below. The later stage
+  is listed and not decided. A design record: it sets
   targets and ranks options. Each option that changes a protocol gets its
   own amendment or record when it is built, and none of them is accepted
   by this one.
@@ -35,6 +36,25 @@ Prices used for scale: a write-class request (PUT, and LIST on most
 providers) at $0.005 per 1,000, a GET at $0.0004 per 1,000, a month of
 30 days. A LIST costs as much as 12.5 GETs. Storage is under 1 % of every
 bill measured; requests are the bill.
+
+### Implementation status (2026-12-20)
+
+The release numbers below identify shipped changes, not proof that every
+numerical target in this record has been met.
+
+- **0.16.1:** request attribution by key family and its harness support
+  (option 1), the first removal-throughput step of option 4 (class
+  fairness, backlog-dependent parallelism and batched generation-floor
+  updates), and the alarm-entry rule from option 5
+  ([release notes](../../CHANGELOG.md#0161-2026-12-19)). Sharing removal
+  work across all live nodes and the remaining tuning are separate work.
+- **0.17.0:** shared heartbeat reads (option 2) and the per-app change
+  marker (option 3). The marker takes effect after the app's upgrade
+  floor is finalized to 0.17
+  ([release notes](../../CHANGELOG.md#0170-2026-12-20),
+  [upgrade guide](../deploy/upgrading-to-0.17.md)).
+- The measurement rows, later options and conclusions marked unverified
+  below remain requirements or proposals, not shipped guarantees.
 
 ## 1. Context: where objects and requests come from
 
