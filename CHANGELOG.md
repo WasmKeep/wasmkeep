@@ -7,7 +7,7 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## 0.17.1 (unreleased)
+## 0.17.1 (2026-12-20)
 
 ### Added
 
@@ -74,6 +74,14 @@ The text under a version's heading is its GitHub release text
 - Release and mixed-version checks now require cosign 3 to verify the
   signed checksums. The mixed-version check preserves unmarked source
   directories and extracts the verified binary afresh on every run.
+
+### Known limitations
+
+- Shard restores still require the documented hold, check and repair
+  procedure. The remaining restore-safety cases in #835 and #836 are not
+  fixed by this patch. See [backup and restore](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
+- Automatic moves by load remain off by default while #799's acceptance
+  checks are incomplete.
 
 ## 0.17.0 (2026-12-20)
 

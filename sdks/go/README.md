@@ -51,7 +51,7 @@ TinyGo against the WIT the module ships (`wit/`), and serve it (see also
 
 ```bash
 go mod init hits
-go get github.com/wasmkeep/wasmkeep/sdks/go@v0.16.1
+go get github.com/wasmkeep/wasmkeep/sdks/go@v0.17.1
 go mod tidy   # records the module's dependencies
 SDK=$(go list -m -f '{{.Dir}}' github.com/wasmkeep/wasmkeep/sdks/go)
 tinygo build -target=wasip2 -no-debug -opt=2 \
@@ -100,7 +100,7 @@ for. The component is about 2.7 MB, most of it Go's runtime
 ## Install
 
 Add the module to an app at the version of the WasmKeep release it runs
-on, as above (`go get github.com/wasmkeep/wasmkeep/sdks/go@v0.16.1`, then
+on, as above (`go get github.com/wasmkeep/wasmkeep/sdks/go@v0.17.1`, then
 `go mod tidy` once the app imports a package).
 
 The module carries the same version number as the server (in the
