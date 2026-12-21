@@ -38,6 +38,35 @@ filesystem paths. Set `WASMKEEP_TEST_THREADS=N` to cap the threads of every
 nextest run the script starts (`--test-threads N`) on a loaded or small
 machine.
 
+An opt-in TypeScript interoperability smoke is available separately:
+
+```sh
+python3 scripts/typescript-validation.py --output ../typescript-validation-results
+```
+
+Use a disposable checkout on disk and a new output directory outside that checkout.
+The runner always installs the SDK's exact lockfile with `npm ci`, checks and tests
+the SDK, audits dependencies, and runs the external packed-package consumer test.
+It then builds fresh counter actors and todo fronts through the checkout SDK CLI
+on QuickJS and StarlingMonkey and runs six exact cases from `languages`,
+`todo_front`, and `new_project` on the real host with `WASMKEEP_REQUIRE_LANGS=1`.
+Missing components or missing, extra, or ignored selected tests fail the run.
+Existing outputs at those four component paths are archived in the evidence
+directory before rebuilding. Logs, source and lockfile hashes, tool versions,
+component hashes, and failures are retained there; an existing evidence directory
+is never reused. `WASMKEEP_TEST_THREADS` and `CARGO_BUILD_JOBS` default to four
+and accept positive integer limits. The runner unsets `CARGO_TARGET_DIR` for child
+commands so nested guest builds keep their own default targets, and inherits any
+configured compiler cache wrapper.
+On interruption, it stops only the active command's own process group, with a
+bounded TERM/KILL cleanup, and retains an interrupted result and command logs.
+
+This smoke does not change `check.sh` or CI routing and does not establish broad
+compiler, connector, platform, or ignored load-test coverage. It does not replace
+the normal checks or classify which dependency changes are safe to narrow.
+Its orchestration tests use command stubs and require no npm or Cargo builds:
+`python3 -I scripts/test_typescript_validation.py`.
+
 Before merging any code change, run `./scripts/check.sh --full`. It adds all
 workspace tests, scanner/runner tests, every guest SDK's unit tests,
 200-seed simulations, the exact CI MSRV
