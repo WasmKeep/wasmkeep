@@ -3,7 +3,7 @@
 What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **pre-alpha**: releases are for trying it, side
 projects and staging, not production use. The latest published release is
-[0.17.0](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.0)
+[0.17.1](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.1)
 (2026-12-20).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
@@ -14,8 +14,8 @@ a guarantee that every item will ship in the next version.
 
 ## Now
 
-**0.17.1: reliability and security fixes, unreleased.** The patch follows
-0.17.0's opt-in automatic resharding and moves by load. Its merged work is
+**0.17.1: reliability and security fixes, released.** The patch follows
+0.17.0's opt-in automatic resharding and moves by load. Its changes are
 listed in [0.17.1's changelog](CHANGELOG.md#0171-2026-12-20):
 
 - Actor moves and drains recheck whether a destination can receive the
@@ -28,18 +28,17 @@ listed in [0.17.1's changelog](CHANGELOG.md#0171-2026-12-20):
   and a metric, and misplaced tracing options are rejected.
 - Release verification, mixed-version checks and CI fixtures are hardened.
 
-The patch is ready to release when its selected commit passes the
-[release gates](docs/releasing.md), including the relevant cluster
-compatibility checks. A new API, protocol or storage-format floor belongs
-in a minor release, not in this patch. This page does not mark pending
-work as shipped; the changelog and published tag are the release record.
+The [release gates](docs/releasing.md) apply to each selected release
+commit, including relevant cluster compatibility checks. A new API,
+protocol or storage-format floor belongs in a minor release. The changelog
+and published tag are the release record.
 
 **Restore safety remains open.** Restoring a shard without first holding
 its map, or a source cancelling before the hold, can still lose a target's
 newer copy ([#836](https://github.com/WasmKeep/wasmkeep/issues/836),
 [#835](https://github.com/WasmKeep/wasmkeep/issues/835)). Follow the
 [hold, check and repair procedure](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
-The remaining fix is not included in 0.17.1's merged work. Its release
+The remaining fix is not included in 0.17.1. Its release
 number depends on the compatibility contract of the completed design.
 
 ## Next
@@ -65,7 +64,7 @@ not all gate the same patch:
 | Scaling patterns | Keep preview limits visible and validate improvements against the workloads in [ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md) and [ADR 0049](docs/adr/0049-sharding-on-the-directory.md) | Published measurements meeting each pattern's acceptance criteria |
 | Storage efficiency | Finish and measure the remaining work in [ADR 0056](docs/adr/0056-storage-efficiency.md) | Request and object counts attributed by family, compared with the stated model and prior release |
 
-Wasmtime remains at 50.0.5 in 0.17.0. A later engine update needs its own
+Wasmtime remains at 50.0.5 in 0.17.1. A later engine update needs its own
 validation; the old promise to move to 52 in 0.17 no longer describes the
 released version. WASI 0.3 remains experimental
 ([ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md)).
