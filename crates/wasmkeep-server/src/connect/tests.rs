@@ -1202,6 +1202,7 @@ async fn a_retired_pools_error_has_its_own_password_replaced() {
 /// escaped.
 #[tokio::test(flavor = "current_thread")]
 async fn server_error_lines_are_budgeted_and_cut_after_escaping() {
+    let clock = crate::guest_log::stop_clock();
     let c = connectors_for(opened(dead(1)), &plain_url(dead(1)), 2);
     // A control character takes six bytes escaped (`\u0001`).
     let f = Failure::Sql(super::PgError::postgres(
@@ -1220,10 +1221,10 @@ async fn server_error_lines_are_budgeted_and_cut_after_escaping() {
         .filter(|l| l.contains("the server answered an error"))
         .collect();
     let burst = 2 * super::server_error::APP_RATE as usize;
-    assert!(
-        !lines.is_empty() && lines.len() <= burst + 1,
-        "{} lines of 1000",
-        lines.len()
+    assert_eq!(
+        lines.len(),
+        burst,
+        "the stopped clock must not refill the burst"
     );
     for line in &lines {
         let escaped = line.matches("\\u0001").count() * 6;
@@ -1233,7 +1234,7 @@ async fn server_error_lines_are_budgeted_and_cut_after_escaping() {
         );
     }
     // Once the budget refills, the next line says how many were dropped.
-    std::thread::sleep(Duration::from_millis(200));
+    clock.advance(Duration::from_millis(200));
     let ((), logs) = logged(async { c.log_server_error(&f, "main") }).await;
     let dropped = 1_000 - lines.len();
     assert!(

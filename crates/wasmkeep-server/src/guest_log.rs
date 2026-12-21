@@ -206,7 +206,7 @@ fn now() -> Instant {
 
 #[cfg(test)]
 thread_local! {
-    /// A test's stopped clock ([`tests::stop_clock`]): the buckets refill
+    /// A test's stopped clock ([`stop_clock`]): the buckets refill
     /// only when the test moves it, however long its loops take. Unset,
     /// the real clock.
     static CLOCK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
@@ -218,6 +218,37 @@ fn now() -> Instant {
     CLOCK
         .with(std::cell::Cell::get)
         .unwrap_or_else(Instant::now)
+}
+
+/// A scoped, thread-local bucket clock for deterministic unit tests.
+#[cfg(test)]
+#[must_use]
+pub(crate) struct StoppedClock {
+    previous: Option<Instant>,
+    // The clock must be advanced and restored on the thread that stopped it.
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+pub(crate) fn stop_clock() -> StoppedClock {
+    StoppedClock {
+        previous: CLOCK.with(|clock| clock.replace(Some(now()))),
+        _thread: std::marker::PhantomData,
+    }
+}
+
+#[cfg(test)]
+impl StoppedClock {
+    pub(crate) fn advance(&self, by: std::time::Duration) {
+        CLOCK.with(|clock| clock.set(clock.get().map(|at| at + by)));
+    }
+}
+
+#[cfg(test)]
+impl Drop for StoppedClock {
+    fn drop(&mut self) {
+        CLOCK.with(|clock| clock.set(self.previous));
+    }
 }
 
 /// One instance's output: what is waiting for a newline, on each stream.
@@ -395,17 +426,6 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// Stops this thread's bucket clock: a slow runner's loop no longer
-    /// refills a bucket while the test counts what it gives.
-    fn stop_clock() {
-        CLOCK.with(|c| c.set(Some(Instant::now())));
-    }
-
-    /// Moves the stopped clock on by `by`.
-    fn advance(by: Duration) {
-        CLOCK.with(|c| c.set(c.get().map(|at| at + by)));
-    }
-
     #[test]
     fn control_characters_are_escaped_and_lines_cut() {
         assert_eq!(clean(b"plain\ttab"), "\"plain\\ttab\"");
@@ -471,7 +491,7 @@ mod tests {
                 }
             }
         }
-        stop_clock();
+        let clock = stop_clock();
         let count = Arc::new(AtomicUsize::new(0));
         let subscriber = tracing_subscriber::registry().with(Count(Arc::clone(&count)));
         tracing::subscriber::with_default(subscriber, || {
@@ -497,7 +517,7 @@ mod tests {
             // One refilled token can log the warning, but not also a line.
             let mut next = output(0);
             next.write(STDOUT, b"one\ntwo\nthree\n");
-            advance(Duration::from_secs(1));
+            clock.advance(Duration::from_secs(1));
             next.write(STDOUT, b"four\n");
             assert_eq!(count.load(Ordering::SeqCst), 5);
             drop(next);
@@ -529,7 +549,7 @@ mod tests {
 
     #[test]
     fn each_app_has_its_own_budget() {
-        stop_clock();
+        let clock = stop_clock();
         let log = GuestLog::new(1);
         let (a, b) = (log.for_app("t/a"), log.for_app("t/b"));
         let first = a.budget("t/a");
@@ -542,7 +562,7 @@ mod tests {
         let taken = (0..10_000).filter(|_| other.take()).count();
         assert_eq!(taken, APP_RATE as usize * 2);
         // A second later, the app has a second's worth again.
-        advance(Duration::from_secs(1));
+        clock.advance(Duration::from_secs(1));
         let again = a.budget("t/a");
         let taken = (0..10_000).filter(|_| again.take()).count();
         assert_eq!(taken, APP_RATE as usize);
@@ -550,7 +570,7 @@ mod tests {
 
     #[test]
     fn the_node_caps_every_app_together() {
-        stop_clock();
+        let _clock = stop_clock();
         let log = GuestLog::new(1);
         let apps: Vec<_> = (0..10).map(|i| log.for_app(&format!("t/a{i}"))).collect();
         let taken: usize = apps
@@ -577,11 +597,11 @@ mod tests {
 
     #[test]
     fn the_bucket_allows_a_burst_then_the_rate() {
-        stop_clock();
+        let clock = stop_clock();
         let mut bucket = Bucket::new(5);
         let burst = (0..100).filter(|_| bucket.take()).count();
         assert_eq!(burst, 10);
-        advance(Duration::from_secs(1));
+        clock.advance(Duration::from_secs(1));
         let after = (0..100).filter(|_| bucket.take()).count();
         assert_eq!(after, 5);
     }
