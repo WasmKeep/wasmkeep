@@ -43,6 +43,10 @@ pub struct AppReads {
     /// deploy that requires a value, made just after the secret was set,
     /// must not run on this node before it has the secret.
     read: tokio::sync::Notify,
+    /// Whether a secrets follower runs for this app.
+    secrets_follower: AtomicBool,
+    /// The count of reads the secrets follower has finished a pass for.
+    secrets_passed: tokio::sync::watch::Sender<u64>,
 }
 
 impl AppReads {
@@ -64,6 +68,36 @@ impl AppReads {
     pub(crate) fn read_now(&self) {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.read.notify_one();
+    }
+
+    /// The secrets follower runs: the deploy follower waits for it.
+    pub(crate) fn set_secrets_follower(&self) {
+        self.secrets_follower.store(true, Ordering::SeqCst);
+    }
+
+    /// The secrets follower finished its pass for the reads up to `count`.
+    pub(crate) fn secrets_passed(&self, count: u64) {
+        self.secrets_passed.send_if_modified(|seen| {
+            let newer = count > *seen;
+            if newer {
+                *seen = count;
+            }
+            newer
+        });
+    }
+
+    /// Waits, at most `within`, until the secrets follower finished a pass
+    /// for the read just made, so that a version applied next sees the
+    /// secrets set before it: a class that requires a value set a moment
+    /// earlier must not refuse its events for a period. Returns at once
+    /// when no secrets follower runs (`--no-secrets`, tests).
+    async fn wait_for_secrets(&self, within: Duration) {
+        if !self.secrets_follower.load(Ordering::SeqCst) {
+            return;
+        }
+        let want = self.reads();
+        let mut seen = self.secrets_passed.subscribe();
+        let _ = tokio::time::timeout(within, seen.wait_for(|n| *n >= want)).await;
     }
 
     /// Resolves at the next read of the app's keys (at once if one was not
@@ -94,6 +128,10 @@ impl AppReads {
 /// Deploy checks in a row that cannot read this node's local marker files
 /// before the node reports itself not ready.
 const LOCAL_FAILURES_BEHIND: u32 = 3;
+
+/// The longest the deploy follower waits for the secrets follower's pass
+/// over a read of the app's keys, before it applies a version.
+const SECRETS_WAIT: Duration = Duration::from_secs(2);
 
 /// Longest wait between attempts after a failed update.
 const FOLLOW_BACKOFF_MAX: Duration = Duration::from_secs(300);
@@ -187,6 +225,7 @@ impl AppRef {
                 continue;
             }
             reads.read_now();
+            reads.wait_for_secrets(SECRETS_WAIT).await;
             match self.update(&service).await {
                 Ok(_) => {
                     watch.full_read(now, marker.ok().filter(|_| watch.reads_marker()));

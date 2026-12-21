@@ -32,6 +32,8 @@ pub(super) struct Watched {
     refuse: Arc<std::sync::atomic::AtomicBool>,
     delete_on_refuse: bool,
     lose_on_refuse: Arc<std::sync::Mutex<Option<StorePath>>>,
+    /// How long each read of `secrets/current` takes.
+    secrets_delay: Duration,
 }
 
 impl Watched {
@@ -52,8 +54,21 @@ impl Watched {
             refuse: Arc::clone(&refuse),
             delete_on_refuse: false,
             lose_on_refuse: Arc::default(),
+            secrets_delay: Duration::ZERO,
         });
         (store, reads, refuse)
+    }
+
+    /// [`Self::over`], each read of `secrets/current` taking `delay`.
+    fn slow_secrets(inner: &Arc<dyn ObjectStore>, delay: Duration) -> Arc<dyn ObjectStore> {
+        Arc::new(Self {
+            inner: Arc::clone(inner),
+            reads: Arc::default(),
+            refuse: Arc::default(),
+            delete_on_refuse: false,
+            lose_on_refuse: Arc::default(),
+            secrets_delay: delay,
+        })
     }
 
     /// [`Self::over`], deleting the app at the first refused write.
@@ -67,6 +82,7 @@ impl Watched {
             refuse: Arc::clone(&refuse),
             delete_on_refuse: true,
             lose_on_refuse: Arc::default(),
+            secrets_delay: Duration::ZERO,
         });
         (store, refuse)
     }
@@ -89,6 +105,7 @@ impl Watched {
             refuse: Arc::clone(&refuse),
             delete_on_refuse: false,
             lose_on_refuse: Arc::clone(&lose),
+            secrets_delay: Duration::ZERO,
         });
         (store, refuse, lose)
     }
@@ -153,6 +170,9 @@ impl ObjectStore for Watched {
             .unwrap()
             .entry(location.as_ref().to_owned())
             .or_default() += 1;
+        if location.as_ref().ends_with("/secrets/current") {
+            tokio::time::sleep(self.secrets_delay).await;
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -601,4 +621,62 @@ async fn recreate_by_a_writer_below_the_floor_is_refused() {
         app.tombstone().await.unwrap().is_some(),
         "the tombstone stays"
     );
+}
+
+/// A secret set, then a deploy that requires it, with the secrets
+/// follower's own period far longer than the test: the first event after
+/// the node runs the new version must see the value, not refuse for lack
+/// of it until the secrets follower's next period. (The deploy follower
+/// has the secrets follower read `secrets/current` before it applies the
+/// version.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_set_before_a_deploy_that_requires_it_is_open_at_the_first_event() {
+    use wasmkeep_server::apps::Changes;
+    use wasmkeep_server::secrets::{SecretSet, SecretsKey};
+    let _on = wasmkeep_server::apps::change_marker_in_force(&format!("{TENANT}/{APP}"));
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    deploy(&bucket).await.unwrap();
+    let key = SecretsKey::generate().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _follows) = app_node_following("a", dir.path(), &bucket).await.unwrap();
+    // Its reads of `secrets/current` take longer than the deploy follower
+    // needs to apply the version: a wake-up alone is not enough.
+    let slow = Watched::slow_secrets(&bucket, Duration::from_millis(1_500));
+    tokio::spawn(secrets_of(&slow).follow(
+        a.service.clone(),
+        vec![key.clone()],
+        None,
+        Duration::from_secs(60),
+        wasmkeep_server::secret_store::STALE_AFTER,
+    ));
+    settle().await;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    secrets_of(&bucket)
+        .change(std::slice::from_ref(&key), &key, |s: &mut SecretSet| {
+            s.set("t", "TOKEN", "open")
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let deployed = app_ref(&bucket)
+        .deploy_changes(
+            &deploy_runtime(),
+            Changes {
+                requires: vec![("t".into(), ["TOKEN".to_owned()].into())],
+                ..Changes::default()
+            },
+        )
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    while a.service.deploy_seq() != deployed.current.seq {
+        assert!(
+            started.elapsed() < A_FEW_PERIODS,
+            "the node did not run the new version"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let r = send(a.addr, "GET", "/actor/t/x/env?name=TOKEN", "").await;
+    assert_eq!(r.status, 200, "{}: {}", r.head, r.body);
+    assert!(r.body.starts_with("open"), "{}", r.body);
 }

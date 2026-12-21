@@ -516,7 +516,14 @@ impl SecretStore {
         // compile, say).
         let reads = service.app_reads();
         let mut settled_at: Option<u64> = None;
+        reads.set_secrets_follower();
+        let mut passed: Option<u64> = None;
         loop {
+            // The pass for the reads up to `passed` is over (every path
+            // below ends here): the deploy follower may apply its version.
+            if let Some(count) = passed {
+                reads.secrets_passed(count);
+            }
             // Each read of the app's keys by the deploy follower wakes this
             // one: a secret set just before a deploy that requires it is
             // open on this node as the deploy is, not a period later.
@@ -525,6 +532,7 @@ impl SecretStore {
                 () = reads.read_made() => {}
             }
             let read_at = reads.reads();
+            passed = Some(read_at);
             if reads.on_marker()
                 && settled_at == Some(read_at)
                 && reads.marker_read_within(period * 2)

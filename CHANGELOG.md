@@ -15,9 +15,10 @@ The text under a version's heading is its GitHub release text
   is.** A node's secrets follower waited for its own period after the deploy
   follower saw the app's change marker, so a class that a deploy made require
   a value set a moment earlier refused its events (503) for up to one period
-  on every node. The secrets follower now reads `secrets/current` as soon as
-  the deploy follower reads the app's keys. This was the nightly failure of
-  the going-to-production tutorial.
+  on every node. The deploy follower now has the secrets follower read
+  `secrets/current` first, and waits for that read (at most 2 s) before it
+  applies the version. This was the nightly failure of the going-to-production
+  tutorial.
 
 ## 0.17.2 (2026-12-21)
 
