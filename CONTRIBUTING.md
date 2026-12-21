@@ -67,6 +67,23 @@ the normal checks or classify which dependency changes are safe to narrow.
 Its orchestration tests use command stubs and require no npm or Cargo builds:
 `python3 -I scripts/test_typescript_validation.py`.
 
+For a read-only report of the whole change set and npm dependency delta:
+
+```sh
+python3 scripts/typescript-changes.py --base origin/main
+python3 scripts/typescript-changes.py --base BASE --head HEAD
+```
+
+The default includes committed, staged, unstaged and untracked paths. An explicit
+`--head` inspects only that committed range; both modes use the merge base and
+retain paths changed and reverted within the range. The report compares the
+base-to-head lockfile, then the index and worktree separately so staged changes
+cannot be hidden by an unstaged reversal. It identifies known compiler/engine
+packages and leaves other dependency changes unclassified. Unsupported lockfiles
+retain the broad recommendation; Git lookup errors exit nonzero. Intermediate
+commit dependency deltas are not certified. Every report keeps `route: broad`:
+this diagnostic does not change the smoke runner, `check.sh`, or hosted CI.
+
 Before merging, run the affected checks and the light `./scripts/check.sh`
 on the final change, then require the branch-protection checks on its latest
 commit and merge-queue entry. Keep code, tests and documentation for one topic
