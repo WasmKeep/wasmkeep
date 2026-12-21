@@ -435,6 +435,8 @@ impl ActorService {
                 tombstone_seen: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "test-hooks")]
                 panic_next_request: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "test-hooks")]
+                alarms_held: tokio::sync::watch::Sender::new(false),
             }),
         };
         service.inner.rate_limiter.reconcile(
@@ -621,6 +623,11 @@ impl ActorService {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let _slot = slot;
+            #[cfg(feature = "test-hooks")]
+            {
+                let mut held = inner.alarms_held.subscribe();
+                let _ = held.wait_for(|h| !*h).await;
+            }
             let route = inner.cold_route(&address).await;
             if let Cold::Owner(owner) = route {
                 inner.recheck_if_handing_over(&address, &owner);

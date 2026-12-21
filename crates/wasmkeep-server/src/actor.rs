@@ -600,6 +600,9 @@ struct ServiceInner {
     /// before the response is handed back (test hooks).
     #[cfg(feature = "test-hooks")]
     panic_next_request: std::sync::atomic::AtomicBool,
+    /// Holds alarm deliveries before they inspect the actor's owner (test hooks).
+    #[cfg(feature = "test-hooks")]
+    alarms_held: tokio::sync::watch::Sender<bool>,
 }
 
 impl ServiceInner {
@@ -1077,6 +1080,13 @@ impl ActorService {
         self.inner
             .panic_next_request
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Tests: hold this service's alarm deliveries before routing, without
+    /// changing their timers or index entries. `false` releases all waiters.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_alarms_for_tests(&self, held: bool) {
+        self.inner.alarms_held.send_replace(held);
     }
 
     /// Tests: whether the request event armed by
