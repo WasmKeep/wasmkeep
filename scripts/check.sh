@@ -184,7 +184,9 @@ done
 
 if $full; then
   ./scripts/doctor.sh
-elif $rust || $simulation || $preflight; then
+elif $rust; then
+  ./scripts/doctor.sh --rust-tests
+elif $simulation || $preflight; then
   ./scripts/doctor.sh --rust
 fi
 # A workflow GitHub cannot load starts no job at all, so no check reports

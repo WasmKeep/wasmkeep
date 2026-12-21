@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mode=${1:---full}
-case "$mode" in --full|--rust) ;; *) echo 'usage: scripts/doctor.sh [--rust|--full]' >&2; exit 2 ;; esac
+case "$mode" in --full|--rust|--rust-tests) ;; *) echo 'usage: scripts/doctor.sh [--rust|--rust-tests|--full]' >&2; exit 2 ;; esac
 missing=0
 need() { echo "missing: $*" >&2; missing=1; }
 if ! cargo nextest --version >/dev/null 2>&1; then
@@ -13,6 +13,22 @@ fi
 target_libdir=$(rustc --print target-libdir --target wasm32-wasip2 2>/dev/null || true)
 if [ -z "$target_libdir" ] || ! compgen -G "$target_libdir/libcore-*.rlib" >/dev/null; then
   need 'wasm32-wasip2 standard library for the active compiler; install that target (rustup target add wasm32-wasip2 with rustup).'
+fi
+# Rust integration tests also build TypeScript guests (notably room_edge).
+# CHECK_SKIP_LANGS skips the separate language matrix, not these tests.
+# Resolve from the SDK and exercise esbuild's native binary: an existing
+# node_modules directory alone does not establish that it is usable.
+if [ "$mode" != --rust ]; then
+  if ! command -v node >/dev/null 2>&1; then
+    need 'node for TypeScript guests built by Rust integration tests.'
+  elif ! (cd sdks/typescript && node --input-type=module -e '
+    import { transformSync } from "esbuild";
+    import { createRequire } from "node:module";
+    createRequire(import.meta.url).resolve("@bytecodealliance/jco");
+    transformSync("export {}", { loader: "js" });
+  ') >/dev/null 2>&1; then
+    need 'TypeScript guest build dependencies; run npm ci --prefix sdks/typescript.'
+  fi
 fi
 if [ "$mode" = --full ]; then
   if ! command -v mdbook >/dev/null 2>&1; then
