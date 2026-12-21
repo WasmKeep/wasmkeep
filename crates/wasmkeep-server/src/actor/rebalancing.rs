@@ -633,6 +633,9 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
     } else {
         Vec::new()
     };
+    // Declared first so an unwind releases the lock before queued jobs
+    // give their reservations back.
+    let mut jobs = Vec::new();
     let mut pass = inner.rebalance.pass();
     let view: Vec<rebalance::Peer<'_>> = peers
         .iter()
@@ -709,19 +712,19 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
         if !(cluster.holds_here(&h.address) || cluster.is_parked(&h.address)) {
             continue;
         }
-        pass.in_flight.insert(h.address.clone());
         let charged = i64::try_from(h.sockets).unwrap_or(i64::MAX);
-        pass.reserve_sockets(charged);
-        let (inner, cluster, awaiting) =
-            (Arc::clone(inner), Arc::clone(cluster), Arc::clone(awaiting));
-        let (address, target) = (h.address.clone(), m.target.to_owned());
-        tokio::spawn(async move {
-            let moved = move_home(&inner, &cluster, &awaiting, &address, &target);
-            let end = run_move(Arc::clone(&inner), address.clone(), charged, false, moved).await;
-            judge_target(&inner, &cluster, &target, end);
-            // Closed loop: the next move starts when one ends.
-            kick(&inner, &cluster, &awaiting);
-        });
+        jobs.push(move_job(
+            Started::reserve(
+                Arc::clone(inner),
+                &mut pass,
+                h.address.clone(),
+                charged,
+                false,
+            ),
+            Arc::clone(cluster),
+            Arc::clone(awaiting),
+            m.target.to_owned(),
+        ));
     }
     // Moves home first (ADR 0057, section 7): one to start now, or one in
     // flight, holds moves by load.
@@ -730,29 +733,36 @@ fn kick(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, awaiting: &Awaiting) 
         on: cluster.load_moves_on(),
         ..local
     };
-    by_load_pass(
-        inner, cluster, awaiting, &mut pass, &peers, &placing, rlocal, homing, ordinary,
-    );
+    if let Some((started, target)) = by_load_pass(
+        inner, cluster, &mut pass, &peers, &placing, rlocal, homing, ordinary,
+    ) {
+        jobs.push(move_job(
+            started,
+            Arc::clone(cluster),
+            Arc::clone(awaiting),
+            target,
+        ));
+    }
+    spawn_after_pass(pass, jobs);
 }
 
 /// One pass of moves by load (ADR 0057), under the pass's lock: at most one
-/// move started.
+/// move reserved, returned for spawning after the lock is released.
 #[allow(clippy::too_many_arguments)]
 fn by_load_pass(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
-    awaiting: &Awaiting,
     pass: &mut Pass,
     peers: &[crate::cluster::RebalancePeer],
     placing: &[String],
     local: rebalance::Local<'_>,
     homing: bool,
     held: Vec<Ordinary>,
-) {
+) -> Option<(Started<ServiceInner>, String)> {
     // Off is inert: no count, no key, no metrics.
     if !cluster.load_moves_on() {
         inner.rebalance.above.store(u64::MAX, Ordering::Relaxed);
-        return;
+        return None;
     }
     let settings = cluster.load_move_settings();
     let now = inner.rebalance.epoch.elapsed();
@@ -856,15 +866,11 @@ fn by_load_pass(
         }
         pass.load_paused = verdict.paused;
     }
-    let Some(m) = verdict.start else {
-        return;
-    };
-    let Some(i) = keys.iter().position(|k| k == m.key) else {
-        return;
-    };
+    let m = verdict.start?;
+    let i = keys.iter().position(|k| k == m.key)?;
     let h = &held[i];
     if !cluster.holds_here(&h.address) {
-        return;
+        return None;
     }
     let beat = peers
         .iter()
@@ -873,10 +879,7 @@ fn by_load_pass(
         .unwrap_or_default();
     pass.load_k.charge(m.target, &beat);
     pass.load_started = Some(tokio::time::Instant::now());
-    pass.in_flight.insert(h.address.clone());
-    pass.load_in_flight.insert(h.address.clone());
     let charged = i64::try_from(h.sockets).unwrap_or(i64::MAX);
-    pass.reserve_sockets(charged);
     crate::metrics::load_move_started(&inner.app_labels);
     #[cfg(feature = "test-hooks")]
     inner.rebalance.load_starts.fetch_add(1, Ordering::Relaxed);
@@ -890,19 +893,51 @@ fn by_load_pass(
         sockets = h.sockets,
         "moving an actor by load"
     );
-    let (inner, cluster, awaiting) = (Arc::clone(inner), Arc::clone(cluster), Arc::clone(awaiting));
-    let (address, target) = (h.address.clone(), m.target.to_owned());
-    tokio::spawn(async move {
-        let moved = move_by_load(&inner, &cluster, &address, &target);
-        let end = run_move(Arc::clone(&inner), address.clone(), charged, true, moved).await;
-        judge_target(&inner, &cluster, &target, end);
-        kick(&inner, &cluster, &awaiting);
-    });
+    Some((
+        Started::reserve(Arc::clone(inner), pass, h.address.clone(), charged, true),
+        m.target.to_owned(),
+    ))
+}
+
+/// Holds the reservation even before this future's first poll.
+async fn move_job(
+    started: Started<ServiceInner>,
+    cluster: Arc<Cluster>,
+    awaiting: Awaiting,
+    target: String,
+) {
+    let inner = Arc::clone(&started.owner);
+    let address = started.address.clone();
+    let end = if started.by_load {
+        run_move(started, move_by_load(&inner, &cluster, &address, &target)).await
+    } else {
+        run_move(
+            started,
+            move_home(&inner, &cluster, &awaiting, &address, &target),
+        )
+        .await
+    };
+    judge_target(&inner, &cluster, &target, end);
+    // Closed loop: the next move starts when one ends.
+    kick(&inner, &cluster, &awaiting);
 }
 
 impl AsRef<State> for ServiceInner {
     fn as_ref(&self) -> &State {
         &self.rebalance
+    }
+}
+
+/// Hands prepared jobs to Tokio after the pass that reserved them ends.
+/// A closed runtime can drop a job synchronously while spawning it.
+fn spawn_after_pass<F>(pass: std::sync::MutexGuard<'_, Pass>, jobs: Vec<F>)
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    drop(pass);
+    for job in jobs {
+        tokio::spawn(job);
     }
 }
 
@@ -917,6 +952,8 @@ impl AsRef<State> for State {
 /// Given back when the move ends ([`Self::end`]), or, if its task panics or
 /// is dropped first, when this is dropped (issue #848): what the move
 /// closed is unknown then, so its reservation is charged in full.
+/// Created under the pass's lock and moved into the task: a task dropped
+/// before its first poll gives its share back too (issue #856).
 struct Started<O: AsRef<State>> {
     owner: Arc<O>,
     address: ActorAddress,
@@ -926,6 +963,29 @@ struct Started<O: AsRef<State>> {
 }
 
 impl<O: AsRef<State>> Started<O> {
+    /// Reserves the move's share under its owner's pass lock. The returned
+    /// guard owns it before the task is spawned or polled.
+    fn reserve(
+        owner: Arc<O>,
+        pass: &mut Pass,
+        address: ActorAddress,
+        charged: i64,
+        by_load: bool,
+    ) -> Self {
+        pass.in_flight.insert(address.clone());
+        if by_load {
+            pass.load_in_flight.insert(address.clone());
+        }
+        pass.reserve_sockets(charged);
+        Self {
+            owner,
+            address,
+            charged,
+            by_load,
+            ended: false,
+        }
+    }
+
     /// The move ended having closed `closed`: charged, under `pass` (the
     /// pass's lock, held by the caller).
     fn end(mut self, pass: &mut Pass, closed: u64) {
@@ -954,24 +1014,14 @@ impl<O: AsRef<State>> Drop for Started<O> {
 
 /// A started move's task: runs `moved`, then gives the move's share of the
 /// pass back ([`Started`]) and backs the actor off after an end of this
-/// node's. The pass that started it took `address`'s `in_flight` entries
-/// and reserved `charged` sockets.
+/// node's. Its reservation was taken by the pass, before the task existed.
 async fn run_move<O: AsRef<State>>(
-    owner: Arc<O>,
-    address: ActorAddress,
-    charged: i64,
-    by_load: bool,
+    started: Started<O>,
     moved: impl std::future::Future<Output = (MoveEnd, u64)>,
 ) -> MoveEnd {
-    // First: from here, a panic or a drop gives the share back.
-    let started = Started {
-        owner: Arc::clone(&owner),
-        address: address.clone(),
-        charged,
-        by_load,
-        ended: false,
-    };
     let (end, closed) = moved.await;
+    let owner = Arc::clone(&started.owner);
+    let address = started.address.clone();
     let state: &State = (*owner).as_ref();
     let mut pass = state.pass();
     started.end(&mut pass, closed);
@@ -1323,11 +1373,71 @@ mod load_tests {
 
     /// A move started as the pass starts one: its `in_flight` entries and
     /// its sockets reserved.
-    fn started(state: &State, address: &ActorAddress, charged: i64) {
+    fn started(state: &Arc<State>, address: &ActorAddress, charged: i64) -> Started<State> {
         let mut pass = state.pass();
-        pass.in_flight.insert(address.clone());
-        pass.load_in_flight.insert(address.clone());
-        pass.reserve_sockets(charged);
+        Started::reserve(Arc::clone(state), &mut pass, address.clone(), charged, true)
+    }
+
+    /// A task dropped before its first poll still owns its reservation
+    /// (issue #856), as when the runtime stops just after the pass spawns it.
+    #[test]
+    fn an_unpolled_move_gives_its_share_of_the_pass_back() {
+        let cap = rebalance::SOCKETS_PER_PERIOD;
+        let state = Arc::new(State::default());
+        let address = ActorAddress::new("t", "c", "a1").unwrap();
+        let reservation = started(&state, &address, 100);
+        let task = run_move(reservation, async {
+            panic!("an unpolled move must not run");
+        });
+        drop(task);
+        let pass = state.pass();
+        assert!(
+            pass.in_flight.is_empty(),
+            "an unpolled move stayed in flight"
+        );
+        assert!(pass.load_in_flight.is_empty());
+        assert_eq!(
+            pass.sockets_reserved, 0,
+            "an unpolled move kept its reservation"
+        );
+        assert_eq!(pass.sockets_left, cap - 100);
+    }
+
+    /// Tokio drops an unpolled job inside `spawn` when its runtime has
+    /// already stopped. Both kinds of moves must settle without trying to
+    /// take a pass lock still held by their caller (issue #856).
+    #[test]
+    fn a_closed_runtime_gives_back_reserved_moves_without_deadlocking() {
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let handle = runtime.handle().clone();
+            drop(runtime);
+            let _entered = handle.enter();
+            let state = Arc::new(State::default());
+            let mut jobs = Vec::new();
+            let mut pass = state.pass();
+            for (name, by_load) in [("home", false), ("load", true)] {
+                let address = ActorAddress::new("t", "c", name).unwrap();
+                let reservation =
+                    Started::reserve(Arc::clone(&state), &mut pass, address, 100, by_load);
+                jobs.push(run_move(reservation, async {
+                    panic!("a closed runtime must not poll the move");
+                }));
+            }
+            spawn_after_pass(pass, jobs);
+            let pass = state.pass();
+            assert!(pass.in_flight.is_empty() && pass.load_in_flight.is_empty());
+            assert_eq!(pass.sockets_reserved, 0);
+            assert_eq!(pass.sockets_left, rebalance::SOCKETS_PER_PERIOD - 200);
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("spawning on a closed runtime deadlocked while settling reservations");
+        thread.join().unwrap();
     }
 
     /// A move task that panics (issue #848) gives its share of the pass
@@ -1340,19 +1450,13 @@ mod load_tests {
         let cap = rebalance::SOCKETS_PER_PERIOD;
         let state = Arc::new(State::default());
         let address = ActorAddress::new("t", "c", "a1").unwrap();
-        started(&state, &address, 100);
-        let task = tokio::spawn(run_move(
-            Arc::clone(&state),
-            address.clone(),
-            100,
-            true,
-            async move {
-                if !cap.is_negative() {
-                    panic!("a move task panics");
-                }
-                (MoveEnd::Moved, 0)
-            },
-        ));
+        let reservation = started(&state, &address, 100);
+        let task = tokio::spawn(run_move(reservation, async move {
+            if !cap.is_negative() {
+                panic!("a move task panics");
+            }
+            (MoveEnd::Moved, 0)
+        }));
         assert!(task.await.unwrap_err().is_panic());
         let pass = state.pass();
         assert!(pass.in_flight.is_empty(), "in flight for good");
@@ -1368,11 +1472,8 @@ mod load_tests {
         let cap = rebalance::SOCKETS_PER_PERIOD;
         let state = Arc::new(State::default());
         let address = ActorAddress::new("t", "c", "a1").unwrap();
-        started(&state, &address, 100);
-        let end = run_move(Arc::clone(&state), address.clone(), 100, true, async {
-            (MoveEnd::Busy, 30)
-        })
-        .await;
+        let reservation = started(&state, &address, 100);
+        let end = run_move(reservation, async { (MoveEnd::Busy, 30) }).await;
         assert_eq!(end, MoveEnd::Busy);
         let pass = state.pass();
         assert!(pass.in_flight.is_empty() && pass.load_in_flight.is_empty());
