@@ -38,6 +38,15 @@ pub struct AppReads {
     reads: AtomicU64,
     /// When the deploy follower last read the marker.
     marker_read_at: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Woken at each read of the app's keys, so the secrets follower
+    /// reads `secrets/current` at once instead of at its next period: a
+    /// deploy that requires a value, made just after the secret was set,
+    /// must not run on this node before it has the secret.
+    read: tokio::sync::Notify,
+    /// Whether a secrets follower runs for this app.
+    secrets_follower: AtomicBool,
+    /// The count of reads the secrets follower has finished a pass for.
+    secrets_passed: tokio::sync::watch::Sender<u64>,
 }
 
 impl AppReads {
@@ -58,6 +67,43 @@ impl AppReads {
     /// The follower reads the app's keys now, after the marker.
     pub(crate) fn read_now(&self) {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        self.read.notify_one();
+    }
+
+    /// The secrets follower runs: the deploy follower waits for it.
+    pub(crate) fn set_secrets_follower(&self) {
+        self.secrets_follower.store(true, Ordering::SeqCst);
+    }
+
+    /// The secrets follower finished its pass for the reads up to `count`.
+    pub(crate) fn secrets_passed(&self, count: u64) {
+        self.secrets_passed.send_if_modified(|seen| {
+            let newer = count > *seen;
+            if newer {
+                *seen = count;
+            }
+            newer
+        });
+    }
+
+    /// Waits, at most `within`, until the secrets follower finished a pass
+    /// for the read just made, so that a version applied next sees the
+    /// secrets set before it: a class that requires a value set a moment
+    /// earlier must not refuse its events for a period. Returns at once
+    /// when no secrets follower runs (`--no-secrets`, tests).
+    async fn wait_for_secrets(&self, within: Duration) {
+        if !self.secrets_follower.load(Ordering::SeqCst) {
+            return;
+        }
+        let want = self.reads();
+        let mut seen = self.secrets_passed.subscribe();
+        let _ = tokio::time::timeout(within, seen.wait_for(|n| *n >= want)).await;
+    }
+
+    /// Resolves at the next read of the app's keys (at once if one was not
+    /// yet waited for).
+    pub(crate) async fn read_made(&self) {
+        self.read.notified().await;
     }
 
     /// The follower read the marker now.
@@ -82,6 +128,10 @@ impl AppReads {
 /// Deploy checks in a row that cannot read this node's local marker files
 /// before the node reports itself not ready.
 const LOCAL_FAILURES_BEHIND: u32 = 3;
+
+/// The longest the deploy follower waits for the secrets follower's pass
+/// over a read of the app's keys, before it applies a version.
+const SECRETS_WAIT: Duration = Duration::from_secs(2);
 
 /// Longest wait between attempts after a failed update.
 const FOLLOW_BACKOFF_MAX: Duration = Duration::from_secs(300);
@@ -175,6 +225,7 @@ impl AppRef {
                 continue;
             }
             reads.read_now();
+            reads.wait_for_secrets(SECRETS_WAIT).await;
             match self.update(&service).await {
                 Ok(_) => {
                     watch.full_read(now, marker.ok().filter(|_| watch.reads_marker()));
@@ -558,6 +609,23 @@ pub fn change_marker_fallback(app: &str, every: Duration) -> impl Drop + Send + 
 #[cfg(test)]
 mod app_reads_tests {
     use super::*;
+
+    /// A read of the app's keys wakes the secrets follower, a read made
+    /// while it was busy included.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_of_the_keys_wakes_the_secrets_follower() {
+        let reads = AppReads::default();
+        reads.read_now();
+        tokio::time::timeout(Duration::from_secs(1), reads.read_made())
+            .await
+            .expect("woken by the read made before it waited");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), reads.read_made())
+                .await
+                .is_err(),
+            "one wake per read"
+        );
+    }
 
     /// The secrets follower relies on the deploy follower only while it
     /// keeps reading the marker.
