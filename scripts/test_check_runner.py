@@ -639,6 +639,44 @@ exit 0
         for name in ('cargo-nextest', 'wasm32-wasip2', 'Rust 1.97', 'cargo-deny'):
             self.assertEqual(result.stderr.count('missing: ' + name), 1)
 
+    def test_rust_tests_check_typescript_before_compiling(self):
+        self.write('crates/wasmkeep-server/src/error.rs', '')
+        result, calls = self.run_check(fail='node --input-type=module')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('npm ci --prefix sdks/typescript', result.stderr)
+        self.assertNotIn('cargo fmt', calls)
+        self.assertNotIn('cargo clippy', calls)
+        self.assertNotIn('cargo nextest run', calls)
+
+    def test_full_checks_need_typescript_even_when_language_matrix_is_skipped(self):
+        self.env['CHECK_SKIP_LANGS'] = '1'
+        result, calls = self.run_check('--full', fail='node --input-type=module')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('npm ci --prefix sdks/typescript', result.stderr)
+        self.assertNotIn('cargo clippy', calls)
+        self.assertNotIn('cargo nextest run', calls)
+
+    def test_ready_typescript_preflight_runs_before_compiling(self):
+        self.write('crates/wasmkeep-server/src/error.rs', '')
+        result, calls = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('node --input-type=module', calls)
+        self.assertLess(calls.index('node --input-type=module'), calls.index('cargo clippy'))
+
+    def test_simulation_only_does_not_need_typescript(self):
+        self.write('sim/src/lib.rs', '')
+        result, calls = self.run_check(fail='node --input-type=module')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('node --input-type=module', calls)
+
+    def test_rust_toolchain_doctor_remains_independent_of_typescript(self):
+        self.env['FAIL_MATCH'] = 'node --input-type=module'
+        result = subprocess.run(['bash', 'scripts/doctor.sh', '--rust'], cwd=self.root,
+                                env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.root / 'calls').read_text()
+        self.assertNotIn('node --input-type=module', calls)
+
     def test_doctor_asks_for_tinygo_with_pinner(self):
         # TinyGo before 0.45 has no runtime.Pinner, which the Go SDK uses.
         for version, missing in (('0.43.0', 1), ('0.44.1', 1), ('0.45.0', 0), ('0.46.2', 0), ('1.0.0', 0)):

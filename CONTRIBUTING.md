@@ -13,6 +13,14 @@ to check local prerequisites; it reports missing tools without installing them.
 Tests use nextest's process isolation; do not fall back to `cargo test`.
 The separate madsim suite deliberately uses `cargo test` with its own configuration.
 
+Rust integration tests also build TypeScript guests. Install Node.js and run
+`npm ci --prefix sdks/typescript` in a fresh checkout before running them.
+The Rust test route checks these prerequisites before compiling; it exercises
+esbuild and resolves the component builder without building a guest or installing
+anything. `./scripts/doctor.sh --rust-tests` runs that check explicitly;
+`--rust` checks only the Rust tools. `CHECK_SKIP_LANGS=1` skips the separate
+language matrix, so it does not remove this integration-test prerequisite.
+
 Run `./scripts/check.sh` before committing:
 
 - Documentation only: publication paths and light local link checks, without mdBook.
