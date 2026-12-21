@@ -7,7 +7,7 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## Unreleased
+## 0.17.2 (2026-12-21)
 
 ### Changed
 
@@ -24,6 +24,20 @@ The text under a version's heading is its GitHub release text
   reservation without deadlocking.
 - **Placement forgets departed peers' expired history** (#856), preserving
   the full three-heartbeat no-return window during a temporary disappearance.
+- Rust integration checks report missing TypeScript guest-build dependencies
+  before compiling or running the suite, with the installation command needed
+  to continue.
+
+### Development
+
+- Opt-in TypeScript interoperability validation and read-only change
+  classification make targeted checks available without narrowing the default
+  validation route.
+- Server-error log-budget tests use a controlled clock. Alarm-placement tests
+  hold delivery until the actor and WebSocket fixture are ready, replacing
+  timing retries while retaining the placement assertions.
+- Release pins, upgrade examples, roadmap and current-limit documentation now
+  reflect 0.17.1 and the supported release procedure.
 
 ## 0.17.1 (2026-12-20)
 
