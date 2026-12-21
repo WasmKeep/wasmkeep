@@ -2,8 +2,11 @@
 
 Run `wasmkeep inspect --app TENANT/APP --bucket s3://BUCKET/PREFIX`.
 The bucket can instead come from `WASMKEEP_BUCKET`; credentials, endpoint
-and region use the same `AWS_*` settings as `actor sql`. Open the printed
-URL locally. `--port 8765` selects a port; the default is a free port.
+and region use the same `AWS_*` settings as `actor sql`. The command prints
+its local address and the path of a private text file containing the launch
+URL. Open that file in a local text editor and paste its URL into your
+browser's address bar. The printed address alone does not authenticate.
+`--port 8765` selects a port; the default is a free port.
 `--bind ::1` selects IPv6 loopback. Every other address except `127.0.0.1`
 is refused. Stop the command with Ctrl-C.
 
@@ -50,12 +53,18 @@ Authorization header, never a cookie or URL. Reloading requires restarting
 the inspector for a new bootstrap URL. A server on another loopback port
 receives no inspector credential from the browser.
 
-Treat the launch URL as a secret: it remains exposed in terminal output,
-terminal recording and copied logs, and browser-launch command arguments
-(argv). Browser tooling or history synchronization may observe it before
-replacement; history replacement is not guaranteed erasure from those
-systems. A stolen unused token can win the first exchange. Restarting the
-inspector invalidates both credentials.
+The command never prints the launch token to stdout or stderr. It writes
+the URL to a temporary file (0600 inside a 0700 directory on Unix), kept
+until the inspector exits. Ctrl-C, SIGTERM and ordinary errors remove it;
+a forced kill or crash can leave the private file behind, but stopping the
+inspector invalidates both credentials. Restarting creates new credentials.
+
+Treat the launch URL as a secret. Avoid copying it into logs, terminal
+recordings or browser-launch command arguments (argv). Your clipboard,
+editor, browser tooling or history synchronization may observe it; history
+replacement is not guaranteed erasure from those systems. Another process
+running as your account can read the launch file. An unused token grants
+the first session exchange.
 
 The page requires a valid bootstrap or session bearer; API requests require
 the session bearer. Scripts are authorized by a CSP SHA-256 hash.

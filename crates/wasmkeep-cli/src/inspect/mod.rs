@@ -6,6 +6,7 @@ use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
 use object_store::{ObjectStore, path::Path as Key};
 use serde_json::{Value, json};
 use std::{
+    io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
 };
@@ -88,7 +89,7 @@ pub(crate) fn run(args: Args) -> anyhow::Result<()> {
         let listener = tokio::net::TcpListener::bind(address).await?;
         let address = listener.local_addr()?;
         let bootstrap = Token::new()?;
-        let secret = bootstrap.0.clone();
+        let _launch = announce_inspector(address, &bootstrap, std::io::stdout().lock())?;
         let state = Arc::new(State {
             store,
             prefix,
@@ -99,7 +100,6 @@ pub(crate) fn run(args: Args) -> anyhow::Result<()> {
             address,
             work: Arc::new(tokio::sync::Semaphore::new(1)),
         });
-        println!("Inspector (read-only): http://{address}/?token={}", secret);
         let connections = Arc::new(tokio::sync::Semaphore::new(16));
         loop {
             let permit = connections.clone().acquire_owned().await?;
@@ -115,6 +115,42 @@ pub(crate) fn run(args: Args) -> anyhow::Result<()> {
             });
         }
     }))
+}
+// Keep the launch file private and alive until run_async drops the command on
+// completion or cancellation. The file drops before its enclosing directory.
+struct LaunchFile {
+    file: tempfile::NamedTempFile,
+    _directory: tempfile::TempDir,
+}
+
+fn announce_inspector(
+    address: SocketAddr,
+    bootstrap: &Token,
+    mut output: impl Write,
+) -> std::io::Result<LaunchFile> {
+    let directory = wasmkeep_cli::private_tempdir()?;
+    // NamedTempFile creates with mode 0600 on Unix, before any secret is written.
+    let mut file = tempfile::Builder::new()
+        .prefix("inspector-launch-")
+        .suffix(".txt")
+        .tempfile_in(directory.path())?;
+    writeln!(file, "http://{address}/?token={}", bootstrap.0)?;
+    file.flush()?;
+    let launch = LaunchFile {
+        file,
+        _directory: directory,
+    };
+    writeln!(output, "Inspector (read-only): http://{address}/")?;
+    writeln!(
+        output,
+        "Launch URL saved to private file: {}",
+        launch.file.path().display()
+    )?;
+    writeln!(
+        output,
+        "Open that file locally and paste its URL into your browser's address bar."
+    )?;
+    Ok(launch)
 }
 fn response(
     status: StatusCode,

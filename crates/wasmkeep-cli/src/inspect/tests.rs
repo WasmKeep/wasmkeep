@@ -513,3 +513,53 @@ async fn hostile_checksum_valid_snapshot_fails_inspect_and_export() {
     }
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
+
+#[test]
+fn launch_output_does_not_include_bootstrap_credentials() {
+    let secret = "synthetic-bootstrap-for-output-contract";
+    let mut output = Vec::new();
+    let _launch = announce_inspector(
+        "127.0.0.1:8765".parse().unwrap(),
+        &Token(secret.into()),
+        &mut output,
+    )
+    .unwrap();
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        !output.contains(secret),
+        "bootstrap credential must stay out of captured output"
+    );
+    assert!(!output.contains("?token="));
+    assert!(output.contains("http://127.0.0.1:8765/"));
+}
+
+#[test]
+fn launch_file_has_the_url_and_is_removed_on_drop() {
+    for address in ["127.0.0.1:8765", "[::1]:8765"] {
+        let secret = "synthetic-bootstrap-for-file-contract";
+        let launch =
+            announce_inspector(address.parse().unwrap(), &Token(secret.into()), Vec::new())
+                .unwrap();
+        let path = launch.file.path().to_path_buf();
+        let directory = path.parent().unwrap().to_path_buf();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("http://{address}/?token={secret}\n")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        drop(launch);
+        assert!(!path.exists());
+        assert!(!directory.exists());
+    }
+}

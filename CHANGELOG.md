@@ -9,6 +9,13 @@ The text under a version's heading is its GitHub release text
 
 ## Unreleased
 
+### Changed
+
+- `wasmkeep inspect` writes its one-time launch URL to a private temporary
+  file instead of terminal output. Open the printed file path locally and
+  paste the URL into the browser; captured stdout and stderr no longer
+  contain the bootstrap credential.
+
 ### Fixed
 
 - **Move bookkeeping is released on cancellation before the first poll** (#856).
