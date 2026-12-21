@@ -1003,13 +1003,30 @@ async fn er04_a_late_commit_cannot_bring_back_an_alarm_whose_entry_was_cleared()
     tokio::time::sleep(landed).await;
     let indexed = !index_entries_for_x(&shared).await.is_empty();
 
-    // Cut the current owner off; the last node restores from the bucket.
-    let r = send(b.addr, "GET", "/actor/t/x/fired", "").await;
-    let (gone, last) = match r.node.as_deref() {
-        Some("b") => (&fb, &c),
-        Some("c") => (&fc, &b),
-        other => panic!("unexpected owner {other:?}"),
+    // A lapsed node lease can give a 503 while ownership settles. A
+    // successful read must always name the node that served it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let (gone, last) = loop {
+        let r = tokio::time::timeout_at(deadline, poll_get(b.addr, "/actor/t/x/fired"))
+            .await
+            .expect("timed out reading x's owner through b");
+        match (r.status, r.node.as_deref()) {
+            (200, Some("b")) => break (&fb, &c),
+            (200, Some("c")) => break (&fc, &b),
+            _ => {}
+        }
+        let retry = tokio::time::Instant::now() + Duration::from_millis(100);
+        assert!(
+            (r.status != 200 || r.node.is_some()) && retry < deadline,
+            "unexpected owner {:?}: status {}, head {:?}, body {:?}",
+            r.node,
+            r.status,
+            r.head,
+            r.body
+        );
+        tokio::time::sleep_until(retry).await;
     };
+    // Cut the current owner off; the last node restores from the bucket.
     gone.down.store(true, Ordering::SeqCst);
     let last_id = if std::ptr::eq(last, &b) { "b" } else { "c" };
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
