@@ -38,6 +38,11 @@ pub struct AppReads {
     reads: AtomicU64,
     /// When the deploy follower last read the marker.
     marker_read_at: std::sync::Mutex<Option<tokio::time::Instant>>,
+    /// Woken at each read of the app's keys, so the secrets follower
+    /// reads `secrets/current` at once instead of at its next period: a
+    /// deploy that requires a value, made just after the secret was set,
+    /// must not run on this node before it has the secret.
+    read: tokio::sync::Notify,
 }
 
 impl AppReads {
@@ -58,6 +63,13 @@ impl AppReads {
     /// The follower reads the app's keys now, after the marker.
     pub(crate) fn read_now(&self) {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        self.read.notify_one();
+    }
+
+    /// Resolves at the next read of the app's keys (at once if one was not
+    /// yet waited for).
+    pub(crate) async fn read_made(&self) {
+        self.read.notified().await;
     }
 
     /// The follower read the marker now.
@@ -558,6 +570,23 @@ pub fn change_marker_fallback(app: &str, every: Duration) -> impl Drop + Send + 
 #[cfg(test)]
 mod app_reads_tests {
     use super::*;
+
+    /// A read of the app's keys wakes the secrets follower, a read made
+    /// while it was busy included.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_of_the_keys_wakes_the_secrets_follower() {
+        let reads = AppReads::default();
+        reads.read_now();
+        tokio::time::timeout(Duration::from_secs(1), reads.read_made())
+            .await
+            .expect("woken by the read made before it waited");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), reads.read_made())
+                .await
+                .is_err(),
+            "one wake per read"
+        );
+    }
 
     /// The secrets follower relies on the deploy follower only while it
     /// keeps reading the marker.

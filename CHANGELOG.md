@@ -7,6 +7,18 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.17.3 (unreleased)
+
+### Fixed
+
+- **A secret set just before a deploy that requires it is open when the deploy
+  is.** A node's secrets follower waited for its own period after the deploy
+  follower saw the app's change marker, so a class that a deploy made require
+  a value set a moment earlier refused its events (503) for up to one period
+  on every node. The secrets follower now reads `secrets/current` as soon as
+  the deploy follower reads the app's keys. This was the nightly failure of
+  the going-to-production tutorial.
+
 ## 0.17.2 (2026-12-21)
 
 ### Changed

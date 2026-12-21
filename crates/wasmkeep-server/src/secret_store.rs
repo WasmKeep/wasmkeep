@@ -517,7 +517,13 @@ impl SecretStore {
         let reads = service.app_reads();
         let mut settled_at: Option<u64> = None;
         loop {
-            tokio::time::sleep(period).await;
+            // Each read of the app's keys by the deploy follower wakes this
+            // one: a secret set just before a deploy that requires it is
+            // open on this node as the deploy is, not a period later.
+            tokio::select! {
+                () = tokio::time::sleep(period) => {}
+                () = reads.read_made() => {}
+            }
             let read_at = reads.reads();
             if reads.on_marker()
                 && settled_at == Some(read_at)
