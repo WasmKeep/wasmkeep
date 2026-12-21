@@ -475,3 +475,79 @@ async fn the_budget_forgets_nodes_gone_from_the_view() {
     );
     assert_eq!(a.placing.budget_nodes(), 0);
 }
+
+/// Both halves of no return forget departed nodes once their guard ends
+/// (issue #856): replacing nodes does not grow either map without bound.
+#[tokio::test(start_paused = true)]
+async fn no_return_forgets_departed_nodes_after_three_periods() {
+    let a = placing_node("a").await;
+    let x = actor("x");
+    for i in 0..5 {
+        let sent = format!("sent{i}");
+        set_peer(&a, &sent, peer(true, Some(load(0, 10)), 1));
+        assert!(matches!(
+            a.choose_placement(&x, load(50, 50), true),
+            Choice::Place { node, .. } if node == sent
+        ));
+        let accepted = format!("accepted{i}");
+        set_peer(&a, &accepted, peer(true, Some(load(0, 10)), 1));
+        let reservation = a
+            .arrive(
+                &Mark {
+                    fill: Some(1000),
+                    sender: accepted,
+                },
+                || load(0, 100),
+            )
+            .unwrap();
+        reservation.accepted();
+        drop(reservation);
+        a.peers.write().unwrap().clear();
+        tokio::time::advance(a.heartbeat_every * 3).await;
+        assert_eq!(
+            a.choose_placement(&x, load(19, 81), true),
+            Choice::Keep("floor")
+        );
+        assert_eq!(a.placing.no_return_nodes(), (0, 0));
+    }
+}
+
+/// A gap in the peer view must not shorten either no-return window.
+/// Live peers keep their entries even after the window has ended.
+#[tokio::test(start_paused = true)]
+async fn no_return_keeps_active_guards_and_live_nodes() {
+    let a = placing_node("a").await;
+    let x = actor("x");
+    set_peer(&a, "sent", peer(true, Some(load(0, 10)), 1));
+    assert!(matches!(
+        a.choose_placement(&x, load(50, 50), true),
+        Choice::Place { .. }
+    ));
+    let from = |sender: &str| Mark {
+        fill: Some(1000),
+        sender: sender.into(),
+    };
+    let reservation = a.arrive(&from("accepted"), || load(0, 100)).unwrap();
+    reservation.accepted();
+    drop(reservation);
+    a.peers.write().unwrap().clear();
+    tokio::time::advance(a.heartbeat_every * 3 - Duration::from_millis(1)).await;
+    a.choose_placement(&x, load(19, 81), true);
+    assert_eq!(a.placing.no_return_nodes(), (1, 1));
+    assert!(matches!(
+        a.arrive(&from("sent"), || load(0, 100)),
+        Err(Arrival::NoReturn)
+    ));
+    set_peer(&a, "accepted", peer(true, Some(load(0, 10)), 2));
+    assert_eq!(
+        a.choose_placement(&x, load(50, 50), true),
+        Choice::Keep("no_candidate")
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    a.choose_placement(&x, load(19, 81), true);
+    assert_eq!(a.placing.no_return_nodes(), (0, 1));
+    assert!(a.arrive(&from("sent"), || load(0, 100)).is_ok());
+    a.peers.write().unwrap().clear();
+    a.choose_placement(&x, load(19, 81), true);
+    assert_eq!(a.placing.no_return_nodes(), (0, 0));
+}

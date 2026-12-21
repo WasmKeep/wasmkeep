@@ -7,6 +7,17 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## Unreleased
+
+### Fixed
+
+- **Move bookkeeping is released on cancellation before the first poll** (#856).
+  Home and load moves own their bookkeeping before scheduling, and scheduling
+  happens after releasing the pass lock so runtime shutdown can settle the
+  reservation without deadlocking.
+- **Placement forgets departed peers' expired history** (#856), preserving
+  the full three-heartbeat no-return window during a temporary disappearance.
+
 ## 0.17.1 (2026-12-20)
 
 ### Added

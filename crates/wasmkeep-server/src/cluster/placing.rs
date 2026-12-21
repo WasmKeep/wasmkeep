@@ -139,6 +139,13 @@ impl Placing {
     pub(super) fn budget_nodes(&self) -> usize {
         self.lock().budget.len()
     }
+
+    /// Tests: the nodes remembered for each half of the no-return rule.
+    #[cfg(test)]
+    pub(super) fn no_return_nodes(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.sent.len(), state.accepted.len())
+    }
 }
 
 /// The value of a placed mark: exactly one, decimal digits only.
@@ -306,9 +313,18 @@ impl Cluster {
         state.backoff.retain(|_, until| *until > now);
         // Credit for nodes gone from the view is forgotten: one seen again
         // has a new heartbeat, whose credit starts at zero anyway.
+        let live = |node: &str| rows.iter().any(|(id, ..)| id == node);
+        state.budget.retain(&live);
+        // Keep each no-return guard for its full three periods even if a
+        // peer disappears briefly. After that, departed nodes need no
+        // send or acceptance history (issue #856).
+        let no_return = period.saturating_mul(3);
         state
-            .budget
-            .retain(|node| rows.iter().any(|(id, ..)| id == node));
+            .sent
+            .retain(|node, at| live(node) || now.saturating_duration_since(*at) < no_return);
+        state
+            .accepted
+            .retain(|node, at| live(node) || now.saturating_duration_since(*at) < no_return);
         let peers: Vec<placement::Peer<'_>> = rows
             .iter()
             .map(|(id, peer, reachable, beat)| placement::Peer {
