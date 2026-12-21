@@ -985,8 +985,9 @@ The acknowledgement file is a nonempty JSON object mapping routes such as
 command starts. The automated soak hook captures it from client responses,
 not by reading the source after backup.
 
-**Alarm isolation and remaining gap:** there is no start-without-alarms
-option. This drill accepts only archived components byte-identical to the
+**Alarm isolation and fixture limits:** the restored nodes start with
+`--no-alarms`, leaving alarms pending without firing them. This drill
+accepts only archived components byte-identical to the
 local test actor, refuses other classes and fronts, and starts the local
 fixture with `--app restore-drill/fixture` after replacing the scratch
 deploy with an exact local fixture project (no archived configuration or front). Its alarm handler only
@@ -994,8 +995,9 @@ changes its own database and alarm; it cannot send a webhook. Archived
 configuration and fronts are not executed. Listeners are loopback-only and
 there are no external client requests. This is not a general-purpose drill
 for arbitrary applications: those still need the outbound firewall isolation
-in the manual procedure above. A future start-without-alarms mode remains
-unimplemented. The nodes follow restore fences; this drill does not validate secrets.
+in the manual procedure above: `--no-alarms` does not prevent side effects
+from requests. The nodes follow restore fences; this drill does not
+validate secrets.
 
 Each successful run writes a unique CSV in `bench/results/` (or `--output`),
 after cleanup succeeds. It records create, verify, restore and startup times,

@@ -65,7 +65,7 @@ Today only Rust is verified: `cargo build --target wasm32-wasip2` with `wit-bind
 ### Getting an SDK
 
 Each SDK has the version of the server it is released with
-([versions](#versions)); here for `0.9.0`.
+([versions](#versions)); here for `0.17.1`.
 
 | Language | Get it | Build an actor |
 | --- | --- | --- |
@@ -73,8 +73,8 @@ Each SDK has the version of the server it is released with
 | TypeScript / JavaScript | `npm install @wasmkeep/sdk` (npm) | `npx wasmkeep-ts build src/index.ts -o actor.wasm` ([README](../sdks/typescript/README.md)) |
 | Python | `pip install wasmkeep` (PyPI) | `python -m wasmkeep build app -o actor.wasm` ([README](../sdks/python/README.md)) |
 | Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.17.1` (a module of this repository) | `tinygo build -target=wasip2`, with the WIT the module ships ([README](../sdks/go/README.md#install)) |
-| C / C++ | `wasmkeep-c-sdk-0.14.0.tar.gz`, a file of the [release](https://github.com/WasmKeep/wasmkeep/releases) | The build command in the archive's README ([C SDK](../sdks/c/README.md)) |
-| Zig | `wasmkeep-zig-sdk-0.14.0.tar.gz`, a file of the release | The build command in the archive's README ([Zig SDK](../sdks/zig/README.md)) |
+| C / C++ | `wasmkeep-c-sdk-0.17.1.tar.gz`, a file of the [release](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.1) | The build command in the archive's README ([C SDK](../sdks/c/README.md)) |
+| Zig | `wasmkeep-zig-sdk-0.17.1.tar.gz`, a file of the release | The build command in the archive's README ([Zig SDK](../sdks/zig/README.md)) |
 | Go (standard) | The same module as Go (TinyGo) | `componentize-go build` in the app's directory ([README](../sdks/go/README.md#standard-go)) |
 | D, MoonBit, C# | The repository's source at the release's tag | Each example's `build.sh` |
 

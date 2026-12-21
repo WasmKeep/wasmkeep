@@ -296,11 +296,12 @@ All of it also builds as a site: `./scripts/docs-site.sh` (needs
 
 ## Status
 
-WasmKeep is young and **pre-alpha**: its releases so far, `0.1.0`,
-`0.2.0`, `0.3.0`, `0.4.0`, `0.4.1`, `0.4.2`, `0.5.0`, `0.5.1`, `0.6.0`, `0.7.0`, `0.8.0`, `0.8.1`, `0.9.0`, `0.9.2`, `0.10.0`, `0.10.1`, `0.11.0`, `0.12.0`, `0.13.0`, `0.13.1`, `0.14.0` and `0.14.1`, are pre-releases ([changelog](CHANGELOG.md)).
+WasmKeep is young and **pre-alpha**: releases remain pre-releases
+([changelog](CHANGELOG.md)). See [current limitations](docs/limitations.md)
+for the restrictions and acceptance work that remain open.
 
 - **Works, and is tested**: everything in the status note at the top,
-  each feature with tests that run before every merge, the node lease,
+  each feature with automated tests, the node lease,
   replication, the alarm index, draining and moving an actor checked in
   deterministic simulation on node leases, and an internal
   security review in ten parts, done during development with AI-assisted
@@ -377,15 +378,16 @@ docs.
 What keeps that honest is the same as for any codebase, applied
 strictly:
 
-- **Every change goes through a pull request.** Before a merge, the
-  full check runs locally (`./scripts/check.sh --full`): formatting, lints, every test, 200-seed
-  simulations, the oldest supported Rust, the guest SDKs, every example
-  and language whose tools are installed, dependency audits and the docs
-  build; hosted CI adds the other platforms, the S3 suites, the LTX
-  conformance and the languages a machine lacks. Some tests are still sensitive to timing
-  on shared runners, and CI on main has failed on them: since 0.1.0 a
-  release is built only from a commit CI passed on (0.1.0 itself was
-  tagged before its CI run had finished).
+- **Every change goes through a pull request.** The final change passes
+  affected local checks and the light `./scripts/check.sh`, then the required
+  hosted checks on its latest commit and merge-queue entry. Related code,
+  tests and docs stay together; validation follows the changed surface.
+  Full CI runs after a merge and on release branches, adding the other Linux
+  architecture, S3, PostgreSQL and language suites; macOS runs nightly.
+  A release requires the full-suite gate on its selected commit. See
+  [the validation flow](CONTRIBUTING.md#building-and-testing). Some tests
+  remain sensitive to timing on shared runners; a passing subset is not
+  presented as a full run.
 - **A bug fix starts with a failing test**; anything about ordering,
   leases or failover gets a simulation case.
 - **Risky changes get adversarial reviews**: independent reviewers that

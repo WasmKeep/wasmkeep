@@ -208,22 +208,16 @@ it exits with 1 if no node is live. See
   listener: a refusing node does not reach that node's actors (503), and
   that node's calls to it are treated as a client's. To roll back, add
   `accept` to every node before removing any listener.
-- **Upgrading WasmKeep** (the binary, not your app): read the release's
-  upgrading page first. From 0.8.1 to 0.9.0, stop every node and start
-  them all on 0.9.0 (recommended), or upgrade one node at a time
-  (supported and safe for data), then finalize
-  ([upgrading to 0.9.0](upgrading-to-0.9.md)); from 0.9.x to 0.10.0, see
-  [upgrading to 0.10.0](upgrading-to-0.10.md); from 0.10.x to 0.11.0, see
-  [upgrading to 0.11.0](upgrading-to-0.11.md). For any other pair of
-  versions, upgrade every node together, not one at a time.
-  `systemctl stop wasmkeep` on all three, wait
-  until `wasmkeep cluster status --bucket s3://acme-wasmkeep/prod` exits
-  with 1 (no live node, about 10 s after the last stop), install the new
-  binary on all three, start them, and check `cluster status` again: three
-  live nodes, one version, no warning. Clients get errors between the last
-  stop and the first start. Old and new nodes refuse each other's calls
-  and handle alarms differently, so a rolling restart across those
-  versions is not supported: see [Upgrading WasmKeep](../cluster-upgrades.md#upgrading-wasmkeep).
+- **Upgrading WasmKeep** (the binary, not your app): read the target
+  release's upgrading page first. It names the supported version pairs,
+  whether they can roll one node at a time, and the required finalization
+  and rollback steps. For example, [upgrading to 0.17.1](upgrading-to-0.17.md)
+  supports a rolling upgrade from 0.16.1 or 0.17.0. Follow
+  [Upgrading WasmKeep](../cluster-upgrades.md#upgrading-wasmkeep) for the
+  guide index and the stopped-cluster procedure when the target release
+  requires it. A stopped-cluster upgrade interrupts service between the
+  last stop and the first start; stopping all nodes does not waive the
+  release's version and format requirements.
 - **Restarting a node** on the same binary (a configuration change, a host
   reboot): one node at a time is fine. A stopping node finishes its
   in-flight requests, then hands its actors over: the other nodes serve
