@@ -67,7 +67,14 @@ the normal checks or classify which dependency changes are safe to narrow.
 Its orchestration tests use command stubs and require no npm or Cargo builds:
 `python3 -I scripts/test_typescript_validation.py`.
 
-Before merging any code change, run `./scripts/check.sh --full`. It adds all
+Before merging, run the affected checks and the light `./scripts/check.sh`
+on the final change, then require the branch-protection checks on its latest
+commit and merge-queue entry. Keep code, tests and documentation for one topic
+in the same PR. Recheck changed inputs or failures; avoid repeating successful
+checks on unchanged inputs or waiting for optional jobs.
+
+`./scripts/check.sh --full` is available for a broader local validation pass.
+It is not required locally for every merge. It adds all
 workspace tests, scanner/runner tests, every guest SDK's unit tests,
 200-seed simulations, the exact CI MSRV
 check, dependency checks and the full docs site, and builds every example and
@@ -80,8 +87,10 @@ conformance, or real-bucket durability validation. Run the relevant additional c
 for changes in those areas. The light documentation check validates relative
 links and Markdown anchors, not remote links.
 
-Merges rely on `./scripts/check.sh --full` run locally. Hosted CI (GitHub
-Actions) is split so that a pull request waits about a quarter of an hour:
+Hosted CI (GitHub Actions) supplies the shared validation below. Only a
+release needs the full-suite gate on its selected commit; new work can proceed
+while post-merge CI runs. Check names and required status come from the
+repository rules, not elapsed time:
 
 - **On a pull request**: format, clippy, MSRV, the simulations, the
   examples, dependency and licence checks, the docs site, the
@@ -92,8 +101,13 @@ Actions) is split so that a pull request waits about a quarter of an hour:
   request changes a `Cargo.lock` or `deny.toml`. A pull request that
   changes only documentation, benchmark result files, the two release
   workflows or the CodeQL workflow and its configuration (the list is in
-  `scripts/ci-changes.sh`) runs the docs site and the publication checks
-  alone.
+  `scripts/ci-changes.sh`) runs script tests, the docs site and publication
+  checks; code jobs are skipped. CLA verification is separate.
+- **In the merge queue**: required checks validate the proposed merge into
+  current `main`. Classification includes earlier entries in the same queue
+  group, so a docs-only PR behind code can inherit code checks. Enqueue after
+  an almost-finished code entry when that avoids a redundant broad run. Merge
+  when required checks pass; optional jobs do not hold the merge.
 - **On a push to `main` or to a `release/**` branch**: the full suite but
   macOS. That adds the tests on Linux arm64 (four shards, with no retry on
   either platform), the advisories, every language, the S3 suites and the

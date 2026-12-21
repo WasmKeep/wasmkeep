@@ -208,12 +208,19 @@ keys to shard actors, but all callers must agree on the shard count;
 changing it requires migrating the data. From 0.12.0, a
 [store on a map](kv-and-queues.md#a-store-on-a-map-preview) (a preview)
 lets an operator or the app split a busy range onto a new shard and merge
-it back while the store serves. Nothing reshards automatically.
+it back while the store serves. From 0.17, a Rust keeper can also split
+and merge by size with `Admin::auto(policy)`, **off by default**. The
+policy's limits and stop conditions are described in the
+[map guide](kv-and-queues.md#a-store-on-a-map-preview). The map remains a
+preview: hold it before a restore, then follow the
+[check and repair procedure](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 
-More actors can spread over nodes. Existing resident actors do not move
-just because a node joins, and a room with open sockets stays with its
-socket home through hibernation. A move or drain can change its node,
-but cannot split its workload. See [How it scales](failover-and-scaling.md#how-it-scales)
+More actors can spread over nodes. Ordinary resident actors can move to
+lighter nodes when moves by load are enabled and their eligibility limits
+are met; spread actors can return home when the rebalance runs. A room
+with open sockets keeps its socket home through hibernation. A move or
+drain can change its node, but cannot split its workload. See
+[How it scales](failover-and-scaling.md#how-it-scales)
 and [Moving one actor](cluster-operations.md#moving-one-actor).
 
 ## Batch application work today

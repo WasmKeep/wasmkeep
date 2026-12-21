@@ -1,0 +1,27 @@
+# Current limits and compatibility
+
+This page summarizes **0.17.1**. Follow the linked operating procedures and
+the target release's [upgrade guide](deploy/upgrading-to-0.17.md) before changing
+a deployment. The [changelog](../CHANGELOG.md) records released changes;
+the [roadmap](../ROADMAP.md) tracks work still to do.
+
+WasmKeep remains pre-alpha. Use it for evaluation and staging with code you
+trust; it does not yet promise production readiness or isolation against a
+determined hostile tenant. See the [security model](security.md).
+
+| Area | Status in 0.17.1 | Limit and operating guidance | Follow-up |
+| --- | --- | --- | --- |
+| Sharded-map restores | Documented hold/check/repair procedure required | Restoring without the hold, or a source cancelling before the hold, can still lose a target's newer copy. Follow [backup and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check); the patch does not fix these remaining cases. | [#835](https://github.com/WasmKeep/wasmkeep/issues/835), [#836](https://github.com/WasmKeep/wasmkeep/issues/836) |
+| Moves by load | Available, off by default | `--rebalance-by-load` opts in. Eligibility, rest times and socket budgets constrain moves. Keep the default until cumulative live-move budget coverage and the required multi-release acceptance cells pass. | [Operating guide](cluster-operations.md), [#799](https://github.com/WasmKeep/wasmkeep/issues/799) |
+| Automatic resharding | Opt-in; sharded maps remain preview | A Rust keeper can split and merge ranges by size after `Admin::auto`; `auto_off` disables the policy. Upgrade all shards as directed before resharding, and retain the restore procedure above. | [0.17 upgrade guide](deploy/upgrading-to-0.17.md#sharded-maps), [sharded-map pattern](kv-and-queues.md#a-store-on-a-map-preview) |
+| One actor's throughput | One serialized event stream | Adding nodes does not parallelize one actor's database. A strict shard waits for its durable bucket write before the next event; reads can queue behind it. Measure bucket latency and partition work across actors where the application permits. | [Hot-actor design](designing-for-hot-actors.md), [#816](https://github.com/WasmKeep/wasmkeep/issues/816) |
+| Local actor replicas | Removed actors have a reclaimer; live copies can remain after moves or hibernation | There is no general bounded eviction policy for still-existing actors. Monitor disk usage; age or ownership elsewhere alone does not establish that a copy is safe to delete. | [#484](https://github.com/WasmKeep/wasmkeep/issues/484) |
+| Witness storage | Sweeps require evidence that held bytes are covered | Some tenures remain when later compaction removed the segment needed to prove coverage. A shorter retention age alone cannot solve this; restore lineage and accepted loss also matter. | [Cluster operations](cluster-operations.md), [#622](https://github.com/WasmKeep/wasmkeep/issues/622) |
+| WASI 0.3 | Experimental, explicit opt-in | The host still discards the instance after each event. The pending-work optimization is not part of this release. | [WASI 0.3 guide](wasi-0-3.md), [#615](https://github.com/WasmKeep/wasmkeep/issues/615) |
+| Persistent SDK pattern data | Keep a stateful pattern class in its existing SDK language | Compatible calls across SDKs do not imply compatible database values or an automatic data migration. Schema checks refuse some incompatible forms; they are not a general converter. | [Languages](languages.md), [#480](https://github.com/WasmKeep/wasmkeep/issues/480) |
+| Rolling upgrades | Supported for the pairs named by the target release | For 0.17.1, the validated sources are 0.16.1 and 0.17.0. Patch upgrades do not raise the app's floor; the 0.16-to-0.17 finalization steps still apply. Finalizing a floor gives up rollback below it. | [Upgrade to 0.17](deploy/upgrading-to-0.17.md), [upgrade contract](cluster-upgrades.md) |
+
+An open issue or a merged preparatory change does not remove a limitation.
+Update this index when the fix is released and its acceptance evidence supports
+the new claim. Keep historical benchmark results attached to the versions and
+conditions they measured.

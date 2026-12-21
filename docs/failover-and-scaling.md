@@ -201,16 +201,28 @@ process. The `wasmkeep_placement*` metrics count what it did
 ([monitoring](monitoring.md#placement-at-wake-up)).
 - **Removing a node.** Drain it, then stop it.
 
+### Moving running actors by load
+
+From 0.17, `--rebalance-by-load` (or `[process] rebalance-by-load = true`)
+lets a node move running actors to lighter nodes after five minutes of
+sustained imbalance. It is **off by default** while its acceptance checks
+remain incomplete ([roadmap](../ROADMAP.md#next)). Only nodes with it on
+receive these moves; placement and rebalancing must also be on. Moves
+start at most once per three seconds and share the rebalance's limits on
+concurrent moves and socket closures. Spread actors, actors kept apart,
+actors in an event, and actors with more than 100 sockets stay where they
+are; residency and rest-time limits also apply. See
+[moving actors by load](deploy/upgrading-to-0.17.md#moving-actors-by-load)
+and [ADR 0057](adr/0057-moving-running-actors-by-load.md).
+
+Without this option, ordinary running actors stay until they hibernate,
+are [moved](cluster-operations.md#moving-one-actor) or
+[drained](cluster-operations.md#draining-a-node), or their node stops or
+dies. Spread actors can still be rebalanced to their home nodes. A move
+is not a pin: an ordinary actor's next wake-up can place it elsewhere.
+
 ### What does not happen today
 
-- **No moving of running actors by load.** Placement acts only when an
-  actor wakes. An actor in memory stays on its node until it hibernates,
-  until it is moved with
-  [`wasmkeep actor move`](cluster-operations.md#moving-one-actor), until its node is
-  drained with [`wasmkeep cluster drain`](cluster-operations.md#draining-a-node), or
-  until its node stops or dies. A move is not a pin: once the actor
-  hibernates, its next event starts it wherever that event lands, or is
-  placed. A cluster whose actors never hibernate does not fill a new node.
 - **No equalising.** Placement narrows a gap to the 25% band and stops
   there (a few actors short of it); it does not make the nodes equal.
 - **No splitting of one actor.** An actor that receives more events than
@@ -218,14 +230,15 @@ process. The `wasmkeep_placement*` metrics count what it did
   setting changes that, and a second node does not help. The application
   uses more, smaller actors: one per room, user, document or device, not
   one per application.
-- **No placement by region or by rule.** Any node of the app may take any
-  of its actors.
+- **No placement by region.** The class rules `spread` and `apart-from`
+  distribute actors or keep paired actors apart when possible
+  ([project file](project-file.md#keys)); they do not pin actors to a
+  region or reserve a node for them.
 
 Per-node load and saturation metrics are available, along with per-app
 metrics, load and fill in `wasmkeep cluster status`
-([monitoring](monitoring.md)). Moving running actors automatically
-remains on the [roadmap](../ROADMAP.md), only if placement at wake-up is
-not enough.
+([monitoring](monitoring.md)). Moves by load have their own metrics, but
+do not yet appear in `cluster status`.
 
 ## Stateless components
 

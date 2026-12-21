@@ -18,6 +18,7 @@
 # Guide
 
 - [Concepts](concepts.md)
+- [Current limits and compatibility](limitations.md)
 - [What saved means](what-saved-means.md)
 - [Designing for hot actors](designing-for-hot-actors.md)
 - [Running a cluster](cluster.md)

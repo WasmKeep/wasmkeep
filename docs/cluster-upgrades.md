@@ -9,9 +9,15 @@ upgrading page of the release you move to says
 [0.8.0](deploy/upgrading-to-0.8.md), [0.9.0](deploy/upgrading-to-0.9.md),
 [0.10.0](deploy/upgrading-to-0.10.md), [0.11.0](deploy/upgrading-to-0.11.md),
 [0.12.0](deploy/upgrading-to-0.12.md), [0.13.0](deploy/upgrading-to-0.13.md),
-[0.14.0](deploy/upgrading-to-0.14.md)):
+[0.14.0](deploy/upgrading-to-0.14.md), [0.15.0](deploy/upgrading-to-0.15.md),
+[0.16.0](deploy/upgrading-to-0.16.md), [0.17](deploy/upgrading-to-0.17.md)):
 it is the rule for that release, and this page does not override it.
 
+- **From 0.16.1 or 0.17.0 to 0.17.1: one node at a time.** A patch
+  upgrade from 0.17.0 leaves the app's upgrade floor unchanged. From
+  0.16.1, the 0.17 finalization and record-backfill steps still apply.
+  See [upgrading to 0.17](deploy/upgrading-to-0.17.md), including the
+  tracing configuration change in 0.17.1.
 - **From 0.13.x to 0.14.0: one node at a time, or stop every node**,
   after `wasmkeep cluster upgrade finalize` with the 0.13 CLI, then
   finalize again once every node runs 0.14. A connection of `kind =
