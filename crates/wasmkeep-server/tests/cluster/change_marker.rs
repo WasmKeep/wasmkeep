@@ -670,8 +670,10 @@ async fn a_secret_set_before_a_deploy_that_requires_it_is_open_at_the_first_even
         .unwrap();
     let started = std::time::Instant::now();
     while a.service.deploy_seq() != deployed.current.seq {
+        // The deploy now waits for a secrets pass (bounded at 2 s) whose
+        // read is slowed by 1.5 s here, on top of the follower's period.
         assert!(
-            started.elapsed() < A_FEW_PERIODS,
+            started.elapsed() < A_FEW_PERIODS + Duration::from_secs(6),
             "the node did not run the new version"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
