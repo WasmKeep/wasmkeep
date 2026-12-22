@@ -683,7 +683,9 @@ once a minute and, for each record:
   (and the clock skew bound). Otherwise the record waits for a later pass.
   Whether it must is read in the ownership record (its generation, the one
   of its recorded head, its last write) before the actor is taken, since
-  taking it writes the record and the wait would begin again. An actor
+  taking it writes the record and the wait would begin again. The pass
+  leaves such a record out until then, so that it takes no place among the
+  1,000 a pass acts on. An actor
   another job holds on the node at that moment, with a hold between, waits
   too. One that never settles ages out at 25 hours, its files left, as any
   record nobody could judge.
@@ -697,8 +699,10 @@ once a minute and, for each record:
   frozen in between may send it when it wakes, and AWS refuses one signed
   more than 15 minutes before. Not covered: an `AWS_TIMEOUT` near 30
   minutes; a longer freeze on a store that does not check the age of a
-  signature; and a longer freeze exactly between the check of the lease and
-  the signature. A tail on a witness (ADR 0046) is uploaded by the hold
+  signature; a longer freeze exactly between the check of the lease and the
+  signature; and, during a rolling upgrade, a node before 0.17.6, which
+  does not check before its first send: frozen there, it can land an upload
+  whenever it wakes. A tail on a witness (ADR 0046) is uploaded by the hold
   that takes the actor over, never by the witness, and a judgement takes no
   record that carries one.
 

@@ -63,6 +63,18 @@ The text under a version's heading is its GitHub release text
   age.** Since 0.5.1, an idle actor whose ownership record a node had rewritten
   without running it expired late, by up to one more idle period. Such an actor
   may expire soon after the upgrade.
+- **A node that was frozen past its lease no longer lands a write when it
+  wakes.** Since 0.1.0, a node checked that it still held an actor before it
+  sent an upload again, but not before the first try, for a class with strict
+  writes (the default) and for snapshots. A process frozen at that point (a
+  suspended machine, say) could upload one write much later, after another node
+  had taken the actor. **No write confirmed as durable was lost by it**: that
+  one had not been, and anything another node had written since won over it. But
+  if nothing had been written since, the write appeared in the actor late, after
+  others had read it without. Every upload now checks first. A write already on
+  its way when its node stops can still land, as before: one that was not
+  confirmed may be there or not
+  ([what saved means](docs/what-saved-means.md)).
 
 ## 0.17.5 (2026-12-22)
 

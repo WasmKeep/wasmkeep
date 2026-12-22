@@ -268,6 +268,8 @@ pub struct ClusterConfig {
     /// the ages it acts at, and how often it removes other epochs' files.
     pub blob_sweep_every: Duration,
     pub blob_sweep_ages: wasmkeep_cluster::blob_sweep::Ages,
+    /// Sweep records a pass acts on, at most.
+    pub blob_sweep_per_pass: usize,
     pub blob_epochs_every: Duration,
     /// The node follows its app's deploys (`serve --app`): it acquires no
     /// actor until it has checked for the app's tombstone with its lease
@@ -387,6 +389,7 @@ impl ClusterConfig {
             removal_pass: true,
             blob_sweep_every: Duration::from_millis(wasmkeep_cluster::blob_sweep::PASS_EVERY_MS),
             blob_sweep_ages: wasmkeep_cluster::blob_sweep::Ages::default(),
+            blob_sweep_per_pass: 1_000,
             blob_epochs_every: Duration::from_secs(60 * 60),
             follows_app: false,
             process: None,
@@ -720,6 +723,7 @@ pub(crate) struct Cluster {
     pub(crate) removals: removing::Removals,
     pub(crate) blob_sweep_every: Duration,
     pub(crate) blob_sweep_ages: wasmkeep_cluster::blob_sweep::Ages,
+    pub(crate) blob_sweep_per_pass: usize,
     pub(crate) blob_epochs_every: Duration,
     /// The app's tombstone (ADR 0028, section 5): [`APP_OPEN`],
     /// [`APP_UNCHECKED`] or [`APP_DELETED`].
@@ -1247,6 +1251,7 @@ impl Cluster {
             removals: removing::Removals::default(),
             blob_sweep_every: config.blob_sweep_every,
             blob_sweep_ages: config.blob_sweep_ages,
+            blob_sweep_per_pass: config.blob_sweep_per_pass,
             blob_epochs_every: config.blob_epochs_every,
             app_gate: std::sync::atomic::AtomicU8::new(if config.follows_app {
                 APP_UNCHECKED

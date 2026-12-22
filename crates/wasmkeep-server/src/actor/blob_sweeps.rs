@@ -17,8 +17,14 @@ use super::*;
 use wasmkeep_cluster::blob_sweep::{self, Action, Judged};
 use wasmkeep_cluster::recorded_head::Position;
 
-/// Records a pass acts on, at most.
-const PER_PASS: usize = 1_000;
+/// What a judging job answers, when it can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Answer {
+    Judged(Judged),
+    /// Nothing before then (ms): an earlier hold's upload may still land.
+    WaitsUntil(u64),
+}
+
 /// How long a pass waits for one judging job.
 const JUDGE_WAIT: Duration = Duration::from_secs(60);
 
@@ -32,7 +38,7 @@ impl ActorState {
     pub(super) async fn judge_files(
         &mut self,
         listed: crate::blobs::sweep::Listed,
-    ) -> Option<Judged> {
+    ) -> Option<Answer> {
         let cluster = self.cluster.clone()?;
         let held_here = self.held.as_ref().is_some_and(Held::is_valid);
         let mut kept_origin = None;
@@ -54,7 +60,8 @@ impl ActorState {
             let origin = owner.idle_origin_ms();
             // The bucket's stamp against this node's clock.
             let skew = cluster.lease_config.max_skew_ms();
-            quiet_for = Some(now_ms().saturating_sub(owner.modified_ms.saturating_add(skew)));
+            let since = owner.modified_ms.saturating_add(skew);
+            quiet_for = Some(now_ms().saturating_sub(since));
             // Not taken while a delete it may find could not be answered:
             // taking it writes the record, and the wait would begin again.
             let record = record?;
@@ -63,7 +70,7 @@ impl ActorState {
                 _ => None,
             };
             if !blob_sweep::settled(head, record.generation, quiet_for, quiet) {
-                return None;
+                return Some(Answer::WaitsUntil(since.saturating_add(quiet)));
             }
             self.owner_hint = None;
             if self
@@ -128,13 +135,23 @@ impl ActorState {
                 }
             }
         }
-        Some(judged)
+        Some(Answer::Judged(judged))
     }
 }
 
-/// A record's body, by its key, as last read at a version: read again
-/// only when the listing shows another version.
-type Bodies = std::collections::HashMap<String, (Option<String>, blob_sweep::Record)>;
+/// What a pass keeps of a listed record, by its key; forgotten once it is
+/// listed no more.
+pub(super) struct Kept {
+    /// The version read: the body is read again only when the listing
+    /// shows another.
+    etag: Option<String>,
+    record: blob_sweep::Record,
+    /// Not judged before then (ms), and no place in a pass taken: it was
+    /// found waiting ([`Answer::WaitsUntil`]).
+    waits_until: u64,
+}
+
+type Bodies = std::collections::HashMap<String, Kept>;
 
 /// Every pass period, while this node collects. Runs until the service is
 /// dropped or stops.
@@ -199,10 +216,20 @@ pub(super) async fn pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, bodi
         }
         let key = l.key();
         let record = match bodies.get(&key) {
-            Some((etag, r)) if *etag == l.etag => r.clone(),
+            Some(kept) if kept.etag == l.etag => {
+                if now < kept.waits_until {
+                    continue;
+                }
+                kept.record.clone()
+            }
             _ => match blobs.read_record(&l).await {
                 Ok(Some(r)) => {
-                    bodies.insert(key, (l.etag.clone(), r.clone()));
+                    let kept = Kept {
+                        etag: l.etag.clone(),
+                        record: r.clone(),
+                        waits_until: 0,
+                    };
+                    bodies.insert(key, kept);
                     r
                 }
                 Ok(None) => continue,
@@ -221,12 +248,21 @@ pub(super) async fn pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, bodi
         if action != Action::Wait {
             due.push((l, record, action, age));
         }
-        if due.len() >= PER_PASS {
+        if due.len() >= cluster.blob_sweep_per_pass {
             break;
         }
     }
     for (l, record, action, age) in due {
-        let judged = judge_one(inner, &l.class, &record.name, &l).await;
+        let judged = match judge_one(inner, &l.class, &record.name, &l).await {
+            Some(Answer::Judged(judged)) => Some(judged),
+            Some(Answer::WaitsUntil(until)) => {
+                if let Some(kept) = bodies.get_mut(&l.key()) {
+                    kept.waits_until = until;
+                }
+                None
+            }
+            None => None,
+        };
         let done = match blob_sweep::outcome(action, judged, age, ages) {
             blob_sweep::Outcome::Skip | blob_sweep::Outcome::Drop => Ok(()),
             blob_sweep::Outcome::AgeOut => {
@@ -268,7 +304,7 @@ async fn judge_one(
     class: &str,
     name: &str,
     listed: &crate::blobs::sweep::Listed,
-) -> Option<Judged> {
+) -> Option<Answer> {
     let address = ActorAddress::new(&inner.tenant, class, name).ok()?;
     if !read(&inner.classes).contains_key(class) {
         return None;

@@ -2303,3 +2303,75 @@ async fn an_actor_in_use_since_its_delete_does_not_put_the_sweep_off() {
     let r = call(a.addr, "GET", &format!("{n}/b/k"), "", b"").await;
     assert_eq!((r.status, r.body.as_str()), (200, "new"));
 }
+
+/// A pass acts on so many records at most (one here). A record that waits
+/// (a hold wrote nothing after the one that wrote the head, and its
+/// release is recent) takes no place in it: one listed after it that is
+/// ready is judged meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_waits_leaves_its_place_in_the_pass() {
+    use wasmkeep_cluster::blob_sweep::{Ages, State};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let d = tempfile::tempdir().unwrap();
+    let setting = wasmkeep_cluster::app_format::key("", "default", "default");
+    let enabled = wasmkeep_cluster::app_format::ENABLED_BODY.to_vec();
+    object_store::ObjectStoreExt::put(
+        &store,
+        &object_store::path::Path::from(setting),
+        enabled.into(),
+    )
+    .await
+    .unwrap();
+    let a = class_node_with(
+        Some(("a", &store)),
+        d.path(),
+        "blob",
+        blob_actor_wasm(),
+        |c| {
+            c.mailbox.idle_timeout = Duration::from_millis(200);
+            let cluster = c.cluster.as_mut().unwrap();
+            cluster.blob_sweep_every = Duration::from_millis(100);
+            cluster.blob_sweep_per_pass = 1;
+            cluster.blob_sweep_ages = Ages {
+                judge_after: 1_000,
+                relist_after: 1_000,
+                last_after: 1_000,
+                age_out: 120_000,
+                quiet: 60_000,
+            };
+        },
+    )
+    .await;
+    settle().await;
+    // Records are listed by the hash of the name: the one that waits first.
+    let mut names = ["one", "two"];
+    names.sort_by_key(|n| sha256_hex(n.as_bytes()));
+    let [waits, ready] = names;
+    for name in names {
+        let n = format!("/actor/blob/{name}");
+        call(a.addr, "PUT", &format!("{n}/b/k"), "", b"mine").await;
+        call(a.addr, "POST", &format!("{n}/touch"), "", b"").await;
+    }
+    let free = async |name: &str| {
+        eventually("nobody holds it", async || {
+            super::holder(&store, "blob", name).await.is_none()
+        })
+        .await;
+    };
+    free(waits).await;
+    // A hold that only reads.
+    call(a.addr, "GET", &format!("/actor/blob/{waits}/list"), "", b"").await;
+    free(waits).await;
+    free(ready).await;
+    for name in names {
+        put_record(&store, name, State::Pending).await;
+    }
+    let key = |name: &str| format!("/{}/", sha256_hex(name.as_bytes()));
+    eventually("the ready record is judged and dropped", async || {
+        let records = file_keys(&store).await.1;
+        !records.iter().any(|k| k.contains(&key(ready)))
+    })
+    .await;
+    let records = file_keys(&store).await.1;
+    assert!(records.iter().any(|k| k.contains(&key(waits))), "it waits");
+}
