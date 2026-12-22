@@ -187,6 +187,40 @@ the Redis user's ACL is the control for those. A script can publish: on a
 server sentinels watch, give the binding's user the channels the app uses
 and no other (`resetchannels &app:*`, rather than `&*`).
 
+Everything else is sent as you wrote it: strings, hashes, lists, sets,
+sorted sets, streams without `BLOCK`, `PUBLISH`, `SCAN`, module commands (cluster mode
+[takes fewer](#a-redis-or-valkey-cluster)). For what is refused:
+
+| You want to | Use |
+| --- | --- |
+| Take work from a list (`BLPOP`) | `LPOP` or `LMOVE` from an [alarm](concepts.md#alarms) set again while there is work, or a WasmKeep [queue](kv-and-queues.md#queues), which needs no Redis |
+| Wait for stream entries (`XREAD BLOCK`) | `XREAD` or `XREADGROUP` with `COUNT` and no `BLOCK`, from an alarm |
+| Run several commands together (`MULTI`) | `atomic` |
+| Write only if a value did not change (`WATCH`) | A script, with a [narrowed user](#scripts-need-a-narrowed-redis-user); or let one actor own the value: it handles one event at a time |
+| Use another database (`SELECT`) | A second binding, its URL with that index |
+| Empty a database (`FLUSHDB`) | `SCAN` and `UNLINK` on the app's own keys (not in cluster mode, which refuses `SCAN`), or your own Redis tools |
+| Change settings, users or replication | Your own Redis tools, with an administrator's user |
+
+**Nothing replaces `SUBSCRIBE` yet:** a message published in Redis does
+not wake an actor. Have the publisher add to a stream (`XADD`), which
+keeps what nobody has read, and read it from an alarm; or have it call
+the actor over HTTP.
+
+### Give each app its own Redis user
+
+The node's refusals are a second lock. The first is the server's: a user of the
+app's own, with its keys, its channels and the commands it needs (see
+[scripts](#scripts-need-a-narrowed-redis-user) for an `ACL SETUSER` line).
+It holds inside scripts and for module commands, where the refusals do not.
+
+How much it matters depends on whose server it is:
+
+- **Your code, your server.** The refusals mostly catch mistakes.
+- **Several apps or customers on one server.** Give each its own user. An
+  app that reaches past its keys reaches the others' data.
+- **Other people's code, your server.** Do not rely on the refusals alone, and
+  prefer a server for each customer.
+
 **The database index is not a boundary.** The URL's index chooses where
 commands without one of their own go. `MOVE`, `COPY ... DB` and a script's
 `SELECT` reach the server's other databases, and channels are shared by
