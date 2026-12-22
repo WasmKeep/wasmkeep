@@ -14,7 +14,7 @@ wasmkeep backup restore --app acme/shop --bucket s3://live/prod --from s3://arch
 ```
 
 For actor restore, omit the original source selection (`--txid`, `--at`,
-`--from`) when resuming. For an unfinished backup restore, retain the original
+`--from`, `--from-env`) when resuming. For an unfinished backup restore, retain the original
 source (and its `--from-env` file, if one was given), run, deployment choice
 and in-place option. Its existing journal and
 exclusive-lock recovery rules still apply: stop the previous CLI and allow

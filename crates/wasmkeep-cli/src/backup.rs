@@ -586,31 +586,44 @@ struct RestoreSides {
     target: Store,
     tp: String,
 }
+/// The two sides of `actor restore --from ARCHIVE --from-env FILE`, opened
+/// and checked as `backup restore`'s are: the archive's store and prefix,
+/// then the live bucket's. Sends no request.
+///
+/// # Errors
+/// What `backup restore --from-env` refuses.
+pub fn open_actor_restore(
+    from: &str,
+    from_env: &std::path::Path,
+    bucket: &str,
+) -> anyhow::Result<((Store, String), (Store, String))> {
+    let environment = Settings::environment();
+    let sides = restore_sides(from, Some(from_env), bucket, &environment, None)?;
+    Ok(((sides.archive, sides.ap), (sides.target, sides.tp)))
+}
 /// Opens the two sides of a restore: the archive, under
-/// `--from-env`'s settings alone when it is given, then the target, always
+/// `from_env`'s settings alone when it is given, then the target, always
 /// under `environment`. Sends no request. Each side's endpoint is checked
 /// against both buckets: with two endpoints, one that serves the other
 /// side's bucket whatever the path would mix them.
 fn restore_sides(
-    args: &Restore,
+    from: &str,
+    from_env: Option<&std::path::Path>,
+    bucket: &str,
     environment: &Settings,
-    settle: &Arc<wasmkeep_server::settle::Settle>,
+    settle: Option<&Arc<wasmkeep_server::settle::Settle>>,
 ) -> anyhow::Result<RestoreSides> {
-    let (archive_bucket, _) = crate::parse_bucket(&args.from)?;
-    let (target_bucket, _) = crate::parse_bucket(&args.bucket)?;
-    let file = args.from_env.as_deref().map(Settings::read).transpose()?;
+    let (archive_bucket, _) = crate::parse_bucket(from)?;
+    let (target_bucket, _) = crate::parse_bucket(bucket)?;
+    let file = from_env.map(Settings::read).transpose()?;
     let (archive, ap, ae) = configured_settled(
-        &args.from,
+        from,
         file.as_ref().unwrap_or(environment),
         Some(target_bucket),
-        Some(Arc::clone(settle)),
+        settle.cloned(),
     )?;
-    let (target, tp, te) = configured_settled(
-        &args.bucket,
-        environment,
-        Some(archive_bucket),
-        Some(Arc::clone(settle)),
-    )?;
+    let (target, tp, te) =
+        configured_settled(bucket, environment, Some(archive_bucket), settle.cloned())?;
     disjoint((&ae, archive_bucket, &ap), (&te, target_bucket, &tp))?;
     Ok(RestoreSides {
         archive,
@@ -632,7 +645,13 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                 // lock is held while any write of this restore may land.
                 let settle = wasmkeep_server::settle::Settle::new();
                 let environment = Settings::environment();
-                let sides = restore_sides(args, &environment, &settle)?;
+                let sides = restore_sides(
+                    &args.from,
+                    args.from_env.as_deref(),
+                    &args.bucket,
+                    &environment,
+                    Some(&settle),
+                )?;
                 restore::execute_settled(
                     args,
                     &sides.archive,
@@ -2549,26 +2568,9 @@ pub async fn execute_with_stores(
 
 /// Export one actor from a verified backup run for live actor restoration.
 /// Content hashes are checked before the normal history replay verifies LTX.
+/// Writes the run's pin to the archive, and nothing else.
 #[allow(clippy::too_many_arguments)]
 pub async fn export_actor(
-    from: &str,
-    run_id: Option<&str>,
-    tenant: &str,
-    app: &str,
-    class: &str,
-    name: &str,
-    point: history::Point,
-    output: &std::path::Path,
-) -> anyhow::Result<(history::Export, String)> {
-    let (store, prefix) = crate::open_bucket_unchecked(from)?;
-    export_actor_from_store(
-        &store, &prefix, run_id, tenant, app, class, name, point, output,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn export_actor_from_store(
     store: &Store,
     prefix: &str,
     run_id: Option<&str>,

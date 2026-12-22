@@ -151,8 +151,14 @@ Caching and application-only/raw export options remain future work.
 `wasmkeep actor restore --app acme/shop cart/u-1842 --bucket s3://live/prod
 --txid 4123` stages verified historical state and asks the current owner to
 replace the actor in its mailbox. Use `--at -15m` instead of `--txid`, or
-`--from s3://archive/prod --run RUN` for a backup run. Backup credentials use
-the same AWS environment as the live bucket. `--if-head GEN:TXID` refuses a
+`--from s3://archive/prod --run RUN` for a backup run. The archive is opened
+with the same AWS environment as the live bucket, or, from 0.17.5, with its own
+settings: `--from-env FILE`, the file and the refusals of
+[`backup restore --from-env`](deploy/backup-and-restore.md#an-archive-in-another-account-region-or-endpoint).
+Its key needs LIST, GET and PUT there: the run's pin (`restoring/<run>`) is the
+one object written to the archive. The staged database, the request and its
+outcome are in the live bucket, so `--resume` takes neither `--from` nor
+`--from-env`. `--if-head GEN:TXID` refuses a
 changed head; `--no-wait` returns the request id immediately, and `--wait`
 defaults to 60 seconds (maximum 3000).
 

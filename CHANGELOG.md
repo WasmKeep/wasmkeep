@@ -18,6 +18,9 @@ The text under a version's heading is its GitHub release text
   an in-place restore's undo run are written to the archive, everything else
   to the target. A restore begun with it records the archive's endpoint, and
   is resumed only from there. Without the flag nothing changes.
+- **`wasmkeep actor restore --from ARCHIVE --from-env FILE`**: the same for one
+  actor. The run's pin is written to the archive; the staged database and the
+  request go to the live bucket, where `--resume` finds them.
 
 ### Fixed
 
