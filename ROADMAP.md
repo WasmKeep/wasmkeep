@@ -17,6 +17,10 @@ a guarantee that every item will ship in the next version.
 resharding and moves by load. The patches since then fix what use and
 review found:
 
+- **0.17.6**: an actor is no longer expired shortly after it was used, a
+  new actor no longer sees a file left by a deleted one of its name, and
+  deletes clean up after themselves in a bucket with a prefix
+  ([changelog](CHANGELOG.md#0176-2026-12-22)).
 - **0.17.5**: stricter command and statement checks in the Redis, MySQL,
   MariaDB and PostgreSQL connectors; restores straight from an archive in
   another account or region; a large actor restored into a bucket with a
@@ -528,7 +532,7 @@ Started alongside M3; what is left of it is under [Now](#now) and
   [upgrading](docs/deploy/upgrading-to-0.17.md)). The remaining restore
   limitation is tracked by #836 above; neither automatic feature is on
   by default.
-- In `0.17.1` to `0.17.5`, fixes to moves, drains, shard repair, secrets
+- In `0.17.1` to `0.17.6`, fixes to moves, drains, shard repair, secrets
   and the inspector, listed under [Now](#now).
 
 ## Stretch goal: the benchmark showdown
