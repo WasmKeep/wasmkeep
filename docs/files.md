@@ -193,11 +193,12 @@ repairs neither case: the app does, in this order.
 An actor's files end with it: `delete-self`, `delete-self-durable`,
 `wasmkeep actor delete` and idle expiry all remove them. A new actor at
 the same address starts with no file, even before the old ones are
-gone: each life of an address has its own namespace (its
-*incarnation*), and a sweep removes the old one's files within about
-25 hours, checking first that the actor really moved on. `wasmkeep app
-delete` removes every file of the app, and `deploy --recreate` starts
-the app's files afresh at once.
+gone, and even if one is never removed (from 0.17.6 also when the actor
+is created more than a day after the old one ended): each life of an
+address has its own namespace (its *incarnation*), and a sweep removes
+the old one's files within about 25 hours, checking first that the actor
+really moved on. `wasmkeep app delete` removes every file of the app, and
+`deploy --recreate` starts the app's files afresh at once.
 
 **Idle expiry counts events only.** A file downloaded through a link
 every day does not keep its actor alive: no code runs. An actor whose

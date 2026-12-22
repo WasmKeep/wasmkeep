@@ -79,6 +79,27 @@ The text under a version's heading is its GitHub release text
   its way when its node stops can still land, as before: one that was not
   confirmed may be there or not
   ([what saved means](docs/what-saved-means.md)).
+- **A new actor no longer reads files an earlier actor of the same name left
+  behind.** Since 0.15.0, in an app whose upgrade floor is 0.15 or later, the
+  last trace of a deleted actor is removed about a day after it ended. An actor
+  created under that name after that began in the file namespace every name
+  first begins in. If a file of an earlier actor was still there, because its
+  removal had failed or an upload had landed after the last check, the new
+  actor could list it, read it, and overwrite or delete it. Only the next actor
+  of the same class and name in the same app could, never another actor or
+  another app. A new actor now has a namespace of its own from its creation.
+  - **An actor created this way before the upgrade stays where it is**, and
+    still sees such files. Only the app's own code can list an actor's files
+    (`blobs.list`) and compare them with the rows that name them. If a name can
+    pass from one person to another in your app, do that for the actors created
+    since 0.15.0, or delete the actor with `wasmkeep actor delete`: that removes
+    its data and every file it can see, and its next life starts with none.
+  - **Files an earlier actor left are not removed by this.** A new actor cannot
+    reach them, but they stay in the bucket, and count in the app's stored
+    bytes, until the app is deleted, recreated or restored.
+  - **During a rolling upgrade**, a node before 0.17.6 still creates actors the
+    old way. Any version from 0.6.0 reads an actor created the new way, so
+    moving back needs nothing.
 
 ## 0.17.5 (2026-12-22)
 

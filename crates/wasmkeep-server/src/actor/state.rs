@@ -305,6 +305,23 @@ impl Drop for ActorState {
     }
 }
 
+/// Draws the incarnation of an actor the bucket has nothing of, if it is a
+/// new one ([`wasmkeep_cluster::blob_sweep::begins`]), whatever its class
+/// imports: a later version may import `blobs`.
+fn begin_incarnation(db: &mut ResidentDb) -> Result<(), String> {
+    let mut read = |key| {
+        db.meta(key)
+            .map_err(|e| format!("reading whether the actor is new ({key}): {e}"))
+    };
+    let (stored, ran) = (read(BLOB_INCARNATION_KEY)?, read(INIT_VERSION_KEY)?);
+    if !wasmkeep_cluster::blob_sweep::begins(stored.as_deref(), ran.as_deref()) {
+        return Ok(());
+    }
+    let fresh = crate::blobs::random_id().map_err(|e| format!("{e:?}"))?;
+    db.set_meta(BLOB_INCARNATION_KEY, &fresh)
+        .map_err(|e| format!("writing the blob incarnation: {e}"))
+}
+
 impl ActorState {
     /// A guest event's mailbox job is starting, before ownership, restore
     /// and guest preparation. Internal maintenance jobs are not events.
@@ -1373,6 +1390,13 @@ impl ActorState {
             return Ok(db);
         };
         let needs_snapshot = slot.lock().await.needs_snapshot();
+        let mut db = db;
+        // A new actor's incarnation is in its first snapshot: in the bucket
+        // before any code runs that could write a file, at no request more.
+        if needs_snapshot && let Err(e) = begin_incarnation(&mut db) {
+            self.db = Some(db);
+            return Err(e);
+        }
         // The first snapshot may carry an alarm set before this node joined
         // a cluster: the index must list it before the bucket holds it.
         let db = if needs_snapshot {
@@ -2221,8 +2245,8 @@ impl ActorState {
                 crate::logging::actor(&self.address).to_string(),
             );
             host.env = Arc::clone(&self.class.env);
-            // Its own namespace, at incarnation 0 until deletes draw new
-            // ones (ADR 0030, slice B4); writes wait for the event's hold.
+            // Its own namespace, at its incarnation (ADR 0030, slice B4);
+            // writes wait for the event's hold.
             host.blob = crate::blobs::host::Caller::new(
                 blobs,
                 crate::blobs::Namespace::actor(

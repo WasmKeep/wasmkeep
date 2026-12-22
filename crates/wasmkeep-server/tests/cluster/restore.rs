@@ -589,6 +589,37 @@ pub(super) async fn actor_restore_outcome(
     .unwrap()
 }
 
+/// The host value `key` of `class/name`'s database, as the bucket has it.
+pub(crate) async fn actor_meta(
+    store: &Arc<dyn ObjectStore>,
+    class: &str,
+    name: &str,
+    key: &str,
+) -> Option<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let storage = wasmkeep_storage::Storage::new(
+        wasmkeep_storage::StorageConfig::new(tmp.path()),
+        wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "default".into(),
+        },
+    );
+    let path = storage.db_path(class, name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    wasmkeep_server::history::export_raw(
+        store,
+        &wasmkeep_cluster::state_root::StateRoot::new("", "default", "default"),
+        &wasmkeep_runtime::ActorAddress::new("default", class, name).unwrap(),
+        wasmkeep_server::history::Point::Head,
+        &path,
+        16 << 20,
+    )
+    .await
+    .unwrap();
+    storage.open(class, name).unwrap().meta(key).unwrap()
+}
+
 async fn actor_restore_meta(store: &Arc<dyn ObjectStore>, name: &str, key: &str) -> Option<String> {
     let (bytes, _) = actor_restore_stage(store, name).await;
     let tmp = tempfile::tempdir().unwrap();
@@ -1307,18 +1338,18 @@ async fn actor_restore_keeps_the_current_blob_incarnation() {
     )
     .await;
     super::deletes::write(a.addr, "inc", 2).await;
-    // Staged before the delete: no incarnation of its own.
+    // Staged before the delete: the incarnation of its creation.
     let before = actor_restore_stage(&store, "inc").await;
-    assert_eq!(
-        actor_restore_meta(&store, "inc", "blob_incarnation").await,
-        None
-    );
+    let first = actor_restore_meta(&store, "inc", "blob_incarnation")
+        .await
+        .expect("drawn at its creation");
     let r = send_runnable(a.addr, "POST", "/actor/t/inc/delete-durable", "").await;
     assert_eq!(r.body.trim(), "deleted", "{}", r.body);
     let drawn = actor_restore_meta(&store, "inc", "blob_incarnation")
         .await
         .expect("the delete drew an incarnation");
     assert!(wasmkeep_cluster::blob_sweep::is_incarnation(&drawn) && drawn != "0");
+    assert_ne!(drawn, first);
     super::deletes::write(a.addr, "inc", 1).await;
     let key = actor_restore_submit(&store, "inc", "4444444444444444", &before).await;
     actor_restore_outcome(&store, &key, "done").await;

@@ -171,6 +171,22 @@ Under the app's root `R = <prefix>state/<tenant>/<app>/` (ADR 0022):
   a namespace no file of the old one can be in, whatever is still being
   swept or uploaded there.
 
+  **Amendment (2026-12-22, 0.17.6): a new actor draws its incarnation
+  too.** Since 0.15 an ended actor's record and history are removed
+  ([ADR 0054](0054-ownership-records-that-are-removed.md)), and with them
+  the incarnation its delete drew: an actor created at the address after
+  that began at `0` again, and read what an earlier life had left there.
+  A node now draws an incarnation for an actor of which the bucket has no
+  history, whose database names none and on which `on-init` never finished
+  (no `init_version`), whatever its class imports. It is written into the
+  database before the actor's first snapshot, which is uploaded before any
+  code of the actor runs: no request is added, and no file is ever written
+  under an incarnation the bucket does not know. An actor with history and
+  no incarnation was made before this rule and stays at `0`, where its
+  files are. A drawn incarnation has the form a delete's has, so every node
+  from 0.6.0 reads it. A node before 0.17.6 still begins an actor at `0`,
+  and that actor stays there.
+
   **Amendment (2026-11-17): the incarnation stays in the database.**
   `blob_incarnation` is one more host meta value beside `replaced`,
   `operator_delete` and `operator_restore`, written into the empty

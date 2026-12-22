@@ -336,11 +336,14 @@ async fn an_actor_keeps_files_in_the_bucket_with_conditions_and_listings_on(
         assert!(r.body.starts_with("err:invalid-key:"), "{}", r.body);
     }
 
-    // Where they are: the app's root, the default epoch, the hashed name.
+    // Where they are: the app's root, the default epoch, the hashed name,
+    // the incarnation the actor drew at its creation.
     let keys = bucket_keys(&store).await;
     let epoch = wasmkeep_server::blobs::epoch(None, None);
     let id = sha256_hex(b"alice");
-    let root = format!("state/default/default/blobs/{epoch}/blob/{id}/0/");
+    let life = incarnations(&store, "alice").await.remove(0);
+    assert!(wasmkeep_cluster::blob_sweep::is_incarnation(&life) && life != "0");
+    let root = format!("state/default/default/blobs/{epoch}/blob/{id}/{life}/");
     let files: Vec<&String> = keys.iter().filter(|k| k.contains("/blobs/")).collect();
     assert_eq!(files.len(), 4, "{files:?}");
     assert!(files.iter().all(|k| k.starts_with(&root)), "{files:?}");
@@ -1447,6 +1450,8 @@ async fn a_pending_record_of_the_live_incarnation_is_dropped_and_keeps_every_fil
             "touched"
         );
         let id = sha256_hex(b"kept");
+        let live = incarnations(&store, "kept").await.remove(0);
+        assert_ne!(live, "0");
         let record = wasmkeep_cluster::blob_sweep::Record {
             state: wasmkeep_cluster::blob_sweep::State::Pending,
             epoch: wasmkeep_server::blobs::epoch(None, None),
@@ -1455,7 +1460,7 @@ async fn a_pending_record_of_the_live_incarnation_is_dropped_and_keeps_every_fil
         store
             .put(
                 &object_store::path::Path::from(format!(
-                    "state/default/default/blob-sweeps/blob/{id}/0"
+                    "state/default/default/blob-sweeps/blob/{id}/{live}"
                 )),
                 record.encode().into_bytes().into(),
             )
@@ -1648,6 +1653,8 @@ async fn judging_a_record_leaves_an_idle_actor_to_expire_on_schedule() {
         "touched"
     );
     let id = sha256_hex(b"sleepy");
+    let live = incarnations(&store, "sleepy").await.remove(0);
+    assert_ne!(live, "0");
     let record = wasmkeep_cluster::blob_sweep::Record {
         state: wasmkeep_cluster::blob_sweep::State::Pending,
         epoch: wasmkeep_server::blobs::epoch(None, None),
@@ -1657,7 +1664,7 @@ async fn judging_a_record_leaves_an_idle_actor_to_expire_on_schedule() {
     store
         .put(
             &object_store::path::Path::from(format!(
-                "state/default/default/blob-sweeps/blob/{id}/0"
+                "state/default/default/blob-sweeps/blob/{id}/{live}"
             )),
             record.encode().into_bytes().into(),
         )
@@ -1737,10 +1744,9 @@ async fn a_node_alone_ends_a_deleted_actors_files() {
     assert_eq!(incarnations().len(), 1);
 }
 
-/// A record for the incarnation the actor is at again (the review's
-/// scenario: a node without `blobs` reset it to `0`, then files came back
-/// under `0`): every listing judges first, and the live files stay; the
-/// record goes.
+/// A record for the incarnation the actor is at (the review's scenario: a
+/// node without `blobs` reset it to `0`, then files came back under `0`):
+/// every listing judges first, and the live files stay; the record goes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_swept_record_of_the_live_incarnation_never_removes_its_files() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -1757,6 +1763,8 @@ async fn a_swept_record_of_the_live_incarnation_never_removes_its_files() {
         "touched"
     );
     let id = sha256_hex(b"back");
+    let live = incarnations(&store, "back").await.remove(0);
+    assert_ne!(live, "0");
     for state in [
         wasmkeep_cluster::blob_sweep::State::Swept,
         wasmkeep_cluster::blob_sweep::State::Listed,
@@ -1769,7 +1777,7 @@ async fn a_swept_record_of_the_live_incarnation_never_removes_its_files() {
         store
             .put(
                 &object_store::path::Path::from(format!(
-                    "state/default/default/blob-sweeps/blob/{id}/0"
+                    "state/default/default/blob-sweeps/blob/{id}/{live}"
                 )),
                 record.encode().into_bytes().into(),
             )
@@ -1829,6 +1837,8 @@ async fn without_the_recorded_head_an_idle_actor_is_not_acquired_and_its_record_
     let owner = object_store::path::Path::from("state/default/default/owners/blob/idle");
     let before = store.head(&owner).await.unwrap().last_modified;
     let id = sha256_hex(b"idle");
+    let live = incarnations(&store, "idle").await.remove(0);
+    assert_ne!(live, "0");
     let record = wasmkeep_cluster::blob_sweep::Record {
         state: wasmkeep_cluster::blob_sweep::State::Pending,
         epoch: wasmkeep_server::blobs::epoch(None, None),
@@ -1837,7 +1847,7 @@ async fn without_the_recorded_head_an_idle_actor_is_not_acquired_and_its_record_
     store
         .put(
             &object_store::path::Path::from(format!(
-                "state/default/default/blob-sweeps/blob/{id}/0"
+                "state/default/default/blob-sweeps/blob/{id}/{live}"
             )),
             record.encode().into_bytes().into(),
         )
@@ -2000,10 +2010,21 @@ async fn owner_record(store: &Arc<dyn ObjectStore>, name: &str) -> bytes::Bytes 
     store.get(&key).await.unwrap().bytes().await.unwrap()
 }
 
-/// Writes a sweep record of `name`'s first incarnation.
+/// Writes a sweep record of the incarnation `name` has its files at.
 async fn put_record(
     store: &Arc<dyn ObjectStore>,
     name: &str,
+    state: wasmkeep_cluster::blob_sweep::State,
+) {
+    let live = incarnations(store, name).await;
+    assert_eq!(live.len(), 1, "{live:?}");
+    put_record_at(store, name, &live[0], state).await;
+}
+
+async fn put_record_at(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    incarnation: &str,
     state: wasmkeep_cluster::blob_sweep::State,
 ) {
     use object_store::ObjectStoreExt as _;
@@ -2013,7 +2034,7 @@ async fn put_record(
         name: name.into(),
     };
     let id = sha256_hex(name.as_bytes());
-    let key = format!("state/default/default/blob-sweeps/blob/{id}/0");
+    let key = format!("state/default/default/blob-sweeps/blob/{id}/{incarnation}");
     store
         .put(
             &object_store::path::Path::from(key),
@@ -2027,18 +2048,22 @@ async fn put_record(
 /// although nobody holds the actor: the pass reads its ownership record,
 /// takes it, and judges from its database. What was written at the address
 /// since is of another incarnation, and stays; so do the files of an actor
-/// that was not deleted.
+/// that was not deleted. `before` is an actor from before 0.17.6, whose
+/// deleted life was at `0`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_actor_nobody_holds_is_swept_and_its_next_life_is_not() {
     let faulty = Arc::new(Faulty::default());
     let store: Arc<dyn ObjectStore> = faulty.clone();
+    seed_without_incarnation(&store, "before", true).await;
     let d = tempfile::tempdir().unwrap();
     let a = idle_sweeping_node("a", d.path(), &store, Duration::from_millis(200), 60_000).await;
     settle().await;
     faulty.fail_record_rewrites.store(true, Ordering::SeqCst);
-    for name in ["gone", "reborn"] {
+    for name in ["gone", "reborn", "before"] {
         let n = format!("/actor/blob/{name}");
         call(a.addr, "PUT", &format!("{n}/b/k"), "", b"old").await;
+        let lives = incarnations(&store, name).await;
+        assert_eq!(lives == ["0"], name == "before", "{name}: {lives:?}");
         call(a.addr, "POST", &format!("{n}/delete"), "", b"").await;
         eventually("the next life is empty", async || {
             call(a.addr, "GET", &format!("{n}/list"), "", b"")
@@ -2055,9 +2080,9 @@ async fn a_deleted_actor_nobody_holds_is_swept_and_its_next_life_is_not() {
     call(a.addr, "PUT", &format!("{kept}/b/k"), "", b"mine").await;
     call(a.addr, "POST", &format!("{kept}/touch"), "", b"").await;
     put_record(&store, "kept", wasmkeep_cluster::blob_sweep::State::Pending).await;
-    assert_eq!(file_keys(&store).await.0.len(), 4, "nothing swept yet");
+    assert_eq!(file_keys(&store).await.0.len(), 5, "nothing swept yet");
     eventually("every actor hibernates", async || {
-        for name in ["gone", "reborn", "kept"] {
+        for name in ["gone", "reborn", "before", "kept"] {
             if super::holder(&store, "blob", name).await.is_some() {
                 return false;
             }
@@ -2065,10 +2090,10 @@ async fn a_deleted_actor_nobody_holds_is_swept_and_its_next_life_is_not() {
         true
     })
     .await;
-    assert_eq!(file_keys(&store).await.0.len(), 4, "judged only later");
+    assert_eq!(file_keys(&store).await.0.len(), 5, "judged only later");
     faulty.fail_record_rewrites.store(false, Ordering::SeqCst);
-    let left = format!("/blob/{}/0/", sha256_hex(b"kept"));
-    eventually("the two old lives' files go", async || {
+    let left = format!("/blob/{}/", sha256_hex(b"kept"));
+    eventually("the three old lives' files go", async || {
         let (files, _) = file_keys(&store).await;
         files.len() == 2 && files.iter().any(|k| k.contains(&left))
     })
@@ -2086,21 +2111,23 @@ async fn a_deleted_actor_nobody_holds_is_swept_and_its_next_life_is_not() {
 }
 
 /// An ended actor's record and history are removed after a day, and an
-/// actor created at the address after that is at the first incarnation
-/// again. A record an earlier life left there, whatever its state, never
-/// takes the new one's files, held or not.
+/// actor a node before 0.17.6 created at the address after that is at the
+/// first incarnation again. A record an earlier life left there, whatever
+/// its state, never takes the new one's files, held or not.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_record_of_an_earlier_life_at_the_same_incarnation_keeps_an_idle_actors_files() {
     use wasmkeep_cluster::blob_sweep::State;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    seed_without_incarnation(&store, "again", true).await;
     let d = tempfile::tempdir().unwrap();
     let a = idle_sweeping_node("a", d.path(), &store, Duration::from_millis(200), 60_000).await;
     settle().await;
     let n = "/actor/blob/again";
     call(a.addr, "PUT", &format!("{n}/b/k"), "", b"live").await;
     call(a.addr, "POST", &format!("{n}/touch"), "", b"").await;
+    assert_eq!(incarnations(&store, "again").await, ["0"]);
     for state in [State::Pending, State::Swept, State::Listed] {
-        put_record(&store, "again", state).await;
+        put_record_at(&store, "again", "0", state).await;
         eventually("nobody holds it", async || {
             super::holder(&store, "blob", "again").await.is_none()
         })
@@ -2302,6 +2329,207 @@ async fn an_actor_in_use_since_its_delete_does_not_put_the_sweep_off() {
     }
     let r = call(a.addr, "GET", &format!("{n}/b/k"), "", b"").await;
     assert_eq!((r.status, r.body.as_str()), (200, "new"));
+}
+
+/// The incarnation folders under which `name` has files, as listed.
+async fn incarnations(store: &Arc<dyn ObjectStore>, name: &str) -> Vec<String> {
+    let id = format!("/{}/", sha256_hex(name.as_bytes()));
+    let (files, _) = file_keys(store).await;
+    let mut found: Vec<String> = files
+        .iter()
+        .filter_map(|k| k.split_once(&id)?.1.split('/').next())
+        .map(str::to_owned)
+        .collect();
+    found.dedup();
+    found
+}
+
+async fn put_file(store: &Arc<dyn ObjectStore>, name: &str, incarnation: &str, key: &str) {
+    use object_store::ObjectStoreExt as _;
+    let (epoch, id) = (
+        wasmkeep_server::blobs::epoch(None, None),
+        sha256_hex(name.as_bytes()),
+    );
+    let key = format!("state/default/default/blobs/{epoch}/blob/{id}/{incarnation}/{key}");
+    store
+        .put(&object_store::path::Path::from(key), b"old".to_vec().into())
+        .await
+        .unwrap();
+}
+
+/// A deleted actor's record and history go a day after its last write (a
+/// second here), and with them the incarnation its delete drew. An actor
+/// created at the address after that sees no file of the earlier ones: not
+/// an upload that landed late, nor one left at the first incarnation, `0`,
+/// by an actor from before 0.17.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_created_after_a_removal_reads_no_file_of_an_earlier_life() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let d = tempfile::tempdir().unwrap();
+    let a = class_node_with(
+        Some(("a", &store)),
+        d.path(),
+        "blob",
+        blob_actor_wasm(),
+        |c| {
+            c.mailbox.idle_timeout = Duration::from_millis(200);
+            let cluster = c.cluster.as_mut().unwrap();
+            cluster.expiry_every = Duration::from_millis(300);
+            cluster.late_landing = Duration::from_secs(1);
+            cluster.ended_record_age = Duration::from_secs(1);
+        },
+    )
+    .await;
+    settle().await;
+    let n = "/actor/blob/name";
+    call(a.addr, "PUT", &format!("{n}/b/k"), "", b"old").await;
+    let first = incarnations(&store, "name").await.remove(0);
+    call(a.addr, "POST", &format!("{n}/delete"), "", b"").await;
+    let owner = object_store::path::Path::from("state/default/default/owners/blob/name");
+    eventually("the ended actor's record is removed", async || {
+        store.head(&owner).await.is_err()
+    })
+    .await;
+    assert_eq!(file_keys(&store).await.0.len(), 0);
+    put_file(&store, "name", &first, "late").await;
+    put_file(&store, "name", "0", "before").await;
+    let list = call(a.addr, "GET", &format!("{n}/list"), "", b"").await;
+    assert_eq!((list.status, list.body.as_str()), (200, "next=-"));
+    for key in ["late", "before"] {
+        let r = call(a.addr, "GET", &format!("{n}/b/{key}"), "", b"").await;
+        assert_eq!(r.status, 404, "{key}: {}", r.body);
+    }
+    // Its own files are its own.
+    call(a.addr, "PUT", &format!("{n}/b/k"), "", b"new").await;
+    let r = call(a.addr, "GET", &format!("{n}/b/k"), "", b"").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "new"));
+    let lives = incarnations(&store, "name").await;
+    assert_eq!(lives.iter().filter(|i| **i != "0").count(), 2, "{lives:?}");
+}
+
+/// The incarnation is in the bucket before `on-init` runs: one that writes
+/// a file, then fails or traps, finds that file again the next time, on
+/// another node too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_on_init_that_fails_keeps_its_incarnation() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for (i, name) in ["init-fails", "init-traps"].into_iter().enumerate() {
+        let mut seen = Vec::new();
+        for attempt in 0..2 {
+            let d = tempfile::tempdir().unwrap();
+            let id = format!("n{i}{attempt}");
+            let node = blob_node(&id, d.path(), &store).await;
+            settle().await;
+            for _ in 0..2 {
+                let r = send(node.addr, "GET", &format!("/actor/blob/{name}/list"), "").await;
+                assert!(r.status >= 500, "{name}: {} {}", r.status, r.body);
+            }
+            seen.push(incarnations(&store, name).await);
+            stop_listening(node).await;
+        }
+        assert_eq!(seen[0].len(), 1, "{name}: {seen:?}");
+        assert_eq!(seen[0], seen[1], "{name}");
+        assert_ne!(seen[0][0], "0", "{name}");
+    }
+}
+
+/// An actor as a node before 0.17.6 left it, with a file `k`: it has
+/// history and names no incarnation. `initialised`: its `on-init` finished.
+async fn seed_without_incarnation(store: &Arc<dyn ObjectStore>, name: &str, initialised: bool) {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
+    let seed = tempfile::tempdir().unwrap();
+    let storage = wasmkeep_storage::Storage::new(
+        wasmkeep_storage::StorageConfig::new(seed.path()),
+        wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "default".into(),
+        },
+    );
+    let mut db = storage.open("blob", name).unwrap();
+    if initialised {
+        db.set_meta("init_version", "an earlier one").unwrap();
+    }
+    db.start_capture().unwrap();
+    let ltx = db.snapshot().unwrap().to_ltx(1, 1, 1).unwrap();
+    let at = SegmentId {
+        generation: 1,
+        txid: 1,
+    };
+    let key = super::test_key(
+        Family::History,
+        &format!("blob/{name}/{}", snapshot_key(at)),
+    );
+    super::markers_cleaned(store, "default", "default").await;
+    store
+        .put(&object_store::path::Path::from(key), ltx.into())
+        .await
+        .unwrap();
+    put_file(store, name, "0", "k").await;
+}
+
+/// An actor from before 0.17.6 names no incarnation and has history: it
+/// stays at `0`, where its files are, and a sweep record of `0`, whatever
+/// its state, finds it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_with_history_and_no_incarnation_stays_at_the_first() {
+    use wasmkeep_cluster::blob_sweep::State;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for (name, initialised) in [("done", true), ("failed", false)] {
+        seed_without_incarnation(&store, name, initialised).await;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let a = sweeping_node(d.path(), &store, false).await;
+    settle().await;
+    for name in ["done", "failed"] {
+        let n = format!("/actor/blob/{name}");
+        for state in [State::Pending, State::Swept, State::Listed] {
+            let r = call(a.addr, "GET", &format!("{n}/b/k"), "", b"").await;
+            assert_eq!((r.status, r.body.as_str()), (200, "old"), "{name}");
+            put_record_at(&store, name, "0", state).await;
+            eventually("the record is dropped", async || {
+                file_keys(&store).await.1.is_empty()
+            })
+            .await;
+            assert_eq!(incarnations(&store, name).await, ["0"], "{name} {state:?}");
+        }
+        // Its delete starts another, and takes the files of `0`.
+        call(a.addr, "POST", &format!("{n}/delete"), "", b"").await;
+        eventually("the files go", async || {
+            incarnations(&store, name).await.is_empty()
+        })
+        .await;
+        call(a.addr, "PUT", &format!("{n}/b/k"), "", b"new").await;
+        assert_ne!(incarnations(&store, name).await, ["0"]);
+    }
+}
+
+/// An actor of a class without files has its incarnation too: a version of
+/// the class that imports them finds it, and never an earlier life's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_class_that_gains_files_puts_them_under_the_incarnation_its_actors_have() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let d = tempfile::tempdir().unwrap();
+    let without = super::test_actor_wasm();
+    let a = class_node(Some(("a", &store)), d.path(), "blob", without).await;
+    settle().await;
+    let r = call(a.addr, "GET", "/actor/blob/grown/inits", "", b"").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"));
+    let meta =
+        async || super::restore::actor_meta(&store, "blob", "grown", "blob_incarnation").await;
+    let drawn = meta().await.expect("drawn at its creation");
+    stop_listening(a).await;
+    put_file(&store, "grown", "0", "before").await;
+    let a = class_node(Some(("a", &store)), d.path(), "blob", blob_actor_wasm()).await;
+    settle().await;
+    let n = "/actor/blob/grown";
+    let list = call(a.addr, "GET", &format!("{n}/list"), "", b"").await;
+    assert_eq!((list.status, list.body.as_str()), (200, "next=-"));
+    call(a.addr, "PUT", &format!("{n}/b/k"), "", b"new").await;
+    assert_eq!(meta().await, Some(drawn.clone()));
+    assert!(incarnations(&store, "grown").await.contains(&drawn));
 }
 
 /// A pass acts on so many records at most (one here). A record that waits
