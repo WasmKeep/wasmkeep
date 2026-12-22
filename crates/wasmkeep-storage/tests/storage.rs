@@ -2214,7 +2214,7 @@ fn trim_with_a_large_set_takes_no_memory_of_its_own() {
     // The last character is of two bytes, or of one: the same arguments
     // but for the way the set is read.
     let trim = |db: &mut wasmkeep_storage::ActorDb, last: &str| {
-        let set = format!("{}{last}", "b".repeat(15 << 20));
+        let set = format!("{}{last}", "b".repeat(4 << 20));
         let sql = "SELECT trim(?1, ?2)";
         let rows = db.query(sql, &[V::Text("ab".into()), V::Text(set)]);
         assert_eq!(rows.unwrap().values, vec![vec![V::Text("a".into())]]);
@@ -2223,7 +2223,9 @@ fn trim_with_a_large_set_takes_no_memory_of_its_own() {
     let before = peak_kib();
     trim(&mut db, "\u{e9}");
     let grown = peak_kib() - before;
-    assert!(grown < 32 << 10, "grew by {grown} KiB");
+    // A list of 8 bytes a character would be 32 MiB or more. A larger set
+    // would run into the event's CPU limit in a debug build.
+    assert!(grown < 16 << 10, "grew by {grown} KiB");
 }
 
 /// One statement that writes far more than the write-ahead log's cap is
