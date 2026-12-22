@@ -87,9 +87,8 @@ sudoedit /etc/wasmkeep/chat.env       # NAME=value lines
 
 An app that keeps its secrets in the bucket (`--app`, see
 [Secrets in the bucket](../cluster-deploying.md#secrets-in-the-bucket)) also needs a
-secrets key on the node. The key file has a stricter rule than an env file:
-`0600`, owned by the service's user, since the server refuses a key its group
-can read. Create it once and hand it over:
+secrets key on the node. The key file is `0600` and owned by the service's
+user, or, from 0.18, root's as an env file is (`0640`). Create it once and hand it over:
 
 ```bash
 sudo wasmkeep secrets new-key --out /etc/wasmkeep/secrets.key

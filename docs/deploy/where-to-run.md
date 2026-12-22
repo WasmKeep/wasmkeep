@@ -44,7 +44,7 @@ WebAssembly. Isolating tenants who may be hostile needs a stronger tier
 
 ## Secret files in a container
 
-The files given to `--connection`, `--env` and `--front-env` hold secrets,
+The files given to `--connection`, `--env`, `--front-env` and `--secrets-key` hold secrets,
 and the node checks who can open them ([security](../security.md#configuration-and-secrets)).
 The way Kubernetes and Docker Swarm mount a secret by default fails that
 check: root's, and readable by everyone (`0644`, `0444`). The node
@@ -96,8 +96,14 @@ the service can read, which passes.
 These settings follow the documentation of Kubernetes and Docker; they were
 not run on a cluster.
 
-The secrets key (`--secrets-key`) has a stricter rule, which refuses a file
-its group can read.
+The secrets key (`--secrets-key`) is mounted the same way from 0.18. Until
+then a key its group can read was refused, which left a server that is not
+root no way to use one mounted by Kubernetes. The key opens the secrets of
+every app sealed with it: give it a secret of its own, mounted in the
+server's container only, since an `fsGroup` is every container's in the pod.
+65532 is the group of many images that do not run as root: on a host that
+bind-mounts the key, any process with that group that can reach the file
+reads it, so keep the file in a directory only root can enter.
 
 ## What is measured so far
 
