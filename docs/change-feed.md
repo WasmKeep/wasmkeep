@@ -24,6 +24,26 @@ limits the size of an actor read. `--list-concurrency N` (default 16,
 range 1–64) bounds concurrent history listings; use 1 for the sequential path.
 Repeat the command with a scheduler, without overlapping invocations: the state directory is locked during a poll.
 
+## An app that is encrypted in the bucket
+
+Give the app's secrets key with `--secrets-key FILE`
+([more](actor-data-access.md#an-app-that-is-encrypted-in-the-bucket)). Without
+it, or with another, the command exits 1 before it creates a directory, a file
+or a table. An altered object leaves its one actor for the next poll, as
+corrupt history does (exit 2). A sealed object in an app whose data keys are
+gone stops the poll (exit 1): the batch being gathered is not published, and
+the ones before it stay.
+
+**The output is in the clear**: Parquet files under `--out`, or rows in
+PostgreSQL. For an encrypted app, the feed creates its files `0600` and its
+directories `0700`, under `--state` too, and `feed compact` keeps them so. To
+let another account read them, open them on purpose. Files from before the app
+was encrypted keep their mode, and a directory of yours that is open to other
+accounts is named in a warning. For an app that is not encrypted, the modes
+follow your umask, usually `0644` and `0755`.
+
+## What a poll reads
+
 The shared backup/feed history grouper allows **32 MiB (33,554,432 bytes) per
 actor** of retained listing allocations: full key, ETag and version string
 capacities and metadata vector slots (including spare capacity). Object bodies
@@ -49,7 +69,8 @@ further overlap because store offsets strip trailing slashes; overlapping
 keys are discarded locally. For 100,000 actors with 20 objects each,
 the baseline remains 2,000 pages per poll, about 86.4 million LISTs in 30 days
 at one poll per minute. Changed actors also cost a full restore; unchanged
-actors need no history GETs. There are four marker GETs per poll. These LIST
+actors need no history GETs. There are four marker GETs per poll, and one that
+asks whether the app is encrypted (three, if it is). These LIST
 costs assume server-side offsets, as in regular S3. A backend that filters
 offsets locally can re-list earlier ranges; use concurrency 1 there.
 

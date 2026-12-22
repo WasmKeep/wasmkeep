@@ -99,6 +99,7 @@ pub(super) async fn poll(
     args: &Args,
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
+    opener: &history::Opener,
     checkpoint: &mut dyn FnMut(&str) -> anyhow::Result<()>,
     max_actors: usize,
     max_rows: usize,
@@ -113,7 +114,10 @@ pub(super) async fn poll(
         .context("PostgreSQL requires --dsn-env")?;
     let dsn = std::env::var(env)
         .with_context(|| format!("PostgreSQL connection variable {env} is not set"))?;
-    poll_dsn(args, store, prefix, checkpoint, max_actors, max_rows, &dsn).await
+    poll_dsn(
+        args, store, prefix, opener, checkpoint, max_actors, max_rows, &dsn,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -121,6 +125,7 @@ async fn poll_dsn(
     args: &Args,
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
+    opener: &history::Opener,
     checkpoint: &mut dyn FnMut(&str) -> anyhow::Result<()>,
     max_actors: usize,
     max_rows: usize,
@@ -129,7 +134,7 @@ async fn poll_dsn(
     let mut db = TargetDb::open(dsn).await?;
     let binding = serde_json::json!({"format":1,"bucket":args.bucket,"prefix":prefix,"tenant":args.app.0,"app":args.app.1}).to_string();
     db.init(&binding).await?;
-    let scratch = tempfile::tempdir()?;
+    let scratch = crate::private_tempdir()?;
     let (tenant, app) = &args.app;
     let base = format!(
         "{}apps/{tenant}/{app}",
@@ -213,6 +218,7 @@ async fn poll_dsn(
         match read_changed(
             args,
             store,
+            opener,
             scratch.path(),
             &history_prefix,
             actor_prefix,
@@ -247,6 +253,7 @@ async fn poll_dsn(
                 checkpoint("listed")?;
             }
             Ok(None) => (),
+            Err(e) if of_the_app(&e) => return Err(e),
             Err(e) => {
                 eprintln!("feed actor left for next poll: {e:#}");
                 failed = true;

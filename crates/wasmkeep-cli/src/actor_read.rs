@@ -35,6 +35,8 @@ pub(crate) struct Source {
     /// version 1 such an actor is refused until it next writes.
     #[arg(long)]
     require_owner_match: bool,
+    #[command(flatten)]
+    secrets: wasmkeep_cli::SecretsKeyArgs,
 }
 
 #[derive(Debug, Args)]
@@ -68,7 +70,8 @@ enum Format {
 
 pub(crate) fn export(args: &ExportArgs) -> anyhow::Result<()> {
     run(async {
-        let result = read(&args.source, &args.output).await?;
+        let from = Opening::new(&args.source).await?;
+        let result = read(&args.source, &from, &args.output).await?;
         report(&result);
         println!(
             "Exported {} ({} bytes).",
@@ -81,12 +84,13 @@ pub(crate) fn export(args: &ExportArgs) -> anyhow::Result<()> {
 
 pub(crate) fn sql(args: &SqlArgs) -> anyhow::Result<()> {
     run(async {
+        let from = Opening::new(&args.source).await?;
         let dir = match &args.source.tmpdir {
             Some(parent) => wasmkeep_cli::private_tempdir_in(parent)?,
             None => wasmkeep_cli::private_tempdir()?,
         };
         let path = dir.path().join("actor.db");
-        let result = read(&args.source, &path).await?;
+        let result = read(&args.source, &from, &path).await?;
         report(&result);
         let query = args.query.clone();
         let format = args.format;
@@ -106,33 +110,58 @@ pub(crate) fn sql(args: &SqlArgs) -> anyhow::Result<()> {
     })
 }
 
-async fn read(source: &Source, output: &Path) -> anyhow::Result<history::Export> {
-    let (tenant, app) = &source.app;
-    let (_, class, name) = crate::move_target(&source.actor, Some(&source.app))?;
-    let actor = wasmkeep_runtime::ActorAddress::new(tenant, class, name)?;
-    // Validate the app identifier with the same grammar as a tenant/class.
-    wasmkeep_runtime::ActorAddress::new(tenant, app, "validation")?;
-    let point = if let Some(at) = &source.at {
-        Point::At(parse_at(at)?)
-    } else if let Some(txid) = source.txid {
-        Point::Txid(txid)
-    } else {
-        Point::Head
-    };
-    // Same builder and AWS_* environment as other CLI bucket commands. This
-    // reader needs only history plus optional ownership access, no control GET.
-    let (store, prefix) = crate::open_bucket_unchecked(&source.bucket)?;
-    let root = wasmkeep_cluster::state_root::StateRoot::new(&prefix, tenant, app);
+/// The actor to read, and what opens its app's history. An app that nothing
+/// given opens is refused here, before a file is written.
+struct Opening {
+    store: std::sync::Arc<dyn object_store::ObjectStore>,
+    root: wasmkeep_cluster::state_root::StateRoot,
+    actor: wasmkeep_runtime::ActorAddress,
+    point: Point,
+    opener: history::Opener,
+}
+
+impl Opening {
+    async fn new(source: &Source) -> anyhow::Result<Self> {
+        let (tenant, app) = &source.app;
+        let (_, class, name) = crate::move_target(&source.actor, Some(&source.app))?;
+        let actor = wasmkeep_runtime::ActorAddress::new(tenant, class, name)?;
+        // Validate the app identifier with the same grammar as a tenant/class.
+        wasmkeep_runtime::ActorAddress::new(tenant, app, "validation")?;
+        let point = if let Some(at) = &source.at {
+            Point::At(parse_at(at)?)
+        } else if let Some(txid) = source.txid {
+            Point::Txid(txid)
+        } else {
+            Point::Head
+        };
+        let keys = source.secrets.load()?;
+        // Same builder and AWS_* environment as other CLI bucket commands. This
+        // reader needs history, `state-keys/current` and optional ownership.
+        let (store, prefix) = crate::open_bucket_unchecked(&source.bucket)?;
+        let root = wasmkeep_cluster::state_root::StateRoot::new(&prefix, tenant, app);
+        let opener = wasmkeep_cli::history_opener(&store, &root, keys).await?;
+        Ok(Self {
+            store,
+            root,
+            actor,
+            point,
+            opener,
+        })
+    }
+}
+
+async fn read(source: &Source, from: &Opening, output: &Path) -> anyhow::Result<history::Export> {
     history::export_with_options(
-        &store,
-        &root,
-        &actor,
-        point,
+        &from.store,
+        &from.root,
+        &from.actor,
+        from.point,
         output,
         history::Options {
             max_bytes: source.max_bytes,
             tmpdir: source.tmpdir.as_deref(),
             require_owner_match: source.require_owner_match,
+            opener: Some(&from.opener),
         },
     )
     .await
@@ -391,6 +420,9 @@ pub(crate) struct HistoryArgs {
     deep: bool,
     #[arg(long)]
     json: bool,
+    // Only `--deep` reads what an object holds.
+    #[command(flatten)]
+    secrets: wasmkeep_cli::SecretsKeyArgs,
 }
 pub(crate) fn history(args: &HistoryArgs) -> anyhow::Result<()> {
     run(async {
@@ -399,13 +431,11 @@ pub(crate) fn history(args: &HistoryArgs) -> anyhow::Result<()> {
         let (tenant, app) = &args.app;
         let (_, class, name) = crate::move_target(&args.actor, Some(&args.app))?;
         let actor = wasmkeep_runtime::ActorAddress::new(tenant, class, name)?;
+        let keys = args.secrets.load()?;
         let (store, prefix) = crate::open_bucket_unchecked(&args.bucket)?;
         let root = StateRoot::new(&prefix, tenant, app);
-        let tail = format!(
-            "{}/{}",
-            actor.class(),
-            wasmkeep_storage::encode_segment(actor.name())
-        );
+        let encoded = wasmkeep_storage::encode_segment(actor.name());
+        let tail = format!("{}/{encoded}", actor.class());
         let prefix = format!("{}/", root.bucket_key(Family::History, &tail));
         let objects = history::list_objects(&store, &prefix).await?;
         let listing = Listing::from_keys(objects.keys().map(String::as_str));
@@ -439,6 +469,7 @@ pub(crate) fn history(args: &HistoryArgs) -> anyhow::Result<()> {
                 serde_json::json!(meta.last_modified.to_rfc3339())
             });
         if args.deep {
+            let opener = wasmkeep_cli::history_opener(&store, &root, keys).await?;
             let mut stamps = Vec::new();
             for id in &chain {
                 let name = listing
@@ -456,10 +487,11 @@ pub(crate) fn history(args: &HistoryArgs) -> anyhow::Result<()> {
                 let meta = objects
                     .get(&name)
                     .context("capture-time object missing from listing")?;
-                let bytes = history::get(
+                let bytes = history::read_object(
                     &store,
-                    &meta.location,
-                    Some(meta),
+                    &opener,
+                    (actor.class(), &encoded, &name),
+                    meta,
                     (2u64 << 30) + (129 << 20),
                 )
                 .await?;
@@ -474,13 +506,16 @@ pub(crate) fn history(args: &HistoryArgs) -> anyhow::Result<()> {
             }
             result["capture_times"] = serde_json::json!(stamps);
             let dir = wasmkeep_cli::private_tempdir()?;
-            let export = history::export(
+            let export = history::export_with_options(
                 &store,
                 &root,
                 &actor,
                 Point::Head,
                 &dir.path().join("actor.db"),
-                2 << 30,
+                history::Options {
+                    opener: Some(&opener),
+                    ..Default::default()
+                },
             )
             .await?;
             result["deep"] = serde_json::json!({"generation":export.position.generation,"txid":export.position.txid,"timestamp_ms":export.timestamp_ms,"replacement":export.verification.replaced,"probably_deleted":export.verification.tables.is_empty() && export.verification.replaced.is_none()});

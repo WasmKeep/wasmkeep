@@ -65,6 +65,7 @@ fn args(out: &Path, state: &Path) -> Args {
         classes: vec![],
         max_bytes: 2 << 20,
         list_concurrency: 16,
+        secrets_keys: vec![],
     }
 }
 fn files(path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -1508,11 +1509,27 @@ async fn a_poll_after_an_idle_pass_reads_nothing_but_the_markers() {
     assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
     let read = std::mem::take(&mut *counting.gets.lock().unwrap());
     assert!(
-        read.iter().all(|k| k.starts_with("apps/t/a/")),
+        read.iter()
+            .all(|k| k.starts_with("apps/t/a/") || k == "formats/t/a/state-keys/current"),
         "the second poll read history: {read:?}"
     );
-    assert_eq!(read.len(), 4, "{read:?}");
+    assert_eq!(read.len(), 5, "{read:?}");
     assert_eq!(files(out.path()), published, "a batch was committed");
+}
+
+/// The poll's arguments are optional beside `compact`: given, they are there.
+#[test]
+fn a_poll_has_its_arguments() {
+    #[derive(Debug, clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        feed: CommandArgs,
+    }
+    let line = "feed t/a --bucket s3://b --to parquet --out o --state s --secrets-key old \
+                --secrets-key new";
+    let parsed = <Cli as clap::Parser>::parse_from(line.split_whitespace());
+    let poll = parsed.feed.poll.expect("the poll's arguments");
+    assert_eq!(poll.secrets_keys, ["old", "new"].map(PathBuf::from));
 }
 
 #[test]
@@ -1567,3 +1584,5 @@ fn postgres_arguments_require_dsn_but_no_local_progress() {
         );
     }
 }
+
+pub(super) mod sealed;

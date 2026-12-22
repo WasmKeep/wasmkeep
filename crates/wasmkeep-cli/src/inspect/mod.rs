@@ -34,6 +34,8 @@ pub(crate) struct Args {
     /// Local port; zero chooses a free port.
     #[arg(long, default_value_t = 0)]
     port: u16,
+    #[command(flatten)]
+    secrets: wasmkeep_cli::SecretsKeyArgs,
 }
 
 struct Token(String);
@@ -70,6 +72,7 @@ struct State {
     prefix: String,
     bucket: String,
     app: (String, String),
+    keys: Vec<wasmkeep_server::secrets::SecretsKey>,
     token: Token,
     bootstrap: std::sync::Mutex<Option<Token>>,
     address: SocketAddr,
@@ -84,6 +87,7 @@ pub(crate) fn run(args: Args) -> anyhow::Result<()> {
         .bucket
         .or_else(|| std::env::var("WASMKEEP_BUCKET").ok())
         .context("provide --bucket or WASMKEEP_BUCKET")?;
+    let keys = args.secrets.load()?;
     let (store, prefix) = crate::open_bucket_unchecked(&bucket)?;
     wasmkeep_cli::run_async(tokio::task::LocalSet::new().run_until(async move {
         let listener = tokio::net::TcpListener::bind(address).await?;
@@ -95,6 +99,7 @@ pub(crate) fn run(args: Args) -> anyhow::Result<()> {
             prefix,
             bucket,
             app: args.app,
+            keys,
             token: Token::new()?,
             bootstrap: std::sync::Mutex::new(Some(bootstrap)),
             address,
@@ -414,15 +419,20 @@ async fn api(
         .context("Hashed actor name cannot be decoded; use actor sql with its original name")?;
     let actor = wasmkeep_runtime::ActorAddress::new(&state.app.0, class, &name)?;
     let sql = input["sql"].as_str().context("Missing SQL")?.to_owned();
+    // For each query: how the app stands can change while this runs.
+    let opener = wasmkeep_cli::history_opener(&state.store, &root, state.keys.clone()).await?;
     let dir = wasmkeep_cli::private_tempdir()?;
     let path = dir.path().join("actor.db");
-    let export = history::export(
+    let export = history::export_with_options(
         &state.store,
         &root,
         &actor,
         history::Point::Head,
         &path,
-        2 << 30,
+        history::Options {
+            opener: Some(&opener),
+            ..Default::default()
+        },
     )
     .await?;
     tokio::task::spawn_blocking(move || {

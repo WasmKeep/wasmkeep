@@ -14,6 +14,7 @@ fn args() -> Args {
         classes: vec![],
         max_bytes: 2 << 20,
         list_concurrency: 1,
+        secrets_keys: vec![],
     }
 }
 async fn connect(dsn: &str) -> Client {
@@ -152,7 +153,23 @@ async fn ordered(source: &Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
 }
 async fn run(db: &Database, store: &Arc<dyn ObjectStore>) -> anyhow::Result<i32> {
     let store = ordered(store).await;
-    poll_dsn(&args(), &store, "", &mut |_| Ok(()), 1, 1 << 30, &db.dsn).await
+    poll_dsn(
+        &args(),
+        &store,
+        "",
+        &plain(&store),
+        &mut |_| Ok(()),
+        1,
+        1 << 30,
+        &db.dsn,
+    )
+    .await
+}
+/// For an app that is not sealed.
+fn plain(store: &Arc<dyn ObjectStore>) -> history::Opener {
+    let app = args().app;
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", app.0, app.1);
+    history::Opener::new(store, &root, Vec::new())
 }
 async fn seq(db: &Database) -> i64 {
     db.client
@@ -363,10 +380,12 @@ async fn crash_child() {
         }
         Ok(())
     };
+    let bucket = store(&root.join("bucket"));
     poll_dsn(
         &args(),
-        &ordered(&store(&root.join("bucket"))).await,
+        &ordered(&bucket).await,
         "",
+        &plain(&bucket),
         &mut checkpoint,
         1,
         1 << 30,
@@ -644,12 +663,70 @@ async fn lock_binding_values_and_identifiers() {
     assert!(
         format!(
             "{:#}",
-            poll_dsn(&other, &store, "", &mut |_| Ok(()), 1, 1 << 30, &db.dsn)
-                .await
-                .unwrap_err()
+            poll_dsn(
+                &other,
+                &store,
+                "",
+                &plain(&store),
+                &mut |_| Ok(()),
+                1,
+                1 << 30,
+                &db.dsn
+            )
+            .await
+            .unwrap_err()
         )
         .contains("another bucket or app")
     );
+    db.cleanup().await;
+}
+/// With its key, its rows; one of its objects without the app's keys stops
+/// the poll, and no actor of the batch is written.
+#[tokio::test]
+async fn a_sealed_app_is_written_with_its_key_alone() {
+    use wasmkeep_cluster::state_root::StateRoot;
+    use wasmkeep_server::state_keys::Use;
+    let Some(db) = Database::new().await else {
+        return;
+    };
+    let source: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let at = SegmentId {
+        generation: 1,
+        txid: 1,
+    };
+    for name in ["a", "b"] {
+        let sql = format!("CREATE TABLE items(v TEXT);INSERT INTO items VALUES('{name}')");
+        snapshot(&source, "c", name, &sql, at).await;
+    }
+    let first = Key::from(format!("state/t/a/actors/c/a/{}", snapshot_key(at)));
+    let plain = source.get(&first).await.unwrap().bytes().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = StateRoot::new("", "t", "a");
+    let (key, _) = poll_tests::sealed::secrets_key(dir.path(), "key");
+    poll_tests::sealed::seal_app(&source, &root, &key, Use::Sealed).await;
+    let poll = async |source: &Arc<dyn ObjectStore>| {
+        let opener = history::Opener::new(source, &root, vec![key.clone()]);
+        let args = args();
+        let last = &mut |_: &str| Ok(());
+        poll_dsn(&args, source, "", &opener, last, 10, 1 << 30, &db.dsn).await
+    };
+
+    // Its keys gone, and one actor plain.
+    let lost = ordered(&source).await;
+    lost.put(&first, plain.into()).await.unwrap();
+    let folder = Key::from("formats/t/a/state-keys");
+    let keys: Vec<_> = lost.list(Some(&folder)).try_collect().await.unwrap();
+    for one in keys {
+        lost.delete(&one.location).await.unwrap();
+    }
+    let e = poll(&lost).await.unwrap_err();
+    assert!(e.to_string().contains("is sealed"), "{e:#}");
+    assert_eq!(seq(&db).await, 0);
+
+    assert_eq!(poll(&source).await.unwrap(), 0);
+    let rows = db.client.query("SELECT v FROM c_items ORDER BY v", &[]);
+    let rows: Vec<String> = rows.await.unwrap().iter().map(|r| r.get(0)).collect();
+    assert_eq!(rows, ["a", "b"]);
     db.cleanup().await;
 }
 #[tokio::test]
@@ -695,6 +772,7 @@ async fn value_drift_rolls_back_added_column_and_entire_batch() {
         &args(),
         &ordered(&store).await,
         "",
+        &plain(&store),
         &mut |_| Ok(()),
         10_000,
         1 << 30,

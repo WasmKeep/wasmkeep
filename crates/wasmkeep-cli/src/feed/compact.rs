@@ -42,6 +42,16 @@ pub(super) fn compact(
     recover(&out, committed)?;
     recover_visible(&mut db, &out, committed)?;
 
+    // The bucket is not asked how the app stands. What a poll wrote for this
+    // account alone stays so.
+    #[cfg(unix)]
+    if let Some(newest) = parquet_files(&out.join("_wk_states"))?.last() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::fs::metadata(newest)?.permissions().mode() & 0o077 == 0 {
+            private_files(&[]);
+        }
+    }
+
     // Use reader-visible heads, including an F3 batch whose progress transaction
     // rolled back. Such an actor retains an unknown identity for the next poll.
     let mut latest = BTreeMap::new();

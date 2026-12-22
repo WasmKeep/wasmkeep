@@ -1,0 +1,57 @@
+//! Seals an app's history in place, as the release that builds ADR 0051 will
+//! leave it: nothing in the product writes a sealed object yet.
+#![allow(unreachable_pub)] // part of three test crates
+use std::sync::Arc;
+
+use futures_util::TryStreamExt as _;
+use object_store::{ObjectStore, ObjectStoreExt as _};
+use wasmkeep_cluster::state_root::{Family, StateRoot};
+use wasmkeep_server::sealed::{Form, ObjectName, peek, seal};
+use wasmkeep_server::secrets::SecretsKey;
+use wasmkeep_server::state_keys::{Current, StateKeys, Use};
+
+/// Draws the first data key of the app of `root`, wrapped under `key`, says
+/// that the app is `used`, and seals every plain object of its history.
+pub async fn seal_app(
+    store: &Arc<dyn ObjectStore>,
+    root: &StateRoot,
+    key: &SecretsKey,
+    used: Use,
+) -> StateKeys {
+    let app = StateKeys::new(Arc::clone(store), root.prefix(), root.tenant(), root.app());
+    let keys = std::slice::from_ref(key);
+    let data_key = app.first(keys).await.unwrap();
+    let [from, to] = [Use::Unused, used].map(|used| Current {
+        number: 0,
+        oldest: 0,
+        used,
+    });
+    app.advance(keys, from, to).await.unwrap();
+
+    let base = format!("{}/", root.bucket_base(Family::History));
+    let folder = object_store::path::Path::from(base.trim_end_matches('/'));
+    let listed: Vec<_> = store.list(Some(&folder)).try_collect().await.unwrap();
+    for one in listed {
+        let body = store.get(&one.location).await.unwrap();
+        let body = body.bytes().await.unwrap().to_vec();
+        if peek(&body) != Ok(Form::Plain) {
+            continue;
+        }
+        let tail = one.location.as_ref().strip_prefix(&base).unwrap();
+        let mut parts = tail.splitn(3, '/');
+        let [class, actor, object] = [(); 3].map(|()| parts.next().unwrap());
+        // The fixtures' names need no encoding.
+        let name = ObjectName::history(root, class, actor, object);
+        let sealed = seal(&data_key, &name, body).unwrap();
+        store.put(&one.location, sealed.into()).await.unwrap();
+    }
+    app
+}
+
+/// A new secrets key, and its file in `dir`.
+pub fn secrets_key(dir: &std::path::Path, name: &str) -> (SecretsKey, std::path::PathBuf) {
+    let file = dir.join(name);
+    let key = SecretsKey::generate().unwrap();
+    key.write_new(&file).unwrap();
+    (key, file)
+}

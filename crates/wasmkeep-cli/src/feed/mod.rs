@@ -54,6 +54,13 @@ pub struct Args {
     /// Concurrent history LIST ranges after the first poll (1-64); 1 is sequential.
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..=64))]
     list_concurrency: u16,
+    // Not `SecretsKeyArgs`: with a flattened field, clap takes the poll's
+    // arguments, which are optional beside a subcommand, for absent.
+    /// The app's secrets key file (`wasmkeep secrets new-key`): needed once
+    /// the app's state is encrypted in the bucket (ADR 0051). Given twice
+    /// during a key change. Readable by its owner only.
+    #[arg(long = "secrets-key", value_name = "FILE")]
+    secrets_keys: Vec<PathBuf>,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -142,12 +149,22 @@ async fn poll_inner(
     max_actors: usize,
     max_rows: usize,
 ) -> anyhow::Result<i32> {
+    let root = wasmkeep_cluster::state_root::StateRoot::new(prefix, &args.app.0, &args.app.1);
+    // Before a file or a table: an app that cannot be read leaves none.
+    let keys = crate::load_secrets_keys(&args.secrets_keys)?;
+    let opener = crate::history_opener(store, &root, keys).await?;
     if matches!(args.to, Target::Postgres) {
-        return postgres::poll(args, store, prefix, checkpoint, max_actors, max_rows).await;
+        return postgres::poll(
+            args, store, prefix, &opener, checkpoint, max_actors, max_rows,
+        )
+        .await;
     }
     ensure!(args.dsn_env.is_none(), "--dsn-env requires --to postgres");
     let state_path = args.state.as_ref().context("Parquet requires --state")?;
     let out_path = args.out.as_ref().context("Parquet requires --out")?;
+    if opener.look().await? {
+        private_files(&[out_path, state_path]);
+    }
     durable_directory(state_path)?;
     let lock = OpenOptions::new()
         .read(true)
@@ -288,7 +305,6 @@ async fn poll_inner(
         )?;
         publish_identity(&out, &binding)?;
     }
-    let root = wasmkeep_cluster::state_root::StateRoot::new(prefix, tenant, app);
     let history_prefix = format!(
         "{}/",
         root.bucket_key(wasmkeep_cluster::state_root::Family::History, "")
@@ -352,6 +368,7 @@ async fn poll_inner(
                     read_changed(
                         args,
                         store,
+                        &opener,
                         &scratch,
                         history_prefix,
                         actor_prefix,
@@ -390,6 +407,7 @@ async fn poll_inner(
                         checkpoint("listed")?;
                     }
                     Ok(None) => (),
+                    Err(e) if of_the_app(&e) => return Err(e),
                     Err(e) => {
                         eprintln!("feed actor left for next poll: {e:#}");
                         failed = true;
@@ -513,6 +531,37 @@ fn commit_batch_inner(
     views::publish(out)?;
     Ok(())
 }
+
+/// Whether an actor's error is one of the whole app: every other actor would
+/// meet it, so the poll stops there and does not publish what it holds.
+fn of_the_app(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref(),
+        Some(history::Error::NeedsKey { .. } | history::Error::Refused(_))
+    )
+}
+
+/// The files of an app that is encrypted in the bucket are this account's
+/// alone: what this process creates from now on is 0600, or 0700. What is
+/// there already keeps its mode; a directory open to others is named.
+#[cfg(unix)]
+fn private_files(existing: &[&PathBuf]) {
+    use std::os::unix::fs::PermissionsExt;
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    for dir in existing {
+        if let Ok(meta) = std::fs::metadata(dir)
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            eprintln!(
+                "warning: {} is open to other accounts, and holds in the clear what the bucket \
+                 holds encrypted; consider chmod 700",
+                dir.display()
+            );
+        }
+    }
+}
+#[cfg(not(unix))]
+fn private_files(_: &[&PathBuf]) {}
 
 // Sync each newly created directory's entry, not only the leaf containing files.
 fn durable_directory(path: &std::path::Path) -> anyhow::Result<()> {
@@ -720,6 +769,7 @@ fn next_saved(rows: &mut rusqlite::Rows<'_>) -> anyhow::Result<Option<Saved>> {
 async fn read_changed(
     args: &Args,
     store: &Arc<dyn ObjectStore>,
+    opener: &history::Opener,
     scratch: &std::path::Path,
     history_prefix: &str,
     actor_prefix: String,
@@ -804,8 +854,16 @@ async fn read_changed(
     }
     let temp = crate::private_tempdir_in(scratch)?;
     let path = temp.path().join("actor.db");
-    let (export, objects) =
-        history::export_from_listing(store, &actor_prefix, objects, &path, args.max_bytes).await?;
+    let (export, objects) = history::export_from_listing(
+        store,
+        opener,
+        class,
+        &written,
+        objects,
+        &path,
+        args.max_bytes,
+    )
+    .await?;
     let (position, identity) = head(&objects)?;
     let label = export.verification.replaced.clone();
     let (kind, reason) = classify(
