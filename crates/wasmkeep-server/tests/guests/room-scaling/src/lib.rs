@@ -34,6 +34,9 @@ impl Actor for Guest {
         if a.class != "pusher" {
             return Ok(());
         }
+        if BORN.get() == 0 {
+            BORN.set(wasmkeep_sdk::now_ms());
+        }
         ALARMS.set(ALARMS.get() + 1);
         let mut scale = Scaling::new(
             ScaleHost {
@@ -92,6 +95,8 @@ thread_local! {
     static SLOW: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The alarms this instance ran (a pusher).
     static ALARMS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// When this instance first ran an alarm or was looked at: its name.
+    static BORN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The batched pusher test's stuck operation: this edge refuses `range`.
     static REFUSE_RANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -112,10 +117,14 @@ impl http::Guest for Guest {
             http::respond(out, 200, "text/plain", b"ok");
             return;
         }
-        // The alarms this pusher instance ran (room_scaling: it hibernates
-        // between idle rounds).
+        // `alarms@instance`: the alarms this pusher instance ran, and its
+        // name, the time of its first alarm or look (room_scaling: it
+        // hibernates between idle rounds, so each wake is a new instance).
         if path == "/test-alarms" {
-            http::respond(out, 200, "text/plain", ALARMS.get().to_string().as_bytes());
+            if BORN.get() == 0 {
+                BORN.set(wasmkeep_sdk::now_ms());
+            }
+            http::respond(out, 200, "text/plain", format!("{}@{}", ALARMS.get(), BORN.get()).as_bytes());
             return;
         }
         if path == "/test-trap" {
