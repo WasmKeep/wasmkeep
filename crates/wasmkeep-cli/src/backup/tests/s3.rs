@@ -2,10 +2,10 @@
 //! checks every request's SigV4 signature with its own code, so a request
 //! made with another store's settings is refused (403) and recorded. Used by
 //! the tests of `backup restore --from-env`, here and as a binary
-//! (`tests/backup_from_env.rs`).
-#![allow(unreachable_pub)] // a module of two test crates
+//! (`tests/backup_from_env.rs`, `tests/actor_restore_large.rs`).
+#![allow(unreachable_pub, dead_code)] // each of three test crates uses part of it
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -23,8 +23,21 @@ struct Log {
     taken: Vec<String>,
     /// The same, of every request it refused for its credentials.
     refused: Vec<String>,
-    /// PUTs under this key prefix are refused.
+    /// PUTs under this key prefix are refused, those of a part apart.
     fail_puts: Option<String>,
+    fail_upload: Option<FailUpload>,
+    /// Multipart uploads neither completed nor aborted: their key and parts.
+    uploads: BTreeMap<String, (String, BTreeMap<u32, Vec<u8>>)>,
+    next_upload: u32,
+}
+
+/// Where a multipart upload fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FailUpload {
+    /// Its second part is refused.
+    Part,
+    /// It is completed, and answered with an error.
+    Completed,
 }
 
 pub struct S3 {
@@ -95,6 +108,16 @@ impl S3 {
         self.log.lock().unwrap().fail_puts = prefix.map(str::to_owned);
     }
 
+    pub fn fail_upload(&self, fail: Option<FailUpload>) {
+        self.log.lock().unwrap().fail_upload = fail;
+    }
+
+    /// The keys of the multipart uploads still open.
+    pub fn open_uploads(&self) -> Vec<String> {
+        let log = self.log.lock().unwrap();
+        log.uploads.values().map(|(key, _)| key.clone()).collect()
+    }
+
     /// Every key the bucket holds.
     pub async fn keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = self
@@ -156,6 +179,7 @@ impl S3 {
                 log.refused.push(what);
             }
             method == "PUT"
+                && !query.contains("uploadId=")
                 && log
                     .fail_puts
                     .as_ref()
@@ -189,6 +213,9 @@ impl S3 {
     ) -> Reply {
         // The store's own ETags are quoted, as the header's are.
         let tag = |name: &str| headers.get(name).cloned();
+        if query.contains("uploadId=") || query == "uploads" || query == "uploads=" {
+            return self.multipart(method, key, query, body).await;
+        }
         match method {
             "GET" if key.is_empty() => self.list(query).await,
             "GET" | "HEAD" => {
@@ -250,16 +277,82 @@ impl S3 {
         }
     }
 
+    /// Create, `UploadPart`, complete and abort of a multipart upload.
+    async fn multipart(&self, method: &str, key: &str, query: &str, body: Vec<u8>) -> Reply {
+        let id = parameter(query, "uploadId");
+        let (whole, fail) = {
+            let mut log = self.log.lock().unwrap();
+            let fail = log.fail_upload;
+            match (method, id) {
+                ("POST", None) => {
+                    log.next_upload += 1;
+                    let id = format!("upload-{}", log.next_upload);
+                    log.uploads
+                        .insert(id.clone(), (key.to_owned(), BTreeMap::new()));
+                    let result = format!(
+                        "<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+                    );
+                    return ("200 OK", String::new(), result.into_bytes());
+                }
+                ("PUT", Some(id)) => {
+                    let part: u32 = parameter(query, "partNumber").unwrap().parse().unwrap();
+                    if part == 2 && fail == Some(FailUpload::Part) {
+                        return error("403 Forbidden", "AccessDenied");
+                    }
+                    let Some((_, parts)) = log.uploads.get_mut(&id) else {
+                        return error("404 Not Found", "NoSuchUpload");
+                    };
+                    parts.insert(part, body);
+                    return ("200 OK", format!("ETag: \"part-{part}\"\r\n"), Vec::new());
+                }
+                ("DELETE", Some(id)) => {
+                    log.uploads.remove(&id);
+                    return ("204 No Content", String::new(), Vec::new());
+                }
+                (_, Some(id)) => match log.uploads.remove(&id) {
+                    Some((_, parts)) => (parts.into_values().flatten().collect::<Vec<u8>>(), fail),
+                    None => return error("404 Not Found", "NoSuchUpload"),
+                },
+                _ => return error("400 Bad Request", "NotImplemented"),
+            }
+        };
+        let put = self
+            .store
+            .put(&Key::parse(key).unwrap(), whole.into())
+            .await;
+        if fail == Some(FailUpload::Completed) {
+            return error("403 Forbidden", "AccessDenied");
+        }
+        // The client reads the tag from the body, quoted.
+        let result = format!(
+            "<CompleteMultipartUploadResult><ETag>{}</ETag></CompleteMultipartUploadResult>",
+            put.unwrap().e_tag.unwrap().replace('"', "&quot;")
+        );
+        ("200 OK", String::new(), result.into_bytes())
+    }
+
     async fn list(&self, query: &str) -> Reply {
-        let prefix = query
-            .split('&')
-            .find_map(|p| p.strip_prefix("prefix="))
-            .map(decode)
-            .unwrap_or_default();
-        let listed: Vec<_> = self.store.list(None).try_collect().await.unwrap();
+        let prefix = parameter(query, "prefix").unwrap_or_default();
+        let after = parameter(query, "start-after").unwrap_or_default();
+        let folders = parameter(query, "delimiter").is_some();
+        let mut common = BTreeSet::new();
+        let mut listed: Vec<_> = self.store.list(None).try_collect().await.unwrap();
+        listed.sort_by(|a, b| a.location.cmp(&b.location));
         let contents: String = listed
             .into_iter()
-            .filter(|meta| meta.location.as_ref().starts_with(&prefix))
+            .filter(|meta| {
+                let key = meta.location.as_ref();
+                let Some(tail) = key.strip_prefix(&prefix).filter(|_| key > after.as_str()) else {
+                    return false;
+                };
+                match tail.split_once('/') {
+                    Some((folder, _)) if folders => {
+                        common.insert(format!("{prefix}{folder}/"));
+                        false
+                    }
+                    _ => true,
+                }
+            })
             .map(|meta| {
                 format!(
                     "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified><ETag>{}</ETag></Contents>",
@@ -270,7 +363,11 @@ impl S3 {
                 )
             })
             .collect();
-        let list = format!("<ListBucketResult>{contents}</ListBucketResult>");
+        let common: String = common
+            .into_iter()
+            .map(|p| format!("<CommonPrefixes><Prefix>{p}</Prefix></CommonPrefixes>"))
+            .collect();
+        let list = format!("<ListBucketResult>{contents}{common}</ListBucketResult>");
         ("200 OK", String::new(), list.into_bytes())
     }
 
@@ -346,6 +443,14 @@ impl S3 {
             .collect();
         field("Signature") == expected
     }
+}
+
+fn parameter(query: &str, name: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|p| p.split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| decode(v))
 }
 
 fn error(status: &'static str, code: &str) -> Reply {

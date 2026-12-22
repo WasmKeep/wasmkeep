@@ -349,8 +349,8 @@ wasmkeep backup restore --from s3://archive/prod --from-env backup.env \
 - **An error in the file names its line** (`backup.env:3: ...`), and never
   repeats any part of it.
 - `backup list`, `verify` and `prune` open the archive alone: run them with its
-  settings in the environment. `actor restore --from` still opens both sides
-  with one environment.
+  settings in the environment. `actor restore --from` takes the same
+  `--from-env` ([one actor](../actor-data-access.md#restore-one-actor-while-its-cluster-runs)).
 
 Before 0.17.5, copy the archive next to the target, under the same prefix.
 

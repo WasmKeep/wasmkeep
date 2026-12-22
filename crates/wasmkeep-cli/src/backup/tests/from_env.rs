@@ -4,6 +4,16 @@
 use super::s3::S3;
 use super::*;
 
+/// As `run` opens the two sides.
+fn open(
+    args: &Restore,
+    environment: &Settings,
+    settle: &Arc<wasmkeep_server::settle::Settle>,
+) -> anyhow::Result<RestoreSides> {
+    let file = args.from_env.as_deref();
+    restore_sides(&args.from, file, &args.bucket, environment, Some(settle))
+}
+
 /// The live bucket under `prod`, the archive under `fleet`.
 struct Sides {
     dir: tempfile::TempDir,
@@ -42,7 +52,7 @@ impl Sides {
     async fn restore(&self, args: &Restore) -> anyhow::Result<()> {
         let settle = wasmkeep_server::settle::Settle::new();
         let environment = Settings::of(self.live.settings());
-        let sides = restore_sides(args, &environment, &settle)?;
+        let sides = open(args, &environment, &settle)?;
         restore::execute_settled(
             args,
             &sides.archive,
@@ -262,7 +272,7 @@ fn sides_of(
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect();
     let environment = Settings::of(environment);
-    restore_sides(&args, &environment, &wasmkeep_server::settle::Settle::new()).map(drop)
+    open(&args, &environment, &wasmkeep_server::settle::Settle::new()).map(drop)
 }
 
 /// The refusals of `create --to-env`, one for one
@@ -363,7 +373,7 @@ fn a_missing_settings_file_is_named() {
         ..restore_args("run", false)
     };
     let settle = wasmkeep_server::settle::Settle::new();
-    let error = restore_sides(&args, &Settings::of(Vec::new()), &settle)
+    let error = open(&args, &Settings::of(Vec::new()), &settle)
         .map(drop)
         .unwrap_err();
     assert!(
@@ -428,9 +438,7 @@ fn an_error_names_the_line_of_a_settings_file_and_none_of_its_text() {
             ("--to-env", destination(&create).map(drop).unwrap_err()),
             (
                 "--from-env",
-                restore_sides(&restore, &environment, &settle)
-                    .map(drop)
-                    .unwrap_err(),
+                open(&restore, &environment, &settle).map(drop).unwrap_err(),
             ),
         ] {
             let error = format!("{error:#} {error:?}");

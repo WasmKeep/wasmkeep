@@ -18,9 +18,32 @@ The text under a version's heading is its GitHub release text
   an in-place restore's undo run are written to the archive, everything else
   to the target. A restore begun with it records the archive's endpoint, and
   is resumed only from there. Without the flag nothing changes.
+- **`wasmkeep actor restore --from ARCHIVE --from-env FILE`**: the same for one
+  actor. The run's pin is written to the archive; the staged database and the
+  request go to the live bucket, where `--resume` finds them.
 
 ### Fixed
 
+- **`wasmkeep actor restore` of a large actor works in a bucket with a
+  prefix.** Since 0.5.0, when the database to restore made 8 MiB or more and
+  `--bucket` had a prefix (`s3://live/prod`), the command sent it to the wrong
+  key, next to the prefix instead of under it. It printed `Restore requested`
+  and exited 0, no node ever found the database, and the request expired after
+  50 minutes (`--resume` then says that it left no outcome). The actor was not
+  restored; it kept its data and went on serving. Run such a restore again with
+  the `wasmkeep` of 0.17.5; the nodes need no upgrade for it. Each attempt left
+  a copy of the actor's database in the bucket, in the clear, which nothing
+  removes: for `s3://live/prod`, list `s3://live/prodstate/` and delete what is
+  under its `<tenant>/<app>/restores/`. A bucket without a prefix was not
+  affected.
+- **A failed `wasmkeep actor restore` removes what it staged**, whichever
+  request failed. Before, a request that could not be written left the database
+  until a node removed it, an hour later at most.
+- **`backup create`, `backup restore` and `backup prune` read `AWS_*`
+  variables only**, as every other command does. Since 0.5.0 they also took a
+  setting's name without its `AWS_`: a `BUCKET` in the environment made them
+  refuse to run (`bucket override forbidden`), and an `ENDPOINT`, `REGION` or
+  `TOKEN` meant for another program changed the bucket's settings.
 - **A malformed line of a `--to-env` file no longer prints its text.** A line
   such as `AWS_SESSION_TOKEN: abc==` split at the `=` inside the value, and the
   error repeated the token. Errors now give the file and the line number, never

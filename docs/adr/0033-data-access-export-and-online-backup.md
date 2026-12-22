@@ -26,7 +26,9 @@
   open points (section 7); this section's text is left as written.
 - Amended 2026-12-22 (0.17.5): `backup restore --from-env FILE` gives the
   archive its own settings, as `--to-env` does for `backup create` (section
-  5; "Two credentials in one command", for this command). A run is read
+  5; "Two credentials in one command", for this command), and `actor
+  restore --from ARCHIVE --from-env FILE` does the same (section 6), its
+  request unchanged. A run is read
   under whatever prefix its archive is now at: the keys `complete` and the
   app records hold name the prefix it was written under, all the same one,
   and each is read at its place under the prefix given. The format is

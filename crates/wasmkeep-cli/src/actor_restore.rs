@@ -11,7 +11,7 @@ use wasmkeep_server::history::{self, Point};
 #[derive(Debug, Args)]
 pub(crate) struct RestoreArgs {
     /// Resume this operation ID without submitting another request.
-    #[arg(long, conflicts_with_all = ["txid", "at", "from", "run", "if_head"])]
+    #[arg(long, conflicts_with_all = ["txid", "at", "from", "from_env", "run", "if_head"])]
     resume: Option<String>,
     /// CLASS/NAME (or default/CLASS/NAME without --app).
     actor: String,
@@ -26,6 +26,9 @@ pub(crate) struct RestoreArgs {
     /// Backup destination instead of live history.
     #[arg(long)]
     from: Option<String>,
+    /// The archive's AWS_* settings, for an archive under other credentials, region or endpoint than the live bucket, which keeps the environment's.
+    #[arg(long, value_name = "FILE", requires = "from")]
+    from_env: Option<std::path::PathBuf>,
     #[arg(long, requires = "from")]
     run: Option<String>,
     /// Refuse if the owner's flushed head changed (GEN:TXID).
@@ -61,19 +64,35 @@ pub(crate) fn run(args: &RestoreArgs) -> anyhow::Result<()> {
             })
         })
         .transpose()?;
-    let (store, prefix) = crate::open_bucket(&args.bucket)?;
+    // The archive, opened under its own settings before any request; the live
+    // bucket is then the store those were checked against.
+    let (archive, (store, prefix)) = match (&args.from, &args.from_env) {
+        (Some(from), Some(file)) => {
+            let (archive, live) =
+                wasmkeep_cli::backup::open_actor_restore(from, file, &args.bucket)?;
+            crate::refuse_locked(&args.bucket, &live.0, &live.1)?;
+            (Some(archive), live)
+        }
+        (from, _) => {
+            let live = crate::open_bucket(&args.bucket)?;
+            let archive = from.as_deref().map(crate::open_bucket_unchecked);
+            (archive.transpose()?, live)
+        }
+    };
     crate::check_layout(&args.bucket, &store, &prefix, &tenant)?;
     if args.resume.is_none() {
         crate::refuse_deleted(&store, &prefix, &tenant, &app)?;
     }
     crate::actor_read::run(execute(
-        args, store, prefix, tenant, app, class, name, point, if_head,
+        args, archive, store, prefix, tenant, app, class, name, point, if_head,
     ))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn execute(
     args: &RestoreArgs,
+    // `--from`'s store and prefix; the rest is of the live bucket.
+    archive: Option<(std::sync::Arc<dyn object_store::ObjectStore>, String)>,
     store: std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: String,
     tenant: String,
@@ -124,9 +143,10 @@ async fn execute(
     );
     let path = storage.db_path(&class, &name);
     std::fs::create_dir_all(path.parent().context("scratch path has no parent")?)?;
-    let (export, source) = if let Some(from) = &args.from {
+    let (export, source) = if let Some((archive, archive_prefix)) = &archive {
         let (export, id) = wasmkeep_cli::backup::export_actor(
-            from,
+            archive,
+            archive_prefix,
             args.run.as_deref(),
             &tenant,
             &app,
@@ -166,34 +186,29 @@ async fn execute(
         checksum,
         if_head,
     };
-    if bytes.len() >= 8 * 1024 * 1024 {
-        let path = object_store::path::Path::from(format!("{prefix}{key}.ltx"));
-        let mut upload = store.put_multipart_opts(&path, Default::default()).await?;
-        for chunk in bytes.chunks(8 * 1024 * 1024) {
-            if let Err(error) = upload.put_part(chunk.to_vec().into()).await {
-                let _ = upload.abort().await;
-                return Err(error.into());
-            }
-        }
-        if let Err(error) = upload.complete().await {
-            let _ = upload.abort().await;
-            return Err(error.into());
-        }
-    } else {
-        keys.put_body(&format!("{key}.ltx"), bytes).await?;
-    }
-    keys.put_body(&key, request.encode()).await?;
     let app_ref = wasmkeep_server::apps::AppRef::new(store.clone(), &prefix, &tenant, &app);
-    if let Err(e) = app_ref.check_not_deleted().await {
-        let _ = keys.delete(&key).await;
-        let _ = keys.delete(&format!("{key}.ltx")).await;
-        return Err(e.into());
+    // The database first: a node may read the request as soon as it is there.
+    let staged = format!("{key}.ltx");
+    let filed = async {
+        keys.put_large(&staged, bytes)
+            .await
+            .context("sending the staged database")?;
+        keys.put_body(&key, request.encode())
+            .await
+            .context("writing the restore request")?;
+        app_ref.check_not_deleted().await?;
+        // Written again after a conflict, as for a move (`announce_with_retry`).
+        crate::announce_with_retry(&keys, crate::ANNOUNCE_RETRY)
+            .await
+            .map_err(|e| anyhow::anyhow!("announcing restore failed: {e}"))
     }
-    // Written again after a conflict, as for a move (`announce_with_retry`).
-    if let Err(e) = crate::announce_with_retry(&keys, crate::ANNOUNCE_RETRY).await {
+    .await;
+    if let Err(e) = filed {
+        // Whichever failed, a write without an answer may have landed. The
+        // request first, never left without its data.
         let _ = keys.delete(&key).await;
-        let _ = keys.delete(&format!("{key}.ltx")).await;
-        bail!("announcing restore failed: {e}");
+        let _ = keys.delete(&staged).await;
+        return Err(e);
     }
     println!("Operation ID: {id}");
     wait(args, &keys, &key, &id, Some(export.position)).await
@@ -293,6 +308,7 @@ mod tests {
             txid: Some(1),
             at: None,
             from: None,
+            from_env: None,
             run: None,
             if_head: None,
             wait: 0,
@@ -302,6 +318,7 @@ mod tests {
         store.put(&old, b"wasmkeep-node 3\nlive test\n0\nold\nhttp://old\n0.4.2\nt/a\n\n\nserving\n\ntake ends restore\n".to_vec().into()).await.unwrap();
         let refused = execute(
             &args,
+            None,
             store.clone(),
             String::new(),
             "t".into(),
@@ -317,6 +334,7 @@ mod tests {
         store.delete(&old).await.unwrap();
         execute(
             &args,
+            None,
             store.clone(),
             String::new(),
             "t".into(),
@@ -366,6 +384,7 @@ mod tests {
             txid: None,
             at: None,
             from: None,
+            from_env: None,
             run: None,
             if_head: None,
             wait: 0,
@@ -374,6 +393,7 @@ mod tests {
         let run = || {
             execute(
                 &args,
+                None,
                 store.clone(),
                 String::new(),
                 "t".into(),
@@ -465,6 +485,7 @@ mod tests {
             txid: None,
             at: None,
             from: None,
+            from_env: None,
             run: None,
             if_head: None,
             wait: 5,
@@ -489,6 +510,7 @@ mod tests {
             txid: None,
             at: None,
             from: None,
+            from_env: None,
             run: None,
             if_head: None,
             wait: 5,
@@ -522,6 +544,7 @@ mod tests {
             txid: None,
             at: None,
             from: None,
+            from_env: None,
             run: None,
             if_head: None,
             wait: 0,
@@ -530,6 +553,7 @@ mod tests {
         assert!(
             execute(
                 &args,
+                None,
                 store.clone(),
                 String::new(),
                 "t".into(),

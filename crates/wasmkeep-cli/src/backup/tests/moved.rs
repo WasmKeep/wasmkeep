@@ -79,7 +79,7 @@ async fn an_archive_copied_under_another_prefix_verifies_and_restores() {
             b"v2 2 3\n"
         );
         let tmp = tempfile::tempdir().unwrap();
-        export_actor_from_store(
+        export_actor(
             &copy,
             prefix,
             Some(&id),

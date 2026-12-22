@@ -1,5 +1,5 @@
-//! `wasmkeep backup create --to-env` and `backup restore --from-env` as the
-//! binary runs them (#892): the live buckets under the process's AWS_*
+//! `wasmkeep backup create --to-env`, `backup restore --from-env` and `actor
+//! restore --from-env` as the binary runs them (#892): the live buckets under the process's AWS_*
 //! environment, the archive under a file's, each bucket with a key, a region
 //! and an endpoint of its own.
 
@@ -15,21 +15,23 @@ use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
 use wasmkeep_storage::{StateDir, Storage, StorageConfig};
 
 #[path = "../src/backup/tests/s3.rs"]
-#[allow(dead_code)] // a module of two test crates
 mod s3;
 use s3::S3;
 
-/// Runs `wasmkeep backup ARGS` with `env`'s settings and no other `AWS_*`. The
-/// servers answer from the runtime's other threads.
 fn backup(env: &S3, args: &[&str]) -> Output {
+    wasmkeep(&env.settings(), &[&["backup"], args].concat())
+}
+
+/// Runs `wasmkeep ARGS` with the settings `env` and no other `AWS_*`. The
+/// servers answer from the runtime's other threads.
+fn wasmkeep(env: &[(String, String)], args: &[&str]) -> Output {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
     for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("AWS_")) {
         command.env_remove(name);
     }
     command
-        .arg("backup")
         .args(args)
-        .envs(env.settings())
+        .envs(env.iter().cloned())
         .output()
         .unwrap()
 }
@@ -145,4 +147,215 @@ async fn a_backup_restores_into_a_bucket_of_another_account_and_region() {
     }
     assert_eq!(archive.refused(), [""; 0]);
     assert_eq!(live.refused(), [""; 0]);
+}
+
+/// The live bucket, and its archive under `fleet` and, copied, under `moved`.
+async fn archived(dir: &Path) -> (Arc<S3>, Arc<S3>, String) {
+    let live = S3::start("live", "us-east-1").await;
+    let archive = S3::start("archive", "eu-west-3").await;
+    seed(&live, &dir.join("data")).await;
+    let file = dir.join("archive.env");
+    std::fs::write(&file, archive.env_file()).unwrap();
+    let file = file.to_str().unwrap().to_owned();
+    let create = ["create", "--bucket", "s3://live/prod", "--app", "acme/shop"];
+    let to = ["--to", "s3://archive/fleet", "--to-env", &file];
+    succeeded(&backup(&live, &[&create[..], &to].concat()));
+    for key in archive.keys().await {
+        let copy = Key::parse(key.replacen("fleet/", "moved/", 1)).unwrap();
+        let key = Key::parse(key).unwrap();
+        let bytes = archive.store.get(&key).await.unwrap().bytes().await;
+        archive
+            .store
+            .put(&copy, bytes.unwrap().into())
+            .await
+            .unwrap();
+    }
+    (live, archive, file)
+}
+
+const ACTOR: [&str; 7] = [
+    "actor",
+    "restore",
+    "counter/alice",
+    "--app",
+    "acme/shop",
+    "--bucket",
+    "s3://live/prod",
+];
+
+fn without(keys: Vec<String>, before: &[String]) -> Vec<String> {
+    keys.into_iter().filter(|k| !before.contains(k)).collect()
+}
+
+/// The archive is read, and given its pin, under the file's settings; the
+/// staged database, its request and the announcement go to the live bucket
+/// under the environment's. A resume asks the live bucket alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_restores_from_an_archive_of_another_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, archive, file) = archived(dir.path()).await;
+    for prefix in ["fleet", "moved"] {
+        let from = format!("s3://archive/{prefix}");
+        let source = ["--from", from.as_str(), "--no-wait"];
+        let before = (live.keys().await, archive.keys().await);
+        // One environment opens one side only.
+        let refused = wasmkeep(&live.settings(), &[&ACTOR[..], &source].concat());
+        assert!(!refused.status.success());
+        assert_eq!(before, (live.keys().await, archive.keys().await));
+        let stray = live.refused().len();
+
+        let args = [&ACTOR[..], &source, &["--from-env", &file]].concat();
+        let output = wasmkeep(&live.settings(), &args);
+        succeeded(&output);
+        assert_eq!(live.refused().len(), stray, "asked the live endpoint");
+        assert_eq!(archive.refused(), [""; 0]);
+
+        let pins = without(archive.keys().await, &before.1);
+        assert_eq!(pins.len(), 1, "{pins:?}");
+        let run = pins[0]
+            .strip_prefix(&format!("{prefix}/restoring/"))
+            .unwrap();
+        let staged = without(live.keys().await, &before.0);
+        let request = staged
+            .iter()
+            .find(|k| k.contains("/restores/") && !k.ends_with(".ltx"))
+            .unwrap();
+        for key in &staged {
+            assert!(
+                key.starts_with(request.as_str()) || key == "prod/control/changed",
+                "{staged:?}"
+            );
+        }
+        assert!(staged.contains(&format!("{request}.ltx")));
+        // The request is a node's to read, any version's: it names the run
+        // and no place.
+        let body = |key: String| {
+            let live = Arc::clone(&live);
+            async move {
+                let got = live.store.get(&Key::parse(key).unwrap()).await.unwrap();
+                got.bytes().await.unwrap()
+            }
+        };
+        let request_body = body(request.clone()).await;
+        let decoded = wasmkeep_cluster::actor_restore::Request::decode(&request_body).unwrap();
+        assert_eq!(decoded.source, format!("backup {run} 1:1"));
+        let ltx = body(format!("{request}.ltx")).await;
+        assert_eq!(decoded.size, ltx.len() as u64);
+
+        // The node ends it; the resume reads that, and no archive.
+        let done = Key::parse(format!("{request}.done")).unwrap();
+        live.store.put(&done, "2:2".into()).await.unwrap();
+        let asked = archive.taken().len();
+        let id = request.rsplit('/').next().unwrap();
+        succeeded(&wasmkeep(
+            &live.settings(),
+            &[&ACTOR[..], &["--resume", id]].concat(),
+        ));
+        assert_eq!(archive.taken().len(), asked);
+        for key in staged {
+            live.store.delete(&Key::parse(key).unwrap()).await.unwrap();
+        }
+        live.store.delete(&done).await.unwrap();
+    }
+}
+
+/// What `backup restore --from-env` refuses, before either side is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_restores_archive_settings_are_checked_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, archive, file) = archived(dir.path()).await;
+    let asked = (live.taken().len(), archive.taken().len());
+    let good = std::fs::read_to_string(&file).unwrap();
+    let with = |name: &str, value: &str| {
+        let mut env = live.settings();
+        env.retain(|(k, _)| k != name);
+        env.push((name.to_owned(), value.to_owned()));
+        env
+    };
+    for (from, line, env, why) in [
+        (
+            "s3://archive/fleet",
+            "AWS_BUCKET=other",
+            live.settings(),
+            ":6: bucket override",
+        ),
+        (
+            "s3://archive/fleet",
+            "AWS_SESSION_TOKEN: FQoGsecret==",
+            live.settings(),
+            ":6: unsupported S3 setting",
+        ),
+        // The file's endpoint names the live bucket, then the reverse.
+        (
+            "s3://archive/fleet",
+            "AWS_ENDPOINT=https://live.example.com",
+            live.settings(),
+            "bucket-hosted",
+        ),
+        (
+            "s3://archive/fleet",
+            "",
+            with("AWS_ENDPOINT", "https://archive.example.com"),
+            "bucket-hosted",
+        ),
+        ("s3://live/prod/archive", "", live.settings(), "may overlap"),
+    ] {
+        std::fs::write(&file, format!("{good}{line}\n")).unwrap();
+        let args = [
+            &ACTOR[..],
+            &["--from", from, "--from-env", &file, "--no-wait"],
+        ]
+        .concat();
+        let output = wasmkeep(&env, &args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && error.contains(why), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+        assert_eq!(asked, (live.taken().len(), archive.taken().len()), "{why}");
+        assert_eq!(live.refused(), [""; 0]);
+        assert_eq!(archive.refused(), [""; 0]);
+    }
+    // Only with an archive to open.
+    for other in [["--txid", "1"], ["--resume", "0123456789abcdef"]] {
+        let args = [&ACTOR[..], &other, &["--from-env", &file]].concat();
+        assert_eq!(wasmkeep(&live.settings(), &args).status.code(), Some(2));
+    }
+}
+
+/// Variables of another program, whose names an S3 setting has without its
+/// `AWS_`: every other command ignores them, and so do these.
+#[tokio::test(flavor = "multi_thread")]
+async fn variables_without_the_aws_prefix_are_not_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, archive, file) = archived(dir.path()).await;
+    let recovery = S3::start("recovery", "ap-south-1").await;
+    let unrelated = |env: &S3| {
+        let mut env = env.settings();
+        for (name, value) in [
+            ("ENDPOINT", "http://127.0.0.1:1"),
+            ("BUCKET", "unrelated"),
+            ("REGION", "nowhere"),
+            ("TOKEN", "unrelated"),
+            ("VIRTUAL_HOSTED_STYLE_REQUEST", "true"),
+        ] {
+            env.push((name.to_owned(), value.to_owned()));
+        }
+        env
+    };
+    let from = ["--from", "s3://archive/fleet", "--from-env", &file];
+    let create = ["backup", "create", "--bucket", "s3://live/prod", "--all"];
+    let to = ["--to", "s3://archive/second", "--to-env", &file];
+    succeeded(&wasmkeep(&unrelated(&live), &[&create[..], &to].concat()));
+    let restore = ["backup", "restore", "--app", "acme/shop"];
+    let bucket = ["--bucket", "s3://recovery/prod"];
+    succeeded(&wasmkeep(
+        &unrelated(&recovery),
+        &[&restore[..], &bucket, &from].concat(),
+    ));
+    succeeded(&wasmkeep(
+        &unrelated(&live),
+        &[&ACTOR[..], &from, &["--no-wait"]].concat(),
+    ));
+    for server in [&live, &archive, &recovery] {
+        assert_eq!(server.refused(), [""; 0]);
+    }
 }

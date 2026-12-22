@@ -3320,7 +3320,7 @@ async fn actor_restore_from_backup_replays_selected_position_and_rejects_tamperi
     f.increment().await;
     let id = f.create().await;
     let output = f._dir.path().join("actor-restore.db");
-    let (export, run) = export_actor_from_store(
+    let (export, run) = export_actor(
         &f.dest,
         "",
         Some(&id),
@@ -3355,7 +3355,7 @@ async fn actor_restore_from_backup_replays_selected_position_and_rejects_tamperi
     .unwrap();
     let refused = f._dir.path().join("refused.db");
     assert!(
-        export_actor_from_store(
+        export_actor(
             &f.dest,
             "",
             Some(&id),
