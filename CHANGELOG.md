@@ -34,11 +34,16 @@ The text under a version's heading is its GitHub release text
 - **SQL connectors: the statement checks follow each server's own rules**
   for comments and white space (MySQL, MariaDB and PostgreSQL). A statement
   with an executable comment (`/*!`) holds no `;` after it but a last one.
-- **Connection URL files must be private.** A `--connection` file is refused
-  at start, as an `--env` file is, when other users can open it, its group
-  can write it, or its group can read it while it is the server's user's
-  own; so is `wasmkeep dev`'s `[dev] connections` file. **Before the update,
-  check them**: `chmod 600`, or `0640` root's with the server's group.
+  On MySQL and MariaDB, a block of statements (`IF`, `CASE`, `LOOP`,
+  `WHILE`, `REPEAT`, `FOR`) is refused, and a statement other than a plain one (`SELECT`,
+  `INSERT`, `CREATE`...) must be one statement whatever the server's
+  `sql_mode` makes of a backslash.
+- **A connection URL file others can open is warned about,** once at start:
+  a `--connection` file, or `wasmkeep dev`'s `[dev] connections` file, that
+  fails the check `--env` files have (other users can open it, its group can
+  write it, or its group can read it while it is the server's user's own).
+  It is still read. **0.18 will refuse it.** The warning gives the fix:
+  `chmod 600`, or `0640` for root's with the server's group.
 - **Guest SQL cannot read `dbstat`** (nor `sqlite_dbpage`), or create a table
   of that name. `wasmkeep actor sql` still can.
 - **`trim(x, set)` takes no memory beside its arguments,** however large the

@@ -96,9 +96,12 @@ const { changed, lastInsertId } = mysql.exec("main",
   `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`, `XA`, `SET`, `USE`, `LOCK`,
   `UNLOCK`, `LOAD`, `HANDLER`, `PREPARE`, `EXECUTE`, `DEALLOCATE`,
   `RESET`, `FLUSH`, `KILL`, `SHUTDOWN`, `RESTART`), an executable comment
-  (`/*!`, `/*M!`) before the first word, an empty statement, and several
-  statements in one string (after an executable comment, any `;` but a
-  last one counts as several). In a `batch`, also the statements MySQL
+  (`/*!`, `/*M!`) before the first word, an empty statement, a block of
+  statements (MariaDB's `IF`, `CASE`, `LOOP`, `WHILE`, `REPEAT`, `FOR`),
+  and several statements in one string (after an executable comment, any `;` but a
+  last one counts as several; and a statement that is not a plain one,
+  such as MariaDB's `DO`, must be one whatever the server's `sql_mode`
+  makes of a backslash). In a `batch`, also the statements MySQL
   commits on its own (`CREATE`, `ALTER`, `DROP`, `RENAME`, `TRUNCATE`,
   `GRANT`, `REVOKE`, `ANALYZE`, `OPTIMIZE`, `REPAIR`, `INSTALL`,
   `UNINSTALL`, `CACHE`, `CHECK`, `STOP`, `CHANGE`, `PURGE`, `IMPORT`,
