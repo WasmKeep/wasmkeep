@@ -112,6 +112,12 @@ pub enum StateKeyError {
     /// The bucket refused or did not answer.
     #[error("bucket: {0}")]
     Bucket(String),
+    /// Of the bucket too, so it says nothing of what is stored there: the
+    /// credentials do not allow the request (a 403, not a 401). S3 answers
+    /// so for an object that is not there too, to whoever may not list the
+    /// bucket.
+    #[error("bucket: permission denied")]
+    Denied,
     /// The bucket ignores the conditions of a write: a key could be
     /// overwritten there.
     #[error("the bucket is not safe for data keys: {0}")]
@@ -203,7 +209,10 @@ fn shown(number: &Option<u64>) -> String {
 }
 
 fn bucket(e: object_store::Error) -> StateKeyError {
-    StateKeyError::Bucket(bucket_description(&e))
+    match e {
+        object_store::Error::PermissionDenied { .. } => StateKeyError::Denied,
+        e => StateKeyError::Bucket(bucket_description(&e)),
+    }
 }
 
 /// A data key, its id and its time, wiped when dropped.
@@ -949,7 +958,7 @@ impl StateKeys {
             match one.await {
                 Ok(true) => done.already.push(number),
                 Ok(false) => done.wrapped.push(number),
-                Err(e @ StateKeyError::Bucket(_)) => return Err(e),
+                Err(e @ (StateKeyError::Bucket(_) | StateKeyError::Denied)) => return Err(e),
                 Err(e) => done.lacking.push((number, e)),
             }
             if numbers.is_empty() {
