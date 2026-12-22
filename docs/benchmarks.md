@@ -1083,7 +1083,7 @@ and
   lose. These are counts over all actors
   and kills, so they are evidence about the cost of batching, not a proof
   of the per-actor bound stated in the
-  [changelog](../CHANGELOG.md). The batched run acknowledged about six
+  [changelog](changelog/0.5.md#050). The batched run acknowledged about six
   times as many plain writes in the same time.
 - **Durable writes cost the same.** The medians and 99th percentiles of the
   two runs are within 2 ms and 80 ms of each other, and the longest

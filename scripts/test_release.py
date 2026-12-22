@@ -189,7 +189,7 @@ class Files(unittest.TestCase):
         self.assertEqual(rb.bump_pinned(text, '0.13.0', '0.13.1'), text.replace('0.13.0', '0.13.1'))
 
     def test_history_is_not_pinned(self):
-        for path in ('CHANGELOG.md', 'docs/adr/0043-rolling-upgrades.md', 'docs/deploy/upgrading-to-0.13.md',
+        for path in ('CHANGELOG.md', 'docs/changelog/0.12.md', 'docs/adr/0043-rolling-upgrades.md', 'docs/deploy/upgrading-to-0.13.md',
                      'bench/README.md'):
             self.assertTrue(rb.PINNED_SKIP.match(path), path)
         for path in ('README.md', 'docs/languages.md', 'sdks/go/README.md'):
@@ -205,6 +205,124 @@ class Files(unittest.TestCase):
     def test_the_real_manifest_list(self):
         listed = rb.manifests()
         self.assertIn(('sdks/typescript/package.json', 'json', ('version',)), listed)
+
+
+class Archive(unittest.TestCase):
+    """The first release of a minor version moves the older ones' sections
+    out of CHANGELOG.md (archive_older)."""
+    TOP = '# Changelog\n\nNewest first.\n\n'
+    NEXT = '## 0.14.0 (unreleased)\n\nNew, see [0.13](#0131-2026-12-09).\n\n'
+    OLD = ('## 0.13.1 (2026-12-09)\n\nFixed ([files](docs/files.md#limits), [install](README.md), [here](#0130-2026-12-08),\n'
+           '[site](https://example.invalid/docs/x.md), [0.12](docs/changelog/0.12.md)).\n\n'
+           '## 0.13.0 (2026-12-08)\n\n### Added\n\n- `x`\n')
+    LIST = '\n## Older versions\n\n- [0.12](docs/changelog/0.12.md)\n- [0.11](docs/changelog/0.11.md)\n'
+    FILES = {
+        'CHANGELOG.md': TOP + NEXT + OLD + LIST,
+        'docs/SUMMARY.md': '# Older\n\n- [0.12](changelog/0.12.md)\n- [0.11](changelog/0.11.md)\n\n# Design\n',
+        'ROADMAP.md': '[a](CHANGELOG.md#0131-2026-12-09) [b](CHANGELOG.md#0140-unreleased) [c](CHANGELOG.md)\n',
+        'docs/adr/0001-x.md': '[a](../../CHANGELOG.md#0130-2026-12-08)\n',
+        'docs/deploy/upgrading-to-0.13.md': 'In the [changelog](../../CHANGELOG.md).\n',
+        'docs/deploy/upgrading-to-0.14.md': 'In the [changelog](../../CHANGELOG.md).\n',
+        'docs/changelog/0.12.md': '# 0.12\n\n## 0.12.0\n\nOld, `v0.13.0`.\n',
+    }
+
+    def archive(self, files, new='0.14.0', history=None):
+        edits = {'CHANGELOG.md': rb.bump_changelog(files['CHANGELOG.md'], new, '2026-12-20')}
+        rb.archive_older(files.__getitem__, sorted(files), edits, new, history or files['CHANGELOG.md'])
+        return edits
+
+    def test_a_new_minor(self):
+        edits = self.archive(self.FILES)
+        self.assertEqual(sorted(edits), ['CHANGELOG.md', 'ROADMAP.md', 'docs/SUMMARY.md', 'docs/adr/0001-x.md',
+                                         'docs/changelog/0.13.md', 'docs/deploy/upgrading-to-0.13.md'])
+        self.assertEqual(edits['CHANGELOG.md'], self.TOP
+                         + '## 0.14.0 (2026-12-20)\n\nNew, see [0.13](docs/changelog/0.13.md#0131-2026-12-09).\n'
+                         + self.LIST.replace('- [0.12]', '- [0.13](docs/changelog/0.13.md)\n- [0.12]'))
+        intro, text = edits['docs/changelog/0.13.md'].split('\n\n## ', 1)
+        self.assertTrue(intro.startswith('# Changelog of 0.13\n'), intro)
+        self.assertEqual('## ' + text, self.OLD.replace('(docs/files.md#limits)', '(../files.md#limits)')
+                         .replace('(README.md)', '(../../README.md)').replace('(docs/changelog/0.12.md)', '(0.12.md)'))
+        self.assertEqual(edits['docs/SUMMARY.md'],
+                         self.FILES['docs/SUMMARY.md'].replace('- [0.12]', '- [0.13](changelog/0.13.md)\n- [0.12]'))
+        self.assertEqual(edits['ROADMAP.md'], '[a](docs/changelog/0.13.md#0131-2026-12-09) '
+                                              '[b](CHANGELOG.md#0140-unreleased) [c](CHANGELOG.md)\n')
+        self.assertEqual(edits['docs/adr/0001-x.md'], '[a](../changelog/0.13.md#0130-2026-12-08)\n')
+        self.assertEqual(edits['docs/deploy/upgrading-to-0.13.md'], 'In the [changelog](../changelog/0.13.md).\n')
+
+    def test_a_patch_moves_nothing_under_an_unreleased_minor(self):
+        text = self.FILES['CHANGELOG.md'].replace('## 0.13.1 (2026-12-09)', '## 0.13.1 (unreleased)')
+        files = dict(self.FILES, **{'CHANGELOG.md': text})
+        edits = self.archive(files, '0.13.1')
+        self.assertEqual(edits, {'CHANGELOG.md': text.replace('0.13.1 (unreleased)', '0.13.1 (2026-12-20)')})
+
+    def test_a_section_above_the_new_minor_stays(self):
+        above = '## 0.15.0 (unreleased)\n\nLater.\n\n'
+        text = self.TOP + above + self.NEXT + self.OLD + self.LIST
+        out = self.archive(dict(self.FILES, **{'CHANGELOG.md': text}))['CHANGELOG.md']
+        self.assertTrue(out.startswith(self.TOP + above + '## 0.14.0 (2026-12-20)\n'), out)
+        self.assertNotIn('## 0.13', out)
+
+    def test_an_unreleased_patch_stops_the_minor(self):
+        for heading in ('## 0.13.1 (unreleased)', '## 0.13.1'):
+            text = self.FILES['CHANGELOG.md'].replace('## 0.13.1 (2026-12-09)', heading)
+            with self.assertRaisesRegex(rb.BumpError, '0.13.1 is unreleased'):
+                self.archive(dict(self.FILES, **{'CHANGELOG.md': text}))
+
+    def test_a_section_joins_the_file_of_its_minor(self):
+        text = self.TOP + self.NEXT + '## 0.12.1 (2026-12-10)\n\nBackport.\n' + self.LIST
+        edits = self.archive(dict(self.FILES, **{'CHANGELOG.md': text}))
+        self.assertEqual(edits['docs/changelog/0.12.md'],
+                         '# 0.12\n\n## 0.12.1 (2026-12-10)\n\nBackport.\n\n## 0.12.0\n\nOld, `v0.13.0`.\n')
+        self.assertEqual(edits['docs/SUMMARY.md'], self.FILES['docs/SUMMARY.md'])
+        with self.assertRaisesRegex(rb.BumpError, 'keep one of the two'):
+            self.archive(dict(self.FILES, **{'CHANGELOG.md': text.replace('0.12.1', '0.12.0')}))
+
+    def test_text_that_would_be_lost_stops_it(self):
+        text = self.FILES['CHANGELOG.md'].replace('## 0.13.0', '## Notes\n\nText.\n\n## 0.13.0')
+        with self.assertRaisesRegex(rb.BumpError, 'Notes'):
+            self.archive(dict(self.FILES, **{'CHANGELOG.md': text}))
+
+    def test_no_list(self):
+        text = self.FILES['CHANGELOG.md'].replace(self.LIST, '')
+        with self.assertRaisesRegex(rb.BumpError, 'no list of older versions'):
+            self.archive(dict(self.FILES, **{'CHANGELOG.md': text}))
+
+
+class ReleaseNotes(unittest.TestCase):
+    """scripts/release-notes.sh, before and after a section moved."""
+
+    def notes(self, files, version):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path, text in dict(files, **{'scripts/release-notes.sh': (HERE / 'release-notes.sh').read_text()}).items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            return subprocess.run(['sh', str(root / 'scripts/release-notes.sh'), version], check=True,
+                                  capture_output=True, text=True).stdout
+
+    def test_the_text_is_the_same_once_moved(self):
+        before = Archive.FILES
+        after = dict(before, **Archive().archive(before))
+        for version in ('0.13.1', '0.13.0'):
+            with self.subTest(version=version):
+                text = self.notes(before, version)
+                self.assertTrue(text)
+                self.assertEqual(self.notes(after, version), text)
+        self.assertIn('](https://github.com/WasmKeep/wasmkeep/blob/v0.13.1/docs/files.md#limits)', self.notes(after, '0.13.1'))
+        self.assertEqual(self.notes(after, '0.12.0'), 'Old, `v0.13.0`.\n')
+        self.assertNotIn('Older', self.notes(after, '0.14.0'))
+        self.assertEqual(self.notes(after, '0.13.2') + self.notes(after, '0.1.0'), '')
+
+    def test_every_version_of_this_repository(self):
+        root = HERE.parent
+        for path in [root / 'CHANGELOG.md', *sorted((root / 'docs/changelog').glob('*.md'))]:
+            for version, _, _ in rb.sections(path.read_text())[1]:
+                name = '.'.join(map(str, version))
+                with self.subTest(version=name):
+                    text = subprocess.run(['sh', str(HERE / 'release-notes.sh'), name], check=True,
+                                          capture_output=True, text=True).stdout
+                    self.assertTrue(text)
+                    self.assertNotIn('](../', text)
 
 
 class Assets(unittest.TestCase):
@@ -531,6 +649,40 @@ class ReleaseOnly(ReleaseCommits):
     def test_more_changelog_text_and_no_lockfile(self):
         changelog = lambda: self.write({'CHANGELOG.md': '## 0.13.1 (2026-12-09)\n\nFixed, and more.\n'})  # noqa: E731
         self.assertEqual(self.reasons(self.release(changelog, lock=False)), [])
+
+    def minor(self, then=None):
+        """The release commit of 0.14.0, which moves the sections of 0.13."""
+        self.git('switch', '-q', '--detach', self.git('rev-list', '--max-parents=0', 'HEAD'))
+        self.write({'CHANGELOG.md': '## 0.14.0 (unreleased)\n\nNew.\n\n## 0.13.0 (2026-12-08)\n\nOld.\n\n'
+                                    '## Older versions\n\n- [0.12](docs/changelog/0.12.md)\n',
+                    'docs/SUMMARY.md': '- [0.12](changelog/0.12.md)\n',
+                    'docs/changelog/0.12.md': '# 0.12\n\n## 0.12.0\n\nOlder.\n',
+                    'ROADMAP.md': '[0.13](CHANGELOG.md#0130-2026-12-08)\n',
+                    'scripts/next-release-suites.sh': '  default_next=0.14.0\n'})
+        self.parent = self.commit('before 0.14.0')
+        rb.bump(self.root, '0.13.0', '0.14.0', '2026-12-20')
+        if then:
+            then()
+        return self.commit('release: 0.14.0')
+
+    def test_a_new_minor_adds_the_older_ones_changelog(self):
+        commit = self.minor()
+        self.assertEqual(self.reasons(commit, '0.14.0'), [])
+        changed = self.git('diff', '--name-status', self.parent, commit).split('\n')
+        self.assertIn('A\tdocs/changelog/0.13.md', changed)
+        self.assertIn('M\tROADMAP.md', changed)
+        self.assertIn('M\tdocs/SUMMARY.md', changed)
+
+    def test_a_new_minor_with_another_text_or_file(self):
+        archive = 'docs/changelog/0.13.md'
+        for path, text, reason in (
+                (archive, '# 0.13\n\nLess.\n', f'{archive}: not what the bump from 0.13.0 writes'),
+                ('docs/changelog/0.12.md', 'x\n', 'docs/changelog/0.12.md: not a file the version bump changes'),
+                ('docs/changelog/0.11.md', 'x\n', 'docs/changelog/0.11.md: A, not a modified file')):
+            with self.subTest(path=path):
+                self.assertEqual(self.reasons(self.minor(lambda: self.write({path: text})), '0.14.0'), [reason])
+        self.assertEqual(self.reasons(self.minor(lambda: (self.root / archive).chmod(0o755)), '0.14.0'),
+                         [f'{archive}: A, not a modified file'])
 
     def test_code(self):
         self.assertEqual(self.reasons(self.release(lambda: self.write({'crates/x/src/lib.rs': 'pub fn g() {}\n'}))),

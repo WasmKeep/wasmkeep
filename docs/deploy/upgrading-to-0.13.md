@@ -3,7 +3,7 @@
 0.13.0 is the fifth minor release a cluster can move to one node at a
 time. The supported pair is **0.12.x to 0.13.0**: start with every served
 app finalized at 0.12. The issues known at release are in the
-[changelog](../../CHANGELOG.md). For an earlier version, follow each minor
+[changelog](../changelog/0.13.md#0130-2026-12-08). For an earlier version, follow each minor
 version's upgrading page first ([0.12](upgrading-to-0.12.md)).
 
 What 0.13.0 changes for an operator, in one list:
@@ -61,7 +61,7 @@ one whose generation floor does not say `markers none`, cannot start.
 
 If a `peer-held` app was deleted and created again (`deploy --recreate`)
 while a node ran 0.12.0, read the note on witness stores in the
-[changelog](../../CHANGELOG.md) before the roll: an actor whose takeover
+[changelog](../changelog/0.13.md#0130-2026-12-08) before the roll: an actor whose takeover
 waits for that node may need `wasmkeep actor accept-loss`.
 
 ## One node at a time

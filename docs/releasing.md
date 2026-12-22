@@ -37,9 +37,11 @@ on any other branch, a pull request's included, does not count.
 A release commit that is the version bump and nothing else does not wait
 for a second full suite. `scripts/release_bump.py release-only` decides,
 by path and by content: the commit has one parent, and its diff from it
-holds only modified text files, each exactly as the bump from the parent's
+holds only text files, each exactly as the bump from the parent's
 version writes it (the manifests, the SDK versions, the release-pinned
-links in the docs), `Cargo.lock` files in which only WasmKeep's own
+links in the docs, and at a new minor version the previous one's
+`docs/changelog/X.Y.md` with the links to it: the one kind of file it may
+add), `Cargo.lock` files in which only WasmKeep's own
 package versions moved, and `CHANGELOG.md`; every copy of the version
 says the release's. The bump must be one the parent's CI already ran its
 code as: the next patch (formats are gated on the minor version), or the
@@ -86,7 +88,8 @@ printing the error. Run again, each command looks at what is already done
 and goes on from there.
 
 1. **Write the release's section** in `CHANGELOG.md`, headed
-   `## X.Y.Z (unreleased)`: it becomes the release text. `publish = true`
+   `## X.Y.Z (unreleased)`: it becomes the release text
+   ([what to write](#what-to-write-in-the-changelog)). `publish = true`
    stays set in `crates/wasmkeep-sdk/Cargo.toml`.
 2. **Prepare.** `scripts/release.sh prepare X.Y.Z` cuts a branch from
    `origin/main` and bumps the version in `Cargo.toml`, in every
@@ -94,7 +97,11 @@ and goes on from there.
    in the SDK manifests `scripts/check-versions.py` checks and the other
    copies of the TypeScript and Python SDK versions, in the docs' links and
    commands pinned to the release (links to files at the tag, `go get`,
-   the download and image names), and dates the `CHANGELOG.md` section. It
+   the download and image names), and dates the `CHANGELOG.md` section.
+   For a new minor version (`X.Y.0`) it also moves the previous minor's
+   sections to `docs/changelog/`, adds that file to the lists at the end of
+   `CHANGELOG.md` and in `docs/SUMMARY.md`, and points the links to those
+   sections at it; it refuses while one of them is still unreleased. It
    fails if a lockfile changed anywhere but in WasmKeep's own package
    versions (a dependency that drifted is fixed on `main` first), runs
    `scripts/check-versions.py`, commits `release: X.Y.Z` and opens the pull
@@ -199,7 +206,26 @@ of the same branch.
 - `docs.yml` publishes the patch's docs as the site, since the site shows
   the latest release.
 - Afterwards, forward-port the release's `CHANGELOG.md` section and the
-  pin it adds to `scripts/mixed-version.sh` to `main`.
+  pin it adds to `scripts/mixed-version.sh` to `main`. Once `main` has
+  released the next minor version, the section goes at the top of
+  `docs/changelog/X.Y.md` instead, its links relative to that folder.
+
+## What to write in the changelog
+
+`CHANGELOG.md` holds the current minor version, and the next one while it
+is being written; each older minor has its file in `docs/changelog/`.
+People read it to decide whether to upgrade, on GitHub and on a phone:
+
+- **A release opens with three to five lines in plain words**: what is
+  new, what could break, what to do.
+- **Then one to three lines per change**, with a link to its pull request,
+  which holds the detail: the cause, the measurements, the tests.
+- **A security or data-loss fix may be longer.** Its readers must be able
+  to tell whether they are affected: which versions, which configuration,
+  what was exposed or lost, and what to do after the upgrade.
+
+`scripts/check.sh` prints a warning when an unreleased section passes
+8,000 bytes. It never fails for it. Released entries stay as they are.
 
 ## The mixed-version check
 

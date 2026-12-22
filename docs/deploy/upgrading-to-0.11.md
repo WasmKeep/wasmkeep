@@ -284,7 +284,7 @@ target is unchanged.
 ## Apps
 
 **No app needs a rebuild for 0.11.0.** The node's changes are in the
-node and the CLI; the [changelog](../../CHANGELOG.md) lists no SDK change
+node and the CLI; the [changelog](../changelog/0.11.md#0110-2026-12-01) lists no SDK change
 that an existing app waits on, unlike 0.10's room fix. Room apps built
 with the 0.10.x SDK keep working as they are.
 
@@ -299,7 +299,7 @@ that does not use it is not affected.
 
 ## What else is new
 
-The [changelog](../../CHANGELOG.md) lists it:
+The [changelog](../changelog/0.11.md#0110-2026-12-01) lists it:
 
 - `wasmkeep actor move` accepts a same-second rewrite to the same target
   once a later listing shows the key again, and verifies its own key is
