@@ -140,6 +140,7 @@ impl Opening {
         let (store, prefix) = crate::open_bucket_unchecked(&source.bucket)?;
         let root = wasmkeep_cluster::state_root::StateRoot::new(&prefix, tenant, app);
         let opener = wasmkeep_cli::history_opener(&store, &root, keys).await?;
+        wasmkeep_cli::print_warning(&opener).await;
         Ok(Self {
             store,
             root,
@@ -470,6 +471,7 @@ pub(crate) fn history(args: &HistoryArgs) -> anyhow::Result<()> {
             });
         if args.deep {
             let opener = wasmkeep_cli::history_opener(&store, &root, keys).await?;
+            wasmkeep_cli::print_warning(&opener).await;
             let mut stamps = Vec::new();
             for id in &chain {
                 let name = listing

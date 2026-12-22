@@ -48,9 +48,24 @@ it, and answer in the same way:
 - **A plain object** is read until the app's conversion is finished, and is
   corrupt history after it.
 
-The credentials need LIST/GET on `formats/TENANT/APP/state-keys/` for every
-app, encrypted or not: that is how a command learns which it is, and one that
-is denied it stops there.
+If `--secrets-key` is given and nothing says that the app is encrypted, the
+command reads it as an app that is not, and says so on stderr.
+
+**The credentials** need both GET and LIST on `formats/TENANT/APP/state-keys/`,
+which says whether the app is encrypted. S3 answers 403, not 404, for an
+object that is not there when the credentials may not list the bucket, so with
+GET alone every app that is not encrypted looks like one that may not be
+read. Without the permission:
+
+- an app that is not encrypted is read as before, with a warning on stderr that
+  this was not checked. A plain object is then accepted even in an app whose
+  conversion is finished;
+- a sealed object refuses the app, naming both causes: no key, and no
+  permission;
+- with `--secrets-key` it is an error, before any file is written.
+
+Only a refusal for want of permission (403) is taken so: any other failure to
+read there is an error.
 
 What these commands write is **in the clear**, whatever the bucket holds: the
 export (`0600`), the scratch copies (in directories that are `0700`), and

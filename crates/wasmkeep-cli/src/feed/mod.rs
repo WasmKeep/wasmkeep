@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeMap, fs::OpenOptions, path::PathBuf, sync::Arc};
 use wasmkeep_cluster::replication::{Listing, SegmentId, plan_restore, segment_key, snapshot_key};
 use wasmkeep_server::history;
+use wasmkeep_server::state_keys::{Current, Use};
 use wasmkeep_storage::{Rows, SqlValue, decode_segment, encode_segment};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -162,7 +163,9 @@ async fn poll_inner(
     ensure!(args.dsn_env.is_none(), "--dsn-env requires --to postgres");
     let state_path = args.state.as_ref().context("Parquet requires --state")?;
     let out_path = args.out.as_ref().context("Parquet requires --out")?;
-    if opener.look().await? {
+    // Whoever gives a key says that the data is not for everybody, whatever
+    // the bucket says at this moment.
+    if !args.secrets_keys.is_empty() {
         private_files(&[out_path, state_path]);
     }
     durable_directory(state_path)?;
@@ -265,6 +268,13 @@ async fn poll_inner(
     }
     // Copies of actor data land here: this account's alone (0700).
     wasmkeep_storage::prepare_data_root(&scratch)?;
+    let stood = went_back(note(&db, STANDS)?, opener.stands().await)?;
+    set_note(&db, STANDS, stood.as_deref())?;
+    let warning = opener.warning().await;
+    if note(&db, WARNED)? != warning {
+        crate::print_warning(&opener).await;
+        set_note(&db, WARNED, warning.as_deref())?;
+    }
     let (tenant, app) = &args.app;
     let base = format!(
         "{}apps/{tenant}/{app}",
@@ -532,6 +542,72 @@ fn commit_batch_inner(
     Ok(())
 }
 
+/// The note that holds the furthest `state-keys/current` the feed has seen.
+const STANDS: &str = "stands";
+/// The note that holds the warning printed last, so that it is printed once,
+/// and again only after a poll that had none or another.
+const WARNED: &str = "warned";
+
+/// What the feed noted under `key` in its own state, if anything.
+fn note(db: &Connection, key: &str) -> anyhow::Result<Option<String>> {
+    let there = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes')";
+    if !db.query_row(there, [], |r| r.get::<_, bool>(0))? {
+        return Ok(None);
+    }
+    let noted = "SELECT value FROM notes WHERE key=?1";
+    Ok(db.query_row(noted, [key], |r| r.get(0)).optional()?)
+}
+
+/// Notes `value` under `key`, or forgets what was. A feed with nothing to note
+/// gets no table for it.
+fn set_note(db: &Connection, key: &str, value: Option<&str>) -> anyhow::Result<()> {
+    if note(db, key)?.as_deref() == value {
+        return Ok(());
+    }
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )?;
+    match value {
+        Some(value) => db.execute("INSERT OR REPLACE INTO notes VALUES(?1,?2)", [key, value])?,
+        None => db.execute("DELETE FROM notes WHERE key=?1", [key])?,
+    };
+    Ok(())
+}
+
+/// What to note of how the app stands `now`, in place of what was noted
+/// `before`: refused if it is behind (ADR 0051, section 8, rule 2). The bucket
+/// does not tell that an older line was put back, or that all of it was
+/// deleted; the feed's own state does.
+fn went_back(before: Option<String>, now: Option<Current>) -> anyhow::Result<Option<String>> {
+    let written = |of: Current| {
+        serde_json::json!([of.number, of.oldest, of.used == Use::SealedOnly]).to_string()
+    };
+    let Some(noted) = before else {
+        return Ok(now.map(written));
+    };
+    let (number, oldest, only): (u64, u64, bool) =
+        serde_json::from_str(&noted).context("the feed's note of how the app stands")?;
+    let seen = Current {
+        number,
+        oldest,
+        used: if only { Use::SealedOnly } else { Use::Sealed },
+    };
+    match now {
+        Some(now) if !now.is_behind(&seen) => Ok(Some(written(now))),
+        _ => anyhow::bail!(
+            "the app's state-keys/current went back: at an earlier poll of this feed the app was \
+             encrypted{}, with data key {number} and none accepted below {oldest}. An older one \
+             was put back, or it was deleted, so nothing is read. If it was written again on \
+             purpose, start a new feed (new --out and --state, or a new schema)",
+            if only {
+                ", and took no plain object"
+            } else {
+                ""
+            }
+        ),
+    }
+}
+
 /// Whether an actor's error is one of the whole app: every other actor would
 /// meet it, so the poll stops there and does not publish what it holds.
 fn of_the_app(e: &anyhow::Error) -> bool {
@@ -541,8 +617,8 @@ fn of_the_app(e: &anyhow::Error) -> bool {
     )
 }
 
-/// The files of an app that is encrypted in the bucket are this account's
-/// alone: what this process creates from now on is 0600, or 0700. What is
+/// The files of a feed that is given a secrets key are this account's alone:
+/// what this process creates from now on is 0600, or 0700. What is
 /// there already keeps its mode; a directory open to others is named.
 #[cfg(unix)]
 fn private_files(existing: &[&PathBuf]) {
@@ -553,8 +629,8 @@ fn private_files(existing: &[&PathBuf]) {
             && meta.permissions().mode() & 0o077 != 0
         {
             eprintln!(
-                "warning: {} is open to other accounts, and holds in the clear what the bucket \
-                 holds encrypted; consider chmod 700",
+                "warning: {} is open to other accounts, and holds the actors' data in the clear; \
+                 consider chmod 700",
                 dir.display()
             );
         }

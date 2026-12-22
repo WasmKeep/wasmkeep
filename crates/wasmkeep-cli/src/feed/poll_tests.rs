@@ -1342,6 +1342,8 @@ async fn escaped_actor_names_keep_their_names() {
 struct CountingGets {
     inner: Arc<dyn ObjectStore>,
     gets: std::sync::Mutex<Vec<String>>,
+    /// Refuses, with a 403, the GETs of keys that contain this.
+    denied: Option<&'static str>,
 }
 impl std::fmt::Display for CountingGets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1371,6 +1373,12 @@ impl ObjectStore for CountingGets {
         o: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         self.gets.lock().unwrap().push(p.to_string());
+        if self.denied.is_some_and(|part| p.as_ref().contains(part)) {
+            return Err(object_store::Error::PermissionDenied {
+                path: p.to_string(),
+                source: "403".into(),
+            });
+        }
         self.inner.get_opts(p, o).await
     }
     fn delete_stream(
@@ -1472,6 +1480,7 @@ async fn a_poll_after_an_idle_pass_reads_nothing_but_the_markers() {
     let counting = Arc::new(CountingGets {
         inner: Arc::clone(&inner),
         gets: std::sync::Mutex::default(),
+        denied: None,
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&counting) as Arc<dyn ObjectStore>;
     let out = tempfile::tempdir().unwrap();

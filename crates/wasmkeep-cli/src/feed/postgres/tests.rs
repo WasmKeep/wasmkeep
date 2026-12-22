@@ -706,6 +706,7 @@ async fn a_sealed_app_is_written_with_its_key_alone() {
     poll_tests::sealed::seal_app(&source, &root, &key, Use::Sealed).await;
     let poll = async |source: &Arc<dyn ObjectStore>| {
         let opener = history::Opener::new(source, &root, vec![key.clone()]);
+        opener.look().await?;
         let args = args();
         let last = &mut |_: &str| Ok(());
         poll_dsn(&args, source, "", &opener, last, 10, 1 << 30, &db.dsn).await
@@ -723,7 +724,25 @@ async fn a_sealed_app_is_written_with_its_key_alone() {
     assert!(e.to_string().contains("is sealed"), "{e:#}");
     assert_eq!(seq(&db).await, 0);
 
+    let noted = async |key: &str| {
+        let of = "SELECT value FROM _wk_notes WHERE key=$1";
+        let row = db.client.query_opt(of, &[&key]).await.unwrap();
+        row.map(|row| row.get::<_, String>(0))
+    };
+    // Said, and remembered: a key was given, and nothing says "sealed".
+    assert!(
+        noted(WARNED)
+            .await
+            .unwrap()
+            .contains("a secrets key was given")
+    );
+    assert_eq!(noted(STANDS).await, None);
     assert_eq!(poll(&source).await.unwrap(), 0);
+    assert_eq!(noted(WARNED).await, None);
+    assert_eq!(noted(STANDS).await.unwrap(), "[0,0,false]");
+    // Gone since: this schema saw it.
+    let e = poll(&lost).await.unwrap_err();
+    assert!(e.to_string().contains("went back"), "{e:#}");
     let rows = db.client.query("SELECT v FROM c_items ORDER BY v", &[]);
     let rows: Vec<String> = rows.await.unwrap().iter().map(|r| r.get(0)).collect();
     assert_eq!(rows, ["a", "b"]);

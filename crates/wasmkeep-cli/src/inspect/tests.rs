@@ -87,6 +87,7 @@ async fn http_authentication_covers_page_api_and_assets() {
                 token: Token::new().unwrap(),
                 address,
                 work: Arc::new(tokio::sync::Semaphore::new(1)),
+                warned: Default::default(),
             });
             let server = tokio::task::spawn_local(async move {
                 loop {
@@ -198,6 +199,7 @@ async fn bucket_listing_pages_are_scoped_to_app_and_class() {
         bootstrap: std::sync::Mutex::new(Some(Token::new().unwrap())),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        warned: Default::default(),
     };
     let call = async |input| {
         api(
@@ -264,6 +266,7 @@ async fn sql_and_history_use_verified_bucket_replay() {
         bootstrap: std::sync::Mutex::new(Some(Token::new().unwrap())),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        warned: Default::default(),
     };
     let call = async |input| {
         api(
@@ -331,6 +334,7 @@ async fn bootstrap_cannot_be_reused() {
                 token: Token::new().unwrap(),
                 address,
                 work: Arc::new(tokio::sync::Semaphore::new(1)),
+                warned: Default::default(),
             });
             let server = tokio::task::spawn_local(async move {
                 loop {
@@ -414,6 +418,7 @@ async fn excess_listing_is_reported() {
         bootstrap: std::sync::Mutex::new(None),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        warned: Default::default(),
     };
     for op in ["classes", "actors", "history"] {
         let error = api(
@@ -472,6 +477,7 @@ async fn hostile_checksum_valid_snapshot_fails_inspect_and_export() {
         bootstrap: std::sync::Mutex::new(None),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        warned: Default::default(),
     };
     let started = std::time::Instant::now();
     let error = tokio::time::timeout(
@@ -616,6 +622,7 @@ async fn a_sealed_app_is_queried_with_its_key_alone() {
         bootstrap: std::sync::Mutex::new(None),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        warned: Default::default(),
     };
     let ask = async |state: &State, op: &str| {
         let asked = json!({"op":op, "class":"room", "actor":"a", "sql":"SELECT v FROM items"});

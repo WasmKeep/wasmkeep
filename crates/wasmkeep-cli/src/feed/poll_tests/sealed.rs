@@ -103,11 +103,15 @@ async fn the_files_of_a_sealed_app_are_private() {
         "as before"
     );
 
-    seal_app(&store, &app(), &key, Use::Sealed).await;
+    // A key given is enough, before the app is sealed and after.
+    let private = BTreeSet::from([(false, 0o600), (true, 0o700)]);
     let (out, state) = (dir.path().join("out2"), dir.path().join("state2"));
     let args = with_keys(args(&out, &state), &[&file]);
     assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
-    let private = BTreeSet::from([(false, 0o600), (true, 0o700)]);
+    assert_eq!(of(&[&out, &state]), private);
+    seal_app(&store, &app(), &key, Use::Sealed).await;
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
     assert_eq!(of(&[&out, &state]), private);
     // Another process, which does not ask the bucket.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
@@ -160,4 +164,88 @@ async fn a_sealed_object_without_the_apps_keys_stops_the_poll() {
         assert!(e.contains("formats/t/a/state-keys/"), "{e}");
         assert!(!out.join("tables").exists() && !out.join("_wk_states").exists());
     }
+}
+
+/// Credentials for the app's history alone, as before: the poll writes, warns
+/// at the first one, and again only after one that could check.
+#[tokio::test]
+async fn a_poll_that_may_not_read_how_the_app_stands_warns_once() {
+    let inner = fixture().await;
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingGets {
+        inner: Arc::clone(&inner),
+        gets: Default::default(),
+        denied: Some("/state-keys/"),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (key, file) = secrets_key(dir.path(), "key");
+    let (out, state) = (dir.path().join("out"), dir.path().join("state"));
+    let given = with_keys(args(&out, &state), &[&file]);
+    let e = poll(&given, &store, "").await.unwrap_err().to_string();
+    assert!(e.contains("may not read formats/t/a/state-keys/"), "{e}");
+    assert!(!out.exists() && !state.exists());
+
+    let warned = || {
+        let db = Connection::open(state.join("state.db")).unwrap();
+        note(&db, WARNED).unwrap()
+    };
+    let args = args(&out, &state);
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    projection(&out);
+    let first = warned().unwrap();
+    assert!(first.contains("was not checked"), "{first}");
+    assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
+    assert_eq!(warned(), Some(first));
+    assert_eq!(poll(&args, &inner, "").await.unwrap(), 0);
+    assert_eq!(warned(), None);
+
+    // A sealed object: the app is refused, and nothing new is written.
+    seal_app(&inner, &app(), &key, Use::Sealed).await;
+    let before = files(&out);
+    let e = poll(&args, &store, "").await.unwrap_err().to_string();
+    assert!(e.contains("is sealed") && e.contains("may not read"), "{e}");
+    assert_eq!(files(&out), before);
+}
+
+/// The feed's own state knows how the app stood: an older line, or none, is
+/// refused before anything is read, with a key and without.
+#[tokio::test]
+async fn a_feed_refuses_an_app_that_went_back() {
+    let store = fixture().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (key, file) = secrets_key(dir.path(), "key");
+    let keys = seal_app(&store, &app(), &key, Use::Sealed).await;
+    let line = Key::from("formats/t/a/state-keys/current");
+    let old = body(&store, &line).await;
+    let own = std::slice::from_ref(&key);
+    let from = keys.current().await.unwrap().unwrap();
+    let only = Current {
+        used: Use::SealedOnly,
+        ..from
+    };
+    keys.advance(own, from, only).await.unwrap();
+    let last = body(&store, &line).await;
+
+    let (out, state) = (dir.path().join("out"), dir.path().join("state"));
+    let given = with_keys(args(&out, &state), &[&file]);
+    assert_eq!(poll(&given, &store, "").await.unwrap(), 0);
+    let before = files(&out);
+    store.put(&line, old.into()).await.unwrap();
+    let e = poll(&given, &store, "").await.unwrap_err().to_string();
+    assert!(
+        e.contains("went back") && e.contains("no plain object"),
+        "{e}"
+    );
+    // All of it deleted, and the history in the clear.
+    let bare = fixture().await;
+    for args in [args(&out, &state), with_keys(args(&out, &state), &[&file])] {
+        let e = poll(&args, &bare, "").await.unwrap_err().to_string();
+        assert!(e.contains("went back"), "{e}");
+    }
+    assert_eq!(files(&out), before);
+    // Forward is no matter, and a new feed knows nothing.
+    store.put(&line, last.into()).await.unwrap();
+    keys.rotate(own, 0).await.unwrap();
+    assert_eq!(poll(&given, &store, "").await.unwrap(), 0);
+    let (out, state) = (dir.path().join("out2"), dir.path().join("state2"));
+    assert_eq!(poll(&args(&out, &state), &bare, "").await.unwrap(), 0);
 }

@@ -22,23 +22,39 @@ fn first() -> String {
     snapshot_key(id(1, 1))
 }
 
+/// The kinds of request that are refused, and the error they get.
+type Refusal = (&'static [&'static str], fn() -> object_store::Error);
+
 /// The bucket, and every request made of it: `GET key` or `LIST prefix`. A
 /// reader makes no other.
 #[derive(Debug)]
 struct Log {
     inner: Arc<dyn ObjectStore>,
+    /// For keys under `state-keys/`.
+    refuses: Mutex<Option<Refusal>>,
     asked: Mutex<Vec<String>>,
 }
 impl Log {
     fn of(inner: &Arc<dyn ObjectStore>) -> (Arc<dyn ObjectStore>, Arc<Self>) {
+        Self::refusing(inner, None)
+    }
+    fn refusing(
+        inner: &Arc<dyn ObjectStore>,
+        refuses: Option<Refusal>,
+    ) -> (Arc<dyn ObjectStore>, Arc<Self>) {
         let log = Arc::new(Self {
             inner: Arc::clone(inner),
+            refuses: Mutex::new(refuses),
             asked: Mutex::default(),
         });
         (log.clone(), log)
     }
     fn note(&self, what: &str, key: &str) {
         self.asked.lock().unwrap().push(format!("{what} {key}"));
+    }
+    fn refused(&self, what: &str, key: &str) -> Option<object_store::Error> {
+        let (kinds, error) = (*self.refuses.lock().unwrap())?;
+        (kinds.contains(&what) && key.contains("/state-keys")).then(error)
     }
     fn taken(&self) -> Vec<String> {
         let mut asked = std::mem::take(&mut *self.asked.lock().unwrap());
@@ -74,6 +90,9 @@ impl ObjectStore for Log {
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         self.note("GET", path.as_ref());
+        if let Some(e) = self.refused("GET", path.as_ref()) {
+            return Err(e);
+        }
         self.inner.get_opts(path, options).await
     }
     fn delete_stream(
@@ -86,7 +105,11 @@ impl ObjectStore for Log {
         &self,
         prefix: Option<&StorePath>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.note("LIST", prefix.map_or("", |p| p.as_ref()));
+        let at = prefix.map_or("", |p| p.as_ref());
+        self.note("LIST", at);
+        if let Some(e) = self.refused("LIST", at) {
+            return futures_util::stream::iter([Err(e)]).boxed();
+        }
         self.inner.list(prefix)
     }
     async fn list_with_delimiter(
@@ -392,15 +415,17 @@ async fn an_app_that_is_not_sealed_costs_one_small_read() {
     assert_eq!((n, log.taken()), (3, checked));
 
     // Its first key being drawn, then there and not used: read as before,
-    // without a key and with another too.
+    // without a key too.
     app.put_line("none\n").await;
     assert_eq!(app.head(&[]).await.unwrap(), 3);
     app.keys.first(&app.own()).await.unwrap();
     let (n, _) = app.read_from(&store, &[], Point::Head).await.unwrap();
     assert_eq!((n, log.taken()), (3, asked));
-    let other = SecretsKey::generate().unwrap();
-    assert_eq!(app.head(&[other]).await.unwrap(), 3);
     assert_eq!(app.head(&app.own()).await.unwrap(), 3);
+    // Another key cannot check the line, and does not take its word.
+    let other = SecretsKey::generate().unwrap();
+    let read = app.head(&[other]).await;
+    assert!(matches!(read, Err(Error::NeedsKey { .. })), "{read:?}");
 }
 
 /// A sealed app: its line, its data key and the key's reservation, once each
@@ -668,6 +693,146 @@ async fn an_app_sealed_under_a_reader() {
     assert_eq!(n, 3);
     let read = app.read_with(store, &without, Point::Head).await;
     assert!(matches!(read, Err(Error::NeedsKey { .. })), "{read:?}");
+}
+
+fn denied() -> object_store::Error {
+    object_store::Error::PermissionDenied {
+        path: "x".into(),
+        source: "403".into(),
+    }
+}
+
+/// Credentials for the history alone, as before there was anything else to
+/// read: an app that is not sealed is read, with a warning; a sealed object
+/// refuses the app, for both reasons; and with a key it is an error.
+#[tokio::test]
+async fn credentials_for_the_history_alone_read_an_app_that_is_not_sealed() {
+    let folder = "prefix/formats/acme/shop/state-keys/";
+    let both: &'static [&'static str] = &["GET", "LIST"];
+    let plain = App::plain().await;
+    let (store, log) = Log::refusing(&plain.f.store, Some((both, denied)));
+    let opener = Opener::new(&store, &plain.f.root, Vec::new());
+    let (n, _) = plain.read_with(&store, &opener, Point::Head).await.unwrap();
+    assert_eq!(n, 3);
+    let warning = opener.warning().await.unwrap();
+    assert!(warning.contains(folder), "{warning}");
+    assert!(warning.contains("was not checked"), "{warning}");
+    let asked = log.taken();
+    assert_eq!(asked.len(), 7, "one request more, as with them: {asked:?}");
+    let read = plain.read_from(&store, &plain.own(), Point::Head).await;
+    refused(read.map(|(n, _)| n), &["may not read"]);
+    // They may read it: nothing to warn of, but of a key for nothing.
+    for (given, words) in [
+        (vec![], None),
+        (plain.own(), Some("a secrets key was given")),
+    ] {
+        let opener = Opener::new(&plain.f.store, &plain.f.root, given);
+        opener.look().await.unwrap();
+        let warning = opener.warning().await;
+        assert_eq!(warning.is_some(), words.is_some());
+        assert!(
+            warning
+                .unwrap_or_default()
+                .contains(words.unwrap_or_default())
+        );
+    }
+
+    // Sealed-only, which nobody can tell: a plain part of it is read.
+    let sealed = App::sealed(Use::SealedOnly).await;
+    let (store, _) = Log::refusing(&sealed.f.store, Some((both, denied)));
+    let read = sealed.read_from(&store, &[], Point::Head).await;
+    let words = [
+        &segment(3),
+        "is sealed",
+        "no secrets key was given",
+        "may not read",
+    ];
+    refused(read.map(|(n, _)| n), &words);
+    for object in [first(), segment(2), segment(3)] {
+        sealed.unseal(&object).await;
+    }
+    let (n, _) = sealed.read_from(&store, &[], Point::Head).await.unwrap();
+    assert_eq!(n, 3);
+
+    // Only the listing denied: the line says that the app is sealed, or
+    // nothing does and an object is.
+    let list: &'static [&'static str] = &["LIST"];
+    let (store, _) = Log::refusing(&sealed.f.store, Some((list, denied)));
+    let read = sealed.read_from(&store, &[], Point::Head).await;
+    let words = ["is encrypted in the bucket", "may not list"];
+    refused(read.map(|(n, _)| n), &words);
+    sealed.seal(&segment(3), 0).await;
+    sealed.forget("current").await;
+    let read = sealed.read_from(&store, &[], Point::Head).await;
+    refused(read.map(|(n, _)| n), &["is sealed", "may not read"]);
+}
+
+/// Denied at the second look only, which a sealed object asks for: the app is
+/// refused, with a key too, and not that object alone.
+#[tokio::test]
+async fn a_denial_at_the_second_look_refuses_the_app() {
+    let app = App::plain().await;
+    let (store, log) = Log::of(&app.f.store);
+    for (sealed, given) in [(false, vec![]), (true, app.own())] {
+        let opener = Opener::new(&store, &app.f.root, given);
+        *log.refuses.lock().unwrap() = None;
+        assert!(!opener.look().await.unwrap());
+        if !sealed {
+            app.keys.first(&app.own()).await.unwrap();
+            app.advance(0, 0, Use::Sealed).await;
+            app.seal(&segment(3), 0).await;
+            app.forget("current").await;
+            app.forget(&format!("{:016x}.id", 0)).await;
+            app.forget(&format!("{:016x}.{}", 0, app.key.id())).await;
+        }
+        *log.refuses.lock().unwrap() = Some((&["GET", "LIST"], denied));
+        let read = app.read_with(&store, &opener, Point::Head).await;
+        refused(
+            read.map(|(n, _)| n),
+            &[&segment(3), "is sealed", "may not read"],
+        );
+    }
+}
+
+/// A number that was in use, and whose copies are gone, is a key that is lost
+/// and not an altered object: every object under it would say the same.
+#[tokio::test]
+async fn a_lost_data_key_refuses_the_app() {
+    let app = App::sealed(Use::Sealed).await;
+    app.keys.rotate(&app.own(), 0).await.unwrap();
+    app.forget(&format!("{:016x}.{}", 0, app.key.id())).await;
+    let read = app.head(&app.own()).await;
+    refused(read, &[&segment(3), "has no wrapped copy left"]);
+    // Not even reserved: altered, for all this can tell.
+    app.forget(&format!("{:016x}.id", 0)).await;
+    corrupt(
+        app.head(&app.own()).await,
+        &[&segment(3), "data key 0 is missing"],
+    );
+}
+
+/// Any other failure to read how the app stands is an error, not an app that
+/// is not sealed.
+#[tokio::test]
+async fn only_a_denied_permission_passes() {
+    let failures: [fn() -> object_store::Error; 2] = [
+        || object_store::Error::Generic {
+            store: "S3",
+            source: "503".into(),
+        },
+        || object_store::Error::Unauthenticated {
+            path: "x".into(),
+            source: "401".into(),
+        },
+    ];
+    let app = App::plain().await;
+    for failure in failures {
+        let (store, _) = Log::refusing(&app.f.store, Some((&["GET"], failure)));
+        for given in [vec![], app.own()] {
+            let read = app.read_from(&store, &given, Point::Head).await;
+            assert!(matches!(read, Err(Error::Bucket(_))), "{read:?}");
+        }
+    }
 }
 
 /// The cap is the LTX file's, sealed or not.

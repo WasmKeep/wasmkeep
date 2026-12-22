@@ -258,6 +258,11 @@ async fn export_mode(
     };
     // Before anything is written.
     opener.look().await?;
+    if options.opener.is_none()
+        && let Some(why) = opener.warning().await
+    {
+        tracing::warn!("{why}");
+    }
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

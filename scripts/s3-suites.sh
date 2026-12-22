@@ -85,5 +85,12 @@ cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-cli --loc
 
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --test cluster --locked -E 'test(::s3_)'
 
+# A policy that allows the history alone, last and by itself: moto then checks
+# every request of its server.
+if [ -n "$moto_pid" ]; then
+  WASMKEEP_TEST_MOTO_POLICY=1 cargo nextest run --build-jobs 4 --test-threads 1 -p wasmkeep-cli --locked \
+    --test sealed_readers -E 'test(moto_)'
+fi
+
 # The same drill used by the soak, with a bounded fixture writer here.
 ./scripts/drills/backup-restore.sh

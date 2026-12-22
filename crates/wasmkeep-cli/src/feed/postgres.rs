@@ -85,6 +85,46 @@ impl TargetDb {
         tx.commit().await?;
         Ok(())
     }
+    /// As [`super::note`], in the target schema.
+    async fn note(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let table = self.table("_wk_notes")?;
+        let there = "SELECT to_regclass($1) IS NOT NULL";
+        if !self
+            .client
+            .query_one(there, &[&table])
+            .await?
+            .get::<_, bool>(0)
+        {
+            return Ok(None);
+        }
+        let noted = format!("SELECT value FROM {table} WHERE key=$1");
+        let row = self.client.query_opt(&noted, &[&key]).await?;
+        Ok(row.map(|row| row.get(0)))
+    }
+    /// As [`super::set_note`], in the target schema.
+    async fn set_note(&self, key: &str, value: Option<&str>) -> anyhow::Result<()> {
+        if self.note(key).await?.as_deref() == value {
+            return Ok(());
+        }
+        let table = self.table("_wk_notes")?;
+        let create = format!(
+            "CREATE TABLE IF NOT EXISTS {table} (key text PRIMARY KEY, value text NOT NULL)"
+        );
+        self.client.batch_execute(&create).await?;
+        match value {
+            Some(value) => {
+                let put = format!(
+                    "INSERT INTO {table} VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+                );
+                self.client.execute(&put, &[&key, &value]).await?
+            }
+            None => {
+                let forget = format!("DELETE FROM {table} WHERE key=$1");
+                self.client.execute(&forget, &[&key]).await?
+            }
+        };
+        Ok(())
+    }
     async fn next_saved(&self, after: &str) -> anyhow::Result<Option<Saved>> {
         self.client.query_opt(&format!("SELECT key,generation,txid,identity,label,kind,incarnation FROM {} WHERE key > $1 COLLATE \"C\" ORDER BY key LIMIT 1", self.table("_wk_heads")?), &[&after]).await?
             .map(|r| Ok(Saved {
@@ -134,6 +174,13 @@ async fn poll_dsn(
     let mut db = TargetDb::open(dsn).await?;
     let binding = serde_json::json!({"format":1,"bucket":args.bucket,"prefix":prefix,"tenant":args.app.0,"app":args.app.1}).to_string();
     db.init(&binding).await?;
+    let stood = went_back(db.note(STANDS).await?, opener.stands().await)?;
+    db.set_note(STANDS, stood.as_deref()).await?;
+    let warning = opener.warning().await;
+    if db.note(WARNED).await? != warning {
+        crate::print_warning(opener).await;
+        db.set_note(WARNED, warning.as_deref()).await?;
+    }
     let scratch = crate::private_tempdir()?;
     let (tenant, app) = &args.app;
     let base = format!(

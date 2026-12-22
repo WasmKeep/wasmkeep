@@ -28,6 +28,10 @@ use crate::state_keys::{Current, Glance, StateKeyError, StateKeys, Use};
 ///   `current` is absent, that takes one listing more: with data keys beside
 ///   it, the app is refused.
 ///
+/// Without a secrets key, credentials that may not read `current` pass for an
+/// app that is not sealed, with a [`warning`](Opener::warning): they may be
+/// those of before, for the history alone. With one, that is an error.
+///
 /// Either way, a sealed object found in an app that is not sealed refuses the
 /// app: what said that it is sealed is gone.
 pub struct Opener {
@@ -53,6 +57,8 @@ impl std::fmt::Debug for Opener {
 struct Seen {
     /// `None` for an app that is not sealed.
     current: Option<Current>,
+    /// The credentials may not read it: nobody knows.
+    denied: bool,
     held: BTreeMap<u64, Arc<DataKey>>,
 }
 
@@ -103,6 +109,36 @@ impl Opener {
         Ok(seen.as_ref().is_some_and(|seen| seen.current.is_some()))
     }
 
+    /// What `current` said at the [`look`](Self::look), if the app is sealed:
+    /// checked, since that takes a secrets key.
+    pub async fn stands(&self) -> Option<Current> {
+        self.seen.lock().await.as_ref()?.current
+    }
+
+    /// What to tell the operator, once, after the [`look`](Self::look), of an app read as one that is not
+    /// sealed: that nobody could check, for want of permission, or that the
+    /// secrets key given says otherwise.
+    pub async fn warning(&self) -> Option<String> {
+        let seen = self.seen.lock().await;
+        let seen = seen.as_ref().filter(|seen| seen.current.is_none())?;
+        if seen.denied {
+            return Some(format!(
+                "the credentials may not read {}, so whether {} is encrypted in the bucket was not \
+                 checked: a plain object is accepted, even if the app takes only encrypted ones",
+                self.folder(),
+                self.app()
+            ));
+        }
+        (!self.secrets.is_empty()).then(|| {
+            format!(
+                "a secrets key was given, but {}current does not say that {} is encrypted in the \
+                 bucket: it is read as an app that is not, and a plain object is accepted",
+                self.folder(),
+                self.app()
+            )
+        })
+    }
+
     /// How the app stands. Without a secrets key that is a glance, or, with
     /// `whole`, the answer to whether `current` alone is gone.
     async fn read(&self, whole: bool) -> Result<Seen, Error> {
@@ -115,7 +151,15 @@ impl Opener {
                     Glance::Stands(current) => Some(current),
                 })
             };
-            let current = current.map_err(|e| self.refused(e))?;
+            let current = match current {
+                Err(StateKeyError::Denied) => {
+                    return Ok(Seen {
+                        denied: true,
+                        ..Seen::default()
+                    });
+                }
+                current => current.map_err(|e| self.refused(e))?,
+            };
             // Nothing is sealed under an unused key: the app is read as
             // before, by whoever cannot check the line too.
             return match current.filter(|current| current.used > Use::Unused) {
@@ -127,16 +171,10 @@ impl Opener {
             Ok(None) => Ok(Seen::default()),
             Ok(Some((current, key))) => Ok(Seen {
                 current: (current.used > Use::Unused).then_some(current),
+                denied: false,
                 held: BTreeMap::from([(key.number(), Arc::new(key))]),
             }),
-            Err(e @ StateKeyError::OtherSecretsKeys { .. }) => {
-                let current = self.keys.current().await.map_err(|e| self.refused(e))?;
-                match current {
-                    None => Ok(Seen::default()),
-                    Some(current) if current.used == Use::Unused => Ok(Seen::default()),
-                    Some(_) => Err(self.refused(e)),
-                }
-            }
+            // Whatever the line says: nothing here can check it.
             Err(e) => Err(self.refused(e)),
         }
     }
@@ -144,6 +182,12 @@ impl Opener {
     /// Why data key `number` does not open without a secrets key.
     async fn without(&self, number: u64) -> Error {
         match self.keys.list().await {
+            Err(StateKeyError::Denied) => Error::Refused(format!(
+                "{} is encrypted in the bucket and no secrets key was given; which one it takes \
+                 is not known, since the credentials may not list {}",
+                self.app(),
+                self.folder()
+            )),
             Err(e) => self.refused(e),
             Ok(mut listed) => match listed.remove(&number) {
                 None => self.refused(StateKeyError::Missing(number)),
@@ -160,8 +204,19 @@ impl Opener {
         format!("{}/{}", self.root.tenant(), self.root.app())
     }
 
+    /// Where the app's data keys are.
+    fn folder(&self) -> String {
+        format!("{}formats/{}/state-keys/", self.root.prefix(), self.app())
+    }
+
     fn refused(&self, e: StateKeyError) -> Error {
         match e {
+            StateKeyError::Denied => Error::Refused(format!(
+                "{} cannot be read: the credentials may not read {}, which says how it is \
+                 encrypted",
+                self.app(),
+                self.folder()
+            )),
             StateKeyError::Bucket(e) => Error::Bucket(format!("state-keys: {e}")),
             StateKeyError::OtherSecretsKeys { number, under } => Error::NeedsKey {
                 app: self.app(),
@@ -183,10 +238,9 @@ impl Opener {
     fn keys_gone(&self, what: &str) -> Error {
         Error::Refused(format!(
             "{} cannot be read: {what}. The app's data keys are kept under \
-             {}formats/{}/state-keys/, and a copy of the bucket may have them",
+             {}, and a copy of the bucket may have them",
             self.app(),
-            self.root.prefix(),
-            self.app(),
+            self.folder(),
         ))
     }
 
@@ -215,7 +269,7 @@ impl Opener {
                     other,
                     Err(SealedError::LaterForm(_) | SealedError::CutShort(_))
                 );
-                (self.stands(path, sealed).await?, None, false)
+                (self.taken(path, sealed).await?, None, false)
             }
         };
         let opened = sealed::open(key.as_deref(), name, object.into(), limit, accept);
@@ -239,7 +293,7 @@ impl Opener {
 
     /// What is accepted of an object without a data key number: `sealed` if
     /// it is one all the same.
-    async fn stands(&self, path: &StorePath, sealed: bool) -> Result<Accept, Error> {
+    async fn taken(&self, path: &StorePath, sealed: bool) -> Result<Accept, Error> {
         self.look().await?;
         let mut seen = self.seen.lock().await;
         let seen = seen.get_or_insert_default();
@@ -273,6 +327,13 @@ impl Opener {
             None => {
                 let key = match self.keys.read(&self.secrets, number).await {
                     Ok(key) => Arc::new(key),
+                    // It was in use, and its copies are gone.
+                    Err(StateKeyError::Unwrapped(_)) if number <= current.number => {
+                        return Err(self.keys_gone(&format!(
+                            "{path} is sealed under data key {number}, which has no wrapped copy \
+                             left"
+                        )));
+                    }
                     // Nothing was ever sealed under it: the number is altered.
                     Err(e @ (StateKeyError::Missing(_) | StateKeyError::Unwrapped(_))) => {
                         return Err(Error::Corrupt(format!("{path}: altered, or {e}")));
@@ -293,6 +354,14 @@ impl Opener {
             Error::Refused(why) => Error::Refused(format!("{why}. {path} is sealed")),
             e => e,
         })?;
+        if now.denied {
+            return Err(Error::Refused(format!(
+                "{} cannot be read: {path} is sealed, no secrets key was given, and the \
+                 credentials may not read {}, where the app's data keys are",
+                self.app(),
+                self.folder()
+            )));
+        }
         let Some(current) = now.current else {
             return Err(self.keys_gone(&format!(
                 "{path} is sealed, and nothing says that the app is: its data keys, or its \
@@ -306,6 +375,7 @@ impl Opener {
             return Err(self.keys_gone("its state-keys/current went back while it was read"));
         }
         seen.current = Some(current);
+        seen.denied = false;
         seen.held.extend(now.held);
         Ok(())
     }

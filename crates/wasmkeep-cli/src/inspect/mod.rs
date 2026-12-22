@@ -77,6 +77,8 @@ struct State {
     bootstrap: std::sync::Mutex<Option<Token>>,
     address: SocketAddr,
     work: Arc<tokio::sync::Semaphore>,
+    /// The opener's warning was printed.
+    warned: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn run(args: Args) -> anyhow::Result<()> {
@@ -104,6 +106,7 @@ pub(crate) fn run(args: Args) -> anyhow::Result<()> {
             bootstrap: std::sync::Mutex::new(Some(bootstrap)),
             address,
             work: Arc::new(tokio::sync::Semaphore::new(1)),
+            warned: Default::default(),
         });
         let connections = Arc::new(tokio::sync::Semaphore::new(16));
         loop {
@@ -421,6 +424,13 @@ async fn api(
     let sql = input["sql"].as_str().context("Missing SQL")?.to_owned();
     // For each query: how the app stands can change while this runs.
     let opener = wasmkeep_cli::history_opener(&state.store, &root, state.keys.clone()).await?;
+    if opener.warning().await.is_some()
+        && !state
+            .warned
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        wasmkeep_cli::print_warning(&opener).await;
+    }
     let dir = wasmkeep_cli::private_tempdir()?;
     let path = dir.path().join("actor.db");
     let export = history::export_with_options(

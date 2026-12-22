@@ -58,7 +58,8 @@ fn load_secrets_keys(
 }
 
 /// What opens the history of the app of `root`, once it is known that `keys`
-/// do: a command calls this before it writes anything.
+/// do: a command calls this before it writes anything, and prints what
+/// [`Opener::warning`](wasmkeep_server::history::Opener::warning) says.
 pub async fn history_opener(
     store: &std::sync::Arc<dyn object_store::ObjectStore>,
     root: &wasmkeep_server::StateRoot,
@@ -72,6 +73,13 @@ pub async fn history_opener(
             anyhow::bail!("{e}; give that key's file with --secrets-key")
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Prints the opener's warning, if it has one.
+pub async fn print_warning(opener: &wasmkeep_server::history::Opener) {
+    if let Some(why) = opener.warning().await {
+        eprintln!("Warning: {why}");
     }
 }
 

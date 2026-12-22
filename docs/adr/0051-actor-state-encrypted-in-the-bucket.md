@@ -483,14 +483,31 @@ any file:
   secrets key it takes. `current` absent passes for an app that is not
   sealed, whatever is beside it, until a sealed object is met: they then
   list, and refuse the app (rule 2 of section 8).
+- Without a secrets key, credentials that may not read `current` (403) pass
+  for `current` absent, with one warning: they may date from before there was
+  anything there to read, and S3 answers 403 for an absent object to whoever
+  may not list. A sealed object then refuses the app, naming the missing key
+  and the missing permission. With a secrets key it is an error, and so is
+  every other failure to read `current`.
+
+  **What this lets through:** whether the app is `sealed-only` is not known to
+  such a reader, so an actor whose history is all plain is read, and planted
+  plain objects pass for genuine. That is no more than whoever deletes
+  `current` gets from a reader without a key (section 10), but it takes
+  nobody to delete anything. The warning is what is left to tell.
 - With one, the line is checked, and `current` absent with anything beside it
   refuses the app at once. For an app without data keys that is one empty
-  listing.
+  listing. A line that the key given does not open refuses the app, `unused`
+  too, since nothing checked it. An app that reads as not sealed is read, and
+  the command says that a key was given all the same.
 - A sealed object that names a number above `current` makes them read
   `current` again, since a key may have been drawn meanwhile. If the number is
   still above it and the object opens, an older line was put back, and the app
   is refused. If there is no such key, or it does not open, the object is
-  corrupt.
+  corrupt. A number up to `current` that is reserved and has no wrapped copy
+  left is a lost key, and refuses the app.
+- The feed keeps the furthest `current` it saw in its own state, as a node does
+  (rule 2 of section 8), and refuses an app that went back.
 
 ### 5. Writing: every history writer seals
 
@@ -520,7 +537,8 @@ only the sealer builds, sealed for a sealed app and as it is for another.
 - **CLI caches** (`actor sql`'s cached database, `actor export`'s output,
   the feed's local files) are plain: they are outputs, protected like the
   bucket credentials that produced them, as the feed's docs already say. For
-  a sealed app they are this account's alone: files 0600, directories 0700.
+  a sealed app, and in the feed for whoever gives a secrets key, they are this
+  account's alone: files 0600, directories 0700.
   One is not an output anybody asked for: `backup --cache` keeps the
   replayed database of every actor. For a sealed app it keeps the sealed
   objects instead.
