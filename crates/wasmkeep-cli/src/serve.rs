@@ -1386,7 +1386,7 @@ pub(crate) fn refuse_unbuilt_connections(what: &str) -> anyhow::Result<()> {
 /// one URL (one trailing newline removed), checked against the closed
 /// grammar. Later files win by name. Errors name the binding, the file
 /// and the reason, never a part of the URL. A file others can open is
-/// warned about ([`wasmkeep_server::env::check_connection_file`]).
+/// refused ([`wasmkeep_server::env::check_connection_file`]).
 pub(crate) fn load_connections(
     files: &[(String, PathBuf)],
 ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
@@ -1423,8 +1423,8 @@ pub(crate) fn load_connections(
 /// Reads a file of `NAME=URL` lines (`[dev] connections`, ADR 0032,
 /// section 3): blank lines and `#` comments skipped, each URL checked
 /// against the closed grammar, a name given once. Errors name the line and
-/// the reason, never a part of a URL. A file others can open is warned
-/// about, as in [`load_connections`].
+/// the reason, never a part of a URL. A file others can open is refused,
+/// as in [`load_connections`].
 pub(crate) fn read_connections_file(
     path: &std::path::Path,
 ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {

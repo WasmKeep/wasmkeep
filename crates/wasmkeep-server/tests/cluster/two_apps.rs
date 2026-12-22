@@ -937,7 +937,10 @@ async fn a_fenced_node_id_stops_its_runtime_alone_and_it_restarts_in_place() {
 
 /// ADR 0038, tests: one app's broken deploy (its version unreadable) keeps
 /// that app's runtime from starting (503 with Retry-After) and leaves the
-/// other app serving.
+/// other app serving. Readiness says so to who asks it with that app's
+/// hostname only: with the other's it is 200, as the process's health is, so
+/// a rollout must ask for each app (docs/deploy/upgrading-to-0.18.md). Any
+/// failed start is the same, a connection file refused for its mode too.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_apps_broken_deploy_leaves_the_other_serving() {
     use futures_util::StreamExt as _;
@@ -991,6 +994,22 @@ async fn one_apps_broken_deploy_leaves_the_other_serving() {
     let r = to(public.public, "shop.test", "POST", "/actor/t/x/durable", "").await;
     assert_eq!(r.status, 503, "{}", r.body);
     assert!(r.retry_after.is_some(), "a start is still pending");
+    eventually("blog is ready", async || {
+        to(public.public, "blog.test", "GET", "/_wasmkeep/ready", "")
+            .await
+            .status
+            == 200
+    })
+    .await;
+    for (host, path, status) in [
+        ("shop.test", "/_wasmkeep/ready", 503),
+        ("shop.test", "/_wasmkeep/health", 200),
+        // No hostname of an app: no one's readiness.
+        ("127.0.0.1", "/_wasmkeep/ready", 421),
+    ] {
+        let r = to(public.public, host, "GET", path, "").await;
+        assert_eq!(r.status, status, "{host} {path}: {}", r.body);
+    }
 }
 
 /// [`process`], not waiting for every app to start.

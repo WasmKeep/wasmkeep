@@ -357,9 +357,26 @@ impl Settings {
     /// Those of a file, `NAME=value` a line. Its errors, here and in
     /// [`Self::builder`] and [`Self::refused`], name the file and the line,
     /// never a part of the line: it may hold a secret, wherever its `=` is.
+    /// A file others can open is read, with a warning.
     fn read(file: &std::path::Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(file)
-            .with_context(|| format!("reading the settings file {}", file.display()))?;
+        use std::io::Read as _;
+        let reading = || format!("reading the settings file {}", file.display());
+        let open = std::fs::File::open(file).with_context(reading)?;
+        if let Some(warning) =
+            wasmkeep_server::env::check_credentials_file(&open, file).map_err(anyhow::Error::msg)?
+        {
+            eprintln!("WARNING: {warning}");
+        }
+        let mut text = String::new();
+        open.take(wasmkeep_server::env::MAX_FILE + 1)
+            .read_to_string(&mut text)
+            .with_context(reading)?;
+        ensure!(
+            text.len() as u64 <= wasmkeep_server::env::MAX_FILE,
+            "{}: larger than {} bytes",
+            file.display(),
+            wasmkeep_server::env::MAX_FILE
+        );
         let mut values = Vec::new();
         for (i, line) in text.lines().enumerate() {
             let line = line.trim();

@@ -55,6 +55,14 @@ fn a_connection_url_is_in_no_message() {
     // A node's `--connection` file and `[dev] connections`.
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("main.url");
+    let urls = dir.path().join(".connections.local");
+    // Private, as they must be; a write later keeps the mode.
+    for file in [&file, &urls] {
+        std::fs::write(file, "").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+    }
     std::fs::write(&file, format!("{BAD}\n")).unwrap();
     let e = crate::serve::load_connections(&[("main".into(), file.clone())]).unwrap_err();
     let e = format!("{e:#} {e:?}");
@@ -66,7 +74,6 @@ fn a_connection_url_is_in_no_message() {
     std::fs::write(&file, format!("{GOOD}\n")).unwrap();
     let read = crate::serve::load_connections(&[("main".into(), file.clone())]).unwrap();
     assert_eq!(read["main"], GOOD);
-    let urls = dir.path().join(".connections.local");
     for (text, says) in [
         (format!("# urls\nmain={GOOD}\n\nother={BAD}\n"), ":4:"),
         (format!("main={GOOD}\nmain={GOOD}\n"), "twice"),

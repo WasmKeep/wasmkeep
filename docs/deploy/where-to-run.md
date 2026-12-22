@@ -47,11 +47,11 @@ WebAssembly. Isolating tenants who may be hostile needs a stronger tier
 The files given to `--connection`, `--env` and `--front-env` hold secrets,
 and the node checks who can open them ([security](../security.md#configuration-and-secrets)).
 The way Kubernetes and Docker Swarm mount a secret by default fails that
-check: root's, and readable by everyone (`0644`, `0444`). An `--env` file is
-then refused; a `--connection` file is read with a warning at start, and
-0.18 will refuse it. The mode cannot be changed from inside the container:
+check: root's, and readable by everyone (`0644`, `0444`). The node
+then refuses to start (0.17 read a `--connection` file, with a warning). The
+mode cannot be changed from inside the container:
 set it where the secret is mounted, readable by the server's group. The
-image runs as user and group 65532; the warning gives the group of the
+image runs as user and group 65532; the error gives the group of the
 running server, if you changed it.
 
 Kubernetes, in the pod's spec (`fsGroup` makes the files the group's;

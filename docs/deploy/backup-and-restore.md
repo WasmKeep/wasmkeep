@@ -346,6 +346,8 @@ wasmkeep backup restore --from s3://archive/prod --from-env backup.env \
   the flag goes on without it. An older `wasmkeep` refuses to resume one begun
   with it. `--abort` sends the archive no request, so it works with the file or
   without it.
+- **Keep the file private**: `chmod 600`. One that others can open is read,
+  with a warning (from 0.18). It may be 1 MiB at most.
 - **An error in the file names its line** (`backup.env:3: ...`), and never
   repeats any part of it.
 - `backup list`, `verify` and `prune` open the archive alone: run them with its

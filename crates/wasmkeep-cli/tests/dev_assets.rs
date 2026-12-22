@@ -59,69 +59,44 @@ fn dev_assets_build_watch_live_disk_and_refused_names() {
     until("/new.txt", (404, "not found\n"));
 }
 
-/// A `[dev] connections` file others can open is read, with one warning that
-/// names it and the fix, and holds no part of a URL.
+/// `wasmkeep dev` refuses a `[dev] connections` file others can open, and
+/// `serve` a `--connection` one: by its name and the fix, with no part of a
+/// URL. (The next test serves with a `0600` one under `dev`.)
 #[test]
-fn a_connections_file_others_can_open_starts_with_a_warning() {
+fn a_connection_file_others_can_open_is_refused() {
     use std::os::unix::fs::PermissionsExt;
-    for (mode, warnings) in [(0o644, 1), (0o600, 0)] {
+    for (command, mode, refused) in [
+        ("dev", 0o644, true),
+        ("serve", 0o644, true),
+        ("serve", 0o600, false),
+    ] {
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("project");
-        std::fs::create_dir_all(dir.join("public")).unwrap();
-        std::fs::write(dir.join("public/index.html"), "first").unwrap();
-        let urls = dir.join("db.urls");
-        std::fs::write(&urls, "main=postgres://zquser:zqpass@127.0.0.9/zqdb\n").unwrap();
-        std::fs::set_permissions(&urls, std::fs::Permissions::from_mode(mode)).unwrap();
-        std::fs::write(
-            dir.join("wasmkeep.toml"),
-            "[app]\ntenant='acme'\nname='site'\n[assets]\ndir='public'\n[dev]\nconnections='db.urls'\n",
-        )
-        .unwrap();
-        let dev = support::start_dev(temp, dir, 600_000, Duration::from_secs(20));
-        let log = dev.log();
-        let lines: Vec<&str> = log.lines().filter(|l| l.contains("0.18")).collect();
-        assert_eq!(lines.len(), warnings, "{mode:o}: {log}");
-        for line in lines {
-            assert!(
-                line.contains("WARN") && line.contains("chmod 600") && line.contains("db.urls"),
-                "{line}"
-            );
-        }
-        assert!(
-            !log.contains("zq") && !log.contains("127.0.0.9") && !log.contains("postgres://"),
-            "{log}"
-        );
-    }
-}
-
-/// `serve --connection` does the same: the file is read, and one warning
-/// logged.
-#[test]
-fn a_connection_file_others_can_open_is_served_with_a_warning() {
-    use std::os::unix::fs::PermissionsExt;
-    for (mode, warnings) in [(0o644, 1), (0o600, 0)] {
-        let temp = tempfile::tempdir().unwrap();
-        let url = temp.path().join("main.url");
-        std::fs::write(&url, "postgres://zquser:zqpass@127.0.0.9/zqdb\n").unwrap();
-        std::fs::set_permissions(&url, std::fs::Permissions::from_mode(mode)).unwrap();
-        // Nothing to serve: it stops there, past the connections.
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
-            .current_dir(temp.path())
-            .arg("serve")
-            .arg("--connection")
-            .arg(format!("main={}", url.display()))
-            .output()
+        let urls = temp.path().join("db.urls");
+        let url = "postgres://zquser:zqpass@127.0.0.9/zqdb";
+        let mut run = std::process::Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
+        run.current_dir(temp.path()).arg(command);
+        if command == "dev" {
+            std::fs::write(&urls, format!("main={url}\n")).unwrap();
+            std::fs::create_dir(temp.path().join("public")).unwrap();
+            std::fs::write(
+                temp.path().join("wasmkeep.toml"),
+                "[app]\ntenant='acme'\nname='site'\n[assets]\ndir='public'\n[dev]\nconnections='db.urls'\n",
+            )
             .unwrap();
-        let log = String::from_utf8_lossy(&out.stderr);
-        assert!(log.contains("--actor"), "{log}");
-        let lines: Vec<&str> = log.lines().filter(|l| l.contains("0.18")).collect();
-        assert_eq!(lines.len(), warnings, "{mode:o}: {log}");
-        for line in lines {
-            assert!(
-                line.contains("WARN") && line.contains("chmod 600") && line.contains("main.url"),
-                "{line}"
-            );
+            run.args(["--listen", "127.0.0.1:0"]);
+        } else {
+            std::fs::write(&urls, format!("{url}\n")).unwrap();
+            run.arg("--connection")
+                .arg(format!("main={}", urls.display()));
         }
+        std::fs::set_permissions(&urls, std::fs::Permissions::from_mode(mode)).unwrap();
+        let out = run.output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{log}");
+        assert_eq!(log.contains("chmod 600"), refused, "{command}: {log}");
+        assert_eq!(log.contains("db.urls"), refused, "{command}: {log}");
+        // Past the connections, `serve` stops at having nothing to serve.
+        assert_eq!(log.contains("--actor"), !refused, "{command}: {log}");
         assert!(
             !log.contains("zq") && !log.contains("127.0.0.9") && !log.contains("postgres://"),
             "{log}"
@@ -143,6 +118,11 @@ fn an_asset_replaced_by_a_link_to_the_url_file_is_not_served_before_the_next_sca
     std::fs::write(
         dir.join("db.urls"),
         "main=postgres://u:hunter2@127.0.0.1/d\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        dir.join("db.urls"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
     )
     .unwrap();
     std::fs::write(
