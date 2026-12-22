@@ -116,13 +116,18 @@ async fn execute(
     let nodes = wasmkeep_cluster::membership::all_heartbeats(&keys).await?;
     let served = format!("{tenant}/{app}");
     let lacking = wasmkeep_cluster::upgrade::without(
-        &["actor-restore", "blobs"],
+        &[
+            "actor-restore",
+            "blobs",
+            wasmkeep_cluster::incarnation::WORD,
+        ],
         nodes.iter().filter(|n| n.app == served),
     );
     if let Some(node) = lacking.first() {
         bail!(
-            "node {node} lacks actor-restore or blobs capability (including offline nodes); upgrade it \
-             before restoring (a node without blobs would bring back an earlier blob incarnation)"
+            "node {node} lacks the actor-restore, blobs or incarnations capability (including offline \
+             nodes); upgrade it before restoring (a node without them would bring back an earlier \
+             incarnation of the actor or of its files)"
         );
     }
     ensure!(

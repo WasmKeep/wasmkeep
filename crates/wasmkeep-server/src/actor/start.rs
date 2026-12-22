@@ -200,6 +200,7 @@ impl ActorService {
         let secrets_blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let factory_blocked = Arc::clone(&secrets_blocked);
         let moves: drain::Moves = Arc::default();
+        let factory_epoch: Arc<str> = config.blob_epoch.as_str().into();
         let factory_moves_outer = Arc::clone(&moves);
         let factory_egress = Arc::new(config.egress.clone());
         // Holds the app's line budget while the service lives (its front,
@@ -235,6 +236,7 @@ impl ActorService {
                 let guest_log = factory_guest_log.clone();
                 let secrets_blocked = Arc::clone(&factory_blocked);
                 let factory_moves = Arc::clone(&factory_moves_outer);
+                let factory_epoch = Arc::clone(&factory_epoch);
                 let factory_app_labels = Arc::clone(&factory_app_labels);
                 let factory_app_name = Arc::clone(&factory_app_name);
                 async move {
@@ -250,6 +252,8 @@ impl ActorService {
                     Ok(ActorState {
                         timing: super::timing::Timing::new(&factory_app_labels, address.class()),
                         address,
+                        epoch: factory_epoch,
+                        incarnation: None,
                         app_labels: Arc::clone(&factory_app_labels),
                         app_name: Arc::clone(&factory_app_name),
                         class,

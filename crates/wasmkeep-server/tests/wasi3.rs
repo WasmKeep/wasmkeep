@@ -150,6 +150,23 @@ async fn a_0_3_actors_state_survives_a_restart() {
     assert_eq!(value(again, "GET", "/actor/p3/a").await, 3);
 }
 
+/// A 0.3 actor is told its incarnation as a 0.2 one is (ADR 0049, amendment
+/// of 2026-12-22). It has an instance per event, and reads the value from
+/// its database once per hold all the same: a read would fail here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_0_3_actor_is_told_its_incarnation_read_once() {
+    let data = tempfile::tempdir().unwrap();
+    let test_actor = guests::build_guest("tests/guests/test-actor", "test_actor");
+    let addr = start(data.path(), &[("p3", probe()), ("t", &test_actor)]).await;
+    let ask = "/actor/t/maker/call?to=p3/a&path=%2F%3Fheader%3Dx-wasmkeep-incarnation";
+    let (status, first) = request(addr, "POST", ask).await;
+    let value = first.trim().strip_prefix("200:").unwrap();
+    assert_eq!((status, value.len()), (200, 18), "{first}");
+    assert!(value.ends_with(".0"), "{first}");
+    wasmkeep_storage::faults::fail_next("meta:life");
+    assert_eq!(request(addr, "POST", ask).await, (200, first));
+}
+
 /// Without the opt-in the engine refuses a 0.3 component, naming the
 /// import and the flag, before Wasmtime's own validation would; a 0.2
 /// component is compiled as before. A node with it refuses a component

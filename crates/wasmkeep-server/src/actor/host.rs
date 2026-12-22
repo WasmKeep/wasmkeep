@@ -712,6 +712,7 @@ impl ActorHost {
             self.delete_requested = true;
             self.delete_retry = true;
             self.blob.deleted();
+            self.life_ended();
             return Ok(self.remove_files_durably().await);
         };
         // A batched hold resets only at its acknowledged head (ADR 0034,
@@ -831,10 +832,19 @@ impl ActorHost {
             );
         }
         self.blob.deleted();
+        self.life_ended();
         crate::metrics::deleted("self_durable");
         self.delete_requested = true;
         self.deleted = Some(Some(all));
         Ok(Ok(()))
+    }
+
+    /// The event goes on after its actor's durable delete: its later calls
+    /// are not the deleted life's, and the next one has no incarnation yet.
+    fn life_ended(&mut self) {
+        if let Some(call) = self.call.as_mut() {
+            call.incarnation = None;
+        }
     }
 
     /// One node: removes the closed database's files and fsyncs their
@@ -1038,7 +1048,7 @@ impl actors::Host for ActorHost {
         }
         Ok(service
             .call(
-                &Caller::Actor(ctx.me.clone()),
+                &Caller::Actor(ctx.me.clone(), ctx.incarnation.clone()),
                 &ctx.chain,
                 target,
                 request,
@@ -1088,7 +1098,7 @@ impl calls::Host for ActorHost {
             return failed("node is shutting down");
         };
         let deadline = ctx.deadline;
-        let caller = Caller::Actor(ctx.me.clone());
+        let caller = Caller::Actor(ctx.me.clone(), ctx.incarnation.clone());
         let budget = BodyBudget::one();
         let entries = calls.into_iter().map(|(address, request)| {
             let service = Arc::clone(&service);

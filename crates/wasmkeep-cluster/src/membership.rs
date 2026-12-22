@@ -129,6 +129,10 @@ pub struct NodeInfo {
     /// a target. `false` from nodes that predate it, and with the setting
     /// off.
     pub can_load_moves: bool,
+    /// It sends the caller's and the callee's incarnation on calls between
+    /// actors, and `actor restore` on it counts (capability word
+    /// `incarnations`, ADR 0049, amendment of 2026-12-22).
+    pub can_incarnations: bool,
     /// It reads manifest format 8, the per-class placement keys `apart` and
     /// `spread` (heartbeat line 11, `apart`, ADR 0043, section 2): a deploy
     /// that writes one is refused while a live node lacks it. `false` from
@@ -528,6 +532,7 @@ impl NodeInfo {
             can_multi_app: words.can_multi_app,
             can_place: words.can_place,
             can_load_moves: words.can_load_moves,
+            can_incarnations: words.can_incarnations,
             can_apart: words.can_apart,
             can_genfloor: words.can_genfloor,
             can_witness: words.can_witness,
@@ -567,7 +572,7 @@ impl NodeInfo {
     /// `place`, `apart`, `genfloor`, `witness`, `witness-landings`,
     /// `witness-open`, `connect`, `connect-redis`, `connect-mysql`, `connect-nats`,
     /// `connect-postgres-transactions`,
-    /// `records-removed`, `traces`, `wasi3`, `pool-total`, `load-moves`).
+    /// `records-removed`, `traces`, `wasi3`, `pool-total`, `load-moves`, `incarnations`).
     /// Readers ignore words they do not know.
     pub fn capabilities(&self) -> impl Iterator<Item = &'static str> {
         [
@@ -602,6 +607,7 @@ impl NodeInfo {
             (self.can_wasi3, "wasi3"),
             (self.can_pool_total, crate::pool_total::WORD),
             (self.can_load_moves, crate::rebalance::by_load::WORD),
+            (self.can_incarnations, crate::incarnation::WORD),
         ]
         .into_iter()
         .filter_map(|(has, word)| has.then_some(word))
@@ -646,6 +652,7 @@ impl NodeInfo {
             can_multi_app: words.contains(&"multi-app"),
             can_place: words.contains(&"place"),
             can_load_moves: words.contains(&crate::rebalance::by_load::WORD),
+            can_incarnations: words.contains(&crate::incarnation::WORD),
             can_apart: words.contains(&"apart"),
             can_genfloor: words.contains(&"genfloor"),
             can_witness: words.contains(&"witness"),
@@ -1055,6 +1062,7 @@ impl<D: Directory, C: Clock> Membership<D, C> {
             can_multi_app: true,
             can_place: self.place,
             can_load_moves: self.load_moves,
+            can_incarnations: true,
             can_apart: true,
             // Only a node of the version that reads the generation floor
             // (ADR 0045, section 5): one of an older version, or one whose

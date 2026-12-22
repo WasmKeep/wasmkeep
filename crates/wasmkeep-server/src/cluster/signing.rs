@@ -504,6 +504,8 @@ pub(super) fn signature(
     // The placed mark (ADR 0041, section 8) likewise: a hop without it
     // signs as before, and one with it goes only to nodes announcing
     // `place`, which sign it too.
+    // The caller's incarnation (ADR 0049) likewise, last: it goes only to
+    // nodes announcing `incarnations`.
     for name in [
         CALLER,
         CHAIN,
@@ -512,6 +514,7 @@ pub(super) fn signature(
         APP,
         UPGRADE_MARK,
         PLACED,
+        CALLER_INCARNATION,
     ] {
         for v in headers.get_all(name) {
             msg.extend_from_slice(name.as_bytes());

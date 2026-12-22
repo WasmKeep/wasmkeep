@@ -7,6 +7,33 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.18.0 (unreleased)
+
+### Added
+
+- **Calls between actors say which incarnation of each is speaking.** Two
+  headers the host sets, and no guest or client can:
+  `x-wasmkeep-caller-incarnation`, the caller's, and
+  `x-wasmkeep-incarnation`, the callee's own. The value, such as
+  `3f9a1c0e5b7d2a44.2`, changes when an actor is restored with
+  `actor restore`, deleted and used again, or restored with its whole app,
+  and on nothing else: not a failover, a move, a restart, an upgrade or a
+  deploy. An actor can so tell that a peer was put back to an earlier point,
+  and that a late call comes from before it
+  ([reference](docs/reference/api.md#call), ADR 0049). The sharded map does
+  not use them yet. No WIT, storage format or upgrade floor changes.
+
+### Changed
+
+- **`wasmkeep actor restore` needs every node of the app at 0.18.** It
+  counts in the actor's incarnation, which an older node would not do. The
+  command refuses, naming the node, until every registered node of the app
+  announces `incarnations`; a stopped node that is not coming back is
+  removed with `wasmkeep cluster forget`. A restore asked with an older CLI
+  waits, up to its 50 minutes. The request in the bucket is
+  `wasmkeep-restore 2`: an older node that owns the actor refuses it and
+  replaces nothing, and a 0.18 node still carries out version 1.
+
 ## 0.17.5 (2026-12-22)
 
 **Upgrade soon if a node runs guests you do not fully trust and gives them a

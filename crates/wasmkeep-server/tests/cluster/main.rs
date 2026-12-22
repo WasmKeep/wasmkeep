@@ -126,6 +126,8 @@ mod generation_floor;
 mod golden_trace;
 #[path = "idle_pass.rs"]
 mod idle_pass;
+#[path = "incarnations.rs"]
+mod incarnations;
 mod ingress_limits;
 #[path = "legacy_layout.rs"]
 mod legacy_layout;

@@ -418,6 +418,7 @@ async fn call_path(
     path: &str,
 ) -> Result<super::CallResponse, super::CallError> {
     let ctx = super::CallContext {
+        incarnation: None,
         service: None,
         me: ActorAddress::new(tenant, "test", "caller").unwrap(),
         chain: Arc::from(Vec::new()),
@@ -436,7 +437,7 @@ async fn call_path(
     // its wall is answered before the call times out.
     let limit = service.inner.wall.max(Duration::from_secs(4));
     within(Arc::clone(&service.inner).call(
-        &super::Caller::Actor(ctx.me.clone()),
+        &super::Caller::Actor(ctx.me.clone(), None),
         &ctx.chain,
         target,
         request,

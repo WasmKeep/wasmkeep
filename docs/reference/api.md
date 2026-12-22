@@ -333,6 +333,30 @@ with `x-wasmkeep-caller: <tenant>/_front/main`, which is never an
 actor (`_front` is not a class). The host removes that header from
 requests coming from outside, so the callee can trust it.
 
+Since 0.18, a call from an actor carries two more headers, which tell
+whether either actor was restored or deleted since they last spoke:
+
+| Header | Value |
+| --- | --- |
+| `x-wasmkeep-caller-incarnation` | the calling actor's incarnation |
+| `x-wasmkeep-incarnation` | the called actor's own |
+
+An incarnation is `<scope>.<n>`: 16 lowercase hex digits, a dot, and a
+decimal number without leading zeros, such as `3f9a1c0e5b7d2a44.2`. `n`
+grows by one with each `wasmkeep actor restore` of the actor. `scope`
+changes when the actor is deleted and used again, and when the whole app is
+restored or recreated. A failover, a move, a restart, an upgrade or a
+deploy changes neither. (The first restore of an actor created before 0.18
+changes the scope too.) Compare `n` only between two values of the same
+scope; two scopes have no order.
+
+The host sets both, and removes them from what a guest or a client sends.
+Either can be missing: on a call from outside or from the front, while a
+node older than 0.18 runs one of the two actors, on a call made during the
+caller's first `on-init`, and after `delete-self-durable` in the same event.
+Missing means not known; treat the call as you did before
+([ADR 0049](../adr/0049-sharding-on-the-directory.md#amendment-of-2026-12-22-the-host-says-which-incarnation-calls)).
+
 | Rust | TypeScript | Python | C | Zig |
 | --- | --- | --- | --- | --- |
 | `actors::call` | `actors.call` | `actors.call` | `wk_call` | `wk.call` |

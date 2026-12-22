@@ -392,6 +392,33 @@ impl ActorState {
             },
             Err(_) => return Restored::Retry,
         };
+        // The life goes on, one restore later (ADR 0049, amendment of
+        // 2026-12-22): both values from the database being replaced, never
+        // the staged one's. One that names no life (deleted and not used
+        // since, or begun before 0.18) begins one here, in the reset that
+        // carries this restore's marker, so no value is ever given twice.
+        let (life, restores) = {
+            use wasmkeep_cluster::incarnation::{LIFE_KEY, RESTORES_KEY, life_of, restores_of};
+            let (Ok(life), Ok(restores)) = (
+                self.restore_meta(LIFE_KEY).await,
+                self.restore_meta(RESTORES_KEY).await,
+            ) else {
+                return Restored::Retry;
+            };
+            let life = match life_of(life.as_deref()) {
+                Ok(Some(life)) => life.to_owned(),
+                Ok(None) => match super::incarnation::new_life() {
+                    Ok(life) => life,
+                    Err(_) => return Restored::Retry,
+                },
+                Err(e) => return Restored::End("refused", e),
+            };
+            match restores_of(restores.as_deref()).map(|n| n.checked_add(1)) {
+                Ok(Some(n)) => (life, n.to_string()),
+                Ok(None) => return Restored::End("refused", "restore count exhausted".into()),
+                Err(e) => return Restored::End("refused", e),
+            }
+        };
         let generation = slot.lock().await.generation();
         // Validate both fences before any externally visible disruption. They
         // are checked again on retries and immediately before the reset.
@@ -498,6 +525,8 @@ impl ActorState {
                 (OPERATOR_RESTORE_KEY, mark),
                 ("restore_stale_alarms", stale_debt),
                 ("replaced", replacement),
+                (wasmkeep_cluster::incarnation::LIFE_KEY, life),
+                (wasmkeep_cluster::incarnation::RESTORES_KEY, restores),
                 (ALARM_INDEXED_KEY, alarm_index::to_meta(entry.as_ref())),
                 (ALARM_FAILURES_KEY, "0".into()),
             ] {
@@ -576,6 +605,7 @@ impl ActorState {
         drop(replica);
         self.live = None;
         self.db = None;
+        self.incarnation = None;
         // The actor's local state is discarded now. Keep only the old hold
         // with the detached snapshot task. A takeover invalidates that hold,
         // so a late snapshot never authorizes collection on another owner.

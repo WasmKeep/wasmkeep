@@ -356,7 +356,7 @@ impl ServiceInner {
         budget: &BodyBudget,
     ) -> Result<CallResponse, CallError> {
         let me = match caller {
-            Caller::Actor(me) => Some(me),
+            Caller::Actor(me, _) => Some(me),
             Caller::Front => None,
         };
         if me == Some(&target) || chain.contains(&target) {
@@ -402,7 +402,7 @@ impl ServiceInner {
         budget: &BodyBudget,
     ) -> Result<CallResponse, CallError> {
         let me = match caller {
-            Caller::Actor(me) => Some(me),
+            Caller::Actor(me, _) => Some(me),
             Caller::Front => None,
         };
         let head = request.method.eq_ignore_ascii_case("HEAD");
@@ -782,6 +782,12 @@ pub(super) fn build_request(
         if let Ok(value) = hyper::header::HeaderValue::from_str(&value) {
             req.headers_mut().insert(header, value);
         }
+    }
+    if let Some(value) = from.incarnation()
+        && let Ok(value) = hyper::header::HeaderValue::from_str(value)
+    {
+        req.headers_mut()
+            .insert(crate::cluster::CALLER_INCARNATION, value);
     }
     Ok(req)
 }

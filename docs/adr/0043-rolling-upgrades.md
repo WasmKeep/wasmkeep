@@ -160,6 +160,8 @@ therefore the most dangerous kind: nothing fails.
   target node, the method, the path, the body's SHA-256, and seven
   headers when present: `x-wasmkeep-caller`, `-chain`, `-alarm-handoff`,
   `-take`, `-app`, `-upgrade`, `-placed`. No other header is signed.
+  *(From `0.18`, an eighth, `-caller-incarnation`, last, sent only to a
+  node that announces `incarnations`: ADR 0049, amendment of 2026-12-22.)*
 - A forward's proof (`x-wasmkeep-admitted`) signs the same, and in place
   of the body hash a hash of **every header that is not hop-by-hop, not
   `host` or `expect`, and not in the `x-wasmkeep-` range**
@@ -285,6 +287,8 @@ format it really writes behind the gate, or the gate ships untested
 | App tombstone | Presence at `apps/<t>/<a>/deleted`; only `at` and `id` lines read | Still a tombstone | Extend by lines. A test |
 | Restore fence, `restored` | Presence; `restored` compared byte for byte | Still a fence | Extend the journal freely; `restored`'s body is frozen |
 | Actor-restore request | `wasmkeep-restore 1`, strict | The node writes a refusal and deletes the request | Gate (`actor-restore` today) |
+| Actor-restore request that counts in the incarnation | n/a (`wasmkeep-restore 2`, the same fields, from `0.18`, ADR 0049's amendment of 2026-12-22) | The node writes a refusal and deletes the request; nothing is replaced | Gate (`actor-restore`, `blobs` and `incarnations`); no floor. Version 1 is still read, no longer written |
+| An actor's incarnation | n/a (two headers on a call between actors, a hash over `wasmkeep-incarnation 1`, from `0.18`, ADR 0049's amendment of 2026-12-22) | Not sent to it; it sends none | Extend. Sent to a node that announces `incarnations`; missing reads as not known |
 | Drain and control intents | Empty bodies; key shape | **Key shape: skipped silently**, never expired | **Frozen** |
 | A move request with an id | n/a (`<target>.<id>` as the key's last segment, from `0.14`, ADR 0017's amendment of 2026-12-10) | Not a node id: skipped silently, never expired | Gate on the floor at `0.14`; no word. Both shapes are read from `0.14` |
 | Backup run | JSON, `"format":1`, or `2` for a run that carries an app's floor | CLI only: `verify` and `restore` refuse; unknown fields ignored | Not a cluster format. A newer CLI reads older runs; an older CLI refuses newer ones. What an older CLI must not drop in silence gets a new number, written only for a run that has it (section 3, "A restore") |

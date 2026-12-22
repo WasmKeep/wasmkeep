@@ -1747,6 +1747,34 @@ impl ActorDb {
         })
     }
 
+    /// Sets several host metadata values in one statement: a crash leaves
+    /// all of them or none.
+    pub fn set_metas(&mut self, values: &[(&str, &str)]) -> Result<(), SqlError> {
+        #[cfg(feature = "fault-injection")]
+        for (key, _) in values {
+            if crate::faults::take(&format!("set_meta:{key}")) {
+                return Err(SqlError::new(
+                    crate::SqlErrorKind::Internal,
+                    "disk I/O error (injected)",
+                ));
+            }
+        }
+        if values.is_empty() {
+            return Ok(());
+        }
+        let rows = vec!["(?, ?)"; values.len()].join(", ");
+        self.internal(|conn| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO main._wasmkeep_meta (key, value) VALUES {rows}
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value"
+                ),
+                rusqlite::params_from_iter(values.iter().flat_map(|(k, v)| [*k, *v])),
+            )
+            .map(drop)
+        })
+    }
+
     /// Removes a host metadata value, if there is one.
     pub fn delete_meta(&mut self, key: &str) -> Result<(), SqlError> {
         #[cfg(feature = "fault-injection")]
@@ -2242,6 +2270,27 @@ mod tests {
         std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(prepare_data_root(&loose).unwrap(), DataRoot::Loose(0o755));
         assert_eq!(mode(&loose), 0o755);
+    }
+
+    #[test]
+    fn several_metas_are_one_statement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db =
+            ActorDb::open(&tmp.path().join("a.db"), &StorageConfig::new(tmp.path())).unwrap();
+        db.set_metas(&[]).unwrap();
+        db.set_meta("a", "0").unwrap();
+        db.set_metas(&[("a", "1"), ("b", "2")]).unwrap();
+        assert_eq!(db.meta("a").unwrap().as_deref(), Some("1"));
+        assert_eq!(db.meta("b").unwrap().as_deref(), Some("2"));
+        // The second row refused: the first is not kept either.
+        db.internal(|c| {
+            c.execute_batch(
+                "CREATE UNIQUE INDEX main.one ON _wasmkeep_meta (value) WHERE key IN ('c', 'd')",
+            )
+        })
+        .unwrap();
+        assert!(db.set_metas(&[("c", "3"), ("d", "3")]).is_err());
+        assert_eq!(db.meta("c").unwrap(), None);
     }
 
     /// A refused `exec-durable("BEGIN")` leaves the connection at

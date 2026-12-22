@@ -18,7 +18,7 @@ async fn a_call_past_the_chain_cap_is_refused() {
     let chain: Chain = (0..MAX_CALL_CHAIN - 1).map(address).collect();
     let refused = Arc::clone(&service.inner)
         .call(
-            &Caller::Actor(address(MAX_CALL_CHAIN)),
+            &Caller::Actor(address(MAX_CALL_CHAIN), None),
             &chain,
             address(MAX_CALL_CHAIN + 1),
             request(),
@@ -33,7 +33,7 @@ async fn a_call_past_the_chain_cap_is_refused() {
     let chain: Chain = (0..MAX_CALL_CHAIN).map(address).collect();
     let refused = Arc::clone(&service.inner)
         .call(
-            &Caller::Actor(address(MAX_CALL_CHAIN)),
+            &Caller::Actor(address(MAX_CALL_CHAIN), None),
             &chain,
             address(MAX_CALL_CHAIN + 1),
             request(),
@@ -53,7 +53,7 @@ fn a_call_keeps_the_guests_headers_but_not_framing_or_upgrades() {
     let to = ActorAddress::new("default", "b", "y").unwrap();
     let header = |n: &str, v: &str| (n.to_owned(), v.to_owned());
     let req = build_request(
-        &Caller::Actor(from),
+        &Caller::Actor(from, None),
         &to,
         CallRequest {
             method: "POST".into(),
@@ -92,7 +92,7 @@ fn a_call_drops_every_wasmkeep_header_the_guest_set() {
     let to = ActorAddress::new("default", "b", "y").unwrap();
     let header = |n: &str, v: &str| (n.to_owned(), v.to_owned());
     let req = build_request(
-        &Caller::Actor(from),
+        &Caller::Actor(from, Some("0123456789abcdef.7".into())),
         &to,
         CallRequest {
             method: "GET".into(),
@@ -104,6 +104,8 @@ fn a_call_drops_every_wasmkeep_header_the_guest_set() {
                 header("x-wasmkeep-internal", "v4 0 0 0 0"),
                 header("x-wasmkeep-actor", "default/c/z"),
                 header("x-wasmkeep-later", "anything"),
+                header("X-WasmKeep-Caller-Incarnation", "0123456789abcdef.8"),
+                header("x-wasmkeep-incarnation", "0123456789abcdef.9"),
                 header("x-wasmkeep-kv-other", "x"),
                 header("x-wasmkeep-queue-other", "x"),
                 header("x-other", "kept"),
@@ -132,6 +134,7 @@ fn a_call_drops_every_wasmkeep_header_the_guest_set() {
         [
             "x-wasmkeep-actor",
             "x-wasmkeep-caller",
+            "x-wasmkeep-caller-incarnation",
             "x-wasmkeep-kv-durable",
             "x-wasmkeep-kv-expect",
             "x-wasmkeep-kv-ttl-ms",
@@ -140,6 +143,10 @@ fn a_call_drops_every_wasmkeep_header_the_guest_set() {
         ]
     );
     assert_eq!(req.headers()["x-wasmkeep-actor"], "default/b/y");
+    assert_eq!(
+        req.headers()["x-wasmkeep-caller-incarnation"],
+        "0123456789abcdef.7"
+    );
     assert_eq!(req.headers()["x-wasmkeep-shard-hint"], "1");
     assert_eq!(req.headers()["x-other"], "kept");
 }
@@ -152,7 +159,7 @@ fn a_call_with_too_many_or_too_large_headers_is_refused() {
     let to = ActorAddress::new("default", "b", "y").unwrap();
     let call = |headers: Vec<(String, String)>| {
         build_request(
-            &Caller::Actor(from.clone()),
+            &Caller::Actor(from.clone(), None),
             &to,
             CallRequest {
                 method: "GET".into(),

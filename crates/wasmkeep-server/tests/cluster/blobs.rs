@@ -46,7 +46,7 @@ async fn class_node(
 }
 
 /// [`class_node`], its configuration changed by `configure` last.
-async fn class_node_with(
+pub(super) async fn class_node_with(
     cluster: Option<(&str, &Arc<dyn ObjectStore>)>,
     data: &Path,
     class: &str,
