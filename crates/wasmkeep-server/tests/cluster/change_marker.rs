@@ -274,8 +274,10 @@ async fn on_the_marker_a_node_reads_the_apps_keys_only_when_it_changed() {
         marker,
         reads_of(&reads, "changed")
     );
-    // A new version, then its marker: run within a few periods.
+    // A new version, then its marker: read within a few periods, then run
+    // once this node compiled it, which a loaded machine takes longer for.
     let seq = a.service.deploy_seq();
+    let current = reads_of(&reads, "current");
     app_ref(&bucket)
         .deploy(
             &deploy_runtime(),
@@ -284,10 +286,17 @@ async fn on_the_marker_a_node_reads_the_apps_keys_only_when_it_changed() {
         .await
         .unwrap();
     let started = tokio::time::Instant::now();
-    while a.service.deploy_seq() == seq {
+    while reads_of(&reads, "current") == current {
         assert!(
             started.elapsed() < A_FEW_PERIODS,
-            "the node did not run the new version within a few periods"
+            "the node did not read the new version within a few periods"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    while a.service.deploy_seq() == seq {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the node did not run the new version"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
