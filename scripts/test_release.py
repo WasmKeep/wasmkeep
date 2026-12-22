@@ -183,6 +183,11 @@ class Files(unittest.TestCase):
                 '(https://github.com/WasmKeep/wasmkeep/releases/tag/v0.13.0).\n')
         self.assertEqual(rb.bump_pinned(text, '0.13.0', '0.13.1'), text.replace('0.13.0', '0.13.1'))
 
+    def test_the_signing_identity_is_pinned(self):
+        text = ('cosign verify-blob --certificate-identity https://github.com/WasmKeep/wasmkeep/'
+                '.github/workflows/release.yml@refs/tags/v0.13.0 \\\n')
+        self.assertEqual(rb.bump_pinned(text, '0.13.0', '0.13.1'), text.replace('0.13.0', '0.13.1'))
+
     def test_history_is_not_pinned(self):
         for path in ('CHANGELOG.md', 'docs/adr/0043-rolling-upgrades.md', 'docs/deploy/upgrading-to-0.13.md',
                      'bench/README.md'):

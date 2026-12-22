@@ -133,6 +133,17 @@ const REFUSED: &[&str] = &[
     "RESTART",
 ];
 
+/// The first words of MariaDB's blocks, which hold statements of their own
+/// (`BEGIN` is in [`REFUSED`]).
+const BLOCKS: &[&str] = &["IF", "CASE", "LOOP", "WHILE", "REPEAT", "FOR"];
+
+/// Reserved words that begin one plain statement, never a block of several
+/// (which MariaDB runs outside a procedure too: `IF ... END IF`, `LOOP`).
+const PLAIN: &[&str] = &[
+    "SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "WITH", "VALUES", "TABLE", "CREATE",
+    "ALTER", "DROP", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "ANALYZE", "CALL",
+];
+
 /// The first words of statements MySQL commits on its own: refused in a
 /// `batch`, whose transaction they would end half way.
 const COMMITS: &[&str] = &[
@@ -188,14 +199,37 @@ pub(super) fn refused(sql: &str, in_batch: bool) -> Option<String> {
              connection"
         ));
     }
+    // A label (`a: LOOP`) begins a block too.
+    let labelled = !first.is_empty()
+        && past_comments(&start[first.len()..]).is_ok_and(|rest| rest.starts_with(':'));
+    if labelled || BLOCKS.contains(&first.as_str()) {
+        return Some(
+            "a block of statements is refused: one statement per call, or a batch of them".into(),
+        );
+    }
     if in_batch && COMMITS.contains(&first.as_str()) {
         return Some(format!(
             "{first} is refused in a batch: MySQL commits it on its own, which would end the \
              batch's transaction half way"
         ));
     }
-    if several(start) {
+    if several(start, b"'\"") {
         return Some("several statements in one string are refused: one per statement".into());
+    }
+    // Where a quoted text ends depends on the server's `sql_mode`, not
+    // known here: `NO_BACKSLASH_ESCAPES` makes a backslash a character of
+    // it, and `ANSI_QUOTES` makes `"..."` a name, where it always is one. A
+    // plain statement runs alone however it is read; any other must be one
+    // statement under every reading.
+    let after = start[first.len()..].chars().next();
+    let plain = first.is_empty()
+        || PLAIN.contains(&first.as_str()) && after.is_none_or(|c| c.is_ascii() && c != '$');
+    if !plain && (several(start, b"'") || several(start, b"")) {
+        return Some(
+            "the text may be several statements, by the server's sql_mode: give a value with a \
+             backslash as a parameter"
+                .into(),
+        );
     }
     None
 }
@@ -206,10 +240,8 @@ fn past_comments(sql: &str) -> Result<&str, String> {
     let mut rest = sql;
     loop {
         rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if let Some(after) = rest.strip_prefix('#') {
-            rest = after.find(['\n', '\r']).map_or("", |i| &after[i..]);
-        } else if dash_comment(rest) {
-            rest = rest.find(['\n', '\r']).map_or("", |i| &rest[i..]);
+        if rest.starts_with('#') || dash_comment(rest) {
+            rest = &rest[line_comment_len(rest)..];
         } else if let Some(after) = rest.strip_prefix("/*") {
             if after.starts_with('!') || after.starts_with("M!") {
                 return Err(
@@ -238,9 +270,18 @@ fn dash_comment(s: &str) -> bool {
     })
 }
 
+/// The bytes of the `#` or `-- ` comment `s` starts with: up to a line
+/// feed, as MySQL and MariaDB end one.
+fn line_comment_len(s: &str) -> usize {
+    s.find('\n').unwrap_or(s.len())
+}
+
 /// Whether a `;` outside quotes and comments is followed by anything but
-/// whitespace and comments.
-fn several(sql: &str) -> bool {
+/// whitespace and comments. An executable comment (`/*!`, `/*M!`) runs or
+/// not by the server's version, so from one on, any `;` but a last one
+/// counts. `escapes`: the quotes inside which a backslash takes the next
+/// character with it.
+fn several(sql: &str, escapes: &[u8]) -> bool {
     let bytes = sql.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -248,7 +289,7 @@ fn several(sql: &str) -> bool {
             q @ (b'\'' | b'"' | b'`') => {
                 i += 1;
                 while i < bytes.len() {
-                    if bytes[i] == b'\\' && q != b'`' {
+                    if bytes[i] == b'\\' && escapes.contains(&q) {
                         i += 2;
                         continue;
                     }
@@ -264,15 +305,11 @@ fn several(sql: &str) -> bool {
                 }
                 i += 1;
             }
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                    i += 1;
-                }
-            }
-            b'-' if dash_comment(&sql[i..]) => {
-                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                    i += 1;
-                }
+            b'#' => i += line_comment_len(&sql[i..]),
+            b'-' if dash_comment(&sql[i..]) => i += line_comment_len(&sql[i..]),
+            b'/' if sql[i..].starts_with("/*!") || sql[i..].starts_with("/*M!") => {
+                let rest = sql[i..].trim_end();
+                return rest.strip_suffix(';').unwrap_or(rest).contains(';');
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => match sql[i + 2..].find("*/") {
                 Some(end) => i += end + 4,
@@ -377,6 +414,30 @@ mod tests {
             ";COMMIT",
             "SELECT 1; COMMIT",
             "SELECT 1;SELECT 2",
+            "SELECT 1 /*! ; SELECT 2 */",
+            "SELECT 1 /*M! ; SELECT 2 */",
+            // A line comment ends at a line feed: nothing follows these.
+            "# a comment\rSELECT 1",
+            "-- a comment\rSELECT 1",
+            // Blocks, whatever they hold.
+            r"IF 1 THEN SELECT '\'; COMMIT; SELECT '\'; END IF",
+            "if 1 then select 1; end if",
+            "CASE 1 WHEN 1 THEN SELECT 1; END CASE",
+            "LOOP SELECT 1; END LOOP",
+            "WHILE 0 DO SELECT 1; END WHILE",
+            "REPEAT SELECT 1; UNTIL 1 END REPEAT",
+            "FOR i IN 1..2 DO SELECT i; END FOR",
+            "BEGIN NOT ATOMIC SELECT 1; END",
+            "IF",
+            "a: LOOP",
+            "a /* b */ :LOOP",
+            // One statement or several, by the server's sql_mode.
+            r"DO '\'; SELECT 2 -- '",
+            r#"DO "\"; SELECT 2 -- ""#,
+            r"IF 1 THEN SELECT '\'; SELECT 2; END IF -- '",
+            r#"IF 1 THEN SELECT "\"; SELECT 2; END IF -- ""#,
+            r"a: LOOP SELECT '\'; LEAVE a; END LOOP -- '",
+            r"select$a: LOOP SELECT '\'; LEAVE select$a; END LOOP -- '",
         ] {
             assert!(refused(sql, false).is_some(), "{sql:?}");
         }
@@ -389,7 +450,17 @@ mod tests {
             "SELECT \"a;b\", `c;d`",
             "SELECT 'it''s; fine'",
             "SELECT 'a\\'; b'",
+            r"INSERT INTO t VALUES ('it\'s; fine')",
+            r#"UPDATE t SET a = "\"; b""#,
+            r"(SELECT 'it\'s; fine')",
+            r"DO CONCAT('a\\b', 'c;d')",
+            r"SELECT 'C:\\dir;', '\\', 'x;y'",
+            "SELECT CASE a WHEN 1 THEN 'b;' ELSE IF(a, 'c', 'd') END FROM t",
+            "SELECT ':a'",
             "SELECT 1 /*! , 2 */",
+            "SELECT 1 /*! , 2 */;",
+            "# a comment\r\nSELECT 1",
+            "SELECT 1; -- done\rwith it",
             "SELECT --1",
             "(SELECT 1)",
             "INSERT INTO t VALUES (?)",

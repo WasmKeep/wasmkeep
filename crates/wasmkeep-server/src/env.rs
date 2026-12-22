@@ -112,25 +112,109 @@ enum Check {
 /// a server running as `euid`: `Err` says why not and how to fix it.
 #[cfg_attr(not(unix), allow(dead_code))]
 fn private_enough(mode: u32, owner: u32, euid: u32) -> Result<(), String> {
+    match open_to(mode, owner, euid) {
+        None => Ok(()),
+        Some((who, fix)) => Err(format!("{who}; it may hold secrets ({fix})")),
+    }
+}
+
+/// Who can open a file that should be private, and the fix; `None` when it
+/// is.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn open_to(mode: u32, owner: u32, euid: u32) -> Option<(String, &'static str)> {
     let shown = mode & 0o777;
     if mode & 0o007 != 0 {
-        return Err(format!(
-            "other users can open it (mode {shown:o}); it may hold secrets (chmod o= FILE)"
+        return Some((
+            format!("other users can open it (mode {shown:o})"),
+            "chmod o= FILE",
         ));
     }
     if mode & 0o020 != 0 {
-        return Err(format!(
-            "its group can write it (mode {shown:o}); it may hold secrets (chmod g-w FILE)"
+        return Some((
+            format!("its group can write it (mode {shown:o})"),
+            "chmod g-w FILE",
         ));
     }
     if mode & 0o040 != 0 && owner == euid && owner != 0 {
-        return Err(format!(
-            "its group can read it (mode {shown:o}) and it is the server's own file; it may \
-             hold secrets (chmod 600 FILE, or make root its owner and the server's group \
-             its group)"
+        return Some((
+            format!("its group can read it (mode {shown:o}) and it is the server's own file"),
+            "chmod 600 FILE, or make root its owner and the server's group its group",
         ));
     }
-    Ok(())
+    None
+}
+
+/// THE SWITCH for 0.18: `true` makes a connection file that is not private
+/// ([`check_connection_file`]) an error, as it is for an `--env` file. In
+/// 0.17 such a file is read, with a warning.
+const REFUSE_OPEN_CONNECTION_FILES: bool = false;
+
+/// Checks who can open a file of connection URLs, which can hold passwords
+/// (`--connection`, or `[dev] connections` when `dev`): the rule of
+/// [`read_file`]. The warning to log, if any: that 0.18 will refuse the
+/// file and how to fix it or, for `dev`, that its filesystem keeps no file
+/// modes. Neither it nor an error holds any of the file's content. What is
+/// not a regular file (a pipe) has no mode to judge.
+///
+/// # Errors
+/// The file is not private, once [`REFUSE_OPEN_CONNECTION_FILES`] is set.
+pub fn check_connection_file(
+    file: &std::fs::File,
+    path: &Path,
+    dev: bool,
+) -> Result<Option<String>, String> {
+    connection_file(file, path, dev, REFUSE_OPEN_CONNECTION_FILES)
+}
+
+#[cfg(unix)]
+fn connection_file(
+    file: &std::fs::File,
+    path: &Path,
+    dev: bool,
+    refuse: bool,
+) -> Result<Option<String>, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let shown = path.display();
+    let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let euid = rustix::process::geteuid().as_raw();
+    let (mode, owner) = (meta.permissions().mode(), meta.uid());
+    let Some((who, _)) = open_to(mode, owner, euid) else {
+        return Ok(None);
+    };
+    if dev {
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+        if !modes_kept(dir.unwrap_or(Path::new("."))) {
+            return Ok(Some(format!(
+                "{shown}: {who}; its filesystem keeps no file modes"
+            )));
+        }
+    }
+    // `chmod 600` on another user's file would take it from the server.
+    let fix = if owner == euid {
+        format!("chmod 600 {shown}")
+    } else {
+        format!("chmod 640 {shown}, with the server's group as its group")
+    };
+    if refuse {
+        Err(format!("{shown}: {who}; it can hold a password: {fix}"))
+    } else {
+        Ok(Some(format!(
+            "{shown}: {who}; it can hold a password, and WasmKeep 0.18 will refuse it: {fix}"
+        )))
+    }
+}
+
+#[cfg(not(unix))]
+fn connection_file(
+    _: &std::fs::File,
+    _: &Path,
+    _: bool,
+    _: bool,
+) -> Result<Option<String>, String> {
+    Ok(None)
 }
 
 /// `refused` for local values: a warning instead when the filesystem keeps
@@ -377,6 +461,45 @@ mod tests {
         ] {
             let e = private_enough(mode, owner, euid).unwrap_err();
             assert!(e.contains("chmod"), "{mode:o} {owner} {euid}: {e}");
+        }
+    }
+
+    /// A connection file others can open is read with a warning that names
+    /// it, the fix and 0.18, and refused once the switch is set; neither
+    /// text holds any of its content.
+    #[cfg(unix)]
+    #[test]
+    fn connection_files_others_can_open_are_warned_about() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("main.url");
+        std::fs::write(&path, "postgres://zquser:zqpass@zqhost/zqdb\n").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let mut open = vec![0o644, 0o604, 0o620];
+        if rustix::process::geteuid().as_raw() != 0 {
+            open.push(0o640);
+        }
+        for dev in [false, true] {
+            for mode in [0o600, 0o400] {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                for refuse in [false, true] {
+                    assert_eq!(connection_file(&file, &path, dev, refuse), Ok(None));
+                }
+            }
+            for &mode in &open {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+                let warning = connection_file(&file, &path, dev, false).unwrap().unwrap();
+                let refusal = connection_file(&file, &path, dev, true).unwrap_err();
+                assert!(warning.contains("0.18 will refuse it"), "{warning}");
+                for text in [&warning, &refusal] {
+                    assert!(
+                        text.contains(&format!("chmod 600 {}", path.display()))
+                            && text.contains(&format!("{mode:o}")),
+                        "{text}"
+                    );
+                    assert!(!text.contains("zq") && !text.contains("postgres"), "{text}");
+                }
+            }
         }
     }
 

@@ -1627,6 +1627,17 @@ fn leading_separators_and_carriage_returns_do_not_hide_a_keyword() {
     }
     assert!(super::sql::refused("(SELECT 1)", false).is_none());
     assert!(super::sql::refused("--x\rSELECT 1", false).is_none());
+    // Every white space PostgreSQL knows separates words.
+    for space in [' ', '\t', '\n', '\r', '\x0b', '\x0c'] {
+        for sql in [
+            format!("{space}COMMIT"),
+            format!("PREPARE{space}TRANSACTION 'a'"),
+        ] {
+            assert!(super::sql::refused(&sql, true).is_some(), "{sql:?}");
+        }
+        let sql = format!("{space}SET{space}LOCAL{space}work_mem = '1MB'");
+        assert!(super::sql::refused(&sql, true).is_none(), "{sql:?}");
+    }
 }
 
 #[test]

@@ -520,6 +520,16 @@ async fn every_refused_command_is_refused_before_anything_is_sent() {
         "SCRIPT\nKILL",
         "FUNCTION\nKILL",
         "SCRIPT\nDEBUG\nYES",
+        "SWAPDB\n0\n2",
+        "PUBLISH\n__sentinel__:hello\nx",
+        "SPUBLISH\n__sentinel__:hello\nx",
+        // Names no command can have.
+        "PING ",
+        "PI\0NG",
+        "\"PING\"",
+        "P\u{ef}NG",
+        "SCRIPT\nEXISTS ",
+        "XREAD\nCOUNT\n1\nSTREAMS:\nk\n0",
     ] {
         let e = post(&node, "a", "command", cmd).await;
         assert!(e.contains("NotAllowed"), "{cmd}: {e}");
@@ -536,6 +546,14 @@ async fn every_refused_command_is_refused_before_anything_is_sent() {
         post(&node, "a", "command", "XREAD\nCOUNT\n1\nSTREAMS\nBLOCK\n0").await,
         "Nil"
     );
+    let channel = "PUBLISH\nnews\n__sentinel__:hello";
+    assert_eq!(post(&node, "a", "command", channel).await, "Integer(0)");
+    // Data may hold any byte, and a group may have any name.
+    let s = key("st\0ream");
+    let group = format!("XGROUP\nCREATE\n{s}\nblock\n$\nMKSTREAM");
+    assert_eq!(post(&node, "a", "command", &group).await, "Status(\"OK\")");
+    let read = format!("XREADGROUP\nGROUP\nblock\nstreams\nCOUNT\n1\nSTREAMS\n{s}\n>");
+    assert_eq!(post(&node, "a", "command", &read).await, "Nil");
     // The server is still there for the next caller.
     assert_eq!(
         post(&node, "a", "command", "PING").await,

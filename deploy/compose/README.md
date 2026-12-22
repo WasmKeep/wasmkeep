@@ -178,7 +178,7 @@ here for `v0.17.4`:
 
 ```bash
 cosign verify ghcr.io/wasmkeep/wasmkeep:0.17.4 \
-  --certificate-identity https://github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v0.9.0 \
+  --certificate-identity https://github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v0.17.4 \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 

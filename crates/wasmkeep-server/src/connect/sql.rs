@@ -86,6 +86,10 @@ pub(super) fn refused(sql: &str, in_batch: bool) -> Option<String> {
     }
 }
 
+/// What PostgreSQL's scanner reads as white space (the vertical tab since
+/// PostgreSQL 16; an older server refuses the statement).
+const SPACE: [char; 6] = [' ', '\t', '\n', '\r', '\x0b', '\x0c'];
+
 /// `sql` past leading whitespace and comments.
 fn past_comments(sql: &str) -> &str {
     let mut rest = sql;
@@ -102,7 +106,7 @@ fn past_comments(sql: &str) -> &str {
 /// comment ends at a line feed or a carriage return, as PostgreSQL's
 /// scanner ends it; a `/* */` comment nests.
 fn skip_one(rest: &str) -> &str {
-    let rest = rest.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+    let rest = rest.trim_start_matches(SPACE);
     if let Some(after) = rest.strip_prefix("--") {
         return after.find(['\n', '\r']).map_or("", |i| &after[i..]);
     }
@@ -135,7 +139,7 @@ fn keywords(sql: &str) -> impl Iterator<Item = String> + '_ {
     let mut rest = sql;
     std::iter::from_fn(move || {
         loop {
-            rest = rest.trim_start_matches([' ', '\t', '\n', '\r', '\x0c']);
+            rest = rest.trim_start_matches(SPACE);
             if rest.starts_with("--") || rest.starts_with("/*") {
                 rest = skip_one(rest);
             } else {

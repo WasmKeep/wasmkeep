@@ -160,7 +160,7 @@ case, alone or in a pipeline or a block (which then sends nothing):
   `UNWATCH` (use `atomic`), `SELECT` (the database is the URL's), `AUTH`,
   `HELLO`, `CLIENT`, `RESET`, `QUIT`, `READONLY`, `READWRITE`, `ASKING`;
 - administration: `CONFIG`, `DEBUG`, `SHUTDOWN`, `REPLICAOF`, `SLAVEOF`,
-  `FAILOVER`, `FLUSHALL`, `FLUSHDB`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`,
+  `FAILOVER`, `FLUSHALL`, `FLUSHDB`, `SWAPDB`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`,
   `ACL`, `MODULE`, `CLUSTER`, `SCRIPT KILL`, `FUNCTION KILL`, and
   `SCRIPT DEBUG`, which turns the connection's next script into a
   debugging session;
@@ -171,11 +171,27 @@ case, alone or in a pipeline or a block (which then sends nothing):
   `FAILOVER` and `CLUSTER` above, on every binding whatever its mode
   (inside a script, the user's ACL decides: see
   [scripts need a narrowed Redis user](#scripts-need-a-narrowed-redis-user));
-- an empty command.
+- `PUBLISH` and `SPUBLISH` to a channel starting with `__sentinel__:`,
+  where sentinels announce themselves and their primary, on every binding
+  whatever its mode;
+- an empty command, and one whose name is not a command's: a name is 1 to
+  64 characters of `A-Z`, `a-z`, `0-9`, `_`, `.`, `|` and `-` (`GET`,
+  `JSON.GET`, `FT._LIST`). So is a sub-command of `SCRIPT` or `FUNCTION`,
+  and an option of `XREAD` or `XREADGROUP`, which must also be one the
+  node knows (`COUNT`, `BLOCK`, `GROUP`, `NOACK`, `CLAIM`, `STREAMS`).
+  Every other argument is data and may hold any bytes.
 
 The refusal list matches command names the node sees. It does not apply
 inside a script, to module commands, or to commands the server renamed;
-the Redis user's ACL is the control for those.
+the Redis user's ACL is the control for those. A script can publish: on a
+server sentinels watch, give the binding's user the channels the app uses
+and no other (`resetchannels &app:*`, rather than `&*`).
+
+**The database index is not a boundary.** The URL's index chooses where
+commands without one of their own go. `MOVE`, `COPY ... DB` and a script's
+`SELECT` reach the server's other databases, and channels are shared by
+all of them. What must be kept apart needs a server of its own, or a user
+whose ACL allows only its own keys and channels (`~app:* &app:*`).
 
 ### Scripts need a narrowed Redis user
 
@@ -207,7 +223,9 @@ To run scripts, give the binding a user without the two commands:
 ACL SETUSER app on >PASSWORD ~* &* +@all -migrate -cluster|meet
 ```
 
-or, on an existing user, `ACL SETUSER app -migrate -cluster|meet`. Do not
+or, on an existing user, `ACL SETUSER app -migrate -cluster|meet`. On a
+server sentinels watch, name the app's channels in place of `&*`, as
+[above](#refused-before-anything-is-sent). Do not
 use `-@dangerous` for this: it also takes `ROLE`, which a sentinel
 binding asks the primary at each open, and other commands an app may use.
 On the `default` user (a URL without a user name), scripts answer

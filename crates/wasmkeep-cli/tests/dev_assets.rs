@@ -59,6 +59,76 @@ fn dev_assets_build_watch_live_disk_and_refused_names() {
     until("/new.txt", (404, "not found\n"));
 }
 
+/// A `[dev] connections` file others can open is read, with one warning that
+/// names it and the fix, and holds no part of a URL.
+#[test]
+fn a_connections_file_others_can_open_starts_with_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    for (mode, warnings) in [(0o644, 1), (0o600, 0)] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("project");
+        std::fs::create_dir_all(dir.join("public")).unwrap();
+        std::fs::write(dir.join("public/index.html"), "first").unwrap();
+        let urls = dir.join("db.urls");
+        std::fs::write(&urls, "main=postgres://zquser:zqpass@127.0.0.9/zqdb\n").unwrap();
+        std::fs::set_permissions(&urls, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::write(
+            dir.join("wasmkeep.toml"),
+            "[app]\ntenant='acme'\nname='site'\n[assets]\ndir='public'\n[dev]\nconnections='db.urls'\n",
+        )
+        .unwrap();
+        let dev = support::start_dev(temp, dir, 600_000, Duration::from_secs(20));
+        let log = dev.log();
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("0.18")).collect();
+        assert_eq!(lines.len(), warnings, "{mode:o}: {log}");
+        for line in lines {
+            assert!(
+                line.contains("WARN") && line.contains("chmod 600") && line.contains("db.urls"),
+                "{line}"
+            );
+        }
+        assert!(
+            !log.contains("zq") && !log.contains("127.0.0.9") && !log.contains("postgres://"),
+            "{log}"
+        );
+    }
+}
+
+/// `serve --connection` does the same: the file is read, and one warning
+/// logged.
+#[test]
+fn a_connection_file_others_can_open_is_served_with_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+    for (mode, warnings) in [(0o644, 1), (0o600, 0)] {
+        let temp = tempfile::tempdir().unwrap();
+        let url = temp.path().join("main.url");
+        std::fs::write(&url, "postgres://zquser:zqpass@127.0.0.9/zqdb\n").unwrap();
+        std::fs::set_permissions(&url, std::fs::Permissions::from_mode(mode)).unwrap();
+        // Nothing to serve: it stops there, past the connections.
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+            .current_dir(temp.path())
+            .arg("serve")
+            .arg("--connection")
+            .arg(format!("main={}", url.display()))
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(log.contains("--actor"), "{log}");
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains("0.18")).collect();
+        assert_eq!(lines.len(), warnings, "{mode:o}: {log}");
+        for line in lines {
+            assert!(
+                line.contains("WARN") && line.contains("chmod 600") && line.contains("main.url"),
+                "{line}"
+            );
+        }
+        assert!(
+            !log.contains("zq") && !log.contains("127.0.0.9") && !log.contains("postgres://"),
+            "{log}"
+        );
+    }
+}
+
 /// An indexed asset replaced by a hard link to the `[dev] connections` file
 /// of URLs between two scans is never served: the read is judged on the
 /// file it opens, not on the last scan. The poll is long enough that no

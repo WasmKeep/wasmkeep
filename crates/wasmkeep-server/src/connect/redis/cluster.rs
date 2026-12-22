@@ -435,10 +435,7 @@ pub(crate) fn keys(args: &[Vec<u8>]) -> Result<Vec<&[u8]>, String> {
         }
         Spec::Script => from(3, count(args.get(2)).unwrap_or(0)),
         Spec::Streams => {
-            let streams = args
-                .iter()
-                .position(|a| a.eq_ignore_ascii_case(b"STREAMS"))
-                .map_or(n, |i| i + 1);
+            let streams = super::streams_at(args)?;
             from(streams, (n - streams.min(n)) / 2)
         }
         Spec::Sub(subs) => {
@@ -1525,6 +1522,10 @@ mod tests {
             ["d", "a", "b"]
         );
         assert_eq!(k(&["LMPOP", "2", "a", "b", "LEFT"]), ["a", "b"]);
+        assert_eq!(
+            k(&["XREADGROUP", "GROUP", "streams", "c", "STREAMS", "s1", ">"]),
+            ["s1"]
+        );
         assert_eq!(
             k(&["XREAD", "COUNT", "1", "STREAMS", "s1", "s2", "0", "0"]),
             ["s1", "s2"]

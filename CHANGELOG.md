@@ -22,6 +22,36 @@ The text under a version's heading is its GitHub release text
   actor. The run's pin is written to the archive; the staged database and the
   request go to the live bucket, where `--resume` finds them.
 
+### Changed
+
+- **Redis: the words of a command are checked.** A command's name is
+  limited to the characters a command can have: 1 to 64 of `A-Z`, `a-z`,
+  `0-9`, `_`, `.`, `|` and `-`, which module commands (`JSON.GET`) fit.
+  So are a sub-command of `SCRIPT` or `FUNCTION` and the options of `XREAD`
+  and `XREADGROUP`, which are now read with their values: a group or a
+  consumer may have any name, and an option the node does not know is
+  refused. Keys, values and other data are not restricted.
+- **Redis: `SWAPDB` is refused,** and so are `PUBLISH` and `SPUBLISH` to a
+  channel starting with `__sentinel__:`. The guide says why the database
+  index is not a boundary, and which channels to give a script's user.
+- **SQL connectors: the statement checks follow each server's own rules**
+  for comments and white space (MySQL, MariaDB and PostgreSQL). A statement
+  with an executable comment (`/*!`) holds no `;` after it but a last one.
+  On MySQL and MariaDB, a block of statements (`IF`, `CASE`, `LOOP`,
+  `WHILE`, `REPEAT`, `FOR`) is refused, and a statement other than a plain one (`SELECT`,
+  `INSERT`, `CREATE`...) must be one statement whatever the server's
+  `sql_mode` makes of a backslash.
+- **A connection URL file others can open is warned about,** once at start:
+  a `--connection` file, or `wasmkeep dev`'s `[dev] connections` file, that
+  fails the check `--env` files have (other users can open it, its group can
+  write it, or its group can read it while it is the server's user's own).
+  It is still read. **0.18 will refuse it.** The warning gives the fix:
+  `chmod 600`, or `0640` for root's with the server's group.
+- **Guest SQL cannot read `dbstat`** (nor `sqlite_dbpage`), or create a table
+  of that name. `wasmkeep actor sql` still can.
+- **`trim(x, set)` takes no memory beside its arguments,** however large the
+  set.
+
 ### Fixed
 
 - **`wasmkeep actor restore` of a large actor works in a bucket with a
@@ -56,6 +86,9 @@ The text under a version's heading is its GitHub release text
   chunk is now read at its place in the copy, under the same digest and
   membership checks. The archive format is unchanged: older versions read new
   archives, but still refuse a moved one.
+- **The install guides verify the current release.** The signing identity in
+  the single-node and the container guide's `cosign` commands was v0.9.0's,
+  so the check failed on a genuine download. The version bump now moves it.
 
 ## 0.17.4 (2026-12-22)
 

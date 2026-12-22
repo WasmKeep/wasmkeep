@@ -443,6 +443,65 @@ async fn statements_that_control_the_transaction_or_the_session_are_refused() {
     assert!(e.contains("NotAllowed") && e.contains("in a batch"), "{e}");
 }
 
+/// A MariaDB whose sessions read a backslash as a character
+/// (`NO_BACKSLASH_ESCAPES`): one statement at a time, as with any other
+/// `sql_mode`, and a backslash is data.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_statement_at_a_time_without_backslash_escapes() {
+    const ADMIN: &str = "WASMKEEP_TEST_MYSQL_ADMIN";
+    let (url, db) = database_or_skip!();
+    let dir = tempfile::tempdir().unwrap();
+    let node = Setup::new(&url, db).start(dir.path()).await;
+    let version = post(&node, "a", "query", "SELECT VERSION()").await;
+    if !version.contains("MariaDB") {
+        eprintln!("not a MariaDB: skipped");
+        return;
+    }
+    // `init_connect` is not run for an administrator: only this test's
+    // user gets the mode.
+    let user = table("k2mode");
+    let made = admin(
+        ADMIN,
+        &format!(
+            "CREATE USER '{user}'@'%' IDENTIFIED BY 'k2pw'; \
+             GRANT SELECT ON *.* TO '{user}'@'%'; \
+             SET GLOBAL init_connect = \"SET sql_mode = IF(CURRENT_USER() LIKE 'k2mode%', \
+             CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES'), @@sql_mode)\""
+        ),
+    );
+    if made.is_none() {
+        eprintln!("{ADMIN} is not set: skipped");
+        return;
+    }
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let after = rest.rsplit_once('@').unwrap().1;
+    let dir = tempfile::tempdir().unwrap();
+    let node = Setup::new(&format!("{scheme}://{user}:k2pw@{after}"), db)
+        .start(dir.path())
+        .await;
+    // The mode holds for a session's first call: a refused block opens
+    // none, so the query after it has it, and its backslash is data.
+    let mut blocks = Vec::new();
+    for block in [
+        r"IF 1 THEN DO '\'; DO 2; END IF -- '",
+        r"IF 1 THEN SELECT '\'; COMMIT; SELECT '\'; END IF",
+    ] {
+        blocks.push(post(&node, "a", "exec", block).await);
+        blocks.push(post(&node, "a", "batch", block).await);
+    }
+    let row = post(&node, "a", "query", r"SELECT @@sql_mode, '\'").await;
+    admin(
+        ADMIN,
+        &format!("SET GLOBAL init_connect = ''; DROP USER '{user}'@'%'"),
+    );
+    assert!(
+        blocks.iter().all(|b| b.contains("NotAllowed")),
+        "{blocks:?}"
+    );
+    assert!(row.contains("NO_BACKSLASH_ESCAPES"), "{row}");
+    assert!(row.ends_with(r#"Text("\\")"#), "{row}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn session_state_never_reaches_the_next_caller() {
     let (url, db) = database_or_skip!();

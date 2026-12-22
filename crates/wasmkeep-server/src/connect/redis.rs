@@ -350,13 +350,75 @@ pub(super) fn lifted_len(commands: &[Vec<Vec<u8>>]) -> usize {
     )
 }
 
+/// The longest a command's name, or another word the node reads, may be.
+const MAX_WORD: usize = 64;
+
+/// Whether `b` is a word of a command: its name, a sub-command's or an
+/// option's, as Redis, Valkey and their modules spell them (`GET`,
+/// `RESTORE-ASKING`, `JSON.GET`, `FT._LIST`). Every word the checks read
+/// has only these characters. Data (keys, values, a group's name) is never
+/// checked.
+fn is_word(b: &[u8]) -> bool {
+    (1..=MAX_WORD).contains(&b.len())
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'|' | b'-'))
+}
+
+/// Why `what` (a command's name, its sub-command or an option) is refused
+/// when it is not [`is_word`].
+fn not_a_word(what: &str) -> String {
+    format!("{what} is 1 to {MAX_WORD} characters of A-Z, a-z, 0-9, `_`, `.`, `|` and `-`")
+}
+
+/// Where the keys of an `XREAD` or an `XREADGROUP` start, past `STREAMS`
+/// (the end when it has none, which the server refuses), or why the
+/// command is refused. The options are read one by one with their values,
+/// as the server reads them: a group or a consumer may have any name, and
+/// after `STREAMS` every argument is a key or an id.
+fn streams_at(args: &[Vec<u8>]) -> Result<usize, String> {
+    let mut i = 1;
+    while let Some(option) = args.get(i) {
+        if !is_word(option) {
+            return Err(not_a_word("an option of XREAD or XREADGROUP"));
+        }
+        i += match option.to_ascii_uppercase().as_slice() {
+            b"STREAMS" => return Ok(i + 1),
+            b"BLOCK" => {
+                return Err(
+                    "XREAD or XREADGROUP with BLOCK is refused on a pooled connection".into(),
+                );
+            }
+            b"NOACK" => 1,
+            b"COUNT" | b"CLAIM" => 2,
+            b"GROUP" => 3,
+            // Whether it takes a value is not known: nothing past it can
+            // be read.
+            other => {
+                return Err(format!(
+                    "the option {} of XREAD or XREADGROUP is not one the node knows",
+                    String::from_utf8_lossy(other)
+                ));
+            }
+        };
+    }
+    Ok(args.len())
+}
+
+/// The channels sentinels announce themselves and their primary on: they
+/// are the sentinels' alone.
+const SENTINEL_CHANNELS: &[u8] = b"__sentinel__:";
+
 /// Why a command is refused before anything is sent (ADR 0032, section
 /// 4), or `None`: a command that would block a pooled connection, change
-/// it for the next caller, or administer the server.
+/// it for the next caller, or administer the server; or one whose name, or
+/// another word read here, is not [`is_word`].
 pub(super) fn refused(args: &[Vec<u8>]) -> Option<String> {
     let Some(name) = args.first() else {
         return Some("an empty command is refused".into());
     };
+    if !is_word(name) {
+        return Some(not_a_word("a command's name"));
+    }
     let upper = |b: &[u8]| b.to_ascii_uppercase();
     let name = upper(name);
     let named = String::from_utf8_lossy(&name).into_owned();
@@ -409,6 +471,8 @@ pub(super) fn refused(args: &[Vec<u8>]) -> Option<String> {
         "FAILOVER",
         "FLUSHALL",
         "FLUSHDB",
+        // It exchanges two databases for every client of the server.
+        "SWAPDB",
         "SAVE",
         "BGSAVE",
         "BGREWRITEAOF",
@@ -428,30 +492,32 @@ pub(super) fn refused(args: &[Vec<u8>]) -> Option<String> {
         return Some(format!("{named} is refused on a pooled connection"));
     }
     let second = args.get(1).map(|a| upper(a));
-    if matches!(name.as_slice(), b"SCRIPT" | b"FUNCTION")
-        && second.as_deref() == Some(b"KILL".as_slice())
-    {
-        return Some(format!("{named} KILL is refused on a pooled connection"));
+    if matches!(name.as_slice(), b"SCRIPT" | b"FUNCTION") {
+        if second.as_deref().is_some_and(|s| !is_word(s)) {
+            return Some(not_a_word(&format!("a sub-command of {named}")));
+        }
+        if second.as_deref() == Some(b"KILL".as_slice()) {
+            return Some(format!("{named} KILL is refused on a pooled connection"));
+        }
     }
     // It turns the connection's next script into a debugging session.
     if name == b"SCRIPT" && second.as_deref() == Some(b"DEBUG".as_slice()) {
         return Some("SCRIPT DEBUG is refused on a pooled connection".into());
     }
-    // `XREAD` and `XREADGROUP` block with `BLOCK` among their options,
-    // which come before `STREAMS`; after it, every argument is a key or an
-    // id, and a key may be named `BLOCK`.
+    // `XREAD` and `XREADGROUP` block with `BLOCK` among their options.
     if matches!(name.as_slice(), b"XREAD" | b"XREADGROUP") {
-        for a in &args[1..] {
-            let a = upper(a);
-            if a == b"STREAMS" {
-                break;
-            }
-            if a == b"BLOCK" {
-                return Some(format!(
-                    "{named} with BLOCK is refused on a pooled connection"
-                ));
-            }
-        }
+        return streams_at(args).err();
+    }
+    // On every binding, whatever its mode: sentinels may watch any server.
+    if matches!(name.as_slice(), b"PUBLISH" | b"SPUBLISH")
+        && args
+            .get(1)
+            .is_some_and(|c| c.starts_with(SENTINEL_CHANNELS))
+    {
+        return Some(format!(
+            "{named} to a channel starting with `__sentinel__:` is refused: only sentinels \
+             publish there"
+        ));
     }
     None
 }
@@ -1398,7 +1464,10 @@ mod tests {
             &["script", "debug", "yes"],
             &["xread", "COUNT", "1", "block", "0", "STREAMS", "s", "$"],
             &["FLUSHALL"],
+            &["swapdb", "0", "1"],
             &["hello", "3"],
+            &["PUBLISH", "__sentinel__:hello", "x"],
+            &["spublish", "__sentinel__:", "x"],
         ] {
             assert!(refused(&args(refused_one)).is_some(), "{refused_one:?}");
         }
@@ -1428,8 +1497,138 @@ mod tests {
             &["SCRIPT", "LOAD", "return 1"],
             &["XREAD", "COUNT", "1", "STREAMS", "block", "0"],
             &["GET", "multi"],
+            &["PUBLISH", "news", "__sentinel__:hello"],
         ] {
             assert_eq!(refused(&args(allowed)), None, "{allowed:?}");
+        }
+    }
+
+    /// A command's name, and each other word the checks read, has only the
+    /// characters such a word can have; what is data is never checked.
+    #[test]
+    fn the_words_of_a_command_are_words() {
+        let long = "X".repeat(MAX_WORD + 1);
+        let odd = [
+            "",
+            " ",
+            "PING ",
+            " PING",
+            "PI NG",
+            "PING\n",
+            "PI\0NG",
+            "PING\u{7f}",
+            "PING\u{e9}",
+            "PING*",
+            "\"PING\"",
+            &long,
+        ];
+        for word in odd {
+            for command in [
+                &[word][..],
+                &[word, "k"],
+                &["SCRIPT", word],
+                &["function", word, "x"],
+                &["XREAD", word, "1", "STREAMS", "s", "0"],
+                &["XREAD", "COUNT", "1", word, "s", "0"],
+                &["XREADGROUP", "GROUP", "g", "c", word, "STREAMS", "s", ">"],
+            ] {
+                assert!(refused(&args(command)).is_some(), "{command:?}");
+            }
+            for data in [
+                &["GET", word][..],
+                &["SET", word, word],
+                &["PUBLISH", word, word],
+                &["EVAL", word, "1", word],
+                &["SCRIPT", "LOAD", word],
+                &["XREAD", "STREAMS", word, "0"],
+                &["XREADGROUP", "GROUP", word, word, "STREAMS", word, ">"],
+                &["JSON.SET", word, word, word],
+            ] {
+                assert_eq!(refused(&args(data)), None, "{data:?}");
+            }
+        }
+        assert!(refused(&[b"PING\xff".to_vec()]).is_some());
+        assert_eq!(refused(&[b"GET".to_vec(), vec![0xff, 0]]), None);
+        // Names servers and modules have.
+        for name in [
+            "GET",
+            "BITFIELD_RO",
+            "RESTORE-ASKING",
+            "JSON.GET",
+            "FT.SEARCH",
+            "FT._LIST",
+            "_FT.CONFIG",
+            "TS.MRANGE",
+            "BF.ADD",
+            "TDIGEST.BYREVRANK",
+            "timeseries.CLUSTERSET",
+            "redisgears_2.TFCALL",
+            &"X".repeat(MAX_WORD),
+        ] {
+            assert_eq!(refused(&args(&[name, "k"])), None, "{name}");
+        }
+    }
+
+    /// The options of `XREAD` and `XREADGROUP` are read with their values:
+    /// a group or a consumer has any name, and an option the node does not
+    /// know is refused.
+    #[test]
+    fn stream_reads_are_read_option_by_option() {
+        for (command, at) in [
+            (&["XREAD", "STREAMS", "s", "0"][..], 2),
+            (&["XREAD", "count", "1", "streams", "s", "0"], 4),
+            (
+                &["XREADGROUP", "GROUP", "block", "block", "STREAMS", "s", ">"],
+                5,
+            ),
+            (
+                &[
+                    "XREADGROUP",
+                    "GROUP",
+                    "streams",
+                    "c",
+                    "NOACK",
+                    "CLAIM",
+                    "10",
+                    "COUNT",
+                    "1",
+                    "STREAMS",
+                    "s",
+                    ">",
+                ],
+                10,
+            ),
+            (&["XREAD", "COUNT"], 2),
+        ] {
+            assert_eq!(streams_at(&args(command)), Ok(at), "{command:?}");
+            assert_eq!(refused(&args(command)), None, "{command:?}");
+        }
+        for command in [
+            &[
+                "XREADGROUP",
+                "GROUP",
+                "streams",
+                "c",
+                "BLOCK",
+                "0",
+                "STREAMS",
+                "s",
+                ">",
+            ][..],
+            &[
+                "XREADGROUP",
+                "GROUP",
+                "g",
+                "c",
+                "block",
+                "0",
+                "STREAMS",
+                "s",
+                ">",
+            ],
+            &["XREAD", "LATER", "1", "STREAMS", "s", "0"],
+        ] {
+            assert!(refused(&args(command)).is_some(), "{command:?}");
         }
     }
 

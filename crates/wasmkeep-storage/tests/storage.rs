@@ -2168,6 +2168,66 @@ fn slow_string_functions_stop_at_the_sql_cpu_budget() {
     }
 }
 
+/// A guest does not read the virtual tables that describe the database
+/// file: they list the host's tables with their sizes.
+#[test]
+fn the_tables_that_describe_the_file_are_not_the_guests() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = rooted(StorageConfig::new(dir.path()))
+        .open("c", "a")
+        .unwrap();
+    for sql in [
+        "SELECT * FROM dbstat",
+        "SELECT count(*) FROM main.DbStat",
+        "SELECT s.name FROM \"dbstat\" AS s",
+        "SELECT sum(pgsize) FROM dbstat WHERE aggregate = 1",
+        "CREATE TABLE dbstat (x)",
+    ] {
+        let err = db.query(sql, &[]).unwrap_err();
+        assert_eq!(err.kind, SqlErrorKind::NotAllowed, "{sql}: {err:?}");
+    }
+    // Not built in today: refused either way.
+    db.query("SELECT * FROM sqlite_dbpage", &[]).unwrap_err();
+    // Nor through a view.
+    db.exec("CREATE VIEW sizes AS SELECT * FROM dbstat", &[])
+        .unwrap();
+    db.query("SELECT * FROM sizes", &[]).unwrap_err();
+    // A name of the guest's that only contains it is the guest's.
+    db.exec("CREATE TABLE dbstats (dbstat)", &[]).unwrap();
+    db.query("SELECT dbstat FROM dbstats", &[]).unwrap();
+}
+
+/// `trim` with a set as large as a value holds no list of the set's
+/// characters beside it: the process grows by no more than its arguments.
+#[cfg(target_os = "linux")]
+#[test]
+fn trim_with_a_large_set_takes_no_memory_of_its_own() {
+    fn peak_kib() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = rooted(StorageConfig::new(dir.path()))
+        .open("c", "a")
+        .unwrap();
+    // The last character is of two bytes, or of one: the same arguments
+    // but for the way the set is read.
+    let trim = |db: &mut wasmkeep_storage::ActorDb, last: &str| {
+        let set = format!("{}{last}", "b".repeat(4 << 20));
+        let sql = "SELECT trim(?1, ?2)";
+        let rows = db.query(sql, &[V::Text("ab".into()), V::Text(set)]);
+        assert_eq!(rows.unwrap().values, vec![vec![V::Text("a".into())]]);
+    };
+    trim(&mut db, "c");
+    let before = peak_kib();
+    trim(&mut db, "\u{e9}");
+    let grown = peak_kib() - before;
+    // A list of 8 bytes a character would be 32 MiB or more. A larger set
+    // would run into the event's CPU limit in a debug build.
+    assert!(grown < 16 << 10, "grew by {grown} KiB");
+}
+
 /// One statement that writes far more than the write-ahead log's cap is
 /// stopped while it runs, not only refused once the log is already full.
 #[test]

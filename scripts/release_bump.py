@@ -54,7 +54,7 @@ VERSION = re.compile(r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')
 
 # Release-pinned text in the docs, `{v}` standing for a version: links into
 # the repository at the release's tag, the Go module's install command, the
-# release's downloads and image. Bumped in every tracked Markdown file but
+# release's downloads, image and signing identity. Bumped in every tracked Markdown file but
 # the history (CHANGELOG.md, the ADRs, the upgrade pages, benchmark
 # results), which names old versions on purpose. check-versions.py fails
 # when one of these texts names another version than Cargo.toml's.
@@ -64,6 +64,7 @@ PINNED = [
     'github.com/WasmKeep/wasmkeep/releases/download/v{v}/',
     'github.com/wasmkeep/wasmkeep/sdks/go@v{v}',
     'ghcr.io/wasmkeep/wasmkeep:{v}',
+    'github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v{v}',
     'wasmkeep-{v}-x86_64-unknown-linux-gnu',
     'wasmkeep-{v}-aarch64-unknown-linux-gnu',
     'here for `v{v}`',
