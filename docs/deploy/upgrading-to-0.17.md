@@ -17,7 +17,8 @@ a time:
 | 0.17.2 | 0.17.1 |
 | **0.17.3** | 0.16.1, 0.17.2 |
 
-From 0.16.1, go straight to 0.17.3. A patch upgrade within 0.17 does not
+0.17.4 changes no protocol or storage format since 0.17.3, so the same
+sources apply. From 0.16.1, go straight to the latest patch. A patch upgrade within 0.17 does not
 change the app's upgrade floor. The 0.16-to-0.17 finalization and backfill
 steps below still apply when upgrading directly from 0.16.1.
 

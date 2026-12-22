@@ -13,7 +13,7 @@ upgrading page of the release you move to says
 [0.16.0](deploy/upgrading-to-0.16.md), [0.17](deploy/upgrading-to-0.17.md)):
 it is the rule for that release, and this page does not override it.
 
-- **From 0.16.1 to 0.17.3, or between 0.17 patches: one node at a
+- **From 0.16.1 to the latest 0.17, or between 0.17 patches: one node at a
   time.** [Upgrading to 0.17](deploy/upgrading-to-0.17.md) lists the
   pairs that were tested and the tracing configuration change in 0.17.1.
   A patch upgrade leaves the app's upgrade floor unchanged. From 0.16.1,

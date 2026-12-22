@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "wasmkeep-sdk"
-version = "0.17.3"
+version = "0.17.4"
 dependencies = [
  "wasip2",
  "wit-bindgen 0.63.0",
