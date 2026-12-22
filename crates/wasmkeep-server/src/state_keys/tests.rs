@@ -1231,12 +1231,17 @@ async fn no_debug_and_no_error_shows_a_key() {
     ] {
         shown.push_str(&format!(" {error} {error:?}"));
     }
-    for part in bytes[..KEY_LEN].windows(4) {
-        assert!(!shown.contains(&hex(part)), "{shown}");
-        assert!(!shown.contains(&format!("{part:?}")), "{shown}");
+    // Eight bytes of a key in a row, in hex or as numbers: the random ids that
+    // are shown cannot hold them by chance.
+    let secrets = [&bytes[..KEY_LEN], &[0x11; KEY_LEN], &[0x22; KEY_LEN]];
+    let leaks = |text: &str| {
+        secrets.iter().flat_map(|key| key.windows(8)).any(|part| {
+            let numbers = format!("{part:?}");
+            text.contains(&hex(part)) || text.contains(numbers.trim_matches(['[', ']']))
+        })
+    };
+    for key in secrets {
+        assert!(leaks(&hex(key)) && leaks(&format!("{key:?}")));
     }
-    assert!(
-        !shown.contains("1111") && !shown.contains("2222"),
-        "{shown}"
-    );
+    assert!(!leaks(&shown), "{shown}");
 }
