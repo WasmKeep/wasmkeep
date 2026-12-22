@@ -119,6 +119,7 @@ fn only_nodes_of_the_version_before_are_refused() {
         can_wasi3: false,
         can_pool_total: false,
         can_load_moves: false,
+        can_incarnations: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -870,6 +871,8 @@ async fn only_serving_peers_of_the_same_app_that_are_not_draining_are_chosen() {
         instance: None,
         can_place: false,
         can_load_moves: false,
+        can_incarnations: false,
+        believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,
@@ -953,6 +956,8 @@ async fn a_rewrite_skips_a_store_without_witness_open_for_an_earlier_head() {
         instance: None,
         can_place: false,
         can_load_moves: false,
+        can_incarnations: false,
+        believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,
@@ -1047,6 +1052,8 @@ async fn a_rewrite_sends_no_earlier_position_to_a_store_without_witness_open() {
         instance: None,
         can_place: false,
         can_load_moves: false,
+        can_incarnations: false,
+        believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,
@@ -1154,6 +1161,8 @@ async fn only_nodes_that_deliver_this_apps_alarms_share_the_sweep() {
         instance: None,
         can_place: false,
         can_load_moves: false,
+        can_incarnations: false,
+        believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,
@@ -1219,6 +1228,8 @@ async fn live_nodes_split_the_alarm_sweep_between_them() {
             instance: None,
             can_place: false,
             can_load_moves: false,
+            can_incarnations: false,
+            believed_until_ms: u64::MAX,
             pool_claims: std::collections::BTreeMap::new(),
             traces: false,
             seen: None,
@@ -1302,6 +1313,8 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_a_period_later() {
                     instance: None,
                     can_place: false,
                     can_load_moves: false,
+                    can_incarnations: false,
+                    believed_until_ms: u64::MAX,
                     pool_claims: std::collections::BTreeMap::new(),
                     traces: false,
                     seen: None,
@@ -1327,6 +1340,8 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_a_period_later() {
                     instance: None,
                     can_place: false,
                     can_load_moves: false,
+                    can_incarnations: false,
+                    believed_until_ms: u64::MAX,
                     pool_claims: std::collections::BTreeMap::new(),
                     traces: false,
                     seen: None,
@@ -1352,6 +1367,8 @@ async fn a_tls_node_publishes_its_pin_and_is_ready_a_period_later() {
                     instance: None,
                     can_place: false,
                     can_load_moves: false,
+                    can_incarnations: false,
+                    believed_until_ms: u64::MAX,
                     pool_claims: std::collections::BTreeMap::new(),
                     traces: false,
                     seen: None,
@@ -1461,6 +1478,8 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 instance: None,
                 can_place: false,
                 can_load_moves: false,
+                can_incarnations: false,
+                believed_until_ms: u64::MAX,
                 pool_claims: std::collections::BTreeMap::new(),
                 traces: false,
                 seen: None,
@@ -1486,6 +1505,8 @@ async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
                 instance: None,
                 can_place: false,
                 can_load_moves: false,
+                can_incarnations: false,
+                believed_until_ms: u64::MAX,
                 pool_claims: std::collections::BTreeMap::new(),
                 traces: false,
                 seen: None,
@@ -4195,6 +4216,7 @@ async fn a_node_lease_dated_ahead_is_logged() {
         can_wasi3: false,
         can_pool_total: false,
         can_load_moves: false,
+        can_incarnations: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -4385,6 +4407,7 @@ fn listed(id: &str, state: wasmkeep_cluster::node_lease::NodeState, age: Duratio
         can_wasi3: false,
         can_pool_total: false,
         can_load_moves: false,
+        can_incarnations: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -6453,7 +6476,7 @@ async fn a_peer_load_is_fresh_for_three_periods_from_its_first_sighting() {
         instance: Some("beef".into()),
         ..node_info("p")
     };
-    let view = |n: &NodeInfo| HashMap::from([("p".to_owned(), Peer::of(n).unwrap())]);
+    let view = |n: &NodeInfo| HashMap::from([("p".to_owned(), Peer::of(n, 10_000).unwrap())]);
     let first = view(&info(1_000, 40));
     let peer = &first["p"];
     assert!(peer.can_place);
@@ -6480,7 +6503,7 @@ async fn a_peer_load_is_fresh_for_three_periods_from_its_first_sighting() {
         can_place: false,
         ..node_info("p")
     };
-    let peer = Peer::of(&old).unwrap();
+    let peer = Peer::of(&old, 10_000).unwrap();
     assert!(!peer.can_place);
     assert_eq!(peer.seen.unwrap().load.actor_room, None);
 }
@@ -6496,7 +6519,7 @@ async fn a_peers_serving_time_counts_without_a_break_and_restarts_with_its_proce
         version: "0.10.0".into(),
         ..node_info("p")
     };
-    let view = |n: &NodeInfo| HashMap::from([("p".to_owned(), Peer::of(n).unwrap())]);
+    let view = |n: &NodeInfo| HashMap::from([("p".to_owned(), Peer::of(n, 10_000).unwrap())]);
     let since = |v: &HashMap<String, Peer>| v["p"].serving_since.map(|s| s.elapsed());
     let first = view(&info(DrainState::Serving, "one"));
     assert_eq!(first["p"].version, "0.10.0");
@@ -6559,6 +6582,7 @@ fn node_info(id: &str) -> NodeInfo {
         can_wasi3: false,
         can_pool_total: false,
         can_load_moves: false,
+        can_incarnations: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -8657,20 +8681,20 @@ async fn idle_sweep_election_ignores_a_lower_id_0_10_peer() {
     b.peers
         .write()
         .unwrap()
-        .insert("a".into(), Peer::of(&info).unwrap());
+        .insert("a".into(), Peer::of(&info, 10_000).unwrap());
     assert!(!b.collects_expiry(), "older peer leads expiry");
     assert!(b.sweeps_idle(), "older peer cannot suppress the sweep");
     info.version = "0.11.0".into();
     b.peers
         .write()
         .unwrap()
-        .insert("a".into(), Peer::of(&info).unwrap());
+        .insert("a".into(), Peer::of(&info, 10_000).unwrap());
     assert!(!b.sweeps_idle(), "lower-id sweep peer wins");
     info.drain = Some(DrainState::Draining);
     b.peers
         .write()
         .unwrap()
-        .insert("a".into(), Peer::of(&info).unwrap());
+        .insert("a".into(), Peer::of(&info, 10_000).unwrap());
     assert!(b.sweeps_idle());
 }
 
@@ -8703,7 +8727,7 @@ async fn idle_sweep_loop_elects_one_node_and_recovers_a_pass() {
     b.peers
         .write()
         .unwrap()
-        .insert("a".into(), Peer::of(&info).unwrap());
+        .insert("a".into(), Peer::of(&info, 10_000).unwrap());
     let key = released(&a, "loop").await;
     tokio::time::advance(Duration::from_secs(30 * 60)).await;
     for _ in 0..100 {
@@ -8936,6 +8960,8 @@ async fn a_witness_whose_process_stops_is_away_not_leaving() {
         instance: None,
         can_place: false,
         can_load_moves: false,
+        can_incarnations: false,
+        believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,

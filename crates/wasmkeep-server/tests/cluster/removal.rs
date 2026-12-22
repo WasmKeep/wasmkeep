@@ -23,7 +23,7 @@ const VERSION: &str = "0.15.0";
 /// A node of 0.15 serving the test actor as classes `t` (`existing`
 /// access) and `v` (`open`), ended records removed a second after their
 /// last write, `adjust` applied last.
-async fn removing(
+pub(super) async fn removing(
     id: &str,
     data: &Path,
     store: &Arc<dyn ObjectStore>,
@@ -65,7 +65,11 @@ async fn removing_under(
 }
 
 /// What `class/name`'s ownership key holds, if anything.
-async fn owners_key(store: &Arc<dyn ObjectStore>, class: &str, name: &str) -> Option<OwnerObject> {
+pub(super) async fn owners_key(
+    store: &Arc<dyn ObjectStore>,
+    class: &str,
+    name: &str,
+) -> Option<OwnerObject> {
     owners_key_under(store, "", class, name).await
 }
 
@@ -95,7 +99,7 @@ async fn owners_key_under(
 }
 
 /// The keys under `prefix`, relative to the bucket.
-async fn keys_under(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<String> {
+pub(super) async fn keys_under(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<String> {
     use futures_util::TryStreamExt as _;
     store
         .list(Some(&object_store::path::Path::from(prefix)))
@@ -125,7 +129,7 @@ async fn generation_floor_under(store: &Arc<dyn ObjectStore>, prefix: &str) -> u
 }
 
 /// Waits (`within` at most) until `cond` holds.
-async fn within(what: &str, within: Duration, mut cond: impl AsyncFnMut() -> bool) {
+pub(super) async fn within(what: &str, within: Duration, mut cond: impl AsyncFnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + within;
     loop {
         if cond().await {

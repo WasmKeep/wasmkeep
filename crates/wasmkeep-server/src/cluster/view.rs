@@ -1617,6 +1617,7 @@ impl Cluster {
                 .collect();
         }
         self.note_multi_app(&nodes);
+        self.note_incarnations(all);
         let mixed = older_nodes(&self.node_id, &nodes);
         let period = u64::try_from(self.heartbeat_every.as_millis()).unwrap_or(u64::MAX);
         let logged = self
@@ -1640,7 +1641,7 @@ impl Cluster {
         // speak HTTP, over TLS or not.
         let mut peers: HashMap<String, Peer> = nodes
             .iter()
-            .filter_map(|n| Some((n.id.clone(), Peer::of(n)?)))
+            .filter_map(|n| Some((n.id.clone(), Peer::of(n, self.heartbeat_horizon_ms)?)))
             .collect();
         // A suspicion concerns the instance that failed: a node whose
         // heartbeat shows another one (it restarted) is chosen again at once

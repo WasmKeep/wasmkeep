@@ -544,7 +544,7 @@ Usage: `wasmkeep actor restore [OPTIONS] --bucket <BUCKET> <ACTOR>`
 | `--from-env <FILE>` |  | The archive's AWS_* settings, for an archive under other credentials, region or endpoint than the live bucket, which keeps the environment's |
 | `--run <RUN>` |  |  |
 | `--if-head <IF_HEAD>` |  | Refuse if the owner's flushed head changed (GEN:TXID) |
-| `--wait <WAIT>` | `60` | Seconds to wait for an outcome (maximum 3000); requests expire after 50 minutes |
+| `--wait <WAIT>` | `120` | Seconds to wait for an outcome (maximum 3000); requests expire after 50 minutes |
 | `--no-wait` |  | Return immediately; the request remains live for 50 minutes |
 
 #### `wasmkeep actor accept-loss`

@@ -177,6 +177,21 @@ impl Actor for TestActor {
         {
             alarms::set_alarm(now_ms() + 1_500);
         }
+        // Actors named call-on-init... ask an actor, from on-init, for the
+        // caller's incarnation it sees: `GET /init-called` says whether it
+        // saw none (1) or one (2).
+        if actors::self_address().name.starts_with("call-on-init") && get("init_called") == 0 {
+            let seen = answer(actors::call(
+                &format!("{}/echo", actors::self_address().class),
+                &actors::Request {
+                    method: "POST".into(),
+                    path: "/header?name=x-wasmkeep-caller-incarnation".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
+            ));
+            set("init_called", if seen == "200:none" { 1 } else { 2 });
+        }
         // Armed by `GET /init-park`: once, park responses, then clear or
         // postpone the alarm.
         let port = get("init_park_port");
@@ -782,6 +797,7 @@ impl http::Guest for TestActor {
                 http::respond_headers(out, 200, &headers, b"cookies\n");
                 return;
             }
+            (Method::Get, "/init-called") => get("init_called").to_string(),
             (Method::Get, "/slept") => get("slept").to_string(),
             (Method::Post, "/caller") => request
                 .headers()
@@ -790,7 +806,7 @@ impl http::Guest for TestActor {
                 .map_or("none".to_owned(), |v| {
                     String::from_utf8_lossy(v).into_owned()
                 }),
-            (Method::Get, "/header") => {
+            (Method::Get | Method::Post, "/header") => {
                 let name = query_param(&full, "name").unwrap_or_default();
                 request
                     .headers()

@@ -15,11 +15,30 @@ a proxy on that machine? 0.18 refuses it, because no firewall in front of the
 machine sees that traffic. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) has the setting that
 allows it.
 
+### Added
+
+- **An actor can tell that its caller was restored.** Calls between actors
+  carry `x-wasmkeep-caller-incarnation` and `x-wasmkeep-incarnation`, set by
+  the host: `actor restore` and a delete change the value, a failover or a
+  deploy does not ([calls between actors](docs/concepts.md#incarnations),
+  [#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
+
 ### Changed
 
 - **Outbound HTTP to the node's own addresses is refused,** public ones
   included; `--allow-outbound ADDRESS` allows one, and the node logs the value
   to give. Calls between actors are not affected ([#904](https://github.com/WasmKeep/wasmkeep/pull/904)).
+- **`wasmkeep actor restore` needs every node of the app at 0.18,** stopped
+  ones included (`wasmkeep cluster forget` removes one that is not coming
+  back). Just after an upgrade or a node's start it first waits about 45
+  seconds, and says so; it waits 120 seconds for its outcome by default,
+  not 60 ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
+- **During the upgrade, use the 0.18 command for `actor restore`.** An older
+  one still gets a restore done by an older node, uncounted. The restore
+  itself loses nothing; until a 0.18 node runs the actor, a restored shard of
+  a map behaves as on 0.17. An actor restored before the upgrade gets a new
+  incarnation once, at its first event on 0.18
+  ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
 
 ## 0.17.6 (2026-12-22)
 

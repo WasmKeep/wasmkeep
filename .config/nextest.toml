@@ -55,6 +55,11 @@ test-group = 'big-room'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
 [[profile.default.overrides]]
+# A restore by the real binary, whose node waits 41 s before the first.
+filter = 'binary(=actor_restore_large)'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
+[[profile.default.overrides]]
 # The strict snapshot across SQLite's lock page needs a database past
 # 1 GiB: a sparse file, read, checksummed and encoded twice (the single
 # read and the old two reads it is checked against). About 25 s in a debug

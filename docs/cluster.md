@@ -710,7 +710,8 @@ signature: HMAC-SHA256, keyed with a random secret the first node stores at
 path, body, calling actor, chain of waiting actors, the calling node's app,
 a timestamp and a nonce
 unique to each send (valid for a minute, and accepted once). Only a signed call's
-caller (`x-wasmkeep-caller`) and chain are believed, so a client cannot pass
+caller (`x-wasmkeep-caller`, and `x-wasmkeep-caller-incarnation` between
+nodes of 0.18 or later) and chain are believed, so a client cannot pass
 for an actor or reach an `internal` class, and a call cycle across nodes is
 refused instead of deadlocking. The secret itself never travels; a malformed
 one in the bucket stops calls between nodes rather than weakening them.

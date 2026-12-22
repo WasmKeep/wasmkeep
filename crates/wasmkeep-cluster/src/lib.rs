@@ -47,6 +47,7 @@ pub mod failover;
 pub mod generation_floor;
 pub mod hold_cell;
 pub mod holds;
+pub mod incarnation;
 pub mod lease;
 pub mod lease_removal;
 pub mod legacy_layout;

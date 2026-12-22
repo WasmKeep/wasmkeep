@@ -352,6 +352,9 @@ actor of the same tenant and waits for the answer.
   client may do. In a cluster that includes calls from a node still
   talking plain HTTP to one that refuses it (a rollout done in the wrong
   order, see [cluster](cluster.md)): treat them like any client's.
+- Two more headers name the incarnation of the caller and of the callee,
+  which changes when an actor is restored or deleted
+  ([below](#incarnations)).
 - A call that would come back to an actor already waiting in the chain (A
   calls B calls A) is refused with `reentrant` instead of deadlocking.
 - **Several at once**: `calls.call-many([(address, request), ...])` (Rust
@@ -383,6 +386,33 @@ actor of the same tenant and waits for the answer.
   to have arrived whole already. Through another node there is no such
   case: the node that forwards the request sends the 100 itself, and the
   body is read and discarded like any other.
+
+### Incarnations
+
+Since 0.18, a call from an actor carries two more headers, which tell
+whether either actor was restored or deleted since they last spoke:
+
+| Header | Value |
+| --- | --- |
+| `x-wasmkeep-caller-incarnation` | the calling actor's incarnation |
+| `x-wasmkeep-incarnation` | the called actor's own |
+
+An incarnation is `<scope>.<n>`: 16 lowercase hex digits, a dot, and a
+decimal number without leading zeros, such as `3f9a1c0e5b7d2a44.2`. `n`
+grows by one with each `wasmkeep actor restore` of the actor. `scope`
+changes when the actor is deleted and used again, and when the whole app is
+restored or recreated. A failover, a move, a restart, an upgrade or a
+deploy changes neither. (Two more things change the scope, once: the first
+restore of an actor created before 0.18, and the first event on 0.18 of an
+actor an older node restored.) Compare `n` only between two values of the same
+scope; two scopes have no order.
+
+The host sets both, and removes them from what a guest or a client sends.
+Either can be missing: on a call from outside or from the front, while a
+node older than 0.18 runs one of the two actors, on a call made during the
+caller's first `on-init`, and after `delete-self-durable` in the same event.
+Missing means not known; treat the call as you did before
+([ADR 0049](adr/0049-sharding-on-the-directory.md#amendment-of-2026-12-22-the-host-says-which-incarnation-calls)).
 
 ## WebSockets
 

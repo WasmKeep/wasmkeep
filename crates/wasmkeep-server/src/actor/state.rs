@@ -126,6 +126,11 @@ pub(super) struct ActorState {
     /// service.
     pub(super) secrets_blocked: Arc<std::sync::atomic::AtomicBool>,
     pub(super) address: ActorAddress,
+    /// The app's epoch (`ActorConfig::blob_epoch`), part of every actor's
+    /// incarnation.
+    pub(super) epoch: Arc<str>,
+    /// What this hold knows of its incarnation (`incarnation.rs`).
+    pub(super) incarnation: Option<super::incarnation::Known>,
     /// Its app's metric labels ([`crate::metrics::app_labels`]).
     pub(super) app_labels: Arc<str>,
     /// Its app, `tenant/app`, for log lines (ADR 0038, section 9).
@@ -1210,6 +1215,7 @@ impl ActorState {
             return None;
         }
         self.install_call_context().await;
+        self.stamp_incarnation(&mut req);
         let Some(live) = self.live.as_mut() else {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
@@ -1341,6 +1347,7 @@ impl ActorState {
         let ctx = CallContext {
             service: self.service.get().cloned(),
             me: self.address.clone(),
+            incarnation: self.incarnation(),
             chain: Arc::clone(&self.chain),
             deadline: tokio::time::Instant::now() + (wall - super::call_margin(wall)),
         };
@@ -1853,6 +1860,8 @@ impl ActorState {
             Err(e) => return Err(format!("reading the blob incarnation: {e}")),
         };
         let new_incarnation = crate::blobs::random_id().map_err(|e| format!("{e:?}"))?;
+        // The next life's is not this one's.
+        self.incarnation = None;
         if let Some(mut live) = self.live.take() {
             let _ = live.store.data_mut().drain_db().await;
         }
@@ -2233,6 +2242,11 @@ impl ActorState {
                     return Err(e);
                 }
             };
+            // Read here, not per call (ADR 0049, amendment of 2026-12-22).
+            if let Err(e) = self.learn_incarnation(&mut db) {
+                self.db = Some(db);
+                return Err(e);
+            }
             let mut host = ActorHost::new(
                 db,
                 Arc::clone(&self.sockets),
@@ -2342,6 +2356,7 @@ impl ActorState {
             self.abandon(&e);
             return Err(e);
         }
+        self.begin_life_after_uncounted().await?;
 
         self.install_call_context().await;
         let live = self.live.as_mut().ok_or("actor not ready")?;
@@ -2390,18 +2405,20 @@ impl ActorState {
             live.store.data_mut().end_event_streams();
             let version = self.class.version.clone();
             let recorded = version.clone();
-            with_db(&mut live.store, move |db| {
-                db.end_event()?;
-                db.set_meta(INIT_VERSION_KEY, &recorded)
+            let epoch = Arc::clone(&self.epoch);
+            let incarnation = with_db(&mut live.store, move |db| {
+                db.end_event().map_err(|e| e.to_string())?;
+                super::incarnation::record_init(&epoch, db, &recorded)
             })
             .await
-            .map_err(|e| format!("{e:#}"))?
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{e:#}"))??;
             live.store.data_mut().init_version = Some(version);
+            let wasi3 = live.proxy.wasi3();
+            self.set_incarnation(incarnation);
             // A WASI 0.3 instance never outlives an event, `on-init`'s
             // included (ADR 0048, section 4): the event that follows runs
             // on a fresh instance, which finds `on-init` done.
-            if live.proxy.wasi3() {
+            if wasi3 {
                 // A failed drain gave the hold up and closed the database:
                 // the next instance must not open it unheld.
                 if !self.drop_instance().await {
@@ -2450,6 +2467,8 @@ impl ActorState {
             self.drop_hold(Dropped::Failure);
             self.live = None;
             self.db = None;
+            // Read again with the database: a durable delete may be done.
+            self.incarnation = None;
             return None;
         }
         // Host bookkeeping, microseconds on the actor's own connection:
@@ -2459,6 +2478,10 @@ impl ActorState {
             db.alarm()
         });
         let delete = live.store.data().delete_requested;
+        if delete {
+            // Here, before any way out: the next life's is not this one's.
+            self.incarnation = None;
+        }
         // `delete-self-durable` already recorded the delete (ADR 0028).
         let host = live.store.data_mut();
         host.end_event_streams();

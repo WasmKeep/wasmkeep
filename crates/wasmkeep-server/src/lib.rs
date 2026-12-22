@@ -58,7 +58,8 @@ pub use actor::hold_node_upload_budget;
 pub use actor::{ActorConfig, ActorService, Starting};
 pub use cluster::{
     ClusterConfig, ClusterPlaintext, ClusterTlsConfig, DEFAULT_HEARTBEAT, IMPLICIT_APP_NAME,
-    NodeProcess, failover_wait_default, heartbeat_horizon_ms, older_nodes_advice,
+    NodeProcess, actor_restore_settle, failover_wait_default, heartbeat_horizon_ms,
+    older_nodes_advice,
 };
 pub use egress::{EgressPolicy, IpRange};
 pub use env::ActorEnv;

@@ -41,6 +41,8 @@ fn peer(place: bool, seen: Option<Load>, written_at: u64) -> Peer {
         instance: Some("beef".into()),
         can_place: place,
         can_load_moves: false,
+        can_incarnations: false,
+        believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: seen.map(|load| Seen {

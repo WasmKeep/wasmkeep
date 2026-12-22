@@ -67,6 +67,8 @@ pub(super) fn state(
         moves: Arc::default(),
         secrets_blocked: Arc::default(),
         address,
+        epoch: "6e340b9cffb37a98".into(),
+        incarnation: None,
         class,
         runtime,
         storage,
@@ -826,6 +828,7 @@ async fn check_self_delete(failure: &'static str) {
                 with_guest(s, &wasm);
                 restored(s).await;
                 s.prepare().await.unwrap().unwrap();
+                assert!(s.incarnation().is_some());
                 let host = s.live.as_mut().unwrap().store.data_mut();
                 host.delete_requested = true;
                 let named = match failure {
@@ -844,13 +847,15 @@ async fn check_self_delete(failure: &'static str) {
                     s.held.is_none(),
                     s.live.is_none(),
                     s.db.is_none(),
+                    // Whatever the way out, the deleted life's is not kept.
+                    s.incarnation().is_none(),
                 )
             })
         })
         .await
         .unwrap();
     assert_eq!(self_deletes(), (done, failed + 1), "{failure}");
-    assert_eq!(result, (true, true, true, true), "{failure}");
+    assert_eq!(result, (true, true, true, true, true), "{failure}");
     f.mailboxes.hibernate(&address);
 }
 

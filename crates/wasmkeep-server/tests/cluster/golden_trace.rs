@@ -48,6 +48,9 @@
 //! amendment of 2026-12-22, 0.17.6): two pages of what it and the segments
 //! after it hold differ, no request does. The incarnation, random, is
 //! masked.
+//! And the segment of the first `on-init` holds the actor's life id beside
+//! its version (ADR 0049, amendment of 2026-12-22, 0.18.0): two pages of it
+//! differ, no request does. The id, random, is masked.
 //!
 //! A second, separate trace (`golden_trace_idle_pass.txt`) records the
 //! idle pass of ADR 0042, section 3: writes, a hibernation, and the pass a
@@ -536,7 +539,7 @@ fn ltx(bytes: &[u8], nonces: &[String], version: &str, labels: &mut Labels) -> S
             if volatile {
                 format!("{pgno}:volatile")
             } else {
-                let data = without_incarnation(masked(data, version.as_bytes()));
+                let data = without_life(without_incarnation(masked(data, version.as_bytes())));
                 format!(
                     "{pgno}:{:016x}",
                     wasmkeep_storage::ltx::page_checksum(*pgno, &data)
@@ -568,6 +571,19 @@ fn without_incarnation(mut data: Vec<u8>) -> Vec<u8> {
         let (key, rest) = data[i..].split_at_mut(KEY.len());
         if key == KEY && rest[..16].iter().all(u8::is_ascii_hexdigit) {
             rest[..16].fill(b'v');
+        }
+    }
+    data
+}
+
+/// `data` with the random life id beside every `life` key (ADR 0049,
+/// amendment of 2026-12-22) replaced by as many `v`s.
+fn without_life(mut data: Vec<u8>) -> Vec<u8> {
+    const KEY: &[u8] = b"life";
+    for i in 0..data.len().saturating_sub(KEY.len() + 32) {
+        let (key, rest) = data[i..].split_at_mut(KEY.len());
+        if key == KEY && rest[..32].iter().all(u8::is_ascii_hexdigit) {
+            rest[..32].fill(b'v');
         }
     }
     data
