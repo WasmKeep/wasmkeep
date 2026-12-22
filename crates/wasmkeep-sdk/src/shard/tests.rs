@@ -2068,10 +2068,20 @@ fn incarnation_vectors() {
                 };
                 assert_eq!(got, p[2], "{line}");
             }
+            "inspect" => {
+                let view = ShardView::decode(&bytes_of(p[1])).unwrap();
+                let latest = view.ranges.iter().map(|r| r.latest);
+                let latest: Vec<_> = latest
+                    .map(|v| v.map_or("-".to_owned(), |v| v.to_string()))
+                    .collect();
+                assert!(view.marks && view.change.as_ref().unwrap().kept == (p[2] == "1"));
+                assert_eq!(latest.join(","), p[3], "{line}");
+                assert_eq!(view.encode(), bytes_of(p[1]), "{line}");
+            }
             other => panic!("{other}"),
         }
     }
-    assert_eq!(seen.len(), 8, "{seen:?}");
+    assert_eq!(seen.len(), 9, "{seen:?}");
     // A copy once emptied belongs to the source last heard.
     let mut mark = mark_of(&["3", "00112233445566aa.0", "00112233445566aa.1", "0011"]);
     mark.emptied();
@@ -2156,5 +2166,5 @@ fn advice_vectors() {
         assert_eq!(restore::advice(&names, &report), want, "{line}");
         seen += 1;
     }
-    assert_eq!(seen, 7);
+    assert_eq!(seen, 9);
 }

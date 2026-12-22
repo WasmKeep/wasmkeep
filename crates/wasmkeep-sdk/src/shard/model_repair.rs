@@ -358,8 +358,12 @@ pub(super) fn repair_once(w: &World) -> Result<Report, Error> {
 }
 /// Held, repaired and lifted, until `check` has nothing to say and nothing
 /// moves: how many times that took, or what is left.
-pub(super) fn repair_and_lift(w: &World, second: &BTreeSet<Vec<u8>>) -> String {
-    let mut twice = 0;
+pub(super) fn repair_and_lift(w: &World) -> String {
+    repair_checked(w, true)
+}
+/// [`repair_and_lift`]; `rows`: every row it takes must be served after it at
+/// a higher version, which holds where clients deleted nothing.
+pub(super) fn repair_checked(w: &World, rows: bool) -> String {
     for round in 0..4 {
         let before = w.rows();
         for _ in 0..2_000 {
@@ -373,23 +377,15 @@ pub(super) fn repair_and_lift(w: &World, second: &BTreeSet<Vec<u8>>) -> String {
         let report = w.report(Some(SHARDS - 1));
         let served = w.served();
         let after = w.rows();
-        let (known, gone): (Vec<_>, Vec<_>) = before
+        let gone = before
             .difference(&after)
             .filter(|(k, _, v)| served.get(k).is_none_or(|s| s < v))
-            .partition(|(_, value, _)| second.contains(value));
-        twice += known.len();
-        if !gone.is_empty() {
-            return format!("LOST {} rows after lift {round}", gone.len());
+            .count();
+        if rows && gone > 0 {
+            return format!("LOST {gone} rows after lift {round}");
         }
         if report.clean() && w.quiescent() {
-            return format!(
-                "ok, {round} repairs{}",
-                if twice > 0 {
-                    ", a write of a second server gone"
-                } else {
-                    ""
-                }
-            );
+            return format!("ok, {round} repairs");
         }
         w.set_hold(Some("m"));
         let mut io = Io {
@@ -403,13 +399,12 @@ pub(super) fn repair_and_lift(w: &World, second: &BTreeSet<Vec<u8>>) -> String {
         let r = repair::run(&Names::new("kv", "m"), &mut io);
         let served = w.served();
         let after = w.rows();
-        let (known, gone): (Vec<_>, Vec<_>) = before
+        let gone = before
             .difference(&after)
             .filter(|(k, _, v)| served.get(k).is_none_or(|s| s < v))
-            .partition(|(_, value, _)| second.contains(value));
-        twice += known.len();
-        if !gone.is_empty() {
-            return format!("LOST {} rows in repair {round}", gone.len());
+            .count();
+        if rows && gone > 0 {
+            return format!("LOST {gone} rows in repair {round}");
         }
         match r {
             Ok(r) if r.clean() => w.set_hold(None),

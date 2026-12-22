@@ -582,30 +582,37 @@ restore, then run `check` and `repair`. This holds for a whole app and for
 that nobody started. A policy stops on a `check` line when it can see one,
 but that is not the safeguard: the hold is. Once the map is clean and the
 hold is lifted, call `Admin::auto` again; the policy stays stopped (`held`)
-until you do.
+until you do. Restore everything you mean to **before the first `repair`**; to
+restore again after one, lift the hold and set it again.
 
 With no hold, from 0.18 (every node, and the SDK the shards are built with):
 
 - A shard put back in the middle of a change no longer empties the copy its
-  target holds. The target keeps it, the change is cancelled if its source
-  can still serve, and `check` reports it. Hold the map and run `repair`.
-- **One loss is left.** A call that empties the copy (`reset` or `drop`) may
-  leave the source just before its restore and reach the target after it.
-  If it runs before the restored source's first call, it is obeyed. The rows
-  lost are those the same call would have deleted just before the restore,
-  and that the restore took from the source. Held, the target refuses it.
+  target holds. The target keeps it and `check` says `kept`. If the source had
+  not sealed the change, it cancels it and waits for you: hold the map and run
+  `repair`. If it had, it sends the copy again and the change ends by itself.
+- **A call on its way when a shard is restored can still empty a copy.** A
+  `reset` or a `drop` sent before the restore of its source is obeyed until the
+  target hears the restored source on that change. The rows lost are those it
+  would have deleted just before the restore, and that the restore took from
+  the source. One sent before a second restore of the target can empty that
+  target after its source deleted its rows: the range is `lost` already, and the
+  rows are in the target's history (see the table below). Held, a target
+  refuses all of them.
 - **Two shards put back into a change that had ended wait for you.** Each
   has a part, and no shard serves the range until you choose (below). 0.17
   copied again by itself there, and could lose the later rows. Under the hold
   both versions end the same way.
+- A source put back beside a target that already serves the range can leave both
+  serving, and `repair` does not always end it
+  ([#919](https://github.com/WasmKeep/wasmkeep/issues/919)).
 
 **A backup restored whole** puts each actor back at the moment the run read
-it, in the order of the names, class by class. Held, checked and repaired, it
-ends as it did before 0.18. With no hold, a change needs you if it was still
-copying when the run read its source, and over when the run read the map.
-That takes a change that ends during the run, and a directory class whose
-name sorts after the shards'. With the default names (`directory`, then
-`kv`), the map is read first and this cannot happen.
+it. The run reads several at once, about in the order of their names, class by
+class. Held, checked and repaired, the map ends as it did before 0.18. With no
+hold, a change needs you if it was still copying when the run read its source,
+and over when the run read the map: unlikely, since it takes a change that ends
+between those two reads, but not excluded.
 
 1. **Hold the map.** Deploy the shard class with the configuration value
    `WASMKEEP_SHARD_HOLD` naming the map (map names separated by commas, or
@@ -749,7 +756,7 @@ What `repair` leaves in the report is yours. Do this by hand, then run
 | Line | What to do |
 | --- | --- |
 | `none` after an `aside` | The range was set aside where no complete copy serves it. Two `aside` lines for it: see [above](#a-range-set-aside-on-two-shards). One: export the aside rows, then put back the shard the directory names to a point where it served the range, or restore the map to a point with no change in progress. `Admin::clear_aside` refuses to reopen anything while `check` is not complete (`silent`, `beyond`, `no-number`, `no-keeper`, `no-map`), since a shard that did not answer could hold that range (0.17.4). |
-| `incoming` and `orphan` of one shard, with a copy kept (0.18) | The source of that copy was put back by a restore with no hold. Hold the map and run `repair`: it opens the copy if it is sealed and the map names its shard, and sets it aside otherwise. |
+| `kept S OP` (0.18), then `incoming` and `orphan` of `S` | The source of the copy that `S` holds was put back by a restore with no hold. With `ends` after it, the source ends the change by itself once the map is not held, and the line does not block. Otherwise hold the map and run `repair`: it opens the copy if it is sealed and the map names its shard, and sets it aside otherwise. |
 | `aside` after a cancelled change | The target's copy of a change `repair` cancelled (0.17): kept, since it may hold writes the source lost in its restore. The report is clean. Export it and compare it with what the source serves; rewrite any newer keys through the map, then drop the copy with `Admin::clear_aside`. |
 | `two`, `unnamed` | Put back the shard the directory does not name (`wasmkeep actor restore`) to a point after its change ended, or restore the whole map to a point with no change in progress. Export its rows first (`wasmkeep actor export`) if both shards may have taken writes since: no rule can choose between them. |
 | `lost S OP RANGE` | The source `S` has deleted some or all of the range's rows, and the shard the map names serves none of it: writes the source deleted after the target's copy are on no shard. A source still `cleaning` stops deleting once its target refuses `open`, but not while the target answers that it ended the change, so export what the source holds first (`wasmkeep actor export`). Put back the change's target (the map names it) to a point after it opened the range. Putting back the source `S` to its `committed` step does not bring the range back: writes after the commit went to the target, and the source's copy lacks them. When several changes are past their commit over the range, the line names the newest. `repair` refuses while the report has this line. |

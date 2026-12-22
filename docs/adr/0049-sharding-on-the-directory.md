@@ -2239,7 +2239,8 @@ holds a copy of another incarnation of its source.
   version, two flags, the two texts and a token. A target of 0.17 left the
   column empty and leaves it as it finds it.
 - **An older incarnation is refused**, `409 stale: ...`: same scope, lower
-  count. The call left before a restore.
+  count. The call left before a restore. Obeyed, a late `drop` could take the
+  copy that a later incarnation had filled and sealed.
 - **Any other new one is recorded**, and in the bucket before the answer:
   same scope and a higher count, or another scope, which has no order. The
   copy is then **kept**.
@@ -2259,9 +2260,12 @@ it, and clients write there. Were it kept, its source, put back to before its
 seal, would serve the range as well, with nothing to end one of the two. The
 two servers that such a restore already makes are `check`'s and `repair`'s, as
 before. Nothing is deleted at the target, which refuses `drop` and `reset` of
-an open range. What is lost is what the *restored source* takes meanwhile, a
-second server the map does not name: `repair` sets its range aside, and those
-writes are the operator's to export.
+an open range. What can be lost is what the *restored source* takes meanwhile, a
+second server the map does not name. `repair` sets its range aside if it
+forgets the change, and those writes are then the operator's to export. If the
+change instead goes on from its commit, the source's cleaning deletes them with
+the rest of the range. A source that has given the change up can also stay
+beside its open target ([#919](https://github.com/WasmKeep/wasmkeep/issues/919)).
 
 ### What the source does
 
@@ -2273,26 +2277,44 @@ writes are the operator's to export.
   carries a **token**, and the source sends `reset` once more with it. The
   target empties the copy only for its own latest token. It draws another
   each time it hears of another incarnation, so a `reset` sent before that is
-  refused. Without this, two shards put back into the same change waited for
-  each other for ever.
+  refused. A page refused as kept leads there too. Without this, two shards put
+  back into the same change waited for each other for ever, and so did a source
+  put back while it sent its copy again.
 - **Under the hold** a source says so in its `reset` and `drop`, and a held
   target refuses one that does not, `503 held: ...`. Only a source that
   `repair` steps speaks under the hold; any other such call left before it.
 
 ### What is still lost, and when
 
-**A `reset` or a `drop` that left the source before its restore, and runs at
-the target after it and before the restored source's first call, is obeyed.**
-Nothing the target knows tells it from the same call a moment earlier; a
-second confirmation would travel the same way. The rows it deletes are those
-that call would have deleted just before the restore: the source held them
-then, and the restore took them from it. No other row is ever lost by it. In
-the model's states with a `reset` on its way, it empties such rows when the
-map is not held, and none when it is. The hold closes it, and so the rule for
-the operator is one line: **restore a shard under the hold.**
+Three calls are obeyed that should not be, all with **no hold**. Each deletes
+rows of the target's copy:
 
-A restore made while `repair` is running is not covered: its calls say that
-their source is held.
+1. **A `drop` or a `reset` that left the source before its restore** and runs at
+   the target after it, before the target has heard the restored source on this
+   change. Nothing the target knows tells it from the same call a moment
+   earlier, and a second confirmation would travel the same way. The rows it
+   deletes are those that call would have deleted just before the restore: the
+   source held them then, and the restore took them from it. The target hears a
+   source only through the calls of the change they share. If the restored
+   source has no such change, or does not run, this stays open until `repair`
+   ends the copy.
+2. **The same `reset` with the copy's token**, its source put back between
+   sending it and its arrival. The same rows, for the same reason.
+3. **A `reset` from before a restore of the *target***
+   ([#922](https://github.com/WasmKeep/wasmkeep/issues/922)). It takes a target
+   put back twice, the second time after its source had deleted its rows. The
+   range is then already `lost` to the live map, and the `reset` empties what
+   the target had left. The rows are in the target's history.
+
+Under the hold a target refuses all three, since they do not say that their
+source is held. So the rule for the operator is one line: **restore a shard
+under the hold**, and before any `repair`. After a step of `repair` under the
+same hold, a call can say that its source is held and still outlive a restore:
+`repair` can return with a move running, and a call it gave up on can arrive
+later. Restore again only under a new hold.
+
+A page of the copy counted short can lose writes when the target is put back
+([#920](https://github.com/WasmKeep/wasmkeep/issues/920)), in 0.17 as here.
 
 After a `repair` ended a kept copy's change, a second restore of the source to
 a point past its commit can read that end as an opening. This was so in 0.17.
@@ -2339,17 +2361,15 @@ was missing.
 
 It renews the epoch, so every actor has a new scope and every copy in
 progress is kept at its source's next call. Each actor comes back at the
-moment it was read. A backup reads the actors in the order of their names,
-the directory's class with the others:
+moment it was read. A backup reads several actors at once, about in the order
+of their names, class by class. The names are the app's, so any order between
+the two shards, the keeper and the directory is possible.
 
 - **Held, checked and repaired, as the guide says, it ends exactly as with
-  0.17**, and so it does with no hold when the directory's class is listed
-  before the shards' (`directory` before `kv`): the map is then older than
-  every shard, and never names a target whose source was read before its seal.
-- **With no hold and the directory listed after the shards**, a change that
-  was before its seal when its source was read, and over when the map was
-  read, needs the operator. It takes a change that ends within one run,
-  between those two reads.
+  0.17**, whatever the order.
+- **With no hold**, a change that was before its seal when its source was read,
+  and over when the map was read, now needs the operator. That takes a change
+  that ends within one run, between those two reads: unlikely, not excluded.
 
 ### Versions side by side
 
@@ -2363,26 +2383,35 @@ the directory's class with the others:
   ends with an error, and `check`'s advice says the same: which shards run
   which side of 0.18, and to finish the deployment. The shards of a map run
   one component, so this lasts as long as a rollout.
+- **The `kept` line of `check`** is Rust's, and TypeScript's once it has these
+  rules. The `check` of Go, Python and C reads the same shards and calls it a
+  change in progress.
 - An SDK rolled back to 0.17 keeps what the column holds and applies none of
   these rules.
 
 ### Tests
 
 The model has the restores of a source, of its target and of both, any number
-of each, with new scopes among them, under late, lost and repeated calls. No
-cleanup may take a row that its source does not hold. Two exact schedules that
-lost rows in 0.17 are cases of their own, with two that did not and must not
-start to. The random schedules with no restore assert that no copy is kept and
-no call refused as old. Every pair of restores that ends with the operator is
-walked to its end both ways: the range is served, and a write there is still
-there after a kill. `crates/wasmkeep-server/tests/cluster/shard_restored.rs`
-does it once on real nodes, with real `actor restore`s.
+of each, with new scopes among them, in splits, merges and splits that
+reopened. Clients write and delete, operators cancel, actors die, and calls
+are lost, late or repeated, under the default settings and shorter ones. After
+every event, **no value that a client was told is written may have left its
+last shard**, unless a restore took it or a client wrote or deleted over it.
+With thousands of histories it finds #920 and #922 by itself.
+
+The schedules that lost rows in 0.17 are cases of their own, with those that did
+not and must not start to. The random schedules with no restore assert that no
+copy is kept and no call refused as old. Pairs of restores that end with the
+operator are walked to their end both ways: the range is served, and a write
+there is still there after a kill.
+`crates/wasmkeep-server/tests/cluster/shard_restored.rs` does it once on real
+nodes, with real `actor restore`s.
 
 **Five tests changed their end.** They put a source back with no hold and
 expected it to copy again and finish. They now expect the copy to be kept, with
 every row, `check` to name it, and a held repair to end it:
 `restores_of_each_actor_stop_the_policy_or_start_nothing`,
-`an_older_source_round_never_replaces_a_newer_copy`,
-`a_source_put_back_inside_its_round_never_keeps_a_newer_copy`,
-`a_source_put_back_between_two_attempts_of_a_page_never_keeps_the_later_one`
-and `a_source_put_back_before_its_first_page_never_keeps_the_target_copy`.
+`an_older_source_round_leaves_a_newer_copy_to_a_repair`,
+`a_source_put_back_inside_its_round_leaves_a_newer_copy_to_a_repair`,
+`a_source_put_back_between_two_attempts_of_a_page_leaves_the_copy_to_a_repair`
+and `a_source_put_back_before_its_first_page_leaves_the_copy_to_a_repair`.

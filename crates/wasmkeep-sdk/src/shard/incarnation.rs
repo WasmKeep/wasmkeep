@@ -147,11 +147,17 @@ impl CopyMark {
             None => Err(invalid()),
         };
         let (began, heard) = (one()?, one()?);
+        let token = r.bytes().ok_or_else(invalid)?.to_vec();
+        let kept = flags & KEPT != 0;
+        // A kept copy with no token would be emptied by any `reset`.
+        if kept && token.is_empty() {
+            return Err(invalid());
+        }
         Ok(Self {
             began,
             heard,
-            token: r.bytes().ok_or_else(invalid)?.to_vec(),
-            kept: flags & KEPT != 0,
+            token,
+            kept,
             emptying: flags & EMPTYING != 0,
         })
     }

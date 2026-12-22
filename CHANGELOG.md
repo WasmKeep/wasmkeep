@@ -18,14 +18,16 @@ The text under a version's heading is its GitHub release text
   [#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
 - **`Admin::advice(&report)`, for a sharded map after a restore**: what to do
   about a report of `check` or `repair`, with each copy's rows and versions
-  and the calls to make (Rust SDK,
+  and the calls to make. `check` also names a copy a shard keeps (`kept`) (Rust
+  SDK,
   [#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
 
 ### Changed
 
-- **A shard put back in the middle of a change waits for `repair`; it no longer
-  copies again by itself** (Rust SDK). The other shard keeps its copy, which can
-  hold writes the restore took back, and `check` reports it. **When both shards
+- **A shard put back in the middle of a change, before its seal, gives the
+  change up; it no longer copies again** (Rust SDK). The other shard keeps its
+  copy, which can hold writes the restore took back, `check` reports it and
+  `repair` ends it. **When both shards
   are put back into a change that had ended, no shard serves the range until an
   operator chooses.** Before, the source copied again, and later rows could be
   lost. Restore a shard under the hold, as before
@@ -51,8 +53,11 @@ The text under a version's heading is its GitHub release text
   map, a split or a merge running, and `actor restore` of the shard giving its
   range, with no hold. The restored shard emptied the other's copy, which could
   be the only one with the writes the restore took back. A page or a cleanup sent
-  before the restore could do the same after it. Rust SDK 0.18, and every node at
-  0.18. One case is left without the hold; the guide describes it
+  before the restore could do the same after it. It takes the Rust SDK of 0.18
+  and every node at 0.18. An app that calls `shard::node::serve_with` itself
+  moves to `serve_from`: the first is deprecated, and has none of this. **With no
+  hold, a call already on its way at the restore can still empty a copy**; the
+  guide says when
   ([#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
 - **`Admin::clear_aside` can end a range set aside on both shards.** It refused
   both, and only a restore of the map was left

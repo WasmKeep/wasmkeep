@@ -1261,7 +1261,7 @@ fn reopened_frames(seed: u64) -> (Vec<Frame>, Clients) {
 ///   restore: the restored source's rows, never the newer copy of a round
 ///   the restore took back, nor a mix of the two.
 #[test]
-fn an_older_source_round_never_replaces_a_newer_copy() {
+fn an_older_source_round_leaves_a_newer_copy_to_a_repair() {
     let seed = 36;
     let (f, c) = reopened_frames(seed);
     let (source, target) = (shard(0), shard(1));
@@ -1383,9 +1383,9 @@ fn kept_copy_is_repaired(w: &World, c: &Clients, case: &str) -> Option<(u64, Hel
 }
 
 /// Each base of `f` with the source put back alone to each earlier frame of
-/// `olders`, the policy off and a source that never gives up (the restore
-/// comes a minute after the base, past the model's give-up, and a cancel
-/// would drop the target's copy before the source sent anything): every
+/// `olders`, the policy off, and a source that never gives up, gives up
+/// before it sent anything (the restore comes a minute after the base, past
+/// the model's give-up) or takes the default hour, in turn: every
 /// alarm runs, one server per point throughout, the target's round never
 /// goes down, and the map settles. Returns the number of cases and those
 /// where a key reads other than what the shard serving it held at the
@@ -1402,10 +1402,13 @@ fn source_put_back(
     let (mut cases, mut ends) = (0, (0, 0));
     for &base in bases {
         for &t in olders.iter().filter(|t| **t < base) {
-            let case = format!("base {base}, source put back to frame {t}");
+            let give_up_after_ms = [0, small().give_up_after_ms, 3_600_000][cases % 3];
+            let case = format!(
+                "base {base}, source put back to frame {t}, give up after {give_up_after_ms}"
+            );
             let w = restored_with(
                 Config {
-                    give_up_after_ms: 0,
+                    give_up_after_ms,
                     ..small()
                 },
                 seed,
@@ -1471,7 +1474,7 @@ fn source_put_back(
 /// its grant and the target holds pages (its seal of round 1 included); the
 /// source is put back to every earlier frame of the change.
 #[test]
-fn a_source_put_back_inside_its_round_never_keeps_a_newer_copy() {
+fn a_source_put_back_inside_its_round_leaves_a_newer_copy_to_a_repair() {
     let seed = 36;
     let (f, c) = reopened_frames(seed);
     let (source, target) = (shard(0), shard(1));
@@ -1762,7 +1765,7 @@ fn lost_page_frames(seed: u64, walk: bool, lost: u32) -> (Vec<Frame>, Clients) {
 /// put back to every earlier frame of the change, for a walk page and for a
 /// page of `delta`, over several seeds.
 #[test]
-fn a_source_put_back_between_two_attempts_of_a_page_never_keeps_the_later_one() {
+fn a_source_put_back_between_two_attempts_of_a_page_leaves_the_copy_to_a_repair() {
     let (source, target) = (shard(0), shard(1));
     let mut total = 0;
     let mut failures = Vec::new();
@@ -1868,7 +1871,7 @@ fn lost_progress_frames(seed: u64, lost: u32) -> (Vec<Frame>, Clients) {
 /// sent, the source must not take the target's `have` and cursor as its
 /// own.
 #[test]
-fn a_source_put_back_before_its_first_page_never_keeps_the_target_copy() {
+fn a_source_put_back_before_its_first_page_leaves_the_copy_to_a_repair() {
     let (source, target) = (shard(0), shard(1));
     let nothing_sent = [&b"wk-sent:"[..], &0u64.to_be_bytes()].concat();
     let (mut total, mut asked) = (0, 0);

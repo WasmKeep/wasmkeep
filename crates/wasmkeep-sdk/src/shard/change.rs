@@ -1084,7 +1084,10 @@ fn reset_target<E: Env>(
     match answer {
         Ok((200, body)) if body == u64s(&[1]) => {}
         Ok((200, _)) => return Ok(Next::Yield),
-        Ok((409, body)) if is_kept(&body) => return kept(env, row, now),
+        // Past the seal, the token was no longer the target's: asked again.
+        Ok((409, body)) if is_kept(&body) && row.sealed != row.round => {
+            return kept(env, row, now);
+        }
         _ => return failed(env, row, now),
     }
     row.have = Some(0);
@@ -1209,28 +1212,19 @@ fn send<E: Env>(env: &mut E, row: &ChangeRow, page: &Page) -> Result<Sent, Error
         _ => Sent::Failed,
     })
 }
-/// How long a source past its seal waits before it asks a target that keeps
-/// its copy again.
-const KEPT_RETRY_MS: u64 = 60_000;
 /// The target keeps a copy of another incarnation of this source: this one
 /// was put back by a restore (ADR 0049, amendment of 2026-12-22). Before the
 /// seal the change is cancelled: this source holds every row it serves, and
 /// the copy stays at the target for `check` and `repair`. Past the seal it
-/// never serves again by itself: it keeps its step and its rows, and says so
-/// in its outcomes.
+/// never serves the range again and holds every row it sent: it has the
+/// copy emptied, by the token of the target's refusal, and sends it again.
 fn kept<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
-    outcome(env, &row.request, row.op, "kept", now)?;
-    let open =
-        matches!(row.step, Step::Copying) || (row.step == Step::Closed && row.sealed != row.round);
-    if open {
-        cancel_now(env, row, now, "kept")?;
-        return Ok(Next::Continue);
+    if row.sealed == row.round {
+        return reset_target(env, row, now, None);
     }
-    row.retry_at = now.saturating_add(KEPT_RETRY_MS);
-    row.backoff = KEPT_RETRY_MS;
-    row.have = None;
-    save(env, row)?;
-    Ok(Next::Later(row.retry_at))
+    outcome(env, &row.request, row.op, "kept", now)?;
+    cancel_now(env, row, now, "kept")?;
+    Ok(Next::Continue)
 }
 /// A page of the next `seq`, with a new id, recorded in the source's mark
 /// (#686); the caller flushes before it leaves.
@@ -2065,6 +2059,11 @@ fn page<E: Env, S: Store>(
         if let Some(refused) = hear(env, &mut row, caller)? {
             return Ok(refused);
         }
+        // The second lock: no row is known to be lost without it. A source
+        // sends its next page only if its mark is the copy's last page, and
+        // then the copy holds nothing it does not know; any other is behind
+        // and sends `reset`. It ends the change at the first page all the
+        // same, rather than mix two pasts in one copy.
         if keeps(&row) {
             return text_answer(409, KEPT_COPY);
         }
@@ -2128,7 +2127,9 @@ fn page<E: Env, S: Store>(
 /// Whether the target keeps this copy: another incarnation of its source
 /// than the one that began it has called. The source was put back by a
 /// restore, and may lack rows the copy holds: no page is added to it, and no
-/// call deletes any of it. A range already opened is no longer a copy.
+/// call deletes any of it. A range already opened is no longer a copy: `drop` and
+/// `reset` never touch it, so nothing is lost by this; keeping it would only
+/// end the change of a source that serves the range too.
 fn keeps(row: &ChangeRow) -> bool {
     row.copy.kept && row.step == Step::Incoming
 }

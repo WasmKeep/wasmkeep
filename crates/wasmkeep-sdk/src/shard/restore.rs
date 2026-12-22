@@ -266,6 +266,11 @@ pub enum Line {
     Ungranted { shard: u64, op: u64 },
     /// A target's change that no source's change names.
     Orphan { shard: u64, op: u64 },
+    /// A target that keeps its copy (0.18): its source was put back by a
+    /// restore. Blocks unless that source is past its seal (`ends`): it then
+    /// ends the change by itself, once the map is not held. Rust and
+    /// TypeScript name it; to the other SDKs' `check` it is a `change`.
+    Kept { shard: u64, op: u64, ends: bool },
     /// A source put back into its closed window behind its change: its
     /// target was activated, or the map names it, so a reopening would make
     /// two servers. Blocks until `repair` takes it on from its commit.
@@ -290,7 +295,10 @@ impl Line {
     pub fn blocks(&self) -> bool {
         !matches!(
             self,
-            Self::Aside { .. } | Self::Change { .. } | Self::NotHeld(_)
+            Self::Aside { .. }
+                | Self::Change { .. }
+                | Self::NotHeld(_)
+                | Self::Kept { ends: true, .. }
         )
     }
 }
@@ -339,6 +347,9 @@ impl std::fmt::Display for Line {
             Self::Ungranted { shard, op } => write!(f, "ungranted {shard} {op}"),
             Self::Orphan { shard, op } => write!(f, "orphan {shard} {op}"),
             Self::Behind { shard, op } => write!(f, "behind {shard} {op}"),
+            Self::Kept { shard, op, ends } => {
+                write!(f, "kept {shard} {op}{}", if *ends { " ends" } else { "" })
+            }
             Self::Aside { shard, lo, hi, .. } => write!(f, "aside {shard} {}", span(*lo, *hi)),
             Self::Change { shard, op, step } => write!(f, "change {shard} {op} {step}"),
             Self::NotHeld(n) => write!(f, "not-held {n}"),
@@ -601,6 +612,13 @@ pub fn analyze(
         };
         let me = names.shard(n);
         let op = c.op.unwrap_or(0);
+        if c.kept {
+            let past = |s: &ChangeView| {
+                s.op == c.op && s.peer == me && s.sealed == s.round && s.step != "cancelling"
+            };
+            let ends = moving.iter().any(|(_, s)| past(s));
+            lines.push(Line::Kept { shard: n, op, ends });
+        }
         if !moving.iter().any(|(_, s)| s.op == c.op && s.peer == me) && !asked_again(op, &me) {
             lines.push(Line::Orphan { shard: n, op });
         }
@@ -761,11 +779,14 @@ pub(crate) fn advice(names: &Names, report: &Report) -> Vec<String> {
             (Some(x), Some(y)) if y > x => {
                 format!("The copy of {to} holds later writes than {from} does.")
             }
-            (Some(_), _) => format!(
-                "By their versions, the copy of {to} holds nothing later than {from} does; \
-                 compare the exports, since a version can be given again after a restore."
+            (Some(_), Some(_)) => format!(
+                "Versions cannot tell whether the copy of {to} holds later writes, since a \
+                 restore gives them again: compare the exports."
             ),
-            _ => "Their versions are not known: compare the exports.".into(),
+            _ => format!(
+                "Nothing here tells whether the copy of {to} holds later writes: compare the \
+                 exports."
+            ),
         };
         out.push(format!(
             "{range}: no shard serves it. {from} holds {} rows of it ({}), complete at the point \
@@ -788,6 +809,51 @@ pub(crate) fn advice(names: &Names, report: &Report) -> Vec<String> {
             y.rows.unwrap_or(0),
             range = span(*lo, *hi),
         ));
+    }
+    // The steps above, half done: a range reopened beside the copy that was
+    // never opened, then alone where the map does not name it.
+    for l in &report.lines {
+        let Line::Unnamed {
+            shard,
+            lo,
+            hi,
+            named,
+            ..
+        } = l
+        else {
+            continue;
+        };
+        let Some((n, Some(to))) = names
+            .shard_number(named)
+            .and_then(|n| Some((n, report.shards.get(n as usize)?)))
+        else {
+            continue;
+        };
+        let from = names.shard(*shard);
+        let there: Vec<&RangeView> = to
+            .ranges
+            .iter()
+            .filter(|r| r.hi.is_none_or(|h| *lo < h) && hi.is_none_or(|h| r.lo < h))
+            .collect();
+        let range = span(*lo, *hi);
+        match there[..] {
+            [r] if r.state == State::Aside && r.version == 0 => out.push(format!(
+                "{range}: {from} serves it, the map names {named}, and {named} still has its copy \
+                 that was never opened ({} rows, {}). Do not run repair yet: it would set {from}'s \
+                 rows aside again. With {named} exported, next are \
+                 Admin::clear_aside({highest}, {n}, {}, AsideHow::Drop {{ rows: {} }}), then \
+                 Admin::repair({highest}).",
+                count(r.rows),
+                latest(r),
+                r.lo,
+                r.rows.unwrap_or(0),
+            )),
+            [] if held => out.push(format!(
+                "{range}: {from} serves it, and the map names {named}, which holds nothing of it. \
+                 Next is Admin::repair({highest}), which moves the range to {named}."
+            )),
+            _ => {}
+        }
     }
     if held && report.clean() {
         out.push(

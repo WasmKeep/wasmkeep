@@ -620,8 +620,11 @@ pub fn on_alarm_with<E: Env, S: Store>(
 /// The shard's protocol calls that are not a store's: `start`, `cancel` and
 /// `status` (from an operator or the app) and `page`, `progress`, `open`,
 /// `drop`, `done` (from the source of a change). `caller` is the host's
-/// `x-wasmkeep-caller`. `None` if `op` is not one of them. An app that calls
-/// this for itself uses [`serve_from`] from 0.18.
+/// `x-wasmkeep-caller`. `None` if `op` is not one of them.
+#[deprecated(
+    since = "0.18.0",
+    note = "a target called through it keeps no copy after a restore of its source: use `serve_from`"
+)]
 pub fn serve_with<E: Env, S: Store>(
     env: &mut E,
     store: &S,
@@ -633,9 +636,14 @@ pub fn serve_with<E: Env, S: Store>(
     let none = Incarnations::default();
     serve_from(env, store, config, caller, &none, op, body)
 }
-/// [`serve_with`], with what the host said of the caller's incarnation
-/// (its header `x-wasmkeep-caller-incarnation`, [`Incarnations::of_caller`]).
-/// Without it a target cannot tell a source put back by `actor restore`
+/// The shard's protocol calls that are not a store's: `start`, `cancel` and
+/// `status` (from an operator or the app) and `page`, `progress`, `open`,
+/// `drop`, `done` (from the source of a change). `caller` is the host's
+/// `x-wasmkeep-caller`, `incarnations` what it says of the caller's
+/// (`x-wasmkeep-caller-incarnation`, [`Incarnations::of_caller`]). `None`
+/// if `op` is not one of them.
+///
+/// Without the incarnation a target cannot tell a source put back by `actor restore`
 /// from the one that began its copy, and deletes at the word of either.
 pub fn serve_from<E: Env, S: Store>(
     env: &mut E,
