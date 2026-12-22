@@ -190,7 +190,7 @@ Usage: `wasmkeep serve [OPTIONS] [COMPONENT]`
 | `--trace-trust-incoming` |  | Honour both values of an incoming traceparent sampled flag |
 | `--metrics-listen <ADDR>` |  | Serve Prometheus metrics at `http://ADDR/metrics` (e.g. `127.0.0.1:9100`). |
 | `--metrics-host <NAME>` |  | A name the metrics page answers to, for a scraper that names this node by a dotted host name (`node1.internal`). |
-| `--allow-outbound <CIDR>` |  | Let actors' outbound HTTP reach this non-public range (`10.0.0.0/8`, `127.0.0.1`, `fd00::/8`). |
+| `--allow-outbound <CIDR>` |  | Let actors' outbound HTTP reach this range (`10.0.0.0/8`, `127.0.0.1`, `fd00::/8`), or this address of the node's own. |
 | `--allow-connection <RANGE[:PORT]>` |  | Let the app's connections (ADR 0032) reach this non-public range, and only this port of it if one is given: `10.0.0.0/8`, `10.0.0.5:5432`, `[fd00::/8]:5432`. |
 | `--allow-outbound-port <PORT>` |  | Let actors' outbound HTTP use this port. |
 | `--guest-log-rate <LINES>` | `50` | Lines a second each actor instance (and each front request) may print to the node's log, with bursts of twice that; past it, lines are dropped and counted. |
@@ -240,7 +240,7 @@ Usage: `wasmkeep dev [OPTIONS] [CRATES]...`
 | `--listen <LISTEN>` |  | Address to listen on (default 127.0.0.1:8080, or the project file's [dev] port) |
 | `--data-dir <DATA_DIR>` |  | Where actor databases live while developing (default .wasmkeep/dev; with a project file, its [dev] data-dir, or .wasmkeep/dev beside the file) |
 | `--poll-ms <POLL_MS>` | `500` | How often to check the sources for changes, in milliseconds |
-| `--allow-outbound <CIDR>` |  | Let actors' outbound HTTP reach this non-public range, as with `serve` (for a local API: `--allow-outbound 127.0.0.1`). |
+| `--allow-outbound <CIDR>` |  | Let actors' outbound HTTP reach this non-public range, or this address of the machine's own, as with `serve` (for a local API: `--allow-outbound 127.0.0.1`). |
 | `--allow-outbound-port <PORT>` |  | Let actors' outbound HTTP use this port, which is otherwise blocked, as with `serve` (e.g. 587 for a mail relay). |
 | `--guest-log-rate <LINES>` | `50` | Lines a second each actor instance may print to the node's log, as with `serve`; 0 discards what actors print |
 | `--transparent-huge-pages <MODE>` | `off` | Transparent huge pages for this process (Linux): `off` (the default) or `system` (whatever the kernel is set to). One of: off, system. |

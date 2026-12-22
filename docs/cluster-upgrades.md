@@ -10,7 +10,8 @@ upgrading page of the release you move to says
 [0.10.0](deploy/upgrading-to-0.10.md), [0.11.0](deploy/upgrading-to-0.11.md),
 [0.12.0](deploy/upgrading-to-0.12.md), [0.13.0](deploy/upgrading-to-0.13.md),
 [0.14.0](deploy/upgrading-to-0.14.md), [0.15.0](deploy/upgrading-to-0.15.md),
-[0.16.0](deploy/upgrading-to-0.16.md), [0.17](deploy/upgrading-to-0.17.md)):
+[0.16.0](deploy/upgrading-to-0.16.md), [0.17](deploy/upgrading-to-0.17.md),
+[0.18](deploy/upgrading-to-0.18.md), not released yet):
 it is the rule for that release, and this page does not override it.
 
 - **From 0.16.1 to the latest 0.17, or between 0.17 patches: one node at a

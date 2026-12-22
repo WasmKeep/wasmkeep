@@ -227,7 +227,10 @@ CLASS=existing`: a request for an unknown name answers 404 and creates
 nothing, so no one can fill the disk one name at a time. `--access
 CLASS=internal` keeps a class away from outside requests entirely.
 
-Actors' outbound HTTP reaches public addresses only. If they must call a
+Actors' outbound HTTP reaches public addresses only, and not this
+machine's own, even public: a service closed only by the provider's
+firewall would answer them. With the proxy below on this machine, that
+includes the app's own public URL. If they must call a
 service on this machine or your private network, allow it explicitly, as
 narrowly as you can: `--allow-outbound 10.0.5.20` (repeatable; ranges like
 `10.0.5.0/24` work too). Never allow `169.254.169.254`: on a cloud VM it

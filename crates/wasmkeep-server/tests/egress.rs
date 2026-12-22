@@ -17,6 +17,9 @@ use wasmkeep_server::{ActorConfig, ActorService, EgressPolicy, egress};
 
 #[path = "support/guests.rs"]
 mod guests;
+#[cfg(target_os = "linux")]
+#[path = "support/namespace.rs"]
+mod namespace;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -372,4 +375,53 @@ async fn an_answer_that_beats_the_last_flush_is_returned() {
         failed.len(),
         &failed[..failed.len().min(3)]
     );
+}
+
+/// A server on the machine's own public address, the metrics listener say,
+/// is out of a guest's reach although the address is public, also when it
+/// was added while the node runs; `--allow-outbound` opens it. The address
+/// is given to the loopback interface of a namespace where this test runs
+/// again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_address_of_the_machine_is_refused_unless_allowed() {
+    // Built here, where the network is, if it is not yet.
+    guests::build_guest("tests/guests/test-actor", "test_actor");
+    if !namespace::inside("a_public_address_of_the_machine_is_refused_unless_allowed") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let node = start(dir.path(), EgressPolicy::default()).await;
+    namespace::ip("address add 8.8.8.8/32 dev lo");
+    namespace::ip("address add 2606:4700::1111/128 dev lo nodad");
+    for (own, urls) in [
+        ("8.8.8.8", &["8.8.8.8", "[::ffff:8.8.8.8]"][..]),
+        ("2606:4700::1111", &["[2606:4700::1111]"]),
+    ] {
+        let own: std::net::IpAddr = own.parse().unwrap();
+        let listener = TcpListener::bind((own, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let _ = tcp.read(&mut [0; 4096]).await;
+                let _ = tcp
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ninside",
+                    )
+                    .await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = start(
+            dir.path(),
+            EgressPolicy::allowing(vec![own.to_string().parse().unwrap()]),
+        )
+        .await;
+        for host in urls {
+            let url = format!("http://{host}:{port}/metrics");
+            let refused = fetch_from_guest(node, &url).await;
+            assert!(refused.contains("Prohibited"), "{url}: {refused}");
+            assert_eq!(fetch_from_guest(allowed, &url).await, "200:inside", "{url}");
+        }
+    }
 }
