@@ -51,6 +51,12 @@ allows it.
   expired,** while its move waited no longer sends the actor to the first
   node ([#915](https://github.com/WasmKeep/wasmkeep/pull/915)).
 
+### Fixed
+
+- **`--rebalance-by-load` (off by default): a node no longer gives away more
+  actors than it holds above the cluster's fill** when its moves are slow
+  ([#916](https://github.com/WasmKeep/wasmkeep/pull/916)).
+
 ## 0.17.6 (2026-12-22)
 
 **Fixes for actors that are deleted, expire or use files.** Upgrade soon if

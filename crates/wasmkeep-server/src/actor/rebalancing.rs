@@ -193,6 +193,7 @@ impl Default for State {
                 backoff: HashMap::new(),
                 paused: None,
                 load_in_flight: HashSet::new(),
+                load_given: HashMap::new(),
                 trigger: by_load::Trigger::default(),
                 load_started: None,
                 load_k: wasmkeep_cluster::placement::Budget::default(),
@@ -258,6 +259,9 @@ struct Pass {
     /// Moves by load under way (also in `in_flight`, whose two slots they
     /// share with the moves home).
     load_in_flight: HashSet<ActorAddress>,
+    /// Actors a move by load released, and when it ended: counted among
+    /// this node's residents until their mailbox closes ([`Pass::leaving`]).
+    load_given: HashMap<ActorAddress, tokio::time::Instant>,
     /// The time above (ADR 0057, section 2), kept in memory.
     trigger: by_load::Trigger,
     /// When the last move by load started.
@@ -270,6 +274,31 @@ struct Pass {
 }
 
 impl Pass {
+    /// How many of this node's `residents` it is giving away by load: those
+    /// whose move is under way, those released whose mailbox has not closed
+    /// yet, and what is out of the mailboxes (`registered` of them) with its
+    /// state still closing. `resident_for` says for how long an actor's
+    /// mailbox has been here: one younger than the move's end is a new one.
+    fn leaving(
+        &mut self,
+        residents: u64,
+        registered: usize,
+        resident_for: impl Fn(&ActorAddress) -> Option<Duration>,
+    ) -> u64 {
+        self.load_given
+            .retain(|a, ended| resident_for(a).is_some_and(|r| r > ended.elapsed()));
+        let under_way = self
+            .load_in_flight
+            .iter()
+            .filter(|a| !self.load_given.contains_key(a) && resident_for(a).is_some())
+            .count();
+        let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
+        residents
+            .saturating_sub(n(registered))
+            .saturating_add(n(under_way))
+            .saturating_add(n(self.load_given.len()))
+    }
+
     /// A move starts, expected to close `n` sockets: reserved until it
     /// ends.
     fn reserve_sockets(&mut self, n: i64) {
@@ -779,6 +808,9 @@ fn by_load_pass(
     let settings = cluster.load_move_settings();
     let now = inner.rebalance.epoch.elapsed();
     let room = super::load::rooms(inner);
+    let leaving = pass.leaving(room.actors, inner.mailboxes.resident(), |a| {
+        inner.mailboxes.resident_for(a)
+    });
     let keys: Vec<String> = held
         .iter()
         .map(|h| crate::cluster::encode_address(&h.address))
@@ -845,6 +877,7 @@ fn by_load_pass(
             node: local,
             actors: room.actors,
             actor_room: room.actor_room,
+            leaving,
             homing,
         },
         &view,
@@ -1034,9 +1067,16 @@ async fn run_move<O: AsRef<State>>(
     let (end, closed) = moved.await;
     let owner = Arc::clone(&started.owner);
     let address = started.address.clone();
+    let by_load = started.by_load;
     let state: &State = (*owner).as_ref();
     let mut pass = state.pass();
     started.end(&mut pass, closed);
+    // Released: gone from here once its mailbox closed, which the next
+    // pass, run at once, may not wait for.
+    if by_load && end != MoveEnd::Busy {
+        pass.load_given
+            .insert(address.clone(), tokio::time::Instant::now());
+    }
     match end {
         MoveEnd::Moved | MoveEnd::Elsewhere => {
             pass.backoff.remove(&address);

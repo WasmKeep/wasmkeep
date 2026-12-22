@@ -12,6 +12,9 @@
 use super::*;
 use tokio::task::JoinSet;
 
+#[path = "load_moves/slow_takes.rs"]
+mod slow_takes;
+
 fn mailbox_starts() -> u64 {
     metric(r#"wasmkeep_mailbox_wait_seconds_count{tenant="default",app="default",class="t"}"#)
 }
@@ -304,13 +307,13 @@ async fn a_rejoining_node_is_filled_by_moves_and_nothing_flaps() {
     )
     .await;
     let moved = starts(&[&a, &b, &c]) - before;
-    // Three actors were above the fill (two on a, one on b). A sender
-    // still counts an actor whose move is in flight, so with two in flight
-    // it can send one more than its excess: c may pass the fill by one per
-    // sender (ADR 0057, section 4's overshoot, `2(N - 1)` of it), seen
-    // here as four done and 3/2/4. Every move goes toward c, none back. A
-    // start can end `busy` and be tried again, so starts are bounded more
-    // loosely.
+    // Three actors were above the fill (two on a, one on b). A sender that
+    // reads c's load late sees less than there is, and can give past the
+    // fill (ADR 0057, section 4's overshoot), but never from under the
+    // floor, its moves in flight counted as given: at two of twelve it
+    // stops. So a gives at most three and b two, five in all, and c holds
+    // at most five. Every move goes toward c, none back. A start can end
+    // `busy` and be tried again, so starts are bounded more loosely.
     let done = moved_total() - moved_before;
     let residents = [&a, &b, &c].map(|n| n.service.resident());
     assert!(done <= 5, "{done} moves done, residents {residents:?}");
@@ -773,6 +776,7 @@ fn check_socket_budget() {
         },
         actors: 4,
         actor_room: Some(8),
+        leaving: 0,
         homing: false,
     };
     let load = RoomLoad {
