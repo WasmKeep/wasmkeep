@@ -87,6 +87,25 @@
 - [Dogfood log](dogfood.md)
 - [Releasing](releasing.md)
 
+# Changelog of older versions
+
+- [0.16](changelog/0.16.md)
+- [0.15](changelog/0.15.md)
+- [0.14](changelog/0.14.md)
+- [0.13](changelog/0.13.md)
+- [0.12](changelog/0.12.md)
+- [0.11](changelog/0.11.md)
+- [0.10](changelog/0.10.md)
+- [0.9](changelog/0.9.md)
+- [0.8](changelog/0.8.md)
+- [0.7](changelog/0.7.md)
+- [0.6](changelog/0.6.md)
+- [0.5](changelog/0.5.md)
+- [0.4](changelog/0.4.md)
+- [0.3](changelog/0.3.md)
+- [0.2](changelog/0.2.md)
+- [0.1](changelog/0.1.md)
+
 # Design decisions
 
 <!-- Statuses match each ADR header. Accepted records may include planned

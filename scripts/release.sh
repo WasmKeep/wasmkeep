@@ -134,11 +134,11 @@ prepare() {
         || die "cargo update --workspace failed in $dir"
     done
     python3 -I scripts/release_bump.py check-locks "$old" "$version" "${locks[@]}" \
-      || die "a lockfile changed beyond the WasmKeep versions (above): nothing committed; to start again: git restore . && git switch - && git branch -D $branch"
+      || die "a lockfile changed beyond the WasmKeep versions (above): nothing committed; to start again: git restore . && git clean -fdq docs/changelog && git switch - && git branch -D $branch"
     python3 -I scripts/check-versions.py || die "scripts/check-versions.py failed after the bump"
     [ -n "$(scripts/release-notes.sh "$version")" ] || die "CHANGELOG.md has no text for $version"
     git add -A
-    git commit --quiet -m "$title" -m "The version, every lockfile's WasmKeep packages, the SDK manifests, the release-pinned links in the docs, and the date of the CHANGELOG section."
+    git commit --quiet -m "$title" -m "The version, every lockfile's WasmKeep packages, the SDK manifests, the release-pinned links in the docs, and the date of the CHANGELOG section. A new minor version also moves the previous one's sections to docs/changelog."
     [ "$(git log -1 --format=%G?)" = G ] || die "the commit is not signed with a good signature (git log --format=%G? says $(git log -1 --format=%G?)): check git's signing configuration"
     git push --quiet -u origin "$branch"
   fi

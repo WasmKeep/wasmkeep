@@ -200,7 +200,8 @@ repository rules, not elapsed time:
 - Changes to the WIT world, the bucket layout or the config schema are decided
   in an ADR ([docs/adr](docs/adr)). Open an issue to discuss such a change
   before writing it.
-- Files under `bench/` and `docs/` must omit personal filesystem paths. Use
+- `CHANGELOG.md` and files under `bench/` and `docs/` must omit personal
+  filesystem paths. Use
   relative paths or `[repo]`/`[scratch]` placeholders, stage the intended files,
   and run `python3 -I scripts/check-benchmark-paths.py` before committing.
   The check reads the index, so an unstaged redaction does not hide private

@@ -418,7 +418,7 @@ for 0.9.0. Rebalancing edges after a node rejoins is planned for 0.10.0.
 
 ## What else is new
 
-The [changelog](../../CHANGELOG.md) lists it: `wasmkeep cluster verify`
+The [changelog](../changelog/0.9.md#090) lists it: `wasmkeep cluster verify`
 ([an upgrade, a verify and a trace](operating.md) walks through one),
 optional [traces](../monitoring.md#traces), and `apart-from` and `spread`
 for your own class names.

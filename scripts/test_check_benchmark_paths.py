@@ -551,6 +551,17 @@ class PublicationPaths(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("docs/notes/example.md:1:", result.stderr)
 
+    def test_the_changelog_is_checked_before_a_release_moves_it(self):
+        for name in ("CHANGELOG.md", "docs/changelog/0.17.md"):
+            with self.subTest(name=name):
+                self.stage(name, "## 0.17.0\n\nThe examples' `/setup`.\n")
+                self.assertEqual(self.check().returncode, 0)
+                self.stage(name, "## 0.17.0\n\nRead `/mnt/private/data`.\n")
+                result = self.check()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(name + ":3:", result.stderr)
+                self.stage(name, "")
+
     def test_clean_range_and_empty_range_are_publishable(self):
         base = self.commit("base")
         self.stage("docs/example.md", "[repo]/project\n")

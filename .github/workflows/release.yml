@@ -547,6 +547,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             CHANGELOG.md
+            docs/changelog/
             scripts/release-notes.sh
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0

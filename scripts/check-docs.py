@@ -21,7 +21,7 @@ if summary.exists():
 pages.update(p for p in changed if p.suffix == '.md' and (root / p).is_file())
 for path in sorted(changed):
     source = root / path
-    if path.parts[0] not in ('bench', 'docs') or not source.is_file():
+    if path.parts[0] not in scanner['SCOPES'] or not source.is_file():
         continue
     for n, line in enumerate(source.read_bytes().decode(errors='replace').splitlines(), 1):
         category = scanner['problem'](str(path), line, str(root))

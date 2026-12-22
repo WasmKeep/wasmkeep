@@ -331,7 +331,7 @@ because 0.9 writes them.
 
 ## What else is new
 
-The [changelog](../../CHANGELOG.md) lists it: `wasmkeep actor move` no
+The [changelog](../changelog/0.10.md#0100-2026-11-30) lists it: `wasmkeep actor move` no
 longer waits for a 30 s timeout, and the later of two moves of one actor
 within a second counts (two run at once can exit with code 3: check
 where the actor is held before you run it again); a fence that

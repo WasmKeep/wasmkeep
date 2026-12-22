@@ -17,7 +17,11 @@ import sys
 import urllib.parse
 
 
-SCOPES = ("bench", "docs")
+SCOPES = ("bench", "docs", "CHANGELOG.md")
+# CHANGELOG.md's sections move to docs/changelog/X.Y.md at the next minor
+# release: both are one document here, so a path is reviewed when its entry
+# is written and not when a release moves it.
+CHANGELOG = "docs/changelog/"
 SYSTEM_ROOTS = ("/proc", "/sys", "/usr", "/bin", "/sbin", "/etc", "/lib", "/lib64")
 SYSTEM_DEVICES = {"/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/stdin", "/dev/stdout", "/dev/stderr"}
 BARE_MARKERS = {"~/", "/tmp", "/tmp/"}
@@ -68,6 +72,8 @@ PUBLIC_DOC_ROUTES = {"/metrics"}
 # Additional application routes and deployment examples, reviewed per file. Match
 # complete candidates rather than exempting a whole line, directory, or /var.
 REVIEWED_PATHS = {
+    # HTTP routes of the examples, and the user of a `mysql://` URL.
+    CHANGELOG: {"/setup", "/user", "/api/live", "/api/team", "/history"},
     # Public ingress-policy grammar and literal HTTP route examples (ADR 0036).
     "docs/adr/0036-per-node-ingress-rate-limits.md": {"/api/*", "/api/", "/api", "/s", "/m", "/h"},
     "docs/project-file.md": {"/signin", "/api/*", "/api/", "/api", "/s", "/m", "/h", "/a%2Fb", "/a/b"},
@@ -141,6 +147,8 @@ if os.path.exists(_LOCAL):
 # This shell expression is a documented backup destination, not a workstation
 # path. Mask only this exact expression; other paths on the line remain checked.
 REVIEWED_LITERALS = {
+    # A tool's default folder, in anyone's home directory (0.16.1).
+    CHANGELOG: ("`~/.wasi-sdk`",),
     # A Redis URL's database index, not a filename.
     "docs/connect-redis.md": ("`/0` to `/9999`",),
     "docs/deploy/single-node.md": (
@@ -267,6 +275,8 @@ def mask_ipv6_cidr(match):
 
 
 def problem_line(path, line, root):
+    if path == "CHANGELOG.md" or path.startswith(CHANGELOG):
+        path = CHANGELOG
     if UNC_PREFIX.search(line):
         return "Windows absolute path"
     line = HTML_CLOSE.sub(" ", line)

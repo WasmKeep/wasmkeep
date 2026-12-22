@@ -96,12 +96,12 @@ node refuses an env file, a secrets key or a cache it should not trust.
   A rollback racing `wasmkeep app delete` is refused. Nothing to do.
 - **Placement.** A room and its pusher wake on different nodes by default,
   and a big room's edges spread over the nodes; see the 0.8.0 notes in
-  the [changelog](../../CHANGELOG.md). Nothing to deploy.
+  the [changelog](../changelog/0.8.md#080). Nothing to deploy.
 
 ## From 0.8.0 to 0.8.1
 
 0.8.1 is a patch: a security fix, fixes and follow-ups, with no new
-feature (the [changelog](../../CHANGELOG.md) lists them). **Upgrade every
+feature (the [changelog](../changelog/0.8.md#081) lists them). **Upgrade every
 node of 0.7.0 or 0.8.0**: on those versions a `LIKE` or `GLOB` pattern
 full of wildcards, in a statement an actor runs, can stop the node.
 

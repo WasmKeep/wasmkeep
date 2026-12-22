@@ -140,6 +140,14 @@ esac
         self.assertEqual(result.returncode, 9, result.stderr)
         self.assertNotIn('cargo ', calls)
 
+    def test_a_long_unreleased_section_warns_and_passes(self):
+        entry = '- One change.\n' * 700
+        self.write('CHANGELOG.md', f'# Changelog\n\n## 1.2.4 (unreleased)\n\n{entry}\n## 1.2.3\n\n{entry}')
+        result, _ = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('warning: CHANGELOG.md: the section of 1.2.4 is ', result.stdout)
+        self.assertNotIn('the section of 1.2.3', result.stdout)
+
     def test_a_version_without_a_changelog_section_fails(self):
         self.write('Cargo.toml', '[workspace.package]\nversion = "1.3.0"\nrust-version = "1.97"\n')
         result, _ = self.run_check()
