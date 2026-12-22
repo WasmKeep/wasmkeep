@@ -37,8 +37,8 @@
   every 20 periods (60 s) anyway; writers of an intent rewrite it. See
   "Amendment of 2026-11-14" at the end.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a hand-over of a batched actor flushes before it releases, within 20 s, else answers `Busy`.
-- Amended 2026-12-22 (0.18.0): the hand-over's job waits up to 120 s for
-  its turn, so a backlog around 30 s no longer keeps a drain from ending.
+- Amended 2026-12-22 (0.18.0): a hand-over keeps its place in the actor's
+  queue, so a long backlog no longer keeps a drain from ending.
   See "Amendment of 2026-12-22" at the end.
 - Date: 2026-11-05
 - Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster)
@@ -259,10 +259,9 @@ A draining node hands over its resident actors, up to 16 at a time
    actor with no alarm needs no hand-off: its next request restores it
    wherever it lands.
 
-If the events queued before the job have not finished within its wait (a
-long event, or a hot actor), the drain moves on and tries that actor
-again on a later pass. The job, still queued, does nothing when its turn
-comes (since 0.17; see "Amendment of 2026-12-22").
+If the events queued before the job take long (a long event, or a hot
+actor), the drain goes on with the others while this one waits for its
+turn (since 0.18; see "Amendment of 2026-12-22").
 
 **At the peer, the alarm hand-off:**
 
@@ -371,8 +370,8 @@ updated afterwards. `undrain` returns it to `serving`.
 - **Unavailability during a hand-over:**
   - requests queued behind the hand-over job wait for it (the release,
     milliseconds), then go to the peer;
-  - the drain waits 120 s (30 s before 0.18) for the events queued
-    before the job, then moves on and tries again on a later pass;
+  - the drain waits for the events queued before the job, however long
+    they take (30 s, then again on a later pass, before 0.18);
   - an actor with a socket that will not close stays until it does: a
     socket's close event must run with the lease;
   - a forward that times out still returns 504, as today.
@@ -548,24 +547,37 @@ the test would no longer test a failed listing). The tests' `drain` and
 `control::tests::the_watch_lists_first_on_a_change_and_on_the_fallback`
 covers the watch's rule.
 
-## Amendment of 2026-12-22: a longer wait for the hand-over's job
+## Amendment of 2026-12-22: a hand-over keeps its place in the queue
 
 A hand-over queues twice in the actor's mailbox: a look that the actor
 holds its lease, then, once its sockets closed, the job. Each waited 30 s
 for its turn, and an attempt past either wait was given up: the next one
-started over at the back of the queue. So an actor whose backlog stayed
-around 30 s could pass the look, miss the job's wait, and be tried again
-for as long as events came, and its node never reported `drained` (#856).
+started over at the back of the queue. So an actor with a backlog of about
+30 s or more could be tried again for as long as events came, and its node
+never reported `drained` (#856, #923).
 
-The job now waits up to 120 s for its turn (`HAND_OVER_WAIT`). The look
-showed that the queue moves, and no later event passes the job. The rest
-is as before: the job does all its checks when it runs, one that starts
-after its wait does nothing, and one that started is waited for. Costs:
+Neither wait has an end of its own any more. No later event passes the look
+or the job, and the queue before each is finite, so each one's turn comes.
+The rest is as before: the job does all its checks when it runs, one whose
+attempt was given up does nothing, and one that started is waited for.
 
-- the attempt holds one of the drain's 16 places, and the actor's closing
-  mark (a WebSocket upgrade gets 503 with `Retry-After: 1`), for longer
-  at a stretch. A drain withdrawn meanwhile ends the wait at once;
-- an actor whose backlog stays past 30 s at every look is still not
-  handed over: the look's own wait is unchanged.
+- **An attempt ends at once** when the drain is withdrawn, the node stops,
+  the app is deleted or the actor's lease is lost.
+- **The 16 places** bound the closes, flushes and releases a drain runs at
+  once. A look keeps one for its first second only, and takes one again
+  once it ran; a job gives it back after 120 s, and then runs without one.
+  So slow actors do not hold up the others.
+- **The closing mark** (a WebSocket upgrade gets 503 with `Retry-After: 1`)
+  is taken after the look, just before the sockets close: it lasts as long
+  as the events queued before the job take, not twice that.
+- **The log names an actor** whose hand-over goes on for a minute, once per
+  drain, with how many events wait.
+- A mailbox that stays full refuses the look, which is tried again on each
+  pass: that actor is handed over only once a pass finds room.
+- An operator's move keeps its 30 s waits.
+
+A refusal of new events by the draining node, so that the queue empties,
+was not chosen: callers would get `503` for as long as the backlog lasts,
+and a call between actors has no retryable refusal.
 
 Tests: `tests/cluster/drain_waits.rs`.

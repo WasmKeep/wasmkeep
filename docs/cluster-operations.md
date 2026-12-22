@@ -483,9 +483,9 @@ While it drains, the node ([ADR 0014](adr/0014-draining-a-node-and-moving-an-act
   actor it does not hold goes to another live node serving the same app,
   which takes it;
 - **hands over the actors it holds,** up to 16 at a time:
+  - their queued events finish and are uploaded;
   - their WebSockets close with 1012 (clients reconnect and land on the
     new owner);
-  - their queued events finish and are uploaded;
   - the lease is released, and each pending alarm moves to the new
     owner's timer, so it fires on time even after this node stops;
 - **closes the WebSockets of rooms that hibernated with sockets open**
@@ -496,6 +496,45 @@ While it drains, the node ([ADR 0014](adr/0014-draining-a-node-and-moving-an-act
   keeps running and forwarding until you stop it. You can then stop it
   with nothing left to hand over. A WebSocket this node relays to another
   node is not counted, and is cut when the node stops.
+
+**A drain that takes long.** Each actor is handed over once the events
+already queued before its hand-over ran, so an actor with a long queue
+keeps the node `draining` for as long as that queue takes, and nothing
+bounds it but the queue itself. Events sent later never push it back, and
+the other actors do not wait for it (since 0.18.0).
+
+- `cluster status` shows `draining`, with the actors left in `ACTORS`. It
+  does not name them.
+- After a minute the node's log names each actor that still holds the
+  drain, once: `this actor holds the drain`, with `events_waiting` and
+  `sockets`.
+- **WebSockets on such an actor** close with 1012 when its turn is near,
+  not when the drain starts. From then until it is handed over, an upgrade
+  to it is answered `503` with `Retry-After: 1`: usually briefly, but for as long as the events queued at that moment take, which can be
+  minutes. HTTP requests are accepted throughout; those still queued at the
+  hand-over run on the new owner.
+- An actor whose queue stays full (its callers get `429`) can keep a
+  hand-over from joining it: the drain tries again every period.
+- Sending the actor less ends the drain sooner. `undrain` ends the wait at
+  once.
+
+**Stopping the node before it is `drained`** is safe for what was
+acknowledged, if the stop is clean (`SIGTERM`), but cuts events. Measured
+with events of 33 s back to back on one actor and the actors' usual 10 s to
+finish:
+
+| | Result |
+| --- | --- |
+| A write acknowledged before the stop | kept |
+| The event running when the 10 s end | cut: `500` with `x-wasmkeep-outcome: unknown`, what it had not saved is lost |
+| The events waiting | not run: `503` with `Retry-After: 1` |
+| The actor | answered on the other node 11.7 s after the stop began |
+
+That is the actors' part of a stop: requests under way get up to 10 s
+before it, so allow [about 31 s](failover-and-scaling.md#a-node-that-stops-cleanly),
+and some callers may see their connection close instead of these answers.
+Do not kill the node: its actors then wait 15 to about 21 s for another
+node, and [plain writes still uploading can be lost](failover-and-scaling.md#a-node-that-dies).
 
 A node with no other node to hand to (alone, or every other node draining
 or older than this feature) keeps serving its actors and reports `stuck`.

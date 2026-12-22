@@ -592,7 +592,8 @@ a flush that outlasted them left the job queued, which finished it or
 answered `Busy` when its turn came, as a long event does. Since 0.17
 (#845 and #848) they cover the job's queueing and start only: a
 job claims its attempt as it starts, and is then waited for, flush and
-release included; one that starts after the wait does nothing.
+release included; one that starts after the wait does nothing. Since
+0.18 a drain's job has no such wait (ADR 0014, amendment of 2026-12-22).
 
 ### 7. Snapshots and resets only at the acknowledged head
 

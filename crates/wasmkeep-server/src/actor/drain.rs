@@ -27,21 +27,26 @@ const DRAIN_PARALLEL: usize = 16;
 /// actor's closed sockets finishing its close (their close events run on
 /// this node), before going on (`moving::close_sockets_and_wait`).
 const SOCKETS_CLOSE_WAIT: Duration = Duration::from_secs(5);
-/// How long a hand-over waits for its job to start, behind the events
-/// queued before it: the job claims its attempt as it starts
+/// How long a hand-over keeps its place among [`DRAIN_PARALLEL`] while its
+/// look at the actor waits behind queued events. Past it the look goes on
+/// waiting without one, so that slow actors never hold up the others, and
+/// the hand-over takes a place again once the look ran.
+const LOOK_PLACE: Duration = Duration::from_secs(1);
+/// The same for its job, whose wait closes the actor's sockets: past it the
+/// job goes on waiting, and runs, without a place.
+///
+/// Neither wait has an end of its own (#923): an attempt given up starts
+/// over at the back of the queue, so an actor with a longer backlog than
+/// the wait was never handed over. No later event passes the look or the
+/// job, so each one's turn comes, and both end at once when the hand-over is
+/// no longer wanted ([`wanted`]). The job claims its attempt as it starts
 /// (`moving::submit_claimed`), and from then on the hand-over waits for its
 /// result, however long its flush and its release take, still marked
-/// closing. A hot or long event past this leaves the actor resident, tried
-/// again on a later pass; the job, still queued, does nothing when its turn
-/// comes.
-///
-/// Four times the wait of the look before it (`moving::pin_held`, 30 s),
-/// which found the queue moving: an attempt given up starts over at the
-/// back of the queue, so with the same wait for both, an actor whose
-/// backlog stayed around 30 s might never be handed over (#856). Bounded
-/// still, as an attempt holds one of [`DRAIN_PARALLEL`] places, and cut
-/// short when the node no longer drains ([`undrained`]).
-const HAND_OVER_WAIT: Duration = Duration::from_secs(120);
+/// closing.
+const JOB_PLACE: Duration = Duration::from_secs(120);
+/// How long an actor's hand-over goes on before the log names the actor,
+/// once per drain.
+const NAMED_AFTER: Duration = Duration::from_secs(60);
 
 /// What one hand-over did.
 #[derive(Debug)]
@@ -59,8 +64,8 @@ pub(super) enum HandOver {
     /// with the lease. Tried again on the next pass.
     Busy,
     /// The node is no longer draining, or has no peer to hand to, or the
-    /// job started after its attempt's wait ([`HAND_OVER_WAIT`]): the
-    /// actor stays (a job that ran late does nothing).
+    /// job started after its attempt was given up ([`wanted`]): the actor
+    /// stays (a job that ran late does nothing).
     Kept,
 }
 
@@ -99,7 +104,7 @@ impl ActorState {
     /// ended, `keep` (the actor's resident pin) handed to its slots if one
     /// of them is closing or pending (`Sockets::keep_closing`). It claims
     /// its attempt first, as a move job does ([`moving::Claim`]): one whose
-    /// attempt's wait ended before it started does nothing.
+    /// attempt was given up before it started does nothing.
     pub(super) async fn hand_over_job(
         &mut self,
         keep: Keep,
@@ -299,6 +304,7 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
         // every actor).
         if !cluster.draining() {
             named.forget();
+            handing.forget();
             moving::moves_pass(&inner, &cluster, &moving, &awaiting).await;
             continue;
         }
@@ -317,6 +323,7 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
             for address in addresses {
                 handing.start(&inner, &cluster, address);
             }
+            handing.name_long(&inner);
             for (address, at) in inner.alarms.registered().await {
                 if !inner.mailboxes.contains(&address) {
                     hand_off(&inner, &cluster, &address, at).await;
@@ -489,17 +496,39 @@ fn said(naming: &wasmkeep_cluster::takeover::Naming) {
 }
 
 /// The drain's hand-overs under way, each in its own task, at most
-/// [`DRAIN_PARALLEL`] running at once.
+/// [`DRAIN_PARALLEL`] with a [`Place`] at once.
 struct Handing {
     actors: Arc<std::sync::Mutex<std::collections::HashSet<ActorAddress>>>,
     permits: Arc<tokio::sync::Semaphore>,
+    since: Since,
 }
+
+/// When this drain first tried to hand each actor still here over, and
+/// whether the log named it.
+type Since = Arc<std::sync::Mutex<HashMap<ActorAddress, (tokio::time::Instant, bool)>>>;
 
 impl Default for Handing {
     fn default() -> Self {
         Self {
             actors: Arc::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(DRAIN_PARALLEL)),
+            since: Since::default(),
+        }
+    }
+}
+
+/// A hand-over's place among [`DRAIN_PARALLEL`]: what bounds the closes,
+/// flushes and releases a drain runs at once.
+struct Place {
+    permits: Arc<tokio::sync::Semaphore>,
+    held: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl Place {
+    /// Waits for a place, unless it has one.
+    async fn take(&mut self) {
+        if self.held.is_none() {
+            self.held = Arc::clone(&self.permits).acquire_owned().await.ok();
         }
     }
 }
@@ -536,15 +565,17 @@ impl Handing {
             actors: Arc::clone(&self.actors),
             address,
         };
-        let (permits, inner, cluster) = (
-            Arc::clone(&self.permits),
+        let mut place = Place {
+            permits: Arc::clone(&self.permits),
+            held: None,
+        };
+        let (since, inner, cluster) = (
+            Arc::clone(&self.since),
             Arc::downgrade(inner),
             Arc::clone(cluster),
         );
         tokio::spawn(async move {
-            let Ok(_permit) = permits.acquire_owned().await else {
-                return;
-            };
+            place.take().await;
             let Some(inner) = inner.upgrade() else {
                 return;
             };
@@ -552,10 +583,51 @@ impl Handing {
                 && !inner.mailboxes.is_closed()
                 && inner.mailboxes.contains(&handed.address)
             {
-                hand_over_one(inner, cluster, handed.address.clone()).await;
+                since
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(handed.address.clone())
+                    .or_insert_with(|| (tokio::time::Instant::now(), false));
+                hand_over_one(inner, cluster, handed.address.clone(), place).await;
             }
             drop(handed);
         });
+    }
+
+    /// The node no longer drains: the next drain counts anew.
+    fn forget(&self) {
+        self.since.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
+    /// The actors still here (`resident`) whose hand-over began
+    /// [`NAMED_AFTER`] ago or more, each once a drain, with for how long.
+    fn long(&self, resident: impl Fn(&ActorAddress) -> bool) -> Vec<(ActorAddress, Duration)> {
+        let mut since = self.since.lock().unwrap_or_else(|p| p.into_inner());
+        since.retain(|address, _| resident(address));
+        since
+            .iter_mut()
+            .filter(|(_, (at, named))| !named && at.elapsed() >= NAMED_AFTER)
+            .map(|(address, (at, named))| {
+                *named = true;
+                (address.clone(), at.elapsed())
+            })
+            .collect()
+    }
+
+    /// Names in the log the actors that hold the drain ([`Self::long`]).
+    fn name_long(&self, inner: &ServiceInner) {
+        for (address, held) in self.long(|a| inner.mailboxes.contains(a)) {
+            tracing::warn!(
+                app = %crate::logging::app(&address),
+                actor = %crate::logging::actor(&address),
+                draining_s = held.as_secs(),
+                events_waiting = inner.mailboxes.waiting(&address),
+                sockets = inner.sockets.of(&address, None).len(),
+                "this actor holds the drain: it is handed over once the events queued before its hand-over ran and its sockets closed. Send it less to end the drain sooner; stopping the node cleanly now loses nothing acknowledged, but cuts the event running"
+            );
+            #[cfg(feature = "test-hooks")]
+            inner.rebalance.hand_overs.note_named(&address);
+        }
     }
 
     fn len(&self) -> usize {
@@ -566,16 +638,39 @@ impl Handing {
 /// Hands one resident actor over: sockets first, then the job in its
 /// mailbox, then its alarm to the peer. An alarm whose hand-off failed
 /// stays in this node's timer, for the next pass.
-async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address: ActorAddress) {
-    // Marked closing until the hand-over job ends, as a move is: a client
-    // reconnecting at once, relayed back here by a node that still names
-    // this one, is refused with `503`, `Retry-After: 1`, instead of
-    // reopening a socket the hand-over job would find (and the drain
-    // waiting a pass for it, again and again). Once released, upgrades
-    // here go to the chosen peer.
-    let closing = inner.rebalance.mark_closing(&address);
-    // Resident until the job is queued (`moving::pin_held`).
-    let pin = match moving::pin_held(&inner, &address).await {
+async fn hand_over_one(
+    inner: Arc<ServiceInner>,
+    cluster: Arc<Cluster>,
+    address: ActorAddress,
+    mut place: Place,
+) {
+    #[cfg(feature = "test-hooks")]
+    let _under_way = inner.rebalance.hand_overs.under_way();
+    // Resident until the job is queued (`moving::pin_held`). Not marked
+    // closing yet: no socket is closed before the look ran, and it can wait
+    // for minutes.
+    let Some((pin, look)) = moving::look_held(&inner, &address) else {
+        return;
+    };
+    let looked = {
+        tokio::pin!(look);
+        tokio::select! {
+            biased;
+            held = &mut look => Some(held),
+            () = tokio::time::sleep(LOOK_PLACE) => {
+                place.held = None;
+                tokio::select! {
+                    biased;
+                    held = &mut look => Some(held),
+                    () = unwanted(&inner, &cluster, &address) => None,
+                }
+            }
+        }
+    };
+    let Some(looked) = looked else {
+        return;
+    };
+    let pin = match moving::Pinned::of(pin, looked) {
         moving::Pinned::Held(pin) => pin,
         // Nothing to hand over: it goes, as the job's `NotHeld` would.
         moving::Pinned::NotHeld => {
@@ -584,6 +679,18 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
         }
         moving::Pinned::Gone => return,
     };
+    tokio::select! {
+        biased;
+        () = place.take() => {}
+        () = unwanted(&inner, &cluster, &address) => return,
+    }
+    // Marked closing until the hand-over job ends, as a move is: a client
+    // reconnecting at once, relayed back here by a node that still names
+    // this one, is refused with `503`, `Retry-After: 1`, instead of
+    // reopening a socket the hand-over job would find (and the drain
+    // waiting a pass for it, again and again). Once released, upgrades
+    // here go to the chosen peer.
+    let closing = inner.rebalance.mark_closing(&address);
     // Sockets close first, so their close events run here, each with its
     // upload, before the lease goes. The job checks again. Called off if
     // the node is no longer draining: the actor stays, as the job would
@@ -591,24 +698,24 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
     let keep: Keep = pin;
     let (_, ended) =
         moving::close_sockets_and_wait(&inner, &address, &keep, SOCKETS_CLOSE_WAIT, || {
-            cluster.draining()
+            wanted(&inner, &cluster, &address)
         })
         .await;
     if ended == moving::Closes::CalledOff {
         return;
     }
-    // Only to a mailbox that is still here: never creates one. Not started
-    // within the wait, the attempt is abandoned and its job, if it runs
-    // later, does nothing; started, it is waited for, still marked closing:
-    // a socket accepted while it flushes would be closed with 1012 on the
-    // next pass, its close event lost (issue #848).
+    // Only to a mailbox that is still here: never creates one. Given up
+    // before it started, the job, if it runs later, does nothing; started,
+    // it is waited for, still marked closing: a socket accepted while it
+    // flushes would be closed with 1012 on the next pass, its close event
+    // lost (issue #848).
     #[cfg(feature = "test-hooks")]
-    let (claim, wait) = (
+    let (claim, job_place) = (
         inner.rebalance.hand_over_claim(),
-        inner.rebalance.hand_overs.wait(HAND_OVER_WAIT),
+        inner.rebalance.hand_overs.job_place(JOB_PLACE),
     );
     #[cfg(not(feature = "test-hooks"))]
-    let (claim, wait) = (Arc::new(moving::Claim::default()), HAND_OVER_WAIT);
+    let (claim, job_place) = (Arc::new(moving::Claim::default()), JOB_PLACE);
     let (job_keep, job_claim) = (Arc::clone(&keep), Arc::clone(&claim));
     let ended = {
         let submitted = moving::submit_claimed(
@@ -616,24 +723,29 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
             &inner.sockets,
             &address,
             keep,
-            wait,
+            Duration::MAX,
             &claim,
             move |state: &mut ActorState| Box::pin(state.hand_over_job(job_keep, job_claim)),
         );
-        tokio::pin!(submitted);
+        let waited_for = async {
+            tokio::time::sleep(job_place).await;
+            place.held = None;
+            std::future::pending::<()>().await;
+        };
+        tokio::pin!(submitted, waited_for);
         tokio::select! {
             biased;
             ended = &mut submitted => ended,
-            // The drain was withdrawn: the actor stays, and takes sockets
-            // again now, not at the wait's end. A job that claimed first is
+            // No longer wanted (the drain withdrawn, say): the actor stays,
+            // and takes sockets again now. A job that claimed first is
             // waited for as ever.
-            () = undrained(&cluster) => {
+            () = unwanted(&inner, &cluster, &address) => {
                 if claim.abandon() { None } else { submitted.await }
             }
+            () = waited_for => None,
         }
     };
-    // Not started within the wait, the mailbox gone, the job refused, or
-    // the drain withdrawn.
+    // The mailbox gone, the job refused, or the hand-over given up.
     let Some(outcome) = ended else {
         return;
     };
@@ -661,9 +773,22 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
     }
 }
 
-/// Returns once this node no longer drains.
-async fn undrained(cluster: &Cluster) {
-    while cluster.draining() {
+/// Whether `address` is still to be handed over: the node drains and is not
+/// stopping (its stop releases what it holds), the app was not deleted, and
+/// the actor holds its lease here. A lapsed or lost hold is dropped by the
+/// next attempt's look.
+fn wanted(inner: &ServiceInner, cluster: &Cluster, address: &ActorAddress) -> bool {
+    cluster.draining()
+        && !inner.mailboxes.is_closed()
+        && !inner
+            .tombstone_seen
+            .load(std::sync::atomic::Ordering::Acquire)
+        && cluster.holds_here(address)
+}
+
+/// Returns once `address` is no longer [`wanted`].
+async fn unwanted(inner: &ServiceInner, cluster: &Cluster, address: &ActorAddress) {
+    while wanted(inner, cluster, address) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -700,20 +825,34 @@ async fn hand_off(
     }
 }
 
-/// The hand-overs' test hooks: the wait for their jobs, and the claim of
-/// each attempt that got to queue one.
+/// The hand-overs' test hooks: how long a job keeps its place, the claim of
+/// each attempt that got to queue one, the attempts under way, and the
+/// actors the log named.
 #[cfg(feature = "test-hooks")]
 #[derive(Default)]
 pub(super) struct Hooks {
-    wait: std::sync::Mutex<Option<Duration>>,
+    job_place: std::sync::Mutex<Option<Duration>>,
     claims: std::sync::Mutex<Vec<Arc<moving::Claim>>>,
+    under_way: Arc<std::sync::atomic::AtomicUsize>,
+    named: std::sync::Mutex<Vec<String>>,
+}
+
+/// One attempt under way, counted until dropped.
+#[cfg(feature = "test-hooks")]
+struct UnderWay(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(feature = "test-hooks")]
+impl Drop for UnderWay {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[cfg(feature = "test-hooks")]
 impl Hooks {
-    /// The wait a test set, or `real`.
-    fn wait(&self, real: Duration) -> Duration {
-        let set = self.wait.lock().unwrap_or_else(|p| p.into_inner());
+    /// The time a test set, or `real`.
+    fn job_place(&self, real: Duration) -> Duration {
+        let set = self.job_place.lock().unwrap_or_else(|p| p.into_inner());
         set.unwrap_or(real)
     }
 
@@ -721,15 +860,26 @@ impl Hooks {
         let mut claims = self.claims.lock().unwrap_or_else(|p| p.into_inner());
         claims.push(Arc::clone(claim));
     }
+
+    fn under_way(&self) -> UnderWay {
+        self.under_way
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        UnderWay(Arc::clone(&self.under_way))
+    }
+
+    fn note_named(&self, address: &ActorAddress) {
+        let mut named = self.named.lock().unwrap_or_else(|p| p.into_inner());
+        named.push(address.name().to_owned());
+    }
 }
 
 #[cfg(feature = "test-hooks")]
 impl ActorService {
-    /// Tests: a drain's hand-overs on this node wait `wait` for their job
-    /// to start, once their look at the actor ran.
-    pub fn set_hand_over_wait_for_tests(&self, wait: Duration) {
+    /// Tests: a hand-over's job on this node keeps its place among the
+    /// drain's for `place` while it waits.
+    pub fn set_hand_over_place_for_tests(&self, place: Duration) {
         let hooks = &self.inner.rebalance.hand_overs;
-        *hooks.wait.lock().unwrap_or_else(|p| p.into_inner()) = Some(wait);
+        *hooks.job_place.lock().unwrap_or_else(|p| p.into_inner()) = Some(place);
     }
 
     /// Tests: this node's hand-over attempts that got to queue their job,
@@ -741,6 +891,28 @@ impl ActorService {
         claims.iter().map(|c| c.word()).collect()
     }
 
+    /// Tests: the hand-overs under way here, their looks included.
+    pub fn hand_overs_under_way_for_tests(&self) -> usize {
+        let hooks = &self.inner.rebalance.hand_overs;
+        hooks.under_way.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Tests: the names of the actors the log said hold the drain.
+    pub fn hand_overs_named_for_tests(&self) -> Vec<String> {
+        let hooks = &self.inner.rebalance.hand_overs;
+        hooks
+            .named
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Tests: whether `class/name` is marked closing here.
+    pub fn marked_closing_for_tests(&self, class: &str, name: &str) -> bool {
+        ActorAddress::new(&self.inner.tenant, class, name)
+            .is_ok_and(|address| self.inner.rebalance.closing(&address))
+    }
+
     /// Tests: how many jobs wait in `class/name`'s mailbox here, the one
     /// running not counted.
     pub fn jobs_waiting_for_tests(&self, class: &str, name: &str) -> usize {
@@ -748,3 +920,6 @@ impl ActorService {
             .map_or(0, |address| self.inner.mailboxes.waiting(&address))
     }
 }
+
+#[cfg(test)]
+mod long_tests;

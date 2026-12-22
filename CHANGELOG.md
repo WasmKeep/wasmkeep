@@ -42,11 +42,14 @@ allows it.
 
 ### Fixed
 
-- **A drain ends under a backlog of about 30 s.** With events arriving
-  steadily, a node could try to hand a busy actor over again and again and
-  never report `drained`; it now waits up to two minutes for the actor's
-  turn. A backlog that never falls below 30 s can still hold a drain
-  ([#915](https://github.com/WasmKeep/wasmkeep/pull/915)).
+- **A drain ends however long an actor's queue is.** With 30 s or more of
+  events always waiting, a node could try to hand an actor over again and
+  again and never report `drained`. The hand-over now keeps its place in the
+  queue without holding up the other actors, and after a minute the log names
+  the actor. [Draining a node](docs/cluster-operations.md#draining-a-node)
+  says what a slow drain looks like and what stopping the node early costs
+  ([#915](https://github.com/WasmKeep/wasmkeep/pull/915),
+  [#925](https://github.com/WasmKeep/wasmkeep/pull/925)).
 - **`wasmkeep actor move`: a request replaced by one to another node, or
   expired,** while its move waited no longer sends the actor to the first
   node ([#915](https://github.com/WasmKeep/wasmkeep/pull/915)).
