@@ -56,7 +56,8 @@ VERSION = re.compile(r'^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$')
 # the repository at the release's tag, the Go module's install command, the
 # release's downloads and image. Bumped in every tracked Markdown file but
 # the history (CHANGELOG.md, the ADRs, the upgrade pages, benchmark
-# results), which names old versions on purpose.
+# results), which names old versions on purpose. check-versions.py fails
+# when one of these texts names another version than Cargo.toml's.
 PINNED = [
     'github.com/WasmKeep/wasmkeep/blob/v{v}/',
     'github.com/WasmKeep/wasmkeep/tree/v{v}/',
@@ -66,6 +67,13 @@ PINNED = [
     'wasmkeep-{v}-x86_64-unknown-linux-gnu',
     'wasmkeep-{v}-aarch64-unknown-linux-gnu',
     'here for `v{v}`',
+    'here for `{v}`',
+    'github.com/WasmKeep/wasmkeep/releases/tag/v{v})',
+    'published release is [{v}]',
+    'wasmkeep-c-sdk-{v}.tar.gz',
+    'wasmkeep-zig-sdk-{v}.tar.gz',
+    '\nv={v}\n',
+    '\nv={v}   # the version your nodes run',
 ]
 PINNED_SKIP = re.compile(r'^(CHANGELOG\.md|docs/adr/.*|docs/deploy/upgrading-to-.*|bench/.*)$')
 

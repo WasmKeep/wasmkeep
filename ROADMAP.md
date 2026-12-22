@@ -2,9 +2,8 @@
 
 What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **pre-alpha**: releases are for trying it, side
-projects and staging, not production use. The latest published release is
-[0.17.1](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.1)
-(2026-12-20).
+projects and staging, not production use. The latest
+published release is [0.17.3](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.3).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.17.md)
@@ -14,19 +13,20 @@ a guarantee that every item will ship in the next version.
 
 ## Now
 
-**0.17.1: reliability and security fixes, released.** The patch follows
-0.17.0's opt-in automatic resharding and moves by load. Its changes are
-listed in [0.17.1's changelog](CHANGELOG.md#0171-2026-12-20):
+**0.17, patched as fixes land.** 0.17.0 brought opt-in automatic
+resharding and moves by load. The patches since then fix what use and
+review found:
 
-- Actor moves and drains recheck whether a destination can receive the
-  actor and handle long-running or interrupted move tasks correctly.
-- Shard repair propagates plan errors and restores reopened ranges'
-  versions correctly.
-- Secret-store errors omit raw provider diagnostics; TypeScript build
-  tooling removes a vulnerable archive dependency.
-- Refused-actor cooldowns expire, marker refusals have bounded warnings
-  and a metric, and misplaced tracing options are rejected.
-- Release verification, mixed-version checks and CI fixtures are hardened.
+- **0.17.3**: a secret set just before a deploy that requires it is open
+  when the deploy is ([changelog](CHANGELOG.md#0173-2026-12-22)).
+- **0.17.2**: `wasmkeep inspect` keeps its launch token out of terminal
+  output, and moves and placement release their bookkeeping when a task
+  is cancelled or a node leaves
+  ([changelog](CHANGELOG.md#0172-2026-12-21)).
+- **0.17.1**: moves and drains recheck their target, shard repair reports
+  plan errors, secret-store errors leave out the provider's text, and
+  tracing flags beside a node file are refused
+  ([changelog](CHANGELOG.md#0171-2026-12-20)).
 
 The [release gates](docs/releasing.md) apply to each selected release
 commit, including relevant cluster compatibility checks. A new API,
@@ -38,18 +38,19 @@ its map, or a source cancelling before the hold, can still lose a target's
 newer copy ([#836](https://github.com/WasmKeep/wasmkeep/issues/836),
 [#835](https://github.com/WasmKeep/wasmkeep/issues/835)). Follow the
 [hold, check and repair procedure](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
-The remaining fix is not included in 0.17.1. Its release
+No 0.17 release so far includes the remaining fix. Its release
 number depends on the compatibility contract of the completed design.
 
 ## Next
 
-**Maintainability follow-up, provisionally 0.17.2.** Reduce duplicated
-maintenance work and make large modules and release tooling easier to
-change. Preserve existing SDK interfaces, generated artifacts and
+**Maintainability.** Reduce duplicated maintenance work and make large
+modules and release tooling easier to change. A first test module was
+split in 0.17.1; the packaged copies of the WIT files and the larger
+source modules are still to do. Preserve existing SDK interfaces, generated artifacts and
 compatibility checks. Each change must identify what it removes or
 simplifies and validate the affected behavior; moving files alone is not
-an improvement. This is a proposed batch, not a published release or a
-promise of new features. Any change requiring a new API or format moves
+an improvement. This work has no release of its own and
+promises no new features. Any change requiring a new API or format moves
 to a minor release.
 
 **Finish the existing safety and acceptance work before widening
@@ -64,7 +65,7 @@ not all gate the same patch:
 | Scaling patterns | Keep preview limits visible and validate improvements against the workloads in [ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md) and [ADR 0049](docs/adr/0049-sharding-on-the-directory.md) | Published measurements meeting each pattern's acceptance criteria |
 | Storage efficiency | Finish and measure the remaining work in [ADR 0056](docs/adr/0056-storage-efficiency.md) | Request and object counts attributed by family, compared with the stated model and prior release |
 
-Wasmtime remains at 50.0.5 in 0.17.1. A later engine update needs its own
+Wasmtime remains at 50.0.5 in 0.17. A later engine update needs its own
 validation; the old promise to move to 52 in 0.17 no longer describes the
 released version. WASI 0.3 remains experimental
 ([ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md)).
@@ -520,6 +521,8 @@ Started alongside M3; what is left of it is under [Now](#now) and
   [upgrading](docs/deploy/upgrading-to-0.17.md)). The remaining restore
   limitation is tracked by #836 above; neither automatic feature is on
   by default.
+- In `0.17.1` to `0.17.3`, fixes to moves, drains, shard repair, secrets
+  and the inspector, listed under [Now](#now).
 
 ## Stretch goal: the benchmark showdown
 

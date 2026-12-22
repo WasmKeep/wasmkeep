@@ -13,9 +13,11 @@ which name the SDK as `{{version}}`, filled with the CLI's own version when
 a project is written; a unit test in crates/wasmkeep-cli/src/new_cmd.rs
 keeps them free of a version of their own.
 """
+import ast
 import json
 import pathlib
 import re
+import subprocess
 import sys
 
 try:
@@ -106,6 +108,29 @@ for file in REGISTRY_READMES:
     for ref in re.findall(r'github\.com/WasmKeep/wasmkeep/(?:blob|tree)/([^/\s)]+)/', path.read_text()):
         if ref != f'v{expected}':
             errors.append(f'{file}: a link at {ref}, the release is v{expected}')
+# The release-pinned text of the docs (an install command, a download, the
+# latest release's link): release_bump.py moves it with the version, so one
+# that names another version was written by hand and would stay behind.
+bump = root / 'scripts/release_bump.py'
+if bump.exists():
+    constants = {}
+    for node in ast.parse(bump.read_text()).body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            constants[node.targets[0].id] = node.value
+    pinned = ast.literal_eval(constants['PINNED'])
+    skip = re.compile(ast.literal_eval(constants['PINNED_SKIP'].args[0]))
+    listed = subprocess.run(['git', 'ls-files', '-z', '--', '*.md'], cwd=root, check=True,
+                            capture_output=True).stdout.decode()
+    for file in filter(None, listed.split('\0')):
+        if skip.match(file) or not (root / file).exists():
+            continue
+        text = (root / file).read_text()
+        for pattern in pinned:
+            for match in re.finditer(re.escape(pattern).replace(r'\{v\}', r'(\d+\.\d+\.\d+)'), text):
+                if match.group(1) != expected:
+                    line = text.count('\n', 0, match.start(1)) + 1
+                    errors.append(f'{file}:{line}: release-pinned text names {match.group(1)}, '
+                                  f'the workspace version is {expected}')
 if errors:
     print('\n'.join(errors), file=sys.stderr)
     print('Every SDK manifest carries the version in Cargo.toml: change them together.', file=sys.stderr)

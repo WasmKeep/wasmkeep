@@ -173,6 +173,16 @@ class Files(unittest.TestCase):
         self.assertEqual(out.count('0.13.1'), 6)
         self.assertIn('since 0.13.0, upgrading from v0.13.0', out)
 
+    def test_install_commands_and_the_latest_release_are_pinned(self):
+        # README's install command, the C and Zig archives and the roadmap's
+        # latest release stayed at 0.17.1 through 0.17.2 and 0.17.3.
+        text = ('```bash\nv=0.13.0\nf=wasmkeep-$v\n```\n'
+                '```bash\nv=0.13.0   # the version your nodes run, 0.4.2 or later\n```\n'
+                '`wasmkeep-c-sdk-0.13.0.tar.gz`, `wasmkeep-zig-sdk-0.13.0.tar.gz` here for `0.13.0`. '
+                'The latest published release is [0.13.0]'
+                '(https://github.com/WasmKeep/wasmkeep/releases/tag/v0.13.0).\n')
+        self.assertEqual(rb.bump_pinned(text, '0.13.0', '0.13.1'), text.replace('0.13.0', '0.13.1'))
+
     def test_history_is_not_pinned(self):
         for path in ('CHANGELOG.md', 'docs/adr/0043-rolling-upgrades.md', 'docs/deploy/upgrading-to-0.13.md',
                      'bench/README.md'):

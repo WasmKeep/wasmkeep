@@ -127,6 +127,18 @@ class Versions(unittest.TestCase):
         readme.write_text('[docs](https://github.com/WasmKeep/wasmkeep/blob/main/docs/x.md)\n')
         self.fails('sdks/python/README.md: a link at main, the release is v1.2.3')
 
+    def test_an_install_command_at_another_version_fails(self):
+        shutil.copy2(SCRIPTS / 'release_bump.py', self.root / 'scripts/release_bump.py')
+        readme, history = self.root / 'README.md', self.root / 'CHANGELOG.md'
+        history.write_text('`wasmkeep-c-sdk-1.0.0.tar.gz`\n')
+        readme.write_text('```bash\nv=1.2.3\nf=x\n```\nupgrading from 1.2.2\n')
+        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
+        subprocess.run(['git', 'add', '-A'], cwd=self.root, check=True)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        readme.write_text('```bash\nv=1.2.2\nf=x\n```\n')
+        self.fails('README.md:2: release-pinned text names 1.2.2, the workspace version is 1.2.3')
+
     def test_an_example_lockfile_with_another_sdk_version_fails(self):
         self.example('ts-jobs', '0.0.0')
         self.fails('examples/ts-jobs/package-lock.json: packages.../../sdks/typescript.version is 0.0.0')

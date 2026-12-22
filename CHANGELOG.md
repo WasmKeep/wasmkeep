@@ -7,6 +7,34 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.17.4 (unreleased)
+
+### Fixed
+
+- **`Admin::clear_aside` no longer reopens a range while a shard is
+  silent.** It refuses to reopen a target's incomplete copy while the
+  source holds a range over it, but a source that did not answer `check`
+  was not counted. Reopened then, the map read clean once the source was
+  back, and dropping the source's copy lost the rows only it held. It now
+  refuses until `check` is complete. Rebuild the class that calls it with
+  the 0.17.4 SDK.
+- **Secret-store errors say why a bucket request failed.** Since 0.17.1
+  every failure without a category of its own read `provider request
+  failed`. It is now followed by the reason: cannot connect, timed out,
+  interrupted, a wrong region's redirect, or the HTTP status. The
+  provider's own text and the request's URL are still left out.
+- **The docs name the current release again.** README's install command,
+  the C and Zig SDK archives, the roadmap and the limitations page still
+  said 0.17.1 after 0.17.2 and 0.17.3, and the toolchain page 0.14.1. The
+  version bump now changes them, and the version check fails when one of
+  them names another version.
+
+### Development
+
+- The mixed-version check knows 0.17.2 and 0.17.3, and starts from 0.17.2
+  by default. The release job's `docutils` is updated to 0.23.2, past
+  two advisories in its HTML and LaTeX writers.
+
 ## 0.17.3 (2026-12-22)
 
 ### Fixed

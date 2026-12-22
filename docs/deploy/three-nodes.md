@@ -211,8 +211,8 @@ it exits with 1 if no node is live. See
 - **Upgrading WasmKeep** (the binary, not your app): read the target
   release's upgrading page first. It names the supported version pairs,
   whether they can roll one node at a time, and the required finalization
-  and rollback steps. For example, [upgrading to 0.17.1](upgrading-to-0.17.md)
-  supports a rolling upgrade from 0.16.1 or 0.17.0. Follow
+  and rollback steps. For example, [upgrading to 0.17](upgrading-to-0.17.md)
+  lists the versions a rolling upgrade can start from. Follow
   [Upgrading WasmKeep](../cluster-upgrades.md#upgrading-wasmkeep) for the
   guide index and the stopped-cluster procedure when the target release
   requires it. A stopped-cluster upgrade interrupts service between the
