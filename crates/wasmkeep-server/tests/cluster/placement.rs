@@ -853,7 +853,8 @@ impl Drop for HeldAlarms<'_> {
 /// Review item 7: an alarm due for an actor not in memory on a full node
 /// is delivered as alarms are (ADR 0009), never placed, while a lighter
 /// node announcing `place` is there. Release the real alarm delivery only
-/// once the socket holds x's slot and x's indexed alarm remains due.
+/// once the socket holds an actor's slot and that actor's indexed alarm
+/// remains due.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_alarm_on_a_full_node_is_never_placed() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -870,35 +871,49 @@ async fn an_alarm_on_a_full_node_is_never_placed() {
     // to race. All three actors are still resident on a: no placed wake-up.
     let a_alarms = HeldAlarms::new(&a.service);
     let _b_alarms = HeldAlarms::new(&b.service);
+    // Each of the three gets one: the node evicts the least recently active
+    // of those idle at that instant, and skips one still finishing work
+    // after its answer, so the test must not assume which one goes.
     let due = epoch_ms().saturating_sub(1);
-    let r = send(a.addr, "POST", &format!("/actor/t/x/alarm?at={due}"), "").await;
-    assert_eq!(
-        (r.status, r.node.as_deref()),
-        (200, Some("a")),
-        "{}",
-        r.body
-    );
-    // x is again the least recently active (the clock for that counts
-    // milliseconds), so the socket below evicts it and no other.
-    for name in ["f1", "f2"] {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        assert_eq!(wake(&a, name).await.node.as_deref(), Some("a"));
+    let names = ["x", "f1", "f2"];
+    for name in names {
+        let path = format!("/actor/t/{name}/alarm?at={due}");
+        let r = send(a.addr, "POST", &path, "").await;
+        assert_eq!(
+            (r.status, r.node.as_deref()),
+            (200, Some("a")),
+            "{name}: {}",
+            r.body
+        );
     }
-    // A WebSocket (never placed) takes x's slot on the full node.
+    // A WebSocket (never placed) takes the slot of one of them.
     let _socket = upgrade_once_there_is_room(a.addr, "/actor/t/f3").await;
-    eventually("x was evicted with its alarm still indexed", async || {
-        lease_holder(&store, "x").await.is_none()
-            && !index_entries_for(&store, "x").await.is_empty()
+    let mut evicted = Vec::new();
+    eventually("one actor was evicted", async || {
+        evicted.clear();
+        for name in names {
+            if lease_holder(&store, name).await.is_none() {
+                evicted.push(name);
+            }
+        }
+        !evicted.is_empty()
     })
     .await;
-    for name in ["f1", "f2", "f3"] {
+    let [gone] = evicted[..] else {
+        panic!("the socket took one slot, but these left: {evicted:?}");
+    };
+    assert!(
+        !index_entries_for(&store, gone).await.is_empty(),
+        "{gone}'s alarm is still due"
+    );
+    for name in names.into_iter().filter(|n| *n != gone).chain(["f3"]) {
         assert_eq!(lease_holder(&store, name).await.as_deref(), Some("a"));
     }
     // Only a may deliver now; b cannot win the index sweep while the
     // tested full-node path is in progress. The socket stays alive.
     drop(a_alarms);
     eventually("the alarm was delivered", async || {
-        index_entries_for(&store, "x").await.is_empty()
+        index_entries_for(&store, gone).await.is_empty()
     })
     .await;
     let placed: u64 = ["request", "call"]
@@ -913,7 +928,7 @@ async fn an_alarm_on_a_full_node_is_never_placed() {
     assert_eq!(placed, 0, "something was placed");
     // Check the guest's persisted result only after the placement counts:
     // this diagnostic request must not influence what those counts prove.
-    let fired = wake(&a, "x").await;
+    let fired = wake(&a, gone).await;
     assert_eq!(fired.status, 200, "{}", fired.body);
     assert_eq!(fired.body.trim(), "1", "the guest handled its alarm");
 }
