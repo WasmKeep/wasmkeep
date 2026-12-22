@@ -293,8 +293,9 @@ secrets default to `--deploy backup`; in place they default to `--deploy keep`.
 Either choice can be explicit. Keeping a deploy requires an existing current
 version. Secrets sealed for a different prefix need `wasmkeep secrets reset`.
 The implicit `default/default` app is refused because its nodes do not follow
-deploy checks. The archive and target must have disjoint bucket/prefix locations;
-this first restore CLI uses the same AWS environment for both.
+deploy checks. The archive and target must have disjoint bucket/prefix locations.
+Both use the `AWS_*` environment, unless `--from-env` gives the archive its own
+(below).
 
 All app nodes, including offline ones still listed under `nodes/`, must
 advertise the `restore` word on their heartbeat capability line. The version
@@ -312,6 +313,54 @@ from the backup. Expired node leases are fenced. Before writing history the
 command waits only for writes an old holder of the app may still land (the
 quiet wait, below). It rebuilds generation floors and the alarm index, then
 installs versions and current pointers, and removes `restoring` last.
+
+### An archive in another account, region or endpoint
+
+From 0.17.5, `--from-env FILE` opens the archive with the settings in `FILE`,
+and the target with the `AWS_*` environment:
+
+```bash
+# The environment holds the target's AWS_* settings.
+wasmkeep backup restore --from s3://archive/prod --from-env backup.env \
+  --run RUN_ID --app acme/shop --bucket s3://live/recovery
+```
+
+- **The file is the one `backup create --to-env` reads**, in the same format
+  and with the same refusals: bucket overrides, virtual-hosted-style settings,
+  bucket-hosted endpoints, and overlapping prefixes with the same bucket name.
+  An endpoint of either side that names the other side's bucket is refused too.
+  No `AWS_*` variable of the environment applies to the archive: put its
+  region, endpoint and keys in the file.
+- **The archive's key needs LIST, GET and PUT.** The restore writes its pin
+  there (`restoring/<run>`), and with `--in-place` the undo run and its label
+  (`before-restore/<operation-id>`). It needs no DELETE. Everything else is
+  written to the target, with the environment's key.
+- **Give the same file again** with `--resume`, on a retry, and to restore the
+  undo run: that run is in the archive. `--abort` sends the archive no request,
+  so it works with the file or without it.
+- `backup list`, `verify` and `prune` open the archive alone: run them with its
+  settings in the environment. `actor restore --from` still opens both sides
+  with one environment.
+
+Before 0.17.5, copy the archive next to the target, under the same prefix.
+
+### An archive copied under another prefix
+
+A run records the keys of its own chunks with the prefix it was written under
+(`fleet/runs/<id>/actors/00000000` for an archive at `s3://archive/fleet`).
+From 0.17.5 a copy of the archive under another prefix, or at the root of a
+bucket, is read all the same: each recorded key is read at its place in the
+copy, never at the recorded one, with the same digest and membership checks.
+All of a run's keys must name one prefix. `list`, `verify`, `restore`, `create`,
+`prune` and an actor restore accept such a copy.
+
+Copy the whole archive prefix (`data/`, `runs/`, `latest` and the pins), then
+run `backup verify` on the copy. **A `wasmkeep` before 0.17.5 needs the copy
+under the same prefix**: it refuses another with `invalid/duplicate chunk`, and
+`list` calls each run `incomplete or invalid`. What `create` writes has not
+changed, so an older version still reads the runs of an archive that was not
+moved. Ages count from the copy: `prune` on it keeps every complete run for 24
+hours, and is refused for as long if the copy holds an incomplete one.
 
 ### The upgrade floor and the deploy's format
 

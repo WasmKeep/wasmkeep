@@ -7,6 +7,26 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.17.5 (unreleased)
+
+### Added
+
+- **`wasmkeep backup restore --from-env FILE`** opens the archive with its
+  own `AWS_*` settings, read as `backup create --to-env` reads its file and
+  with the same refusals. An archive in another account, region or endpoint
+  than the target no longer has to be copied next to it first. The pin and
+  an in-place restore's undo run are written to the archive, everything else
+  to the target. Without the flag nothing changes.
+
+### Fixed
+
+- **An archive copied under another prefix is read.** A run names its chunks
+  with the prefix it was written under, so a copy elsewhere was refused as
+  `invalid/duplicate chunk`, and listed as `incomplete or invalid`. Each
+  chunk is now read at its place in the copy, under the same digest and
+  membership checks. The archive format is unchanged: older versions read new
+  archives, but still refuse a moved one.
+
 ## 0.17.4 (2026-12-22)
 
 ### Fixed
