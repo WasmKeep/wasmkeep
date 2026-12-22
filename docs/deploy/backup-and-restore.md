@@ -583,9 +583,32 @@ back in the middle of a change is refused by its target (issue #686,
 item 1), it can replace rows of the target's newer copy. Hold the map
 first (step 1), then restore, then run `check` and `repair`. The policy
 stops on a `check` line when it can see one, but that is not the
-safeguard. Only the hold is. Once the map is clean and the hold is
+safeguard: the hold is, with the order below. Once the map is clean and the hold is
 lifted, call `Admin::auto` again: the policy stays stopped (`held`) until
 you do.
+
+**To restore one shard with `actor restore`, follow all of this, in this order.**
+Without it, 0.17 can lose acknowledged writes, or a range's only copy, in five
+known ways, and `check` does not see all of them
+([#919](https://github.com/WasmKeep/wasmkeep/issues/919),
+[#920](https://github.com/WasmKeep/wasmkeep/issues/920),
+[#922](https://github.com/WasmKeep/wasmkeep/issues/922),
+[#930](https://github.com/WasmKeep/wasmkeep/issues/930),
+[#932](https://github.com/WasmKeep/wasmkeep/issues/932); 0.18.0 is to fix them):
+
+- **Hold the map** (step 1).
+- **Wait 30 s.** A call already on its way can still arrive, and a held shard of
+  0.17 obeys it.
+- **Restore to a moment when no split or merge was running.** The keeper's
+  `status` lists the times of the last 64. The hold alone does not protect a shard
+  put back in the middle of a change that its other side has finished: `check` is
+  then clean, and writes are lost once the hold is lifted.
+- **Run `check`, then `repair`** (steps 2 to 4), until `check` is clean.
+- **Only then lift the hold.** While `check` says `lost`, a shard may delete the
+  last copy as soon as the hold is gone.
+
+Rows lost this way stay in the history of the shard that had them, as long as it
+is retained: `wasmkeep actor export` reads an earlier moment.
 
 1. **Hold the map.** Deploy the shard class with the configuration value
    `WASMKEEP_SHARD_HOLD` naming the map (map names separated by commas, or
