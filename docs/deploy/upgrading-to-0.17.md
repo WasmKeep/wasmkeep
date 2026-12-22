@@ -8,8 +8,16 @@ check passed. During the roll, an older remover treats a delete followed
 by a fence as `written` and clears its ended entry. The actor is kept.
 Run `wasmkeep cluster records backfill` again after upgrading the last node.
 
-A rolling upgrade from either 0.16.1 or 0.17.0 to **0.17.1** is supported;
-both mixed-version checks passed. A patch upgrade from 0.17.0 does not
+The mixed-version check passed for these upgrades to a patch, one node at
+a time:
+
+| To | From |
+| --- | --- |
+| 0.17.1 | 0.16.1, 0.17.0 |
+| 0.17.2 | 0.17.1 |
+| **0.17.3** | 0.16.1, 0.17.2 |
+
+From 0.16.1, go straight to 0.17.3. A patch upgrade within 0.17 does not
 change the app's upgrade floor. The 0.16-to-0.17 finalization and backfill
 steps below still apply when upgrading directly from 0.16.1.
 
@@ -89,7 +97,7 @@ another shard serves the whole range. Supply the row count from `check`.
 The remaining restore-safety cases in
 [#835](https://github.com/WasmKeep/wasmkeep/issues/835) and
 [#836](https://github.com/WasmKeep/wasmkeep/issues/836) are still open in
-0.17.1. The patch does not make restoring an unheld map safe; keep the
+every 0.17 release so far. None makes restoring an unheld map safe; keep the
 hold, check and repair procedure above.
 
 To let a Rust keeper split and merge shards by size, call
