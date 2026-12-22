@@ -24,6 +24,13 @@
 - Amended by [ADR 0039](0039-the-change-feed.md) (2026-11-17, built):
   the change feed's first targets, Parquet and later PostgreSQL, and its
   open points (section 7); this section's text is left as written.
+- Amended 2026-12-22 (0.17.5): `backup restore --from-env FILE` gives the
+  archive its own settings, as `--to-env` does for `backup create` (section
+  5; "Two credentials in one command", for this command). A run is read
+  under whatever prefix its archive is now at: the keys `complete` and the
+  app records hold name the prefix it was written under, all the same one,
+  and each is read at its place under the prefix given. The format is
+  unchanged.
 - Amended by [ADR 0042](0042-compacting-an-idle-actors-history.md)
   (2026-11-24, shipped in 0.8.0): an idle actor's history is compacted
   one retention window after it hibernates (section 1, amended in place

@@ -1,0 +1,387 @@
+//! A small S3 server with one bucket, one access key and one region. It
+//! checks every request's SigV4 signature with its own code, so a request
+//! made with another store's settings is refused (403) and recorded. Used by
+//! the tests of `backup restore --from-env`, here and as a binary
+//! (`tests/backup_from_env.rs`).
+#![allow(unreachable_pub)] // a module of two test crates
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use futures_util::TryStreamExt as _;
+use object_store::{
+    GetOptions, ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, UpdateVersion,
+    path::Path as Key,
+};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+#[derive(Default)]
+struct Log {
+    /// `METHOD key` of every request it took.
+    taken: Vec<String>,
+    /// The same, of every request it refused for its credentials.
+    refused: Vec<String>,
+    /// PUTs under this key prefix are refused.
+    fail_puts: Option<String>,
+}
+
+pub struct S3 {
+    pub bucket: &'static str,
+    key_id: String,
+    secret: String,
+    region: &'static str,
+    addr: SocketAddr,
+    /// What the bucket holds, without the server.
+    pub store: Arc<dyn ObjectStore>,
+    log: Mutex<Log>,
+}
+
+type Reply = (&'static str, String, Vec<u8>);
+
+impl S3 {
+    /// Serves `bucket` in `region` on the current runtime.
+    pub async fn start(bucket: &'static str, region: &'static str) -> Arc<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Arc::new(Self {
+            bucket,
+            key_id: format!("AK{}", bucket.to_ascii_uppercase()),
+            secret: format!("test-secret-of-{bucket}"),
+            region,
+            addr: listener.local_addr().unwrap(),
+            store: Arc::new(object_store::memory::InMemory::new()),
+            log: Mutex::default(),
+        });
+        let serving = Arc::clone(&server);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(Arc::clone(&serving).handle(sock));
+            }
+        });
+        server
+    }
+
+    /// The `AWS_*` settings that open this bucket.
+    pub fn settings(&self) -> Vec<(String, String)> {
+        [
+            ("AWS_ACCESS_KEY_ID", self.key_id.clone()),
+            ("AWS_SECRET_ACCESS_KEY", self.secret.clone()),
+            ("AWS_REGION", self.region.to_owned()),
+            ("AWS_ENDPOINT", format!("http://{}", self.addr)),
+            ("AWS_ALLOW_HTTP", "true".to_owned()),
+        ]
+        .map(|(name, value)| (name.to_owned(), value))
+        .to_vec()
+    }
+
+    /// [`Self::settings`] as a settings file.
+    pub fn env_file(&self) -> String {
+        self.settings()
+            .iter()
+            .map(|(name, value)| format!("{name}={value}\n"))
+            .collect()
+    }
+
+    pub fn taken(&self) -> Vec<String> {
+        self.log.lock().unwrap().taken.clone()
+    }
+
+    pub fn refused(&self) -> Vec<String> {
+        self.log.lock().unwrap().refused.clone()
+    }
+
+    pub fn fail_puts(&self, prefix: Option<&str>) {
+        self.log.lock().unwrap().fail_puts = prefix.map(str::to_owned);
+    }
+
+    /// Every key the bucket holds.
+    pub async fn keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .store
+            .list(None)
+            .map_ok(|meta| meta.location.to_string())
+            .try_collect()
+            .await
+            .unwrap();
+        keys.sort();
+        keys
+    }
+
+    async fn handle(self: Arc<Self>, mut sock: tokio::net::TcpStream) {
+        let mut buf = Vec::new();
+        let mut chunk = vec![0u8; 64 << 10];
+        let head_end = loop {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let mut first = lines.next().unwrap().split(' ');
+        let method = first.next().unwrap().to_owned();
+        let target = first.next().unwrap().to_owned();
+        let headers: HashMap<String, String> = lines
+            .filter_map(|l| l.split_once(':'))
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            .collect();
+        let length: usize = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut body = buf[head_end..].to_vec();
+        while body.len() < length {
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+        let key = decode(path)
+            .strip_prefix(&format!("/{}", self.bucket))
+            .map(|key| key.trim_start_matches('/').to_owned());
+        let what = format!("{method} {}", key.as_deref().unwrap_or(path));
+        let signed = self.signed(&method, path, query, &headers);
+        let failing = {
+            let mut log = self.log.lock().unwrap();
+            if signed && key.is_some() {
+                log.taken.push(what);
+            } else {
+                log.refused.push(what);
+            }
+            method == "PUT"
+                && log
+                    .fail_puts
+                    .as_ref()
+                    .is_some_and(|prefix| key.as_ref().is_some_and(|key| key.starts_with(prefix)))
+        };
+        let (status, extra, reply) = match key {
+            Some(key) if signed && !failing => {
+                self.answer(&method, &key, query, &headers, body).await
+            }
+            _ => error("403 Forbidden", "AccessDenied"),
+        };
+        // A HEAD's length is its object's; it has no body.
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
+            reply.len()
+        )
+        .into_bytes();
+        if method != "HEAD" {
+            out.extend_from_slice(&reply);
+        }
+        let _ = sock.write_all(&out).await;
+    }
+
+    async fn answer(
+        &self,
+        method: &str,
+        key: &str,
+        query: &str,
+        headers: &HashMap<String, String>,
+        body: Vec<u8>,
+    ) -> Reply {
+        // The store's own ETags are quoted, as the header's are.
+        let tag = |name: &str| headers.get(name).cloned();
+        match method {
+            "GET" if key.is_empty() => self.list(query).await,
+            "GET" | "HEAD" => {
+                let options = GetOptions {
+                    if_match: tag("if-match"),
+                    ..Default::default()
+                };
+                match self
+                    .store
+                    .get_opts(&Key::parse(key).unwrap(), options)
+                    .await
+                {
+                    Ok(got) => {
+                        let extra = format!(
+                            "ETag: {}\r\nLast-Modified: {}\r\n",
+                            got.meta.e_tag.clone().unwrap(),
+                            got.meta.last_modified.format("%a, %d %b %Y %H:%M:%S GMT")
+                        );
+                        ("200 OK", extra, got.bytes().await.unwrap().to_vec())
+                    }
+                    Err(object_store::Error::Precondition { .. }) => {
+                        error("412 Precondition Failed", "PreconditionFailed")
+                    }
+                    Err(_) => error("404 Not Found", "NoSuchKey"),
+                }
+            }
+            "PUT" => {
+                let mode = if headers.contains_key("if-none-match") {
+                    PutMode::Create
+                } else if let Some(e_tag) = tag("if-match") {
+                    PutMode::Update(UpdateVersion {
+                        e_tag: Some(e_tag),
+                        version: None,
+                    })
+                } else {
+                    PutMode::Overwrite
+                };
+                let options = PutOptions {
+                    mode,
+                    ..Default::default()
+                };
+                match self
+                    .store
+                    .put_opts(&Key::parse(key).unwrap(), body.into(), options)
+                    .await
+                {
+                    Ok(put) => (
+                        "200 OK",
+                        format!("ETag: {}\r\n", put.e_tag.unwrap()),
+                        Vec::new(),
+                    ),
+                    Err(_) => error("412 Precondition Failed", "PreconditionFailed"),
+                }
+            }
+            "POST" if key.is_empty() && query.starts_with("delete") => {
+                self.delete_objects(&String::from_utf8(body).unwrap()).await
+            }
+            _ => error("400 Bad Request", "NotImplemented"),
+        }
+    }
+
+    async fn list(&self, query: &str) -> Reply {
+        let prefix = query
+            .split('&')
+            .find_map(|p| p.strip_prefix("prefix="))
+            .map(decode)
+            .unwrap_or_default();
+        let listed: Vec<_> = self.store.list(None).try_collect().await.unwrap();
+        let contents: String = listed
+            .into_iter()
+            .filter(|meta| meta.location.as_ref().starts_with(&prefix))
+            .map(|meta| {
+                format!(
+                    "<Contents><Key>{}</Key><Size>{}</Size><LastModified>{}</LastModified><ETag>{}</ETag></Contents>",
+                    meta.location,
+                    meta.size,
+                    meta.last_modified.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
+                    meta.e_tag.unwrap().replace('"', "&quot;")
+                )
+            })
+            .collect();
+        let list = format!("<ListBucketResult>{contents}</ListBucketResult>");
+        ("200 OK", String::new(), list.into_bytes())
+    }
+
+    async fn delete_objects(&self, body: &str) -> Reply {
+        let mut deleted = String::new();
+        for part in body.split("<Key>").skip(1) {
+            let key = part.split("</Key>").next().unwrap();
+            let what = format!("DELETE {key}");
+            self.log.lock().unwrap().taken.push(what);
+            let _ = self.store.delete(&Key::parse(key).unwrap()).await;
+            deleted.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+        }
+        let result = format!("<DeleteResult>{deleted}</DeleteResult>");
+        ("200 OK", String::new(), result.into_bytes())
+    }
+
+    /// Whether the request carries this bucket's own SigV4 signature.
+    fn signed(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &HashMap<String, String>,
+    ) -> bool {
+        let field = |name: &str| {
+            headers
+                .get("authorization")
+                .and_then(|auth| auth.split_once(&format!("{name}=")))
+                .map(|(_, rest)| rest.split(',').next().unwrap().trim().to_owned())
+                .unwrap_or_default()
+        };
+        let date = headers.get("x-amz-date").cloned().unwrap_or_default();
+        let Some(day) = date.get(..8) else {
+            return false;
+        };
+        let scope = format!("{day}/{}/s3/aws4_request", self.region);
+        if field("Credential") != format!("{}/{scope}", self.key_id) {
+            return false;
+        }
+        let names = field("SignedHeaders");
+        let signed_headers: String = names
+            .split(';')
+            .map(|name| format!("{name}:{}\n", headers.get(name).map_or("", String::as_str)))
+            .collect();
+        let mut parameters: Vec<String> = query
+            .split('&')
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                format!("{}={}", encode(&decode(k)), encode(&decode(v)))
+            })
+            .collect();
+        parameters.sort();
+        let canonical = format!(
+            "{method}\n{path}\n{}\n{signed_headers}\n{names}\n{}",
+            parameters.join("&"),
+            headers
+                .get("x-amz-content-sha256")
+                .map_or("", String::as_str)
+        );
+        let to_sign = format!(
+            "AWS4-HMAC-SHA256\n{date}\n{scope}\n{:x}",
+            Sha256::digest(canonical.as_bytes())
+        );
+        let key = [day, self.region, "s3", "aws4_request"]
+            .iter()
+            .fold(format!("AWS4{}", self.secret).into_bytes(), |key, part| {
+                hmac(&key, part.as_bytes())
+            });
+        let expected: String = hmac(&key, to_sign.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        field("Signature") == expected
+    }
+}
+
+fn error(status: &'static str, code: &str) -> Reply {
+    let body = format!("<Error><Code>{code}</Code><Message>{code}</Message></Error>");
+    (status, String::new(), body.into_bytes())
+}
+
+fn hmac(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    ring::hmac::sign(&key, message).as_ref().to_vec()
+}
+
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+fn encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}

@@ -132,6 +132,7 @@ Usage: `wasmkeep backup restore [OPTIONS] --from <FROM> --app <APP> --bucket <BU
 |---|---|---|
 | `--resume <RESUME>` |  | Resume this operation ID without submitting another request |
 | `--from <FROM>` |  |  |
+| `--from-env <FILE>` |  | The archive's AWS_* settings, for an archive under other credentials, region or endpoint than the target, which keeps the environment's |
 | `--run <RUN>` |  |  |
 | `--app <APP>` |  |  |
 | `--bucket <BUCKET>` |  |  |

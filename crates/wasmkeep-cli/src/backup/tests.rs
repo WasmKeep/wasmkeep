@@ -3,6 +3,9 @@ use object_store::ObjectStoreExt;
 use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_key};
 use wasmkeep_storage::{StateDir, Storage, StorageConfig};
 
+mod from_env;
+mod moved;
+mod s3;
 mod support;
 use support::{FailMutation, Fixture, ReadOnly, Unreadable};
 
@@ -1569,6 +1572,7 @@ fn restore_args(id: &str, in_place: bool) -> Restore {
     Restore {
         resume: None,
         from: "s3://destination".into(),
+        from_env: None,
         run: Some(id.into()),
         app: ("acme".into(), "shop".into()),
         bucket: "s3://target".into(),

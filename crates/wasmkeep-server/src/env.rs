@@ -225,7 +225,8 @@ fn read(path: &Path, check: Check) -> Result<(Vars, Option<String>), String> {
 ///
 /// # Errors
 /// `"<line>: <problem>"` for the first malformed line. The message never
-/// contains the value.
+/// contains any part of the line, the name included: a misplaced `=` can
+/// make a secret the name.
 pub fn parse(text: &str) -> Result<Vars, String> {
     let mut vars = Vars::new();
     for (i, line) in text.lines().enumerate() {
@@ -256,7 +257,7 @@ pub fn parse(text: &str) -> Result<Vars, String> {
             })
             .unwrap_or(value);
         if value.chars().any(|c| c.is_control() && c != '\t') {
-            return Err(format!("{n}: {name}: control characters in the value"));
+            return Err(format!("{n}: control characters in the value"));
         }
         vars.insert(name.to_owned(), value.to_owned());
     }
@@ -312,6 +313,8 @@ mod tests {
             ("A-B=secret-value\n", "1:"),
             ("=secret-value\n", "1:"),
             ("A=secret\u{7}value\n", "1:"),
+            // A token that ends in its own padding.
+            ("secretToken=\u{7}\n", "1:"),
         ] {
             let e = parse(text).unwrap_err();
             assert!(e.starts_with(line), "{e}");
