@@ -659,7 +659,9 @@ fn clear_aside_never_reopens_a_never_opened_copy_while_another_shard_holds_the_r
     // and the source's fuller copy could be dropped.
     let mut silent = report.clone();
     silent.shards[0] = None;
-    silent.lines.retain(|l| !matches!(l, Line::Aside { shard: 0, .. }));
+    silent
+        .lines
+        .retain(|l| !matches!(l, Line::Aside { shard: 0, .. }));
     silent.lines.push(Line::Silent(0));
     let r = crate::shard::aside_decision(&names, &silent, 1, lo, AsideHow::Reopen);
     assert!(
