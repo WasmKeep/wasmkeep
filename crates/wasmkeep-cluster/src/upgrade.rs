@@ -1159,6 +1159,19 @@ pub const FORMATS: &[Format] = &[
         Rule::Frozen,
         "a_reclaim_root_of_a_later_form_is_refused",
     ),
+    // A history object sealed for an app that opted in (ADR 0051): read and
+    // written by `wasmkeep-server`'s `sealed`, which nothing calls yet, so
+    // nothing asks this row's gate either. Two things change before anything
+    // does: the word `sealed-state` joins the row with the node that
+    // announces it, and `since` is the minor whose `.0` holds every reader
+    // and writer of the form, a later one than this if they are not all in
+    // 0.18.0.
+    row(
+        "wasmkeep-sealed 1",
+        m(0, 18),
+        Rule::Gate(&[]),
+        "a_sealed_object_of_a_later_form_is_refused",
+    ),
 ];
 
 /// The row of [`FORMATS`] named `name`.
