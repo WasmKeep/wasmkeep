@@ -730,29 +730,46 @@ async fn room_scaling_an_emptied_edge_merges_across_the_pushers_hibernation() {
     }
     drop(gone);
     // From here on no publish: only the idle rounds. Watch the pusher's
-    // instances: each look wakes it if it left memory, and says how many
-    // alarms the instance it reached ran.
+    // instances. Each look names the instance it reached (and the alarms it
+    // ran), and the looks are 4 s apart. A look wakes an instance; an idle
+    // round or the merge's burst can follow within the next second and keep
+    // it until about 2.3 s after the look (a burst of a few hundred ms, then
+    // the 1 s idle timeout, more on a stalled runner). By the next look it is
+    // gone, unless it never left: the rounds are 3 s apart, so an instance
+    // that stays in memory is reached by both looks.
+    // The alarms an instance ran prove nothing: the merge itself is a burst
+    // of chained alarms, and a slow runner can make a look land in the
+    // second after it, on an instance that is about to hibernate.
+    // Looks go on after the merge so that there are always three.
     let started = Instant::now();
-    let mut most = 0u64;
+    let mut seen: Vec<String> = vec![];
     loop {
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        let (_, alarms) = get(addr, "/r6/alarms?room=quiet").await;
-        most = most.max(alarms.trim().parse().unwrap_or(0));
-        if children().await == 1 {
+        tokio::time::sleep(Duration::from_millis(4000)).await;
+        let (_, look) = get(addr, "/r6/alarms?room=quiet").await;
+        let (alarms, instance) = look.split_once('@').expect("alarms@instance");
+        eprintln!(
+            "{:?} after the split: pusher instance {instance} has run {alarms} alarms",
+            started.elapsed()
+        );
+        assert!(
+            !seen.iter().any(|i| i == instance),
+            "pusher instance {instance} was reached twice, 4 s apart: it stayed in memory (looks: {seen:?})"
+        );
+        seen.push(instance.to_owned());
+        let merged = children().await == 1;
+        if merged && seen.len() >= 3 {
             break;
         }
         assert!(
             started.elapsed() < Duration::from_secs(60),
-            "the empty edge was not merged; at most {most} alarms in one pusher instance"
+            "the empty edge was not merged (looks: {seen:?})"
         );
     }
     eprintln!(
-        "merged {:?} after the split; at most {most} alarms in one pusher instance",
-        started.elapsed()
+        "merged within {:?} after the split, across {} pusher instances",
+        started.elapsed(),
+        seen.len()
     );
-    // The pusher did leave memory between rounds: an instance that stayed
-    // would have run one alarm every 3 s.
-    assert!(most <= 2, "{most} alarms in one pusher instance");
     drop(kept);
     let _ = stop.send(());
     server.await.unwrap().unwrap();
