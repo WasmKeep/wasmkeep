@@ -164,7 +164,10 @@ impl UploadTarget {
         use tokio::time::{Instant, timeout_at};
         // Nothing is sent by a hold that ended, the first time as at every
         // resend: a process frozen before this would land its upload
-        // whenever it wakes (ADR 0030, section 5, counts on it).
+        // whenever it wakes (ADR 0030, section 5, counts on it). (A renewal
+        // that read the clock just before the lease ran out, recorded just
+        // after, can be refused here though it holds: nothing was
+        // sent, and the write is not acknowledged.)
         if !self.lease.is_valid() {
             return Err(ReplicaError::Late);
         }

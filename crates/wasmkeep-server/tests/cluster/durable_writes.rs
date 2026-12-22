@@ -83,19 +83,90 @@ async fn a_failed_durable_write_stops_replication_until_restored() {
     assert_eq!(r.body.trim(), "1", "exactly the acknowledged writes");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_durable_write_cut_mid_upload_is_not_built_on() {
-    // The actor stays resident throughout (no hibernation to hide it).
-    let p = pair(Duration::from_millis(700), Duration::from_secs(30)).await;
-    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
-    assert_eq!(r.body.trim(), "1");
+/// When the upload of a write whose event was cut reaches the bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lands {
+    /// It never does.
+    Never,
+    /// Before the actor is taken again.
+    BeforeTheRestore,
+    /// The next hold has restored the actor without it, and its own first
+    /// upload is on its way.
+    BeforeTheNextUpload,
+    /// Above it, by then, the next hold's upload.
+    AfterTheNextUpload,
+    /// The next hold has restored the actor without it, and only reads.
+    UnderAReader,
+}
 
-    // The upload outlasts the event's wall-clock limit: the event is cut
-    // while the upload is in flight.
-    p.flaky.delay_wal_ms.store(3_000, Ordering::SeqCst);
-    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
-    // The write may land (below, it does): the answer says the outcome is
-    // unknown, never one a client could take as "not done".
+/// A durable write whose event is cut while its upload is in flight is
+/// answered as unknown, and is not acknowledged. What must hold whenever it
+/// lands, if it does:
+///
+/// - the next write is built on exactly what its own hold restored: on the
+///   cut one if that had landed, else as if it had never been;
+/// - once that next write is acknowledged, the cut one is on no chain: it
+///   can neither take its place nor come back, on another node either;
+/// - with nothing written since, it is the actor's state from the next
+///   restore on, whole (a late commit, ADR 0007). A reader in between saw
+///   the actor without it.
+///
+/// The limits leave room for a machine that stops for two seconds: the
+/// event's (4 s), and the lease's (over 4 s left at any time).
+async fn a_write_cut_mid_upload(lands: Lands) {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(
+        Arc::clone(&shared),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let seen_by_a: Arc<dyn ObjectStore> = flaky.clone();
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let node = async |id: &str, dir: &Path, store: &Arc<dyn ObjectStore>| {
+        node_configured(
+            id,
+            dir,
+            store,
+            // Resident throughout: no hibernation to hide anything.
+            Duration::from_secs(300),
+            &["t"],
+            test_actor_wasm(),
+            // Short of an upload's first attempt (6 s): one is sent.
+            Duration::from_secs(4),
+            "",
+            |config| {
+                let cluster = config.cluster.as_mut().unwrap();
+                cluster.lease = LeaseConfig::new(6_000, 600, 500, 400).unwrap();
+                cluster.heartbeat = Duration::from_secs(1);
+            },
+        )
+        .await
+    };
+    // Side by side: each waits a lease's time before it takes actors.
+    let (a, b) = tokio::join!(
+        node("a", dirs.0.path(), &seen_by_a),
+        node("b", dirs.1.path(), &shared)
+    );
+    settle().await;
+    let path = "/actor/t/x/durable";
+    let ok = |r: &Reply, value: &str, what: &str| {
+        assert_eq!(
+            (r.status, r.body.trim()),
+            (200, value),
+            "{lands:?}, {what}: {}{}",
+            r.head,
+            r.body
+        );
+    };
+    ok(
+        &send(a.addr, "POST", path, "").await,
+        "1",
+        "the first write",
+    );
+
+    flaky.strand_wal_puts.store(1, Ordering::SeqCst);
+    let r = send(a.addr, "POST", path, "").await;
+    // It may land: the answer says the outcome is unknown, never one a
+    // client could take as "not done".
     assert_eq!(
         (
             r.status,
@@ -103,27 +174,114 @@ async fn a_durable_write_cut_mid_upload_is_not_built_on() {
             r.retry_after.as_deref()
         ),
         (500, Some("unknown"), None),
-        "{}",
-        r.head
+        "{lands:?}: {}{}",
+        r.head,
+        r.body
     );
-    p.flaky.delay_wal_ms.store(0, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(3_000)).await; // let it land
+    assert_eq!(flaky.strand_wal_puts.load(Ordering::SeqCst), 0);
+    let land = async || {
+        flaky.land_stranded.send_replace(true);
+        eventually("the cut write's upload lands", async || {
+            flaky.stranded_landed.load(Ordering::SeqCst) == 1
+        })
+        .await;
+    };
+    let last = match lands {
+        Lands::Never => {
+            ok(
+                &send_reachable(a.addr, "POST", path, "").await,
+                "2",
+                "the next write",
+            );
+            2
+        }
+        Lands::BeforeTheRestore => {
+            land().await;
+            ok(
+                &send_reachable(a.addr, "POST", path, "").await,
+                "3",
+                "the next write",
+            );
+            3
+        }
+        Lands::BeforeTheNextUpload => {
+            flaky.hold_wal_puts.send_replace(true);
+            let addr = a.addr;
+            let next = tokio::spawn(async move { send_reachable(addr, "POST", path, "").await });
+            eventually("the next write's upload is held", async || {
+                flaky.held_wal_puts.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            land().await;
+            flaky.hold_wal_puts.send_replace(false);
+            ok(&next.await.unwrap(), "2", "the next write");
+            2
+        }
+        Lands::AfterTheNextUpload => {
+            ok(
+                &send_reachable(a.addr, "POST", path, "").await,
+                "2",
+                "the next write",
+            );
+            land().await;
+            2
+        }
+        Lands::UnderAReader => {
+            ok(
+                &send_reachable(a.addr, "GET", path, "").await,
+                "1",
+                "a read",
+            );
+            land().await;
+            ok(
+                &send_reachable(a.addr, "GET", path, "").await,
+                "1",
+                "a second read",
+            );
+            2
+        }
+    };
+    if lands != Lands::UnderAReader {
+        let r = send_reachable(a.addr, "GET", path, "").await;
+        ok(&r, &last.to_string(), "read where it was written");
+    }
 
-    let r = send(p.a.addr, "POST", "/actor/t/x/durable", "").await;
-    assert_eq!(r.status, 200);
-    let acked: u64 = r.body.trim().parse().unwrap();
+    // Another node restores the bucket's history, and goes on from it.
+    stop_listening(a).await;
+    let mut r = poll_get(b.addr, path).await;
+    let started = std::time::Instant::now();
+    while r.node.as_deref() != Some("b") && started.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        r = poll_get(b.addr, path).await;
+    }
+    ok(&r, &last.to_string(), "restored elsewhere");
+    let r = send_reachable(b.addr, "POST", path, "").await;
+    ok(&r, &(last + 1).to_string(), "written elsewhere");
+}
 
-    let r = b_restores(&p).await;
-    assert_eq!(
-        (r.status, r.node.as_deref()),
-        (200, Some("b")),
-        "restorable"
-    );
-    assert_eq!(
-        r.body.trim(),
-        acked.to_string(),
-        "the last acknowledged value"
-    );
+#[tokio::test(flavor = "multi_thread")]
+async fn a_durable_write_cut_mid_upload_is_not_built_on() {
+    a_write_cut_mid_upload(Lands::Never).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_write_that_landed_is_what_the_next_hold_builds_on() {
+    a_write_cut_mid_upload(Lands::BeforeTheRestore).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_write_landing_before_the_next_upload_is_superseded() {
+    a_write_cut_mid_upload(Lands::BeforeTheNextUpload).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_write_landing_after_the_next_upload_never_comes_back() {
+    a_write_cut_mid_upload(Lands::AfterTheNextUpload).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_write_landing_under_a_reader_is_the_state_of_the_next_restore() {
+    a_write_cut_mid_upload(Lands::UnderAReader).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

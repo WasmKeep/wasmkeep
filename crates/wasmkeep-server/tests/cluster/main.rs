@@ -1284,6 +1284,13 @@ struct Flaky {
     /// Hold WAL uploads until the test releases them, without a timed sleep.
     hold_wal_puts: tokio::sync::watch::Sender<bool>,
     held_wal_puts: Arc<AtomicUsize>,
+    /// The next this-many segment uploads are never answered, and go on
+    /// without whoever sent them: each lands once `land_stranded` is set,
+    /// also after the event that sent it was cut and its request dropped.
+    strand_wal_puts: AtomicUsize,
+    land_stranded: tokio::sync::watch::Sender<bool>,
+    /// Stranded uploads the bucket took.
+    stranded_landed: Arc<AtomicUsize>,
     /// Delay alarm index entry uploads (`alarms/`) by this many ms.
     delay_alarm_puts_ms: Arc<std::sync::atomic::AtomicU64>,
     /// The next this-many segment (`/wal/`) reads never answer: a request
@@ -1478,6 +1485,9 @@ impl Flaky {
             delay_wal_ms: Arc::default(),
             hold_wal_puts: tokio::sync::watch::channel(false).0,
             held_wal_puts: Arc::default(),
+            strand_wal_puts: AtomicUsize::new(0),
+            land_stranded: tokio::sync::watch::channel(false).0,
+            stranded_landed: Arc::default(),
             delay_alarm_puts_ms: Arc::default(),
             hang_wal_gets: Arc::default(),
             fail_wal_gets: Arc::default(),
@@ -1786,6 +1796,22 @@ impl ObjectStore for Flaky {
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
+        }
+        if location.as_ref().contains("/wal/")
+            && self
+                .strand_wal_puts
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            let (inner, location) = (Arc::clone(&self.inner), location.clone());
+            let mut land = self.land_stranded.subscribe();
+            let landed = Arc::clone(&self.stranded_landed);
+            tokio::spawn(async move {
+                let _ = land.wait_for(|land| *land).await;
+                inner.put_opts(&location, payload, opts).await.unwrap();
+                landed.fetch_add(1, Ordering::SeqCst);
+            });
+            return std::future::pending().await;
         }
         if location.as_ref().contains("/wal/") {
             let mut hold = self.hold_wal_puts.subscribe();
