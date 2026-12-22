@@ -1121,7 +1121,9 @@ wasmkeep app delete --app acme/legacy --bucket s3://acme-wasmkeep/prod
    cut off past its horizon), so that node can never act again. It lists
    again until a listing finds nothing at least 40 s after the app's
    nodes last wrote (a write sent before a node stopped may land late).
-   The secrets key, kept outside the bucket, is yours to destroy.
+   The secrets key is a file of yours, outside the bucket. Destroy it only
+   if no other app uses it and you will restore no backup of this one: the
+   app's secrets in a backup open with that key alone.
 3. **The tombstone stays.** `wasmkeep deploy --app acme/legacy --recreate
    ...` uses the name again: it removes the tombstone only once nothing
    else is left under the two prefixes, and not within 40 s of the

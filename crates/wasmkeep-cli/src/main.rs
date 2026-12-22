@@ -158,8 +158,9 @@ enum AppCommand {
     /// actor's history, the ownership records, the alarm index, the
     /// requests, every deployed version and the sealed secrets. The
     /// tombstone stays; `deploy --recreate` reuses the name. Run it again
-    /// to finish a delete that stopped. Cannot be undone. Keys held
-    /// outside the bucket (the secrets key) are yours to destroy.
+    /// to finish a delete that stopped. Cannot be undone. The secrets
+    /// key is a file of yours, outside the bucket: destroy it only if no
+    /// other app uses it and you will restore no backup of this one.
     Delete(AppDeleteArgs),
     /// Show the app's ownership-format setting (ADR 0035): version 1
     /// records, the recorded-head format enabled, or an unreadable
