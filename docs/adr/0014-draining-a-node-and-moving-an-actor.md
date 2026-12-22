@@ -561,12 +561,17 @@ or the job, and the queue before each is finite, so each one's turn comes.
 The rest is as before: the job does all its checks when it runs, one whose
 attempt was given up does nothing, and one that started is waited for.
 
-- **An attempt ends at once** when the drain is withdrawn, the node stops,
-  the app is deleted or the actor's lease is lost.
+- **An attempt ends at once** when the drain is withdrawn, the node stops
+  or the app is deleted, and once its sockets close, when the actor's lease
+  is lost. A look that waits finds a lost lease itself when its turn comes,
+  and lets the actor go.
 - **The 16 places** bound the closes, flushes and releases a drain runs at
   once. A look keeps one for its first second only, and takes one again
-  once it ran; a job gives it back after 120 s, and then runs without one.
-  So slow actors do not hold up the others.
+  once it ran. A job still waiting for its turn after 120 s gives it back,
+  and then runs without one; a job that started keeps it to its end, so a
+  slow bucket does not raise the number. So slow actors hold the others up
+  for about two minutes per sixteen of them, not for their whole backlog.
+  A shorter time would let more jobs run outside the bound.
 - **The closing mark** (a WebSocket upgrade gets 503 with `Retry-After: 1`)
   is taken after the look, just before the sockets close: it lasts as long
   as the events queued before the job take, not twice that.

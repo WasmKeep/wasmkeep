@@ -248,7 +248,14 @@ async fn slow_actors_leave_the_drains_places_to_the_others() {
         vec!["claimed"; of_quick]
     );
     // The second events were queued before the looks, so each look runs
-    // after both; one more each keeps the jobs waiting.
+    // after both; one more each, behind every look, keeps the jobs waiting.
+    eventually("every look is queued", async || {
+        (0..SLOW).all(|i| {
+            let name = format!("slow{i}");
+            a.service.jobs_waiting_for_tests("t", &name) == 2
+        })
+    })
+    .await;
     slow(&mut events, 12_000);
     for _ in 0..2 * SLOW {
         assert_eq!(events.join_next().await.unwrap().unwrap(), "a");
@@ -262,6 +269,55 @@ async fn slow_actors_leave_the_drains_places_to_the_others() {
         assert_eq!(ran.unwrap(), "a");
     }
     wait_drain_line_within(&store, "a", "drained", 400).await;
+}
+
+/// Jobs that started keep their places however long they run (a slow
+/// bucket): of 20 idle actors, 16 are being released, and the others wait
+/// for one of them to end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_started_job_keeps_its_place_to_its_end() {
+    let place = Duration::from_secs(3);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, _) = start_node_pooled(
+        "a",
+        dirs.0.path(),
+        &store,
+        Duration::from_secs(600),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(120),
+        "",
+        no_placement,
+        false,
+        64,
+    )
+    .await;
+    let _b = drain_node("b", dirs.1.path(), &store).await;
+    a.service.set_hand_over_place_for_tests(place);
+    a.service.hold_move_jobs_for_tests(true);
+    wait_drain_line(&store, "b", "serving").await;
+    eventually("mutual discovery", async || all_seen()).await;
+    for i in 0..20 {
+        let r = send(a.addr, "POST", &format!("/actor/t/x{i}/durable"), "").await;
+        assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    }
+    drain(&store, "a").await;
+    eventually("16 jobs started", async || {
+        a.service.hand_over_attempts_for_tests() == vec!["claimed"; 16]
+    })
+    .await;
+    let started = std::time::Instant::now();
+    while started.elapsed() < place * 3 {
+        assert_eq!(a.service.hand_over_attempts_for_tests().len(), 16);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a.service.hold_move_jobs_for_tests(false);
+    wait_drain_line_within(&store, "a", "drained", 400).await;
+    assert_eq!(
+        a.service.hand_over_attempts_for_tests(),
+        vec!["claimed"; 20]
+    );
 }
 
 /// `t/x` busy with one event of `ms` on a, and a's drain waiting for its
@@ -323,8 +379,8 @@ async fn a_stop_ends_a_waiting_look() {
     on_b(&store, &b).await;
 }
 
-/// A lease lost while a look waits: the hand-over ends then, not marked
-/// closing, and the actor leaves the node once its event ended.
+/// A lease lost while a look waits: the actor is never marked closing, the
+/// look finds it is not held here and lets it go, and the node drains.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_lease_ends_a_waiting_look() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -352,14 +408,12 @@ async fn a_lost_lease_ends_a_waiting_look() {
     })
     .await;
     down.store(true, Ordering::SeqCst);
-    eventually("the hand-over ended", async || {
-        a.service.hand_overs_under_way_for_tests() == 0
-    })
-    .await;
+    // Cut as its lease lapses.
+    let _ = event.await.unwrap();
     assert!(!a.service.marked_closing_for_tests("t", "x"));
     down.store(false, Ordering::SeqCst);
-    let _ = event.await.unwrap();
     wait_drain_line_within(&store, "a", "drained", 400).await;
+    assert!(a.service.hand_over_attempts_for_tests().is_empty());
     let r = send(b.addr, "GET", "/actor/t/x/durable", "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"));
 }

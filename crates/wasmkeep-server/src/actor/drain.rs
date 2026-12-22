@@ -32,14 +32,18 @@ const SOCKETS_CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// waiting without one, so that slow actors never hold up the others, and
 /// the hand-over takes a place again once the look ran.
 const LOOK_PLACE: Duration = Duration::from_secs(1);
-/// The same for its job, whose wait closes the actor's sockets: past it the
-/// job goes on waiting, and runs, without a place.
+/// The same for its job: past it, a job still waiting for its turn goes on
+/// waiting, and runs, without a place. One that started by then keeps its
+/// place to its end, so that a slow bucket does not raise the number of
+/// flushes and releases at once. Long, as a job that runs without a place
+/// is outside that bound; so sixteen slow actors can hold the others up for
+/// about this long.
 ///
 /// Neither wait has an end of its own (#923): an attempt given up starts
 /// over at the back of the queue, so an actor with a longer backlog than
 /// the wait was never handed over. No later event passes the look or the
 /// job, so each one's turn comes, and both end at once when the hand-over is
-/// no longer wanted ([`wanted`]). The job claims its attempt as it starts
+/// no longer wanted ([`draining_on`], [`wanted`]). The job claims its attempt as it starts
 /// (`moving::submit_claimed`), and from then on the hand-over waits for its
 /// result, however long its flush and its release take, still marked
 /// closing.
@@ -323,7 +327,7 @@ pub(super) async fn drain_loop(service: std::sync::Weak<ServiceInner>, cluster: 
             for address in addresses {
                 handing.start(&inner, &cluster, address);
             }
-            handing.name_long(&inner);
+            handing.name_long(&inner, &cluster);
             for (address, at) in inner.alarms.registered().await {
                 if !inner.mailboxes.contains(&address) {
                     hand_off(&inner, &cluster, &address, at).await;
@@ -599,14 +603,19 @@ impl Handing {
         self.since.lock().unwrap_or_else(|p| p.into_inner()).clear();
     }
 
-    /// The actors still here (`resident`) whose hand-over began
-    /// [`NAMED_AFTER`] ago or more, each once a drain, with for how long.
-    fn long(&self, resident: impl Fn(&ActorAddress) -> bool) -> Vec<(ActorAddress, Duration)> {
+    /// The actors still here (`resident`) and still to be released (`held`)
+    /// whose hand-over began [`NAMED_AFTER`] ago or more, each once a drain,
+    /// with for how long.
+    fn long(
+        &self,
+        resident: impl Fn(&ActorAddress) -> bool,
+        held: impl Fn(&ActorAddress) -> bool,
+    ) -> Vec<(ActorAddress, Duration)> {
         let mut since = self.since.lock().unwrap_or_else(|p| p.into_inner());
         since.retain(|address, _| resident(address));
         since
             .iter_mut()
-            .filter(|(_, (at, named))| !named && at.elapsed() >= NAMED_AFTER)
+            .filter(|(address, (at, named))| !named && at.elapsed() >= NAMED_AFTER && held(address))
             .map(|(address, (at, named))| {
                 *named = true;
                 (address.clone(), at.elapsed())
@@ -615,8 +624,9 @@ impl Handing {
     }
 
     /// Names in the log the actors that hold the drain ([`Self::long`]).
-    fn name_long(&self, inner: &ServiceInner) {
-        for (address, held) in self.long(|a| inner.mailboxes.contains(a)) {
+    fn name_long(&self, inner: &ServiceInner, cluster: &Cluster) {
+        let long = self.long(|a| inner.mailboxes.contains(a), |a| cluster.holds_here(a));
+        for (address, held) in long {
             tracing::warn!(
                 app = %crate::logging::app(&address),
                 actor = %crate::logging::actor(&address),
@@ -662,7 +672,7 @@ async fn hand_over_one(
                 tokio::select! {
                     biased;
                     held = &mut look => Some(held),
-                    () = unwanted(&inner, &cluster, &address) => None,
+                    () = until_not(|| draining_on(&inner, &cluster)) => None,
                 }
             }
         }
@@ -682,7 +692,7 @@ async fn hand_over_one(
     tokio::select! {
         biased;
         () = place.take() => {}
-        () = unwanted(&inner, &cluster, &address) => return,
+        () = until_not(|| draining_on(&inner, &cluster)) => return,
     }
     // Marked closing until the hand-over job ends, as a move is: a client
     // reconnecting at once, relayed back here by a node that still names
@@ -729,7 +739,9 @@ async fn hand_over_one(
         );
         let waited_for = async {
             tokio::time::sleep(job_place).await;
-            place.held = None;
+            if claim.is_open() {
+                place.held = None;
+            }
             std::future::pending::<()>().await;
         };
         tokio::pin!(submitted, waited_for);
@@ -739,7 +751,7 @@ async fn hand_over_one(
             // No longer wanted (the drain withdrawn, say): the actor stays,
             // and takes sockets again now. A job that claimed first is
             // waited for as ever.
-            () = unwanted(&inner, &cluster, &address) => {
+            () = until_not(|| wanted(&inner, &cluster, &address)) => {
                 if claim.abandon() { None } else { submitted.await }
             }
             () = waited_for => None,
@@ -773,22 +785,26 @@ async fn hand_over_one(
     }
 }
 
-/// Whether `address` is still to be handed over: the node drains and is not
-/// stopping (its stop releases what it holds), the app was not deleted, and
-/// the actor holds its lease here. A lapsed or lost hold is dropped by the
-/// next attempt's look.
-fn wanted(inner: &ServiceInner, cluster: &Cluster, address: &ActorAddress) -> bool {
+/// Whether hand-overs go on: the node drains and is not stopping (its stop
+/// releases what it holds), and the app was not deleted.
+fn draining_on(inner: &ServiceInner, cluster: &Cluster) -> bool {
     cluster.draining()
         && !inner.mailboxes.is_closed()
         && !inner
             .tombstone_seen
             .load(std::sync::atomic::Ordering::Acquire)
-        && cluster.holds_here(address)
 }
 
-/// Returns once `address` is no longer [`wanted`].
-async fn unwanted(inner: &ServiceInner, cluster: &Cluster, address: &ActorAddress) {
-    while wanted(inner, cluster, address) {
+/// Whether `address`, looked at already, is still to be handed over: its
+/// hold may lapse or be lost since. Not asked of a waiting look, which finds
+/// that itself and lets the actor go.
+fn wanted(inner: &ServiceInner, cluster: &Cluster, address: &ActorAddress) -> bool {
+    draining_on(inner, cluster) && cluster.holds_here(address)
+}
+
+/// Returns once `go_on` is false.
+async fn until_not(go_on: impl Fn() -> bool) {
+    while go_on() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

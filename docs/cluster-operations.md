@@ -500,8 +500,10 @@ While it drains, the node ([ADR 0014](adr/0014-draining-a-node-and-moving-an-act
 **A drain that takes long.** Each actor is handed over once the events
 already queued before its hand-over ran, so an actor with a long queue
 keeps the node `draining` for as long as that queue takes, and nothing
-bounds it but the queue itself. Events sent later never push it back, and
-the other actors do not wait for it (since 0.18.0).
+bounds it but the queue itself. Events sent later never push it back
+(since 0.18.0). The other actors go on meanwhile, though sixteen slow ones
+can hold them up for about two minutes, and each sixteen more for as long
+again.
 
 - `cluster status` shows `draining`, with the actors left in `ACTORS`. It
   does not name them.

@@ -149,6 +149,11 @@ impl Claim {
             .is_ok()
     }
 
+    /// Whether neither the job nor the attempt has it yet.
+    pub(super) fn is_open(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CLAIM_OPEN
+    }
+
     /// A claim whose job, once claimed, waits while `held` holds `true`.
     #[cfg(feature = "test-hooks")]
     pub(super) fn held_by(held: tokio::sync::watch::Receiver<bool>) -> Self {

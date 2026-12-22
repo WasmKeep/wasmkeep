@@ -45,9 +45,9 @@ allows it.
 - **A drain ends however long an actor's queue is.** With 30 s or more of
   events always waiting, a node could try to hand an actor over again and
   again and never report `drained`. The hand-over now keeps its place in the
-  queue without holding up the other actors, and after a minute the log names
-  the actor. [Draining a node](docs/cluster-operations.md#draining-a-node)
-  says what a slow drain looks like and what stopping the node early costs
+  queue, and after a minute the log names the actor.
+  [Draining a node](docs/cluster-operations.md#draining-a-node) says what a
+  slow drain looks like and what stopping the node early costs
   ([#915](https://github.com/WasmKeep/wasmkeep/pull/915),
   [#925](https://github.com/WasmKeep/wasmkeep/pull/925)).
 - **`wasmkeep actor move`: a request replaced by one to another node, or
