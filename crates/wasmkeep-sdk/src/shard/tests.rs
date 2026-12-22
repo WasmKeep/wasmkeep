@@ -2119,9 +2119,13 @@ fn advice_vectors() {
             let f: Vec<_> = c.split(':').collect();
             let (lo, hi) = span_of(f[2]);
             ChangeView {
-                source: false,
+                source: f[0] == "cancelling",
                 op: f[1].parse().ok(),
-                step: "incoming".into(),
+                step: if f[0] == "kept" {
+                    "incoming".into()
+                } else {
+                    f[0].into()
+                },
                 kind: String::new(),
                 lo,
                 hi,
@@ -2149,7 +2153,18 @@ fn advice_vectors() {
         let p: Vec<_> = line.split('|').collect();
         assert_eq!(p.len(), 3, "{line}");
         let shards: Vec<_> = p[1].split(';').map(|s| Some(view(s))).collect();
-        let (map, keeper) = (entries_of(&names, p[2]), KeeperStatus::default());
+        let (map, mut keeper) = (entries_of(&names, p[2]), KeeperStatus::default());
+        keeper.current = shards.iter().enumerate().find_map(|(n, v)| {
+            let c = v.as_ref()?.change.as_ref().filter(|c| c.source)?;
+            Some(Granted {
+                op: c.op?,
+                source: names.shard(n as u64),
+                target: c.peer.clone(),
+                state: "granted".into(),
+                begun: 0,
+                ended: None,
+            })
+        });
         let highest = p[0].parse().ok();
         let lines = analyze(&names, highest, &shards, Some(&keeper), Some(&map));
         let report = Report {
@@ -2166,5 +2181,49 @@ fn advice_vectors() {
         assert_eq!(restore::advice(&names, &report), want, "{line}");
         seen += 1;
     }
-    assert_eq!(seen, 9);
+    assert_eq!(seen, 12);
+}
+
+#[test]
+fn kept_vectors() {
+    let names = Names::new("kv", "m");
+    let mut seen = 0;
+    for line in lines(include_str!("kept-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        assert_eq!(p.len(), 6, "{line}");
+        let view = |s: &str| {
+            let old = s.starts_with('=');
+            let kept = s.ends_with(":kept");
+            let s = s.trim_start_matches('=').trim_end_matches(":kept");
+            let mut view = shard_view(&names, s)?;
+            view.marks = !old;
+            if let Some(c) = &mut view.change {
+                c.kept = kept;
+            }
+            Some(view)
+        };
+        let shards: Vec<_> = p[1].split(';').map(view).collect();
+        let map = entries_of(&names, p[2]);
+        let (grant, last) = p[3].split_once('/').unwrap();
+        let keeper = KeeperStatus {
+            current: grant.split_once(':').map(|(op, n)| Granted {
+                op: op.parse().unwrap(),
+                source: names.shard(n.parse().unwrap()),
+                target: names.shard(1),
+                state: "granted".into(),
+                begun: 0,
+                ended: None,
+            }),
+            last_ended: last.parse().unwrap(),
+            ..KeeperStatus::default()
+        };
+        let highest = p[0].parse().ok();
+        let lines = analyze(&names, highest, &shards, Some(&keeper), Some(&map));
+        let got: Vec<_> = lines.iter().map(ToString::to_string).collect();
+        assert_eq!(got.join(";"), p[5], "{line}");
+        let clean = lines.iter().all(|l| !l.blocks());
+        assert_eq!(clean, p[4] == "clean", "{line}");
+        seen += 1;
+    }
+    assert_eq!(seen, 7);
 }

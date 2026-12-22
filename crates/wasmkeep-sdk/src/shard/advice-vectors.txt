@@ -1,9 +1,10 @@
 # What `Admin::advice` says of a report, for the Rust and TypeScript SDKs.
 # highest|shards|map, then a line "-> TEXT" for each advice, in order.
-# The class is kv and the map m; the keeper has no change. shards, ";"
+# The class is kv and the map m; the keeper grants the source's change, if any. shards, ";"
 # separated: held or free, the SDK (0.18, or 0.17 for any before it),
 # ranges ("," separated, lo-hi:state:version:rows:latest, "-" not known),
-# and "kept:op:lo-hi:source" for a target that keeps its copy.
+# and a change "WHAT:op:lo-hi:peer": kept (a target that keeps its copy) or
+# cancelling (a source, granted).
 #
 # nothing to add: a clean map that is not held
 1|free 0.18 0-8000000000000000:serving:2:5:40;free 0.18 8000000000000000-max:serving:2:4:41|0-8000000000000000:0,8000000000000000-max:1
@@ -30,3 +31,12 @@
 -> 8000000000000000-max: kv/m.0 serves it, the map names kv/m.1, and kv/m.1 still has its copy that was never opened (4 rows, latest version 44). Do not run repair yet: it would set kv/m.0's rows aside again. With kv/m.1 exported, next are Admin::clear_aside(1, 1, 9223372036854775808, AsideHow::Drop { rows: 4 }), then Admin::repair(1).
 1|held 0.18 0-8000000000000000:serving:2:5:40,8000000000000000-max:serving:1:9:40;held 0.18 0-8000000000000000:closed:1:0:-|0-8000000000000000:0,8000000000000000-max:1
 -> 8000000000000000-max: kv/m.0 serves it, and the map names kv/m.1, which holds nothing of it. Next is Admin::repair(1), which moves the range to kv/m.1.
+# a copy kept whose source still has the change: it runs, then is held
+1|free 0.18 0-max:serving:1:9:40 cancelling:3:8000000000000000-max:1;free 0.18 8000000000000000-max:incoming:0:4:- kept:3:8000000000000000-max:0|0-max:0
+-> kv/m.1 keeps its copy of change 3 (8000000000000000-max, 4 rows, no version known): its source, kv/m.0, was put back by a restore, and the copy may hold later writes. Nothing deletes it. Its source ends the change by itself: run check again in a moment.
+1|held 0.18 0-max:serving:1:9:40 cancelling:3:8000000000000000-max:1;held 0.18 8000000000000000-max:incoming:0:4:44 kept:3:8000000000000000-max:0|0-max:0
+-> kv/m.1 keeps its copy of change 3 (8000000000000000-max, 4 rows, latest version 44): its source, kv/m.0, was put back by a restore, and the copy may hold later writes. Nothing deletes it. Its source has to end the change, and no shard moves while the map is held: repair does nothing here. Lift the hold, then run check again.
+-> Clean. Lift the hold, then run check again: a shard put back in the middle of a change can read as in progress until its peer hears from it, and the peer then keeps its copy. If check says so, hold the map and run repair once more.
+# held, not clean, and a change that only the hold keeps from ending
+1|held 0.18 0-max:serving:1:9:40 cancelling:3:8000000000000000-max:1;held 0.18 0-8000000000000000:closed:1:0:-|0-8000000000000000:0,8000000000000000-max:1
+-> kv/m.0 is at `cancelling` in change 3, which has to end first, and no shard moves while the map is held: repair does nothing here. Lift the hold, then run check again.

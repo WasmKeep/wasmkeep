@@ -267,8 +267,8 @@ pub enum Line {
     /// A target's change that no source's change names.
     Orphan { shard: u64, op: u64 },
     /// A target that keeps its copy (0.18): its source was put back by a
-    /// restore. Blocks unless that source is past its seal (`ends`): it then
-    /// ends the change by itself, once the map is not held. Rust and
+    /// restore. Blocks unless that source still has the change and ends it
+    /// by itself (`ends`), which it cannot while the map is held. Rust and
     /// TypeScript name it; to the other SDKs' `check` it is a `change`.
     Kept { shard: u64, op: u64, ends: bool },
     /// A source put back into its closed window behind its change: its
@@ -613,10 +613,20 @@ pub fn analyze(
         let me = names.shard(n);
         let op = c.op.unwrap_or(0);
         if c.kept {
-            let past = |s: &ChangeView| {
-                s.op == c.op && s.peer == me && s.sealed == s.round && s.step != "cancelling"
-            };
-            let ends = moving.iter().any(|(_, s)| past(s));
+            // Before its seal a source cancels, past it it has the copy
+            // emptied by its token, which one of 0.17 does not know. Once
+            // it cleans, its range `lost`, it only asks.
+            let gone = lines.iter().any(|l| {
+                matches!(l, Line::Lost { op: o, .. } | Line::Stale { op: o, .. } if Some(*o) == c.op)
+            });
+            let ends = !gone
+                && (moving.iter().any(|(n, s)| {
+                    s.op == c.op
+                        && s.peer == me
+                        && (s.sealed != s.round
+                            || s.step == "cancelling"
+                            || seen(*n).is_some_and(|v| v.marks))
+                }) || asked_again(op, &me));
             lines.push(Line::Kept { shard: n, op, ends });
         }
         if !moving.iter().any(|(_, s)| s.op == c.op && s.peer == me) && !asked_again(op, &me) {
@@ -727,6 +737,9 @@ pub(crate) fn advice(names: &Names, report: &Report) -> Vec<String> {
             .map_or("no version known".into(), |v| format!("latest version {v}"))
     };
     let held = report.shards.iter().flatten().any(|v| v.held);
+    // Whether a repair would take a step now, past the keeper's counters.
+    let repairs = repair_plan(names, report)
+        .is_ok_and(|p| p.iter().any(|s| !matches!(s, RepairStep::Raise { .. })));
     for (n, v) in report.shards.iter().enumerate() {
         let Some((v, c)) = v.as_ref().and_then(|v| Some((v, v.change.as_ref()?))) else {
             continue;
@@ -738,19 +751,69 @@ pub(crate) fn advice(names: &Names, report: &Report) -> Vec<String> {
             || "rows not counted".into(),
             |r| format!("{} rows, {}", count(r.rows), latest(r)),
         );
+        let me = names.shard(n as u64);
+        let ends = report
+            .lines
+            .iter()
+            .any(|l| matches!(l, Line::Kept { shard, ends: true, .. } if *shard == n as u64));
+        let gone = report.lines.iter().any(
+            |l| matches!(l, Line::Lost { op, .. } | Line::Stale { op, .. } if Some(*op) == c.op),
+        );
+        let next = if gone {
+            format!(
+                "Its source is past its commit and no shard serves the range with its writes: no \
+                 repair ends that. Hold the map (WASMKEEP_SHARD_HOLD={}), export both shards, and \
+                 put {me} back to a point after it opened the range (wasmkeep actor restore).",
+                names.map(),
+            )
+        } else if held && repairs {
+            "The map is held: run repair.".into()
+        } else if held && ends {
+            "Its source has to end the change, and no shard moves while the map is held: \
+             repair does nothing here. Lift the hold, then run check again."
+                .into()
+        } else if held {
+            "The map is held: run repair.".into()
+        } else if ends {
+            "Its source ends the change by itself: run check again in a moment.".into()
+        } else {
+            format!(
+                "Hold the map (WASMKEEP_SHARD_HOLD={}), then run repair.",
+                names.map()
+            )
+        };
         out.push(format!(
             "{me} keeps its copy of change {} ({}, {what}): its source, {}, was put back by a \
-             restore, and the copy may hold later writes. Nothing deletes it. {}run repair.",
+             restore, and the copy may hold later writes. Nothing deletes it. {next}",
             c.op.unwrap_or(0),
             span(c.lo, c.hi),
             c.peer,
-            if held {
-                "The map is held: ".into()
-            } else {
-                format!("Hold the map (WASMKEEP_SHARD_HOLD={}), then ", names.map())
-            },
-            me = names.shard(n as u64),
         ));
+    }
+    // Not clean, and nothing a repair can do while a change waits for the
+    // hold: it ends first. Not one whose target serves the range beside its
+    // source (#919), which does not end so.
+    let mut waits = false;
+    if held && !repairs && !report.clean() && out.is_empty() {
+        for l in &report.lines {
+            let Line::Change { shard, op, step } = l else {
+                continue;
+            };
+            let open = report.shards.iter().flatten().any(|v| {
+                v.change
+                    .as_ref()
+                    .is_some_and(|c| !c.source && c.op == Some(*op) && c.step == "open")
+            });
+            if !open {
+                waits = true;
+                out.push(format!(
+                    "{} is at `{step}` in change {op}, which has to end first, and no shard moves \
+                     while the map is held: repair does nothing here. Lift the hold, then run \
+                     check again.",
+                    names.shard(*shard),
+                ));
+            }
+        }
     }
     for l in &report.lines {
         let Line::Unserved { lo, hi } = l else {
@@ -848,7 +911,7 @@ pub(crate) fn advice(names: &Names, report: &Report) -> Vec<String> {
                 r.lo,
                 r.rows.unwrap_or(0),
             )),
-            [] if held => out.push(format!(
+            [] if held && !waits => out.push(format!(
                 "{range}: {from} serves it, and the map names {named}, which holds nothing of it. \
                  Next is Admin::repair({highest}), which moves the range to {named}."
             )),

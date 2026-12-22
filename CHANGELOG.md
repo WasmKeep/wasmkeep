@@ -26,8 +26,9 @@ The text under a version's heading is its GitHub release text
 
 - **A shard put back in the middle of a change, before its seal, gives the
   change up; it no longer copies again** (Rust SDK). The other shard keeps its
-  copy, which can hold writes the restore took back, `check` reports it and
-  `repair` ends it. **When both shards
+  copy, which can hold writes the restore took back, and `check` reports it.
+  The source ends its part by itself once the map is not held, then `repair`
+  ends the copy. **When both shards
   are put back into a change that had ended, no shard serves the range until an
   operator chooses.** Before, the source copied again, and later rows could be
   lost. Restore a shard under the hold, as before

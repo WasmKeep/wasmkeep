@@ -2308,10 +2308,13 @@ rows of the target's copy:
 
 Under the hold a target refuses all three, since they do not say that their
 source is held. So the rule for the operator is one line: **restore a shard
-under the hold**, and before any `repair`. After a step of `repair` under the
-same hold, a call can say that its source is held and still outlive a restore:
-`repair` can return with a move running, and a call it gave up on can arrive
-later. Restore again only under a new hold.
+under the hold**, and before any `repair`. After a step of `repair`, a call can
+say that its source is held and still outlive a restore: `repair` can return
+with a move running, and a call it gave up on can arrive later. That a call was
+made under a hold does not say which one, so a new hold does not close this. To
+restore again after a `repair`: stay held, wait until `check` lists no `change`,
+then 30 s more. That is the longest a call can wait before it starts at the
+shard it was sent to.
 
 A page of the copy counted short can lose writes when the target is put back
 ([#920](https://github.com/WasmKeep/wasmkeep/issues/920)), in 0.17 as here.

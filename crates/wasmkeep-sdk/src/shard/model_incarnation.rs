@@ -682,6 +682,11 @@ type Fact = (Vec<u8>, Vec<u8>);
 /// the last shard that holds it (serving or not, aside too) only when a
 /// restore takes it, or when a write or a delete that a client made over it
 /// is there in its place. Any other event that takes it loses it.
+///
+/// It does not see a deleted key that comes back, nor, once a shard was put
+/// back, which of two values held is the one served: a restore brings back
+/// both. With no restore and no actor that dies,
+/// [`Ledger::older_served`] checks the two.
 #[derive(Default)]
 struct Ledger {
     /// Each value, and those it was written over, directly or not.
@@ -736,6 +741,24 @@ impl Ledger {
             }
             None => self.deleted.extend(under),
         }
+    }
+    /// The keys the shard the map names serves with a value that a client
+    /// deleted or wrote over.
+    fn older_served(&self, w: &World, keys: &[Vec<u8>]) -> Vec<String> {
+        let map = w.map();
+        let served = keys.iter().filter_map(|k| {
+            let named = &map.lookup(directory::point(k)).unwrap().target;
+            Some((k.clone(), value_at(w, named, k)?.1))
+        });
+        let old = |f: &Fact| {
+            self.deleted.contains(f)
+                || self
+                    .over
+                    .iter()
+                    .any(|(k, under)| k != f && under.contains(f))
+        };
+        let text = |f: Fact| format!("{:?}", (String::from_utf8_lossy(&f.0), f.1));
+        served.filter(old).map(text).collect()
     }
     /// The values `before` held and no shard holds now, nor one over them.
     fn gone(&self, before: &BTreeSet<Fact>, w: &World) -> Vec<Fact> {
@@ -797,6 +820,8 @@ struct End {
     earlier: u64,
     second: u64,
     kept: bool,
+    /// Served at the end with an older value, or though deleted.
+    older: Vec<String>,
     /// What held repairs made of it, once lifted.
     repaired: String,
     trace: Vec<String>,
@@ -807,6 +832,11 @@ struct End {
 /// die, and time goes by from a page's gap to past the hour a source gives
 /// up after. Then all of it ends, and an operator repairs what is left.
 fn explore(seed: u64, story: &Story, restores: (u64, u64)) -> End {
+    wander(seed, story, restores, false)
+}
+/// [`explore`], or cut short: at some moment an operator comes, and does
+/// what [`follow`] does.
+fn wander(seed: u64, story: &Story, restores: (u64, u64), cut: bool) -> End {
     let (source, target) = (shard(story.source), shard(1 - story.source));
     let (frames, keys) = (&story.frames, &story.keys);
     let mut rng = Rng::new(seed);
@@ -882,9 +912,16 @@ fn explore(seed: u64, story: &Story, restores: (u64, u64)) -> End {
     // What the source held just before each of its restores: a call from
     // before the first can land after the second.
     let mut held_then = Vec::<Held>::new();
-    let steps = 20 + rng.below(40);
+    let steps = if cut {
+        rng.below(40)
+    } else {
+        20 + rng.below(40)
+    };
     let mut i = 0;
     loop {
+        if cut && i == steps {
+            break;
+        }
         // After the last step: what is late lands, and every alarm runs.
         let ending = i >= steps;
         if i == steps {
@@ -913,17 +950,19 @@ fn explore(seed: u64, story: &Story, restores: (u64, u64)) -> End {
             _ => rng.below(14),
         };
         let mut restored = false;
-        let mut excused = None;
-        // One that runs inside another event.
+        // A call from before a restore of its source, still on its way. Only
+        // the event that delivers one is excused.
         let old = |l: &LateCall| {
             matches!(l.2.as_str(), "drop" | "reset")
                 && l.0 == source
                 && l.4 != w.incarnation(&source)
         };
+        let olds = |w: &World| w.late.borrow().iter().filter(|l| old(l)).count();
+        let old_before = olds(&w);
         let heard = w.change_row(&target).and_then(|r| r.copy.heard);
-        if w.late.borrow().iter().any(old) && heard != w.incarnation(&source).caller {
-            excused = Some(held_then.clone());
-        }
+        let unheard = heard != w.incarnation(&source).caller;
+        let step = |w: &World| w.change_row(&source).map(|r| r.step);
+        let step_before = step(&w);
         let what = match action {
             0 if s_left > 0 => {
                 s_left -= 1;
@@ -1012,6 +1051,8 @@ fn explore(seed: u64, story: &Story, restores: (u64, u64)) -> End {
         };
         trace.push(format!("{what} {}", show(&w)));
         if !restored {
+            let excused = unheard && olds(&w) < old_before;
+            let cleans = [step_before, step(&w)].contains(&Some(Step::Cleaning));
             for fact in ledger.gone(&before, &w) {
                 let (key, value) = &fact;
                 // A write that no bucket held goes with an actor that dies.
@@ -1029,9 +1070,9 @@ fn explore(seed: u64, story: &Story, restores: (u64, u64)) -> End {
                     rows.map(|v| (key.clone(), v.1.clone()))
                         .any(|r| ledger.under(&r).contains(&fact))
                 };
-                if excused.as_ref().is_some_and(had) {
+                if excused && had(&held_then) {
                     ledger.earlier += 1;
-                } else if second.contains(value) {
+                } else if cleans && second.contains(value) {
                     ledger.second += 1;
                 } else {
                     let text = String::from_utf8_lossy;
@@ -1056,7 +1097,19 @@ fn explore(seed: u64, story: &Story, restores: (u64, u64)) -> End {
     }
     let kept = w.change_row(&target).is_some_and(|r| r.copy.kept);
     let mut repaired = String::from("lost");
-    if ledger.lost.is_empty() {
+    if cut {
+        // What is still on its way arrives, or never does.
+        w.faults(false);
+        w.f.borrow_mut().script = None;
+        let late: Vec<_> = w.late.borrow_mut().drain(..).collect();
+        for (from, to, op, body, by) in late {
+            if rng.chance(0.5) {
+                let _ = w.deliver_as(&by, &from, &to, &op, &body);
+            }
+        }
+        let held = rng.chance(0.5);
+        repaired = follow(&w, held, &mut trace);
+    } else if ledger.lost.is_empty() {
         let before = Ledger::facts(&w);
         repaired = repair_checked(&w, false);
         trace.push(format!("{repaired} {}", show(&w)));
@@ -1071,7 +1124,14 @@ fn explore(seed: u64, story: &Story, restores: (u64, u64)) -> End {
             }
         }
     }
+    // An actor that died took with it writes it had not made durable.
+    let older = if w.f.borrow().kills == 0 {
+        ledger.older_served(&w, keys)
+    } else {
+        Vec::new()
+    };
     End {
+        older,
         lost: ledger.lost,
         earlier: ledger.earlier,
         second: ledger.second,
@@ -1080,6 +1140,126 @@ fn explore(seed: u64, story: &Story, restores: (u64, u64)) -> End {
         trace,
     }
 }
+/// The operator does what the advice says, to the letter, and the guide where
+/// it says nothing: `check`, and for a map that is not clean, the hold and a
+/// `repair`. Ends clean with nothing more to do, at a report whose choice is
+/// the operator's, or, the bug this looks for, after too many steps.
+fn follow(w: &World, mut held: bool, trace: &mut Vec<String>) -> String {
+    let names = Names::new("kv", "m");
+    let number = |text: &str, after: &str| -> Option<u64> {
+        let rest = &text[text.find(after)? + after.len()..];
+        rest.split([',', ')', ' ']).next()?.parse().ok()
+    };
+    // `Admin::clear_aside(H, SHARD, LO, AsideHow::HOW`, as the text has it.
+    let calls = |text: &str| -> Vec<((u64, u64), AsideHow)> {
+        let mut out = Vec::new();
+        for call in text.split("Admin::clear_aside(").skip(1) {
+            let f: Vec<_> = call.split(", ").collect();
+            let how = if f[3].starts_with("AsideHow::Reopen") {
+                AsideHow::Reopen
+            } else {
+                AsideHow::Drop { rows: 0 }
+            };
+            out.push(((f[1].parse().unwrap(), f[2].parse().unwrap()), how));
+        }
+        out
+    };
+    let repair = |w: &World| match super::repairs::repair_once(w) {
+        Ok(_) => None,
+        Err(e) => Some(format!("operator: {e:?}")),
+    };
+    let mut repaired = false;
+    for step in 0..12 {
+        w.set_hold(held.then_some("m"));
+        let report = w.report(Some(SHARDS - 1));
+        let lines: Vec<_> = report
+            .lines
+            .iter()
+            .filter(|l| !matches!(l, Line::NotHeld(_)))
+            .map(ToString::to_string)
+            .collect();
+        let advice = restore::advice(&names, &report);
+        trace.push(format!("operator, held {held}: {lines:?} {advice:?}"));
+        let Some(text) = advice.first() else {
+            if report.clean() {
+                return format!("clean after {step}");
+            }
+            if repaired {
+                return format!("operator: {}", lines.join("; "));
+            }
+            (held, repaired) = (true, true);
+            w.set_hold(Some("m"));
+            if let Some(end) = repair(w) {
+                return end;
+            }
+            continue;
+        };
+        if text.contains("no repair ends that") {
+            return format!("operator: {}", lines.join("; "));
+        }
+        if text.contains("Lift the hold") || text.contains("run check again in a moment") {
+            (held, repaired) = (false, false);
+            w.set_hold(None);
+            for _ in 0..12 {
+                let Some((at, name)) = w.next_alarm() else {
+                    break;
+                };
+                w.now.set(w.now.get().max(at) + 1);
+                w.fire(&name);
+            }
+        } else if text.contains("Admin::clear_aside(") || text.contains("Admin::repair(") {
+            for (at, how) in calls(text) {
+                if let Err(e) = clear_aside(w, at, how) {
+                    return format!("the advice was refused: {e:?}");
+                }
+            }
+            assert_eq!(number(text, "Admin::repair("), Some(SHARDS - 1), "{text}");
+            repaired = true;
+            if let Some(end) = repair(w) {
+                return end;
+            }
+        } else if text.contains("run repair") {
+            (held, repaired) = (true, true);
+            w.set_hold(Some("m"));
+            if let Some(end) = repair(w) {
+                return end;
+            }
+        } else {
+            return format!("no instruction in: {text}");
+        }
+    }
+    "looped".into()
+}
+
+/// An instruction that loops is worse than none: from any moment of any
+/// history, held or not, what [`Admin::advice`] says leads to a clean map in
+/// a few steps, or to a report whose choice is the operator's.
+#[test]
+fn the_advice_followed_to_the_letter_ends() {
+    let stories = stories();
+    let mut ends = BTreeMap::<String, u64>::new();
+    let mut most = 0;
+    for restores in [(1, 0), (3, 0), (0, 3), (1, 1), (2, 2)] {
+        for seed in 0..histories(60) {
+            let story = &stories[(seed % stories.len() as u64) as usize];
+            let e = wander(seed, story, restores, true);
+            let context = || format!("restores {restores:?} seed {seed}: {:#?}", e.trace);
+            // Lines no repair ends: a choice, or #919.
+            let choice = ["none ", "lost ", "stale ", "two "]
+                .iter()
+                .any(|l| e.repaired.contains(l));
+            if let Some(n) = e.repaired.strip_prefix("clean after ") {
+                most = most.max(n.parse().unwrap());
+            } else {
+                assert!(choice, "{} {}", e.repaired, context());
+            }
+            let end = e.repaired.split([' ', ':']).next().unwrap().to_owned();
+            *ends.entry(end).or_default() += 1;
+        }
+    }
+    eprintln!("the advice followed: {ends:?}, at most {most} steps");
+}
+
 /// The frames of a split, or of the merge back, while its source and target
 /// speak, with durable writes to the moving range and no deletion.
 fn mid_change(seed: u64, merge: bool) -> Story {
@@ -1181,8 +1361,8 @@ fn restores_with_no_hold_cost_no_row_and_end() {
             let context = || format!("restores {restores:?} seed {seed}: {:#?}", e.trace);
             assert!(e.lost.is_empty(), "{:?} {}", e.lost, context());
             kept += u64::from(e.kept);
-            earlier += e.earlier;
-            second += e.second;
+            earlier += u64::from(e.earlier > 0);
+            second += u64::from(e.second > 0);
             let last = e.trace.last().unwrap();
             let two = e.repaired.starts_with("operator {\"two\"")
                 && last.contains("[cancelling")
@@ -1194,15 +1374,23 @@ fn restores_with_no_hold_cost_no_row_and_end() {
             assert!(ok || target || two, "{} {}", e.repaired, context());
             if restores == (0, 0) {
                 assert!(!e.kept && e.repaired == "ok, 0 repairs", "{}", context());
+                assert!(e.older.is_empty(), "{:?} {}", e.older, context());
             }
             let end = e.repaired.split([',', '(']).next().unwrap().to_owned();
             *ends.entry(format!("{restores:?} {end}")).or_default() += 1;
         }
     }
     assert!(kept > 0, "no copy was ever kept");
+    // What the ledger lets go of stays rare, or it would hide a loss.
+    let few = 2 + n * 6 / 50;
+    assert!(earlier <= few, "{earlier} histories excused by an old call");
+    assert!(
+        second <= few,
+        "{second} histories excused as a second server's"
+    );
     eprintln!(
-        "restores with no hold ({n} of each): {kept} kept, {earlier} rows as a moment earlier, \
-         {second} of a second server, {ends:#?}"
+        "restores with no hold ({n} of each): {kept} kept, {earlier} with rows as a moment \
+         earlier, {second} with a second server's, {ends:#?}"
     );
 }
 
