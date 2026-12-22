@@ -599,13 +599,15 @@ known ways, and `check` does not see all of them
 - **Hold the map** (step 1).
 - **Wait 30 s.** A call already on its way can still arrive, and a held shard of
   0.17 obeys it.
-- **Restore to a moment when no split or merge was running.** The keeper's
-  `status` lists the times of the last 64. The hold alone does not protect a shard
+- **Restore to a moment when no split or merge was running,** at least 30 s away
+  from any begin or end in the keeper's `status`, which lists the last 64: a shard
+  finishes its part a little after the keeper has written the end. The hold alone does not protect a shard
   put back in the middle of a change that its other side has finished: `check` is
   then clean, and writes are lost once the hold is lifted.
 - **Run `check`, then `repair`** (steps 2 to 4), until `check` is clean.
 - **Only then lift the hold.** While `check` says `lost`, a shard may delete the
-  last copy as soon as the hold is gone.
+  last copy as soon as the hold is gone. If `check` does not get clean, stay held:
+  export the shards it names, and restore again to another such moment.
 
 Rows lost this way stay in the history of the shard that had them, as long as it
 is retained: `wasmkeep actor export` reads an earlier moment.
