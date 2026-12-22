@@ -5,6 +5,7 @@ use wasmkeep_storage::{StateDir, Storage, StorageConfig};
 
 mod from_env;
 mod moved;
+mod parallel;
 mod s3;
 mod state_keys;
 mod support;
@@ -788,9 +789,19 @@ async fn chunks_stay_below_loader_cap() {
     let mut actors = vec![
         json!({"prefix":"large", "objects": {"one": "x".repeat(3 << 20), "two": "y".repeat(3 << 20)}}),
     ];
-    flush_chunk(&dest, "runs/test", &mut chunks, &mut actors)
-        .await
-        .unwrap();
+    let mut writes = Vec::new();
+    flush_chunk(
+        &dest,
+        "runs/test",
+        &mut chunks,
+        &mut actors,
+        &Lanes::one(),
+        &mut writes,
+    )
+    .await
+    .unwrap();
+    // One at a time leaves none for later, as `backup create` counts on.
+    assert!(writes.is_empty());
     for chunk in chunks {
         checked_json(
             &dest,
@@ -1251,7 +1262,7 @@ async fn rereview_spool_and_index_budgets_fail_explicitly() {
         (1, INDEX_MAX, "spool disk"),
         (SPOOL_MAX, 1, "resident index"),
     ] {
-        let result = load_with_budget(&f.dest, "", &id, disk, memory).await;
+        let result = load_with_budget(&f.dest, "", &id, disk, memory, &Lanes::one()).await;
         assert!(result.is_err());
         assert!(result.err().unwrap().to_string().contains(label));
     }

@@ -15,6 +15,8 @@ use wasmkeep_cluster::replication::{Listing, plan_restore};
 use wasmkeep_server::history;
 
 const MAX: u64 = 2 << 30;
+/// The most one history object holds: a database of [`MAX`], and its framing.
+const OBJECT_MAX: u64 = MAX + (MAX / 16) + (1 << 20);
 const META_MAX: u64 = 64 << 20;
 // Serialized budgets bound JSON expansion as well as resident indexes. Oversize
 // archives fail explicitly; they are never silently truncated.
@@ -124,8 +126,10 @@ pub struct Verify {
     sample: Option<u64>,
 }
 mod files;
+mod lanes;
 mod prune;
 mod restore;
+use lanes::Lanes;
 pub(crate) use restore::object_segment;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -782,7 +786,11 @@ fn moved(path: &str, recorded: &str, base: &str, family: &str) -> Option<String>
     (!tail.is_empty()).then(|| format!("{base}/{family}/{tail}"))
 }
 async fn load(store: &Store, prefix: &str, id: &str) -> anyhow::Result<Run> {
-    load_with_budget(store, prefix, id, SPOOL_MAX, INDEX_MAX).await
+    load_in(store, prefix, id, &Lanes::one()).await
+}
+/// [`load`], its chunks read several at once when `lanes` says so.
+async fn load_in(store: &Store, prefix: &str, id: &str, lanes: &Lanes) -> anyhow::Result<Run> {
+    load_with_budget(store, prefix, id, SPOOL_MAX, INDEX_MAX, lanes).await
 }
 async fn load_with_budget(
     store: &Store,
@@ -790,6 +798,7 @@ async fn load_with_budget(
     id: &str,
     spool_limit: u64,
     index_limit: u64,
+    lanes: &Lanes,
 ) -> anyhow::Result<Run> {
     safe_id(id)?;
     let base = key(prefix, &format!("runs/{id}"));
@@ -839,6 +848,7 @@ async fn load_with_budget(
     let mut part = 0;
     let mut apps = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut chunks = Vec::new();
     for chunk in array(&complete, "chunks")? {
         let path = text(chunk, "key")?;
         charge(
@@ -850,7 +860,21 @@ async fn load_with_budget(
         let own = moved(path, &recorded, &base, "actors")
             .filter(|_| seen.insert(path.to_owned()))
             .with_context(|| format!("invalid/duplicate chunk: {path} (run at {recorded})"))?;
-        let value = checked_json(store, &own, text(chunk, "sha256")?).await?;
+        chunks.push((own, text(chunk, "sha256")?));
+    }
+    // Read ahead, taken in the run's order: an actor's fragments follow each
+    // other, in one chunk or in several.
+    lanes.step("reading the backup's index", 0, chunks.len() as u64);
+    let mut chunks = futures_util::stream::iter(chunks)
+        .map(|(own, hash)| async move {
+            let _flight = lanes.start(1 << 20).await?;
+            lanes
+                .patient(async || checked_json(store, &own, hash).await)
+                .await
+        })
+        .buffered(lanes.width());
+    while let Some(value) = chunks.try_next().await? {
+        lanes.did(0, 1);
         for fragment in value.as_array().context("actor chunk is not an array")? {
             ensure!(
                 number(fragment, "part")? == if pending.is_none() { 0 } else { part },
@@ -898,6 +922,7 @@ async fn load_with_budget(
             }
         }
     }
+    drop(chunks);
     ensure!(pending.is_none(), "unfinished actor fragments");
     ensure!(
         actors.len() as u64 == number(&complete, "actors")?,
@@ -1272,24 +1297,65 @@ fn check_range_header(
     Ok(())
 }
 async fn verify(store: &Store, prefix: &str, id: &str, sample: Option<u64>) -> anyhow::Result<()> {
-    verify_mode(store, prefix, id, sample, false, true).await
+    let lanes = Lanes::one();
+    let run = load_in(store, prefix, id, &lanes).await?;
+    verify_mode(store, prefix, id, run, sample, false, true, &lanes)
+        .await
+        .map(drop)
+}
+/// Replays one actor of a run, and checks every object the run holds of it.
+async fn verify_actor(store: &Store, prefix: &str, actor: &Value) -> anyhow::Result<()> {
+    replay(store, prefix, actor).await?;
+    verify_ranges(store, prefix, actor).await?;
+    // `all` also promises retained history, not only the head's plan.
+    for object in actor["objects"]
+        .as_object()
+        .context("missing objects")?
+        .values()
+    {
+        let bytes = blob(store, prefix, object).await?;
+        wasmkeep_storage::ltx::visit(&bytes, |_| Ok::<_, ()>(()), |_, _| Ok(()))
+            .map_err(|e| anyhow::anyhow!("invalid archived LTX: {e:?}"))?;
+    }
+    Ok(())
+}
+/// [`verify_actor`] beside others, its objects read ahead.
+async fn verify_actor_in(
+    lanes: &Lanes,
+    store: &Store,
+    prefix: &str,
+    actor: &Value,
+) -> anyhow::Result<()> {
+    let objects = actor["objects"].as_object().context("missing objects")?;
+    let _room = lanes
+        .room(lanes::archived_bytes(
+            actor,
+            objects.keys().map(String::as_str),
+        ))
+        .await?;
+    let near = lanes::Near::of(lanes, store, prefix, actor).await?;
+    verify_actor(&near, prefix, actor).await
 }
 
+/// Verifies a loaded run, and gives it back.
+#[allow(clippy::too_many_arguments)]
 async fn verify_mode(
     store: &Store,
     prefix: &str,
     id: &str,
+    run: Run,
     sample: Option<u64>,
     partial: bool,
     record: bool,
-) -> anyhow::Result<()> {
-    let run = load(store, prefix, id).await?;
+    lanes: &Lanes,
+) -> anyhow::Result<Run> {
     ensure!(
         partial || array(&run.complete, "failed")?.is_empty(),
         "partial run: verification refuses failed actors"
     );
     let (_, source_prefix) = crate::parse_bucket(text(&run.complete, "source")?)?;
     let mut covered = BTreeSet::new();
+    let mut objects = 0;
     for app in &run.apps {
         let app_name = text(app, "app")?;
         crate::parse_app(app_name).map_err(anyhow::Error::msg)?;
@@ -1307,6 +1373,7 @@ async fn verify_mode(
                     "actor belongs to duplicate app records"
                 );
                 members.insert(address.to_owned(), actor["status"].clone());
+                objects += actor["objects"].as_object().map_or(0, |o| o.len() as u64);
             }
         }
         ensure!(json!(members) == app["members"], "app membership mismatch");
@@ -1314,7 +1381,7 @@ async fn verify_mode(
             members.len() as u64 == number(app, "actors")?,
             "app actor count mismatch"
         );
-        verify_app(store, prefix, source_prefix, app).await?;
+        verify_app(store, prefix, source_prefix, app, lanes).await?;
     }
     ensure!(
         covered.len() == run.actors.len(),
@@ -1327,26 +1394,32 @@ async fn verify_mode(
     let selected = sample.map_or(actors.len(), |n| {
         usize::try_from(n).unwrap_or(usize::MAX).min(actors.len())
     });
-    let mut count = 0;
-    for actor in actors.into_iter().take(selected) {
-        let actor = disk_actor(actor)?;
-        if partial && actor["status"] == "failed" {
-            continue;
-        }
-        replay(store, prefix, &actor).await?;
-        count += 1;
-        verify_ranges(store, prefix, &actor).await?;
-        // `all` also promises retained history, not only the head's plan.
-        for object in actor["objects"]
-            .as_object()
-            .context("missing objects")?
-            .values()
-        {
-            let bytes = blob(store, prefix, object).await?;
-            wasmkeep_storage::ltx::visit(&bytes, |_| Ok::<_, ()>(()), |_, _| Ok(()))
-                .map_err(|e| anyhow::anyhow!("invalid archived LTX: {e:?}"))?;
-        }
-    }
+    lanes.step("verifying the backup's actors", selected as u64, objects);
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    lanes
+        .each(actors.into_iter().take(selected), |actor| {
+            let count = &count;
+            async move {
+                let (actor, _held) = lanes.actor(actor).await?;
+                if partial && actor["status"] == "failed" {
+                    lanes.did(1, 0);
+                    return Ok(());
+                }
+                if lanes.width() == 1 {
+                    verify_actor(store, prefix, &actor).await?;
+                } else {
+                    verify_actor_in(lanes, store, prefix, &actor).await?;
+                }
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                lanes.did(
+                    1,
+                    actor["objects"].as_object().map_or(0, |o| o.len() as u64),
+                );
+                Ok(())
+            }
+        })
+        .await?;
+    let count = count.into_inner();
     if record {
         json_put(
             store,
@@ -1365,7 +1438,7 @@ async fn verify_mode(
             ""
         }
     );
-    Ok(())
+    Ok(run)
 }
 fn now_ms() -> anyhow::Result<u128> {
     Ok(std::time::SystemTime::now()
@@ -2041,11 +2114,27 @@ async fn app_metadata(
     }
     Ok(json!({"app":format!("{tenant}/{app}"),"objects":objects.into_values().collect::<Vec<_>>()}))
 }
+/// Writes the chunks [`flush_chunk`] named and left for later.
+async fn write_chunks(
+    dest: &Store,
+    lanes: &Lanes,
+    writes: &mut Vec<(String, Vec<u8>)>,
+) -> anyhow::Result<()> {
+    lanes
+        .each(writes.drain(..), |(path, bytes)| async move {
+            let _flight = lanes.start(bytes.len() as u64).await?;
+            put(dest, &path, bytes, false).await
+        })
+        .await
+}
+
 async fn flush_chunk(
     dest: &Store,
     base: &str,
     chunks: &mut Vec<Value>,
     actors: &mut Vec<Value>,
+    lanes: &Lanes,
+    writes: &mut Vec<(String, Vec<u8>)>,
 ) -> anyhow::Result<()> {
     if actors.is_empty() {
         return Ok(());
@@ -2070,8 +2159,12 @@ async fn flush_chunk(
                 "manifest chunk exceeds cap"
             );
             let path = key(base, &format!("actors/{:08}", chunks.len()));
-            let hash = json_put(dest, &path, &record, false).await?;
-            chunks.push(json!({"key":path,"sha256":hash}));
+            let bytes = encode_bounded(&record, META_MAX - 1)?;
+            chunks.push(json!({"key":path,"sha256":digest(&bytes)}));
+            writes.push((path, bytes));
+            if writes.len() >= lanes.width() {
+                write_chunks(dest, lanes, writes).await?;
+            }
             rest = tail;
             part += 1;
         }
@@ -2087,7 +2180,7 @@ async fn create(
     dest: &Store,
     dp: &str,
 ) -> anyhow::Result<String> {
-    create_undo(args, source, sp, dest, dp, None).await
+    create_undo(args, source, sp, dest, dp, None, &Lanes::one()).await
 }
 
 async fn create_undo(
@@ -2097,6 +2190,7 @@ async fn create_undo(
     dest: &Store,
     dp: &str,
     undo_fence: Option<&[u8]>,
+    lanes: &Lanes,
 ) -> anyhow::Result<String> {
     let started_at = now_ms()?;
     let nonce = crate::private_tempdir()?;
@@ -2154,10 +2248,11 @@ async fn create_undo(
     .await?;
     let previous = match optional(dest, &key(dp, "latest")).await? {
         Some(_) => Some(
-            load(
+            load_in(
                 dest,
                 dp,
                 &latest(dest, dp).await?.context("missing latest")?,
+                lanes,
             )
             .await?,
         ),
@@ -2188,6 +2283,7 @@ async fn create_undo(
     let mut actors = Vec::new();
     let mut actor_count = 0usize;
     let mut chunks = Vec::new();
+    let mut chunk_writes = Vec::new();
     let mut failures = Vec::new();
     let mut app_records = Vec::new();
     let mut floors = false;
@@ -2276,7 +2372,16 @@ async fn create_undo(
             members.insert(actor_prefix, actor["status"].clone());
             actor_count += 1;
             actors.push(actor);
-            flush_chunk(dest, &base, &mut chunks, &mut actors).await?;
+            flush_chunk(
+                dest,
+                &base,
+                &mut chunks,
+                &mut actors,
+                lanes,
+                &mut chunk_writes,
+            )
+            .await?;
+            lanes.did(1, 0);
         }
         let mut previous_files = BTreeMap::new();
         if compatible {
@@ -2345,7 +2450,8 @@ async fn create_undo(
         let hash = json_put(dest, &path, &app, false).await?;
         app_records.push(json!({"key":path,"sha256":hash}));
     }
-    flush_chunk(dest, &base, &mut chunks, &mut actors).await?;
+    // Every chunk is in before the run can be complete.
+    write_chunks(dest, lanes, &mut chunk_writes).await?;
     // Serialize publication with deletion, including the complete -> latest gap.
     let publication_lock = key(dp, "prune-lock");
     let (lock_version, lock_nonce) = restore::acquire_lock(
@@ -2441,7 +2547,13 @@ async fn create_undo(
 
 /// Verify the deploy's referenced files, not merely whichever entries a damaged
 /// app record happened to retain. Every retained version is checked.
-async fn verify_app(store: &Store, dp: &str, sp: &str, app: &Value) -> anyhow::Result<()> {
+async fn verify_app(
+    store: &Store,
+    dp: &str,
+    sp: &str,
+    app: &Value,
+    lanes: &Lanes,
+) -> anyhow::Result<()> {
     use wasmkeep_server::apps::{Current, Manifest};
     let base = key(sp, &format!("apps/{}", text(app, "app")?));
     let mut objects = BTreeMap::new();
@@ -2451,9 +2563,17 @@ async fn verify_app(store: &Store, dp: &str, sp: &str, app: &Value) -> anyhow::R
             path.starts_with(&format!("{base}/")) && !objects.contains_key(path),
             "invalid/duplicate app object"
         );
-        blob(store, dp, object).await?;
         objects.insert(path.to_owned(), object);
     }
+    lanes.step("verifying the backup's deploy", 0, objects.len() as u64);
+    lanes
+        .each(objects.values(), |object| async move {
+            let _flight = lanes.start(number(object, "size")?).await?;
+            lanes.blob(store, dp, object).await?;
+            lanes.did(0, 1);
+            Ok(())
+        })
+        .await?;
     let current = Current::parse(
         &blob(
             store,
@@ -2560,7 +2680,7 @@ async fn verify_app(store: &Store, dp: &str, sp: &str, app: &Value) -> anyhow::R
             "sealed secrets missing"
         );
     }
-    files::verify(store, dp, app).await?;
+    files::verify(store, dp, app, lanes).await?;
     Ok(())
 }
 

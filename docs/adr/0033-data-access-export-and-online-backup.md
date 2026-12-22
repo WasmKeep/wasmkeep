@@ -33,6 +33,18 @@
   app records hold name the prefix it was written under, all the same one,
   and each is read at its place under the prefix given. The format is
   unchanged.
+- Amended 2026-12-22 (0.18.0, [#934](https://github.com/WasmKeep/wasmkeep/issues/934)):
+  `backup restore` keeps up to 32 requests in flight. The steps of section 5
+  keep their order, and each is over, every request of it answered, before the
+  next begins; only the items of one step overlap. Within an actor, the
+  object its plan starts from (the snapshot, after the segment at its
+  position; without one, the first segment) is written last: until then the
+  planner finds a segment missing, so a copy cut short does not read as an
+  older state. The version directories and sealed secrets are all in before
+  either `current`. After a failure nothing more starts, and what is in flight
+  is waited for. An in-place restore also waits, after it cleared the old
+  state, until a deletion that got no answer can no longer land. The bucket
+  ends with the same objects.
 - Amended by [ADR 0042](0042-compacting-an-idle-actors-history.md)
   (2026-11-24, shipped in 0.8.0): an idle actor's history is compacted
   one retention window after it hibernates (section 1, amended in place

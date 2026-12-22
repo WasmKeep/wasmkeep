@@ -395,12 +395,73 @@ pub(crate) fn object_segment(encoded: &str) -> anyhow::Result<String> {
     Ok(decoded)
 }
 
+/// An actor of the run that this restore writes, and its address; `None` for
+/// one that failed to back up or is of another app.
+fn app_actor(actor: Value, source_root: &str) -> anyhow::Result<Option<(String, Value)>> {
+    let prefix = text(&actor, "prefix")?;
+    if actor["status"] == "failed" || !prefix.starts_with(source_root) {
+        return Ok(None);
+    }
+    Ok(Some((actor_name(prefix, source_root)?.to_owned(), actor)))
+}
+
+/// One key under the app's state root, with what it holds if it is a record
+/// of generations: the app's floor, an ownership record or a marker.
+async fn record(
+    target: &Store,
+    state: &str,
+    rel: String,
+    lanes: &Lanes,
+) -> anyhow::Result<(String, Option<Vec<u8>>)> {
+    if rel != wasmkeep_cluster::generation_floor::NAME
+        && !rel.starts_with("owners/")
+        && !rel.starts_with("leases/")
+    {
+        return Ok((rel, None));
+    }
+    let _flight = lanes.start(0).await?;
+    let path = Key::parse(key(state, &rel))?;
+    let body = lanes
+        .patient(async || Ok(history::get(target, &path, None, META_MAX).await?))
+        .await?;
+    Ok((rel, Some(body.to_vec())))
+}
+
+fn plan_of(actor: &Value) -> anyhow::Result<Vec<&str>> {
+    array(actor, "plan")?
+        .iter()
+        .map(|item| item.as_str().context("invalid plan"))
+        .collect()
+}
+
+/// The address and the original name of an actor that has an alarm.
+async fn alarm_of(
+    archive: &Store,
+    ap: &str,
+    path: &std::path::Path,
+    source_root: &str,
+    tenant: &str,
+    lanes: &Lanes,
+) -> anyhow::Result<Option<(String, (String, String))>> {
+    let (actor, _held) = lanes.actor(path).await?;
+    let Some((address, actor)) = app_actor(actor, source_root)? else {
+        return Ok(None);
+    };
+    if actor["alarm"].is_null() {
+        return Ok(None);
+    }
+    u64::try_from(actor["alarm"].as_i64().context("invalid alarm")?).context("negative alarm")?;
+    let original = alarm_address(archive, ap, &actor, &address, tenant, lanes).await?;
+    Ok(Some((address, original)))
+}
+
 async fn alarm_address(
     archive: &Store,
     ap: &str,
     actor: &Value,
     address: &str,
     tenant: &str,
+    lanes: &Lanes,
 ) -> anyhow::Result<(String, String)> {
     let (class, name) = address.split_once('/').context("invalid actor address")?;
     if let (Some(class), Some(name)) = (
@@ -411,20 +472,24 @@ async fn alarm_address(
     }
     // Long names are shortened in history keys. The host's address row in
     // the verified database retains the original, including any slashes.
+    let plan = plan_of(actor)?;
+    let _room = lanes
+        .room(lanes::archived_bytes(actor, plan.iter().copied()))
+        .await?;
     let tmp = crate::private_tempdir()?;
     let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
         tmp.path(),
     )?);
-    for item in array(actor, "plan")? {
-        let tail = item.as_str().context("invalid plan")?;
-        put(
-            &local,
-            tail,
-            blob(archive, ap, &actor["objects"][tail]).await?,
-            false,
-        )
+    lanes
+        .each(plan, |tail| {
+            let local = &local;
+            async move {
+                let object = &actor["objects"][tail];
+                let _flight = lanes.start(number(object, "size")?).await?;
+                put(local, tail, lanes.blob(archive, ap, object).await?, false).await
+            }
+        })
         .await?;
-    }
     let db = tmp.path().join("address.db");
     history::replay(&local, "", &db, MAX).await?;
     let original = wasmkeep_storage::readonly::backup_address(&db)?
@@ -444,8 +509,14 @@ async fn alarm_address(
     Ok((original_class.into(), original_name.into()))
 }
 
-async fn verify_undo(archive: &Store, ap: &str, id: &str, force: bool) -> anyhow::Result<()> {
-    let run = load(archive, ap, id).await?;
+async fn verify_undo(
+    archive: &Store,
+    ap: &str,
+    id: &str,
+    force: bool,
+    lanes: &Lanes,
+) -> anyhow::Result<Run> {
+    let run = load_in(archive, ap, id, lanes).await?;
     let missing = array(&run.complete, "failed")?
         .iter()
         .map(|f| text(f, "actor"))
@@ -458,7 +529,213 @@ async fn verify_undo(archive: &Store, ap: &str, id: &str, force: bool) -> anyhow
         );
         eprintln!("WARNING: {warning}; these actors cannot be recovered by undo (--force)");
     }
-    verify_mode(archive, ap, id, None, force, false).await
+    verify_mode(archive, ap, id, run, None, force, false, lanes).await
+}
+
+/// Waits until no write of this command that got no answer can still land.
+async fn wait_settled(settle: &wasmkeep_server::settle::Settle, late_ms: u64, why: &str) {
+    let now = settle.now_ms();
+    let release =
+        wasmkeep_cluster::restore_fence::release_at_ms(now, settle.unsettled_ms(), late_ms);
+    if release > now {
+        eprintln!(
+            "{why} {} s in case it lands late.",
+            (release - now).div_ceil(1000)
+        );
+        tokio::time::sleep(Duration::from_millis(release - now)).await;
+    }
+}
+
+/// Deletes everything under the app's state root, several objects at once,
+/// and lists again until nothing is left.
+async fn clear_state(target: &Store, state: &str, lanes: &Lanes) -> anyhow::Result<()> {
+    for _ in 0..10 {
+        let keys = list_bounded(target, state).await?;
+        if keys.is_empty() {
+            break;
+        }
+        lanes.step("removing the app's state", 0, keys.len() as u64);
+        delete_all(target, keys.into_values(), lanes).await?;
+    }
+    ensure!(
+        list_bounded(target, state).await?.is_empty(),
+        "state keeps appearing; fence retained"
+    );
+    Ok(())
+}
+
+/// Deletes the app's deploy and secrets, never a marker of its lifecycle.
+async fn clear_deploy(target: &Store, base: &str, lanes: &Lanes) -> anyhow::Result<()> {
+    let mut held = list_bounded(target, &format!("{base}/")).await?;
+    held.retain(|tail, _| {
+        ![
+            "restoring",
+            "restored",
+            "restore-lock",
+            "recreated",
+            "deleted",
+            "changed",
+        ]
+        .contains(&tail.as_str())
+    });
+    lanes.step("removing the app's deploy", 0, held.len() as u64);
+    delete_all(target, held.into_values(), lanes).await
+}
+
+async fn delete_all(
+    target: &Store,
+    objects: impl Iterator<Item = ObjectMeta>,
+    lanes: &Lanes,
+) -> anyhow::Result<()> {
+    lanes
+        .each(objects, |meta| async move {
+            let _flight = lanes.start(0).await?;
+            target.delete(&meta.location).await?;
+            lanes.did(0, 1);
+            Ok(())
+        })
+        .await
+}
+
+/// The plan's objects that may be written in any order, then those that make
+/// the actor readable, in theirs: the boundary segment and the snapshot at
+/// the plan's base, or its first segment. The planner follows a head back to
+/// that base, so until it is there it finds a missing segment: a copy that
+/// stopped never reads as an older state of the actor, nor as no actor.
+pub(super) fn base_last(plan: Vec<&str>) -> anyhow::Result<(Vec<&str>, Vec<&str>)> {
+    let planned = plan_restore(&Listing::from_keys(plan.iter().copied()))?;
+    let base = planned
+        .snapshot
+        .or(planned.segments.first().copied())
+        .context("empty plan")?;
+    let (mut last, any): (Vec<_>, Vec<_>) = plan.into_iter().partition(|tail| {
+        let one = Listing::from_keys([*tail]);
+        one.snapshots.contains(&base) || one.segments.iter().any(|s| s.id == base)
+    });
+    last.sort_by_key(|tail| tail.starts_with("snapshot/"));
+    Ok((any, last))
+}
+
+/// Writes one actor's head plan, never the rest of an `--history all` archive.
+async fn copy_history(
+    archive: &Store,
+    ap: &str,
+    actor: &Value,
+    target: &Store,
+    prefix: &str,
+    lanes: &Lanes,
+) -> anyhow::Result<()> {
+    let copy = async |tail: &str| -> anyhow::Result<()> {
+        let object = &actor["objects"][tail];
+        let _flight = lanes.start(number(object, "size")?).await?;
+        let bytes = lanes.blob(archive, ap, object).await?;
+        same_or_create(target, &key(prefix, tail), bytes).await?;
+        lanes.did(0, 1);
+        Ok(())
+    };
+    let (any, last) = base_last(plan_of(actor)?)?;
+    lanes.each(any, &copy).await?;
+    for tail in last {
+        copy(tail).await?;
+    }
+    lanes.did(1, 0);
+    Ok(())
+}
+
+/// The alarm index entries of one actor, from its verified database.
+async fn write_alarms(
+    actor: &Value,
+    original: Option<&(String, String)>,
+    nonce: &str,
+    target: &Store,
+    state: &str,
+    lanes: &Lanes,
+) -> anyhow::Result<()> {
+    let Some(at) = actor["alarm"].as_i64() else {
+        return Ok(());
+    };
+    let at = u64::try_from(at).context("negative alarm")?;
+    let indexed = actor["alarm_indexed"]
+        .as_str()
+        .and_then(wasmkeep_cluster::alarm_index::parse_meta);
+    let (class, decoded) = original.context("missing alarm address")?;
+    let mut entries = Vec::new();
+    if let Some(entry) = indexed.clone() {
+        entries.push(entry);
+    }
+    if indexed.as_ref().is_none_or(|entry| entry.at != at) {
+        entries.push(
+            wasmkeep_cluster::alarm_index::Entry::owned(at, 0, nonce)
+                .context("invalid alarm nonce")?,
+        );
+    }
+    for entry in entries {
+        let tail = wasmkeep_cluster::alarm_index::key_tail(class, decoded, &entry);
+        let _flight = lanes.start(0).await?;
+        same_or_create(target, &key(state, &format!("alarms/{tail}")), Vec::new()).await?;
+    }
+    Ok(())
+}
+
+/// Lists, plans and replays one restored actor from the target, and compares
+/// its head and its database with the manifest.
+async fn verify_restored(
+    name: &str,
+    actor: &Value,
+    target: &Store,
+    state: &str,
+    lanes: &Lanes,
+) -> anyhow::Result<()> {
+    let _room = lanes
+        .room(lanes::archived_bytes(actor, plan_of(actor)?))
+        .await?;
+    let prefix = format!("{}/", key(state, &format!("actors/{name}")));
+    let listing = {
+        let _flight = lanes.start(0).await?;
+        lanes
+            .patient(async || list_bounded(target, &prefix).await)
+            .await?
+    };
+    let plan = plan_restore(&Listing::from_keys(listing.keys().map(String::as_str)))?;
+    ensure!(
+        plan.head().generation == number(actor, "generation")?
+            && plan.head().txid == number(actor, "txid")?,
+        "restored actor {name} has an unexpected head"
+    );
+    let tmp = crate::private_tempdir()?;
+    let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
+        tmp.path(),
+    )?);
+    let tails = history::copy_keys(
+        &Listing::from_keys(listing.keys().map(String::as_str)),
+        &plan,
+    )?;
+    lanes
+        .each(tails, |tail| {
+            let (local, listing, prefix) = (&local, &listing, &prefix);
+            async move {
+                let _flight = lanes
+                    .start(listing.get(&tail).map_or(0, |meta| meta.size))
+                    .await?;
+                let path = key(prefix, &tail);
+                let bytes = lanes
+                    .patient(async || {
+                        Ok(history::get(target, &Key::parse(&path)?, None, OBJECT_MAX).await?)
+                    })
+                    .await?;
+                put(local, &tail, bytes.to_vec(), false).await?;
+                lanes.did(0, 1);
+                Ok(())
+            }
+        })
+        .await?;
+    let result = history::replay(&local, "", &tmp.path().join("verify.db"), MAX).await?;
+    ensure!(
+        result.position == plan.head() && result.raw_checksum == number(actor, "checksum")?,
+        "restored actor {name} checksum differs"
+    );
+    lanes.did(1, 0);
+    Ok(())
 }
 
 async fn verify_target(
@@ -466,50 +743,23 @@ async fn verify_target(
     source_root: &str,
     target: &Store,
     state: &str,
+    lanes: &Lanes,
 ) -> anyhow::Result<()> {
     let mut expected = BTreeSet::new();
     for path in &run.actors {
-        let actor = disk_actor(path)?;
-        if actor["status"] == "failed" {
-            continue;
+        if let Some((name, _)) = app_actor(disk_actor(path)?, source_root)? {
+            expected.insert(name);
         }
-        let prefix = text(&actor, "prefix")?;
-        if !prefix.starts_with(source_root) {
-            continue;
-        }
-        let name = actor_name(prefix, source_root)?;
-        expected.insert(name.to_owned());
-        let prefix = format!("{}/", key(state, &format!("actors/{name}")));
-        let listing = list_bounded(target, &prefix).await?;
-        let plan = plan_restore(&Listing::from_keys(listing.keys().map(String::as_str)))?;
-        ensure!(
-            plan.head().generation == number(&actor, "generation")?
-                && plan.head().txid == number(&actor, "txid")?,
-            "restored actor {name} has an unexpected head"
-        );
-        let tmp = crate::private_tempdir()?;
-        let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
-            tmp.path(),
-        )?);
-        for tail in history::copy_keys(
-            &Listing::from_keys(listing.keys().map(String::as_str)),
-            &plan,
-        )? {
-            let bytes = history::get(
-                target,
-                &Key::parse(key(&prefix, &tail))?,
-                None,
-                MAX + (MAX / 16) + (1 << 20),
-            )
-            .await?;
-            put(&local, &tail, bytes.to_vec(), false).await?;
-        }
-        let result = history::replay(&local, "", &tmp.path().join("verify.db"), MAX).await?;
-        ensure!(
-            result.position == plan.head() && result.raw_checksum == number(&actor, "checksum")?,
-            "restored actor {name} checksum differs"
-        );
     }
+    lanes
+        .each(&run.actors, |path| async move {
+            let (actor, _held) = lanes.actor(path).await?;
+            let Some((name, actor)) = app_actor(actor, source_root)? else {
+                return Ok(());
+            };
+            verify_restored(&name, &actor, target, state, lanes).await
+        })
+        .await?;
     let root = format!("{}/", key(state, "actors"));
     let mut groups = actor_groups(target, &root);
     while let Some((prefix, _)) = groups.try_next().await? {
@@ -557,6 +807,34 @@ pub(super) async fn execute_settled(
     tp: &str,
     late: Duration,
     settle: Arc<wasmkeep_server::settle::Settle>,
+) -> anyhow::Result<()> {
+    let lanes = Lanes::many(Arc::clone(&settle));
+    lanes
+        .watched(execute_in(
+            args,
+            archive,
+            ap,
+            archive_endpoint,
+            target,
+            tp,
+            late,
+            settle,
+            &lanes,
+        ))
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_in(
+    args: &Restore,
+    archive: &Store,
+    ap: &str,
+    archive_endpoint: Option<&str>,
+    target: &Store,
+    tp: &str,
+    late: Duration,
+    settle: Arc<wasmkeep_server::settle::Settle>,
+    lanes: &Lanes,
 ) -> anyhow::Result<()> {
     let target = &wasmkeep_server::settle::tracked(Arc::clone(target), Arc::clone(&settle));
     let archive = &wasmkeep_server::settle::tracked(Arc::clone(archive), Arc::clone(&settle));
@@ -622,34 +900,9 @@ pub(super) async fn execute_settled(
                 journal["phase"] = json!("abort");
                 save_journal(target, &fence, &journal).await?;
                 let state = format!("{}/", key(tp, &format!("state/{name}")));
-                for _ in 0..10 {
-                    let keys = list_bounded(target, &state).await?;
-                    if keys.is_empty() {
-                        break;
-                    }
-                    for meta in keys.values() {
-                        target.delete(&meta.location).await?;
-                    }
-                }
-                ensure!(
-                    list_bounded(target, &state).await?.is_empty(),
-                    "state keeps appearing; fence retained"
-                );
+                clear_state(target, &state, lanes).await?;
                 if journal["binding"]["deploy"] == "Backup" {
-                    for (tail, meta) in list_bounded(target, &format!("{base}/")).await? {
-                        if ![
-                            "restoring",
-                            "restored",
-                            "restore-lock",
-                            "recreated",
-                            "deleted",
-                            "changed",
-                        ]
-                        .contains(&tail.as_str())
-                        {
-                            target.delete(&meta.location).await?;
-                        }
-                    }
+                    clear_deploy(target, &base, lanes).await?;
                 }
                 nodes(args, target, tp).await?;
             }
@@ -699,12 +952,13 @@ pub(super) async fn execute_settled(
     let root_key = key(ap, &format!("runs/{id}/root"));
     let root = read(archive, &root_key, META_MAX).await?;
     let partial_undo = journal["before_restore"].as_str() == Some(id.as_str());
-    if partial_undo {
-        verify_undo(archive, ap, &id, args.force).await?;
+    // The run restored below is the one verified here, not read again.
+    let run = if partial_undo {
+        verify_undo(archive, ap, &id, args.force, lanes).await?
     } else {
-        verify_mode(archive, ap, &id, None, false, false).await?;
-    }
-    let run = load(archive, ap, &id).await?;
+        let run = load_in(archive, ap, &id, lanes).await?;
+        verify_mode(archive, ap, &id, run, None, false, false, lanes).await?
+    };
     ensure!(
         read(archive, &root_key, META_MAX).await? == root,
         "run changed during verification"
@@ -763,28 +1017,23 @@ pub(super) async fn execute_settled(
     }
     let mut alarm_addresses = BTreeMap::new();
     let mut address_bytes = 0;
-    for path in &run.actors {
-        let actor = disk_actor(path)?;
-        if actor["status"] == "failed" {
+    lanes.step("reading the actors' alarms", 0, 0);
+    let mut alarms = futures_util::stream::iter(&run.actors)
+        .map(|path| alarm_of(archive, ap, path, &source_root, &args.app.0, lanes))
+        .buffered(lanes.width());
+    while let Some(found) = alarms.try_next().await? {
+        let Some((address, original)) = found else {
             continue;
-        }
-        let prefix = text(&actor, "prefix")?;
-        if prefix.starts_with(&source_root) {
-            let address = actor_name(prefix, &source_root)?;
-            if !actor["alarm"].is_null() {
-                let original = alarm_address(archive, ap, &actor, address, &args.app.0).await?;
-                charge(
-                    &mut address_bytes,
-                    (address.len() + original.0.len() + original.1.len() + 256) as u64,
-                    INDEX_MAX,
-                    "restore alarm addresses",
-                )?;
-                alarm_addresses.insert(address.to_owned(), original);
-                u64::try_from(actor["alarm"].as_i64().context("invalid alarm")?)
-                    .context("negative alarm")?;
-            }
-        }
+        };
+        charge(
+            &mut address_bytes,
+            (address.len() + original.0.len() + original.1.len() + 256) as u64,
+            INDEX_MAX,
+            "restore alarm addresses",
+        )?;
+        alarm_addresses.insert(address, original);
     }
+    drop(alarms);
     // ADR 0043, section 3, "A restore": the floor the restore leaves in the
     // target, and every manifest it will write through the same gate as a
     // deploy, before anything is written.
@@ -795,17 +1044,29 @@ pub(super) async fn execute_settled(
     let mut wasi3 = Vec::new();
     let mut served_version = None;
     if choice == DeployChoice::Backup {
+        let mut judged = Vec::new();
         for object in array(app, "objects")? {
             let tail = text(object, "key")?
                 .strip_prefix(&source_app)
                 .context("app object outside app")?;
+            if tail == "current" || tail.ends_with("/manifest") || tail.ends_with(".wasm") {
+                judged.push((tail, object));
+            }
+        }
+        let mut judged = futures_util::stream::iter(judged)
+            .map(|(tail, object)| async move {
+                let flight = lanes.start(number(object, "size")?).await?;
+                let bytes = lanes.blob(archive, ap, object).await?;
+                Ok::<_, anyhow::Error>((tail, bytes, flight))
+            })
+            .buffered(lanes.width());
+        while let Some((tail, bytes, _flight)) = judged.try_next().await? {
             if tail == "current" {
-                let current = apps::Current::parse(&blob(archive, ap, object).await?)
-                    .context("invalid current in backup")?;
+                let current = apps::Current::parse(&bytes).context("invalid current in backup")?;
                 served_version = Some(current.version);
             } else if tail.split('/').count() == 2 && tail.ends_with("/manifest") {
                 manifests.push(
-                    apps::Manifest::parse(std::str::from_utf8(&blob(archive, ap, object).await?)?)
+                    apps::Manifest::parse(std::str::from_utf8(&bytes)?)
                         .with_context(|| format!("invalid manifest {tail} in backup"))?,
                 );
             } else if let Some((_, file)) = tail.split_once('/')
@@ -821,7 +1082,6 @@ pub(super) async fn execute_settled(
                 } else {
                     format!("class {class}")
                 };
-                let bytes = blob(archive, ap, object).await?;
                 if let Some(why) = apps::unlinked(&who, &bytes) {
                     anyhow::bail!("{}/{}: {why} (version {tail})", args.app.0, args.app.1);
                 }
@@ -962,15 +1222,17 @@ pub(super) async fn execute_settled(
                         app: Some(args.app.clone()), all: false, history: History::Head,
                         require_continuous: Some(true), history_retention_secs: 3600, cache: None, to_env: None };
                     let fence_bytes = read(target, &fence, META_MAX).await?;
-                    let undo = create_undo(&create_args, target, tp, archive, ap, Some(&fence_bytes)).await?;
-                    verify_undo(archive, ap, &undo, args.force).await?;
+                    lanes.step("backing up the state it replaces", 0, 0);
+                    let undo = create_undo(&create_args, target, tp, archive, ap, Some(&fence_bytes), lanes).await?;
+                    verify_undo(archive, ap, &undo, args.force, lanes).await?;
                     journal["before_restore"] = json!(undo);
                     // Persist before publishing the undo label: a retry must
                     // never replace the label with a different run.
                     save_journal(target, &fence, &journal).await?;
+                } else {
+                    verify_undo(archive, ap, text(&journal, "before_restore")?, args.force, lanes).await?;
                 }
                 let undo = text(&journal, "before_restore")?;
-                verify_undo(archive, ap, undo, args.force).await?;
                 same_or_create(archive, &key(ap, &format!("before-restore/{}", text(&journal, "nonce")?)),
                     undo.as_bytes().to_vec()).await?;
             }
@@ -980,9 +1242,15 @@ pub(super) async fn execute_settled(
             // older `wasmkeep` writes one marker per name there).
             let mut kept_floor = None;
             if args.in_place {
-                for (rel, _) in list_bounded(target, &state).await? {
+                let listed = list_bounded(target, &state).await?;
+                lanes.step("reading the generations it replaces", 0, 0);
+                // The records read ahead, taken in the listing's order.
+                let mut listed = futures_util::stream::iter(listed.into_keys())
+                    .map(|rel| record(target, &state, rel, lanes))
+                    .buffered(lanes.width());
+                while let Some((rel, body)) = listed.try_next().await? {
                     if rel == wasmkeep_cluster::generation_floor::NAME {
-                        let body = history::get(target, &Key::parse(key(&state, &rel))?, None, META_MAX).await?;
+                        let body = body.context("generation floor not read")?;
                         let found = wasmkeep_cluster::generation_floor::decode(Some(&body))
                             .map_err(|e| anyhow::anyhow!("{}: {e}; it has no repair command: rewrite it by hand", key(&state, &rel)))?;
                         kept_floor = Some(found.generation);
@@ -998,7 +1266,7 @@ pub(super) async fn execute_settled(
                         seeds.entry(format!("{class}/{actor}")).and_modify(|v| *v = (*v).max(generation)).or_insert(generation);
                     } else if let Some(actor) = rel.strip_prefix("owners/").or_else(|| rel.strip_prefix("leases/")) {
                         actor_name(actor, "")?;
-                        let body = history::get(target, &Key::parse(key(&state, &rel))?, None, META_MAX).await?;
+                        let body = body.context("record not read")?;
                         let generation = if rel.starts_with("owners/") && let Some(mark) = wasmkeep_cluster::removal::Mark::decode(&body) {
                             // A removal's mark (ADR 0054): its generation
                             // is collected as a record's is, so no actor of
@@ -1070,37 +1338,34 @@ pub(super) async fn execute_settled(
         if journal["phase"] == "clear" {
             nodes(args, target, tp).await?;
             if journal["undoing"] == true {
-                for (tail, meta) in list_bounded(target, &format!("{base}/")).await? {
-                    if !["restoring", "restored", "restore-lock", "recreated", "deleted", "changed"].contains(&tail.as_str()) {
-                        target.delete(&meta.location).await?;
-                    }
-                }
+                clear_deploy(target, &base, lanes).await?;
             }
-            for _ in 0..10 {
-                let keys = list_bounded(target, &state).await?;
-                if keys.is_empty() { break; }
-                for meta in keys.values() { target.delete(&meta.location).await?; }
-            }
-            ensure!(list_bounded(target, &state).await?.is_empty(), "state keeps appearing; fence retained");
+            clear_state(target, &state, lanes).await?;
+            // A deletion that got no answer may land late, on what is written
+            // next under the same key.
+            wait_settled(&settle, late_ms, "Deletions of this restore got no answer: waiting").await;
             journal["phase"] = json!("copy");
             save_journal(target, &fence, &journal).await?;
         }
         ensure!(journal["phase"] == "copy", "unknown restore phase");
         nodes(args, target, tp).await?;
-        // History first. Only the head plan (including its boundary segment),
-        // never the rest of an --history all archive.
+        // History first: every actor's, whole, before anything below.
+        let (mut actors, mut objects) = (0, 0);
         for path in &run.actors {
-            let actor = disk_actor(path)?;
-        if actor["status"] == "failed" { continue; }
-            let prefix = text(&actor, "prefix")?;
-            if !prefix.starts_with(&source_root) { continue; }
-            let name = actor_name(prefix, &source_root)?;
-            for item in array(&actor, "plan")? {
-                let tail = item.as_str().context("invalid plan")?;
-                let bytes = blob(archive, ap, &actor["objects"][tail]).await?;
-                same_or_create(target, &key(&state, &format!("actors/{name}/{tail}")), bytes).await?;
+            if let Some((_, actor)) = app_actor(disk_actor(path)?, &source_root)? {
+                actors += 1;
+                objects += array(&actor, "plan")?.len() as u64;
             }
         }
+        lanes.step("copying the actors' histories", actors, objects);
+        lanes.each(&run.actors, |path| {
+            let (source_root, state) = (&source_root, &state);
+            async move {
+                let (actor, _held) = lanes.actor(path).await?;
+                let Some((name, actor)) = app_actor(actor, source_root)? else { return Ok(()); };
+                copy_history(archive, ap, &actor, target, &key(state, &format!("actors/{name}")), lanes).await
+            }
+        }).await?;
         // Then all generation floors, including actors absent from the run:
         // one object for the app (ADR 0045, section 3).
         let seeds = journal["seeds"].as_object().context("missing seeds")?;
@@ -1131,27 +1396,18 @@ pub(super) async fn execute_settled(
             .await
             .map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
         // Then the alarm index derived from the verified committed databases.
-        for path in &run.actors {
-            let actor = disk_actor(path)?;
-        if actor["status"] == "failed" { continue; }
-            let prefix = text(&actor, "prefix")?;
-            if !prefix.starts_with(&source_root) { continue; }
-            let name = actor_name(prefix, &source_root)?;
-            let Some(at) = actor["alarm"].as_i64() else { continue; };
-            let at = u64::try_from(at).context("negative alarm")?;
-            let indexed = actor["alarm_indexed"].as_str().and_then(wasmkeep_cluster::alarm_index::parse_meta);
-            let (class, decoded) = alarm_addresses.get(name).context("missing alarm address")?;
-            let mut entries = Vec::new();
-            if let Some(entry) = indexed.clone() { entries.push(entry); }
-            if indexed.as_ref().is_none_or(|entry| entry.at != at) {
-                entries.push(wasmkeep_cluster::alarm_index::Entry::owned(at, 0, text(&journal, "nonce")?)
-                    .context("invalid alarm nonce")?);
+        lanes.step("writing the actors' alarms", actors, 0);
+        let nonce = text(&journal, "nonce")?;
+        lanes.each(&run.actors, |path| {
+            let (source_root, state, alarm_addresses) = (&source_root, &state, &alarm_addresses);
+            async move {
+                let (actor, _held) = lanes.actor(path).await?;
+                let Some((name, actor)) = app_actor(actor, source_root)? else { return Ok(()); };
+                write_alarms(&actor, alarm_addresses.get(&name), nonce, target, state, lanes).await?;
+                lanes.did(1, 0);
+                Ok(())
             }
-            for entry in entries {
-                let tail = wasmkeep_cluster::alarm_index::key_tail(class, decoded, &entry);
-                same_or_create(target, &key(&state, &format!("alarms/{tail}")), Vec::new()).await?;
-            }
-        }
+        }).await?;
         // Then the files of the incarnation each restored database names,
         // and the front's, under the epoch `restored` just gave the app.
         let mut namespaces = BTreeSet::new();
@@ -1160,7 +1416,7 @@ pub(super) async fn execute_settled(
             if actor["status"] == "failed" || !text(&actor, "prefix")?.starts_with(&source_root) { continue; }
             if let Some(ns) = actor["blob_namespace"].as_str() { namespaces.insert(ns.to_owned()); }
         }
-        let files = files::restore_app(archive, ap, app, namespaces, target, &base, &state).await?;
+        let files = files::restore_app(archive, ap, app, namespaces, target, &base, &state, lanes).await?;
         if files > 0 { println!("Restored {files} files of {name}; each written after its actor's row, so a file may be newer than the rows that name it."); }
         nodes(args, target, tp).await?;
         if choice == DeployChoice::Backup {
@@ -1187,18 +1443,30 @@ pub(super) async fn execute_settled(
                 tokio::time::sleep(Duration::from_millis(quiet_at - bucket_now)).await;
             }
             let source_app = format!("{}/", key(sp, &format!("apps/{name}")));
-            // Versions and sealed payloads before either current pointer.
+            // Versions and sealed payloads, every one of them, before either
+            // current pointer.
             let objects = array(app, "objects")?;
-            for current in [false, true] {
-                for object in objects {
-                    let tail = text(object, "key")?.strip_prefix(&source_app).context("app object outside app")?;
-                    ensure!(tail != "deleted" && tail != "restoring" && tail != "restored"
-                        && tail != "restore-lock" && tail != "recreated", "invalid app metadata");
-                    if (tail == "current" || tail == "secrets/current") != current { continue; }
-                    let bytes = blob(archive, ap, object).await?;
-                    if current { put(target, &key(&base, tail), bytes, true).await?; }
-                    else { same_or_create(target, &key(&base, tail), bytes).await?; }
+            let mut payloads = Vec::new();
+            let mut pointers = Vec::new();
+            for object in objects {
+                let tail = text(object, "key")?.strip_prefix(&source_app).context("app object outside app")?;
+                ensure!(tail != "deleted" && tail != "restoring" && tail != "restored"
+                    && tail != "restore-lock" && tail != "recreated", "invalid app metadata");
+                if tail == "current" || tail == "secrets/current" { pointers.push((tail, object)); }
+                else { payloads.push((tail, object)); }
+            }
+            lanes.step("copying the deploy", 0, objects.len() as u64);
+            lanes.each(payloads, |(tail, object)| {
+                let base = &base;
+                async move {
+                    let _flight = lanes.start(number(object, "size")?).await?;
+                    same_or_create(target, &key(base, tail), lanes.blob(archive, ap, object).await?).await?;
+                    lanes.did(0, 1);
+                    Ok(())
                 }
+            }).await?;
+            for (tail, object) in pointers {
+                put(target, &key(&base, tail), blob(archive, ap, object).await?, true).await?;
             }
             // Then every object `current` now names, as every writer of
             // `current` checks (#563): one gone since is written again.
@@ -1220,7 +1488,8 @@ pub(super) async fn execute_settled(
             }
         }
         nodes(args, target, tp).await?;
-        verify_target(&run, &source_root, target, &state).await?;
+        lanes.step("checking the restored actors", actors, objects);
+        verify_target(&run, &source_root, target, &state, lanes).await?;
         // Last: any failure above leaves the fence and journal for a retry.
         target.delete(&Key::from(fence.as_str())).await?;
         // `current` and `secrets/current` were written above, and the fence
@@ -1234,16 +1503,12 @@ pub(super) async fn execute_settled(
     // exclusive lock across its deadline, including after removing the start
     // fence, so a late fence deletion cannot open the next restore. A command
     // whose every write was answered has nothing left in flight.
-    let now = settle.now_ms();
-    let release =
-        wasmkeep_cluster::restore_fence::release_at_ms(now, settle.unsettled_ms(), late_ms);
-    if release > now {
-        eprintln!(
-            "A write of this restore got no answer: holding the restore lock {} s in case it lands late.",
-            (release - now).div_ceil(1000)
-        );
-        tokio::time::sleep(Duration::from_millis(release - now)).await;
-    }
+    wait_settled(
+        &settle,
+        late_ms,
+        "A write of this restore got no answer: holding the restore lock",
+    )
+    .await;
     let unlock = target
         .put_opts(
             &Key::parse(lock)?,

@@ -320,28 +320,40 @@ async fn upload_spooled(
 }
 
 /// Every file entry's object is in the archive with its size.
-pub(super) async fn verify(store: &Store, dp: &str, app: &Value) -> anyhow::Result<()> {
-    for entry in entries(store, dp, app).await? {
-        let hash = text(&entry, "sha256")?;
-        ensure!(
-            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid file digest"
-        );
-        let meta = store
-            .head(&Key::from(key(dp, &format!("data/{hash}"))))
-            .await
-            .with_context(|| format!("missing file object {hash}"))?;
-        ensure!(
-            meta.size == number(&entry, "size")?,
-            "corrupt file object {hash}"
-        );
-    }
-    Ok(())
+pub(super) async fn verify(
+    store: &Store,
+    dp: &str,
+    app: &Value,
+    lanes: &Lanes,
+) -> anyhow::Result<()> {
+    let entries = entries(store, dp, app).await?;
+    lanes.step("verifying the backup's files", 0, entries.len() as u64);
+    lanes
+        .each(&entries, |entry| async move {
+            let hash = text(entry, "sha256")?;
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid file digest"
+            );
+            let _flight = lanes.start(0).await?;
+            let meta = store
+                .head(&Key::from(key(dp, &format!("data/{hash}"))))
+                .await
+                .with_context(|| format!("missing file object {hash}"))?;
+            ensure!(
+                meta.size == number(entry, "size")?,
+                "corrupt file object {hash}"
+            );
+            lanes.did(0, 1);
+            Ok(())
+        })
+        .await
 }
 
-/// Write the files of the namespaces in `wanted` (each restored actor's,
+/// Write, several at once, the files of the namespaces in `wanted` (each restored actor's,
 /// and the front's) under the target's epoch, which its markers give now:
 /// `restored` was written by this operation before any copy.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn restore_app(
     archive: &Store,
     ap: &str,
@@ -350,30 +362,43 @@ pub(super) async fn restore_app(
     target: &Store,
     app_base: &str,
     state: &str,
+    lanes: &Lanes,
 ) -> anyhow::Result<u64> {
     wanted.insert(FRONT.to_owned());
     let epoch = epoch_of(target, app_base).await?;
-    let mut written = 0;
-    for entry in entries(archive, ap, app).await? {
-        let rel = text(&entry, "rel")?;
-        if !wanted.contains(&namespace(rel)) {
-            continue;
-        }
-        let mut attributes = Attributes::new();
-        if let Some(ctype) = entry["content_type"].as_str() {
-            attributes.insert(Attribute::ContentType, ctype.to_owned().into());
-        }
-        copy_out(
-            archive,
-            &key(ap, &format!("data/{}", text(&entry, "sha256")?)),
-            text(&entry, "sha256")?,
-            target,
-            &Key::parse(key(state, &format!("blobs/{epoch}/{rel}")))?,
-            attributes,
-        )
+    let mut entries = entries(archive, ap, app).await?;
+    entries.retain(|entry| {
+        entry["rel"]
+            .as_str()
+            .is_some_and(|rel| wanted.contains(&namespace(rel)))
+    });
+    let written = entries.len() as u64;
+    lanes.step("copying the files", 0, written);
+    let epoch = &epoch;
+    lanes
+        .each(&entries, |entry| async move {
+            let rel = text(entry, "rel")?;
+            let mut attributes = Attributes::new();
+            if let Some(ctype) = entry["content_type"].as_str() {
+                attributes.insert(Attribute::ContentType, ctype.to_owned().into());
+            }
+            // A larger file goes in parts: one on its way, one filling.
+            let held = number(entry, "size")?.min(2 * SPOOL_FROM as u64);
+            let _flight = lanes.start(held).await?;
+            copy_out(
+                archive,
+                &key(ap, &format!("data/{}", text(entry, "sha256")?)),
+                text(entry, "sha256")?,
+                target,
+                &Key::parse(key(state, &format!("blobs/{epoch}/{rel}")))?,
+                attributes,
+                lanes,
+            )
+            .await?;
+            lanes.did(0, 1);
+            Ok(())
+        })
         .await?;
-        written += 1;
-    }
     Ok(written)
 }
 
@@ -384,6 +409,7 @@ async fn copy_out(
     target: &Store,
     to: &Key,
     attributes: Attributes,
+    lanes: &Lanes,
 ) -> anyhow::Result<()> {
     let got = archive
         .get_opts(&Key::from(from), GetOptions::default())
@@ -425,6 +451,7 @@ async fn copy_out(
             hasher.update(&bytes);
             part.extend_from_slice(&bytes);
             if part.len() >= SPOOL_FROM {
+                lanes.going()?;
                 upload
                     .put_part(PutPayload::from(std::mem::take(&mut part)))
                     .await?;

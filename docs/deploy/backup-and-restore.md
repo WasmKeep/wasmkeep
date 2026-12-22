@@ -475,7 +475,9 @@ delete --recreate` and the abort path's fixed waits rely on the same bound.
 restore failed. It guards against a request of this restore that got no
 answer (a timeout, a connection error, a 5xx, 408 or 429 status, or a request
 cut short) landing later. A late deletion of `restoring`, for example, could
-otherwise remove the fence of the next restore. The command records every
+otherwise remove the fence of the next restore. From 0.18.0, a restore in place
+also settles between removing the old state and writing the new, so that a
+late deletion cannot take an object just written. The command records every
 mutating HTTP attempt to the target and archive buckets, including the retries
 the S3 client makes on its own. An answered request was applied or refused, so
 it cannot land later. If every one was answered, the lock is released at once.
@@ -486,6 +488,71 @@ A restore into an empty root of a stopped cluster therefore runs for as long
 as its copy and verification take.
 A restore right after the app's nodes stopped still waits up to 41 seconds
 after the bucket stored their last lease write. `--abort` keeps its two fixed 40 second waits, below.
+
+### How long a restore takes
+
+From 0.18.0 a restore keeps up to 32 requests in flight; before, it sent one
+at a time. Measured on one machine against moto, with 200 ms added to every
+request (what a PUT to a bucket in another region can take), 0.17.6 and
+0.18.0 restoring the same run
+([`bench/results/2026-12-22-backup-restore-moto-200ms.csv`](../../bench/results/2026-12-22-backup-restore-moto-200ms.csv),
+made by `bench/restore.py`):
+
+| Restored | Objects | 0.17.6 | 0.18.0 |
+| --- | --- | --- | --- |
+| 57 actors of 3 objects | 171 | 4 min 25 s | 26 s |
+| One actor with a history of 1,000 objects | 1,000 | 20 min 38 s | 48 s |
+| 1,000 actors of one object | 1,000 | 30 min 47 s | 60 s |
+| 10,000 actors of one object | 10,000 | about 5 h (*) | 6 min 47 s |
+| 200 actors of one object, in place | 200 | 15 min 31 s | 55 s |
+| 24 databases of 40 MiB | 24 | 2 min 18 s | 1 min 30 s |
+
+(*) Not timed: the 90,000 requests it sends one after the other, counted, at
+200 ms each. Both versions wrote the same objects, byte for byte, apart from
+the restore's own ID.
+
+**Rule of thumb**, with *t* the time your bucket takes to answer one small
+request:
+
+> 100 × *t*, then (4 × objects + 2 × actors) × *t* / 32
+
+At 200 ms, that is 20 s, then 25 s for each 1,000 objects and 12 s for each
+1,000 actors: a little over an hour for 100,000 actors of one object (a run
+that size was not measured). The first part
+is what the restore does in a fixed order, a request at a time, whatever the
+size of the app: its fence, its checks of the app's nodes and its floors. The
+second is each object read from the archive to verify the run, copied, and read
+back from the target. Add the size of the databases over your bandwidth, four
+times (three downloads and an upload), and the quiet wait above if the app's
+nodes have just stopped.
+
+**In place** takes longer: the state being replaced is backed up and verified
+first, then removed. The table's in-place row replaces as much as it restores.
+
+- **Where it is** goes to stderr every 10 seconds: the step, and how many
+  actors and objects of it are done. A restore shorter than that says nothing
+  more than before, and stdout has not changed. `2>/dev/null` hides it, with
+  the warnings.
+- **Memory does not grow with the app.** At most 32 MiB of objects travel at
+  once, and a larger object travels alone, as each did before. Measured: 27 MiB
+  for the 10,000 actors, 240 MiB for the 24 databases of 40 MiB (92 MiB with
+  0.17.6), and 630 MiB for databases of 300 MiB, the same as 0.17.6: about
+  twice the largest object, so some 4 GiB for one of 2 GiB. The actors replayed
+  at once, to verify them, add up to 256 MiB in the archive at most, and a
+  larger one is replayed alone. The scratch directory (`TMPDIR`) needs
+  the room of the largest database with its history, as before, or a few times
+  256 MiB if that is more.
+- **A bucket that throttles** (503 `SlowDown`, or 429) is sent half as many
+  requests at once, at most once a second and down to one, then one more at a
+  time as they succeed. The line on stderr says so. There is no option to set:
+  if you see it often, the restore is already going as fast as the bucket
+  takes it.
+- **A failure stops it as before.** No new request starts, those in flight are
+  waited for, and the same command resumes. While an actor is being copied, a
+  copy cut short is never a readable older state of it: the object its history
+  starts from is written last.
+
+`backup verify` and `actor restore --from` still send one request at a time.
 
 In place, a verified backup of the old state is made first; `--force` may
 accept failed actors only in this undo backup. All successfully copied actors

@@ -43,6 +43,8 @@ struct State {
     pending: usize,
     /// When the latest request without an answer ended.
     unsettled_ms: Option<u64>,
+    /// Answers that asked to slow down (503, 429), of reads too.
+    throttled: u64,
 }
 
 impl Settle {
@@ -70,6 +72,28 @@ impl Settle {
             return Some(self.now_ms());
         }
         state.unsettled_ms
+    }
+
+    /// How many answers so far asked to slow down: a 503 or a 429 to any
+    /// HTTP attempt [`observe`] saw, a read's and the ones the store's own
+    /// retries hide included.
+    #[must_use]
+    pub fn throttled(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .throttled
+    }
+
+    fn saw(&self, result: &std::result::Result<HttpResponse, HttpError>) {
+        use http::StatusCode;
+        if matches!(result, Ok(r) if [StatusCode::SERVICE_UNAVAILABLE, StatusCode::TOO_MANY_REQUESTS].contains(&r.status()))
+        {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .throttled += 1;
+        }
     }
 
     fn begin(self: &Arc<Self>) -> Attempt {
@@ -269,7 +293,8 @@ impl MultipartUpload for TrackedUpload {
 
 /// `client`, with every mutating HTTP attempt (any method but GET, HEAD and
 /// OPTIONS) recorded in `settle`: answered once a response with a status
-/// other than 5xx, 408 or 429 arrived.
+/// other than 5xx, 408 or 429 arrived. Every attempt, a read's too, counts in
+/// [`Settle::throttled`] when the answer asks to slow down.
 #[must_use]
 pub fn observe(client: HttpClient, settle: Arc<Settle>) -> HttpClient {
     HttpClient::new(Observed {
@@ -289,10 +314,13 @@ impl HttpService for Observed {
     async fn call(&self, req: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
         use http::{Method, StatusCode};
         if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
-            return self.inner.execute(req).await;
+            let result = self.inner.execute(req).await;
+            self.settle.saw(&result);
+            return result;
         }
         let attempt = self.settle.begin();
         let result = self.inner.execute(req).await;
+        self.settle.saw(&result);
         attempt.answered(matches!(&result, Ok(response) if {
             let status = response.status();
             !(status.is_server_error()
@@ -376,11 +404,22 @@ mod tests {
         for method in ["GET", "PUT", "DELETE"] {
             client.execute(request(method)).await.unwrap();
         }
-        assert_eq!(settle.unsettled_ms(), None);
+        assert_eq!((settle.unsettled_ms(), settle.throttled()), (None, 0));
         // A 503 then a retry that succeeds, as the S3 client does on its own.
         client.execute(request("PUT")).await.unwrap();
         client.execute(request("PUT")).await.unwrap();
         assert!(settle.unsettled_ms().is_some());
+        assert_eq!(settle.throttled(), 1);
+        // A read that is told to slow down counts there, and settles.
+        let fresh = Settle::new();
+        let client = observe(
+            HttpClient::new(Statuses(Mutex::new(vec![503, 429, 500]))),
+            Arc::clone(&fresh),
+        );
+        for _ in 0..3 {
+            client.execute(request("GET")).await.unwrap();
+        }
+        assert_eq!((fresh.unsettled_ms(), fresh.throttled()), (None, 2));
         for method in ["POST", "PUT", "DELETE"] {
             let fresh = Settle::new();
             let client = observe(
