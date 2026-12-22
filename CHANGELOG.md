@@ -7,7 +7,7 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## 0.17.5 (unreleased)
+## 0.17.5 (2026-12-22)
 
 ### Added
 
