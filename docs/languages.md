@@ -65,16 +65,16 @@ Today only Rust is verified: `cargo build --target wasm32-wasip2` with `wit-bind
 ### Getting an SDK
 
 Each SDK has the version of the server it is released with
-([versions](#versions)); here for `0.17.5`.
+([versions](#versions)); here for `0.17.6`.
 
 | Language | Get it | Build an actor |
 | --- | --- | --- |
 | Rust | `cargo add wasmkeep-sdk` (crates.io) | `cargo build --release --target wasm32-wasip2` ([tutorial](tutorials/first-actor.md)) |
 | TypeScript / JavaScript | `npm install @wasmkeep/sdk` (npm) | `npx wasmkeep-ts build src/index.ts -o actor.wasm` ([README](../sdks/typescript/README.md)) |
 | Python | `pip install wasmkeep` (PyPI) | `python -m wasmkeep build app -o actor.wasm` ([README](../sdks/python/README.md)) |
-| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.17.5` (a module of this repository) | `tinygo build -target=wasip2`, with the WIT the module ships ([README](../sdks/go/README.md#install)) |
-| C / C++ | `wasmkeep-c-sdk-0.17.5.tar.gz`, a file of the [release](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.5) | The build command in the archive's README ([C SDK](../sdks/c/README.md)) |
-| Zig | `wasmkeep-zig-sdk-0.17.5.tar.gz`, a file of the release | The build command in the archive's README ([Zig SDK](../sdks/zig/README.md)) |
+| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.17.6` (a module of this repository) | `tinygo build -target=wasip2`, with the WIT the module ships ([README](../sdks/go/README.md#install)) |
+| C / C++ | `wasmkeep-c-sdk-0.17.6.tar.gz`, a file of the [release](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.6) | The build command in the archive's README ([C SDK](../sdks/c/README.md)) |
+| Zig | `wasmkeep-zig-sdk-0.17.6.tar.gz`, a file of the release | The build command in the archive's README ([Zig SDK](../sdks/zig/README.md)) |
 | Go (standard) | The same module as Go (TinyGo) | `componentize-go build` in the app's directory ([README](../sdks/go/README.md#standard-go)) |
 | D, MoonBit, C# | The repository's source at the release's tag | Each example's `build.sh` |
 
@@ -278,7 +278,7 @@ does not build with TinyGo): an `Actor` of optional hooks, `Exec`, `Query` and
 provides them inert (no directories).
 
 An app adds the module with `go get
-github.com/wasmkeep/wasmkeep/sdks/go@v0.17.5`: the module carries the
+github.com/wasmkeep/wasmkeep/sdks/go@v0.17.6`: the module carries the
 server's version number. The `wasmkeep` package starts at `v0.2.0`
 (`v0.1.0` has only the clients); see the SDK's
 [Install](../sdks/go/README.md#install).

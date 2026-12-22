@@ -7,7 +7,14 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
-## 0.17.6 (unreleased)
+## 0.17.6 (2026-12-22)
+
+**Fixes for actors that are deleted, expire or use files.** Upgrade soon if
+you use `expire-after-idle`, or if a name in your app can pass from one person
+to another: in rare cases an actor could be deleted shortly after it was used,
+and a new actor could read a file left by a deleted one of the same name.
+Nothing to change in your apps, and no storage format change. Before 0.18,
+look for `0.18 will refuse it` in your nodes' logs.
 
 ### Changed
 

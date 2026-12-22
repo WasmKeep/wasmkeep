@@ -17,8 +17,10 @@ a time:
 | 0.17.2 | 0.17.1 |
 | **0.17.3** | 0.16.1, 0.17.2 |
 
-0.17.4 and 0.17.5 change no protocol or storage format since 0.17.3, so the
-same sources apply. 0.17.5 warns at start about a `--connection` file that
+0.17.4 to 0.17.6 change no protocol or storage format since 0.17.3, so the
+same sources apply. After an upgrade to 0.17.6, a node removes what the deletes
+of the last 25 hours left of their actors' files, and an actor idle past its
+limit in a bucket with a prefix may expire soon. 0.17.5 warns at start about a `--connection` file that
 other users can open, as a secret mounted by Kubernetes or Docker Swarm is
 by default; 0.18 will refuse it, so fix its mode now
 ([secret files in a container](where-to-run.md#secret-files-in-a-container)).
