@@ -175,7 +175,10 @@ async fn a_wake_during_the_expiry_wins() {
     let b = expiring("b", dirs[1].path(), &shared, idle, limit).await;
     settle().await;
     write(b.addr, "w", 2).await;
-    eventually("hibernated", async || b.service.resident() == 0).await;
+    eventually("released", async || {
+        b.service.resident() == 0 && holder(&shared, "t", "w").await.is_none()
+    })
+    .await;
     // The record's last write, by the bucket's clock (this machine's): a
     // listing taken more than the limit after it is the first to make the
     // actor a candidate; none before can.
@@ -393,7 +396,12 @@ async fn an_actor_written_again_after_its_delete_still_expires() {
     tokio::time::sleep(limit * 4).await;
     // Written again elsewhere, then only read on the collecting node.
     write(b.addr, "again", 3).await;
-    eventually("hibernated on b", async || b.service.resident() == 0).await;
+    // Released, not only out of b's registry: it leaves that first, and
+    // until the record names nobody, b still answers what a is asked.
+    eventually("released by b", async || {
+        b.service.resident() == 0 && holder(&store, "t", "again").await.is_none()
+    })
+    .await;
     let r = poll_get(a.addr, "/actor/t/again/durable").await;
     assert_eq!((r.status, r.body.trim()), (200, "3"), "{:?}", r.node);
     assert_eq!(r.node.as_deref(), Some("a"), "the read ran elsewhere");
