@@ -2,7 +2,9 @@
 //! two headers carry on calls between actors, read from the database once
 //! per hold and kept in memory, never read per call.
 
-use wasmkeep_cluster::incarnation::{LEGACY, LIFE_KEY, RESTORES_KEY, life_of, restores_of};
+use wasmkeep_cluster::incarnation::{
+    COUNTED_KEY, LEGACY, LIFE_KEY, RESTORES_KEY, life_of, restores_of, uncounted,
+};
 
 use super::*;
 
@@ -22,24 +24,46 @@ pub(super) fn new_life() -> Result<String, String> {
     Ok(half()? + &half()?)
 }
 
-/// The incarnation of the open database `db`, or `None` while it has none:
-/// no `on-init` recorded and no life named.
-fn read(epoch: &str, db: &mut ActorDb) -> Result<Option<Arc<str>>, String> {
+/// What a database says of the actor's incarnation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Found {
+    /// Nothing yet: no `on-init` recorded and no life named.
+    None,
+    Value(Arc<str>),
+    /// Its last operator restore, this one, was not counted: a new life
+    /// begins ([`ActorState::begin_life_after_uncounted`]).
+    Uncounted(String),
+}
+
+/// The operator restore of `db` that nothing counted, if any.
+fn uncounted_restore(db: &mut ActorDb) -> Result<Option<String>, wasmkeep_storage::SqlError> {
+    let Some(marker) = db.meta(OPERATOR_RESTORE_KEY)? else {
+        return Ok(None);
+    };
+    let counted = db.meta(COUNTED_KEY)?;
+    Ok(uncounted(Some(&marker), counted.as_deref()).map(str::to_owned))
+}
+
+fn read(epoch: &str, db: &mut ActorDb) -> Result<Found, String> {
     let failed = |e| format!("reading the incarnation: {e}");
     let life = db.meta(LIFE_KEY).map_err(failed)?;
     let life = life_of(life.as_deref())?;
     if life.is_none() && db.meta(INIT_VERSION_KEY).map_err(failed)?.is_none() {
-        return Ok(None);
+        return Ok(Found::None);
+    }
+    if let Some(marker) = uncounted_restore(db).map_err(failed)? {
+        return Ok(Found::Uncounted(marker));
     }
     let restores = db.meta(RESTORES_KEY).map_err(failed)?;
     let restores = restores_of(restores.as_deref())?;
-    Ok(Some(value(epoch, life, restores).into()))
+    Ok(Found::Value(value(epoch, life, restores).into()))
 }
 
 /// Records in `db` that `on-init` succeeded for component `version`. The
-/// first record of a new life draws its id, in the same statement; a
-/// redeploy, or a database that names its life, draws nothing. Returns the
-/// incarnation as committed.
+/// first record of a new life draws its id, in the same statement, and
+/// notes the operator restore a delete carried over as counted: it was the
+/// ended life's. A redeploy, or a database that names its life, draws
+/// nothing. Returns the incarnation as committed.
 pub(super) fn record_init(
     epoch: &str,
     db: &mut ActorDb,
@@ -50,12 +74,18 @@ pub(super) fn record_init(
         && db.meta(LIFE_KEY).map_err(failed)?.is_none();
     if first {
         let life = new_life()?;
-        db.set_metas(&[(INIT_VERSION_KEY, version), (LIFE_KEY, &life)])
+        let carried = uncounted_restore(db).map_err(failed)?;
+        let mut metas = vec![(INIT_VERSION_KEY, version), (LIFE_KEY, life.as_str())];
+        metas.extend(carried.as_deref().map(|marker| (COUNTED_KEY, marker)));
+        db.set_metas(&metas)
     } else {
         db.set_meta(INIT_VERSION_KEY, version)
     }
     .map_err(failed)?;
-    read(epoch, db)
+    match read(epoch, db)? {
+        Found::Value(value) => Ok(Some(value)),
+        found => Err(format!("on-init recorded, and the database says {found:?}")),
+    }
 }
 
 /// What a hold learned of its database's incarnation.
@@ -64,6 +94,8 @@ pub(super) struct Known {
     /// The hold's generation; `None` on a node without a bucket.
     hold: Option<u64>,
     pub(super) value: Option<Arc<str>>,
+    /// The operator restore found uncounted, until a new life is recorded.
+    uncounted: Option<String>,
 }
 
 impl ActorState {
@@ -79,15 +111,72 @@ impl ActorState {
         {
             return Ok(());
         }
-        let value = read(&self.epoch, db)?;
-        self.incarnation = Some(Known { hold, value });
+        let (value, uncounted) = match read(&self.epoch, db)? {
+            Found::None => (None, None),
+            Found::Value(value) => (Some(value), None),
+            Found::Uncounted(marker) => (None, Some(marker)),
+        };
+        self.incarnation = Some(Known {
+            hold,
+            value,
+            uncounted,
+        });
+        Ok(())
+    }
+
+    /// A node before 0.18 restored this actor and counted nothing: begins a
+    /// new life, once, before any guest code of this hold runs. A new life
+    /// and not one more on the count: the snapshot it was restored from may
+    /// name an earlier life or count, so any value made from it may have
+    /// been given before. In the bucket before this returns, so that the
+    /// restored actor never speaks under a value a failover takes back.
+    pub(super) async fn begin_life_after_uncounted(&mut self) -> Result<(), String> {
+        let Some(marker) = self.incarnation.as_ref().and_then(|k| k.uncounted.clone()) else {
+            return Ok(());
+        };
+        let live = self.live.as_mut().ok_or("actor not ready")?;
+        let life = new_life()?;
+        let epoch = Arc::clone(&self.epoch);
+        let found = with_db(&mut live.store, move |db| {
+            db.set_metas(&[
+                (LIFE_KEY, &life),
+                (RESTORES_KEY, "0"),
+                (COUNTED_KEY, &marker),
+            ])
+            .map_err(|e| format!("recording a new life: {e}"))?;
+            read(&epoch, db)
+        })
+        .await
+        .map_err(|e| format!("{e:#}"))??;
+        if self.batched_replica().is_some() {
+            let deadline = self.upload_deadline().await;
+            if self.flush_to_acknowledged_head(Some(deadline)).await != Some(Barrier::Flushed) {
+                self.abandon("a new life after an uncounted restore was not acknowledged");
+            }
+        } else {
+            self.replicate().await;
+        }
+        // Given up: the next event restores the actor and begins again.
+        if self.live.is_none() || (self.cluster.is_some() && self.held.is_none()) {
+            return Err("recording a new life after an uncounted restore: not uploaded".into());
+        }
+        let Found::Value(value) = found else {
+            return Err(format!(
+                "a new life recorded, and the database says {found:?}"
+            ));
+        };
+        self.set_incarnation(Some(value));
         Ok(())
     }
 
     /// The incarnation `on-init`'s record left, once it is committed.
     pub(super) fn set_incarnation(&mut self, value: Option<Arc<str>>) {
         let hold = self.hold_generation();
-        self.incarnation = Some(Known { hold, value });
+        self.incarnation = Some(Known {
+            hold,
+            value,
+            uncounted: None,
+        });
     }
 
     /// The incarnation the running event has, if any.
@@ -152,7 +241,7 @@ mod tests {
     fn only_the_first_record_of_a_life_draws() {
         let tmp = tempfile::tempdir().unwrap();
         let mut db = open(tmp.path());
-        assert_eq!(read("e", &mut db).unwrap(), None);
+        assert_eq!(read("e", &mut db).unwrap(), Found::None);
         let first = record_init("e", &mut db, "v1").unwrap().unwrap();
         let life = db.meta(LIFE_KEY).unwrap().unwrap();
         assert_eq!(*first, *value("e", Some(&life), 0));
@@ -167,9 +256,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut db = open(tmp.path());
         db.set_meta(INIT_VERSION_KEY, "v1").unwrap();
-        let before = read("e", &mut db).unwrap().unwrap();
-        assert_eq!(*before, *value("e", None, 0));
+        let before: Arc<str> = value("e", None, 0).into();
+        assert_eq!(read("e", &mut db).unwrap(), Found::Value(before.clone()));
         assert_eq!(record_init("e", &mut db, "v2").unwrap().unwrap(), before);
         assert_eq!(db.meta(LIFE_KEY).unwrap(), None);
+    }
+
+    /// A restore marker nothing counted ends the value; one a delete
+    /// carried over does not trouble the life after it.
+    #[test]
+    fn an_uncounted_restore_is_found_and_one_a_delete_carried_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = open(tmp.path());
+        db.set_meta(OPERATOR_RESTORE_KEY, "5 b").unwrap();
+        // Deleted, not used since: nothing to say, nothing to write.
+        assert_eq!(read("e", &mut db).unwrap(), Found::None);
+        let first = record_init("e", &mut db, "v1").unwrap().unwrap();
+        assert_eq!(read("e", &mut db).unwrap(), Found::Value(first));
+        db.set_meta(OPERATOR_RESTORE_KEY, "6 c").unwrap();
+        assert_eq!(
+            read("e", &mut db).unwrap(),
+            Found::Uncounted("6 c".to_owned())
+        );
     }
 }

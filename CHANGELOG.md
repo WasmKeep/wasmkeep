@@ -29,10 +29,18 @@ The text under a version's heading is its GitHub release text
   counts in the actor's incarnation, which an older node would not do. The
   command refuses, naming the node, until every registered node of the app
   announces `incarnations`; a stopped node that is not coming back is
-  removed with `wasmkeep cluster forget`. A restore asked with an older CLI
-  waits, up to its 50 minutes. The request in the bucket is
-  `wasmkeep-restore 2`: an older node that owns the actor refuses it and
-  replaces nothing, and a 0.18 node still carries out version 1.
+  removed with `wasmkeep cluster forget`. A restore asked just after the
+  last node was upgraded, or just after its owner started, waits 10 to 15
+  seconds more, until every node knows of the others' upgrade. The request
+  in the bucket is `wasmkeep-restore 2`: an older node that owns the actor
+  refuses it and replaces nothing; a 0.18 node still carries out version 1.
+- **During the upgrade, use the 0.18 command for `actor restore`.** Asked
+  with an older one, a restore waits while a 0.18 node owns the actor (up to
+  its 50 minutes), but an older node that owns it carries it out as before,
+  uncounted. Nothing is lost by it, and the first 0.18 node to run the actor
+  finds out and gives it a new incarnation; until then, its calls do not say
+  that it was restored. An actor restored before the upgrade also gets a new
+  incarnation, once, at its first event on 0.18.
 
 ## 0.17.6 (2026-12-22)
 

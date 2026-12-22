@@ -89,8 +89,10 @@
 #   from the old node does not; the new CLI refuses `actor restore`, naming
 #   the node; a request of the old CLI waits at a new owner; and a
 #   `wasmkeep-restore 2` request that reaches the old node as the owner is
-#   refused by it and replaces nothing. With every node new the restore is
-#   done, and counted in the actor's incarnation;
+#   refused by it and replaces nothing. A restore asked with the old CLI of
+#   an actor the old node owns is done there and counted by nobody: the
+#   actor's incarnation is another one after the upgrade. With every node
+#   new a restore is done, and counted;
 # - CLI skew: the old CLI against the finalized cluster (`deploy`,
 #   `secrets set`, `cluster status`, `cluster drain`, `backup create`):
 #   each works and is read rightly, or is refused and changes nothing;
@@ -1799,6 +1801,7 @@ head_txid() { # head_txid NAME
     | sed -nE 's,.*/(wal|snapshot)/([0-9a-f]{16})-.*,\2,p' | sort | tail -n 1)
   echo $((16#${last:-0}))
 }
+uncounted_before=""
 # Beside c on the old release, a and b new.
 incarnations_mixed() {
   local caller=x-wasmkeep-caller-incarnation callee=x-wasmkeep-incarnation
@@ -1816,6 +1819,17 @@ incarnations_mixed() {
   incarnation_seen c at-c at-a $callee
   if [ "$RS" = 200 ] && [[ $RB =~ $value ]]; then pass "its callee is told its own: $RB"
   else fail "a call from t/at-c (c, $old_short) to t/at-a (a): $RS, the callee saw $callee '$RB'"; fi
+
+  # The old CLI and the old node as the owner: done, and counted by nobody.
+  # The first new node to run the actor must tell (incarnations_new).
+  pin_actor rsu a || return
+  req_retry 20 POST a /actor/t/rsu/durable
+  incarnation_seen a at-a rsu $callee; uncounted_before=${RB#200:}
+  pin_actor rsu c || return
+  run_cli restore-old-both old actor restore --app "$APP" --bucket "$BUCKET" t/rsu --txid "$(head_txid rsu)"
+  if [ "$RC" = 0 ] && [[ $OUT == *"Restored to txid"* ]]; then
+    pass "actor restore by the $old_short CLI at c ($old_short, the owner) is done, which no new node does beside it: $OUT"
+  else fail "actor restore by the $old_short CLI at c ($old_short): exit $RC: $OUT"; fi
 
   # The new CLI: refused before anything is written.
   pin_actor rst a || return
@@ -1855,9 +1869,16 @@ incarnations_mixed() {
     pass "a version 2 request at c ($old_short, the owner) is refused by it and replaces nothing (t/rst still $RB)"
   else fail "a version 2 request at c ($old_short, on '$(holder t/rst)'): outcome '$ended' '$(s3obj "$ended")', t/rst '$before' then '$RB'"; fi
 }
-# Every node new: the restore is done, and counted.
+# Every node new: the restore is done, and counted; and the one nobody
+# counted has ended the incarnation it left.
 incarnations_new() {
-  local callee=x-wasmkeep-incarnation before after
+  local callee=x-wasmkeep-incarnation before after again
+  incarnation_seen a at-a rsu $callee; after=${RB#200:}
+  incarnation_seen b at-b rsu $callee; again=${RB#200:}
+  if [[ $uncounted_before =~ ^[0-9a-f]{16}\.0$ ]] && [[ $after =~ ^[0-9a-f]{16}\.0$ ]] \
+    && [ "${after%.*}" != "${uncounted_before%.*}" ] && [ "$again" = "$after" ]; then
+    pass "t/rsu, restored by $old_short uncounted, has another incarnation since the upgrade: $uncounted_before, then $after"
+  else fail "t/rsu, restored by $old_short uncounted: '$uncounted_before', then '$after' and '$again' (want another scope, the same twice)"; fi
   incarnation_seen a at-a rst $callee; before=${RB#200:}
   run_cli restore-new new actor restore --app "$APP" --bucket "$BUCKET" t/rst --txid "$(head_txid rst)"
   incarnation_seen a at-a rst $callee; after=${RB#200:}

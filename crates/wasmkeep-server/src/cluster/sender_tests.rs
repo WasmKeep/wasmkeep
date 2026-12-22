@@ -41,6 +41,7 @@ pub(super) fn peer(app: &str) -> Peer {
         can_place: false,
         can_load_moves: false,
         can_incarnations: false,
+        believed_until_ms: u64::MAX,
         pool_claims: std::collections::BTreeMap::new(),
         traces: false,
         seen: None,

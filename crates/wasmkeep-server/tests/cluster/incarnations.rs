@@ -5,7 +5,7 @@
 use super::*;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as Key;
-use wasmkeep_cluster::incarnation::{LIFE_KEY, RESTORES_KEY};
+use wasmkeep_cluster::incarnation::{COUNTED_KEY, LIFE_KEY, RESTORES_KEY};
 
 use super::removal::{keys_under, owners_key, removing, within};
 use super::restore::{
@@ -116,6 +116,26 @@ impl Given {
 
 /// `stage` with its host metadata changed by `edit`.
 fn edited(name: &str, stage: &Stage, edit: impl FnOnce(&mut wasmkeep_storage::ActorDb)) -> Stage {
+    let txid = wasmkeep_storage::ltx::decode(&stage.0)
+        .unwrap()
+        .header
+        .max_txid;
+    let all = rebuilt(name, stage, edit);
+    let bytes = all.to_ltx(1, txid, 1).unwrap();
+    let request = wasmkeep_cluster::actor_restore::Request {
+        size: bytes.len() as u64,
+        checksum: all.post_apply.value(),
+        ..stage.1.clone()
+    };
+    (bytes, request)
+}
+
+/// The whole database of `stage`, changed by `edit`.
+fn rebuilt(
+    name: &str,
+    stage: &Stage,
+    edit: impl FnOnce(&mut wasmkeep_storage::ActorDb),
+) -> wasmkeep_storage::wal::Changes {
     let tmp = tempfile::tempdir().unwrap();
     let storage = wasmkeep_storage::Storage::new(
         wasmkeep_storage::StorageConfig::new(tmp.path()),
@@ -133,18 +153,55 @@ fn edited(name: &str, stage: &Stage, edit: impl FnOnce(&mut wasmkeep_storage::Ac
     let mut db = storage.open("t", name).unwrap();
     edit(&mut db);
     db.start_capture().unwrap();
-    let all = db.snapshot().unwrap();
-    let txid = wasmkeep_storage::ltx::decode(&stage.0)
-        .unwrap()
-        .header
-        .max_txid;
-    let bytes = all.to_ltx(1, txid, 1).unwrap();
-    let request = wasmkeep_cluster::actor_restore::Request {
-        size: bytes.len() as u64,
-        checksum: all.post_apply.value(),
-        ..stage.1.clone()
+    db.snapshot().unwrap()
+}
+
+/// Leaves `stage` as the whole history of `t/<name>`, at its head: what a
+/// restore by a node of another version left. No node runs meanwhile.
+async fn replace_history(store: &Store, name: &str, stage: &Stage) {
+    let keys = actor_keys(store, name).await;
+    let prefix = format!("{}/", test_key(Family::History, &format!("t/{name}")));
+    let head = wasmkeep_cluster::replication::plan_restore(
+        &wasmkeep_cluster::replication::Listing::from_keys(
+            keys.iter().map(|k| k.strip_prefix(&prefix).unwrap()),
+        ),
+    )
+    .unwrap()
+    .head();
+    for key in &keys {
+        store.delete(&Key::from(key.as_str())).await.unwrap();
+    }
+    // As a replacement leaves it: its segment, and the snapshot there.
+    let all = rebuilt(name, stage, |_| {});
+    let segment = wasmkeep_cluster::replication::Segment {
+        id: head,
+        parent_generation: head.generation,
     };
-    (bytes, request)
+    for (key, from) in [
+        (
+            wasmkeep_cluster::replication::segment_key(&segment),
+            head.txid,
+        ),
+        (wasmkeep_cluster::replication::snapshot_key(head), 1),
+    ] {
+        store
+            .put(
+                &Key::from(format!("{prefix}{key}")),
+                all.to_ltx(from, head.txid, 1).unwrap().into(),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+/// What an `actor restore` to `stage` by a node before 0.18 leaves: the
+/// marker of the restore, and the snapshot's own metadata for the rest.
+fn restored_by_0_17(name: &str, stage: &Stage, marker: &str) -> Stage {
+    edited(name, stage, |db| {
+        db.set_meta("operator_restore", marker).unwrap();
+        db.set_meta("replaced", &format!("restore 9 {marker}"))
+            .unwrap();
+    })
 }
 
 /// Restores `t/<name>` to `stage` and waits until it is done.
@@ -466,24 +523,7 @@ async fn an_actor_from_before_reads_the_legacy_life_until_its_first_restore() {
     stop_listening(a).await;
     // Its history as an older node leaves it: no life, no count.
     let old = edited("x", &stage, |db| db.delete_meta(LIFE_KEY).unwrap());
-    let keys = actor_keys(&store, "x").await;
-    let prefix = format!("{}/", test_key(Family::History, "t/x"));
-    let head = wasmkeep_cluster::replication::plan_restore(
-        &wasmkeep_cluster::replication::Listing::from_keys(
-            keys.iter().map(|k| k.strip_prefix(&prefix).unwrap()),
-        ),
-    )
-    .unwrap()
-    .head();
-    for key in &keys {
-        store.delete(&Key::from(key.as_str())).await.unwrap();
-    }
-    let snapshot = wasmkeep_cluster::replication::snapshot_key(head);
-    let snapshot = format!("{prefix}{snapshot}");
-    store
-        .put(&Key::from(snapshot), old.0.clone().into())
-        .await
-        .unwrap();
+    replace_history(&store, "x", &old).await;
 
     let mut redeployed = test_actor_wasm().to_vec();
     redeployed.extend([0, 5, 4, b'n', b'o', b'o', b'p']);
@@ -509,10 +549,86 @@ async fn an_actor_from_before_reads_the_legacy_life_until_its_first_restore() {
     given.new_one(incarnation(b.addr, "x").await, "created again");
 }
 
-/// A whole-app restore gives the app another epoch: every scope changes,
-/// the count stays.
+/// A node that carries out a restore without counting it (an older owner,
+/// asked by an older command) leaves the snapshot's life and count, values
+/// already given. The next node that counts begins a new life, once, before
+/// the actor says anything.
 #[tokio::test(flavor = "multi_thread")]
-async fn another_epoch_of_the_app_is_another_scope() {
+async fn a_restore_nothing_counted_begins_another_life_once() {
+    let store: Store = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut given = Given::default();
+    let a = node_t("a", dir.path(), &store).await;
+    super::deletes::write(a.addr, "x", 1).await;
+    given.new_one(incarnation(a.addr, "x").await, "created");
+    let before = actor_restore_stage(&store, "x").await;
+    restore(&store, "x", 1, &before).await;
+    given.new_one(incarnation(a.addr, "x").await, "restored");
+    let after = actor_restore_stage(&store, "x").await;
+    stop_listening(a).await;
+    // From a snapshot of before the counted restore, then of after it: the
+    // life and count they name were given both times.
+    for (i, stage) in [&before, &after].into_iter().enumerate() {
+        let marker = format!("{} 00000000000000e{i}", now_ms());
+        replace_history(&store, "x", &restored_by_0_17("x", stage, &marker)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = node_t(&format!("n{i}"), dir.path(), &store).await;
+        let now = given.new_one(incarnation(a.addr, "x").await, "restored, not counted");
+        assert_eq!(count(&now), 0);
+        // In the bucket, though no event wrote anything.
+        let life = actor_restore_meta(&store, "x", LIFE_KEY).await;
+        assert_eq!(
+            actor_restore_meta(&store, "x", COUNTED_KEY).await,
+            Some(marker)
+        );
+        stop_listening(a).await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = node_t(&format!("m{i}"), dir.path(), &store).await;
+        assert_eq!(incarnation(a.addr, "x").await, now, "drawn once");
+        assert_eq!(actor_restore_meta(&store, "x", LIFE_KEY).await, life);
+        stop_listening(a).await;
+    }
+    // Counted again right after one that was not, no event between.
+    let marker = format!("{} 00000000000000ef", now_ms());
+    replace_history(&store, "x", &restored_by_0_17("x", &before, &marker)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_t("last", dir.path(), &store).await;
+    restore(&store, "x", 2, &before).await;
+    given.new_one(incarnation(a.addr, "x").await, "restored, counted");
+}
+
+/// The new life is in the bucket before the actor's first call: while it
+/// cannot be uploaded, no event runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_event_runs_before_the_life_after_an_uncounted_restore_is_uploaded() {
+    let store: Store = Arc::new(InMemory::new());
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = node_t("a", dirs.0.path(), &store).await;
+    super::deletes::write(a.addr, "x", 1).await;
+    let first = incarnation(a.addr, "x").await;
+    let stage = actor_restore_stage(&store, "x").await;
+    stop_listening(a).await;
+    let marker = "9000000000000 00000000000000ee";
+    replace_history(&store, "x", &restored_by_0_17("x", &stage, marker)).await;
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Store = flaky.clone();
+    let b = node_t("b", dirs.1.path(), &seen).await;
+    flaky.fail_wal.store(1_000, Ordering::SeqCst);
+    let r = send(b.addr, "GET", "/actor/t/x/durable", "").await;
+    assert!(r.status >= 500, "{} {}", r.status, r.body);
+    assert_eq!(actor_restore_meta(&store, "x", COUNTED_KEY).await, None);
+    flaky.fail_wal.store(0, Ordering::SeqCst);
+    eventually("x runs", async || {
+        send(b.addr, "GET", "/actor/t/x/durable", "").await.status == 200
+    })
+    .await;
+    assert_ne!(incarnation(b.addr, "x").await, first);
+}
+
+/// The epoch an app runs under, which a whole-app restore renews, is part of
+/// every scope; the count stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_apps_epoch_is_part_of_the_scope() {
     let store: Store = Arc::new(InMemory::new());
     let dir = tempfile::tempdir().unwrap();
     let a = node_t("a", dir.path(), &store).await;
@@ -568,15 +684,15 @@ async fn a_restore_waits_until_every_node_announces_the_word() {
     super::deletes::write(a.addr, "x", 1).await;
     let stage = actor_restore_stage(&store, "x").await;
     let old = Key::from("nodes/old");
-    let beat = |app: &str, words: &str| {
+    let beat = |app: &str, at: u64, words: &str| {
         format!(
-            "wasmkeep-node 3\nlive test\n0\nold\nhttp://old\n0.17.5\n{app}\n\n\nserving\n\n\
+            "wasmkeep-node 3\nreleased i{at}\n{at}\nold\nhttp://old\n0.17.5\n{app}\n\n\nserving\n\n\
              take ends restore actor-restore blobs{words}\n"
         )
         .into_bytes()
     };
     store
-        .put(&old, beat("default/default", "").into())
+        .put(&old, beat("default/default", now_ms() - 60_000, "").into())
         .await
         .unwrap();
     let key = actor_restore_submit(&store, "x", "00000000000000dd", &stage).await;
@@ -588,9 +704,21 @@ async fn a_restore_waits_until_every_node_announces_the_word() {
     assert_eq!(count(&incarnation(a.addr, "x").await), 0);
     // Upgraded.
     store
-        .put(&old, beat("default/default", " incarnations").into())
+        .put(
+            &old,
+            beat("default/default", now_ms(), " incarnations").into(),
+        )
         .await
         .unwrap();
+    // Not at once: another node may still hold its older heartbeat, for
+    // three periods and twice the skew of these nodes.
+    let upgraded = std::time::Instant::now();
+    eventually("the restore's outcome", async || {
+        let done = Key::from(format!("{key}.done"));
+        store.head(&done).await.is_ok()
+    })
+    .await;
+    assert!(upgraded.elapsed() >= Duration::from_millis(3 * 100 + 2 * 100));
     actor_restore_outcome(&store, &key, "done").await;
     assert_eq!(count(&incarnation(a.addr, "x").await), 1);
 }

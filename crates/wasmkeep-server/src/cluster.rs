@@ -754,6 +754,9 @@ pub(crate) struct Cluster {
     /// the `written_at` of the heartbeat it comes from: what an early read
     /// is planned on.
     trust_ends: Mutex<HashMap<String, (u64, u64)>>,
+    /// Each node of this app this runtime knows to announce `incarnations`,
+    /// with when it first saw it do so ([`Self::incarnations_settled`]).
+    incarnations_since: Mutex<HashMap<String, tokio::time::Instant>>,
     /// The nodes whose heartbeat, as last read, is `released` or `fenced`:
     /// their instance never writes again, so rounds do not read them (the
     /// listings do).
@@ -859,6 +862,9 @@ pub(crate) struct Peer {
     /// It takes the caller's incarnation on a hop (heartbeat line 11,
     /// `incarnations`, ADR 0049, amendment of 2026-12-22).
     pub(crate) can_incarnations: bool,
+    /// Until when (this node's clock, ms) its heartbeat may be believed:
+    /// the horizon after it was written.
+    pub(crate) believed_until_ms: u64,
     /// Its pool claims (ADR 0055, section 2), by binding.
     pub(crate) pool_claims: std::collections::BTreeMap<String, u32>,
     /// It has tracing on and sets `traceparent` itself on the hops it
@@ -947,7 +953,7 @@ pub(crate) fn carry_first_seen(old: &HashMap<String, Peer>, new: &mut HashMap<St
 
 impl Peer {
     /// From a heartbeat; `None` if it gives no usable address.
-    fn of(node: &NodeInfo) -> Option<Self> {
+    fn of(node: &NodeInfo, horizon_ms: u64) -> Option<Self> {
         let plain = (node.address.starts_with("http://")
             && !node.address.contains(char::is_whitespace))
         .then(|| node.address.clone());
@@ -965,6 +971,7 @@ impl Peer {
             can_place: node.can_place,
             can_load_moves: node.can_load_moves,
             can_incarnations: node.can_incarnations,
+            believed_until_ms: node.written_at_ms.saturating_add(horizon_ms),
             pool_claims: node.pool_claims.clone(),
             traces: node.can_trace,
             seen: node.load.map(|load| Seen {
@@ -1281,6 +1288,7 @@ impl Cluster {
             follows_app: config.follows_app,
             known_nodes: Mutex::new(Vec::new()),
             trust_ends: Mutex::new(HashMap::new()),
+            incarnations_since: Mutex::new(HashMap::new()),
             stopped_nodes: Mutex::default(),
             away_nodes: Mutex::default(),
             #[cfg(feature = "test-hooks")]
@@ -2230,8 +2238,21 @@ impl Cluster {
         // Signed below with the rest (ADR 0022).
         headers.insert(APP, self.app_header()?);
         // A node that predates it would not verify the hop.
-        if !self.takes_incarnations(owner) {
-            headers.remove(CALLER_INCARNATION);
+        if headers.contains_key(CALLER_INCARNATION) {
+            match self.takes_incarnations(owner) {
+                Some(true) => {}
+                Some(false) => {
+                    headers.remove(CALLER_INCARNATION);
+                }
+                // Not sent without it on the word of an old heartbeat: a
+                // restored caller would then pass for one that was not.
+                None => {
+                    self.read_soon(owner);
+                    return Err(CallFailure::Other(format!(
+                        "node {owner} is not reachable: its heartbeat is too old"
+                    )));
+                }
+            }
         }
         headers.remove(CHAIN);
         for a in chain {
@@ -2495,6 +2516,7 @@ impl Cluster {
             can_place: false,
             can_load_moves: false,
             can_incarnations: false,
+            believed_until_ms: u64::MAX,
             pool_claims: std::collections::BTreeMap::new(),
             traces: false,
             seen: None,
@@ -2773,9 +2795,15 @@ impl Cluster {
             wasmkeep_cluster::membership::all_heartbeats(&self.control_keys),
         )
         .await;
-        if !matches!(nodes, Ok(Ok(nodes)) if nodes.iter().all(|node|
-            node.app != format!("{}/{}", self.root.tenant(), self.root.app())
-                || (node.can_actor_restore && node.can_blobs && node.can_incarnations)))
+        let Ok(Ok(mut nodes)) = nodes else {
+            return false;
+        };
+        let app = format!("{}/{}", self.root.tenant(), self.root.app());
+        nodes.retain(|node| node.app == app);
+        if !nodes
+            .iter()
+            .all(|node| node.can_actor_restore && node.can_blobs && node.can_incarnations)
+            || !self.incarnations_settled(&nodes)
         {
             return false;
         }
@@ -2955,13 +2983,71 @@ impl Cluster {
     }
 
     /// Whether `node`, as this node last saw it, takes the caller's
-    /// incarnation on a hop.
-    fn takes_incarnations(&self, node: &str) -> bool {
-        self.peers
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(node)
-            .is_some_and(|p| p.can_incarnations)
+    /// incarnation on a hop. `None` when the heartbeat that says it does
+    /// not is too old to believe: the node may have been upgraded since.
+    fn takes_incarnations(&self, node: &str) -> Option<bool> {
+        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        match peers.get(node) {
+            Some(p) if p.can_incarnations => Some(true),
+            Some(p) if now_ms() > p.believed_until_ms => None,
+            _ => Some(false),
+        }
+    }
+
+    /// How long after its heartbeat first says it takes incarnations every
+    /// other node knows it too: a view that says otherwise rests on a
+    /// heartbeat written before, and no node acts on one older than the
+    /// heartbeat horizon by its own clock ([`Self::takes_incarnations`]),
+    /// which may be behind the writer's by the tolerated skew.
+    pub(crate) fn incarnations_settle(&self) -> Duration {
+        Duration::from_millis(
+            self.heartbeat_horizon_ms
+                .saturating_add(self.lease_config.max_skew_ms()),
+        )
+    }
+
+    /// Notes which nodes of this app announce `incarnations`, from every
+    /// node as last read. One that does not is forgotten: it counts anew
+    /// once upgraded.
+    fn note_incarnations(&self, all: &[NodeInfo]) {
+        let now = tokio::time::Instant::now();
+        let mut since = self
+            .incarnations_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        since.retain(|id, _| {
+            all.iter()
+                .any(|n| n.id == *id && n.app == self.serves && n.can_incarnations)
+        });
+        for n in all {
+            if n.app == self.serves && n.can_incarnations {
+                since.entry(n.id.clone()).or_insert(now);
+            }
+        }
+    }
+
+    /// Whether every one of `nodes` has announced `incarnations` for
+    /// [`Self::incarnations_settle`], as this node saw it: no node still
+    /// leaves the caller's incarnation out of a call because of a view from
+    /// before. A node this one has not seen yet is looked for.
+    fn incarnations_settled(&self, nodes: &[NodeInfo]) -> bool {
+        let settle = self.incarnations_settle();
+        let known = {
+            let since = self
+                .incarnations_since
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            nodes
+                .iter()
+                .map(|n| since.get(&n.id).copied())
+                .collect::<Vec<_>>()
+        };
+        if known.iter().any(Option::is_none) {
+            self.want_listing();
+        }
+        known
+            .iter()
+            .all(|since| since.is_some_and(|at| at.elapsed() >= settle))
     }
 
     /// [`Self::address_of`] for a peer of the view at hand.

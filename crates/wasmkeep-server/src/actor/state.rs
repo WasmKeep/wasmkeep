@@ -2356,6 +2356,7 @@ impl ActorState {
             self.abandon(&e);
             return Err(e);
         }
+        self.begin_life_after_uncounted().await?;
 
         self.install_call_context().await;
         let live = self.live.as_mut().ok_or("actor not ready")?;
@@ -2466,6 +2467,8 @@ impl ActorState {
             self.drop_hold(Dropped::Failure);
             self.live = None;
             self.db = None;
+            // Read again with the database: a durable delete may be done.
+            self.incarnation = None;
             return None;
         }
         // Host bookkeeping, microseconds on the actor's own connection:
@@ -2475,6 +2478,10 @@ impl ActorState {
             db.alarm()
         });
         let delete = live.store.data().delete_requested;
+        if delete {
+            // Here, before any way out: the next life's is not this one's.
+            self.incarnation = None;
+        }
         // `delete-self-durable` already recorded the delete (ADR 0028).
         let host = live.store.data_mut();
         host.end_event_streams();
@@ -2587,7 +2594,6 @@ impl ActorState {
             {
                 held.end_capture();
             }
-            self.incarnation = None;
             match durable {
                 // Recorded in the call: the snapshot at the reset and the
                 // erase, the alarm entry, the files; then the actor is
