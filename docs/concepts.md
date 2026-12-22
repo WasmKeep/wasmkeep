@@ -500,8 +500,10 @@ not set.
 - **On the node.** `--env` values are read once at start (restart to
   change them), are never written to the data directory or the bucket, and
   never appear in logs: a malformed line is reported by file and line
-  number only. A file anyone on the machine can read is accepted with a
-  warning. In a cluster, give every node the same files, or keep secrets in
+  number only. A file other users can open is refused, a secret mounted in
+  a container with its default mode included
+  ([how to mount one](deploy/where-to-run.md#secret-files-in-a-container)).
+  In a cluster, give every node the same files, or keep secrets in
   the bucket instead (below).
 - **Plain configuration can travel with a deploy.** For an app deployed
   with `wasmkeep deploy`, values that are not secret (URLs, flags) can go

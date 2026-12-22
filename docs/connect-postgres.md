@@ -76,7 +76,8 @@ A node without the app's secrets takes the URL from a file:
 `wasmkeep serve --connection main=FILE` (the file readable by the
 server's user only, `0600`, or root's with the server's group, `0640`:
 otherwise the node logs a warning at start, and from 0.18 it will refuse
-the file, as it does an `--env` file), and `wasmkeep dev` from the
+the file, as it does an `--env` file; a secret mounted by Kubernetes or
+Docker Swarm needs [its mode set](deploy/where-to-run.md#secret-files-in-a-container)), and `wasmkeep dev` from the
 `[dev] connections` file, judged the same way
 (`main=postgres://...` lines, kept out of version control; a deploy is
 refused when that file sits inside the `[assets]` directory, under any

@@ -19,7 +19,10 @@ a time:
 
 0.17.4 and 0.17.5 change no protocol or storage format since 0.17.3, so the
 same sources apply. 0.17.5 warns at start about a `--connection` file that
-other users can open; 0.18 will refuse it, so fix its mode now. From 0.16.1, go straight to the latest patch. A patch upgrade within 0.17 does not
+other users can open, as a secret mounted by Kubernetes or Docker Swarm is
+by default; 0.18 will refuse it, so fix its mode now
+([secret files in a container](where-to-run.md#secret-files-in-a-container)).
+From 0.16.1, go straight to the latest patch. A patch upgrade within 0.17 does not
 change the app's upgrade floor. The 0.16-to-0.17 finalization and backfill
 steps below still apply when upgrading directly from 0.16.1.
 
