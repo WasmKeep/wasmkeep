@@ -254,7 +254,11 @@ async fn start_runtime(
         args.allow_outbound_port.clone(),
         &args.outbound_ca,
     )?
-    .sharing(&shared.egress_limits);
+    .sharing(&shared.egress_limits)
+    .on_node(
+        &format!("{tenant}/{name}"),
+        &crate::serve::told_addresses(args),
+    );
     let front_env = load_front_env(&args.front_env)?;
     // This app's connection URLs (ADR 0032): read and checked, and refused
     // by a build without the connector, naming the release that carries it.

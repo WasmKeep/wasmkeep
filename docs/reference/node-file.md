@@ -130,7 +130,7 @@ app of the file.
 | `secrets-key`, `no-secrets` | `--secrets-key` (one or two files), `--no-secrets` |
 | `env` (table by class), `front-env` | `--env CLASS=FILE`, `--front-env` |
 | `access` (table by class) | `--access CLASS=MODE`, until access rules are deployed |
-| `allow-outbound`, `allow-outbound-port`, `outbound-ca` | the egress flags |
+| `allow-outbound`, `allow-outbound-port`, `outbound-ca` | the egress flags. `allow-outbound` also opens an address of the node's own, public or not, to this app's outbound HTTP ([security](../security.md)) |
 | `allow-connection` | `--allow-connection`: what this app's connections may reach beyond public addresses ([ADR 0032](../adr/0032-external-databases-and-brokers.md)) |
 | `no-alarms` | `--no-alarms` |
 | `max-front-requests`, `front-cpu-budget-ms` | the front limits |

@@ -545,11 +545,18 @@ Outbound HTTP reaches **public addresses only**. Loopback, private networks
 link-local (including cloud metadata at `169.254.169.254`), shared and
 reserved ranges are refused, also when a host name resolves to them: the
 host resolves the name, checks the address and connects to that address.
+The node's own addresses are refused too, public ones included, since what
+a machine sends to itself passes no firewall in front of it
+([which ones](security.md)). So a guest that calls its app's public URL
+reaches it through a proxy or a CDN elsewhere, but not when the name
+resolves to the node's machine; to call another actor, use `actors.call`.
 A refused address fails with `destination-ip-prohibited`; a name that
 resolves only to refused addresses fails like a name that does not resolve
 (so refusals cannot map internal names). An operator who wants actors to
 reach an internal API allows its range explicitly:
-`wasmkeep serve --allow-outbound 10.1.0.0/16` (repeatable).
+`wasmkeep serve --allow-outbound 10.1.0.0/16` (repeatable). The node logs
+the first refusal of each of its own addresses, for each app, with the
+value that allows it.
 
 The ports browsers and Cloudflare Workers block are refused as well,
 whatever the address: the

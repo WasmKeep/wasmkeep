@@ -7,6 +7,20 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.18.0 (unreleased)
+
+**Before you upgrade: do your guests call a service on their own node's
+machine through its public address,** such as the app's own public URL behind
+a proxy on that machine? 0.18 refuses it, because no firewall in front of the
+machine sees that traffic. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) has the setting that
+allows it.
+
+### Changed
+
+- **Outbound HTTP to the node's own addresses is refused,** public ones
+  included; `--allow-outbound ADDRESS` allows one, and the node logs the value
+  to give. Calls between actors are not affected ([#904](https://github.com/WasmKeep/wasmkeep/pull/904)).
+
 ## 0.17.6 (2026-12-22)
 
 **Fixes for actors that are deleted, expire or use files.** Upgrade soon if
