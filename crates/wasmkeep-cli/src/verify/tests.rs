@@ -218,6 +218,25 @@ async fn a_whole_bucket_under_a_prefix_passes_and_is_counted() {
     assert!(other.to_text().contains("stopped: nothing of a cluster"));
 }
 
+/// An app's data keys (ADR 0051) are neither a
+/// problem nor another app to a `cluster verify` that knows nothing of them.
+#[tokio::test]
+async fn data_keys_change_nothing_in_a_report() {
+    let store = whole_bucket().await;
+    let before = check(&store, true).await;
+    for name in [
+        "state-keys/current",
+        "state-keys/0000000000000000.id",
+        "state-keys/0000000000000000.0123456789abcdef",
+    ] {
+        let key = format!("p/q/formats/acme/shop/{name}");
+        put(&store, &key, b"x".to_vec()).await;
+    }
+    let after = check(&store, true).await;
+    assert!(after.whole(), "{}", after.to_text());
+    assert_eq!(after.to_json()["apps"], before.to_json()["apps"]);
+}
+
 #[tokio::test]
 async fn a_segment_that_does_not_follow_is_found_by_reading() {
     let store = whole_bucket().await;

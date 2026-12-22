@@ -6,6 +6,7 @@ use wasmkeep_storage::{StateDir, Storage, StorageConfig};
 mod from_env;
 mod moved;
 mod s3;
+mod state_keys;
 mod support;
 use support::{FailMutation, Fixture, ReadOnly, Unreadable};
 

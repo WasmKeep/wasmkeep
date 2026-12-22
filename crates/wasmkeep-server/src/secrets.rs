@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use ring::aead::{Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::hkdf;
 use ring::rand::SystemRandom;
 use sha2::{Digest, Sha256};
@@ -176,14 +176,27 @@ impl SecretsKey {
 
     /// The key for one app's objects.
     fn app_key(&self, place: &Place<'_>) -> Result<LessSafeKey, SecretsError> {
+        self.derive(b"wasmkeep-secrets", FORMAT, place, &CHACHA20_POLY1305)
+    }
+
+    /// The key of `algorithm` for one use of this one at `place`: `salt` and
+    /// `label` are that use's own, so that no derived key serves two.
+    pub(crate) fn derive(
+        &self,
+        salt: &[u8],
+        label: &str,
+        place: &Place<'_>,
+        algorithm: &'static Algorithm,
+    ) -> Result<LessSafeKey, SecretsError> {
         let mut info = Vec::new();
-        for field in [FORMAT, place.prefix, place.tenant, place.app] {
+        push_field(&mut info, label.as_bytes());
+        for field in place.fields() {
             push_field(&mut info, field.as_bytes());
         }
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"wasmkeep-secrets").extract(&self.bytes);
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(&self.bytes);
         let info = [info.as_slice()];
         let okm = prk
-            .expand(&info, &CHACHA20_POLY1305)
+            .expand(&info, algorithm)
             .map_err(|_| SecretsError::Malformed)?; // 32 bytes: within HKDF's limit
         Ok(LessSafeKey::new(UnboundKey::from(okm)))
     }
@@ -208,6 +221,11 @@ impl<'a> Place<'a> {
             tenant,
             app,
         }
+    }
+
+    /// The prefix, the tenant and the app.
+    pub(crate) fn fields(&self) -> [&'a str; 3] {
+        [self.prefix, self.tenant, self.app]
     }
 }
 
@@ -1180,14 +1198,14 @@ fn decoded(part: &str) -> Option<String> {
     (!text.chars().any(char::is_control)).then_some(text)
 }
 
-fn push_field(out: &mut Vec<u8>, field: &[u8]) {
+pub(crate) fn push_field(out: &mut Vec<u8>, field: &[u8]) {
     // Every field is far below 4 GiB (names, ids, a prefix).
     let len = u32::try_from(field.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(field);
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -1196,7 +1214,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }

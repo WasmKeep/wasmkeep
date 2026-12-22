@@ -57,7 +57,7 @@ fn bucket(e: object_store::Error) -> SecretStoreError {
 /// Provider errors can contain response bodies, URLs and credential-provider
 /// diagnostics. Keep the typed category without retaining their payloads,
 /// including in Debug output and the follower's direct Bucket logging.
-fn bucket_description(e: &object_store::Error) -> String {
+pub(crate) fn bucket_description(e: &object_store::Error) -> String {
     let category = match e {
         object_store::Error::NotFound { .. } => "object not found",
         object_store::Error::InvalidPath { .. } => "invalid object path",

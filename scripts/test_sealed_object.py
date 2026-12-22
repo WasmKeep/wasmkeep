@@ -16,10 +16,10 @@ ROOT = Path(__file__).resolve().parent.parent
 KNOWN = ROOT / 'crates/wasmkeep-server/src/sealed_known_objects.txt'
 
 
-def known_objects():
+def known_objects(path=KNOWN):
     """Each object's fields; the objects are separated by blank lines."""
     blocks = []
-    for block in KNOWN.read_text('ascii').split('\n\n'):
+    for block in path.read_text('ascii').split('\n\n'):
         lines = [line for line in block.splitlines() if line and not line.startswith('#')]
         if lines:
             blocks.append(dict(line.split(' ', 1) for line in lines))

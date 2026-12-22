@@ -206,7 +206,7 @@ impl DataKey {
     }
 
     /// The HMAC-SHA256 key for the one use that `info` names.
-    fn mac_key(&self, info: &[u8]) -> Result<hmac::Key, SealedError> {
+    pub(crate) fn mac_key(&self, info: &[u8]) -> Result<hmac::Key, SealedError> {
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, MAC_SALT).extract(self.bytes.as_slice());
         prk.expand(&[info], hmac::HMAC_SHA256)
             .map(hmac::Key::from)

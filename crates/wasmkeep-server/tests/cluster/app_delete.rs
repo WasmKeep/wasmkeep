@@ -166,11 +166,38 @@ pub(super) async fn recreate_when_quiet(app: &AppRef, late: Duration) -> bool {
     }
 }
 
+/// The app's wrapped data keys (ADR 0051, section 2), as stand-in objects
+/// under their names.
+const STATE_KEYS: [&str; 3] = [
+    "formats/default/shop/state-keys/0000000000000000.0123456789abcdef",
+    "formats/default/shop/state-keys/0000000000000000.id",
+    "formats/default/shop/state-keys/current",
+];
+
+async fn plant_state_keys(store: &Arc<dyn ObjectStore>) {
+    use object_store::ObjectStoreExt as _;
+    for key in STATE_KEYS {
+        let body = key.as_bytes().to_vec();
+        store.put(&key.into(), body.into()).await.unwrap();
+    }
+}
+
+async fn assert_state_keys_kept(store: &Arc<dyn ObjectStore>) {
+    use object_store::ObjectStoreExt as _;
+    for key in STATE_KEYS {
+        let kept = store.get(&key.into()).await.unwrap().bytes().await.unwrap();
+        assert_eq!(&kept[..], key.as_bytes());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn deleting_an_app_stops_its_nodes_removes_its_data_and_refuses_it() {
     use object_store::ObjectStoreExt as _;
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     deploy(&store).await.unwrap();
+    // Nodes that know nothing of data keys serve beside them, and no step
+    // below removes one: a backup of the app could still be restored.
+    plant_state_keys(&store).await;
     let dirs = [
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
@@ -213,6 +240,7 @@ async fn deleting_an_app_stops_its_nodes_removes_its_data_and_refuses_it() {
         let r = send(node.addr, "GET", "/actor/t/x/durable", "").await;
         assert_eq!(r.status, 503, "{}", r.body);
     }
+    assert_state_keys_kept(&store).await;
     // Everything of the app is gone but the tombstone: histories, records,
     // versions, secrets; and the nodes' local files.
     let app = app_ref(&store);
@@ -268,6 +296,7 @@ async fn deleting_an_app_stops_its_nodes_removes_its_data_and_refuses_it() {
         "a deleted actor came back from a disk"
     );
     assert_eq!(read(c.addr, "x").await, "0");
+    assert_state_keys_kept(&store).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
