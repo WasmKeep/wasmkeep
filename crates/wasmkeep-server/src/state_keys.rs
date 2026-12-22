@@ -6,12 +6,15 @@
 //! formats/<tenant>/<app>/state-keys/<n:016x>.id                # who drew key n: "<data key id>\n"
 //! formats/<tenant>/<app>/state-keys/<n:016x>.<secrets key id>  # key n, wrapped under that secrets key
 //! formats/<tenant>/<app>/state-keys/current                    # how the app stands ([`Current`]), or "none\n"
+//! formats/<tenant>/<app>/state-keys-retired/<secrets key id>   # that secrets key was given up; it stays for good
 //! ```
 //!
 //! A data key that is lost loses every object sealed under it, so:
 //!
-//! - nothing here deletes, and nothing but `current` is ever replaced:
-//!   every other object is created, or refused because it exists;
+//! - nothing but `current` is ever replaced: every other object is created,
+//!   or refused because it exists. Nothing is deleted but the copies under a
+//!   secrets key that is given up, each once another copy of the same key was
+//!   read back and opened ([`StateKeys::retire_other_keys`]);
 //! - the reservation (`.id`) is created first. Only the command whose id it
 //!   holds wraps a key of its own under that number; a number whose command
 //!   died is never used again;
@@ -26,7 +29,10 @@
 //!   one before it is: a secrets key that is about to be the only one left
 //!   opens them all.
 //!
-//! No command and no node uses this yet.
+//! Modules: `report` says what is there (`wasmkeep state status`), `history`
+//! what an app's objects are sealed under, `retire` ends a change of secrets
+//! key, `operate` is `wasmkeep state seal` and `rotate-key`, which refuse until
+//! the release that seals state. No node uses this yet.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -35,7 +41,7 @@ use std::time::Duration;
 use futures_util::TryStreamExt as _;
 use object_store::path::Path as StorePath;
 use object_store::{
-    ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
+    ObjectMeta, ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload, UpdateVersion,
 };
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce};
 use ring::hmac;
@@ -47,6 +53,16 @@ use zeroize::Zeroizing;
 use crate::sealed::{DataKey, DataKeyId, KEY_LEN};
 use crate::secret_store::bucket_description;
 use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, push_field, unhex};
+
+mod history;
+mod operate;
+mod report;
+mod retire;
+
+pub use history::{History, Under};
+pub use operate::{Lost, OperateError, Operator, Rewrite, Rotated, Sealed};
+pub use report::{Copy, Number, Report, Standing};
+pub use retire::{Kept, Retired, apps_with_data_keys};
 
 /// The first line of a wrapped key, and the start of its associated data
 /// and of the derivation's info.
@@ -75,6 +91,9 @@ const NONCE_INFO: &[u8] = b"wasmkeep-state nonce 1";
 const NONE: &[u8] = b"none\n";
 /// The reservation's suffix. No secrets key id is spelled so.
 const RESERVATION: &str = "id";
+/// Where the objects go that a bucket is tried with, each under a name of its
+/// own: several commands may run at once.
+const PROBES: &str = "probe/state-keys";
 /// Numbers tried before giving up on a busy app.
 const ATTEMPTS: usize = 16;
 /// Times one write is sent.
@@ -156,6 +175,15 @@ pub enum StateKeyError {
     /// The last number there is, is taken.
     #[error("no number is left for a data key: something is named state-keys/{0}.*")]
     LastNumber(String),
+    /// The secrets key to keep is one that another run gives up, or gave up.
+    #[error("secrets key {0} was given up by another `secrets rotate-key --finish`")]
+    Retired(String),
+    /// The bucket lists what it said it deleted.
+    #[error(
+        "state-keys/{0} is listed again after it was deleted: the bucket's listings are not \
+         consistent, or something writes it again"
+    )]
+    StillThere(String),
     /// No secrets key was given to wrap under.
     #[error("no secrets key to wrap a data key under")]
     NoSecretsKey,
@@ -207,6 +235,10 @@ fn data_key(number: u64, plain: &Plain) -> DataKey {
     let mut bytes = Zeroizing::new([0; KEY_LEN]);
     bytes.copy_from_slice(&plain[..KEY_LEN]);
     DataKey::new(number, id_of(plain), &bytes)
+}
+
+fn probe_key() -> String {
+    format!("{PROBES}/{}", wasmkeep_cluster::control::new_request_id())
 }
 
 /// Whether `keys` has every secrets key that data key `current` is wrapped
@@ -309,20 +341,19 @@ fn wrap_with_nonce(
     .into_bytes())
 }
 
-/// Opens the copy of data key `number` made under `key` for `place`.
-fn unwrap_copy(
-    key: &SecretsKey,
-    place: &Place<'_>,
-    number: u64,
+/// The nonce and the ciphertext of the copy `name`, made under the secrets
+/// key `secrets_key_id`: its form alone, which needs no key.
+fn parse_copy(
+    name: &str,
+    secrets_key_id: &str,
     object: &[u8],
-) -> Result<Plain, StateKeyError> {
-    let name = copy_name(number, key.id());
-    let corrupt = || StateKeyError::Corrupt(name.clone());
+) -> Result<([u8; NONCE_LEN], [u8; PLAIN_LEN + TAG_LEN]), StateKeyError> {
+    let corrupt = || StateKeyError::Corrupt(name.to_owned());
     let text = std::str::from_utf8(object).map_err(|_| corrupt())?;
     let (format, rest) = text.split_once('\n').ok_or_else(corrupt)?;
     if format != FORMAT {
         return Err(match format.strip_prefix(FAMILY) {
-            Some(n) if n.parse::<u32>().is_ok() => StateKeyError::LaterForm(name),
+            Some(n) if n.parse::<u32>().is_ok() => StateKeyError::LaterForm(name.to_owned()),
             _ => corrupt(),
         });
     }
@@ -339,14 +370,26 @@ fn unwrap_copy(
         .and_then(|s| s.try_into().ok())
         .ok_or_else(corrupt)?;
     // The object under this key's name was made under another.
-    if id != key.id() {
+    if id != secrets_key_id {
         return Err(corrupt());
     }
+    Ok((nonce, sealed))
+}
+
+/// Opens the copy of data key `number` made under `key` for `place`.
+fn unwrap_copy(
+    key: &SecretsKey,
+    place: &Place<'_>,
+    number: u64,
+    object: &[u8],
+) -> Result<Plain, StateKeyError> {
+    let name = copy_name(number, key.id());
+    let (nonce, sealed) = parse_copy(&name, key.id(), object)?;
     let mut data = Zeroizing::new(sealed);
     let opened = wrapping_key(key, place)?
         .open_in_place(
             Nonce::assume_unique_for_key(nonce),
-            Aad::from(associated_data(place, number, id)),
+            Aad::from(associated_data(place, number, key.id())),
             data.as_mut_slice(),
         )
         .map_err(|_| StateKeyError::Tampered(name))?;
@@ -525,6 +568,9 @@ pub struct StateKeys {
     prefix: String,
     tenant: String,
     app: String,
+    /// How old a reservation without a copy, or a probe, is before its command
+    /// is taken for dead: [`retire::DEAD_AFTER`], and a field for the tests.
+    dead_after: Duration,
 }
 
 impl StateKeys {
@@ -537,6 +583,7 @@ impl StateKeys {
             prefix: prefix.trim_matches('/').to_owned(),
             tenant: tenant.to_owned(),
             app: app.to_owned(),
+            dead_after: retire::DEAD_AFTER,
         }
     }
 
@@ -876,11 +923,12 @@ impl StateKeys {
         with: &SecretsKey,
     ) -> Result<WrappedAgain, StateKeyError> {
         self.check_bucket().await?;
-        // Without `current` too: the keys are what must not be lost.
+        // Without a `current` that can be read too: the keys are what must not
+        // be lost.
         let current = match self.current().await {
             Ok(current) => current.map(|current| current.number),
-            Err(StateKeyError::CurrentGone) => None,
-            Err(e) => return Err(e),
+            Err(e @ StateKeyError::Bucket(_)) => return Err(e),
+            Err(_) => None,
         };
         let mut numbers: BTreeSet<u64> = self.list().await?.into_keys().chain(current).collect();
         let mut seen = BTreeSet::new();
@@ -1049,26 +1097,80 @@ impl StateKeys {
         }
     }
 
-    /// Proves, on an object under `probe/`, that the bucket refuses what
-    /// every rule above counts on being refused, as a node does at its
-    /// start: these commands may run where no node ever did.
+    /// Proves, on objects under `probe/state-keys/`, that the bucket refuses
+    /// what every rule above counts on being refused, as a node does at its
+    /// start, and that it shows an object as soon as it is written: these
+    /// commands may run where no node ever did.
     async fn check_bucket(&self) -> Result<(), StateKeyError> {
         let bucket = ObjectStoreBucket::new(Arc::clone(&self.store), self.prefix.clone());
-        let key = format!(
-            "probe/state-keys-{}",
-            wasmkeep_cluster::control::new_request_id()
-        );
+        let key = probe_key();
         let checked = check_conditional_writes(&bucket, &key).await;
-        let slash = if self.prefix.is_empty() { "" } else { "/" };
-        let probe = StorePath::from(format!("{}{slash}{key}", self.prefix));
-        let _ = self.store.delete(&probe).await;
+        let _ = self.store.delete(&self.under_prefix(&key)).await;
         checked.map_err(|e| match e {
             CheckError::Unsafe(why) => StateKeyError::Unsafe(why),
             // Its text may be the provider's own.
             CheckError::Unavailable(_) => {
                 StateKeyError::Bucket("the check of its conditional writes did not pass".into())
             }
-        })
+        })?;
+        self.probe().await.map(drop)
+    }
+
+    fn under_prefix(&self, key: &str) -> StorePath {
+        let slash = if self.prefix.is_empty() { "" } else { "/" };
+        StorePath::from(format!("{}{slash}{key}", self.prefix))
+    }
+
+    /// An object written just now: its time is what the bucket's clock says.
+    /// And the proof that a HEAD sees that object though one right before it did not. A
+    /// store that remembers that an object was absent would hide the mark of an
+    /// opposite [`Self::retire_other_keys`], and both copies would go.
+    async fn probe(&self) -> Result<ObjectMeta, StateKeyError> {
+        let at = self.under_prefix(&probe_key());
+        let seen = self.probe_at(&at).await;
+        let _ = self.store.delete(&at).await;
+        let now = seen?;
+        // What an earlier command could not delete. Best effort.
+        let folder = self.under_prefix(PROBES);
+        let left: Vec<_> = self
+            .store
+            .list(Some(&folder))
+            .try_collect()
+            .await
+            .unwrap_or_default();
+        for one in left {
+            let age = (now.last_modified - one.last_modified)
+                .to_std()
+                .unwrap_or_default();
+            if age >= self.dead_after {
+                let _ = self.store.delete(&one.location).await;
+            }
+        }
+        Ok(now)
+    }
+
+    async fn probe_at(&self, at: &StorePath) -> Result<ObjectMeta, StateKeyError> {
+        match self.store.head(at).await {
+            Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(bucket(e)),
+        }
+        let options = PutOptions {
+            mode: PutMode::Create,
+            ..PutOptions::default()
+        };
+        let body = PutPayload::from_static(b"probe\n");
+        let put = self.store.put_opts(at, body, options).await;
+        match (self.store.head(at).await, put) {
+            // Landed, whatever its answer was.
+            (Ok(meta), _) => Ok(meta),
+            (_, Err(e)) => Err(bucket(e)),
+            (Err(object_store::Error::NotFound { .. }), Ok(_)) => Err(StateKeyError::Unsafe(
+                "a HEAD does not see an object that was just written, after one that found it \
+                 absent (a cache in front of the bucket keeps that answer?)"
+                    .into(),
+            )),
+            (Err(e), Ok(_)) => Err(bucket(e)),
+        }
     }
 
     /// Tells the app's nodes to read `current` again.

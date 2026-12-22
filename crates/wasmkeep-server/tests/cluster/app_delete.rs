@@ -168,10 +168,11 @@ pub(super) async fn recreate_when_quiet(app: &AppRef, late: Duration) -> bool {
 
 /// The app's wrapped data keys (ADR 0051, section 2), as stand-in objects
 /// under their names.
-const STATE_KEYS: [&str; 3] = [
+const STATE_KEYS: [&str; 4] = [
     "formats/default/shop/state-keys/0000000000000000.0123456789abcdef",
     "formats/default/shop/state-keys/0000000000000000.id",
     "formats/default/shop/state-keys/current",
+    "formats/default/shop/state-keys-retired/0123456789abcdef",
 ];
 
 async fn plant_state_keys(store: &Arc<dyn ObjectStore>) {

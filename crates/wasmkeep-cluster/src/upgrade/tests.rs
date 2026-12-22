@@ -160,6 +160,18 @@ fn a_build_without_the_connector_names_a_later_release() {
     assert!(CONNECTIONS_RELEASE >= CONNECT_SINCE);
 }
 
+/// ADR 0051, section 9: a build that does not seal state names a release that
+/// is still to come, the one both forms are gated on.
+#[test]
+fn a_build_that_does_not_seal_state_names_a_later_release() {
+    if !STATE_SEALING_BUILT {
+        assert!(STATE_SEALING_RELEASE > this_minor().unwrap());
+    }
+    for form in ["wasmkeep-sealed 1", "wasmkeep-state-key 1"] {
+        assert_eq!(format(form).unwrap().since, STATE_SEALING_RELEASE);
+    }
+}
+
 /// ADR 0032, section 15: a version with a connection, a set's first
 /// `_connection` entry and an import of the package are refused beside a
 /// live node without `connect` (named, a node of 0.12 and one of 0.13

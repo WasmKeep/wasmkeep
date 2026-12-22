@@ -115,6 +115,7 @@ Two levels, as an envelope:
 formats/<tenant>/<app>/state-keys/<n:016x>.id                 # the reservation: "<data key id>\n"
 formats/<tenant>/<app>/state-keys/<n:016x>.<secrets key id>   # wrapped, immutable, conditional create
 formats/<tenant>/<app>/state-keys/current                      # how the app stands, or "none\n"
+formats/<tenant>/<app>/state-keys-retired/<secrets key id>     # that secrets key was given up (section 7)
 ```
 
   They are beside the app's other one-way records and not under
@@ -273,6 +274,9 @@ not moved, to a number whose copies were proven.
 | The secrets key is rotated, and a data key is not wrapped again | The command names every number it could not wrap, and `--finish` refuses while there is one (section 7) |
 | A data key is drawn under the old secrets key while that one is being rotated | A number that is reserved and not wrapped counts as not wrapped: `--finish` refuses. A data key is only drawn while every live node holds the secrets key it is wrapped under (section 7), and `--finish` lists the numbers again right before it deletes a copy |
 | A data key is drawn by a command that holds fewer secrets keys than the number before it is wrapped under, and the key it used is then retired | Refused, before a number is taken and again before `current` moves. `rotate-key` lists again after it wrapped, so neither can miss the other; tests |
+| Two `--finish` run at once in opposite directions, each deleting the copy that the other keeps | Each writes, for good and before its first delete, that the key it gives up is retired, and then reads whether the one it keeps is. At least one sees the other's mark and stops (section 7). Tests run the two past each other at every request |
+| A read does not see what was just written: a cache in front of the bucket keeps the answer that an object was absent, so neither of the two sees the other's mark | Refused: before it draws, wraps or deletes, a command asks for an object, finds it absent, writes it and asks again. The deploy docs require it. **A cache that fails only at times is not covered** |
+| The bucket's listings are behind its writes | **Not covered.** `--finish` and `rotate-key` list the numbers to find one drawn meanwhile. The deploy docs require listings that are consistent after a write, for this as for restores; `cluster diagnose` checks it |
 | A backup lists the keys before the history, and an object is sealed under a number drawn in between | It lists them after, and `backup` and `backup verify` fail a run that holds an object whose number has no copy in it (section 7) |
 | The secrets key file is lost or destroyed | **Not covered: the state is lost.** `state seal` requires `--key-is-backed-up` (section 7). `app delete` told the operator to destroy the app's secrets key; that line is corrected in 0.17.6, since a backup may still need the key |
 | The bucket is lost, and its backup has no keys | A run of a sealed app carries every wrapped key (section 7, run format 3) |
@@ -517,16 +521,51 @@ passed over: the operator would finish the rotation, destroy the old key
 file, and lose the app's state. So it also visits every app that has
 anything under `formats/<tenant>/<app>/state-keys/`. `--finish` refuses, naming
 them, while any data key of any app has no copy under the secrets key that
-is kept, a number reserved and never wrapped included. One below `current`
-can no longer come into use: it stops counting once no object names it
-(the check of `state rotate-key --finish`, below). `--finish` checks
+is kept, a number reserved and never wrapped included. It judges each app by
+itself: one that is refused keeps every copy it has, the others end, and the
+command fails, saying to keep the old key. `--finish` checks
 first, as the other writers do, that this CLI may write to the app.
 
-Two states that it refuses need something from the operator, and it says so:
+A number reserved and never wrapped stops counting in two cases, both only
+once no object of the history names it (the check of `state rotate-key
+--finish`, below), and only while `current` is authentic or `none`: it is below
+`current`, so it can no longer come into use; or its reservation is 15 minutes
+old by the bucket's clock, so its command is dead. A command that was paused
+for longer still finds, before it moves `current`, that it lacks a secrets key
+(section 2), unless it draws the app's first key: `state seal` run with a key
+file that is being given up is not covered, and nothing is sealed by then.
 
-- **A number above `current`, reserved and never wrapped**, whose command
-  died: one `state rotate-key` draws the number after it and moves `current`
-  past it.
+**Two runs in opposite directions**, one keeping the key that the other gives
+up, would each delete the copy that the other relies on, and the bucket has no
+delete on a condition. So:
+
+1. before its first delete, a run creates
+   `formats/<tenant>/<app>/state-keys-retired/<id>` (If-None-Match; one that
+   exists is fine) for each secrets key id whose copies it will delete;
+2. it then reads whether there is one for the id it keeps, and refuses if so;
+3. the marks stay for good.
+
+This rests on a `HEAD` being consistent after a write, not on listings: one that
+said "absent" a moment before must see the mark once it is written. A run tries
+that on an object of its own before its first mark, and refuses the bucket if it
+does not hold.
+
+A run that passes step 2 read before the other's mark was written, so the other
+one's step 2 comes after this one's mark, and is refused. A mark removed at the
+end would let a run through that had been paused at its step 2. A run that dies
+goes on when it is run again, and the opposite one is refused. The folder is
+beside `state-keys/`, where it would count as a data key.
+
+Three states that `--finish` refuses need something from the operator, and it
+says so:
+
+- **The secrets key to keep is marked as retired.** Either both runs refused, or
+  the rotation is being undone after it had begun to delete, or `--new-key`
+  names the wrong file. The operator who wants that key all the same deletes the
+  one mark by hand, once no other `--finish` runs, none paused or stuck either,
+  and `state status` with that key shows that every data key opens under it. `rotate-key` still wraps under
+  a retired key, and warns.
+- **A number that was just reserved.** It passes, as above.
 - **A damaged copy under the secrets key that is kept.** No command writes
   over a copy, or deletes one that another may need. The operator deletes that
   one object by hand, by the name the command gives, while another copy of
@@ -812,8 +851,11 @@ it seals a run again.
       Without it, the command lists the numbers there are, the ones that
       objects of the history are sealed under, and says what a value too low
       accepts;
-    - it writes `sealed`, never `sealed-only`, and says that `state seal
-      --finish` moves it on;
+    - it writes `sealed`, and `sealed-only` only when the operator says that
+      the lost line did (`--sealed-only`), which is refused while the history
+      holds a plain object;
+    - an oldest number above one that objects of the history are sealed under
+      gives those up for good, so it takes `--give-up-older-objects`;
   - a node that is stopped cannot be asked. If the mark in its data directory
     is further on than what was written, it refuses the app when it starts
     (rule 2 below), naming both lines and the mark's file. The operator who
@@ -880,7 +922,7 @@ Three rows in the gate table (ADR 0043, section 2):
 | Form | Rule |
 |---|---|
 | History content `WKSEAL\x00\x01` | Gate on the floor at the release that builds it and the word `sealed-state`; written only for an app whose `current` says `sealed` or `sealed-only` |
-| `wasmkeep-state-key 1`, and beside it the reservation `state-keys/<n>.id` and `state-keys/current`, exact bodies | Gate, same floor and word. `current` holds every setting of an app's sealing: a new use or a new field in it is a new form, with a gate of its own, and a reader refuses the app on one it does not know: it reads as corrupt, on purpose, since passing over it could take a stricter setting for none |
+| `wasmkeep-state-key 1`, and beside it the reservation `state-keys/<n>.id` and `state-keys/current`, exact bodies, and the marks `state-keys-retired/<id>`, whose presence is all that counts | Gate, same floor and word. `current` holds every setting of an app's sealing: a new use or a new field in it is a new form, with a gate of its own, and a reader refuses the app on one it does not know: it reads as corrupt, on purpose, since passing over it could take a stricter setting for none |
 | Backup run format 3 (carries the state keys and `current`) | Not a cluster format (CLI only): a newer CLI reads 1 to 3, an older one refuses 3 |
 
 - **Why a gate.** A node of the previous minor version reading a sealed
@@ -1112,7 +1154,7 @@ Tests the build must add:
   what the node reports, `sealed-only` included, also over an authentic line
   that is behind it. With no live node: refused without `--oldest`, and with
   a higher number that does not open or that the history names; never
-  `sealed-only`. Refused beside a `current` that checks out and is behind
+  `sealed-only` unless asked for. Refused beside a `current` that checks out and is behind
   nobody.
 - Every other writer of `current` refuses a line behind what a live node
   reports.

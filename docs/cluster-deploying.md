@@ -346,6 +346,42 @@ wasmkeep secrets list --bucket s3://acme-wasmkeep/prod --app acme/shop --key sec
   the others; the run fails at the end. On a bucket with object
   versioning, the deleted objects stay as noncurrent versions until a
   lifecycle rule removes them.
+- **Finish with the version that rotated, never with an older one.** The
+  secrets key also wraps an app's data keys, once a release encrypts state
+  in the bucket ([ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md)).
+  `rotate-key` wraps them again under the new key, with `--all` in every app
+  that has some: one without secrets and one that was deleted too. `--finish`
+  deletes nothing of an app while one of its data keys does not open with
+  `--new-key`, and names it. **WasmKeep 0.17.5 and earlier know nothing of
+  data keys:** their `rotate-key` wraps none, and their `--finish` says "only
+  key X opens what is left" while the old key may be all that opens an app's
+  state. Do not destroy the old key on the word of such a version: run both
+  steps again with the newer one.
+- **When `--finish` keeps refusing** over a data key:
+  - it is wrapped under the old key only: run `rotate-key` without
+    `--finish` again. A command that still held the old key alone may have
+    drawn it. If one does so while `--finish` runs, `--finish --key old.key`
+    wraps it too;
+  - it was reserved and never wrapped: its command died. After 15 minutes it
+    no longer counts, if nothing is encrypted under it: run `--finish` again;
+  - another `--finish` keeps the other key, or did: `--new-key` probably names
+    the wrong file. Two of them in opposite directions refuse each other rather
+    than delete both copies. To keep that key after all, first make sure that no
+    other `--finish` runs, none paused or stuck either (end such a process
+    first), and that `wasmkeep state status --secrets-key` with
+    that file alone shows every data key opening; then delete the one object the
+    message names, and run it again;
+  - its copy under the new key is damaged: no command writes over it. The
+    message names that one object. If the copy under the old key opens
+    (`wasmkeep state status --secrets-key old.key`), delete the damaged one by
+    hand and run `rotate-key` again.
+- **Between the two steps, `wasmkeep state rotate-key` takes both key files**
+  (`--secrets-key` twice), and is refused with one: a data key drawn under one
+  of them alone would be lost with it.
+- **Back up the new key file at once.** From then on it alone opens the state of
+  every encrypted app; `--finish` names the file and its key id.
+- **Keep the old key file as long as you keep a backup made before the
+  change:** the secrets and data keys in that backup open with no other.
 - **Rotating the key does not change the values.** The new key seals the
   same values. A value the old key could open (a leaked key, an old
   backup of the bucket, a noncurrent version) is exposed for good: after a

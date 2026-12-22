@@ -141,6 +141,12 @@ impl SecretsKey {
         &self.id
     }
 
+    /// Whether `other` is the same key, all of it and not its id alone.
+    #[must_use]
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+
     /// Reads a key file. One others can open is refused, and one its group
     /// can, but to read root's ([`key_is_private`]).
     pub fn load(path: &Path) -> Result<Self, SecretsError> {

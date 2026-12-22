@@ -5,12 +5,16 @@
 
 use super::*;
 
-const KEYS: [(&str, &[u8]); 3] = [
+const KEYS: [(&str, &[u8]); 4] = [
     (
         "formats/acme/shop/state-keys/0000000000000000.0123456789abcdef",
         b"wrapped",
     ),
     ("formats/acme/shop/state-keys/0000000000000000.id", b"id"),
+    (
+        "formats/acme/shop/state-keys-retired/0123456789abcdef",
+        b"retired\n",
+    ),
     (
         "formats/acme/shop/state-keys/current",
         b"0000000000000000 0000000000000000 sealed 00\n",

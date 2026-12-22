@@ -228,6 +228,7 @@ async fn data_keys_change_nothing_in_a_report() {
         "state-keys/current",
         "state-keys/0000000000000000.id",
         "state-keys/0000000000000000.0123456789abcdef",
+        "state-keys-retired/0123456789abcdef",
     ] {
         let key = format!("p/q/formats/acme/shop/{name}");
         put(&store, &key, b"x".to_vec()).await;

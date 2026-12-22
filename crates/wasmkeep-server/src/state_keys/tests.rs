@@ -8,6 +8,8 @@ use object_store::{CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, P
 
 use super::*;
 
+mod commands;
+
 type Stream<T> = futures_util::stream::BoxStream<'static, object_store::Result<T>>;
 
 const FOLDER: &str = "prod/formats/acme/shop/state-keys";

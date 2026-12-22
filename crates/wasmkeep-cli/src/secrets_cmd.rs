@@ -2,12 +2,13 @@
 //! an app's secrets, sealed in the bucket. Values come from stdin or a
 //! file, never from the command line, and are never printed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Args, Subcommand};
 use wasmkeep_server::secret_store::{self, SecretStore};
 use wasmkeep_server::secrets::{SecretSet, SecretsKey};
+use wasmkeep_server::state_keys::{self, Kept, StateKeyError, StateKeys};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum SecretsCommand {
@@ -28,9 +29,10 @@ pub(crate) enum SecretsCommand {
     /// List classes (and the front's scope, `_front`) and names (never
     /// values) and the current seq.
     List(AppArgs),
-    /// Re-seal an app's secrets under a new key (`--all`: every app under
-    /// the prefix). Nodes need the new key first (`--secrets-key` twice).
-    /// `--finish` then deletes the objects the old key sealed.
+    /// Re-seal an app's secrets under a new key, and wrap its data keys (ADR
+    /// 0051) under it too (`--all`: every app under the prefix). Nodes need
+    /// the new key first (`--secrets-key` twice). `--finish`, run with this
+    /// same version of wasmkeep, then deletes what the old key sealed.
     RotateKey(RotateArgs),
     /// Write a whole set from a file without opening the current one:
     /// recovery after losing the key. Nodes need the new key to open it.
@@ -127,11 +129,15 @@ pub(crate) struct RotateArgs {
     /// The app, as TENANT/APP (or `--all`).
     #[arg(long, value_parser = crate::parse_app, required_unless_present = "all", conflicts_with = "all")]
     app: Option<(String, String)>,
-    /// Every app under the prefix that has secrets.
+    /// Every app under the prefix that has secrets or data keys, deleted apps
+    /// that still have data keys included.
     #[arg(long)]
     all: bool,
-    /// The key the secrets are sealed with now.
-    #[arg(long, required_unless_present = "finish", conflicts_with = "finish")]
+    /// The key the secrets are sealed with now. Optional with `--finish`: the
+    /// old key, to wrap a data key under the new one too if a command drew it
+    /// under the old one alone while this runs. Without it, that is an error
+    /// that names the data key.
+    #[arg(long, required_unless_present = "finish")]
     key: Option<PathBuf>,
     /// The key to seal them with (with `--finish`: the key to keep).
     #[arg(long)]
@@ -144,8 +150,10 @@ pub(crate) struct RotateArgs {
     nodes_have_new_key: bool,
     /// The last step, once the old key is removed from every node: delete
     /// every sealed object another key sealed, so the old key opens nothing
-    /// left in the bucket. Refused for an app whose current set does not
-    /// open with `--new-key`.
+    /// left in the bucket. Refused for an app whose current set, or one of
+    /// whose data keys, does not open with `--new-key`. Run it with the version
+    /// of wasmkeep that ran the step before: an older one does not look at data
+    /// keys, and can say that the old key is not needed when it is.
     #[arg(long)]
     finish: bool,
 }
@@ -414,24 +422,231 @@ async fn tidy(store: &SecretStore) {
     }
 }
 
-/// `rotate-key --finish`: retires every key but `key` in `app`, or in
-/// every app with secrets. An app refused or with objects left does not
-/// stop the others; the run fails at the end.
+/// An app that a change of secrets key visits, and what it has under one.
+#[derive(Debug, PartialEq, Eq)]
+struct Visited {
+    tenant: String,
+    app: String,
+    secrets: bool,
+    /// Data keys (ADR 0051), wrapped under the secrets key.
+    data_keys: bool,
+}
+
+/// `app` alone, or every app under the prefix that has secrets or data keys. A
+/// sealed app may have no secrets, and one that was deleted may still have data
+/// keys: passed over, it would lose its state, or its backups, with the old key.
+async fn visited(
+    store: &Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    app: Option<&(String, String)>,
+) -> anyhow::Result<Vec<Visited>> {
+    if let Some((tenant, app)) = app {
+        let secrets = SecretStore::new(Arc::clone(store), prefix, tenant, app);
+        let keys = StateKeys::new(Arc::clone(store), prefix, tenant, app);
+        return Ok(vec![Visited {
+            tenant: tenant.clone(),
+            app: app.clone(),
+            // One that cannot be read is there: reported by what reads it next.
+            secrets: !matches!(secrets.current().await, Ok(None)),
+            data_keys: keys.any().await?,
+        }]);
+    }
+    let mut found = std::collections::BTreeMap::<_, (bool, bool)>::new();
+    for app in secret_store::apps_with_secrets(store, prefix).await? {
+        found.entry(app).or_default().0 = true;
+    }
+    for app in state_keys::apps_with_data_keys(store, prefix).await? {
+        found.entry(app).or_default().1 = true;
+    }
+    let visited = |((tenant, app), (secrets, data_keys))| Visited {
+        tenant,
+        app,
+        secrets,
+        data_keys,
+    };
+    Ok(found.into_iter().map(visited).collect())
+}
+
+/// Wraps every data key of the app under `new` too, each opened with `keys`.
+/// What is not wrapped is named, and is an error.
+async fn wrap_data_keys(
+    store: &Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    (tenant, app): (&str, &str),
+    keys: &[SecretsKey],
+    new: &SecretsKey,
+) -> anyhow::Result<()> {
+    let done = StateKeys::new(Arc::clone(store), prefix, tenant, app)
+        .wrap_again(keys, new)
+        .await?;
+    let mut failed = 0;
+    for (number, why) in &done.lacking {
+        if matches!(why, StateKeyError::Unwrapped(_)) {
+            eprintln!(
+                "warning: {tenant}/{app}: {why}{}. --finish says whether it still matters",
+                what_to_do((tenant, app), why, new)
+            );
+            continue;
+        }
+        failed += 1;
+        eprintln!(
+            "error: {tenant}/{app}: data key {number} is NOT wrapped under key {}: {why}{}",
+            new.id(),
+            what_to_do((tenant, app), why, new)
+        );
+    }
+    if StateKeys::new(Arc::clone(store), prefix, tenant, app)
+        .is_retired(new)
+        .await?
+    {
+        let why = StateKeyError::Retired(new.id().to_owned());
+        eprintln!(
+            "warning: {tenant}/{app}: --finish will refuse: {why}{}",
+            what_to_do((tenant, app), &why, new)
+        );
+    }
+    println!(
+        "{tenant}/{app}: {} data key(s) wrapped under key {} ({} already were).",
+        done.wrapped.len() + done.already.len(),
+        new.id(),
+        done.already.len()
+    );
+    anyhow::ensure!(
+        failed == 0,
+        "{failed} data key(s) are not wrapped under key {}: keep the old key, which may be all \
+         that opens the app's state",
+        new.id()
+    );
+    Ok(())
+}
+
+/// What to do about a data key that is not under `key`, where it is not plain:
+/// no command writes over a damaged copy, nor takes a reserved number again.
+fn what_to_do((tenant, app): (&str, &str), why: &StateKeyError, key: &SecretsKey) -> String {
+    match why {
+        StateKeyError::Corrupt(name) | StateKeyError::Tampered(name)
+            if name.ends_with(key.id()) =>
+        {
+            format!(
+                ". No command writes over a damaged copy. If `wasmkeep state status` with the old \
+                 key shows that its copy opens, delete this one object by hand, \
+                 formats/{tenant}/{app}/state-keys/{name} (under the bucket's prefix), and run \
+                 rotate-key again; else bring it back from a version the bucket kept"
+            )
+        }
+        StateKeyError::Unwrapped(_) => ". A `wasmkeep state` command may be about to wrap it: let \
+             it end. If none runs, it died: 15 minutes after it began the number no longer counts, \
+             if state-keys/current is right and no object of the history is sealed under it \
+             (`wasmkeep state status --history` tells)"
+            .into(),
+        StateKeyError::Retired(id) => format!(
+            ". KEEP BOTH KEY FILES: another run keeps the other key, or did. Usually {id} is then \
+             the key to give up, and --new-key names the wrong file. To keep {id} after all: once \
+             no other --finish runs, none paused or stuck either (end such a process first), and `wasmkeep state status` with that key alone shows that \
+             every data key opens under it, delete this one object by hand, \
+             formats/{tenant}/{app}/state-keys-retired/{id} (under the bucket's prefix), and run \
+             this again"
+        ),
+        _ => String::new(),
+    }
+}
+
+/// The keys of a `--finish`.
+#[derive(Clone, Copy)]
+struct Finish<'a> {
+    keep: &'a SecretsKey,
+    /// Its file, to name.
+    file: &'a Path,
+    /// The one that goes, if it was given.
+    old: &'a [SecretsKey],
+}
+
+/// `rotate-key --finish`: retires every key but `keys.keep` in `app`, or in
+/// every app with secrets or data keys. An app refused or with objects left
+/// does not stop the others; the run fails at the end.
 async fn finish(
     store: &Arc<dyn object_store::ObjectStore>,
     prefix: &str,
     app: Option<(String, String)>,
-    key: &SecretsKey,
+    keys: Finish<'_>,
     now_ms: u64,
 ) -> anyhow::Result<()> {
-    let apps = match app {
-        Some(one) => vec![one],
-        None => secret_store::apps_with_secrets(store, prefix).await?,
-    };
+    let apps = visited(store, prefix, app.as_ref()).await?;
     let mut unfinished = 0;
-    for (tenant, app) in &apps {
-        let one = SecretStore::new(Arc::clone(store), prefix, tenant, app);
-        let retired = match one
+    for one in &apps {
+        match finish_one(store, prefix, one, keys, now_ms).await {
+            Ok(true) => {}
+            Ok(false) => unfinished += 1,
+            Err(e) => {
+                eprintln!("error: {}/{}: {e:#}", one.tenant, one.app);
+                unfinished += 1;
+            }
+        }
+    }
+    anyhow::ensure!(
+        unfinished == 0,
+        "{unfinished} of {} app(s) did not finish; see above. Keep every key file, the old one too",
+        apps.len()
+    );
+    match app {
+        Some((tenant, app)) => println!(
+            "Only {tenant}/{app} was looked at. Before you destroy the old key, run --finish \
+             --all: another app may still need it."
+        ),
+        None => println!(
+            "{} app(s) were looked at, all that have secrets or data keys under this prefix.",
+            apps.len()
+        ),
+    }
+    if apps.iter().any(|one| one.data_keys) {
+        println!(
+            "BACK UP {} NOW, away from the nodes and from the bucket: secrets key {} alone opens \
+             the state of every encrypted app that was looked at. Without it that state is lost.",
+            keys.file.display(),
+            keys.keep.id()
+        );
+    }
+    println!(
+        "Backups made before this change still open with the old key only: keep it as long as you \
+         keep them."
+    );
+    Ok(())
+}
+
+/// Whether nothing is left in the app that another key than `key` opens. What
+/// it had to leave is printed.
+async fn finish_one(
+    store: &Arc<dyn object_store::ObjectStore>,
+    prefix: &str,
+    one: &Visited,
+    Finish {
+        keep: key,
+        file,
+        old,
+    }: Finish<'_>,
+    now_ms: u64,
+) -> anyhow::Result<bool> {
+    let (tenant, app) = (&one.tenant, &one.app);
+    // As every other writer: a `wasmkeep` older than the app may not know all
+    // that is under the old key.
+    let readers =
+        wasmkeep_server::apps::Readers::read(Arc::clone(store), prefix, tenant, app).await?;
+    wasmkeep_cluster::upgrade::this_minor()
+        .and_then(|this| readers.writer(this))
+        .map_err(|why| anyhow::anyhow!("{why}; nothing deleted"))?;
+    let keys = StateKeys::new(Arc::clone(store), prefix, tenant, app);
+    if one.data_keys {
+        // Before anything of the app is deleted, its secrets included.
+        let kept = keys.kept_under(key, old).await;
+        all_kept(
+            (tenant, app),
+            &kept.map_err(|e| told((tenant, app), &e, key))?,
+            key,
+        )?;
+    }
+    let mut finished = true;
+    if one.secrets || !one.data_keys {
+        let retired = SecretStore::new(Arc::clone(store), prefix, tenant, app)
             .retire_other_keys(
                 key,
                 now_ms,
@@ -439,28 +654,22 @@ async fn finish(
                 secret_store::STALE_AFTER,
             )
             .await
-        {
-            Ok(retired) => retired,
-            Err(e @ secret_store::SecretStoreError::Sealed(..)) => {
-                eprintln!(
-                    "error: {tenant}/{app}: {e}. --finish deletes nothing unless the current \
-                     set opens with --new-key: run rotate-key without --finish first."
-                );
-                unfinished += 1;
-                continue;
-            }
-            Err(e) => {
-                eprintln!("error: {tenant}/{app}: {e}");
-                unfinished += 1;
-                continue;
-            }
-        };
+            .map_err(|e| match e {
+                secret_store::SecretStoreError::Sealed(..) => anyhow::anyhow!(
+                    "{e}. --finish deletes nothing unless the current set opens with --new-key: \
+                     run rotate-key without --finish first."
+                ),
+                e => e.into(),
+            })?;
         println!(
             "{tenant}/{app}: deleted {} object(s) sealed with another key.",
             retired.deleted
         );
         if retired.left == 0 {
-            println!("{tenant}/{app}: only key {} opens what is left.", key.id());
+            println!(
+                "{tenant}/{app}: only key {} opens the secrets that are left.",
+                key.id()
+            );
         } else {
             eprintln!(
                 "warning: {tenant}/{app}: left {} object(s): sealed with another key and \
@@ -472,25 +681,79 @@ async fn finish(
                 secret_store::STALE_AFTER.as_secs(),
                 secret_store::RETENTION.as_secs() / 60,
             );
-            unfinished += 1;
+            finished = false;
         }
     }
-    anyhow::ensure!(
-        unfinished == 0,
-        "{unfinished} of {} app(s) did not finish; see above",
-        apps.len()
-    );
-    Ok(())
+    if one.data_keys {
+        let retired = keys.retire_other_keys(key, old).await;
+        let retired = retired.map_err(|e| told((tenant, app), &e, key))?;
+        for number in &retired.wrapped {
+            println!(
+                "{tenant}/{app}: data key {number} was drawn under another key meanwhile: wrapped \
+                 under key {} too.",
+                key.id()
+            );
+        }
+        println!(
+            "{tenant}/{app}: deleted {} wrapped data key(s) under another key.",
+            retired.deleted
+        );
+        all_kept((tenant, app), &retired.kept, key)?;
+        println!(
+            "{tenant}/{app}: each of its {} data key(s) opens with key {}, and with no other. Keep \
+             {}.",
+            retired.kept.open.len(),
+            key.id(),
+            file.display()
+        );
+    } else if keys.any().await? {
+        anyhow::bail!(
+            "a data key was drawn while this ran: KEEP THE OLD KEY, which may be all that opens \
+             it. Run rotate-key without --finish again"
+        );
+    }
+    Ok(finished)
+}
+
+/// `e`, with what an operator can do about it.
+fn told(at: (&str, &str), e: &StateKeyError, key: &SecretsKey) -> anyhow::Error {
+    anyhow::anyhow!("{e}{}", what_to_do(at, e, key))
+}
+
+/// Refuses while a data key does not open with `key`, naming each.
+fn all_kept(at: (&str, &str), kept: &Kept, key: &SecretsKey) -> anyhow::Result<()> {
+    if kept.is_whole() {
+        return Ok(());
+    }
+    let lacking: Vec<_> = kept
+        .lacking
+        .iter()
+        .map(|(number, why)| {
+            let why = match why {
+                // It opens: it was not there at the first look.
+                StateKeyError::Moved(_) => format!("data key {number} was drawn while this ran"),
+                why => format!("{why}{}", what_to_do(at, why, key)),
+            };
+            format!("[data key {number}] {why}")
+        })
+        .collect();
+    anyhow::bail!(
+        "KEEP THE OLD KEY: it may be all that opens this app's state. {} data key(s) are not known \
+         to open with key {}: {}. Run rotate-key without --finish first",
+        lacking.len(),
+        key.id(),
+        lacking.join("; ")
+    )
 }
 
 fn rotate_apps(
-    apps: &[(String, String)],
-    mut rotate: impl FnMut(&str, &str) -> anyhow::Result<()>,
+    apps: &[Visited],
+    mut rotate: impl FnMut(&Visited) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut failed = 0;
-    for (tenant, app) in apps {
-        if let Err(e) = rotate(tenant, app) {
-            eprintln!("error: {tenant}/{app}: {e:#}");
+    for one in apps {
+        if let Err(e) = rotate(one) {
+            eprintln!("error: {}/{}: {e:#}", one.tenant, one.app);
             failed += 1;
         }
     }
@@ -500,6 +763,25 @@ fn rotate_apps(
         apps.len()
     );
     Ok(())
+}
+
+/// How a change of key ends, once every app is under the new one. `data_keys`:
+/// one of them has some. A `wasmkeep` from before data keys knows nothing of
+/// them: its `--finish` says that only the new key opens what is left, and an
+/// operator who believes it destroys the one that opens an app's state.
+fn finish_with_this(data_keys: bool) -> String {
+    let mut out = "Objects sealed with the old key are still in the bucket. Once the old key is \
+                   removed from every node, run rotate-key --finish to delete them, with this \
+                   same version of wasmkeep"
+        .to_owned();
+    out.push_str(if data_keys {
+        ". NOT WITH AN OLDER ONE: it does not look at data keys, and says that only the new key \
+         opens what is left even where the old key is all that opens an app's state. Do not \
+         destroy the old key on its word."
+    } else {
+        ", not an older one."
+    });
+    out
 }
 
 pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
@@ -626,8 +908,15 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
         }
         SecretsCommand::RotateKey(args) if args.finish => {
             let new = SecretsKey::load(&args.new_key)?;
+            let old = load_keys(args.key.as_slice())?;
             let (store, prefix) = crate::open_bucket(&args.bucket)?;
-            runtime()?.block_on(finish(&store, &prefix, args.app.clone(), &new, now_ms()))
+            let app = args.app.clone();
+            let keys = Finish {
+                keep: &new,
+                file: &args.new_key,
+                old: &old,
+            };
+            runtime()?.block_on(finish(&store, &prefix, app, keys, now_ms()))
         }
         SecretsCommand::RotateKey(args) => {
             nodes_have_new_key(args.nodes_have_new_key, "rotate-key")?;
@@ -638,16 +927,24 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             let new = SecretsKey::load(&args.new_key)?;
             let (store, prefix) = crate::open_bucket(&args.bucket)?;
             let rt = runtime()?;
-            let apps = match &args.app {
-                Some(one) => vec![one.clone()],
-                None => rt.block_on(secret_store::apps_with_secrets(&store, &prefix))?,
-            };
-            rotate_apps(&apps, |tenant, app| {
+            let apps = rt.block_on(visited(&store, &prefix, args.app.as_ref()))?;
+            rotate_apps(&apps, |one| {
+                let (tenant, app) = (one.tenant.as_str(), one.app.as_str());
                 // A writer of `secrets/current` (and of the app's change
                 // marker after it), as `set` and `reset` are.
                 check_writer(&args.bucket, tenant, app)?;
-                let one = store_for(&args.bucket, tenant, app)?;
                 let keys = [old.clone(), new.clone()];
+                // First, and for a deleted app or one being restored too: a
+                // backup may need them, and nothing but copies is added.
+                let wrapped = if one.data_keys {
+                    rt.block_on(wrap_data_keys(&store, &prefix, (tenant, app), &keys, &new))
+                } else {
+                    Ok(())
+                };
+                if one.data_keys && !one.secrets {
+                    return wrapped;
+                }
+                let one = store_for(&args.bucket, tenant, app)?;
                 // Re-sealing adds no entry: no front check (ADR 0023).
                 let seq = rt.block_on(async {
                     let seq = one
@@ -659,12 +956,9 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 })?;
                 deleted_meanwhile(&args.bucket, tenant, app)?;
                 println!("{tenant}/{app}: sealed with key {} at seq {seq}.", new.id());
-                Ok(())
+                wrapped
             })?;
-            println!(
-                "Objects sealed with the old key are still in the bucket. Once the old key \
-                 is removed from every node, run rotate-key --finish to delete them."
-            );
+            println!("{}", finish_with_this(apps.iter().any(|one| one.data_keys)));
             Ok(())
         }
         SecretsCommand::Reset(args) => {
