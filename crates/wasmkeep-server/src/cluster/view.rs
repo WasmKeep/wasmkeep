@@ -1093,8 +1093,8 @@ impl Cluster {
         address: &ActorAddress,
     ) -> Result<Option<wasmkeep_cluster::expiry::Listed>, String> {
         use object_store::ObjectStoreExt as _;
-        let key = self.owner_key(address);
-        let r = match self.store.get(&StorePath::from(key)).await {
+        let key = self.location(&self.owner_key(address));
+        let r = match self.store.get(&key).await {
             Ok(r) => r,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             Err(e) => return Err(e.to_string()),

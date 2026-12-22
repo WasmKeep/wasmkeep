@@ -753,7 +753,7 @@ async fn a_peer_held_class_deployed_after_the_finalize_loses_nothing() {
     let path = "/actor/t/y/durable";
     let r = send_reachable(t.node("a").addr, "POST", path, "").await;
     assert_eq!((r.status, r.body.trim()), (200, "1"), "{}", r.body);
-    let key = StateRoot::new("", "default", "shop").key(Family::Owners, "t/y");
+    let key = StateRoot::new("", "default", "shop").bucket_key(Family::Owners, "t/y");
     let rec = record_at(&shared, &key).await.unwrap();
     assert_eq!(rec.witness(), None, "a strict class is strict: {rec:?}");
     assert!(!rec.carries(), "{rec:?}");
@@ -779,7 +779,7 @@ async fn a_peer_held_class_deployed_after_the_finalize_loses_nothing() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     // The first write acquires on `a`, naming a witness.
-    let key = StateRoot::new("", "default", "shop").key(Family::Owners, "t/x");
+    let key = StateRoot::new("", "default", "shop").bucket_key(Family::Owners, "t/x");
     let path = "/actor/t/x/durable";
     let r = send_reachable(t.node("a").addr, "POST", path, "").await;
     assert_eq!(

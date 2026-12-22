@@ -53,7 +53,7 @@ async fn following(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> (Node
     config.placing = version.placing;
     config.mailbox.idle_timeout = Duration::from_secs(600);
     config.mailbox.max_resident = 1000;
-    let mut cluster = ClusterConfig::new(id, advertised(addr), Arc::clone(store));
+    let mut cluster = super::cluster_config(id, advertised(addr), Arc::clone(store));
     cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     cluster.heartbeat = Duration::from_millis(100);
     cluster.failover_wait = Some(Duration::ZERO);

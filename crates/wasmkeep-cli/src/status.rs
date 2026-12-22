@@ -1725,7 +1725,7 @@ mod tests {
         };
         put(
             &store,
-            root.key(Family::Owners, "counter/alice"),
+            root.key(Family::Owners, "counter/alice").into(),
             record.encode(),
         );
         let other = OwnerRecord {
@@ -1735,7 +1735,7 @@ mod tests {
         };
         put(
             &store,
-            root.key(Family::Owners, "counter/bob"),
+            root.key(Family::Owners, "counter/bob").into(),
             other.encode(),
         );
         let why = block_on(forget_on(&store, "", "b", NOW)).unwrap_err();

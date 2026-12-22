@@ -24,7 +24,7 @@ use wasmkeep_cluster::lease::{Clock, LeaseConfig};
 use wasmkeep_cluster::membership::{DrainState, InvalidNodeId, Membership, NODES_PREFIX, NodeInfo};
 use wasmkeep_cluster::node_lease::Owners;
 use wasmkeep_cluster::object_store::ObjectStoreBucket;
-use wasmkeep_cluster::state_root::{Family, StateRoot};
+use wasmkeep_cluster::state_root::{Family, RelativeKey, StateRoot};
 use wasmkeep_runtime::ActorAddress;
 use wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
@@ -1898,8 +1898,7 @@ impl Cluster {
         self.secret
             .get_or_try_init(|| async {
                 use object_store::{ObjectStoreExt, PutMode, PutOptions, PutPayload};
-                let location =
-                    object_store::path::Path::from(format!("{}{SECRET_KEY}", self.root.prefix()));
+                let location = self.location(SECRET_KEY);
                 let fresh = random_hex(32).map_err(|e| e.to_string())?;
                 let opts = PutOptions {
                     mode: PutMode::Create,
@@ -2770,7 +2769,7 @@ impl Cluster {
     /// Bounded request/staged object read, including the streaming body.
     pub(crate) async fn restore_object(&self, key: &str, cap: u64) -> Result<Vec<u8>, String> {
         use futures_util::StreamExt as _;
-        let path = StorePath::from(format!("{}{key}", self.root.prefix()));
+        let path = self.location(key);
         tokio::time::timeout(
             Duration::from_secs(30) + Duration::from_secs(cap / (1024 * 1024)),
             async {
@@ -2868,11 +2867,6 @@ impl Cluster {
             .unwrap_or_else(|p| p.into_inner())
             .draining
             .contains(id)
-    }
-
-    /// Key prefix in the bucket, ending in `/` (or empty).
-    pub(crate) fn store_prefix(&self) -> &str {
-        self.root.prefix()
     }
 
     /// The folder of `address`'s history in the bucket (ADR 0007), with

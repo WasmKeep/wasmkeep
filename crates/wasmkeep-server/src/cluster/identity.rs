@@ -309,7 +309,7 @@ impl Cluster {
             let instance = self.membership.instance().unwrap_or_default();
             let key = format!("probe/{}-{instance}-{attempt}", self.node_id);
             let verdict = check_conditional_writes(&self.control_keys, &key).await;
-            let path = object_store::path::Path::from(format!("{}{key}", self.store_prefix()));
+            let path = self.location(&key);
             let _ = self.store.delete(&path).await;
             match verdict {
                 Ok(()) => return None,

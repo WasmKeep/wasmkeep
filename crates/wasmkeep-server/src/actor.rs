@@ -1337,8 +1337,7 @@ impl ActorService {
             return;
         };
         for mut e in c.idle_passes.entries() {
-            let path =
-                object_store::path::Path::from(format!("{}{}", c.state_root().prefix(), e.key));
+            let path = c.location(&e.key);
             if let Ok(meta) = c.store.head(&path).await {
                 e.version = wasmkeep_cluster::lease::Version(format!(
                     "{}\n{}",

@@ -238,7 +238,7 @@ impl Cluster {
     pub(crate) fn removal_keys(&self, address: &ActorAddress) -> Keys {
         let record = wasmkeep_storage::encode_segment(address.name());
         Keys {
-            record: self.owner_key(address),
+            record: self.owner_key(address).into(),
             floor: wasmkeep_cluster::generation_floor::key(&self.root),
             history: format!(
                 "{}/",

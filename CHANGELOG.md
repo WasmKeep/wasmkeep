@@ -21,6 +21,24 @@ The text under a version's heading is its GitHub release text
   has the YAML to copy. Look for `0.18 will refuse it` in your nodes' logs
   before you upgrade to 0.18.
 
+### Fixed
+
+- **In a bucket with a prefix, what a delete left of an actor's files is
+  removed.** A delete removes the files at once; a sweep then finishes a
+  removal that failed or was cut short, and takes uploads that landed late.
+  Since 0.6.0, with `--bucket s3://BUCKET/PREFIX`, the sweep did nothing for an
+  actor no node held: it dropped its note of the delete after 25 hours, counted
+  in `wasmkeep_blob_sweeps_total{outcome="aged_out"}`, and the files stayed. It
+  now works as in a bucket without a prefix. After the upgrade a node takes, one
+  at a time, the actors deleted in the last 25 hours, runs none of their code,
+  and removes only files of a life that ended. Files left by earlier deletes
+  have no note any more and are not found again
+  ([files](docs/files.md#the-buckets-own-rules)).
+- **In a bucket with a prefix, idle expiry keeps to an actor's real idle
+  age.** Since 0.5.1, an idle actor whose ownership record a node had rewritten
+  without running it expired late, by up to one more idle period. Such an actor
+  may expire soon after the upgrade.
+
 ## 0.17.5 (2026-12-22)
 
 **Upgrade soon if a node runs guests you do not fully trust and gives them a

@@ -676,7 +676,7 @@ pub(crate) fn same_version(read: &str, remembered: &str) -> bool {
 pub(crate) struct LeaseHold {
     cell: Cell,
     epoch: u64,
-    key: String,
+    key: RelativeKey,
     cluster: Arc<Cluster>,
 }
 
@@ -1673,7 +1673,7 @@ impl Cluster {
         if judged.len() >= 100_000 {
             judged.clear();
         }
-        judged.insert(key);
+        judged.insert(key.into());
     }
 
     /// The idle origin an actor's version 2 record carries (`idle-since`,
@@ -1689,12 +1689,12 @@ impl Cluster {
             .judged
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains(&key);
+            .contains(&*key);
         if !self.pending.was_refused(&key) && !judged {
             return None;
         }
         let read = tokio::time::timeout(self.lease_attempt, async {
-            self.store.get(&StorePath::from(key)).await?.bytes().await
+            self.store.get(&self.location(&key)).await?.bytes().await
         })
         .await
         .ok()?
@@ -1713,7 +1713,7 @@ impl Cluster {
 
     /// The ownership record of an actor (ADR 0020). The name is encoded
     /// like the database file name, so any actor name is a safe key.
-    pub(crate) fn owner_key(&self, address: &ActorAddress) -> String {
+    pub(crate) fn owner_key(&self, address: &ActorAddress) -> RelativeKey {
         self.assert_mine(address);
         self.record_key(
             address.class(),
@@ -1724,8 +1724,15 @@ impl Cluster {
     /// The ownership record of `class`'s actor whose record segment is
     /// `record` (as an entry of the ended index spells it): its
     /// [`Self::owner_key`], with no name needed (#702).
-    pub(crate) fn record_key(&self, class: &str, record: &str) -> String {
+    pub(crate) fn record_key(&self, class: &str, record: &str) -> RelativeKey {
         self.root.key(Family::Owners, &format!("{class}/{record}"))
+    }
+
+    /// Where the object of `key`, relative to the bucket prefix, is in the
+    /// bucket, for a request this node sends to its store itself: the one
+    /// place that puts the prefix on such a key.
+    pub(crate) fn location(&self, key: &str) -> StorePath {
+        StorePath::from(self.root.whole(key))
     }
 
     /// The first generation of an actor's first ownership record: above

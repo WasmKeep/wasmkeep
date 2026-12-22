@@ -172,7 +172,9 @@ async fn write(s: &mut ActorState) {
 
 impl Fixture {
     async fn record(&self) -> OwnerRecord {
-        let key = object_store::path::Path::from(self.cluster.owner_key(&self.address));
+        let key = self
+            .cluster
+            .location(&self.cluster.owner_key(&self.address));
         let body = self.store.get(&key).await.unwrap().bytes().await.unwrap();
         OwnerRecord::decode(&body).unwrap()
     }
@@ -374,11 +376,12 @@ async fn a_hold_whose_restore_failed_releases_no_witness() {
         .unwrap();
     f.hibernate().await;
     let released = |f: &Fixture| {
-        let f = (f.store.clone(), f.cluster.owner_key(&f.address));
+        let key = f.cluster.location(&f.cluster.owner_key(&f.address));
+        let f = (f.store.clone(), key);
         async move {
             let started = std::time::Instant::now();
             loop {
-                let body = f.0.get(&object_store::path::Path::from(f.1.clone())).await;
+                let body = f.0.get(&f.1).await;
                 let r = OwnerRecord::decode(&body.unwrap().bytes().await.unwrap()).unwrap();
                 if r.holder.is_none() {
                     return r;

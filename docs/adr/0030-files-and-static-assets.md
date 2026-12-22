@@ -658,6 +658,13 @@ once a minute and, for each record:
   later leaks its file; the docs give a bucket lifecycle rule for
   `state/*/*/blobs/` as the backstop for such strays.
 
+  **Correction (2026-12-22, #898).** Before 0.17.6 the pass read the
+  ownership record of an actor nobody holds without the bucket's prefix:
+  under a prefix it found none, judged nothing, and every such record aged
+  out. Both reads of a record a node sends to its store itself now go
+  through `Cluster::location`, and a key relative to the prefix is a type
+  of its own (`state_root::RelativeKey`), which the store does not take.
+
 **Idle expiry** (ADR 0028, section 4) counts events only. A file
 downloaded through a link every day does not keep its actor alive: no
 code runs. The docs say so beside `expire-after-idle`.

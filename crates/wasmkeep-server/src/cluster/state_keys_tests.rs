@@ -41,7 +41,7 @@ async fn owner_keys_are_relative_to_the_prefix() {
             "state/acme/blog/owners/chat/%52oom%201%20%C3%A9"
         );
         assert_eq!(
-            c.owner_key(&actor(&long())),
+            &*c.owner_key(&actor(&long())),
             format!("state/acme/blog/owners/chat/{}", long_encoded())
         );
     }
@@ -232,4 +232,44 @@ fn a_listed_move_is_deleted_under_the_key_it_was_listed_at() {
     let listed = "state/other/shop/moves/chat/526f6f6d203120c3a9/node-b".to_owned();
     let (control, _) = wasmkeep_cluster::control::parse(&[(listed.clone(), 5)], 5);
     assert_eq!(control.moves[0].key(), listed);
+}
+
+/// The two reads of an ownership record this node sends to its store
+/// itself find it under every prefix.
+#[tokio::test]
+async fn an_ownership_record_is_read_under_the_prefix() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::RecordedHead;
+    for (prefix, p) in [("", ""), ("p", "p/"), ("p/q", "p/q/")] {
+        let c = node_on(prefix);
+        c.owners.set_recorded_head(true);
+        let record = OwnerRecord {
+            holder: None,
+            generation: 3,
+            recorded: Some(RecordedHead {
+                idle_since_ms: Some(1_234),
+                ..RecordedHead::UNKNOWN
+            }),
+        };
+        let key = format!("{p}state/acme/blog/owners/chat/room-1");
+        c.store
+            .put(&StorePath::from(key), record.encode().into())
+            .await
+            .unwrap();
+        let listed = c.owner_record_listed(&actor(PLAIN)).await.unwrap();
+        assert_eq!(
+            listed.map(|l| l.idle_origin_ms()),
+            Some(1_234),
+            "{prefix:?}"
+        );
+        // Read only for an actor judged, or refused, here.
+        assert_eq!(c.carried_idle_since(&actor(PLAIN)).await, None);
+        c.note_judged(&actor(PLAIN));
+        assert_eq!(
+            c.carried_idle_since(&actor(PLAIN)).await,
+            Some(1_234),
+            "{prefix:?}"
+        );
+    }
 }

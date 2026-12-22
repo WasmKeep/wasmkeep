@@ -29,7 +29,7 @@ pub(super) async fn front_node(
     let component = guests::compile(&runtime, test_actor_wasm());
     after_stopped(data).await;
     let mut config = ActorConfig::new(data);
-    let mut cluster = ClusterConfig::new(id, advertised(addr), Arc::clone(store));
+    let mut cluster = super::cluster_config(id, advertised(addr), Arc::clone(store));
     cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     cluster.heartbeat = Duration::from_millis(100);
     cluster.alarm_sweep = Duration::from_millis(200);

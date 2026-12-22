@@ -779,11 +779,7 @@ async fn examine(
     }
     // Read by its record segment: no name is needed to find it absent
     // (#702).
-    let path = object_store::path::Path::from(format!(
-        "{}{}",
-        cluster.state_root().prefix(),
-        cluster.record_key(class, record)
-    ));
+    let path = cluster.location(&cluster.record_key(class, record));
     let read = tokio::time::timeout(cluster.lease_attempt, async {
         match cluster.store.get(&path).await {
             Ok(got) => {

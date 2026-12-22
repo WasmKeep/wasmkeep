@@ -109,6 +109,49 @@ pub struct StateRoot {
     app: String,
 }
 
+/// A key relative to the bucket prefix, as [`StateRoot::key`] spells it:
+/// what a store that adds the prefix itself takes
+/// ([`ObjectStoreBucket`](crate::object_store::ObjectStoreBucket)), and
+/// what a node names an actor's record by in memory.
+///
+/// Not an address in the bucket. A type of its own, so that one given to
+/// `object_store` as it is, which reads as an absent object in a bucket
+/// with a prefix and as the right one in a bucket without, does not
+/// compile: only [`StateRoot::whole`] makes the whole key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RelativeKey(String);
+
+impl std::ops::Deref for RelativeKey {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for RelativeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<RelativeKey> for String {
+    fn from(key: RelativeKey) -> Self {
+        key.0
+    }
+}
+
+impl PartialEq<str> for RelativeKey {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for RelativeKey {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
 impl StateRoot {
     /// The root of app `tenant/app`'s actor state under bucket prefix
     /// `prefix` (a `/` is added unless it is empty or ends in one).
@@ -153,8 +196,14 @@ impl StateRoot {
 
     /// The key `tail` of `family`, relative to the bucket prefix (for
     /// stores that add the prefix themselves).
-    pub fn key(&self, family: Family, tail: &str) -> String {
-        format!("{}/{tail}", self.base(family))
+    pub fn key(&self, family: Family, tail: &str) -> RelativeKey {
+        RelativeKey(format!("{}/{tail}", self.base(family)))
+    }
+
+    /// `key`, relative to the bucket prefix, with the prefix in front: the
+    /// whole key of its object, for a store that does not add the prefix.
+    pub fn whole(&self, key: &str) -> String {
+        format!("{}{key}", self.prefix)
     }
 
     /// [`Self::base`] with the bucket prefix in front.
@@ -164,7 +213,7 @@ impl StateRoot {
 
     /// [`Self::key`] with the bucket prefix in front.
     pub fn bucket_key(&self, family: Family, tail: &str) -> String {
-        format!("{}{}", self.prefix, self.key(family, tail))
+        self.whole(&self.key(family, tail))
     }
 
     /// The folder of this root's local state, relative to the data

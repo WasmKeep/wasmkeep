@@ -120,7 +120,7 @@ async fn two_apps_of_one_tenant_on_one_prefix_run_side_by_side() {
         let component = runtime.compile(counter_wasm()).unwrap();
         let mut config = ActorConfig::new(dir);
         config.tenant = "acme".into();
-        let mut cluster = ClusterConfig::new(id, format!("http://{id}"), Arc::clone(&store));
+        let mut cluster = super::cluster_config(id, format!("http://{id}"), Arc::clone(&store));
         cluster.heartbeat = Duration::from_millis(100);
         cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         cluster.failover_wait = Some(Duration::ZERO);

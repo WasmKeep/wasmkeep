@@ -22,13 +22,15 @@ use tokio::sync::oneshot;
 pub(crate) use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_runtime::{Runtime, RuntimeConfig};
 use wasmkeep_server::apps::AppRef;
-use wasmkeep_server::{ActorConfig, ActorService, ClusterConfig, ClusterTlsConfig, LeaseConfig};
+use wasmkeep_server::{ActorConfig, ActorService, ClusterTlsConfig, LeaseConfig};
+
+pub(crate) use prefixed::cluster_config;
 
 /// The key `tail` of `family` in the state root of the implicit app
 /// `default/default`, where these nodes keep their actors (ADR 0022),
 /// relative to the bucket prefix.
 pub(crate) fn test_key(family: Family, tail: &str) -> String {
-    StateRoot::new("", "default", "default").key(family, tail)
+    StateRoot::new("", "default", "default").bucket_key(family, tail)
 }
 
 /// The node `class/name`'s ownership record names, if any.
@@ -139,6 +141,8 @@ mod node_leases;
 mod placement;
 #[path = "pool_total.rs"]
 mod pool_total;
+#[path = "prefixed.rs"]
+mod prefixed;
 #[path = "project_file.rs"]
 mod project_file;
 #[path = "readiness.rs"]
@@ -834,8 +838,12 @@ async fn start_node_pooled(
     let mut config = ActorConfig::new(data);
     config.mailbox.idle_timeout = idle;
     config.wall_per_event = wall;
-    let mut cluster = ClusterConfig::new(id, advertised(addr), Arc::clone(store));
-    cluster.prefix = prefix.to_owned();
+    let mut cluster = cluster_config(id, advertised(addr), Arc::clone(store));
+    if !prefix.is_empty() {
+        // A test of its own prefix, which names its keys whole.
+        cluster.store = Arc::clone(store);
+        cluster.prefix = prefix.to_owned();
+    }
     // Short timings so takeover is quick; same machine, so no real skew.
     cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     cluster.heartbeat = Duration::from_millis(100);
@@ -2562,7 +2570,7 @@ async fn node_app_leased(
     config.batched = version.batched;
     config.placing = version.placing;
     config.mailbox.idle_timeout = idle;
-    let mut cluster = ClusterConfig::new(id, advertised(addr), Arc::clone(store));
+    let mut cluster = cluster_config(id, advertised(addr), Arc::clone(store));
     cluster.lease = lease;
     cluster.heartbeat = Duration::from_millis(100);
     cluster.failover_wait = Some(Duration::ZERO);
@@ -2716,7 +2724,7 @@ async fn long_lease_node(
     let component = runtime.compile(counter_wasm()).unwrap();
     after_stopped(data).await;
     let mut config = ActorConfig::new(data);
-    let mut cluster = ClusterConfig::new(id, advertised(addr), Arc::clone(store));
+    let mut cluster = cluster_config(id, advertised(addr), Arc::clone(store));
     cluster.lease = LeaseConfig::new(10_000, 1_000, 200, 100).unwrap();
     cluster.heartbeat = Duration::from_millis(100);
     cluster.failover_wait = Some(Duration::ZERO);

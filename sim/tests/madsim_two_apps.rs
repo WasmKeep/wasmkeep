@@ -71,7 +71,7 @@ fn root(node: usize) -> StateRoot {
 }
 
 fn record_key(node: usize, tail: &str) -> String {
-    root(node).key(Family::Owners, tail)
+    root(node).key(Family::Owners, tail).into()
 }
 
 #[derive(Debug, Clone, Copy)]

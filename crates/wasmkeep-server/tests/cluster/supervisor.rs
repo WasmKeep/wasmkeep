@@ -31,7 +31,7 @@ async fn supervised(
     after_stopped(data).await;
     let mut config = ActorConfig::new(data);
     config.mailbox.idle_timeout = Duration::from_secs(30);
-    let mut cluster = ClusterConfig::new(id, advertised(addr), Arc::clone(store));
+    let mut cluster = super::cluster_config(id, advertised(addr), Arc::clone(store));
     cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     cluster.heartbeat = Duration::from_millis(100);
     cluster.failover_wait = Some(Duration::ZERO);
@@ -137,7 +137,7 @@ async fn a_process_takes_several_apps_and_each_node_id_once() {
         .unwrap();
         let component = runtime.compile(counter_wasm()).unwrap();
         let mut config = ActorConfig::new(da.path().join(id));
-        let mut cluster = ClusterConfig::new(id, "http://127.0.0.1:9", Arc::clone(&store));
+        let mut cluster = super::cluster_config(id, "http://127.0.0.1:9", Arc::clone(&store));
         cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         cluster.heartbeat = Duration::from_millis(100);
         cluster.process = Some(Arc::clone(&process));
@@ -184,7 +184,7 @@ async fn a_refused_start_frees_its_place_for_the_next_try() {
         let component = runtime.compile(counter_wasm()).unwrap();
         let config = {
             let mut config = ActorConfig::new(db.path());
-            let mut cluster = ClusterConfig::new("a", "http://127.0.0.1:9", Arc::clone(&store));
+            let mut cluster = super::cluster_config("a", "http://127.0.0.1:9", Arc::clone(&store));
             cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
             cluster.heartbeat = Duration::from_millis(100);
             cluster.process = Some(Arc::clone(&process));
@@ -246,7 +246,7 @@ async fn a_start_failed_after_its_check_releases_its_lease_and_place() {
         .unwrap();
         let component = runtime.compile(counter_wasm()).unwrap();
         let mut config = ActorConfig::new(data.path());
-        let mut cluster = ClusterConfig::new("a", "http://127.0.0.1:9", Arc::clone(&store));
+        let mut cluster = super::cluster_config("a", "http://127.0.0.1:9", Arc::clone(&store));
         cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         cluster.heartbeat = Duration::from_millis(100);
         cluster.process = Some(Arc::clone(&process));

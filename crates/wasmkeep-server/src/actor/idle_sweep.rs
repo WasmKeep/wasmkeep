@@ -493,7 +493,7 @@ pub(crate) mod tests {
         cluster
             .store
             .put(
-                &Path::from(format!("{}{key}", cluster.state_root().prefix())),
+                &cluster.location(&key),
                 OwnerRecord {
                     holder: None,
                     generation: 1,
@@ -529,7 +529,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
-        key
+        key.into()
     }
 
     #[tokio::test]
@@ -655,7 +655,7 @@ pub(crate) mod tests {
             cluster
                 .store
                 .put(
-                    &Path::from(key),
+                    &cluster.location(&key),
                     OwnerRecord {
                         holder: Some(("dead".into(), "old".into())),
                         generation: 1,
@@ -691,7 +691,7 @@ pub(crate) mod tests {
         assert!(matches!(
             judge(
                 &cluster,
-                &Path::from(key.as_str()),
+                &cluster.location(&key),
                 &key,
                 &address,
                 now,
@@ -703,17 +703,9 @@ pub(crate) mod tests {
             Judged::Young
         ));
         assert!(matches!(
-            judge(
-                &cluster,
-                &Path::from(key.as_str()),
-                &key,
-                &address,
-                now,
-                0,
-                0
-            )
-            .await
-            .unwrap(),
+            judge(&cluster, &cluster.location(&key), &key, &address, now, 0, 0)
+                .await
+                .unwrap(),
             Judged::Queue(_)
         ));
         let mut sweep = Sweep::default();
@@ -744,7 +736,7 @@ pub(crate) mod tests {
                 ..RecordedHead::UNKNOWN
             }),
         };
-        let location = Path::from(format!("{}{key}", cluster.state_root().prefix()));
+        let location = cluster.location(&key);
         cluster
             .store
             .put(&location, with_tail.encode().into())
@@ -778,7 +770,7 @@ pub(crate) mod tests {
             let key = cluster.state_root().key(Family::Owners, &suffix);
             cluster
                 .store
-                .put(&Path::from(key), vec![0].into())
+                .put(&cluster.location(&key), vec![0].into())
                 .await
                 .unwrap();
         }
@@ -868,10 +860,7 @@ pub(crate) mod tests {
             let bad = cluster.state_root().key(Family::Owners, "t/bad");
             cluster
                 .store
-                .put(
-                    &Path::from(format!("{}{bad}", cluster.state_root().prefix())),
-                    vec![0].into(),
-                )
+                .put(&cluster.location(&bad), vec![0].into())
                 .await
                 .unwrap();
             let mut sweep = Sweep::default();
@@ -880,7 +869,7 @@ pub(crate) mod tests {
             let entries = cluster.idle_passes.entries();
             assert_eq!(entries.len(), 1, "prefix {prefix}");
             assert_eq!(entries[0].key, key);
-            assert!(sweep.skipped.iter().any(|(k, _)| k == &bad));
+            assert!(sweep.skipped.iter().any(|(k, _)| **k == *bad));
             let cached = sweep.skipped.clone();
             // With no judgments, only retaining the normalized keys can
             // keep the cache populated on the next round.
@@ -899,7 +888,7 @@ pub(crate) mod tests {
             cluster
                 .store
                 .put(
-                    &Path::from(key.as_str()),
+                    &cluster.location(&key),
                     OwnerRecord {
                         holder: Some(("dead".into(), "old".into())),
                         generation: 1,
@@ -930,23 +919,23 @@ pub(crate) mod tests {
         sweep.judged_max = 1;
         cluster
             .store
-            .delete(&Path::from(keys[0].as_str()))
+            .delete(&cluster.location(&keys[0]))
             .await
             .unwrap();
         sweep.round(&service.inner, &cluster, now).await;
-        assert!(!sweep.skipped.iter().any(|(key, _)| key == &keys[0]));
+        assert!(!sweep.skipped.iter().any(|(key, _)| **key == *keys[0]));
         assert!(
-            sweep.skipped.iter().any(|(key, _)| key == &keys[4]),
+            sweep.skipped.iter().any(|(key, _)| **key == *keys[4]),
             "cursor must reach the tail"
         );
         cluster
             .store
-            .delete(&Path::from(keys[1].as_str()))
+            .delete(&cluster.location(&keys[1]))
             .await
             .unwrap();
         sweep.round(&service.inner, &cluster, now).await;
         assert!(
-            sweep.skipped.iter().any(|(key, _)| key == &keys[2]),
+            sweep.skipped.iter().any(|(key, _)| **key == *keys[2]),
             "cursor must wrap"
         );
     }
@@ -957,14 +946,14 @@ pub(crate) mod tests {
         let key = cluster.state_root().key(Family::Owners, "t/bad");
         cluster
             .store
-            .put(&Path::from(key.as_str()), vec![0].into())
+            .put(&cluster.location(&key), vec![0].into())
             .await
             .unwrap();
         let mut sweep = Sweep::default();
         sweep
             .round(&service.inner, &cluster, now_ms() + 3_600_000)
             .await;
-        assert!(sweep.skipped.iter().any(|(k, _)| k == &key));
+        assert!(sweep.skipped.iter().any(|(k, _)| **k == *key));
     }
 
     #[tokio::test]
@@ -1188,7 +1177,7 @@ pub(crate) mod tests {
         let bad = cluster.state_root().key(Family::Owners, "t/bad");
         cluster
             .store
-            .put(&Path::from(bad), vec![0].into())
+            .put(&cluster.location(&bad), vec![0].into())
             .await
             .unwrap();
         let key = released(&cluster, "last").await;

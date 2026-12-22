@@ -587,10 +587,13 @@ pub(super) async fn accept_loss_on(
     let root = StateRoot::new("", tenant.as_str(), app.as_str());
     let owners = format!("{}/", root.base(Family::Owners));
     let keys: Vec<String> = match &one {
-        Some((class, name)) => vec![root.key(
-            Family::Owners,
-            &format!("{class}/{}", wasmkeep_storage::encode_segment(name)),
-        )],
+        Some((class, name)) => vec![
+            root.key(
+                Family::Owners,
+                &format!("{class}/{}", wasmkeep_storage::encode_segment(name)),
+            )
+            .into(),
+        ],
         None => wasmkeep_cluster::store::Store::list(&bucket, &owners)
             .await
             .map_err(|e| anyhow::anyhow!("listing {owners}: {e:?}"))?
