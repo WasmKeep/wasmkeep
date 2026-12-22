@@ -259,9 +259,10 @@ struct Pass {
     /// Moves by load under way (also in `in_flight`, whose two slots they
     /// share with the moves home).
     load_in_flight: HashSet<ActorAddress>,
-    /// Actors a move by load released, and when it ended: counted among
-    /// this node's residents until their mailbox closes ([`Pass::leaving`]).
-    load_given: HashMap<ActorAddress, tokio::time::Instant>,
+    /// Actors a move by load released, each with when its mailbox was
+    /// registered: counted among this node's residents until that mailbox
+    /// closes ([`Pass::leaving`]).
+    load_given: HashMap<ActorAddress, u64>,
     /// The time above (ADR 0057, section 2), kept in memory.
     trigger: by_load::Trigger,
     /// When the last move by load started.
@@ -274,23 +275,35 @@ struct Pass {
 }
 
 impl Pass {
+    /// A move by load of `address` ended, its mailbox registered `since` when
+    /// it started: unless the actor is still `held` here, it was released
+    /// (whether the take then succeeded, failed, or the release is still
+    /// pending) and leaves once that mailbox closes.
+    fn given(&mut self, address: &ActorAddress, since: Option<u64>, held: bool) {
+        if let (Some(since), false) = (since, held) {
+            self.load_given.insert(address.clone(), since);
+        }
+    }
+
     /// How many of this node's `residents` it is giving away by load: those
     /// whose move is under way, those released whose mailbox has not closed
     /// yet, and what is out of the mailboxes (`registered` of them) with its
-    /// state still closing. `resident_for` says for how long an actor's
-    /// mailbox has been here: one younger than the move's end is a new one.
+    /// state still closing. A released actor counts no more once this node
+    /// holds it again (its take failed and an event claimed it here), or
+    /// once another mailbox took its place (`since`).
     fn leaving(
         &mut self,
         residents: u64,
         registered: usize,
-        resident_for: impl Fn(&ActorAddress) -> Option<Duration>,
+        since: impl Fn(&ActorAddress) -> Option<u64>,
+        held: impl Fn(&ActorAddress) -> bool,
     ) -> u64 {
         self.load_given
-            .retain(|a, ended| resident_for(a).is_some_and(|r| r > ended.elapsed()));
+            .retain(|a, before| since(a) == Some(*before) && !held(a));
         let under_way = self
             .load_in_flight
             .iter()
-            .filter(|a| !self.load_given.contains_key(a) && resident_for(a).is_some())
+            .filter(|a| !self.load_given.contains_key(a) && since(a).is_some())
             .count();
         let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
         residents
@@ -808,9 +821,12 @@ fn by_load_pass(
     let settings = cluster.load_move_settings();
     let now = inner.rebalance.epoch.elapsed();
     let room = super::load::rooms(inner);
-    let leaving = pass.leaving(room.actors, inner.mailboxes.resident(), |a| {
-        inner.mailboxes.resident_for(a)
-    });
+    let leaving = pass.leaving(
+        room.actors,
+        inner.mailboxes.resident(),
+        |a| inner.mailboxes.resident_since(a),
+        |a| cluster.holds_here(a),
+    );
     let keys: Vec<String> = held
         .iter()
         .map(|h| crate::cluster::encode_address(&h.address))
@@ -954,7 +970,16 @@ async fn move_job(
     let inner = Arc::clone(&started.owner);
     let address = started.address.clone();
     let end = if started.by_load {
-        run_move(started, move_by_load(&inner, &cluster, &address, &target)).await
+        let since = inner.mailboxes.resident_since(&address);
+        let moved = async {
+            let ended = move_by_load(&inner, &cluster, &address, &target).await;
+            // Noted before the move leaves `load_in_flight`, so no pass
+            // counts the actor as this node's in between.
+            let held = cluster.holds_here(&address);
+            inner.rebalance.pass().given(&address, since, held);
+            ended
+        };
+        run_move(started, moved).await
     } else {
         run_move(
             started,
@@ -1067,16 +1092,9 @@ async fn run_move<O: AsRef<State>>(
     let (end, closed) = moved.await;
     let owner = Arc::clone(&started.owner);
     let address = started.address.clone();
-    let by_load = started.by_load;
     let state: &State = (*owner).as_ref();
     let mut pass = state.pass();
     started.end(&mut pass, closed);
-    // Released: gone from here once its mailbox closed, which the next
-    // pass, run at once, may not wait for.
-    if by_load && end != MoveEnd::Busy {
-        pass.load_given
-            .insert(address.clone(), tokio::time::Instant::now());
-    }
     match end {
         MoveEnd::Moved | MoveEnd::Elsewhere => {
             pass.backoff.remove(&address);
@@ -1421,6 +1439,41 @@ mod load_tests {
         pass.settle_sockets(100, 0);
         pass.refill_sockets();
         assert_eq!(pass.sockets_left, cap);
+    }
+
+    /// An actor released by a move counts as leaving, however the take
+    /// ended, until its mailbox closes; not once this node holds it again,
+    /// nor when another mailbox took the old one's place. One the move kept
+    /// here never does.
+    #[test]
+    fn a_released_actor_counts_as_leaving_until_it_goes_or_is_held_again() {
+        let address = ActorAddress::new("t", "c", "x").unwrap();
+        let leaving = |since: Option<u64>, held: bool, given: (Option<u64>, bool)| {
+            let state = State::default();
+            let mut pass = state.pass();
+            pass.given(&address, given.0, given.1);
+            // Three residents, all in their mailboxes.
+            let now = pass.leaving(3, 3, |_| since, |_| held);
+            // A second look finds what the first one kept.
+            assert_eq!(pass.leaving(3, 3, |_| since, |_| held), now);
+            now
+        };
+        let released = (Some(7), false);
+        assert_eq!(leaving(Some(7), false, released), 1, "not closed yet");
+        assert_eq!(leaving(Some(7), true, released), 0, "claimed here again");
+        assert_eq!(leaving(Some(8), false, released), 0, "a new mailbox");
+        assert_eq!(leaving(None, false, released), 0, "gone");
+        assert_eq!(leaving(Some(7), true, (Some(7), true)), 0, "kept");
+
+        // Under way and noted at once: counted once.
+        let state = Arc::new(State::default());
+        let _move = started(&state, &address, 0);
+        let mut pass = state.pass();
+        assert_eq!(pass.leaving(3, 3, |_| Some(7), |_| true), 1, "under way");
+        pass.given(&address, Some(7), false);
+        assert_eq!(pass.leaving(3, 3, |_| Some(7), |_| false), 1);
+        // One more resident than mailboxes: its state still closes.
+        assert_eq!(pass.leaving(4, 3, |_| Some(7), |_| false), 2);
     }
 
     /// A move started as the pass starts one: its `in_flight` entries and
