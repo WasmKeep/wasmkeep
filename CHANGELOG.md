@@ -11,36 +11,25 @@ The text under a version's heading is its GitHub release text
 
 ### Added
 
-- **Calls between actors say which incarnation of each is speaking.** Two
-  headers the host sets, and no guest or client can:
-  `x-wasmkeep-caller-incarnation`, the caller's, and
-  `x-wasmkeep-incarnation`, the callee's own. The value, such as
-  `3f9a1c0e5b7d2a44.2`, changes when an actor is restored with
-  `actor restore`, deleted and used again, or restored with its whole app,
-  and on nothing else: not a failover, a move, a restart, an upgrade or a
-  deploy. An actor can so tell that a peer was put back to an earlier point,
-  and that a late call comes from before it
-  ([reference](docs/reference/api.md#call), ADR 0049). The sharded map does
-  not use them yet. No WIT, storage format or upgrade floor changes.
+- **An actor can tell that its caller was restored.** Calls between actors
+  carry `x-wasmkeep-caller-incarnation` and `x-wasmkeep-incarnation`, set by
+  the host: `actor restore` and a delete change the value, a failover or a
+  deploy does not ([reference](docs/reference/api.md#call),
+  [#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
 
 ### Changed
 
-- **`wasmkeep actor restore` needs every node of the app at 0.18.** It
-  counts in the actor's incarnation, which an older node would not do. The
-  command refuses, naming the node, until every registered node of the app
-  announces `incarnations`; a stopped node that is not coming back is
-  removed with `wasmkeep cluster forget`. A restore asked just after the
-  last node was upgraded, or just after its owner started, waits 10 to 15
-  seconds more, until every node knows of the others' upgrade. The request
-  in the bucket is `wasmkeep-restore 2`: an older node that owns the actor
-  refuses it and replaces nothing; a 0.18 node still carries out version 1.
-- **During the upgrade, use the 0.18 command for `actor restore`.** Asked
-  with an older one, a restore waits while a 0.18 node owns the actor (up to
-  its 50 minutes), but an older node that owns it carries it out as before,
-  uncounted. Nothing is lost by it, and the first 0.18 node to run the actor
-  finds out and gives it a new incarnation; until then, its calls do not say
-  that it was restored. An actor restored before the upgrade also gets a new
-  incarnation, once, at its first event on 0.18.
+- **`wasmkeep actor restore` needs every node of the app at 0.18,** stopped
+  ones included (`wasmkeep cluster forget` removes one that is not coming
+  back). Just after an upgrade or a node's start it first waits about 45
+  seconds, and says so; it waits 120 seconds for its outcome by default,
+  not 60 ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
+- **During the upgrade, use the 0.18 command for `actor restore`.** An older
+  one still gets a restore done by an older node, uncounted. The restore
+  itself loses nothing; until a 0.18 node runs the actor, a restored shard of
+  a map behaves as on 0.17. An actor restored before the upgrade gets a new
+  incarnation once, at its first event on 0.18
+  ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
 
 ## 0.17.6 (2026-12-22)
 

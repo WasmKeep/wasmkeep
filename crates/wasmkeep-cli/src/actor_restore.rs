@@ -35,7 +35,7 @@ pub(crate) struct RestoreArgs {
     #[arg(long)]
     if_head: Option<String>,
     /// Seconds to wait for an outcome (maximum 3000); requests expire after 50 minutes.
-    #[arg(long, default_value_t = 60, conflicts_with = "no_wait", value_parser = clap::value_parser!(u64).range(0..=control::RESTORE_TTL_MS / 1000))]
+    #[arg(long, default_value_t = 120, conflicts_with = "no_wait", value_parser = clap::value_parser!(u64).range(0..=control::RESTORE_TTL_MS / 1000))]
     wait: u64,
     /// Return immediately; the request remains live for 50 minutes.
     #[arg(long)]
@@ -219,6 +219,15 @@ async fn execute(
     wait(args, &keys, &key, &id, Some(export.position)).await
 }
 
+/// What the command says while a restore has not started.
+fn waiting() -> String {
+    format!(
+        "Waiting. Just after an upgrade, or after the actor's node started, that node first \
+         waits until every node of the app has been on this version for {} seconds.",
+        wasmkeep_server::actor_restore_settle().as_secs()
+    )
+}
+
 async fn wait(
     args: &RestoreArgs,
     keys: &impl control::Keys,
@@ -228,6 +237,9 @@ async fn wait(
 ) -> anyhow::Result<()> {
     let until = std::time::Instant::now()
         + std::time::Duration::from_secs(if args.no_wait { 0 } else { args.wait });
+    // Longer than a restore that starts at once takes to end, most often.
+    let explain = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut explained = false;
     loop {
         // The request first, then its outcomes. A node publishes the outcome
         // before it deletes the request, so a request seen gone has its
@@ -270,6 +282,10 @@ async fn wait(
             );
             return Ok(());
         }
+        if !explained && std::time::Instant::now() >= explain {
+            explained = true;
+            println!("{}", waiting());
+        }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
@@ -278,6 +294,23 @@ async fn wait(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// The time the command waits by default leaves room for the owner's
+    /// own wait, for the listing that finds the last node (ten periods),
+    /// and for the restore.
+    #[test]
+    fn the_default_wait_outlasts_the_owners_own() {
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: RestoreArgs,
+        }
+        let cli = Cli::parse_from(["restore", "c/n", "--bucket", "s3://b", "--txid", "1"]);
+        let owner = wasmkeep_server::actor_restore_settle();
+        let listing = wasmkeep_server::DEFAULT_HEARTBEAT * 10;
+        assert!(cli.args.wait >= (owner + listing).as_secs() + 30);
+        assert!(waiting().contains(&format!("{} seconds", owner.as_secs())));
+    }
 
     #[tokio::test]
     async fn actor_restore_cli_stages_verified_wal_before_announcing() {

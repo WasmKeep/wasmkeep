@@ -861,6 +861,9 @@ async fn start_node_pooled(
     // A start that met a removal watches the absent key the client's
     // request budget longer: scaled to these timings.
     cluster.after_removal_wait = Some(Duration::from_millis(2_500));
+    // Restores wait for calls sent before an upgrade: none here, but in the
+    // test of that wait (`incarnations.rs`).
+    cluster.incarnations_settle = Some(Duration::ZERO);
     // Off unless a test asks (`failover_wait.rs`): every other test sees
     // the answer a node gives at once.
     cluster.failover_wait = Some(Duration::ZERO);
