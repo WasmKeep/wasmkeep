@@ -418,9 +418,9 @@ async fn an_old_view_never_takes_the_callers_incarnation_out_of_a_call() {
 }
 
 /// The gate of `actor restore` opens once every node has announced the word
-/// for as long as another node's view may rest on an older heartbeat of it.
-#[tokio::test(start_paused = true)]
-async fn the_gate_waits_for_the_views_of_the_other_nodes() {
+/// for as long as a call sent by a view from before may still run.
+#[tokio::test]
+async fn the_gate_waits_for_the_views_and_the_calls_of_the_other_nodes() {
     let me = sender("http://unused").await;
     let node = |id: &str, word: bool| {
         let words = if word { "take incarnations" } else { "take" };
@@ -430,23 +430,33 @@ async fn the_gate_waits_for_the_views_of_the_other_nodes() {
         NodeInfo::decode(body.as_bytes()).unwrap()
     };
     let settle = me.incarnations_settle();
-    assert!(settle > Duration::from_millis(me.heartbeat_horizon_ms));
+    // The oldest view another node may act on, by a clock behind this one's,
+    // then the longest a call sent by it may wait before it runs.
+    let view = me.heartbeat_horizon_ms + me.lease_config.max_skew_ms();
+    assert_eq!(settle, Duration::from_millis(view) + FORWARD_TIMEOUT);
+    assert_eq!(super::actor_restore_settle(), Duration::from_secs(41));
+
+    let mut since = super::AnnouncedSince::default();
     let (a, old, new) = (node("a", true), node("b", false), node("b", true));
-    me.note_incarnations(&[a.clone(), old.clone()]);
-    tokio::time::advance(settle * 2).await;
-    let both = [a, new];
+    let both = [a.clone(), new];
+    let start = tokio::time::Instant::now();
+    since.note(&[a.clone(), old.clone()], "t/default", start);
     // Known by the gate's own listing alone: not yet.
-    assert!(!me.incarnations_settled(&both));
-    me.note_incarnations(&both);
-    tokio::time::advance(settle - Duration::from_millis(1)).await;
-    assert!(!me.incarnations_settled(&both), "the window is not over");
-    me.note_incarnations(&both);
-    tokio::time::advance(Duration::from_millis(1)).await;
-    assert!(me.incarnations_settled(&both));
+    let upgraded = start + settle * 2;
+    assert_eq!(since.settled(&both, settle, upgraded), None);
+    since.note(&both, "t/default", upgraded);
+    let last = upgraded + settle - Duration::from_millis(1);
+    since.note(&both, "t/default", last);
+    assert_eq!(since.settled(&both, settle, last), Some(false));
+    let open = upgraded + settle;
+    assert_eq!(since.settled(&both, settle, open), Some(true));
     // Put back to the older version, then upgraded again: from the start.
-    me.note_incarnations(&[both[0].clone(), old]);
-    me.note_incarnations(&both);
-    assert!(!me.incarnations_settled(&both));
+    since.note(&[a, old], "t/default", open);
+    since.note(&both, "t/default", open);
+    assert_eq!(since.settled(&both, settle, open), Some(false));
+    // Another app's nodes do not count.
+    since.note(&both, "t/other", open);
+    assert_eq!(since.settled(&both, settle, open), None);
 }
 
 /// A hello from `me` to `owner`.

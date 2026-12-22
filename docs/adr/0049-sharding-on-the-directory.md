@@ -2139,17 +2139,22 @@ done and not counted. `restore_counted` is what covers it, once a node of
 0.18 runs the actor. Until then the actor is on a node that sends no
 incarnation, so its calls say nothing, as every call of that node.
 
-**The gate also waits for the other nodes' views.** A node leaves the
-caller's header out of a call to a peer it last saw without the word. After
-the peer is upgraded, that view lasts at most the heartbeat horizon (three
-periods and the tolerated clock skew) by the sender's own clock: past it, a
-node no longer believes such a heartbeat, and refuses the call rather than
-send it without the header. So the owner carries a restore out only once it
-has itself seen every node announce the word for the horizon and one more
-skew: 11 seconds with the defaults. What it saw is in memory: a restore
-asked just after the owner started waits as long. A call already on its way
-without the header when the wait ends is not covered; it is read as an older
-node's.
+**The gate also waits for the other nodes' views, and for the calls they
+sent.** A node leaves the caller's header out of a call to a peer it last
+saw without the word. After the peer is upgraded, that view lasts at most
+the heartbeat horizon (three periods and the tolerated clock skew) by the
+sender's own clock: past it, a node no longer believes such a heartbeat, and
+refuses the call rather than send it without the header. A call sent just
+before can still wait at its callee as long as its sender waits for an
+answer (`FORWARD_TIMEOUT`, 30 s): then the sender closes the connection, and
+a queued event whose sender has left is not run. So the owner carries a
+restore out only once it has itself seen every node announce the word for
+the horizon, one more skew and that time: 41 seconds with the defaults. What
+it saw is in memory: a restore asked just after the owner started waits as
+long. The command says so while it waits. One case is left: a sender whose
+machine disappears without closing its connections leaves its call in the
+callee's queue. If the callee takes longer than this wait to reach it, it
+runs, and is read as an older node's.
 
 A whole-app restore has no such gate: it renews the epoch.
 

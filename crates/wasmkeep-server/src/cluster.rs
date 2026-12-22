@@ -145,7 +145,11 @@ pub(crate) const HOP_PROOFS: [&str; 8] = [
 pub const IMPLICIT_APP_NAME: &str = "default";
 /// Where the cluster secret lives in the bucket.
 const SECRET_KEY: &str = "cluster/secret";
-/// Longest wait for the owner's response headers when forwarding.
+/// Longest wait for the owner's response headers when forwarding. It also
+/// bounds how long after it was sent a call may still start at its callee,
+/// its wait in the callee's queue included: past it the sender closes the
+/// connection, and a queued event whose sender left is not run
+/// ([`Cluster::incarnations_settle`] rests on it).
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How this node joins a cluster.
@@ -316,6 +320,11 @@ pub struct ClusterConfig {
     /// The constants of moves by load; `None` for the record's. Tests
     /// shorten them.
     pub load_move_settings: Option<wasmkeep_cluster::rebalance::by_load::Settings>,
+    /// How long every node of the app must have announced `incarnations`
+    /// before this one carries out an `actor restore` (ADR 0049, amendment
+    /// of 2026-12-22): `None` for the time a call from before can last, 41 s
+    /// with the default timings. No flag sets it; tests shorten it.
+    pub incarnations_settle: Option<Duration>,
     /// Withhold the capability word `witness` (ADR 0046): `serve
     /// --no-witness` and `[process] witness = false`. A node with a cluster
     /// listener announces it otherwise, opens its witness store and answers
@@ -412,6 +421,7 @@ impl ClusterConfig {
             rebalance_settings: None,
             rebalance_by_load: false,
             load_move_settings: None,
+            incarnations_settle: None,
             withhold_witness: false,
         }
     }
@@ -430,6 +440,54 @@ fn heartbeat_ttl_ms(heartbeat: Duration) -> u64 {
 /// with the defaults ([`DEFAULT_HEARTBEAT`], [`LeaseConfig::default_safe`]).
 pub fn heartbeat_horizon_ms(heartbeat: Duration, lease: &LeaseConfig) -> u64 {
     heartbeat_ttl_ms(heartbeat).saturating_add(lease.max_skew_ms())
+}
+
+/// Since when each node of this app has announced `incarnations`, as this
+/// node saw it.
+#[derive(Default)]
+struct AnnouncedSince(HashMap<String, tokio::time::Instant>);
+
+impl AnnouncedSince {
+    /// Notes `all`, every node as read at `now`. One of `app` that does not
+    /// announce the word is forgotten: it counts anew once upgraded.
+    fn note(&mut self, all: &[NodeInfo], app: &str, now: tokio::time::Instant) {
+        let announces = |n: &NodeInfo| n.app == app && n.can_incarnations;
+        self.0
+            .retain(|id, _| all.iter().any(|n| n.id == *id && announces(n)));
+        for n in all.iter().filter(|n| announces(n)) {
+            self.0.entry(n.id.clone()).or_insert(now);
+        }
+    }
+
+    /// Whether each of `nodes` has announced it for `settle`; `None` if one
+    /// was never seen to.
+    fn settled(
+        &self,
+        nodes: &[NodeInfo],
+        settle: Duration,
+        now: tokio::time::Instant,
+    ) -> Option<bool> {
+        let mut all = true;
+        for n in nodes {
+            all &= now.duration_since(*self.0.get(&n.id)?) >= settle;
+        }
+        Some(all)
+    }
+}
+
+/// [`Cluster::incarnations_settle`] for these timings.
+fn settle_after(heartbeat_horizon_ms: u64, lease: &LeaseConfig) -> Duration {
+    Duration::from_millis(heartbeat_horizon_ms.saturating_add(lease.max_skew_ms()))
+        .saturating_add(FORWARD_TIMEOUT)
+}
+
+/// How long an `actor restore` may wait before it starts, with the default
+/// timings, when the last node of the app was just upgraded or the actor's
+/// node just started (ADR 0049, amendment of 2026-12-22): for the command
+/// to say.
+pub fn actor_restore_settle() -> Duration {
+    let lease = LeaseConfig::default_safe();
+    settle_after(heartbeat_horizon_ms(DEFAULT_HEARTBEAT, &lease), &lease)
 }
 
 /// How often a node writes its heartbeat unless configured otherwise.
@@ -752,7 +810,9 @@ pub(crate) struct Cluster {
     trust_ends: Mutex<HashMap<String, (u64, u64)>>,
     /// Each node of this app this runtime knows to announce `incarnations`,
     /// with when it first saw it do so ([`Self::incarnations_settled`]).
-    incarnations_since: Mutex<HashMap<String, tokio::time::Instant>>,
+    incarnations_since: Mutex<AnnouncedSince>,
+    /// [`ClusterConfig::incarnations_settle`].
+    incarnations_settle: Option<Duration>,
     /// The nodes whose heartbeat, as last read, is `released` or `fenced`:
     /// their instance never writes again, so rounds do not read them (the
     /// listings do).
@@ -1283,7 +1343,8 @@ impl Cluster {
             follows_app: config.follows_app,
             known_nodes: Mutex::new(Vec::new()),
             trust_ends: Mutex::new(HashMap::new()),
-            incarnations_since: Mutex::new(HashMap::new()),
+            incarnations_since: Mutex::new(AnnouncedSince::default()),
+            incarnations_settle: config.incarnations_settle,
             stopped_nodes: Mutex::default(),
             away_nodes: Mutex::default(),
             #[cfg(feature = "test-hooks")]
@@ -2995,60 +3056,45 @@ impl Cluster {
         }
     }
 
-    /// How long after its heartbeat first says it takes incarnations every
-    /// other node knows it too: a view that says otherwise rests on a
-    /// heartbeat written before, and no node acts on one older than the
-    /// heartbeat horizon by its own clock ([`Self::takes_incarnations`]),
-    /// which may be behind the writer's by the tolerated skew.
+    /// How long after its heartbeat first says it takes incarnations no call
+    /// can reach a node with the caller's left out by a view from before.
+    /// Such a view rests on a heartbeat written before, and no node acts on
+    /// one older than the heartbeat horizon by its own clock
+    /// ([`Self::takes_incarnations`]), which may be behind the writer's by
+    /// the tolerated skew. The last call sent by it may still wait at its
+    /// callee for [`FORWARD_TIMEOUT`].
     pub(crate) fn incarnations_settle(&self) -> Duration {
-        Duration::from_millis(
-            self.heartbeat_horizon_ms
-                .saturating_add(self.lease_config.max_skew_ms()),
-        )
+        self.incarnations_settle
+            .unwrap_or_else(|| settle_after(self.heartbeat_horizon_ms, &self.lease_config))
     }
 
     /// Notes which nodes of this app announce `incarnations`, from every
-    /// node as last read. One that does not is forgotten: it counts anew
-    /// once upgraded.
+    /// node as last read.
     fn note_incarnations(&self, all: &[NodeInfo]) {
-        let now = tokio::time::Instant::now();
-        let mut since = self
-            .incarnations_since
+        self.incarnations_since
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        since.retain(|id, _| {
-            all.iter()
-                .any(|n| n.id == *id && n.app == self.serves && n.can_incarnations)
-        });
-        for n in all {
-            if n.app == self.serves && n.can_incarnations {
-                since.entry(n.id.clone()).or_insert(now);
-            }
-        }
+            .unwrap_or_else(|p| p.into_inner())
+            .note(all, &self.serves, tokio::time::Instant::now());
     }
 
     /// Whether every one of `nodes` has announced `incarnations` for
-    /// [`Self::incarnations_settle`], as this node saw it: no node still
-    /// leaves the caller's incarnation out of a call because of a view from
-    /// before. A node this one has not seen yet is looked for.
+    /// [`Self::incarnations_settle`], as this node saw it: no call still
+    /// leaves the caller's incarnation out because of a view from before.
+    /// A node this one has not seen yet is looked for.
     fn incarnations_settled(&self, nodes: &[NodeInfo]) -> bool {
-        let settle = self.incarnations_settle();
-        let known = {
-            let since = self
-                .incarnations_since
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            nodes
-                .iter()
-                .map(|n| since.get(&n.id).copied())
-                .collect::<Vec<_>>()
-        };
-        if known.iter().any(Option::is_none) {
+        let settled = self
+            .incarnations_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .settled(
+                nodes,
+                self.incarnations_settle(),
+                tokio::time::Instant::now(),
+            );
+        if settled.is_none() {
             self.want_listing();
         }
-        known
-            .iter()
-            .all(|since| since.is_some_and(|at| at.elapsed() >= settle))
+        settled == Some(true)
     }
 
     /// [`Self::address_of`] for a peer of the view at hand.

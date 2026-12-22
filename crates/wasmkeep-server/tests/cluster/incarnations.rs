@@ -680,7 +680,11 @@ async fn there_is_no_incarnation_before_the_first_on_init_is_recorded() {
 async fn a_restore_waits_until_every_node_announces_the_word() {
     let store: Store = Arc::new(InMemory::new());
     let dir = tempfile::tempdir().unwrap();
-    let a = node_t("a", dir.path(), &store).await;
+    let settle = Duration::from_secs(2);
+    let a = node_as("a", dir.path(), &store, test_actor_wasm(), |config| {
+        config.cluster.as_mut().unwrap().incarnations_settle = Some(settle);
+    })
+    .await;
     super::deletes::write(a.addr, "x", 1).await;
     let stage = actor_restore_stage(&store, "x").await;
     let old = Key::from("nodes/old");
@@ -710,15 +714,15 @@ async fn a_restore_waits_until_every_node_announces_the_word() {
         )
         .await
         .unwrap();
-    // Not at once: another node may still hold its older heartbeat, for
-    // three periods and twice the skew of these nodes.
+    // Not at once: another node may still hold its older heartbeat, and a
+    // call it sent by it may still be on its way.
     let upgraded = std::time::Instant::now();
     eventually("the restore's outcome", async || {
         let done = Key::from(format!("{key}.done"));
         store.head(&done).await.is_ok()
     })
     .await;
-    assert!(upgraded.elapsed() >= Duration::from_millis(3 * 100 + 2 * 100));
+    assert!(upgraded.elapsed() >= settle);
     actor_restore_outcome(&store, &key, "done").await;
     assert_eq!(count(&incarnation(a.addr, "x").await), 1);
 }
