@@ -34,7 +34,14 @@ const SOCKETS_CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// closing. A hot or long event past this leaves the actor resident, tried
 /// again on a later pass; the job, still queued, does nothing when its turn
 /// comes.
-const HAND_OVER_WAIT: Duration = Duration::from_secs(30);
+///
+/// Four times the wait of the look before it (`moving::pin_held`, 30 s),
+/// which found the queue moving: an attempt given up starts over at the
+/// back of the queue, so with the same wait for both, an actor whose
+/// backlog stayed around 30 s might never be handed over (#856). Bounded
+/// still, as an attempt holds one of [`DRAIN_PARALLEL`] places, and cut
+/// short when the node no longer drains ([`undrained`]).
+const HAND_OVER_WAIT: Duration = Duration::from_secs(120);
 
 /// What one hand-over did.
 #[derive(Debug)]
@@ -102,6 +109,8 @@ impl ActorState {
             self.sockets.keep_closing(&self.address, &keep);
             return HandOver::Kept;
         }
+        #[cfg(feature = "test-hooks")]
+        claim.gate().await;
         let out = self.hand_over(Arc::clone(&keep)).await;
         self.sockets.keep_closing(&self.address, &keep);
         out
@@ -593,20 +602,39 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
     // later, does nothing; started, it is waited for, still marked closing:
     // a socket accepted while it flushes would be closed with 1012 on the
     // next pass, its close event lost (issue #848).
-    let claim = Arc::new(moving::Claim::default());
+    #[cfg(feature = "test-hooks")]
+    let (claim, wait) = (
+        inner.rebalance.hand_over_claim(),
+        inner.rebalance.hand_overs.wait(HAND_OVER_WAIT),
+    );
+    #[cfg(not(feature = "test-hooks"))]
+    let (claim, wait) = (Arc::new(moving::Claim::default()), HAND_OVER_WAIT);
     let (job_keep, job_claim) = (Arc::clone(&keep), Arc::clone(&claim));
-    // Not started within the wait, the mailbox gone, or the job refused.
-    let Some(outcome) = moving::submit_claimed(
-        &inner.mailboxes,
-        &inner.sockets,
-        &address,
-        keep,
-        HAND_OVER_WAIT,
-        &claim,
-        move |state: &mut ActorState| Box::pin(state.hand_over_job(job_keep, job_claim)),
-    )
-    .await
-    else {
+    let ended = {
+        let submitted = moving::submit_claimed(
+            &inner.mailboxes,
+            &inner.sockets,
+            &address,
+            keep,
+            wait,
+            &claim,
+            move |state: &mut ActorState| Box::pin(state.hand_over_job(job_keep, job_claim)),
+        );
+        tokio::pin!(submitted);
+        tokio::select! {
+            biased;
+            ended = &mut submitted => ended,
+            // The drain was withdrawn: the actor stays, and takes sockets
+            // again now, not at the wait's end. A job that claimed first is
+            // waited for as ever.
+            () = undrained(&cluster) => {
+                if claim.abandon() { None } else { submitted.await }
+            }
+        }
+    };
+    // Not started within the wait, the mailbox gone, the job refused, or
+    // the drain withdrawn.
+    let Some(outcome) = ended else {
         return;
     };
     drop(closing);
@@ -630,6 +658,13 @@ async fn hand_over_one(inner: Arc<ServiceInner>, cluster: Arc<Cluster>, address:
         }
         HandOver::NotHeld => inner.mailboxes.hibernate(&address),
         HandOver::Busy | HandOver::Kept => {}
+    }
+}
+
+/// Returns once this node no longer drains.
+async fn undrained(cluster: &Cluster) {
+    while cluster.draining() {
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -662,5 +697,54 @@ async fn hand_off(
             inner.alarms.set_if_earlier(address.clone(), at);
             false
         }
+    }
+}
+
+/// The hand-overs' test hooks: the wait for their jobs, and the claim of
+/// each attempt that got to queue one.
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+pub(super) struct Hooks {
+    wait: std::sync::Mutex<Option<Duration>>,
+    claims: std::sync::Mutex<Vec<Arc<moving::Claim>>>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl Hooks {
+    /// The wait a test set, or `real`.
+    fn wait(&self, real: Duration) -> Duration {
+        let set = self.wait.lock().unwrap_or_else(|p| p.into_inner());
+        set.unwrap_or(real)
+    }
+
+    pub(super) fn note(&self, claim: &Arc<moving::Claim>) {
+        let mut claims = self.claims.lock().unwrap_or_else(|p| p.into_inner());
+        claims.push(Arc::clone(claim));
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl ActorService {
+    /// Tests: a drain's hand-overs on this node wait `wait` for their job
+    /// to start, once their look at the actor ran.
+    pub fn set_hand_over_wait_for_tests(&self, wait: Duration) {
+        let hooks = &self.inner.rebalance.hand_overs;
+        *hooks.wait.lock().unwrap_or_else(|p| p.into_inner()) = Some(wait);
+    }
+
+    /// Tests: this node's hand-over attempts that got to queue their job,
+    /// in order, each `open` (its job not started), `claimed` (started) or
+    /// `abandoned` (given up before its job started).
+    pub fn hand_over_attempts_for_tests(&self) -> Vec<&'static str> {
+        let hooks = &self.inner.rebalance.hand_overs;
+        let claims = hooks.claims.lock().unwrap_or_else(|p| p.into_inner());
+        claims.iter().map(|c| c.word()).collect()
+    }
+
+    /// Tests: how many jobs wait in `class/name`'s mailbox here, the one
+    /// running not counted.
+    pub fn jobs_waiting_for_tests(&self, class: &str, name: &str) -> usize {
+        ActorAddress::new(&self.inner.tenant, class, name)
+            .map_or(0, |address| self.inner.mailboxes.waiting(&address))
     }
 }

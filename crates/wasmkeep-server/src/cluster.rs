@@ -2605,6 +2605,13 @@ impl Cluster {
         }
     }
 
+    /// Tests: the move requests this node last read ([`Self::moves`]).
+    #[cfg(test)]
+    pub(crate) fn set_moves_for_tests(&self, moves: Vec<control::MoveIntent>) {
+        let mut control = self.control.write().unwrap_or_else(|p| p.into_inner());
+        control.moves = moves;
+    }
+
     /// The move requests this node last read (ADR 0017).
     /// Those past their 5 minutes are left out, as a listing leaves them
     /// out: the intents are listed only when they change (ADR 0014,
