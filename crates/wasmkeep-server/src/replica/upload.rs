@@ -78,6 +78,10 @@ impl UploadTarget {
         bound: std::time::Duration,
     ) -> Result<(), ReplicaError> {
         use tokio::time::timeout_at;
+        // As in `put_bounded_attempts`.
+        if !self.lease.is_valid() {
+            return Err(ReplicaError::Late);
+        }
         let location = StorePath::from(format!("{}{key}", self.prefix));
         let until = tokio::time::Instant::now() + bound;
         let opts = PutOptions {
@@ -158,6 +162,12 @@ impl UploadTarget {
         resends: &mut u64,
     ) -> Result<(), ReplicaError> {
         use tokio::time::{Instant, timeout_at};
+        // Nothing is sent by a hold that ended, the first time as at every
+        // resend: a process frozen before this would land its upload
+        // whenever it wakes (ADR 0030, section 5, counts on it).
+        if !self.lease.is_valid() {
+            return Err(ReplicaError::Late);
+        }
         let location = StorePath::from(format!("{}{key}", self.prefix));
         // Shared, not copied, by each attempt.
         let bytes = bytes::Bytes::from(bytes);

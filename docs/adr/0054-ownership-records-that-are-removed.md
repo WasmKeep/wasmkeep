@@ -1470,6 +1470,8 @@ What the build found, and what it changed in the record above.
     or judged twice, was "written" for good: its record and history stayed,
     and a class with an idle limit deleted it again at each limit. A
     judgement that finds the delete done now writes nothing to the history.
+    Where an earlier hold's upload could still land above the delete, it
+    waits instead (ADR 0030).
     It still rewrites the ownership record, by its acquisition and its
     release, so the removal counts its age from the last judgement: two for
     a delete that was acknowledged, three for one that was not (one that

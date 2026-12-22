@@ -45,6 +45,7 @@ async fn judging(
                 relist_after: 1_500,
                 last_after: 1_500,
                 age_out: 60_000,
+                quiet: 1_000,
             };
             adjust(config);
         },
@@ -243,7 +244,9 @@ async fn a_batched_write_behind_a_judgement_begins_a_new_idle_period() {
 /// A deleted actor is judged twice more after its delete, and removed all
 /// the same: a judgement that finds the delete done writes nothing above it,
 /// which would make it look written since, and a class with an idle limit
-/// delete it again, with a new record to judge, without end.
+/// delete it again, with a new record to judge, without end. Not even when
+/// another hold (the judgement before, or an expiry's visit) rewrote its
+/// record less than the quiet time ago: then it waits.
 async fn an_ended_actor_judged_is_removed(expires: bool, how: &str) {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dir = tempfile::tempdir().unwrap();
@@ -253,13 +256,22 @@ async fn an_ended_actor_judged_is_removed(expires: bool, how: &str) {
                 .expire_after_idle
                 .insert("t".into(), Duration::from_secs(2));
         }
+        let cluster = config.cluster.as_mut().unwrap();
         // After both judgements.
-        config.cluster.as_mut().unwrap().ended_record_age = Duration::from_secs(6);
+        cluster.ended_record_age = Duration::from_secs(6);
+        if how == "erased" {
+            // As in production: the erase owed a retention window after the
+            // delete comes due with the first listing, and before the next
+            // pass, which is slower. It takes the actor and writes nothing.
+            cluster.history_retention = Duration::from_millis(1_500);
+            cluster.blob_sweep_every = Duration::from_secs(3);
+            cluster.blob_sweep_ages.quiet = 3_000;
+        }
     })
     .await;
     settle().await;
     super::deletes::write(a.addr, "ended", 1).await;
-    if how == "self" {
+    if how != "expiry" {
         let r = send_runnable(a.addr, "POST", "/actor/t/ended/delete-durable", "").await;
         assert_eq!(r.body.trim(), "deleted", "{}", r.body);
     }
@@ -268,7 +280,7 @@ async fn an_ended_actor_judged_is_removed(expires: bool, how: &str) {
     while store.head(&owner_path("ended")).await.is_ok() {
         judged |= records(&store).await > 0;
         assert!(
-            started.elapsed() < Duration::from_secs(30),
+            started.elapsed() < Duration::from_secs(45),
             "never removed: {:?}, sweep records {}",
             owner(&store, "ended").await,
             records(&store).await
@@ -282,6 +294,11 @@ async fn an_ended_actor_judged_is_removed(expires: bool, how: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_self_deleted_actor_judged_since_is_removed() {
     an_ended_actor_judged_is_removed(false, "self").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_actor_erased_again_before_its_judgement_is_removed() {
+    an_ended_actor_judged_is_removed(false, "erased").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1405,6 +1405,7 @@ async fn sweeping_node_judging_at(
             relist_after: 600,
             last_after: 900,
             age_out: 3_000,
+            quiet: 100,
         };
         if batched {
             c.batched.insert("blob".into());
@@ -1631,6 +1632,7 @@ async fn judging_a_record_leaves_an_idle_actor_to_expire_on_schedule() {
                 relist_after: 60_000,
                 last_after: 60_000,
                 age_out: 120_000,
+                quiet: 100,
             };
         },
     )
@@ -1808,6 +1810,7 @@ async fn without_the_recorded_head_an_idle_actor_is_not_acquired_and_its_record_
                 relist_after: 60_000,
                 last_after: 60_000,
                 age_out: 2_000,
+                quiet: 100,
             };
         },
     )
@@ -1955,6 +1958,19 @@ async fn idle_sweeping_node(
     idle: Duration,
     age_out: u64,
 ) -> Node {
+    idle_sweeping_node_quiet(id, data, store, idle, age_out, 100).await
+}
+
+/// [`idle_sweeping_node`], where a delete with a hold after the one that
+/// recorded it is judged only `quiet` ms after the last hold's release.
+async fn idle_sweeping_node_quiet(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    idle: Duration,
+    age_out: u64,
+    quiet: u64,
+) -> Node {
     use object_store::ObjectStoreExt as _;
     let setting = wasmkeep_cluster::app_format::key("", "default", "default");
     let enabled = wasmkeep_cluster::app_format::ENABLED_BODY.to_vec();
@@ -1971,6 +1987,7 @@ async fn idle_sweeping_node(
             relist_after: 2_000,
             last_after: 2_000,
             age_out,
+            quiet,
         };
     })
     .await
@@ -2140,4 +2157,149 @@ async fn a_record_of_an_actor_another_node_holds_ages_out_untouched() {
     .await;
     assert_eq!(owner_record(&store, &name).await, before);
     assert_eq!(file_keys(&store).await.0.len(), files);
+}
+
+/// A bucket with everything `store` has and `keep` takes.
+async fn copied(
+    store: &Arc<dyn ObjectStore>,
+    into: &Arc<dyn ObjectStore>,
+    keep: impl Fn(&str) -> bool,
+) {
+    use object_store::ObjectStoreExt as _;
+    for key in bucket_keys(store).await {
+        if keep(&key) {
+            let key = object_store::path::Path::from(key);
+            let bytes = store.get(&key).await.unwrap().bytes().await.unwrap();
+            into.put(&key, bytes.into()).await.unwrap();
+        }
+    }
+}
+
+/// A delete whose hold lapsed, and a hold that restored the actor before
+/// the delete's reset landed, wrote, and lapsed too. The reset is in the
+/// bucket when the delete is judged; the other hold's segment lands after,
+/// above it, and the actor is back where it was. Its files are there: the
+/// judgement waited.
+///
+/// The bucket is put together from two copies of the actor: one deletes it
+/// at the next generation, the other writes it at the one after.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_landing_above_a_delete_find_their_files() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    let idle = Duration::from_millis(200);
+    let memory = || -> Arc<dyn ObjectStore> { Arc::new(InMemory::new()) };
+    let (base, deleted, written, store) = (memory(), memory(), memory(), memory());
+    let n = "/actor/blob/late";
+    let free = async |store: &Arc<dyn ObjectStore>| {
+        eventually("nobody holds it", async || {
+            super::holder(store, "blob", "late").await.is_none()
+        })
+        .await;
+    };
+    // No node of a copy takes the first's lease, nor its own listing.
+    let actor = |key: &str| !key.starts_with("nodes/");
+    let on = async |store: &Arc<dyn ObjectStore>, id: &str, calls: &[(&str, &str)]| {
+        let d = tempfile::tempdir().unwrap();
+        let node = idle_sweeping_node(id, d.path(), store, idle, 60_000).await;
+        settle().await;
+        for (method, path) in calls {
+            let r = call(node.addr, method, &format!("{n}{path}"), "", b"mine").await;
+            assert_eq!(r.status, 200, "{method} {path}: {}", r.body);
+            free(store).await;
+        }
+        stop_listening(node).await;
+    };
+    on(&base, "a", &[("PUT", "/b/k"), ("POST", "/touch")]).await;
+    copied(&base, &deleted, actor).await;
+    copied(&base, &written, actor).await;
+    copied(&base, &store, actor).await;
+    on(&deleted, "b", &[("POST", "/delete")]).await;
+    // A hold that writes nothing takes the delete's generation.
+    on(
+        &written,
+        "c",
+        &[("GET", "/list"), ("PUT", "/b/k2"), ("POST", "/touch")],
+    )
+    .await;
+    let before = bucket_keys(&base).await;
+    let history = |key: &str| {
+        (key.contains("/wal/") || key.contains("/snapshot/")) && !before.iter().any(|k| k == key)
+    };
+    let segments: Vec<String> = bucket_keys(&written)
+        .await
+        .into_iter()
+        .filter(|k| history(k))
+        .collect();
+    assert!(!segments.is_empty(), "the other hold wrote");
+    // The reset has landed; the segment has not. Its files have.
+    copied(&deleted, &store, history).await;
+    copied(&written, &store, |k| k.contains("/blobs/")).await;
+    let key = object_store::path::Path::from("state/default/default/owners/blob/late");
+    let last = owner_record(&written, "late").await;
+    let mut record = OwnerRecord::decode(&last).unwrap();
+    record.recorded = OwnerRecord::decode(&owner_record(&base, "late").await)
+        .unwrap()
+        .recorded;
+    store.put(&key, record.encode().into()).await.unwrap();
+    let files = file_keys(&store).await.0.len();
+    assert_eq!(files, 2);
+
+    let d = tempfile::tempdir().unwrap();
+    let node = idle_sweeping_node_quiet("d", d.path(), &store, idle, 60_000, 6_000).await;
+    settle().await;
+    // A node reads the app's record format at its first acquisition, and
+    // judges no idle actor before.
+    call(node.addr, "GET", "/actor/blob/other/list", "", b"").await;
+    store.put(&key, record.encode().into()).await.unwrap();
+    put_record(&store, "late", wasmkeep_cluster::blob_sweep::State::Pending).await;
+    // Judged after 2 s, were it judged at once.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let (now, records) = file_keys(&store).await;
+    assert_eq!((now.len(), records.len()), (files, 1), "it waits");
+    copied(&written, &store, |k| segments.iter().any(|s| s == k)).await;
+    eventually("the record is judged and dropped", async || {
+        file_keys(&store).await.1.is_empty()
+    })
+    .await;
+    assert_eq!(file_keys(&store).await.0.len(), files, "no file is gone");
+    for k in ["k", "k2"] {
+        let r = call(node.addr, "GET", &format!("{n}/b/{k}"), "", b"").await;
+        assert_eq!((r.status, r.body.as_str()), (200, "mine"), "{k}");
+    }
+}
+
+/// An actor created again and in use never leaves its record quiet. Its
+/// own writes end the history, so what its deleted life left goes all the
+/// same.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_in_use_since_its_delete_does_not_put_the_sweep_off() {
+    let faulty = Arc::new(Faulty::default());
+    let store: Arc<dyn ObjectStore> = faulty.clone();
+    let d = tempfile::tempdir().unwrap();
+    let idle = Duration::from_millis(200);
+    let a = idle_sweeping_node_quiet("a", d.path(), &store, idle, 60_000, 50_000).await;
+    settle().await;
+    faulty.fail_record_rewrites.store(true, Ordering::SeqCst);
+    let n = "/actor/blob/busy";
+    call(a.addr, "PUT", &format!("{n}/b/k"), "", b"old").await;
+    call(a.addr, "POST", &format!("{n}/delete"), "", b"").await;
+    eventually("the next life is empty", async || {
+        call(a.addr, "GET", &format!("{n}/list"), "", b"")
+            .await
+            .body
+            == "next=-"
+    })
+    .await;
+    call(a.addr, "PUT", &format!("{n}/b/k"), "", b"new").await;
+    assert_eq!(file_keys(&store).await.0.len(), 2, "nothing swept yet");
+    faulty.fail_record_rewrites.store(false, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while file_keys(&store).await.0.len() > 1 {
+        assert!(started.elapsed() < Duration::from_secs(20), "put off");
+        call(a.addr, "POST", &format!("{n}/touch"), "", b"").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    let r = call(a.addr, "GET", &format!("{n}/b/k"), "", b"").await;
+    assert_eq!((r.status, r.body.as_str()), (200, "new"));
 }

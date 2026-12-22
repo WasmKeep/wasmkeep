@@ -662,38 +662,86 @@ once a minute and, for each record:
   writes nothing.** The fence is needed only to answer that the delete did
   not happen. An incarnation other than the record's is in the history the
   hold restored, and every state built on that history keeps it or replaces
-  it. A fence above the delete's reset had a
-  cost: the removal of ended actors (ADR 0054) took the actor for one
-  written since and never removed it, and idle expiry, for a class with a
-  limit, deleted it again, which left a new record to judge, again and
-  again.
+  it. A fence above the delete's reset had a cost: the removal of ended
+  actors (ADR 0054) took the actor for one written since and never removed
+  it, and idle expiry, for a class with a limit, deleted it again, which
+  left a new record to judge, again and again.
 
-  *What this assumes: no upload of a hold that restored the state before
-  the delete is still on its way when the judgement restores.* Hold H
-  deletes and lapses with its reset in flight. H' restores the old
-  incarnation before the reset lands, writes, and lapses with that segment
-  in flight too. The reset lands, the judgement finds the delete done,
-  fences nothing and removes the files; then the segment of H' lands above
-  the reset, by its higher generation. That the state goes back is the late
-  commit of ADR 0007. Rows that name removed files are new with this
-  amendment: the fence kept the segment out.
+  *An upload that lands late.* Hold H deletes and lapses with its reset in
+  flight. H' restores the old incarnation before the reset lands, writes,
+  and lapses with that segment in flight too. The reset lands, a judgement
+  finds the delete done and removes the files; then the segment of H' lands
+  above the reset, by its higher generation. That the state goes back is
+  the late commit of ADR 0007; its rows would name removed files. The ages
+  of the judgements do not rule it out: they count from the delete, and H'
+  can hold the actor as long, only reading (a hold writes nothing to the
+  history until its first upload), and write and lapse just before one.
 
-  *How long an upload stays in flight.* A hold that lapsed sends no new
-  one. In a running process a segment's upload ends within 20 seconds plus
-  one per megabyte, and any single call to the bucket within the client's
-  retries (3 minutes) and one request timeout (30 seconds, or
-  `AWS_TIMEOUT`). A process frozen in between may send its request when it
-  wakes; AWS refuses one signed more than 15 minutes before.
+  So **a delete is judged done only once nothing can land above it**
+  (`blob_sweep::settled`): the last hold before the judgement wrote the
+  history's head, or the ownership record has gone unwritten for 30 minutes
+  (and the clock skew bound). Otherwise the record waits for a later pass.
+  Whether it must is read in the ownership record (its generation, the one
+  of its recorded head, its last write) before the actor is taken, since
+  taking it writes the record and the wait would begin again. An actor
+  another job holds on the node at that moment, with a hold between, waits
+  too. One that never settles ages out at 25 hours, its files left, as any
+  record nobody could judge.
 
-  *The ages of the judgements do not rule it out.* They count from the
-  delete, ten minutes, an hour or a day, and the wait counts from the lapse
-  of H', which can hold the actor for as long, only reading (a hold writes
-  nothing to the history until its first upload), and write and lapse just
-  before a judgement. So the window is open: a delete whose hold lapsed, a
-  hold that restored before its reset landed and never had an upload
-  acknowledged, and its lapse a few minutes at most before a judgement. The
-  simulation does not model it: there, a new hold keeps out every earlier
-  upload from its start.
+  *Why 30 minutes.* A hold sends no upload once it lapsed, the first time
+  as at every resend (0.17.6 checks before the first too). In a running
+  process its last one ends within 20 seconds plus one per megabyte, and
+  any single call to the bucket within the client's retries (3 minutes) and
+  one request timeout (30 seconds, or `AWS_TIMEOUT`). The client signs a
+  call once, and its own retries send the same signed request: a process
+  frozen in between may send it when it wakes, and AWS refuses one signed
+  more than 15 minutes before. Not covered: an `AWS_TIMEOUT` near 30
+  minutes; a longer freeze on a store that does not check the age of a
+  signature; and a longer freeze exactly between the check of the lease and
+  the signature. A tail on a witness (ADR 0046) is uploaded by the hold
+  that takes the actor over, never by the witness, and a judgement takes no
+  record that carries one.
+
+  *Why the record's last write is never before the end of a hold that may
+  have left an upload.* The 30 minutes count only on a record that names
+  nobody, and the acquisition takes it only at the version read. Two things
+  write such a record. A release: right after the hold ends, sent again
+  later, or by the resolver of an acquisition without an answer; always
+  after the end of its own hold. And `actor accept-loss`, which writes over
+  a record only once its holder's node lease has run out. A hold that never
+  released (its node died) leaves a record that names it, which no
+  judgement takes, whatever its age: the next hold's acquisition writes
+  over it, once that node lease has run out, and that hold's release is
+  later still. The second write of a held record (ADR 0046) names its
+  holder. Each is written under a condition on the version before, so no
+  older one lands over a later one, and the stamp is the bucket's own. A
+  copy of a bucket that kept the stamps would hold old ones, but no upload
+  is on its way to it.
+
+  The idle origin the record carries would be an earlier clock, which
+  housekeeping does not move. It is not used: a judgement whose own fence
+  got no answer keeps the origin, with an upload on its way.
+
+  *Why it waits, and does not fence.* Holds that write nothing come between
+  too, and just before a judgement: each delete owes an erase a retention
+  window after it, one hour by default, when the first listing is due, and
+  idle expiry visits a deleted actor at its limit, which may be one hour.
+  A fence only for a hold in between was tried and brought both faults
+  back: the actor never removed, or deleted again without end. A judgement
+  that found a delete now never writes to the history, so nothing it does
+  makes an ended actor look written, and such a visit only puts it off by
+  half an hour.
+
+  *What waiting costs.* The first listing has until 25 hours after the
+  delete, the last one an hour from when it is due. An actor created again
+  and in use does not hold it up: its own write ends the history. One that
+  is only read, for a day, at least every half hour, does: its record ages
+  out, and so does one whose ended actor is removed (ADR 0054) before its
+  last listing. The files then stay, unreachable. None is removed early.
+
+  The simulation has holds that restore without a fence, holds that write
+  nothing, and rows that land late, and the schedule above step by step;
+  judged at once, it loses a file.
 
   **Amendment (2026-12-22, 0.17.6): what runs on the judgement's hold
   ends its idle origin.** The hold keeps the record's `idle-since` for its

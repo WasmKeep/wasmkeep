@@ -257,7 +257,11 @@ async fn an_ownership_record_is_read_under_the_prefix() {
             .put(&StorePath::from(key), record.encode().into())
             .await
             .unwrap();
-        let listed = c.owner_record_listed(&actor(PLAIN)).await.unwrap();
+        let listed = c
+            .owner_record_listed(&actor(PLAIN))
+            .await
+            .unwrap()
+            .map(|(l, _)| l);
         assert_eq!(
             listed.map(|l| l.idle_origin_ms()),
             Some(1_234),

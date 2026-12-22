@@ -1087,11 +1087,18 @@ impl Cluster {
     }
 
     /// One actor's ownership record as a listing would show it (version,
-    /// last-modified time, carried idle origin), or `None` without one.
+    /// last-modified time, carried idle origin) and what it says, or `None`
+    /// without one.
     pub(crate) async fn owner_record_listed(
         &self,
         address: &ActorAddress,
-    ) -> Result<Option<wasmkeep_cluster::expiry::Listed>, String> {
+    ) -> Result<
+        Option<(
+            wasmkeep_cluster::expiry::Listed,
+            Option<wasmkeep_cluster::node_lease::OwnerRecord>,
+        )>,
+        String,
+    > {
         use object_store::ObjectStoreExt as _;
         let key = self.location(&self.owner_key(address));
         let r = match self.store.get(&key).await {
@@ -1102,14 +1109,16 @@ impl Cluster {
         let meta = r.meta.clone();
         let body = r.bytes().await.map_err(|e| e.to_string())?;
         let record = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body);
-        Ok(Some(wasmkeep_cluster::expiry::Listed {
+        let listed = wasmkeep_cluster::expiry::Listed {
             name: String::new(),
             modified_ms: u64::try_from(meta.last_modified.timestamp_millis()).unwrap_or(0),
             version: meta.e_tag.unwrap_or_default(),
             idle_since_ms: record
-                .and_then(|r| r.recorded)
+                .as_ref()
+                .and_then(|r| r.recorded.as_ref())
                 .and_then(|r| r.idle_since_ms),
-        }))
+        };
+        Ok(Some((listed, record)))
     }
 
     /// The actors with an entry in at most `pages` pages of this root's
