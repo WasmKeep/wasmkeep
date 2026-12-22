@@ -41,6 +41,9 @@ const KEY_INFO: &[u8] = b"wasmkeep-state object 1";
 /// What HKDF derives the key that makes salts for. The opener never needs
 /// it: how a salt is made is not part of the format.
 const SALT_INFO: &[u8] = b"wasmkeep-state salt 1";
+/// The salt HKDF takes for every key derived from a data key but an
+/// object's, which has the object's.
+const MAC_SALT: &[u8] = b"wasmkeep-state";
 /// The first seven bytes of every sealed form; the eighth is its number.
 const MAGIC: &[u8; 7] = b"WKSEAL\x00";
 /// The form this version writes and reads. It names the cipher and the key
@@ -202,6 +205,14 @@ impl DataKey {
         self.id
     }
 
+    /// The HMAC-SHA256 key for the one use that `info` names.
+    fn mac_key(&self, info: &[u8]) -> Result<hmac::Key, SealedError> {
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, MAC_SALT).extract(self.bytes.as_slice());
+        prk.expand(&[info], hmac::HMAC_SHA256)
+            .map(hmac::Key::from)
+            .map_err(|_| SealedError::Cipher)
+    }
+
     /// The salt of one sealing: HMAC-SHA256, under a key derived for it
     /// alone, of the random bytes, the associated data and the file, each
     /// after its length as 8 big-endian bytes.
@@ -211,11 +222,7 @@ impl DataKey {
         associated: &[u8],
         ltx: &[u8],
     ) -> Result<[u8; SALT_LEN], SealedError> {
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"").extract(self.bytes.as_slice());
-        let okm = prk
-            .expand(&[SALT_INFO], hmac::HMAC_SHA256)
-            .map_err(|_| SealedError::Cipher)?;
-        let mut mac = hmac::Context::with_key(&hmac::Key::from(okm));
+        let mut mac = hmac::Context::with_key(&self.mac_key(SALT_INFO)?);
         for field in [random.as_slice(), associated, ltx] {
             mac.update(&(field.len() as u64).to_be_bytes());
             mac.update(field);

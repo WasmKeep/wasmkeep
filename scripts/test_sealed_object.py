@@ -121,23 +121,32 @@ def hkdf_sha256(secret, salt, info):
     return hmac.digest(extracted, info + b'\x01', hashlib.sha256)
 
 
+def salt(known, associated):
+    """The salt a writer makes. The opener reads it, so it is no part of the
+    format; it is pinned because nothing would show that it had changed."""
+    key = hkdf_sha256(bytes.fromhex(known['data-key']), b'wasmkeep-state', b'wasmkeep-state salt 1')
+    fields = (bytes.fromhex(known['random']), associated, bytes.fromhex(known['ltx']))
+    data = b''.join(len(field).to_bytes(8, 'big') + field for field in fields)
+    return hmac.digest(key, data, hashlib.sha256)
+
+
 def seal(known, aead):
     number = int(known['number']).to_bytes(8, 'big')
     key_id = bytes.fromhex(known['id'])
-    salt = bytes.fromhex(known['salt'])
     associated = b''.join(
         len(field).to_bytes(4, 'big') + field
         for field in (b'wasmkeep-sealed 1', known['tenant'].encode(), known['app'].encode(),
                       known['key'].encode(), number, key_id))
-    key = hkdf_sha256(bytes.fromhex(known['data-key']), salt, b'wasmkeep-state object 1')
-    header = b'WKSEAL\x00\x01' + number + key_id + salt
+    used = salt(known, associated) if 'random' in known else bytes.fromhex(known['salt'])
+    key = hkdf_sha256(bytes.fromhex(known['data-key']), used, b'wasmkeep-state object 1')
+    header = b'WKSEAL\x00\x01' + number + key_id + used
     return header + aead(key, bytes(12), bytes.fromhex(known['ltx']), associated)
 
 
 class SealedObject(unittest.TestCase):
     def test_the_known_objects_are_these_bytes(self):
         objects = known_objects()
-        self.assertEqual(len(objects), 3)
+        self.assertEqual(len(objects), 4)
         for known in objects:
             with self.subTest(key=known['key']):
                 self.assertEqual(seal(known, aes_256_gcm).hex(), known['sealed'])

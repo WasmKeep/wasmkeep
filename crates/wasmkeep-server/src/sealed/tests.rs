@@ -158,7 +158,7 @@ fn the_known_objects_still_open_and_seal_the_same() {
             .collect()
     }
     let text = include_str!("../sealed_known_objects.txt");
-    let mut count = 0;
+    let (mut count, mut salted) = (0, 0);
     for block in text.split("\n\n").skip(1) {
         let field = |name: &str| {
             let line = block.lines().find_map(|l| l.strip_prefix(name)).unwrap();
@@ -178,13 +178,20 @@ fn the_known_objects_still_open_and_seal_the_same() {
             seal_with_salt(&key, &known, ltx.clone(), &salt).unwrap(),
             object
         );
+        // One is made from the random bytes, so its salt is pinned too.
+        if let Some(random) = block.lines().find_map(|l| l.strip_prefix("random ")) {
+            let random = unhex(random).try_into().unwrap();
+            let sealed = seal_with_random(&key, &known, ltx.clone(), &random);
+            assert_eq!(sealed.unwrap(), object);
+            salted += 1;
+        }
         assert_eq!(
             open_with(&key, &known, &object),
             Ok(Opened::Sealed { number, ltx })
         );
         count += 1;
     }
-    assert_eq!(count, 3);
+    assert_eq!((count, salted), (4, 1));
 }
 
 /// The names the known objects use are the ones the bucket's keys give.

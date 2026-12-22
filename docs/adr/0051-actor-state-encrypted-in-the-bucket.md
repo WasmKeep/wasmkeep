@@ -112,15 +112,15 @@ Two levels, as an envelope:
 
 ```text
 formats/<tenant>/<app>/state-keys/<n:016x>.<secrets key id>   # wrapped, immutable, conditional create
-formats/<tenant>/<app>/state-keys/current                      # "<n:016x> <oldest:016x> <use>\n", or "none\n"
+formats/<tenant>/<app>/state-keys/current                      # how the app stands, or "none\n"
 ```
 
   They are beside the app's other one-way records and not under
-  `apps/<tenant>/<app>/`, because `app delete` and the undo of an interrupted in-place restore
-  both remove what is there: a sealed app would lose its keys, and with
-  them its state. No command lists or deletes anything under `formats/`.
-  An app's data keys therefore outlive `app delete`, on purpose: a backup
-  of the app can still be restored. `app delete` says where they are.
+  `apps/<tenant>/<app>/`, because `app delete` and the undo of an interrupted
+  in-place restore both remove what is there: a sealed app would lose its
+  keys, and with them its state. No command lists or deletes anything under
+  `formats/`. An app's data keys therefore outlive `app delete`, on purpose: a
+  backup of the app can still be restored. `app delete` says where they are.
 
   One data key `n` may have one wrapped copy per secrets key, so that
   rotating the secrets key never renumbers a data key (section 7). A
@@ -146,24 +146,41 @@ formats/<tenant>/<app>/state-keys/current                      # "<n:016x> <olde
   |---|---|
   | Absent, and nothing else under `state-keys/` | Not sealed |
   | `none` | Not sealed. Its first key is being drawn, or the command that drew it died |
-  | `<n> <oldest> unused` | Not sealed. Key `n` is there and can be tried; nothing is sealed under it |
-  | `<n> <oldest> sealed` | Sealed. Plain history is still read (section 8) |
-  | `<n> <oldest> sealed-only` | Sealed. Plain history is refused |
+  | `<n> <oldest> unused <mac>` | Not sealed. Key `n` is there and can be tried; nothing is sealed under it |
+  | `<n> <oldest> sealed <mac>` | Sealed. Plain history is still read (section 8) |
+  | `<n> <oldest> sealed-only <mac>` | Sealed. Plain history is refused |
   | Absent, with anything else under `state-keys/` | An error: the app is refused, never taken for one that is not sealed |
-  | Anything else | An error, the same |
+  | Anything else, another use or a wrong MAC included | An error, the same |
 
   It is one object so that a reader never sees a part of a change, and so
   that a command that dies leaves one of these lines and nothing in between.
 
-  `current` moves with If-Match, as secrets' `current` does. Nodes seal
-  new objects under the key it names; they open an object under whichever
-  data key its header names. They read it
-  together with the app's six other keys: when the app's change marker
-  (`apps/<tenant>/<app>/changed`) changed, at start, and once a minute
-  whatever the marker says. Every writer of `current` rewrites the
-  marker after it, as the writers of the six do. No command counts on a
-  delay: one that needs every node to have seen a change waits until each
-  live node says so in its heartbeat (section 9).
+  **The line is authenticated.** `n` and `<oldest>` are 16 hex digits, and
+  the MAC is 64: HMAC-SHA256 of `wasmkeep-state current 1`, the bucket
+  prefix, the tenant, the app and the line up to the space before the MAC,
+  each after its length as 4 big-endian bytes. Its key is derived from data
+  key `n`: HKDF-SHA256 with the salt `"wasmkeep-state"` and the info
+  `"wasmkeep-state current 1"`. Whoever may serve the app holds that key, and
+  a rotation of the secrets key does not touch it. The prefix is bound,
+  because the line is written anew in every prefix, as the wrapped keys
+  are. `none` has no key to be authenticated with, and says nothing that
+  absence does not.
+
+  A reader without the data key cannot check the line. For a node this
+  changes little: from `sealed` on it refuses the app anyway, for want of
+  the key. It goes on with an app that is `unused`, because an app that is
+  not sealed must not stop where no key is configured. `state status` works
+  without a key and then says that the line was not checked.
+
+  `current` moves with If-Match, as secrets' `current` does. Nodes seal new
+  objects under the key it names; they open an object under whichever data key
+  its header names. They read it at start; **at each lease epoch, before
+  anything is sealed in it** (section 8); and together with the app's six
+  other keys, when the app's change marker (`apps/<tenant>/<app>/changed`)
+  changed and once a minute whatever the marker says. Every writer of
+  `current` rewrites the marker after it, as the writers of the six do. No
+  command counts on a delay: one that needs every node to have seen a change
+  waits until each live node says so in its heartbeat (section 9).
 
 A data key is only ever input to HKDF, each use with a label of its own: no
 cipher and no other hash is given it.
@@ -199,11 +216,12 @@ offset  size  field
   the nonce is twelve zero bytes.
   [Below](#why-no-key-and-nonce-pair-repeats) is the argument.
 - **The salt** is HMAC-SHA256, under a key derived from the data key for
-  this alone (HKDF-SHA256 with an empty salt and the info
+  this alone (HKDF-SHA256 with the salt `"wasmkeep-state"` and the info
   `"wasmkeep-state salt 1"`), of three fields, each after its length as 8
   big-endian bytes: 32 bytes from the system's generator, the associated
   data, and the LTX file. The opener reads the salt and never makes it, so
-  this is a rule for writers and no part of the format.
+  this is a rule for writers and no part of the format. A known object pins
+  it all the same.
 - **When a name is written twice.** History names are written once
   (conditional creates), but the same name can be sealed twice: a
   snapshot key names the position's generation, not its uploader, so two
@@ -217,21 +235,23 @@ offset  size  field
   are this upload's" (ADR 0046). Sealing again on a retry would make a
   landed first attempt look like another writer's object.
 - **Associated data**, each field length-prefixed as 4 big-endian bytes:
-  `wasmkeep-sealed 1`, tenant, app, the object's key relative to the
-  app's state root (`actors/<class>/<name>/wal/...` or `.../snapshot/...`,
-  with the name encoded as in the key, or `restores/...` for the staged
-  object), `n` as 8 big-endian bytes, the data key id's 16 bytes. An object
-  opens only at its own name, in its own app, under its own key: a segment
-  copied to another actor, another position or another app fails. The
-  bucket prefix is **not** bound, so that a backup restores into another
-  bucket or prefix without rewriting history (section 7). It costs this: a
-  restored copy of an app has the same tenant, app, names, numbers and data
-  keys, and after the two part the same object names come again with other
-  content. Someone who can write to both can put one's object in the
-  other's place, and it opens. A new data key for the copy closes that
-  (section 8). **The name is given by the caller, never
-  taken from where the bytes were read:** a backup replays from a scratch
-  store, and an archive holds objects under their digests.
+  `wasmkeep-sealed 1`, tenant, app, the object's key relative to the app's
+  state root (`actors/<class>/<name>/wal/...` or `.../snapshot/...`, with the
+  name encoded as in the key, or `restores/...` for the staged object), `n` as
+  8 big-endian bytes, the data key id's 16 bytes. An object opens only at its
+  own name, in its own app, under its own key: a segment copied to another
+  actor, another position or another app fails. The bucket prefix is **not**
+  bound, so that a backup restores into another bucket or prefix without
+  rewriting history (section 7). It costs this: a restored copy of an app has
+  the same tenant, app, names, numbers and data keys, and after the two part
+  the same object names come again with other content. Someone who can write
+  to both can put one's object in the other's place, and it opens. A copy
+  draws a data key of its own, which closes this for the copy's new objects in
+  the live app. The live app's objects still open in the copy, until `state
+  rotate-key --finish` there has sealed its history again and raised its
+  oldest number (section 8). **The name is given by the caller, never taken
+  from where the bytes were read:** a backup replays from a scratch store, and
+  an archive holds objects under their digests.
 - **Size:** 80 bytes more than the LTX object. The decoder refuses an
   object whose length is below the header and tag, or above the reader's
   existing limit plus 80. Where a request states the size of an object (the
@@ -495,7 +515,10 @@ objects restore as they are: their associated data binds the app and the
 name, not the prefix. The wrapped keys are bound to the prefix (as
 secrets are), so `backup restore` into another prefix asks for the
 source's secrets key and writes the data keys wrapped for the target
-prefix and the target's secrets key (`--from-secrets-key FILE`). A
+prefix and the target's secrets key (`--from-secrets-key FILE`). It keeps
+the bytes of the history. It draws a new number for the copy and names it in
+the copy's `current`, with the run's oldest number and use: what the copy
+writes from then on does not open in the app it was made from (section 8). A
 restore under another tenant or app name is refused for a sealed app:
 every object's associated data names its app.
 
@@ -518,40 +541,48 @@ of that step):
   fresh root and converts it there.
 - Target sealed, run plain or partly plain, target not sealed-only:
   allowed; the re-sealing pass converts it.
-- **`current` is merged**, after the keys and before the history: the
-  higher number, the higher oldest number, and the later use, with one
-  exception. In place, a restore moves the use to `sealed` at most, never to
-  `sealed-only`: the run that undoes it may hold plain history, which
-  `sealed-only` refuses. `state seal --finish` moves it again, once it has
-  checked. Into a fresh root the use goes to `sealed` first and, if the run
-  said `sealed-only`, there at the end, once every restored object was
-  checked. So no restore, finished, interrupted, given up or undone, leaves
-  `current` absent, `none` or `unused` over sealed history. An undo does not
-  take the sealing back: an app that was not sealed and into which a sealed
-  run was restored stays sealed, and the command says so before it starts.
-  A run whose `current` is `none` or `unused` is a run of an app that is not
+- **`current` is merged**, after the keys and before the first history
+  object: field by field, the higher number, the higher oldest number, the
+  later use, and a MAC under the key of the number that results. Into a
+  fresh root that is `none`, then the keys, then the line with its use.
+
+  One exception: in place, a restore moves the use to `sealed` at most,
+  unless the target was `sealed-only` already. The run that undoes it may
+  hold plain history, which `sealed-only` refuses, so an interrupted restore
+  could not be undone. `state seal --finish` moves it on, once it has
+  checked, and the command says so.
+
+  So no restore, finished, interrupted, given up or undone, leaves `current`
+  absent, `none` or `unused` over sealed history. An undo does not take the
+  sealing back: an app that was not sealed and into which a sealed run was
+  restored stays sealed, and the command says so before it starts. A run
+  whose `current` is `none` or `unused` is a run of an app that is not
   sealed, and carries neither it nor its keys.
 - A target's `current` never goes back in a restore; a run's data keys
   are added beside the target's, never in place of them (their numbers
   are reserved as in section 7; a number already reserved with another
   data key id refuses the restore).
-- A run sealed under numbers the target no longer accepts (it was taken
-  before a rotation that finished, or before the app was deleted and
-  created again) is sealed again, object by object, under the target's
-  current number as it is written: the command holds the keys, and opens
-  each object anyway. Never by lowering the target's oldest number. Only
-  this command opens an object below that number, and only one of an archive
-  the operator names: no node does, and no other reader.
+- Objects of a run that are sealed under a number below the target's oldest
+  (the run was taken before a rotation that finished, or before the app was
+  deleted and created again) are sealed again under the target's current
+  number as they are written; the others keep their bytes. The target's
+  oldest number is never lowered.
 
-**What restoring such a run means.** Whoever held a leaked key could write
-to the archive objects that open as well as the real ones, and the restore
-makes them current. After a leak, an archive is trusted as it stands. The
-run's own digests tell less than they seem to: each object's is in the run's
-manifests, theirs in `complete`, and its in `root`, so damage is found, and
-so is any change if the digest in `root` was kept somewhere the archive's
-writers cannot reach. Without that, whoever can write to the archive can
-rewrite the chain. And no digest says that an object was genuine when the
-backup read it. The command says so when it seals a run again.
+**Who opens an object below the oldest number:** `backup restore`, `backup
+verify` with the key, and `actor restore --from` an archive, each on an
+archive the operator names. What they write into the live app is sealed
+again. No node does, and no reader of the live app.
+
+**What restoring such a run means.** Whoever held a leaked key could write to
+the archive objects that open as well as the real ones, and the restore makes
+them current. After a leak, an archive is taken on the operator's word: its
+manifests and its digests are plain. The run's own digests tell less than they
+seem to: each object's is in the run's manifests, theirs in `complete`, and
+its in `root`, so damage is found, and so is any change if the digest in
+`root` was kept somewhere the archive's writers cannot reach. Without that,
+whoever can write to the archive can rewrite the chain. And no digest says
+that an object was genuine when the backup read it. The command says so when
+it seals a run again.
 
 ### 8. Opting in, converting, and turning it off
 
@@ -574,15 +605,25 @@ backup read it. The command says so when it seals a run again.
   between two of them. Up to step 4 the app goes on in the clear, whatever
   becomes of the command; from step 4 it is sealed, and refuses to go back.
   Run again, the command goes on from the line it finds.
-- **Nodes** read `current` at start and once per lease epoch, as they read
-  ADR 0035's setting, and when the app's change marker says so (section 2).
-  When it is absent they list `state-keys/`: with anything there, they read
-  `current` once more and then refuse the app. From `sealed` on, every
-  object they write for the app is sealed. A node that has not seen it yet
-  writes plain objects, which stay readable and are converted: `--finish`
-  relies on what each node reported, not on a time by which it must have
-  read. A node that knows the app is sealed and cannot open its current data
-  key fails closed (below).
+- **Nodes** read `current` at start, at each lease epoch and when the app's
+  change marker says so (section 2). **At a lease epoch they read it before
+  the first object they seal or write.** A node that was paused past its
+  lease may have missed the end of a rotation or of a conversion, since
+  `--finish` waits for live nodes only: going on with what it knew, it would
+  acknowledge a write sealed under a number that is refused by then, or a
+  plain one after `sealed-only`, and nobody could read it.
+
+  When `current` is absent, a node lists `state-keys/`, at start and at a
+  lease epoch only, and for an app that is not sealed that is one empty
+  listing. With anything there, it reads `current` once more, since a `state
+  seal` may have begun between the two, and then refuses the app. The reads in
+  between ask for `current` alone: absent then as before says that nothing
+  changed, and absent after it was there refuses the app. From `sealed` on,
+  every object they write for the app is sealed. A node that has not seen it
+  yet writes plain objects, which stay readable and are converted: `--finish`
+  relies on what each node reported, not on a time by which it must have read.
+  A node that knows the app is sealed and cannot open its current data key
+  fails closed (below).
 - **Converting.** Plain history stays readable. The re-sealing pass of
   section 7 runs, picking actors with any plain object. `wasmkeep state
   seal --finish` refuses while:
@@ -632,29 +673,43 @@ older state of it back (section 10). Three rules bound that, for the pull
 requests that build the parts they concern:
 
 1. **An oldest number accepted**, one way, in `state-keys/current` (section
-   2). A reader refuses an object sealed under a lower number as corrupt.
-   `rotate-key --finish` raises it. So do `deploy --recreate` of a sealed app
-   and a restore into another prefix, each of which first draws a new
-   number and seals under it: objects of the deleted app, or of the app the
-   copy was made from, then no longer open there.
-2. **A node does not believe an app that stopped being sealed.** `current`
-   only moves forward. A node that saw it further on, in this process or in
-   a mark in its data directory, refuses the app when it reads it further
-   back, absent included; so does one that finds it absent and anything else
-   under `state-keys/`.
+   2). A reader of the live app refuses an object sealed under a lower number
+   as corrupt. Two commands raise it:
+   - `rotate-key --finish`, once nothing is sealed under a lower one;
+   - `deploy --recreate` of a sealed app, which draws a new number first. No
+     live history is left, so nothing is lost, and no object of the deleted
+     app opens in the new one.
 
-   If all of `state-keys/` is gone, a node that never saw the app takes it
-   for one that is not sealed. So a node or a reader that meets a sealed
-   object in an app whose `current` does not say that it is sealed treats
-   the **app** as broken, not that object: it refuses the app, says that its
-   data keys are missing and that they were under
-   `formats/<tenant>/<app>/state-keys/`, and points to a backup, which
-   carries them. It has read the object's first bytes anyway. This leaves
-   one case open: until such a node reads a first sealed object, it serves
-   the app as one that is not sealed, and writes new actors in the clear.
-3. **These records are as strong as the bucket's permissions, and no
-   stronger.** They are plain objects. They stop mistakes, and a leaked data
-   key in hands that cannot write to `formats/`; not someone who can.
+   A restore into another prefix draws a new number and does **not** raise
+   it, since the copy's history keeps its bytes. The copy's new objects do
+   not open in the live app; the live app's open in the copy until
+   `rotate-key --finish` there.
+2. **A node does not believe an app that went back.** That `current` only
+   moves forward is what the commands do, and the bucket does not hold
+   anybody to it. So a node keeps the furthest line it has seen, in the
+   process and in a mark in its data directory, and refuses the app when it
+   reads one that is lower in number, in oldest number or in use, `none` and
+   absent included. It refuses it also when `current` is absent and anything
+   else is under `state-keys/`.
+
+   A node that never saw the app cannot tell. So whoever meets a **sealed
+   object while `current` is absent, `none` or `unused`** treats the app as
+   broken, not that object alone: it refuses the app, names the object, says
+   that the app's data keys or its `current` are missing, that they were
+   under `formats/<tenant>/<app>/state-keys/`, and that a backup carries
+   them. It has read the object's first bytes anyway. One sealed object put
+   into an app that was never sealed therefore stops that app: accepted,
+   since the error names the object and the refusal ends once it is gone.
+3. **These records are as strong as the bucket's permissions, and little
+   more.** The MAC keeps a bucket writer from making a line; it does not keep
+   them from putting an old one back, or from deleting it, which rule 2
+   catches only where a later one was seen. Whoever holds a leaked data key
+   can also make a line that names it.
+
+**Every writer of `current`** (`state seal` and `state rotate-key`, their
+`--finish`, `deploy --recreate`, `backup restore`) reads the line, checks its
+MAC, changes the fields that are its own, and writes the whole with
+If-Match on what it read. None writes a line from what it knew before.
 
 ### 9. The gate and mixed versions
 
@@ -663,7 +718,7 @@ Three rows in the gate table (ADR 0043, section 2):
 | Form | Rule |
 |---|---|
 | History content `WKSEAL\x00\x01` | Gate on the floor at the release that builds it and the word `sealed-state`; written only for an app whose `current` says `sealed` or `sealed-only` |
-| `wasmkeep-state-key 1`, and beside it the reservation `state-keys/<n>.id` and `state-keys/current`, exact bodies | Gate, same floor and word. Another use, or another field, is a new form |
+| `wasmkeep-state-key 1`, and beside it the reservation `state-keys/<n>.id` and `state-keys/current`, exact bodies | Gate, same floor and word. `current` holds every setting of an app's sealing: a new use or a new field in it is a new form, with a gate of its own, and a reader refuses the app on one it does not know |
 | Backup run format 3 (carries the state keys and `current`) | Not a cluster format (CLI only): a newer CLI reads 1 to 3, an older one refuses 3 |
 
 - **Why a gate.** A node of the previous minor version reading a sealed
@@ -729,27 +784,38 @@ name. They can:
 
 - **Roll an actor back.** Delete the end of its history and rewrite its
   ownership record, which is plain. What is left is authentic, and older.
-- **Swap an app and its restored copy.** Both have the same names and data
-  keys until the copy has a number of its own (rule 1 of section 8).
-- **Bring a deleted app's data back** after its name is created again: its
-  keys are kept, and generations start over, so names come again (rule 1).
+- **Swap an app and its restored copy.** The live app's objects open in the
+  copy under the same names, until `rotate-key --finish` on the copy. The
+  copy's own open nowhere else (rule 1 of section 8).
+- **Put a deleted app's objects in the place of the live ones** after its
+  name was created again: names come again, since generations start over.
+  Creating it again raises the oldest number (rule 1), so this takes putting
+  an older `current` back too.
 - **With a leaked data key, forge** any object under that number, until the
-  oldest number accepted is above it (rule 1).
+  oldest number accepted is above it (rule 1), and a `current` that names it,
+  for a node that never saw a later one (rule 2).
 - **Go back to plain.** Until `state seal --finish`, a plain file put in a
-  sealed object's place is read. After it, writing `current` as it was
-  before, or deleting all of `state-keys/`, has the same effect on a node
-  that never saw it further on (rule 2). Deleting everything there also
+  sealed object's place is read. After it, putting back a `current` from
+  before, which is authentic, or deleting all of `state-keys/`, does the
+  same to a node that never saw a later one. Deleting everything there also
   loses the keys.
-- **Lower the oldest number accepted**, in the same way (rule 3).
+- **Lower the oldest number accepted**, by putting an older `current` back,
+  in the same way.
+
+**What stays open** when an authentic `unused` line is put back, or all of
+`state-keys/` is deleted: a node that never saw the app sealed serves it as
+one that is not, writes new actors and their history in the clear, and
+acknowledges them, until it meets a first sealed object. Every fresh node is
+such a node: a new machine, or one whose data directory is new.
 
 And with read access only, they can read every copy made before the app was
 converted: a backup, an old version of an object in a bucket that keeps
 them, a copy elsewhere.
 
 Permissions that let nodes write under `state/` and only operators under
-`formats/` narrow the last two of the list. Nothing here detects a
-rollback: that takes
-a record outside the bucket, which this one does not add.
+`formats/` narrow the last two of the list. Nothing here detects the
+rollback of an actor: that takes a record outside the bucket, which this one
+does not add.
 
 ### 11. Failure cases
 
@@ -757,7 +823,9 @@ a record outside the bucket, which this one does not add.
 |---|---|
 | `state seal` dies while its key is drawn, or before `sealed` | The app is not sealed and goes on in the clear: `current` is absent, `none` or `unused`. No object was sealed. Run again, the command goes on |
 | `state seal` dies after `sealed` | The app is sealed, works, and does not go back. `state status` says that the conversion is not finished |
-| All of `state-keys/` is gone | A running node refuses the app. A new one does once it meets a sealed object, naming what is missing and where a copy is (rule 2 of section 8) |
+| All of `state-keys/` is gone, or an older `current` was put back | A node that saw a later one refuses the app. A new one does once it meets a sealed object, naming what is missing and where a copy is (rule 2 of section 8) |
+| `state-keys/current` was altered | Its MAC is wrong: the app is refused by everyone who holds its key |
+| A node paused past its lease comes back after a rotation or a conversion finished | It reads `current` at its next lease epoch, before it writes, and seals under what it finds |
 | `state-keys/current` is gone and the keys are there | The app is refused, not taken for one that is not sealed. Nothing draws a new key in its place |
 | A node has not read `sealed` yet and writes a plain object | Accepted until `--finish`, and converted by the re-sealing pass. `state seal` waits for every live node to say that it seals |
 | An upload is retried after an ambiguous failure | The same sealed bytes are sent; a landed first attempt is recognized as this upload's. Never sealed again |
@@ -776,14 +844,14 @@ a record outside the bucket, which this one does not add.
 | `state-keys/current` names a number whose object is missing | As ADR 0016's missing set: read again, then fail closed after 30 s. Never seal under an older key silently |
 | Data key rotation interrupted at any step | Every key opens (none is deleted); running the command again resumes from the reservation it finds; `--finish` reports what still needs the old key |
 | The secrets key is lost | The sealed state is lost. Documented; `state seal` requires `--key-is-backed-up` |
-| A backup restored into another prefix | History restores unchanged; data keys are re-wrapped with `--from-secrets-key` |
+| A backup restored into another prefix | History keeps its bytes; data keys are wrapped again with `--from-secrets-key`, and the copy gets a number of its own |
 | A backup restored under another app name | Refused for a sealed app |
 | A node of the previous minor version starts after opt-in | Refused by the floor. If started by force, it answers 500 for sealed actors and deletes nothing (the gate table's row) |
 
 ## Consequences
 
-- An app's history in the bucket and in its backups reads as nothing
-  without the secrets key.
+- An app's history in the bucket, and in the backups taken after its
+  conversion, reads as nothing without the secrets key.
 - Integrity is per object. A bucket writer cannot alter an object or open it
   under another name. It can delete, roll an actor back, put another
   authentic object of the same name in an object's place, and bring plain
@@ -823,8 +891,9 @@ a record outside the bucket, which this one does not add.
   when a machine and its clone go on with one actor, and seal different
   content under one name.
 - **Binding the bucket prefix.** Every restore into another prefix would
-  open and seal the whole history again. A new number for the copy (section
-  8) closes the same gap for new objects.
+  open and seal the whole history again. A new number for the copy closes
+  half of the same gap at once, and `rotate-key --finish` on the copy the
+  rest, for whoever needs it (section 8).
 - **ChaCha20-Poly1305, as secrets.** As sound here, and what this record
   first chose. AES-256-GCM was taken for what operators are asked for
   (section 3).
@@ -863,11 +932,18 @@ Tests the build must add:
   that has no secrets; `--finish` refuses while one has no copy.
 - The re-sealing pass leaves an actor's incarnation, its labels and its
   files' namespace as they were.
+- A node paused past its lease while `rotate-key --finish` raises the oldest
+  number, and one while `state seal --finish` moves to `sealed-only`: back,
+  it reads `current` before its first write, and what it acknowledges can be
+  read.
+- `current` lower than one seen, in number, oldest number or use, in the
+  process and after a restart, refuses the app; so do a wrong MAC, another
+  app's line, and a use this version does not know.
 - `current` after a restore of a sealed run into a fresh root, in place,
   interrupted, given up and undone: never absent, `none` or `unused` over
   sealed history, and never `sealed-only` over plain history.
-- A sealed object met in an app whose `state-keys/` is empty refuses the
-  app, by a node and by each reader.
+- A sealed object met while `current` is absent, `none` or `unused` refuses
+  the app, by a node and by each reader, and names the object.
 - A sealed object, whole and corrupt, on a bucket whose LIST and GET report
   different ETags.
 - Every reader of the table above, run on a sealed app: restore,
@@ -955,8 +1031,10 @@ And from the security review of the sealed object:
 
 - The salt takes the object's name and content beside the random bytes,
   because a machine's generator can repeat (section 3).
-- A restore of a run from before the oldest number accepted seals it again,
-  and says what that trusts (section 7).
+- `current` is authenticated, and read at each lease epoch before anything is
+  written (sections 2 and 8).
+- A restore keeps the bytes it can, seals again what is below the oldest
+  number accepted, and says what that trusts (section 7).
 - What someone who can write to the bucket can still do is listed (section
   10), with three rules that narrow it (section 8). The record had claimed
   that they could not move an object or add plain history.
