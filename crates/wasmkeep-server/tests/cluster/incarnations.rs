@@ -47,18 +47,28 @@ async fn node_as(
     .await
 }
 
-/// What `t/<to>` sees in header `name` on a call from `t/<from>`.
+/// What `t/<to>` sees in header `name` on a call from `t/<from>`. Just after
+/// a restore the callee's node can still be ending its hold: it says to
+/// retry, and no event ran.
 async fn header_seen(addr: SocketAddr, from: &str, to: &str, name: &str) -> String {
-    let r = send_runnable(
-        addr,
-        "POST",
-        &format!("/actor/t/{from}/call?to=t/{to}&path=%2Fheader%3Fname%3D{name}"),
-        "",
-    )
-    .await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    let seen = r.body.trim().strip_prefix("200:");
-    seen.unwrap_or_else(|| panic!("{}", r.body)).to_owned()
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let r = send_runnable(
+            addr,
+            "POST",
+            &format!("/actor/t/{from}/call?to=t/{to}&path=%2Fheader%3Fname%3D{name}"),
+            "",
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let body = r.body.trim();
+        if let Some(seen) = body.strip_prefix("200:") {
+            return seen.to_owned();
+        }
+        let again = body.starts_with("failed:") && body.ends_with("retry");
+        assert!(again && tokio::time::Instant::now() < deadline, "{body}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The incarnation of `t/<name>`: what it is told it is, which is also
