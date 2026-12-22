@@ -494,7 +494,7 @@ after the bucket stored their last lease write. `--abort` keeps its two fixed 40
 From 0.18.0 a restore keeps up to 32 requests in flight; before, it sent one
 at a time. Measured on one machine against moto, with 200 ms added to every
 request (what a PUT to a bucket in another region can take), 0.17.6 and
-0.18.0 restoring the same run
+0.18.0 restoring the same app
 ([`bench/results/2026-12-22-backup-restore-moto-200ms.csv`](../../bench/results/2026-12-22-backup-restore-moto-200ms.csv),
 made by `bench/restore.py`):
 
@@ -506,10 +506,16 @@ made by `bench/restore.py`):
 | 10,000 actors of one object | 10,000 | about 5 h (*) | 6 min 47 s |
 | 200 actors of one object, in place | 200 | 15 min 31 s | 55 s |
 | 24 databases of 40 MiB | 24 | 2 min 18 s | 1 min 30 s |
+| 6 databases of 300 MiB | 6 | 2 min 24 s | 2 min 18 s |
 
 (*) Not timed: the 90,000 requests it sends one after the other, counted, at
 200 ms each. Both versions wrote the same objects, byte for byte, apart from
 the restore's own ID.
+
+**The gain is in the number of objects, not in their size.** Many actors, or a
+long history, restore many times faster. Large databases do not: one over 32
+MiB travels alone, and one over 256 MiB is also verified alone, so a few very
+large databases take as long as before.
 
 **Rule of thumb**, with *t* the time your bucket takes to answer one small
 request:
