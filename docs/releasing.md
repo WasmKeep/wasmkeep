@@ -210,12 +210,12 @@ how nodes behave in a cluster (step 7 above), and it decides what the
 release's upgrade guide may say (below):
 
 ```bash
-./scripts/mixed-version.sh            # from v0.17.0 to this checkout's version
+./scripts/mixed-version.sh            # from v0.17.2 to this checkout's version
 ./scripts/mixed-version.sh v0.16.1    # or OLD_VERSION=v0.16.1
 ```
 
 The checkout must report a different version from the old release. For a
-future candidate after 0.17.1, pass `v0.17.1` explicitly once that candidate's
+future candidate after 0.17.3, pass `v0.17.3` explicitly once that candidate's
 version is prepared.
 
 The old version must be 0.8.1 or later. It runs in one of two modes, by

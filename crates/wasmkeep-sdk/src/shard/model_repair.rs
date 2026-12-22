@@ -654,6 +654,20 @@ fn clear_aside_never_reopens_a_never_opened_copy_while_another_shard_holds_the_r
         matches!(&r, Err(Error::Refused(m)) if m.contains(&shard(0))),
         "{r:?}"
     );
+    // The source's shard not answering must not read as "no other copy":
+    // reopened then, the range would check clean once the source is back,
+    // and the source's fuller copy could be dropped.
+    let mut silent = report.clone();
+    silent.shards[0] = None;
+    silent
+        .lines
+        .retain(|l| !matches!(l, Line::Aside { shard: 0, .. }));
+    silent.lines.push(Line::Silent(0));
+    let r = crate::shard::aside_decision(&names, &silent, 1, lo, AsideHow::Reopen);
+    assert!(
+        matches!(&r, Err(Error::Refused(m)) if m.contains("not complete")),
+        "{r:?}"
+    );
     // The runbook's way out: the map put back to name the source, whose
     // range (opened, version 1 or more) reopens though the target's copy
     // is still aside.

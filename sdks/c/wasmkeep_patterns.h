@@ -727,8 +727,9 @@ bool wk_shard_admin_check(const wk_shard_admin *a, const uint64_t *highest, wk_s
                           wk_shard_error *err);
 /* Runs check and the repair's rule until the report is clean, with no
  * change left to end (#835), or nothing more can be done by it; *out is the last report (what is left in it is
- * the operator's). WK_SHARD_REFUSED without a complete report or with a
- * shard not held. Free *out. */
+ * the operator's). WK_SHARD_REFUSED without a complete report, or with a
+ * shard not held unless the report is clean (then it is returned and
+ * nothing changes). Free *out. */
 bool wk_shard_admin_repair(const wk_shard_admin *a, uint64_t highest, wk_shard_report *out, wk_shard_error *err);
 /* The keeper's policy (a keeper before 0.17 reads as off). */
 bool wk_shard_admin_policy(const wk_shard_admin *a, wk_shard_auto_status *out, wk_shard_error *err);

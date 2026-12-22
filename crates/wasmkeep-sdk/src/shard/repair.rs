@@ -116,18 +116,24 @@ fn overlaps(a: (u64, Option<u64>), b: (u64, Option<u64>)) -> bool {
     a.1.is_none_or(|h| b.0 < h) && b.1.is_none_or(|h| a.0 < h)
 }
 
+/// The first line saying that `check` did not see the whole map, if any: a
+/// copy such a report does not show may still exist.
+pub(crate) fn incomplete(report: &Report) -> Option<&Line> {
+    report.lines.iter().find(|l| {
+        matches!(
+            l,
+            Line::NoNumber | Line::NoMap | Line::NoKeeper | Line::Silent(_) | Line::Beyond(_)
+        )
+    })
+}
+
 /// The plan of a repair (ADR 0049, section 9) from a complete report of
 /// `check` with every shard held: a pure function, specified by
 /// `repair-vectors.txt`. Refused when the report is incomplete or a shard
 /// is not held. Empty when there is nothing the rule can do (the report
 /// may still be unclean: what is left is the operator's).
 pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
-    if let Some(l) = report.lines.iter().find(|l| {
-        matches!(
-            l,
-            Line::NoNumber | Line::NoMap | Line::NoKeeper | Line::Silent(_) | Line::Beyond(_)
-        )
-    }) {
+    if let Some(l) = incomplete(report) {
         return Err(Error::Refused(format!(
             "check is not complete ({l}): repair needs every shard, the keeper and the map"
         )));
