@@ -731,9 +731,12 @@ async fn room_scaling_an_emptied_edge_merges_across_the_pushers_hibernation() {
     drop(gone);
     // From here on no publish: only the idle rounds. Watch the pusher's
     // instances. Each look names the instance it reached (and the alarms it
-    // ran), and the looks are 2.5 s apart, well over the 1 s the node keeps
-    // an idle actor: an instance that left memory is gone by the next look.
-    // An instance that is reached twice stayed in memory between them.
+    // ran), and the looks are 4 s apart. A look wakes an instance; an idle
+    // round or the merge's burst can follow within the next second and keep
+    // it until about 2.3 s after the look (a burst of a few hundred ms, then
+    // the 1 s idle timeout, more on a stalled runner). By the next look it is
+    // gone, unless it never left: the rounds are 3 s apart, so an instance
+    // that stays in memory is reached by both looks.
     // The alarms an instance ran prove nothing: the merge itself is a burst
     // of chained alarms, and a slow runner can make a look land in the
     // second after it, on an instance that is about to hibernate.
@@ -741,7 +744,7 @@ async fn room_scaling_an_emptied_edge_merges_across_the_pushers_hibernation() {
     let started = Instant::now();
     let mut seen: Vec<String> = vec![];
     loop {
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(Duration::from_millis(4000)).await;
         let (_, look) = get(addr, "/r6/alarms?room=quiet").await;
         let (alarms, instance) = look.split_once('@').expect("alarms@instance");
         eprintln!(
@@ -750,7 +753,7 @@ async fn room_scaling_an_emptied_edge_merges_across_the_pushers_hibernation() {
         );
         assert!(
             !seen.iter().any(|i| i == instance),
-            "pusher instance {instance} was reached twice, 2.5 s apart: it stayed in memory (looks: {seen:?})"
+            "pusher instance {instance} was reached twice, 4 s apart: it stayed in memory (looks: {seen:?})"
         );
         seen.push(instance.to_owned());
         let merged = children().await == 1;
