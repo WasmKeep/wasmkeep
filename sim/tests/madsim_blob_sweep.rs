@@ -5,8 +5,10 @@
 //! only when uploaded), deletes (the sweep record before the reset),
 //! uploads, of rows or of a reset, that land for a while after their hold
 //! ended, until a later hold's own upload, housekeeping that takes the
-//! actor and writes nothing, browsers uploading through links
-//! long after they were issued, `actor restore` of an earlier state, and
+//! actor and writes nothing, the removal of an ended actor's record and
+//! history (ADR 0054) and the actor created at the address after it, an
+//! actor from before 0.17.6 that names no incarnation, browsers uploading
+//! through links long after they were issued, `actor restore` of an earlier state, and
 //! the sweep pass (`wasmkeep_cluster::blob_sweep`'s ages, judgement and
 //! folders) judging `pending` records from a fenced restore.
 //!
@@ -16,14 +18,14 @@
 //!   was at that incarnation;
 //! - **nothing written above a delete** by a judgement: the actor would
 //!   look written since it ended;
+//! - **a life keeps its incarnation**: every file a row of it names is
+//!   under the incarnation the actor is at, unless a restore brought the
+//!   row back;
 //! - **no live file deleted**: every file a row of the bucket's state
 //!   names, under the incarnation that state names, is still there.
 //!
-//! The correct run must delete, judge both ways and sweep. Three broken
-//! variants must be caught on some seed: no incarnation (every delete
-//! keeps `0`), `swept` written on a reset sent but not acknowledged, and
-//! a restore that brings back the staged database's incarnation instead
-//! of keeping the current one.
+//! The correct run must delete, judge both ways, sweep and remove. Every
+//! broken variant ([`Broken`]) must be caught on some seed.
 //!
 //! [ADR 0030]: ../../docs/adr/0030-files-and-static-assets.md
 //!
@@ -56,17 +58,29 @@ enum Broken {
     NoWait,
     /// Where it should wait, a judgement of a delete fences instead.
     FencesDelete,
+    /// An actor created after its ended record and history were removed
+    /// begins at `0`, as before 0.17.6.
+    ZeroAfterRemoval,
+    /// An actor with history that names no incarnation draws one.
+    DrawsWithHistory,
+    /// An actor without history draws one although it has run: its
+    /// database was adopted from a node's disk.
+    DrawsThoughRan,
 }
 
 /// An actor's database state: its incarnation (`0` also when absent), the
-/// files its rows name, whether a delete reset it, and which life of the
-/// address it is (each delete starts the next).
+/// files its rows name, whether a delete reset it, which life of the
+/// address it is (each delete starts the next), whether `on-init`
+/// finished (`init_version`), and whether this life was restored to an
+/// earlier state (a restored row may name a file it cannot see).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Db {
     incarnation: String,
     rows: BTreeSet<u64>,
     deleted: bool,
     life: u64,
+    ran: bool,
+    restored: bool,
 }
 
 /// How long an upload may still land after the hold that sent it ended.
@@ -87,8 +101,14 @@ struct World {
     rng: Rng,
     broken: Broken,
     now: u64,
-    /// The bucket's history: acknowledged states, last is the head.
+    /// The bucket's history: acknowledged states, last is the head. Empty:
+    /// the bucket has nothing of the actor.
     history: Vec<Db>,
+    /// A database on the node's disk that the bucket never had: an
+    /// acquisition that finds no history adopts it.
+    disk: Option<Db>,
+    /// The last life given out.
+    next_life: u64,
     /// The hold that wrote the bucket's head, the one that wrote the head
     /// the current hold knows (restored, or its own upload), the last hold
     /// taken, and when the last one ended.
@@ -115,11 +135,12 @@ struct World {
     judged_deleted: u32,
     judged_kept: u32,
     swept: u32,
+    removed: u32,
 }
 
 impl World {
     fn new(seed: u64, broken: Broken) -> Self {
-        Self {
+        let mut w = Self {
             rng: Rng::new(seed),
             broken,
             now: 0,
@@ -128,7 +149,11 @@ impl World {
                 rows: BTreeSet::new(),
                 deleted: false,
                 life: 0,
+                ran: true,
+                restored: false,
             }],
+            disk: None,
+            next_life: 0,
             head_hold: 0,
             known: 0,
             hold: 0,
@@ -153,11 +178,59 @@ impl World {
             judged_deleted: 0,
             judged_kept: 0,
             swept: 0,
+            removed: 0,
+        };
+        // An actor from before 0.17.6, at `0` with a file there; its
+        // `on-init` may never have finished; the bucket may have nothing
+        // of it yet, a node alone having run it so far.
+        let mut db = w.history[0].clone();
+        db.ran = w.rng.chance(50);
+        db.rows.insert(w.next_file);
+        let first = (blob_sweep::FIRST.to_owned(), w.next_file);
+        w.written.insert(first.1, (first.0.clone(), 0));
+        w.files.insert(first, 0);
+        w.next_file += 1;
+        if w.rng.chance(30) {
+            db.ran = true;
+            w.history.clear();
+            w.disk = Some(db);
+        } else {
+            w.history[0] = db;
         }
+        w
+    }
+
+    /// A world whose actor has history at `0` and no file.
+    fn empty(seed: u64, broken: Broken) -> Self {
+        let mut w = Self::new(seed, broken);
+        w.files.clear();
+        w.written.clear();
+        w.disk = None;
+        w.history = vec![Db {
+            incarnation: blob_sweep::FIRST.into(),
+            rows: BTreeSet::new(),
+            deleted: false,
+            life: 0,
+            ran: true,
+            restored: false,
+        }];
+        w
     }
 
     fn head(&self) -> &Db {
         self.history.last().unwrap()
+    }
+
+    /// The server's rule for the database a hold starts from
+    /// (`begin_incarnation`): whether it draws an incarnation before the
+    /// first snapshot.
+    fn begins(&self, db: &Db) -> bool {
+        let has_history = !self.history.is_empty() && self.broken != Broken::DrawsWithHistory;
+        let ran = db.ran && self.broken != Broken::DrawsThoughRan;
+        let stored = (db.incarnation != blob_sweep::FIRST).then_some(db.incarnation.as_str());
+        !has_history
+            && self.broken != Broken::ZeroAfterRemoval
+            && blob_sweep::begins(stored, ran.then_some("a version"))
     }
 
     /// The incarnation an instance of `db` uses (`None`: it draws a fresh
@@ -177,6 +250,13 @@ impl World {
             }
             blob_sweep::Start::Draw => None,
         }
+    }
+
+    /// Each delete and each creation starts a life of its own, also when a
+    /// late commit took the actor back in between.
+    fn new_life(&mut self) -> u64 {
+        self.next_life += 1;
+        self.next_life
     }
 
     fn fresh_incarnation(&mut self) -> String {
@@ -225,20 +305,51 @@ impl World {
         self.end_hold();
         self.hold += 1;
         self.known = self.head_hold;
-        let mut db = self.head().clone();
+        let created = self.history.is_empty();
+        let mut db = match (self.history.last(), &self.disk) {
+            (Some(head), _) => head.clone(),
+            (None, Some(disk)) => disk.clone(),
+            (None, None) => Db {
+                incarnation: blob_sweep::FIRST.into(),
+                rows: BTreeSet::new(),
+                deleted: false,
+                life: self.new_life(),
+                ran: false,
+                restored: false,
+            },
+        };
+        if self.begins(&db) {
+            db.incarnation = self.fresh_incarnation();
+        }
+        // The first snapshot, before any code runs; without it, no hold.
+        if created {
+            if self.rng.chance(15) {
+                self.ended = self.now;
+                return;
+            }
+            self.disk = None;
+            self.land(self.hold, db.clone());
+        }
         // The instance's start: a fresh incarnation, written into the
         // database (uploaded with its next change), if it must draw one.
         match self.effective(&db) {
             Some(i) => db.incarnation = i,
             None => db.incarnation = self.fresh_incarnation(),
         }
+        // `on-init`, on the first start: it may write a file and then fail.
+        let fails = !db.ran && self.rng.chance(20);
+        db.ran = true;
         self.holder = Some((db, BTreeSet::new()));
+        if fails {
+            self.write_file();
+            self.end_hold();
+        }
     }
 
     /// Housekeeping of an actor nobody holds (the erase a delete owes, an
     /// expiry's visit): a hold that writes nothing, and a new record.
     fn visit(&mut self) {
-        if self.holder.is_none() {
+        if self.holder.is_none() && !self.history.is_empty() {
             self.hold += 1;
             self.known = self.head_hold;
             self.ended = self.now;
@@ -300,12 +411,14 @@ impl World {
             return;
         }
         self.upload_rows();
-        let life = self.holder.as_ref().unwrap().0.life + 1;
+        let life = self.new_life();
         let reset = Db {
             incarnation: blob_sweep::FIRST.into(),
             rows: BTreeSet::new(),
             deleted: true,
             life,
+            ran: false,
+            restored: false,
         };
         self.land(self.hold, reset);
         self.end_hold();
@@ -335,12 +448,14 @@ impl World {
         self.upload_rows();
         let old = self.holder.as_ref().unwrap().0.incarnation.clone();
         self.records.insert(old.clone(), (State::Pending, self.now));
-        let life = self.holder.as_ref().unwrap().0.life + 1;
+        let life = self.new_life();
         let reset = Db {
             incarnation: self.fresh_incarnation(),
             rows: BTreeSet::new(),
             deleted: true,
             life,
+            ran: false,
+            restored: false,
         };
         self.deletes += 1;
         match self.rng.below(4) {
@@ -383,16 +498,16 @@ impl World {
     /// A delete by a node with `blobs` that the bucket acknowledged.
     fn delete_now(&mut self) {
         self.upload_rows();
-        let (old, life) = {
-            let db = &self.holder.as_ref().unwrap().0;
-            (db.incarnation.clone(), db.life + 1)
-        };
+        let old = self.holder.as_ref().unwrap().0.incarnation.clone();
+        let life = self.new_life();
         self.records.insert(old.clone(), (State::Pending, self.now));
         let reset = Db {
             incarnation: self.fresh_incarnation(),
             rows: BTreeSet::new(),
             deleted: true,
             life,
+            ran: false,
+            restored: false,
         };
         self.deletes += 1;
         self.acknowledged(&old, reset);
@@ -408,6 +523,7 @@ impl World {
         let mut staged = self.history[i].clone();
         // The current actor, rewound: its rows, its life and its marks.
         staged.life = self.head().life;
+        staged.restored = true;
         staged.deleted = self.head().deleted;
         if self.broken != Broken::StagedIncarnation {
             staged.incarnation = self.head().incarnation.clone();
@@ -418,6 +534,23 @@ impl World {
         self.acquire();
         self.land(self.hold, staged);
         self.end_hold();
+    }
+
+    /// The removal of an ended actor (deleted and not used since): its
+    /// record and history go, a day later, when nothing sent before can
+    /// land. The next acquisition creates an actor. Sweep records, links
+    /// and files are not the removal's.
+    fn removal(&mut self) {
+        let ended = self
+            .history
+            .last()
+            .is_some_and(|h| h.deleted && h.rows.is_empty());
+        if self.holder.is_some() || !ended {
+            return;
+        }
+        self.late.clear();
+        self.history.clear();
+        self.removed += 1;
     }
 
     fn remove(&mut self, incarnation: &str) {
@@ -444,7 +577,8 @@ impl World {
             return Some(judged);
         }
         let settled = settled(self.head_hold, self.hold, Some(self.now - self.ended));
-        if !settled && self.broken != Broken::FencesDelete {
+        // Without a record naming nobody, nothing is taken.
+        if self.history.is_empty() || (!settled && self.broken != Broken::FencesDelete) {
             return None;
         }
         self.hold += 1;
@@ -507,7 +641,8 @@ fn simulate(seed: u64, broken: Broken) -> Result<World, String> {
     for _ in 0..400 {
         w.now += 1 + w.rng.below(10);
         w.land_late();
-        match w.rng.below(22) {
+        match w.rng.below(23) {
+            22 => w.removal(),
             20..=21 => w.visit(),
             0..=1 => w.acquire(),
             2 => w.lapse(),
@@ -537,7 +672,9 @@ fn check(w: &World) -> Result<(), String> {
     if w.fenced_delete {
         return Err("a judgement wrote above a delete".into());
     }
-    let head = w.head();
+    let Some(head) = w.history.last() else {
+        return Ok(());
+    };
     let Some(current) = w.effective(head) else {
         // The next instance draws a fresh incarnation: nothing is reachable.
         return Ok(());
@@ -548,6 +685,18 @@ fn check(w: &World) -> Result<(), String> {
             return Err(format!(
                 "file {id} of life {life} is in the namespace of life {} ({folder})",
                 head.life
+            ));
+        }
+    }
+    // D: a life keeps the incarnation it wrote its files under.
+    for id in &head.rows {
+        if let Some((folder, life)) = w.written.get(id)
+            && *life == head.life
+            && !head.restored
+            && *folder != current
+        {
+            return Err(format!(
+                "file {id} is under {folder}, its actor now at {current}"
             ));
         }
     }
@@ -573,13 +722,16 @@ fn seeds() -> u64 {
 #[test]
 fn deleted_actors_files_never_reach_the_next_incarnation() {
     let (mut deletes, mut deleted, mut kept, mut swept) = (0, 0, 0, 0);
+    let mut removed = 0;
     for seed in 0..seeds() {
         let w = simulate(seed, Broken::None).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
         deletes += w.deletes;
         deleted += w.judged_deleted;
         kept += w.judged_kept;
         swept += w.swept;
+        removed += w.removed;
     }
+    assert!(removed > 0, "no removal");
     // The run exercised what it checks.
     assert!(
         deletes > 0 && swept > 0,
@@ -600,6 +752,9 @@ fn each_broken_variant_is_caught() {
         Broken::NoRejudge,
         Broken::ZeroAfterOldDelete,
         Broken::FencesDelete,
+        Broken::ZeroAfterRemoval,
+        Broken::DrawsWithHistory,
+        Broken::DrawsThoughRan,
     ] {
         let caught = (0..seeds()).any(|seed| simulate(seed, broken).is_err());
         assert!(caught, "{broken:?} was never caught");
@@ -629,7 +784,7 @@ fn a_seed_replays() {
 #[test]
 fn an_incarnation_coming_back_never_loses_a_live_file() {
     let scenario = |broken| -> Result<World, String> {
-        let mut w = World::new(1, broken);
+        let mut w = World::empty(1, broken);
         w.acquire();
         w.write_file();
         w.links.clear();
@@ -669,7 +824,7 @@ fn an_incarnation_coming_back_never_loses_a_live_file() {
 #[test]
 fn rows_landing_above_a_judged_delete_name_no_removed_file() {
     let scenario = |broken| -> Result<(), String> {
-        let mut w = World::new(1, broken);
+        let mut w = World::empty(1, broken);
         w.acquire();
         w.write_file();
         w.upload_rows();
@@ -680,7 +835,9 @@ fn rows_landing_above_a_judged_delete_name_no_removed_file() {
             incarnation: w.fresh_incarnation(),
             rows: BTreeSet::new(),
             deleted: true,
-            life: first.life + 1,
+            life: w.new_life(),
+            ran: false,
+            restored: false,
         };
         let deleting = w.hold;
         w.lapse();

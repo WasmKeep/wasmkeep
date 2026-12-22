@@ -44,6 +44,11 @@
 //! periodic one and the three segments after it, and the erasure after
 //! the `delete-self` deletes it too. Nothing else moved.
 //!
+//! And an actor's first snapshot names its blob incarnation (ADR 0030,
+//! amendment of 2026-12-22, 0.17.6): two pages of what it and the segments
+//! after it hold differ, no request does. The incarnation, random, is
+//! masked.
+//!
 //! A second, separate trace (`golden_trace_idle_pass.txt`) records the
 //! idle pass of ADR 0042, section 3: writes, a hibernation, and the pass a
 //! retention window later, whose operations are its acquisition, one
@@ -531,7 +536,7 @@ fn ltx(bytes: &[u8], nonces: &[String], version: &str, labels: &mut Labels) -> S
             if volatile {
                 format!("{pgno}:volatile")
             } else {
-                let data = masked(data, version.as_bytes());
+                let data = without_incarnation(masked(data, version.as_bytes()));
                 format!(
                     "{pgno}:{:016x}",
                     wasmkeep_storage::ltx::page_checksum(*pgno, &data)
@@ -553,6 +558,19 @@ fn ltx(bytes: &[u8], nonces: &[String], version: &str, labels: &mut Labels) -> S
         h.node_id,
         pages.join(" ")
     )
+}
+
+/// `data` with the random id beside every `blob_incarnation` key replaced by
+/// as many `v`s.
+fn without_incarnation(mut data: Vec<u8>) -> Vec<u8> {
+    const KEY: &[u8] = b"blob_incarnation";
+    for i in 0..data.len().saturating_sub(KEY.len() + 16) {
+        let (key, rest) = data[i..].split_at_mut(KEY.len());
+        if key == KEY && rest[..16].iter().all(u8::is_ascii_hexdigit) {
+            rest[..16].fill(b'v');
+        }
+    }
+    data
 }
 
 /// `data` with every `needle` in it replaced by as many `v`s.

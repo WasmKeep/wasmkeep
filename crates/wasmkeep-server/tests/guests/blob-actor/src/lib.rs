@@ -2,7 +2,9 @@
 //! the actor's own namespace, through the SDK's raw `blobs` bindings (the
 //! SDK's own API comes later), plus `GET /self`: `class/name`, and
 //! `POST /alarm`: an alarm now, whose `on-alarm` writes `from-alarm`. An
-//! actor whose name starts with `init-` writes `from-init` from `on-init`.
+//! actor whose name starts with `init-` writes `from-init` from `on-init`,
+//! which then fails for a name that starts with `init-fails`, and traps for
+//! `init-traps`.
 //! `POST /touch`: a plain SQL write; `POST /delete`: `delete-self`; `POST /delete-durable`:
 //! `delete-self-durable`, then a `put` of `after` (answers `deleted PUT`,
 //! PUT the put's outcome).
@@ -17,9 +19,14 @@ struct BlobActor;
 
 impl Actor for BlobActor {
     fn on_init() -> Result<(), String> {
-        if actors::self_address().name.starts_with("init-") {
+        let name = actors::self_address().name;
+        if name.starts_with("init-") {
             write_from("from-init")?;
         }
+        if name.starts_with("init-fails") {
+            return Err("as asked".into());
+        }
+        assert!(!name.starts_with("init-traps"), "as asked");
         Ok(())
     }
 

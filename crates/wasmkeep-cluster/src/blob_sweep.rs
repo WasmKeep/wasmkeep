@@ -18,7 +18,9 @@
 //! Pure functions of strings and numbers, so the simulation in `sim/`
 //! makes the same decisions as the server.
 
-/// An actor's incarnation before any delete since files came.
+/// The incarnation of an actor whose database names none: one created
+/// before 0.17.6 and not deleted since files came. A new actor draws its
+/// own ([`begins`]), so that no life but the first ever starts here.
 pub const FIRST: &str = "0";
 
 /// How old a `pending` record must be before it is judged: younger, its
@@ -68,6 +70,20 @@ pub enum Start {
     /// Running it at [`FIRST`] would put it in the files of the actor
     /// before that delete, or under a record that sweeps them.
     Draw,
+}
+
+/// Whether an actor of which the bucket has no history draws its
+/// incarnation now, before its first snapshot: its database names none,
+/// and `on-init` never finished on it (`init_version`).
+///
+/// It is a new actor, or one created again after its ended record and
+/// history were removed (ADR 0054), and with them the incarnation its
+/// delete drew: at [`FIRST`] it would read what an earlier life left
+/// there. A database that names no incarnation and has run was made
+/// before this rule: it stays at [`FIRST`], where its files are. So does
+/// one with history in the bucket, which is never asked this.
+pub fn begins(incarnation: Option<&str>, init_version: Option<&str>) -> bool {
+    incarnation.is_none() && init_version.is_none()
 }
 
 /// The incarnation an instance starts with, from the database's host meta
@@ -359,6 +375,14 @@ mod tests {
         assert!(!settled(None, 5, Some(0), quiet), "no head known");
         // A visit when the last listing is due leaves time to wait.
         assert!(LAST_LIST_AFTER_MS + quiet < AGE_OUT_MS);
+    }
+
+    #[test]
+    fn only_a_database_that_never_ran_begins_an_incarnation() {
+        assert!(begins(None, None));
+        assert!(!begins(None, Some("0123")), "made before the rule");
+        assert!(!begins(Some("0123456789abcdef"), None), "drawn already");
+        assert!(!begins(Some("0123456789abcdef"), Some("0123")));
     }
 
     #[test]
