@@ -160,6 +160,9 @@ pub(super) struct State {
     /// Moves by load started here (test hooks).
     #[cfg(feature = "test-hooks")]
     load_starts: AtomicU64,
+    /// How many residents the last pass counted as leaving (test hooks).
+    #[cfg(feature = "test-hooks")]
+    load_leaving: AtomicU64,
 }
 
 impl Default for State {
@@ -207,7 +210,30 @@ impl Default for State {
             above: AtomicU64::new(u64::MAX),
             #[cfg(feature = "test-hooks")]
             load_starts: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            load_leaving: AtomicU64::new(0),
         }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+impl ActorService {
+    /// Tests: how many of this node's residents its last pass of moves by
+    /// load counted as leaving.
+    pub fn load_moves_leaving_for_tests(&self) -> u64 {
+        self.inner.rebalance.load_leaving.load(Ordering::Relaxed)
+    }
+
+    /// Tests: `class/name` kept resident here in the mailbox it has, as
+    /// events that never stop would.
+    pub fn pin_for_tests(
+        &self,
+        class: &str,
+        name: &str,
+    ) -> Option<(wasmkeep_runtime::ResidentPin, u64)> {
+        let address = ActorAddress::new(&self.inner.tenant, class, name).ok()?;
+        let pin = self.inner.mailboxes.pin(&address)?;
+        Some((pin, self.inner.mailboxes.resident_since(&address)?))
     }
 }
 
@@ -827,6 +853,11 @@ fn by_load_pass(
         |a| inner.mailboxes.resident_since(a),
         |a| cluster.holds_here(a),
     );
+    #[cfg(feature = "test-hooks")]
+    inner
+        .rebalance
+        .load_leaving
+        .store(leaving, Ordering::Relaxed);
     let keys: Vec<String> = held
         .iter()
         .map(|h| crate::cluster::encode_address(&h.address))

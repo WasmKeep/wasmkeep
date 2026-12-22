@@ -50,9 +50,6 @@ allows it.
 - **`wasmkeep actor move`: a request replaced by one to another node, or
   expired,** while its move waited no longer sends the actor to the first
   node ([#915](https://github.com/WasmKeep/wasmkeep/pull/915)).
-
-### Fixed
-
 - **`--rebalance-by-load` (off by default): a node no longer gives away more
   actors than it holds above the cluster's fill** when its moves are slow
   ([#916](https://github.com/WasmKeep/wasmkeep/pull/916)).
