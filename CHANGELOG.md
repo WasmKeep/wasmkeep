@@ -14,7 +14,7 @@ The text under a version's heading is its GitHub release text
 - **An actor can tell that its caller was restored.** Calls between actors
   carry `x-wasmkeep-caller-incarnation` and `x-wasmkeep-incarnation`, set by
   the host: `actor restore` and a delete change the value, a failover or a
-  deploy does not ([reference](docs/reference/api.md#call),
+  deploy does not ([calls between actors](docs/concepts.md#incarnations),
   [#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
 
 ### Changed
