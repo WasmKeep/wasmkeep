@@ -18,6 +18,10 @@ pub struct ObjectStoreBucket {
     reads_at_once: usize,
 }
 
+/// The size of a part of [`ObjectStoreBucket::put_large`], and the smallest
+/// body sent in parts.
+const PART: usize = 8 << 20;
+
 impl ObjectStoreBucket {
     /// Uses `store`, with every key under `prefix` (may be empty).
     pub fn new(store: Arc<dyn ObjectStore>, prefix: impl Into<String>) -> Self {
@@ -40,6 +44,36 @@ impl ObjectStoreBucket {
 
     fn path(&self, key: &str) -> Path {
         Path::from(format!("{}{key}", self.prefix))
+    }
+
+    /// Writes `body` at `key`, in parts of [`PART`] when it is that large (a
+    /// single request has less time than such a body can need). On an error
+    /// the upload is aborted; the object may still be there, when it was the
+    /// completion's answer that was lost.
+    ///
+    /// # Errors
+    /// The first request that failed.
+    pub async fn put_large(&self, key: &str, body: Vec<u8>) -> Result<(), BucketError> {
+        let path = self.path(key);
+        let unavailable = |e: object_store::Error| BucketError::Unavailable(e.to_string());
+        if body.len() < PART {
+            return (self.store.put(&path, body.into()).await)
+                .map(drop)
+                .map_err(unavailable);
+        }
+        let mut upload = (self.store.put_multipart(&path).await).map_err(unavailable)?;
+        let sent = async {
+            for part in body.chunks(PART) {
+                upload.put_part(part.to_vec().into()).await?;
+            }
+            upload.complete().await
+        }
+        .await;
+        if let Err(e) = sent {
+            let _ = upload.abort().await;
+            return Err(unavailable(e));
+        }
+        Ok(())
     }
 
     /// Whether any object lives under the folder `prefix` (its last

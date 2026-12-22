@@ -15,7 +15,6 @@ use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
 use wasmkeep_storage::{StateDir, Storage, StorageConfig};
 
 #[path = "../src/backup/tests/s3.rs"]
-#[allow(dead_code)] // a module of two test crates
 mod s3;
 use s3::S3;
 
@@ -319,5 +318,44 @@ async fn an_actor_restores_archive_settings_are_checked_first() {
     for other in [["--txid", "1"], ["--resume", "0123456789abcdef"]] {
         let args = [&ACTOR[..], &other, &["--from-env", &file]].concat();
         assert_eq!(wasmkeep(&live.settings(), &args).status.code(), Some(2));
+    }
+}
+
+/// Variables of another program, whose names an S3 setting has without its
+/// `AWS_`: every other command ignores them, and so do these.
+#[tokio::test(flavor = "multi_thread")]
+async fn variables_without_the_aws_prefix_are_not_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (live, archive, file) = archived(dir.path()).await;
+    let recovery = S3::start("recovery", "ap-south-1").await;
+    let unrelated = |env: &S3| {
+        let mut env = env.settings();
+        for (name, value) in [
+            ("ENDPOINT", "http://127.0.0.1:1"),
+            ("BUCKET", "unrelated"),
+            ("REGION", "nowhere"),
+            ("TOKEN", "unrelated"),
+            ("VIRTUAL_HOSTED_STYLE_REQUEST", "true"),
+        ] {
+            env.push((name.to_owned(), value.to_owned()));
+        }
+        env
+    };
+    let from = ["--from", "s3://archive/fleet", "--from-env", &file];
+    let create = ["backup", "create", "--bucket", "s3://live/prod", "--all"];
+    let to = ["--to", "s3://archive/second", "--to-env", &file];
+    succeeded(&wasmkeep(&unrelated(&live), &[&create[..], &to].concat()));
+    let restore = ["backup", "restore", "--app", "acme/shop"];
+    let bucket = ["--bucket", "s3://recovery/prod"];
+    succeeded(&wasmkeep(
+        &unrelated(&recovery),
+        &[&restore[..], &bucket, &from].concat(),
+    ));
+    succeeded(&wasmkeep(
+        &unrelated(&live),
+        &[&ACTOR[..], &from, &["--no-wait"]].concat(),
+    ));
+    for server in [&live, &archive, &recovery] {
+        assert_eq!(server.refused(), [""; 0]);
     }
 }

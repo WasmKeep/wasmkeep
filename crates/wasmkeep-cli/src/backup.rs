@@ -332,14 +332,18 @@ struct Settings {
     values: Vec<(usize, String, String)>,
 }
 impl Settings {
-    /// Those of the process.
+    /// Those of the process: the variables `AmazonS3Builder::from_env` takes,
+    /// which every other command opens a bucket with. A setting's name parses
+    /// without its `AWS_` too, but a `BUCKET` or an `ENDPOINT` is not ours.
     fn environment() -> Self {
         Self::of(
-            std::env::vars()
+            std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
                 .filter(|(k, _)| {
-                    k.to_ascii_lowercase()
-                        .parse::<object_store::aws::AmazonS3ConfigKey>()
-                        .is_ok()
+                    k.starts_with("AWS_")
+                        && k.to_ascii_lowercase()
+                            .parse::<object_store::aws::AmazonS3ConfigKey>()
+                            .is_ok()
                 })
                 .collect(),
         )

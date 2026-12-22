@@ -186,34 +186,29 @@ async fn execute(
         checksum,
         if_head,
     };
-    if bytes.len() >= 8 * 1024 * 1024 {
-        let path = object_store::path::Path::from(format!("{prefix}{key}.ltx"));
-        let mut upload = store.put_multipart_opts(&path, Default::default()).await?;
-        for chunk in bytes.chunks(8 * 1024 * 1024) {
-            if let Err(error) = upload.put_part(chunk.to_vec().into()).await {
-                let _ = upload.abort().await;
-                return Err(error.into());
-            }
-        }
-        if let Err(error) = upload.complete().await {
-            let _ = upload.abort().await;
-            return Err(error.into());
-        }
-    } else {
-        keys.put_body(&format!("{key}.ltx"), bytes).await?;
-    }
-    keys.put_body(&key, request.encode()).await?;
     let app_ref = wasmkeep_server::apps::AppRef::new(store.clone(), &prefix, &tenant, &app);
-    if let Err(e) = app_ref.check_not_deleted().await {
-        let _ = keys.delete(&key).await;
-        let _ = keys.delete(&format!("{key}.ltx")).await;
-        return Err(e.into());
+    // The database first: a node may read the request as soon as it is there.
+    let staged = format!("{key}.ltx");
+    let filed = async {
+        keys.put_large(&staged, bytes)
+            .await
+            .context("sending the staged database")?;
+        keys.put_body(&key, request.encode())
+            .await
+            .context("writing the restore request")?;
+        app_ref.check_not_deleted().await?;
+        // Written again after a conflict, as for a move (`announce_with_retry`).
+        crate::announce_with_retry(&keys, crate::ANNOUNCE_RETRY)
+            .await
+            .map_err(|e| anyhow::anyhow!("announcing restore failed: {e}"))
     }
-    // Written again after a conflict, as for a move (`announce_with_retry`).
-    if let Err(e) = crate::announce_with_retry(&keys, crate::ANNOUNCE_RETRY).await {
+    .await;
+    if let Err(e) = filed {
+        // Whichever failed, a write without an answer may have landed. The
+        // request first, never left without its data.
         let _ = keys.delete(&key).await;
-        let _ = keys.delete(&format!("{key}.ltx")).await;
-        bail!("announcing restore failed: {e}");
+        let _ = keys.delete(&staged).await;
+        return Err(e);
     }
     println!("Operation ID: {id}");
     wait(args, &keys, &key, &id, Some(export.position)).await
