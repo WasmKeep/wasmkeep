@@ -54,37 +54,9 @@ python3 -I scripts/check-docs.py "${changed[@]}"
 # Every metric the server serves is on the metrics reference, and none else.
 step 'metrics reference'
 python3 -I scripts/check-metrics-reference.py
-# The TypeScript SDK ships a copy of the WIT; a world changed in one place
-# only would build guests against another world than the host's.
-if [ -d crates/wasmkeep-wit/wit ] && [ -d sdks/typescript/wit ]; then
-  step 'WIT copies'
-  diff -r crates/wasmkeep-wit/wit sdks/typescript/wit >/dev/null || {
-    echo 'sdks/typescript/wit differs from crates/wasmkeep-wit/wit: run npm run sync in sdks/typescript' >&2; exit 1;
-  }
-fi
-# The Rust SDK carries its own copy too: a packaged crate cannot read files
-# outside its directory.
-if [ -d crates/wasmkeep-wit/wit ] && [ -d crates/wasmkeep-sdk/wit ]; then
-  step 'WIT copy in the Rust SDK'
-  diff -r crates/wasmkeep-wit/wit crates/wasmkeep-sdk/wit >/dev/null || {
-    echo 'crates/wasmkeep-sdk/wit differs from crates/wasmkeep-wit/wit: run rm -r crates/wasmkeep-sdk/wit && cp -r crates/wasmkeep-wit/wit crates/wasmkeep-sdk/wit' >&2; exit 1;
-  }
-fi
-# The Go SDK ships a copy too, beside tinygo.wit (its own world over the
-# actor's, which sdks/go/scripts/generate.sh writes).
-if [ -d crates/wasmkeep-wit/wit ] && [ -d sdks/go/wit ]; then
-  step 'WIT copy (Go)'
-  diff -r -x tinygo.wit crates/wasmkeep-wit/wit sdks/go/wit >/dev/null || {
-    echo 'sdks/go/wit differs from crates/wasmkeep-wit/wit: run sdks/go/scripts/generate.sh' >&2; exit 1;
-  }
-fi
-# The Python package carries a copy too, so an installed wheel has the world.
-if [ -d crates/wasmkeep-wit/wit ] && [ -d sdks/python/wasmkeep/wit ]; then
-  step 'WIT copy (Python)'
-  diff -r crates/wasmkeep-wit/wit sdks/python/wasmkeep/wit >/dev/null || {
-    echo 'sdks/python/wasmkeep/wit differs from crates/wasmkeep-wit/wit: run sdks/python/scripts/sync-wit.sh' >&2; exit 1;
-  }
-fi
+# Packages carry WIT copies; check missing, extra and changed files too.
+step 'WIT copies'
+python3 -I scripts/sync-wit.py --check
 # A tag's release text is its version's section of CHANGELOG.md
 # (release.yml): a version bump adds the section in the same change.
 step 'release notes'

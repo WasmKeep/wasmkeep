@@ -17,23 +17,11 @@
 #   go install github.com/bytecodealliance/componentize-go@v0.5.4
 set -euo pipefail
 cd "$(dirname "$0")/.."
-WIT=../../crates/wasmkeep-wit/wit
 COMPONENTIZE_GO=${COMPONENTIZE_GO:-componentize-go}
 liftfree=$(mktemp -d)/liftfree
 trap 'rm -rf "$(dirname "$liftfree")"' EXIT
 go build -o "$liftfree" scripts/liftfree.go
-rm -rf wit
-cp -r "$WIT" wit
-cat > wit/tinygo.wit <<'WIT'
-package wasmkeep:actor@0.2.0;
-
-/// The actor world plus what TinyGo's runtime imports.
-world actor-tinygo {
-    include actor;
-    import wasi:filesystem/types@0.2.12;
-    import wasi:filesystem/preopens@0.2.12;
-}
-WIT
+python3 -I ../../scripts/sync-wit.py --sdk go
 
 # bindings TREE TAG [EXPORTS_TAG]: the actor world's bindings into
 # internal/TREE, every file behind the build constraint TAG (the exports
