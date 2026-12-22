@@ -3618,14 +3618,11 @@ async fn the_resolver_releases_a_landed_acquire_but_never_a_live_hold() {
     let x = ActorAddress::new("t", "c", "x").unwrap();
     let key = a.owner_key(&x);
     store
-        .put(
-            &StorePath::from(key.as_str()),
-            record(Some(&instance), 5).into(),
-        )
+        .put(&a.location(&key), record(Some(&instance), 5).into())
         .await
         .unwrap();
     a.pending.push(PendingEntry::Unresolved {
-        key: key.clone(),
+        key: key.to_string(),
         generation: 5,
         before: Some(OwnerRecord {
             holder: None,
@@ -3650,7 +3647,7 @@ async fn the_resolver_releases_a_landed_acquire_but_never_a_live_hold() {
     // then landed at 6, the generation the first one tried: the resolver
     // must leave that hold alone.
     a.pending.push(PendingEntry::Unresolved {
-        key: key.clone(),
+        key: key.to_string(),
         generation: 6,
         before: Some(OwnerRecord {
             holder: None,
@@ -3710,7 +3707,7 @@ async fn the_resolver_waits_for_a_write_that_lands_late() {
     let key = a.owner_key(&ActorAddress::new("t", "c", "late").unwrap());
     put(&key, nobody(4)).await;
     a.pending.push(PendingEntry::Unresolved {
-        key: key.clone(),
+        key: key.to_string(),
         generation: 5,
         before: Some(nobody(4)),
         until_ms: now_ms() + 30_000,
@@ -3741,7 +3738,7 @@ async fn the_resolver_waits_for_a_write_that_lands_late() {
 
     // Unchanged past its wait: ended, the record left alone.
     a.pending.push(PendingEntry::Unresolved {
-        key: key.clone(),
+        key: key.to_string(),
         generation: 6,
         before: Some(nobody(5)),
         until_ms: now_ms(),
@@ -3788,7 +3785,7 @@ async fn the_pending_set_is_not_empty_while_an_entry_is_being_resolved() {
     let key = a.owner_key(&x);
     // Its wait is over: the next read that finds no record ends it.
     a.pending.push(PendingEntry::Unresolved {
-        key: key.clone(),
+        key: key.to_string(),
         generation: 1,
         before: None,
         until_ms: now_ms(),
@@ -3855,7 +3852,7 @@ async fn many_parked_releases_land_quickly() {
     for i in [0, 250, 499] {
         let key = a.owner_key(&ActorAddress::new("t", "c", format!("x{i}")).unwrap());
         let body = store
-            .get(&StorePath::from(key))
+            .get(&a.location(&key))
             .await
             .unwrap()
             .bytes()
@@ -4324,7 +4321,7 @@ async fn an_acquisition_whose_epoch_moved_writes_nothing() {
         .store(0, std::sync::atomic::Ordering::SeqCst);
     let key = a.owner_key(&x);
     assert!(
-        store.head(&StorePath::from(key.as_str())).await.is_err(),
+        store.head(&a.location(&key)).await.is_err(),
         "a record was written for a hold dead from the start"
     );
 }
@@ -4789,11 +4786,11 @@ async fn a_landed_unresolved_wake_supersedes_the_parked_hold() {
         recorded: None,
     };
     store
-        .put(&StorePath::from(key.as_str()), woken.encode().into())
+        .put(&a.location(&key), woken.encode().into())
         .await
         .unwrap();
     a.pending.push(PendingEntry::Unresolved {
-        key: key.clone(),
+        key: key.to_string(),
         generation: parked_at + 1,
         before: Some(parked_record),
         until_ms: now_ms() + 30_000,
@@ -4846,7 +4843,7 @@ async fn held_with_lease_writes_hanging(
 
 /// Whether `x`'s record names nobody, within a second.
 async fn released_soon(a: &Cluster, store: &Arc<HangOneLeaseWrite>, x: &ActorAddress) -> bool {
-    let key = StorePath::from(a.owner_key(x));
+    let key = a.location(&a.owner_key(x));
     let started = std::time::Instant::now();
     while started.elapsed() < Duration::from_secs(1) {
         let body = store.inner.get(&key).await.unwrap().bytes().await.unwrap();
@@ -5336,7 +5333,7 @@ async fn the_app_format_setting_decides_the_record_version() {
     a.identity().await.unwrap();
     wait_lease_valid(&a).await;
     let x = ActorAddress::new("t", "c", "x").unwrap();
-    let record = StorePath::from(a.owner_key(&x));
+    let record = a.location(&a.owner_key(&x));
     let setting = StorePath::from(app_format::key("", "t", "default"));
     store
         .put(&setting, b"wasmkeep-recorded-head 9\n".to_vec().into())
@@ -5798,7 +5795,7 @@ async fn an_enabled_app_refuses_service_beside_an_incapable_peer() {
         got.as_ref().map(|_| ())
     );
     assert!(matches!(
-        store.head(&StorePath::from(a.owner_key(&x))).await,
+        store.head(&a.location(&a.owner_key(&x))).await,
         Err(object_store::Error::NotFound { .. })
     ));
     store.delete(&old).await.unwrap();
@@ -5912,7 +5909,7 @@ async fn a_floor_collected_away_is_proven_by_a_later_generation() {
         Completeness::LowerBound
     );
     store
-        .put(&StorePath::from(key.clone()), crashed.encode().into())
+        .put(&a.location(&key), crashed.encode().into())
         .await
         .unwrap();
     let fenced = wasmkeep_cluster::node_lease::NodeLeaseObject {
@@ -6012,12 +6009,7 @@ async fn a_refused_expiry_cycle_keeps_the_idle_origin() {
     );
     // The expiry takes the record as listed, idle since 1234 by its
     // listed last-modified time, and its cycle ends without activation.
-    let etag = store
-        .head(&StorePath::from(key.clone()))
-        .await
-        .unwrap()
-        .e_tag
-        .unwrap();
+    let etag = store.head(&a.location(&key)).await.unwrap().e_tag.unwrap();
     let hold = LeaseHold::acquire_with(&a, &x, Some((etag.as_str(), 1_234)))
         .await
         .unwrap();
@@ -8372,7 +8364,7 @@ async fn pending_pass_release(name: &str) -> PassReleasePending {
     a.idle_passes.arm(
         generation,
         crate::actor::compaction::Entry {
-            key: key.clone(),
+            key: key.to_string(),
             generation: generation - 1,
             snapshot_generation: generation - 1,
             version: wasmkeep_cluster::lease::Version("before".into()),
@@ -8398,7 +8390,7 @@ async fn pending_pass_release(name: &str) -> PassReleasePending {
         store,
         a,
         x,
-        key,
+        key: key.into(),
         generation,
     }
 }
@@ -9061,15 +9053,12 @@ async fn shaped_hold_released_over_in(
         },
     );
     gate.inner
-        .put(
-            &StorePath::from(key.as_str()),
-            record(generation).encode().into(),
-        )
+        .put(&a.location(&key), record(generation).encode().into())
         .await
         .unwrap();
     drop(hold);
     assert!(a.releases_done(Duration::from_secs(10)).await);
-    (a, key, generation)
+    (a, key.into(), generation)
 }
 
 /// #718: the drop's release (`send_release`) of an ended-shaped hold

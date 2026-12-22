@@ -905,6 +905,12 @@ impl ActorState {
                     "this node cannot open the app's secrets".into(),
                 ));
             }
+            // Every event and every job that takes the actor for a purpose
+            // of its own comes here first, on a hold it finds as on one it
+            // acquires: found on a judgement's, it is activity all the same.
+            if let Some(h) = self.held.as_ref() {
+                h.lease().used();
+            }
             return Ok(());
         }
         if listed.is_none()
@@ -2138,6 +2144,12 @@ impl ActorState {
             .is_none()
             .then(|| self.timing.work(super::timing::Work::Restore));
         self.stepped = false;
+        debug_assert!(
+            self.held
+                .as_ref()
+                .is_none_or(|h| !h.lease().keeps_idle_since()),
+            "an event runs on a hold that would release as idle since before it"
+        );
         self.switch_writes().await?;
         if self.live.is_none() {
             // A batched hold whose database closed while its capture token

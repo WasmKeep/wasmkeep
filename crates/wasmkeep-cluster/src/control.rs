@@ -382,6 +382,7 @@ fn delete_key(root: &StateRoot, class: &str, name: &str, id: &str) -> String {
         Family::Deletes,
         &format!("{class}/{}/{id}", hex(name.as_bytes())),
     )
+    .into()
 }
 
 /// Checked key for a restore request (exactly 16 lowercase hex digits).
@@ -404,6 +405,7 @@ fn restore_key(root: &StateRoot, class: &str, name: &str, id: &str) -> String {
         Family::Restores,
         &format!("{class}/{}/{id}", hex(name.as_bytes())),
     )
+    .into()
 }
 
 fn move_key(root: &StateRoot, class: &str, name: &str, target: &str, id: Option<&str>) -> String {
@@ -415,6 +417,7 @@ fn move_key(root: &StateRoot, class: &str, name: &str, target: &str, id: Option<
         Family::Moves,
         &format!("{class}/{}/{last}", hex(name.as_bytes())),
     )
+    .into()
 }
 
 /// The move requests that count, one per actor (ADR 0017), and the others,

@@ -295,6 +295,9 @@ async fn a_put_landing_after_a_cut_is_late() {
     let mut flag = r.failure_flag();
     start(&mut r, &mut db, &budget).await;
     // The hold is cut while the PUT is in flight; then the PUT lands.
+    while store.gate_next.load(SeqCst) > 0 {
+        tokio::task::yield_now().await;
+    }
     validity.invalidate();
     store.open_gate();
     flag.wait_for(Option::is_some).await.unwrap();

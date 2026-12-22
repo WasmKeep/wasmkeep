@@ -828,12 +828,15 @@ async fn acknowledgements_advance_the_hold_cell_head() {
 #[tokio::test]
 async fn an_upload_after_a_lapse_is_not_sent_again() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut r, _store) = faulty(dir.path(), 0, 1).await;
+    let (mut r, store) = faulty(dir.path(), 0, 1).await;
     let (view, validity) = LeaseView::lapsable(1);
     r.lease = view;
-    // Lapsed already: `ship` does not look before uploading, so the
-    // first attempt lands and hangs; the upload then stops.
-    validity.invalidate();
+    // Lapsed while the first attempt is sent: it lands and hangs; the
+    // upload then stops.
+    *store.on_put.lock().unwrap() = Some(Box::new(move || validity.invalidate()));
+    store
+        .call_at_put
+        .store(1, std::sync::atomic::Ordering::SeqCst);
     let head = r.head;
     let Err(ReplicaError::Bucket(why)) = r.ship(&changes(DbChecksum::from_value(7))).await else {
         panic!("acknowledged, or another error");
@@ -844,6 +847,29 @@ async fn an_upload_after_a_lapse_is_not_sent_again() {
         1,
         "it landed"
     );
+    assert_eq!(r.head, head, "the head did not move");
+    assert!(r.failed().is_some());
+}
+
+/// A hold that lapsed before its upload began sends nothing: a process
+/// frozen there for hours would land it whenever it wakes, and ADR 0030's
+/// judgements count on an upload landing soon after its hold ended.
+#[tokio::test]
+async fn nothing_is_sent_after_a_lapse() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store) = faulty(dir.path(), 0, 0).await;
+    let (view, validity) = LeaseView::lapsable(1);
+    r.lease = view;
+    validity.invalidate();
+    let head = r.head;
+    let all = at_head(&r);
+    let snapshot = r.ship_snapshot(&all, SnapshotKind::Periodic).await;
+    assert!(snapshot.is_err(), "a snapshot");
+    assert!(matches!(
+        r.ship(&changes(DbChecksum::from_value(7))).await,
+        Err(ReplicaError::Late)
+    ));
+    assert_eq!(store.puts.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(r.head, head, "the head did not move");
     assert!(r.failed().is_some());
 }

@@ -1460,3 +1460,22 @@ What the build found, and what it changed in the record above.
     The cluster test replays a pending request on a second node. The
     removal simulation starts half its seeds with the extra history key
     and exercises failures during removal after judgment.
+
+## Amendment of 2026-12-22 (0.17.6)
+
+31. **The sweep's judgement leaves no fence above a delete** (section 2,
+    amendment 30). ADR 0030's sweep takes a deleted actor an hour and a
+    day after its delete, and fenced each time. Amendment 30 accepts one
+    fence above an operator delete only, so an actor deleted any other way,
+    or judged twice, was "written" for good: its record and history stayed,
+    and a class with an idle limit deleted it again at each limit. A
+    judgement that finds the delete done now writes nothing to the history.
+    Where an earlier hold's upload could still land above the delete, it
+    waits instead (ADR 0030).
+    It still rewrites the ownership record, by its acquisition and its
+    release, so the removal counts its age from the last judgement: two for
+    a delete that was acknowledged, three for one that was not (one that
+    gives no answer is asked again), then no more, since every sweep record
+    ends or ages out and only a delete writes another. An actor already fenced this way is removed after its
+    next delete, which idle expiry makes for a class with a limit;
+    otherwise it stays, as before.

@@ -83,7 +83,9 @@ const ROUND_GAP_MS: u64 = 600;
 const READER_ENDED_GAP_MS: u64 = ROUND_GAP_MS + PERIOD_MS + PERIOD_MS / 4;
 
 fn record_key(node: usize, tail: &str) -> String {
-    StateRoot::new("", "acme", APPS[node]).key(Family::Owners, tail)
+    StateRoot::new("", "acme", APPS[node])
+        .key(Family::Owners, tail)
+        .into()
 }
 
 #[derive(Debug, Clone, Copy)]

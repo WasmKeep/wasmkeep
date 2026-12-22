@@ -52,7 +52,7 @@ impl Erase {
     ) -> Self {
         Self {
             cluster: Arc::clone(cluster),
-            key: cluster.owner_key(address),
+            key: cluster.owner_key(address).into(),
             reset,
         }
     }

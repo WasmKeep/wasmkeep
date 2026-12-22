@@ -676,7 +676,7 @@ pub(crate) fn same_version(read: &str, remembered: &str) -> bool {
 pub(crate) struct LeaseHold {
     cell: Cell,
     epoch: u64,
-    key: String,
+    key: RelativeKey,
     cluster: Arc<Cluster>,
 }
 
@@ -945,11 +945,41 @@ impl LeaseHold {
     /// Keeps `origin_ms` as the record's idle origin at this hold's
     /// release (ADR 0030, decision 8): a hold that judged a sweep record
     /// ran no code, and must not make an idle actor look active. Only a
-    /// record in the recorded-head format carries it.
+    /// record in the recorded-head format carries it. What comes after on
+    /// the same hold ends it ([`Self::used`]).
     pub(crate) fn keep_idle_since(&self, origin_ms: u64) {
         if let Some(hold) = self.cell.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
             hold.head.idle_since_ms = Some(origin_ms);
         }
+    }
+
+    /// Something else than a judgement is about to run on this hold: its
+    /// release begins a new idle period, whatever origin a judgement kept.
+    /// A verified activation does the same (`hold_cell::verify`), but only
+    /// once, and before the judgement.
+    pub(crate) fn used(&self) {
+        let kept = self
+            .cell
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .and_then(|hold| hold.head.idle_since_ms.take());
+        if kept.is_some() {
+            self.cluster
+                .judged
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&*self.key);
+        }
+    }
+
+    /// Whether its release would carry an idle origin from before it.
+    pub(crate) fn keeps_idle_since(&self) -> bool {
+        self.cell
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|hold| hold.head.idle_since_ms.is_some())
     }
 
     /// The generation this node holds, while it holds it.
@@ -1673,7 +1703,7 @@ impl Cluster {
         if judged.len() >= 100_000 {
             judged.clear();
         }
-        judged.insert(key);
+        judged.insert(key.into());
     }
 
     /// The idle origin an actor's version 2 record carries (`idle-since`,
@@ -1689,12 +1719,12 @@ impl Cluster {
             .judged
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains(&key);
+            .contains(&*key);
         if !self.pending.was_refused(&key) && !judged {
             return None;
         }
         let read = tokio::time::timeout(self.lease_attempt, async {
-            self.store.get(&StorePath::from(key)).await?.bytes().await
+            self.store.get(&self.location(&key)).await?.bytes().await
         })
         .await
         .ok()?
@@ -1713,7 +1743,7 @@ impl Cluster {
 
     /// The ownership record of an actor (ADR 0020). The name is encoded
     /// like the database file name, so any actor name is a safe key.
-    pub(crate) fn owner_key(&self, address: &ActorAddress) -> String {
+    pub(crate) fn owner_key(&self, address: &ActorAddress) -> RelativeKey {
         self.assert_mine(address);
         self.record_key(
             address.class(),
@@ -1724,8 +1754,15 @@ impl Cluster {
     /// The ownership record of `class`'s actor whose record segment is
     /// `record` (as an entry of the ended index spells it): its
     /// [`Self::owner_key`], with no name needed (#702).
-    pub(crate) fn record_key(&self, class: &str, record: &str) -> String {
+    pub(crate) fn record_key(&self, class: &str, record: &str) -> RelativeKey {
         self.root.key(Family::Owners, &format!("{class}/{record}"))
+    }
+
+    /// Where the object of `key`, relative to the bucket prefix, is in the
+    /// bucket, for a request this node sends to its store itself: the one
+    /// place that puts the prefix on such a key.
+    pub(crate) fn location(&self, key: &str) -> StorePath {
+        StorePath::from(self.root.whole(key))
     }
 
     /// The first generation of an actor's first ownership record: above

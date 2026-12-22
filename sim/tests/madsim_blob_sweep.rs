@@ -2,9 +2,10 @@
 //! server's rules: one actor address, holders that come and go (a hold
 //! lapses at any step, the next holder restores the bucket's head and
 //! fences), events that write files and the rows naming them (rows durable
-//! only when uploaded), deletes (the sweep record before the reset, the
-//! reset uploaded, acknowledged, lost, or landing late from a deposed
-//! holder until the next holder's fence), browsers uploading through links
+//! only when uploaded), deletes (the sweep record before the reset),
+//! uploads, of rows or of a reset, that land for a while after their hold
+//! ended, until a later hold's own upload, housekeeping that takes the
+//! actor and writes nothing, browsers uploading through links
 //! long after they were issued, `actor restore` of an earlier state, and
 //! the sweep pass (`wasmkeep_cluster::blob_sweep`'s ages, judgement and
 //! folders) judging `pending` records from a fenced restore.
@@ -13,6 +14,8 @@
 //! - **never reach the next incarnation**: every file the actor can see
 //!   (under the incarnation its state names) was written while the actor
 //!   was at that incarnation;
+//! - **nothing written above a delete** by a judgement: the actor would
+//!   look written since it ended;
 //! - **no live file deleted**: every file a row of the bucket's state
 //!   names, under the incarnation that state names, is still there.
 //!
@@ -47,6 +50,12 @@ enum Broken {
     NoRejudge,
     /// A database a node without `blobs` reset runs at `0`.
     ZeroAfterOldDelete,
+    /// A delete is judged done whatever hold came between the one that wrote
+    /// the head and the judging one. Too rare for the random steps: caught
+    /// by the scenario below.
+    NoWait,
+    /// Where it should wait, a judgement of a delete fences instead.
+    FencesDelete,
 }
 
 /// An actor's database state: its incarnation (`0` also when absent), the
@@ -60,6 +69,16 @@ struct Db {
     life: u64,
 }
 
+/// How long an upload may still land after the hold that sent it ended.
+const LATE: u64 = 17;
+
+/// An upload whose hold ended before the answer: a delete's reset, or rows.
+struct Late {
+    hold: u64,
+    sent: u64,
+    db: Db,
+}
+
 /// A file in the bucket: its incarnation folder and id, and the life of
 /// the actor that wrote it (or issued the link).
 type Files = BTreeMap<(String, u64), u64>;
@@ -70,8 +89,16 @@ struct World {
     now: u64,
     /// The bucket's history: acknowledged states, last is the head.
     history: Vec<Db>,
-    /// A reset sent by a deposed holder that may still land.
-    late_reset: Option<Db>,
+    /// The hold that wrote the bucket's head, the one that wrote the head
+    /// the current hold knows (restored, or its own upload), the last hold
+    /// taken, and when the last one ended.
+    head_hold: u64,
+    known: u64,
+    hold: u64,
+    ended: u64,
+    late: Vec<Late>,
+    /// A judgement wrote above a delete it found done.
+    fenced_delete: bool,
     files: Files,
     records: BTreeMap<String, (State, u64)>,
     /// The current holder: its restored state, its unsent rows.
@@ -102,7 +129,12 @@ impl World {
                 deleted: false,
                 life: 0,
             }],
-            late_reset: None,
+            head_hold: 0,
+            known: 0,
+            hold: 0,
+            ended: 0,
+            late: Vec::new(),
+            fenced_delete: false,
             files: Files::new(),
             records: BTreeMap::new(),
             holder: None,
@@ -115,6 +147,7 @@ impl World {
                 relist_after: 100,
                 last_after: 200,
                 age_out: 400,
+                quiet: LATE + 3,
             },
             deletes: 0,
             judged_deleted: 0,
@@ -154,14 +187,44 @@ impl World {
         format!("{:016x}", self.next_inc)
     }
 
-    /// A new hold: what a late reset can still do lands first or never
-    /// (the fence), then the head is restored.
-    fn acquire(&mut self) {
-        if let Some(late) = self.late_reset.take()
-            && self.rng.chance(50)
-        {
-            self.history.push(late);
+    /// An upload of `hold` lands: the head, unless a later hold's is
+    /// already there.
+    fn land(&mut self, hold: u64, db: Db) {
+        if hold >= self.head_hold {
+            self.head_hold = hold;
+            if hold == self.hold {
+                self.known = hold;
+            }
+            self.history.push(db);
         }
+    }
+
+    /// Each upload still on its way lands now, later or, too old, never.
+    fn land_late(&mut self) {
+        for late in std::mem::take(&mut self.late) {
+            if self.now - late.sent > LATE {
+                continue;
+            }
+            if self.rng.chance(50) {
+                self.land(late.hold, late.db);
+            } else {
+                self.late.push(late);
+            }
+        }
+    }
+
+    fn end_hold(&mut self) {
+        if self.holder.take().is_some() {
+            self.ended = self.now;
+        }
+    }
+
+    /// A new hold restores the head and writes nothing: what an earlier
+    /// one sent may land until this one's first upload.
+    fn acquire(&mut self) {
+        self.end_hold();
+        self.hold += 1;
+        self.known = self.head_hold;
         let mut db = self.head().clone();
         // The instance's start: a fresh incarnation, written into the
         // database (uploaded with its next change), if it must draw one.
@@ -172,9 +235,19 @@ impl World {
         self.holder = Some((db, BTreeSet::new()));
     }
 
+    /// Housekeeping of an actor nobody holds (the erase a delete owes, an
+    /// expiry's visit): a hold that writes nothing, and a new record.
+    fn visit(&mut self) {
+        if self.holder.is_none() {
+            self.hold += 1;
+            self.known = self.head_hold;
+            self.ended = self.now;
+        }
+    }
+
     fn lapse(&mut self) {
         // Unsent rows are lost with the hold.
-        self.holder = None;
+        self.end_hold();
     }
 
     fn upload_rows(&mut self) {
@@ -184,7 +257,23 @@ impl World {
             db.rows.extend(unsent.iter().copied());
             unsent.clear();
             let db = db.clone();
-            self.history.push(db);
+            self.land(self.hold, db);
+        }
+    }
+
+    /// Rows sent by a hold that ends before the answer.
+    fn upload_rows_late(&mut self) {
+        if let Some((db, unsent)) = self.holder.as_ref()
+            && !unsent.is_empty()
+        {
+            let mut db = db.clone();
+            db.rows.extend(unsent.iter().copied());
+            self.late.push(Late {
+                hold: self.hold,
+                sent: self.now,
+                db,
+            });
+            self.end_hold();
         }
     }
 
@@ -212,13 +301,14 @@ impl World {
         }
         self.upload_rows();
         let life = self.holder.as_ref().unwrap().0.life + 1;
-        self.history.push(Db {
+        let reset = Db {
             incarnation: blob_sweep::FIRST.into(),
             rows: BTreeSet::new(),
             deleted: true,
             life,
-        });
-        self.holder = None;
+        };
+        self.land(self.hold, reset);
+        self.end_hold();
     }
 
     fn link_upload(&mut self) {
@@ -262,8 +352,12 @@ impl World {
                     self.records.insert(old.clone(), (State::Swept, self.now));
                     self.remove(&old);
                 }
-                self.late_reset = Some(reset);
-                self.holder = None;
+                self.late.push(Late {
+                    hold: self.hold,
+                    sent: self.now,
+                    db: reset,
+                });
+                self.end_hold();
             }
             // Failed: nothing landed.
             _ => {
@@ -271,7 +365,7 @@ impl World {
                     self.records.insert(old.clone(), (State::Swept, self.now));
                     self.remove(&old);
                 }
-                self.holder = None;
+                self.end_hold();
             }
         }
     }
@@ -279,11 +373,11 @@ impl World {
     /// A delete's reset acknowledged under a valid hold: the record
     /// `swept`, the old namespace removed.
     fn acknowledged(&mut self, old: &str, reset: Db) {
-        self.history.push(reset);
+        self.land(self.hold, reset);
         self.records
             .insert(old.to_owned(), (State::Swept, self.now));
         self.remove(old);
-        self.holder = None;
+        self.end_hold();
     }
 
     /// A delete by a node with `blobs` that the bucket acknowledged.
@@ -321,8 +415,9 @@ impl World {
         // Rows of another incarnation name files that were swept: the
         // restored rows are kept as data, as the docs say (checked with
         // `head`), and only the incarnation decides what is reachable.
-        self.history.push(staged);
-        self.holder = None;
+        self.acquire();
+        self.land(self.hold, staged);
+        self.end_hold();
     }
 
     fn remove(&mut self, incarnation: &str) {
@@ -330,17 +425,39 @@ impl World {
         self.swept += 1;
     }
 
-    /// The judging hold: restore, fence, read the incarnation an instance
-    /// would use (`None`: a fresh one).
-    fn judge(&mut self, recorded: &str) -> Judged {
-        self.lapse();
-        if let Some(late) = self.late_reset.take()
-            && self.rng.chance(50)
-        {
-            self.history.push(late);
+    /// The judgement: the hold already here or, once `settled`, one of its
+    /// own; read the incarnation an instance would use (`None`: a fresh
+    /// one), and fence only to answer that the delete did not happen.
+    fn judge(&mut self, recorded: &str) -> Option<Judged> {
+        self.land_late();
+        let quiet = self.ages.quiet;
+        let no_wait = self.broken == Broken::NoWait;
+        let settled =
+            |head, last, for_ms| no_wait || blob_sweep::settled(Some(head), last, for_ms, quiet);
+        if let Some((db, _)) = self.holder.clone() {
+            let judged = blob_sweep::judge(recorded, Some(&db.incarnation));
+            if judged == Judged::NotDeleted {
+                self.land(self.hold, db);
+            } else if self.known != self.hold && !settled(self.known, self.hold - 1, None) {
+                return None;
+            }
+            return Some(judged);
         }
+        let settled = settled(self.head_hold, self.hold, Some(self.now - self.ended));
+        if !settled && self.broken != Broken::FencesDelete {
+            return None;
+        }
+        self.hold += 1;
+        self.ended = self.now;
         let head = self.head().clone();
-        blob_sweep::judge(recorded, self.effective(&head).as_deref())
+        let judged = blob_sweep::judge(recorded, self.effective(&head).as_deref());
+        if judged == Judged::NotDeleted {
+            self.land(self.hold, head);
+        } else if !settled {
+            self.fenced_delete |= head.deleted && head.rows.is_empty();
+            self.land(self.hold, head);
+        }
+        Some(judged)
     }
 
     fn sweep_pass(&mut self) {
@@ -353,11 +470,11 @@ impl World {
                 continue;
             }
             let judged = if self.broken == Broken::NoRejudge && action != Action::Judge {
-                Judged::Deleted
+                Some(Judged::Deleted)
             } else {
                 self.judge(&inc)
             };
-            match blob_sweep::outcome(action, Some(judged), age, self.ages) {
+            match blob_sweep::outcome(action, judged, age, self.ages) {
                 blob_sweep::Outcome::Sweep(then) => {
                     if action == Action::Judge {
                         self.judged_deleted += 1;
@@ -376,7 +493,10 @@ impl World {
                     self.judged_kept += 1;
                     self.records.remove(&inc);
                 }
-                blob_sweep::Outcome::Skip | blob_sweep::Outcome::AgeOut => {}
+                blob_sweep::Outcome::Skip => {}
+                blob_sweep::Outcome::AgeOut => {
+                    self.records.remove(&inc);
+                }
             }
         }
     }
@@ -386,7 +506,9 @@ fn simulate(seed: u64, broken: Broken) -> Result<World, String> {
     let mut w = World::new(seed, broken);
     for _ in 0..400 {
         w.now += 1 + w.rng.below(10);
-        match w.rng.below(20) {
+        w.land_late();
+        match w.rng.below(22) {
+            20..=21 => w.visit(),
             0..=1 => w.acquire(),
             2 => w.lapse(),
             3..=7 => {
@@ -395,6 +517,7 @@ fn simulate(seed: u64, broken: Broken) -> Result<World, String> {
                 }
                 w.write_file();
             }
+            8..=9 if w.rng.chance(20) => w.upload_rows_late(),
             8..=9 => w.upload_rows(),
             10 => w.delete(),
             11..=13 => w.link_upload(),
@@ -410,6 +533,10 @@ fn simulate(seed: u64, broken: Broken) -> Result<World, String> {
 /// Every file a row file-id once named, with the folder and life it was
 /// written under: kept across sweeps (`files` loses entries).
 fn check(w: &World) -> Result<(), String> {
+    // C: an ended actor's history ends in its delete (ADR 0054).
+    if w.fenced_delete {
+        return Err("a judgement wrote above a delete".into());
+    }
     let head = w.head();
     let Some(current) = w.effective(head) else {
         // The next instance draws a fresh incarnation: nothing is reachable.
@@ -472,6 +599,7 @@ fn each_broken_variant_is_caught() {
         Broken::StagedIncarnation,
         Broken::NoRejudge,
         Broken::ZeroAfterOldDelete,
+        Broken::FencesDelete,
     ] {
         let caught = (0..seeds()).any(|seed| simulate(seed, broken).is_err());
         assert!(caught, "{broken:?} was never caught");
@@ -531,4 +659,47 @@ fn an_incarnation_coming_back_never_loses_a_live_file() {
         .err()
         .expect("ZeroAfterOldDelete caught");
     assert!(e.contains("of life 0"), "{e}");
+}
+
+/// A hold H deletes and lapses, its reset on its way; H' restores the state
+/// before it, writes, and lapses with those rows on their way; the reset
+/// lands, a judgement is due, and then the rows land above it. Judged done
+/// at once, the actor is back at the old incarnation with its files
+/// removed: the judgement waits, and then finds the delete undone.
+#[test]
+fn rows_landing_above_a_judged_delete_name_no_removed_file() {
+    let scenario = |broken| -> Result<(), String> {
+        let mut w = World::new(1, broken);
+        w.acquire();
+        w.write_file();
+        w.upload_rows();
+        let first = w.head().clone();
+        w.records
+            .insert(first.incarnation.clone(), (State::Pending, w.now));
+        let reset = Db {
+            incarnation: w.fresh_incarnation(),
+            rows: BTreeSet::new(),
+            deleted: true,
+            life: first.life + 1,
+        };
+        let deleting = w.hold;
+        w.lapse();
+        w.acquire();
+        w.land(deleting, reset);
+        // Only read for as long as the first judgement is not due.
+        w.now += w.ages.judge_after + 1;
+        w.write_file();
+        w.upload_rows_late();
+        let rows = w.late.remove(0);
+        w.sweep_pass();
+        w.land(rows.hold, rows.db);
+        check(&w)?;
+        w.now += w.ages.quiet;
+        w.sweep_pass();
+        assert!(w.records.is_empty(), "judged once nothing can land");
+        check(&w)
+    };
+    scenario(Broken::None).unwrap();
+    let e = scenario(Broken::NoWait).unwrap_err();
+    assert!(e.contains("was deleted"), "{e}");
 }

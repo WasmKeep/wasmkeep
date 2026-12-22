@@ -321,7 +321,7 @@ impl ActorState {
             if let Some(generation) = self.hold_generation() {
                 cluster
                     .expired_alarmed
-                    .expect(cluster.owner_key(&self.address), generation);
+                    .expect(cluster.owner_key(&self.address).into(), generation);
             }
             return Expired::Kept("alarm");
         }
@@ -377,7 +377,7 @@ impl ActorState {
                     if gate {
                         self.note_ended_shape_at(head);
                         tracing::info!(app = %crate::logging::app(&self.address), actor = %crate::logging::actor(&self.address), generation, "idle expiry: a deleted actor kept, not removed now (its record young); the release of its hold writes its ended entry");
-                        cluster.expired_deleted.expect(key, generation);
+                        cluster.expired_deleted.expect(key.into(), generation);
                     }
                     return Expired::Kept("deleted");
                 }

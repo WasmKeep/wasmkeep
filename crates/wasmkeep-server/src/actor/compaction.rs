@@ -871,7 +871,7 @@ impl Cluster {
         self.idle_pass_keys
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains(&key)
+            .contains(&*key)
     }
 
     /// Whether this node holds `address` for its events: [`Self::holds_here`]
@@ -1047,7 +1047,7 @@ impl ActorState {
                 return Compacted::Refused("this node is draining or moving the actor".into());
             }
         };
-        let registered = PassHold::new(&cluster, cluster.owner_key(&self.address));
+        let registered = PassHold::new(&cluster, cluster.owner_key(&self.address).into());
         let (outcome, stop) = compact_under(
             &cluster,
             &self.address,
@@ -1319,7 +1319,7 @@ pub(super) fn address_of(
     key: &str,
 ) -> Option<ActorAddress> {
     let base = cluster.state_root().key(Family::Owners, "");
-    let (class, encoded) = key.strip_prefix(&base)?.split_once('/')?;
+    let (class, encoded) = key.strip_prefix(&*base)?.split_once('/')?;
     let name = wasmkeep_storage::decode_segment(encoded)?;
     ActorAddress::new(&inner.tenant, class, &name).ok()
 }
@@ -1559,7 +1559,7 @@ async fn pass_one(
 /// The record's version now (one read of its metadata), `None` without a
 /// record.
 async fn current_version(cluster: &Cluster, key: &str) -> Result<Option<String>, String> {
-    let path = object_store::path::Path::from(format!("{}{key}", cluster.state_root().prefix()));
+    let path = cluster.location(key);
     match tokio::time::timeout(cluster.lease_attempt, cluster.store.head(&path)).await {
         Ok(Ok(meta)) => Ok(Some(format!(
             "{}\n{}",

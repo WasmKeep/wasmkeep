@@ -67,7 +67,7 @@ pub(super) async fn front_app_node(
         config: f.config,
         requires: f.requires,
     });
-    let mut cluster = ClusterConfig::new(id, advertised(addr), Arc::clone(store));
+    let mut cluster = super::cluster_config(id, advertised(addr), Arc::clone(store));
     cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
     cluster.heartbeat = Duration::from_millis(100);
     cluster.failover_wait = Some(Duration::ZERO);

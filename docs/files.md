@@ -222,7 +222,13 @@ bucket is the backstop:
   deleted, or a stream written before a crash, can leave a file in a
   namespace nothing names. Expire objects under `<prefix>state/*/*/blobs/`
   older than the longest a file must live only if the app keeps no file
-  that long; otherwise leave them, they cost storage only.
+  that long; otherwise leave them, they cost storage only (and count in the
+  app's stored bytes). From 0.6.0 to 0.17.5, in a bucket with a prefix, files
+  whose removal at the delete failed or was cut short were left this way too:
+  `wasmkeep_blob_sweeps_total{outcome="aged_out"}` counts the deletes whose
+  check was given up, most of which left no file. An
+  [in-place restore](deploy/backup-and-restore.md#restore-an-online-archive)
+  of a fresh backup brings back only the files of actors that exist.
 - **Incomplete multipart uploads**: streamed writes larger than 16 MiB
   use multipart uploads. One the node abandons is aborted, and a rule
   that aborts incomplete multipart uploads after a day takes those a

@@ -1047,7 +1047,7 @@ mod tests {
         use crate::lease::Bucket as _;
         let root = StateRoot::new("", "acme", "shop");
         let keys = Keys {
-            record: root.key(Family::Owners, "c/x"),
+            record: root.key(Family::Owners, "c/x").into(),
             floor: generation_floor::key(&root),
             history: format!("{}/", root.key(Family::History, "c/x")),
             ended: ended_actor(&root, "c", "x"),

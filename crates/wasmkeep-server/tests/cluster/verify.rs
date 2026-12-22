@@ -535,7 +535,7 @@ async fn verify_passes_a_whole_bucket_and_names_the_key_of_each_fault() {
     let broken = copy_of(&store).await;
     let mut unreadable = Vec::new();
     for (root, tail) in [(&records, "t/%2541"), (&files, "blob/alice")] {
-        let key = StorePath::from(root.key(Family::Owners, tail));
+        let key = StorePath::from(root.bucket_key(Family::Owners, tail));
         broken.get(&key).await.expect("the record");
         broken
             .put(&key, b"wasmkeep-owner 9\nnot a record\n".to_vec().into())
@@ -585,7 +585,10 @@ async fn verify_passes_a_whole_bucket_and_names_the_key_of_each_fault() {
     assert_eq!(report.problems.len(), 1, "{}", report.to_text());
     assert_eq!(
         (report.problems[0].key.as_str(), report.problems[0].check),
-        (shop.key(Family::Owners, "t/x").as_str(), "recorded-head"),
+        (
+            shop.bucket_key(Family::Owners, "t/x").as_str(),
+            "recorded-head"
+        ),
         "{}",
         report.to_text()
     );
@@ -594,7 +597,7 @@ async fn verify_passes_a_whole_bucket_and_names_the_key_of_each_fault() {
     let broken = copy_of(&store).await;
     let entry = wasmkeep_cluster::alarm_index::Entry::owned(9_999_999_999_999, 3, "ab").unwrap();
     drop(a);
-    let stray = shop.key(
+    let stray = shop.bucket_key(
         Family::Alarms,
         &wasmkeep_cluster::alarm_index::key_tail("t", "ghost", &entry),
     );

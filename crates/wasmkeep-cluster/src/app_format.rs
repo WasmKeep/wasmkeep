@@ -505,7 +505,7 @@ mod tests {
         let k = floor::key("p/", "acme", "shop");
         let root = crate::state_root::StateRoot::new("p/", "acme", "shop");
         for family in crate::state_root::Family::ALL {
-            assert!(!k.starts_with(&root.key(family, "")), "{family:?}");
+            assert!(!k.starts_with(&*root.key(family, "")), "{family:?}");
         }
     }
 
@@ -550,7 +550,7 @@ mod tests {
         assert_eq!(k, "p/formats/acme/shop/recorded-head");
         let root = crate::state_root::StateRoot::new("p/", "acme", "shop");
         for family in crate::state_root::Family::ALL {
-            assert!(!k.starts_with(&root.key(family, "")), "{family:?}");
+            assert!(!k.starts_with(&*root.key(family, "")), "{family:?}");
         }
         assert!(!k.starts_with("p/apps/") && !k.starts_with("p/state/"));
     }

@@ -260,7 +260,7 @@ mod concurrent {
         config.assets = version.assets;
         config.assets_cache = wasmkeep_server::assets::Cache::new(0);
         config.deploy_seq = current.seq;
-        let mut cluster = ClusterConfig::new(id, advertised(addr), store.clone());
+        let mut cluster = super::cluster_config(id, advertised(addr), store.clone());
         cluster.app = "default/shop".into();
         cluster.lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
         cluster.heartbeat = Duration::from_millis(100);

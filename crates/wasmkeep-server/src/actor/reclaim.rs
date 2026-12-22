@@ -208,11 +208,7 @@ fn written_after(path: &Path, since_ms: u64) -> bool {
 /// `None` without an answer.
 async fn record_absent(cluster: &Cluster, address: &ActorAddress) -> Option<bool> {
     use object_store::ObjectStoreExt as _;
-    let path = object_store::path::Path::from(format!(
-        "{}{}",
-        cluster.state_root().prefix(),
-        cluster.owner_key(address)
-    ));
+    let path = cluster.location(&cluster.owner_key(address));
     match tokio::time::timeout(cluster.lease_attempt, cluster.store.head(&path)).await {
         Ok(Ok(_)) => Some(false),
         Ok(Err(object_store::Error::NotFound { .. })) => Some(true),

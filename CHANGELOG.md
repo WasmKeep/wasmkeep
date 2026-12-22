@@ -21,6 +21,61 @@ The text under a version's heading is its GitHub release text
   has the YAML to copy. Look for `0.18 will refuse it` in your nodes' logs
   before you upgrade to 0.18.
 
+### Fixed
+
+- **An actor could be deleted by idle expiry shortly after it was used.** Since
+  0.6.0, for a class with `expire-after-idle`, in an app that enabled the
+  recorded-head format (`wasmkeep app format --enable`). In the day after an
+  actor is deleted, a node takes the address up to three times, for a moment, to
+  check that the delete's files are gone. If the name had been used again and
+  was idle, and a request or an alarm arrived during that
+  moment, it ran, but the actor kept the idle age it had before it.
+  It was then expired, database and files, when that older age reached the
+  limit, or at the next pass if it already had. The request itself was answered as
+  usual. Only actors whose name was deleted in the last day or so were exposed,
+  and only in a bucket without a prefix: with one, the check did not run.
+  A delete erases the actor's history at once, so data lost this way is only in a
+  [backup](docs/deploy/backup-and-restore.md).
+- **A deleted actor's last record is removed, whatever deleted it.** Since
+  0.15.0, in an app with the recorded-head format, the same check wrote to the
+  deleted actor's history, in a bucket without a prefix. The actor was then
+  never removed as ended (one an operator had deleted, only if it was checked
+  once; the check runs two or three times), and a class with
+  `expire-after-idle` deleted it again each time the limit passed: a few
+  requests and one more record to check, with no end. The check now writes
+  nothing for a delete that happened. In a class with an idle limit, the
+  records left are removed after the next expiry; in another they stay, a few
+  small objects each.
+- **In a bucket with a prefix, what a delete left of an actor's files is
+  removed.** A delete removes the files at once; a sweep then finishes a
+  removal that failed or was cut short, and takes uploads that landed late.
+  Since 0.6.0, with `--bucket s3://BUCKET/PREFIX`, the sweep did nothing for an
+  actor no node held: it dropped its note of the delete after 25 hours, counted
+  in `wasmkeep_blob_sweeps_total{outcome="aged_out"}`, and the files stayed. It
+  now works as in a bucket without a prefix, for an app that enabled the
+  recorded-head format; in another, an actor no node holds is still not
+  checked. After the upgrade a node takes, one at a time, the actors deleted in
+  the last 25 hours, runs none of their code, and removes only files of a life
+  that ended. Files left by earlier deletes have no note any more and are not
+  found again
+  ([files](docs/files.md#the-buckets-own-rules)).
+- **In a bucket with a prefix, idle expiry keeps to an actor's real idle
+  age.** Since 0.5.1, an idle actor whose ownership record a node had rewritten
+  without running it expired late, by up to one more idle period. Such an actor
+  may expire soon after the upgrade.
+- **A node that was frozen past its lease no longer lands a write when it
+  wakes.** Since 0.1.0, a node checked that it still held an actor before it
+  sent an upload again, but not before the first try, for a class with strict
+  writes (the default) and for snapshots. A process frozen at that point (a
+  suspended machine, say) could upload one write much later, after another node
+  had taken the actor. **No write confirmed as durable was lost by it**: that
+  one had not been, and anything another node had written since won over it. But
+  if nothing had been written since, the write appeared in the actor late, after
+  others had read it without. Every upload now checks first. A write already on
+  its way when its node stops can still land, as before: one that was not
+  confirmed may be there or not
+  ([what saved means](docs/what-saved-means.md)).
+
 ## 0.17.5 (2026-12-22)
 
 **Upgrade soon if a node runs guests you do not fully trust and gives them a

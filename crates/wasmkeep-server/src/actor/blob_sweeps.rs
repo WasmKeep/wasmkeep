@@ -6,33 +6,44 @@
 //! Every removal is judged first, at the second and last listings too: a
 //! job in the actor's mailbox that runs no guest code (an acquisition only
 //! of a record naming nobody, as idle expiry acquires, or the hold already
-//! here; a restore; the fence; a read of the incarnation an instance would
-//! use). Another incarnation sweeps; the same one drops the record in the
-//! mailbox, on the version listed, and touches no file; no judgement for
-//! 25 hours drops the record and touches no file either.
+//! here; a restore; a read of the incarnation an instance would use; the
+//! fence, if that is the record's). Another incarnation sweeps, once no
+//! earlier hold's upload can land any more (`blob_sweep::settled`); the same
+//! one drops the record in the mailbox, on the version listed, and touches
+//! no file; no judgement for 25 hours drops the record and touches no file
+//! either.
 
 use super::*;
 use wasmkeep_cluster::blob_sweep::{self, Action, Judged};
+use wasmkeep_cluster::recorded_head::Position;
 
-/// Records a pass acts on, at most.
-const PER_PASS: usize = 1_000;
+/// What a judging job answers, when it can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Answer {
+    Judged(Judged),
+    /// Nothing before then (ms): an earlier hold's upload may still land.
+    WaitsUntil(u64),
+}
+
 /// How long a pass waits for one judging job.
 const JUDGE_WAIT: Duration = Duration::from_secs(60);
 
 impl ActorState {
     /// Judges a sweep record of `recorded` incarnation (`listed`, as the
     /// pass listed it): `None` when this job could not tell (held
-    /// elsewhere, a refused or failed acquisition or restore, the fence not
-    /// uploaded). A `NotDeleted` record is dropped here, in the mailbox,
-    /// and only if it is still the version listed: a delete that rewrote
-    /// it since keeps it.
+    /// elsewhere, a refused or failed acquisition or restore, a fence not
+    /// uploaded, an earlier hold's upload that may still land). A
+    /// `NotDeleted` record is dropped here, in the mailbox, and only if it
+    /// is still the version listed: a delete that rewrote it since keeps it.
     pub(super) async fn judge_files(
         &mut self,
         listed: crate::blobs::sweep::Listed,
-    ) -> Option<Judged> {
+    ) -> Option<Answer> {
         let cluster = self.cluster.clone()?;
         let held_here = self.held.as_ref().is_some_and(Held::is_valid);
         let mut kept_origin = None;
+        let mut quiet_for = None;
+        let quiet = cluster.blob_sweep_ages.quiet;
         if !held_here {
             if self.held.is_some() || self.live.is_some() {
                 return None;
@@ -45,8 +56,22 @@ impl ActorState {
             }
             // Only a record naming nobody, as listed, as idle expiry takes
             // it; its idle origin is kept at the release (decision 8).
-            let owner = cluster.owner_record_listed(&self.address).await.ok()??;
+            let (owner, record) = cluster.owner_record_listed(&self.address).await.ok()??;
             let origin = owner.idle_origin_ms();
+            // The bucket's stamp against this node's clock.
+            let skew = cluster.lease_config.max_skew_ms();
+            let since = owner.modified_ms.saturating_add(skew);
+            quiet_for = Some(now_ms().saturating_sub(since));
+            // Not taken while a delete it may find could not be answered:
+            // taking it writes the record, and the wait would begin again.
+            let record = record?;
+            let head = match record.recorded.map(|r| r.head) {
+                Some(Position::Known { generation, .. }) => Some(generation),
+                _ => None,
+            };
+            if !blob_sweep::settled(head, record.generation, quiet_for, quiet) {
+                return Some(Answer::WaitsUntil(since.saturating_add(quiet)));
+            }
             self.owner_hint = None;
             if self
                 .ensure_owner_with(Some((&owner.version, origin)), false)
@@ -69,19 +94,36 @@ impl ActorState {
             blob_sweep::Start::Use(i) => Some(i),
             blob_sweep::Start::Draw => None,
         };
-        // What was restored is the state only once this hold's own upload
-        // ends the history: until then a late reset could still land.
-        let fenced = self.fence().await;
+        let judged = blob_sweep::judge(&listed.incarnation, current.as_deref());
+        let (head, hold) = {
+            let slot = self.replica()?.clone();
+            let replica = slot.lock().await;
+            (replica.head_generation(), replica.generation())
+        };
+        let sure = match judged {
+            // Nothing is written: a fence above the delete's reset would
+            // make the actor look written since, never removed as ended
+            // (ADR 0054), and deleted again by idle expiry, with a new
+            // record to judge, each time. While an earlier hold's upload
+            // could still land above the reset, there is no answer yet.
+            Judged::Deleted => {
+                let settled = head == hold
+                    || blob_sweep::settled(Some(head), hold.saturating_sub(1), quiet_for, quiet);
+                settled && self.held.as_ref().is_some_and(Held::is_valid)
+            }
+            // It is the state only once this hold's own upload ends the
+            // history: until then a late reset could still land.
+            Judged::NotDeleted => self.fence().await,
+        };
         // Last, after the restore's verification and the fence: the
         // release writes the idle origin the record had (decision 8).
         if let (Some(origin), Some(h)) = (kept_origin, self.held.as_ref()) {
             h.lease().keep_idle_since(origin);
             cluster.note_judged(&self.address);
         }
-        if !fenced {
+        if !sure {
             return None;
         }
-        let judged = blob_sweep::judge(&listed.incarnation, current.as_deref());
         if judged == Judged::NotDeleted {
             let blobs = self.blobs()?;
             match blobs.drop_record_if_listed(&listed).await {
@@ -93,13 +135,23 @@ impl ActorState {
                 }
             }
         }
-        Some(judged)
+        Some(Answer::Judged(judged))
     }
 }
 
-/// A record's body, by its key, as last read at a version: read again
-/// only when the listing shows another version.
-type Bodies = std::collections::HashMap<String, (Option<String>, blob_sweep::Record)>;
+/// What a pass keeps of a listed record, by its key; forgotten once it is
+/// listed no more.
+pub(super) struct Kept {
+    /// The version read: the body is read again only when the listing
+    /// shows another.
+    etag: Option<String>,
+    record: blob_sweep::Record,
+    /// Not judged before then (ms), and no place in a pass taken: it was
+    /// found waiting ([`Answer::WaitsUntil`]).
+    waits_until: u64,
+}
+
+type Bodies = std::collections::HashMap<String, Kept>;
 
 /// Every pass period, while this node collects. Runs until the service is
 /// dropped or stops.
@@ -164,10 +216,20 @@ pub(super) async fn pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, bodi
         }
         let key = l.key();
         let record = match bodies.get(&key) {
-            Some((etag, r)) if *etag == l.etag => r.clone(),
+            Some(kept) if kept.etag == l.etag => {
+                if now < kept.waits_until {
+                    continue;
+                }
+                kept.record.clone()
+            }
             _ => match blobs.read_record(&l).await {
                 Ok(Some(r)) => {
-                    bodies.insert(key, (l.etag.clone(), r.clone()));
+                    let kept = Kept {
+                        etag: l.etag.clone(),
+                        record: r.clone(),
+                        waits_until: 0,
+                    };
+                    bodies.insert(key, kept);
                     r
                 }
                 Ok(None) => continue,
@@ -186,12 +248,21 @@ pub(super) async fn pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, bodi
         if action != Action::Wait {
             due.push((l, record, action, age));
         }
-        if due.len() >= PER_PASS {
+        if due.len() >= cluster.blob_sweep_per_pass {
             break;
         }
     }
     for (l, record, action, age) in due {
-        let judged = judge_one(inner, &l.class, &record.name, &l).await;
+        let judged = match judge_one(inner, &l.class, &record.name, &l).await {
+            Some(Answer::Judged(judged)) => Some(judged),
+            Some(Answer::WaitsUntil(until)) => {
+                if let Some(kept) = bodies.get_mut(&l.key()) {
+                    kept.waits_until = until;
+                }
+                None
+            }
+            None => None,
+        };
         let done = match blob_sweep::outcome(action, judged, age, ages) {
             blob_sweep::Outcome::Skip | blob_sweep::Outcome::Drop => Ok(()),
             blob_sweep::Outcome::AgeOut => {
@@ -233,7 +304,7 @@ async fn judge_one(
     class: &str,
     name: &str,
     listed: &crate::blobs::sweep::Listed,
-) -> Option<Judged> {
+) -> Option<Answer> {
     let address = ActorAddress::new(&inner.tenant, class, name).ok()?;
     if !read(&inner.classes).contains_key(class) {
         return None;

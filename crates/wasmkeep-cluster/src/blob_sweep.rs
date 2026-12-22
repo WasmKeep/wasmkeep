@@ -195,6 +195,8 @@ pub struct Ages {
     pub relist_after: u64,
     pub last_after: u64,
     pub age_out: u64,
+    /// [`QUIET_MS`].
+    pub quiet: u64,
 }
 
 impl Default for Ages {
@@ -204,6 +206,7 @@ impl Default for Ages {
             relist_after: RELIST_AFTER_MS,
             last_after: LAST_LIST_AFTER_MS,
             age_out: AGE_OUT_MS,
+            quiet: QUIET_MS,
         }
     }
 }
@@ -242,6 +245,36 @@ pub fn judge(recorded: &str, current: Option<&str>) -> Judged {
     } else {
         Judged::Deleted
     }
+}
+
+/// How long an actor's ownership record must have gone unwritten for no
+/// upload of an earlier hold to land any more.
+///
+/// A hold that ended sends no new upload, but its last one may still be on
+/// its way. A running process gives it up within the bucket client's
+/// retries (3 minutes) and one request timeout. A process frozen in the
+/// middle may send it when it wakes: signed before, once, and refused by
+/// AWS 15 minutes after its signature. Twice that, for a store that allows
+/// more and for a request timeout set higher.
+pub const QUIET_MS: u64 = 30 * 60 * 1000;
+
+/// Whether nothing an earlier hold sent can still land above the history's
+/// head. `head` is the generation it ends in (`None`: not known), `last`
+/// the last hold's before the judging one, and `quiet_for` how long the
+/// record that hold's release wrote has gone unwritten (`None`: not known).
+///
+/// A hold between the one that wrote the head and the judging one may have
+/// restored the state before a delete and left an upload on its way: above
+/// the delete's reset by its generation, it would take the actor back to
+/// the record's incarnation, its files removed. There is no such hold if
+/// the last one wrote the head, and nothing of it lands any more once the
+/// record was quiet for `quiet` ms.
+///
+/// Until then a delete is not judged done. It waits, and is not fenced: a
+/// fence above a delete makes an ended actor look written since, for idle
+/// expiry to delete again, which leaves a new record to judge (ADR 0054).
+pub fn settled(head: Option<u64>, last: u64, quiet_for: Option<u64>, quiet: u64) -> bool {
+    head == Some(last) || quiet_for.is_some_and(|for_ms| for_ms >= quiet)
 }
 
 /// What a pass does once it acted on a record: every action that removes
@@ -311,6 +344,21 @@ mod tests {
         ] {
             assert!(incarnation_of(Some(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_delete_waits_while_an_earlier_hold_may_still_write() {
+        let quiet = QUIET_MS;
+        // The last hold wrote the head: nobody between.
+        assert!(settled(Some(4), 4, Some(0), quiet));
+        assert!(settled(Some(4), 4, None, quiet));
+        // One between: only once nothing of it can land.
+        assert!(!settled(Some(4), 5, Some(quiet - 1), quiet));
+        assert!(settled(Some(4), 5, Some(quiet), quiet));
+        assert!(!settled(Some(4), 5, None, quiet), "not known");
+        assert!(!settled(None, 5, Some(0), quiet), "no head known");
+        // A visit when the last listing is due leaves time to wait.
+        assert!(LAST_LIST_AFTER_MS + quiet < AGE_OUT_MS);
     }
 
     #[test]

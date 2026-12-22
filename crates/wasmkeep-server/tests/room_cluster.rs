@@ -800,7 +800,7 @@ async fn holder(store: &Arc<dyn ObjectStore>, class: &str, name: &str) -> Option
         wasmkeep_cluster::state_root::Family::Owners,
         &format!("{class}/{name}"),
     );
-    let body = store.get(&key.into()).await.ok()?.bytes().await.ok()?;
+    let body = store.get(&(*key).into()).await.ok()?.bytes().await.ok()?;
     wasmkeep_cluster::node_lease::OwnerRecord::decode(&body)?
         .holder
         .map(|(node, _)| node)
