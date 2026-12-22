@@ -22,7 +22,9 @@
 //! - a write that was refused or not answered proves nothing: the object is
 //!   read back, and it is ours if it holds what we sent;
 //! - a key is copied under another secrets key by opening it, never by
-//!   drawing one.
+//!   drawing one, and the next number is wrapped under every secrets key the
+//!   one before it is: a secrets key that is about to be the only one left
+//!   opens them all.
 //!
 //! No command and no node uses this yet.
 
@@ -51,7 +53,8 @@ use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, pus
 const FORMAT: &str = "wasmkeep-state-key 1";
 /// The first line of any version of it, up to its number.
 const FAMILY: &str = "wasmkeep-state-key ";
-/// The derivation's salt: another than secrets have.
+/// The derivation's salt. What keeps it apart from the one for secrets is the
+/// info, which starts with [`FORMAT`].
 const SALT: &[u8] = b"wasmkeep-state-key";
 const ID_LEN: usize = 16;
 const TIME_LEN: usize = 8;
@@ -63,10 +66,12 @@ const TAG_LEN: usize = 16;
 const MAX_OBJECT: usize = 1024;
 /// The object that says how the app stands.
 const CURRENT: &str = "current";
-/// What its MAC's key is derived from a data key for, and the first field the
+/// What the key of [`CURRENT`]'s MAC is derived from a data key for, and the first field the
 /// MAC covers.
 const CURRENT_MAC: &str = "wasmkeep-state current 1";
-/// What it holds until the first data key is there.
+/// What the key that makes nonces is derived from a data key for.
+const NONCE_INFO: &[u8] = b"wasmkeep-state nonce 1";
+/// What [`CURRENT`] holds until the first data key is there.
 const NONE: &[u8] = b"none\n";
 /// The reservation's suffix. No secrets key id is spelled so.
 const RESERVATION: &str = "id";
@@ -135,10 +140,26 @@ pub enum StateKeyError {
     /// `current` is no longer what the caller saw: another command moved it.
     #[error("state-keys/current changed meanwhile: its data key is {}", shown(.0))]
     Moved(Option<u64>),
+    /// The secrets keys given are fewer than the current data key is wrapped
+    /// under: whoever keeps one of the others would lose the next data key.
+    #[error(
+        "data key {number} is also wrapped under secrets key {}, which was not given: the next \
+         data key would not open with it",
+        .missing.join(", ")
+    )]
+    Uncovered {
+        /// The current number.
+        number: u64,
+        /// The ids of the secrets keys that were not given.
+        missing: Vec<String>,
+    },
+    /// The last number there is, is taken.
+    #[error("no number is left for a data key: something is named state-keys/{0}.*")]
+    LastNumber(String),
     /// No secrets key was given to wrap under.
     #[error("no secrets key to wrap a data key under")]
     NoSecretsKey,
-    /// Other commands kept taking the next number, or none is left.
+    /// Other commands kept taking the next number.
     #[error("no free number for a data key; try again")]
     Busy,
     /// The system's random generator failed.
@@ -188,6 +209,24 @@ fn data_key(number: u64, plain: &Plain) -> DataKey {
     DataKey::new(number, id_of(plain), &bytes)
 }
 
+/// Whether `keys` has every secrets key that data key `current` is wrapped
+/// under.
+fn covered(
+    listed: &BTreeMap<u64, Listed>,
+    keys: &[SecretsKey],
+    current: Option<u64>,
+) -> Result<(), StateKeyError> {
+    let Some((number, at)) = current.and_then(|n| Some((n, listed.get(&n)?))) else {
+        return Ok(());
+    };
+    let given = |id: &&String| keys.iter().any(|key| key.id() == id.as_str());
+    let missing: Vec<String> = at.under.iter().filter(|id| !given(id)).cloned().collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(StateKeyError::Uncovered { number, missing })
+}
+
 fn copy_name(number: u64, secrets_key_id: &str) -> String {
     format!("{}.{secrets_key_id}", object_name(number))
 }
@@ -214,15 +253,37 @@ fn wrap(
     number: u64,
     plain: &Plain,
 ) -> Result<Vec<u8>, StateKeyError> {
-    // Random, under a key that wraps a handful of objects.
-    let nonce = ring::rand::generate::<[u8; NONCE_LEN]>(&SystemRandom::new())
+    let random = ring::rand::generate::<[u8; 32]>(&SystemRandom::new())
         .map_err(|_| StateKeyError::Random)?
         .expose();
+    wrap_with_random(key, place, number, plain, &random)
+}
+
+/// [`wrap`] with given random bytes. The nonce is made of them, of where the
+/// copy goes and of what is in it, as a sealed object's salt is, by a key
+/// derived from the data key: a machine that draws the same bytes twice still
+/// wraps no two keys with one nonce.
+fn wrap_with_random(
+    key: &SecretsKey,
+    place: &Place<'_>,
+    number: u64,
+    plain: &Plain,
+    random: &[u8; 32],
+) -> Result<Vec<u8>, StateKeyError> {
+    let maker = data_key(number, plain)
+        .mac_key(NONCE_INFO)
+        .map_err(|_| StateKeyError::Cipher)?;
+    let mut data = Vec::new();
+    push_field(&mut data, random);
+    push_field(&mut data, &associated_data(place, number, key.id()));
+    push_field(&mut data, &plain[KEY_LEN..]);
+    let mut nonce = [0; NONCE_LEN];
+    nonce.copy_from_slice(&hmac::sign(&maker, &data).as_ref()[..NONCE_LEN]);
     wrap_with_nonce(key, place, number, plain, nonce)
 }
 
-/// [`wrap`] with a given nonce: for it, which has just drawn one, and for
-/// the known-object test. Two keys wrapped with one nonce would both be lost.
+/// [`wrap`] with a given nonce: for [`wrap_with_random`] and the known-object
+/// test. Two keys wrapped with one nonce would both be lost.
 fn wrap_with_nonce(
     key: &SecretsKey,
     place: &Place<'_>,
@@ -409,6 +470,18 @@ impl Line {
     }
 }
 
+/// What `current` holds: a line, or `None` for [`NONE`]. A field more, or a
+/// use this version does not know, is corrupt on purpose: a reader that
+/// passed over it could take a stricter setting for none.
+fn decode_current(body: &[u8]) -> Result<Option<Line>, StateKeyError> {
+    if body == NONE {
+        return Ok(None);
+    }
+    Line::decode(body)
+        .map(Some)
+        .ok_or_else(|| StateKeyError::Corrupt(CURRENT.into()))
+}
+
 /// What the bucket holds of one number, by the names listed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Listed {
@@ -431,6 +504,18 @@ pub struct WrappedAgain {
     /// or its copies were deleted. Below `current` no command can use it any
     /// more, so it is harmless there if no object names it.
     pub lacking: Vec<(u64, StateKeyError)>,
+}
+
+/// What one read of `state-keys/current` finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Glance {
+    /// It is not there. Whether the app has data keys all the same takes a
+    /// listing: [`StateKeys::current`].
+    Absent,
+    /// It says that the app has no data key yet.
+    NoKey,
+    /// How the app stands, as written.
+    Stands(Current),
 }
 
 /// An app's data keys in the bucket.
@@ -482,6 +567,21 @@ impl StateKeys {
         Ok(self.current_version().await?.0.map(|line| line.current))
     }
 
+    /// [`Self::current`] in one request and no listing, for a reader that
+    /// already knows how the app stood and asks whether that changed. The MAC
+    /// is not checked: [`Self::read_current`], once it did.
+    ///
+    /// # Errors
+    /// The bucket's, and [`StateKeyError::Corrupt`].
+    pub async fn glance(&self) -> Result<Glance, StateKeyError> {
+        Ok(match self.fetch(CURRENT).await? {
+            None => Glance::Absent,
+            Some((body, _)) => {
+                decode_current(&body)?.map_or(Glance::NoKey, |line| Glance::Stands(line.current))
+            }
+        })
+    }
+
     /// [`Self::current`], and the version of the object, if it is there.
     async fn current_version(
         &self,
@@ -498,11 +598,7 @@ impl StateKeys {
             found = self.fetch(CURRENT).await?;
         }
         let (body, version) = found.ok_or(StateKeyError::CurrentGone)?;
-        if body == NONE {
-            return Ok((None, Some(version)));
-        }
-        let line = Line::decode(&body).ok_or_else(|| StateKeyError::Corrupt(CURRENT.into()))?;
-        Ok((Some(line), Some(version)))
+        Ok((decode_current(&body)?, Some(version)))
     }
 
     /// Every number the bucket holds something of. A name of another shape
@@ -560,7 +656,11 @@ impl StateKeys {
         Ok(created_ms(&self.open(keys, number).await?))
     }
 
-    async fn open(&self, keys: &[SecretsKey], number: u64) -> Result<Plain, StateKeyError> {
+    async fn open<'k>(
+        &self,
+        keys: impl IntoIterator<Item = &'k SecretsKey>,
+        number: u64,
+    ) -> Result<Plain, StateKeyError> {
         let mut opened: Option<Plain> = None;
         let mut failed = None;
         for key in keys {
@@ -667,10 +767,12 @@ impl StateKeys {
 
     /// Draws the next data key, wraps it under each of `keys` and makes it
     /// current, in place of number `from`. The oldest number accepted and the
-    /// use stay as they are. Of several at once from one number, whoever runs
+    /// use stay as they are. `keys` must have every secrets key that the
+    /// current number is wrapped under. Of several at once from one number, whoever runs
     /// them, one draws and the others are told that `current` moved.
     ///
     /// # Errors
+    /// [`StateKeyError::Uncovered`] for a secrets key that is not given;
     /// [`StateKeyError::Moved`] if `from` is not current any more. The
     /// current key stays as it was, but after a failed announcement, which
     /// says so.
@@ -702,7 +804,9 @@ impl StateKeys {
                 continue;
             };
             // After everything there is, whatever became of it.
-            let highest = self.list().await?.into_keys().next_back().max(current);
+            let listed = self.list().await?;
+            covered(&listed, keys, current)?;
+            let highest = listed.into_keys().next_back().max(current);
             if highest > current && highest != given_up {
                 // Another command took a number: its work, if it lives.
                 self.wait_while(from).await?;
@@ -711,7 +815,9 @@ impl StateKeys {
             }
             let number = match highest {
                 None => 0,
-                Some(n) => n.checked_add(1).ok_or(StateKeyError::Busy)?,
+                Some(n) => n
+                    .checked_add(1)
+                    .ok_or_else(|| StateKeyError::LastNumber(object_name(n)))?,
             };
             let mut plain: Plain = Zeroizing::new([0; PLAIN_LEN]);
             SystemRandom::new()
@@ -727,6 +833,10 @@ impl StateKeys {
             for key in keys {
                 self.add_copy(key, number, &plain).await?;
             }
+            // Again, now that this number can be seen: a command that wraps
+            // every number under another secrets key either sees it, or is
+            // seen here.
+            covered(&self.list().await?, keys, current)?;
             let next = Current {
                 number,
                 oldest: stands.map_or(0, |stands| stands.oldest),
@@ -772,17 +882,17 @@ impl StateKeys {
             Err(StateKeyError::CurrentGone) => None,
             Err(e) => return Err(e),
         };
-        let numbers: BTreeSet<u64> = self.list().await?.into_keys().chain(current).collect();
+        let mut numbers: BTreeSet<u64> = self.list().await?.into_keys().chain(current).collect();
+        let mut seen = BTreeSet::new();
         let mut done = WrappedAgain::default();
-        for number in numbers {
+        while let Some(number) = numbers.pop_first() {
+            seen.insert(number);
             let one = async {
                 // Opened with all the keys there are, so that copies which
                 // differ are found.
-                let mut every = keys.to_vec();
-                if every.iter().all(|k| k.id() != with.id()) {
-                    every.push(with.clone());
-                }
-                let plain = self.open(&every, number).await?;
+                let other = keys.iter().all(|key| key.id() != with.id());
+                let every = keys.iter().chain(other.then_some(with));
+                let plain = self.open(every, number).await?;
                 let name = copy_name(number, with.id());
                 let already = self.fetch(&name).await?.is_some();
                 self.add_copy(with, number, &plain).await?;
@@ -793,6 +903,11 @@ impl StateKeys {
                 Ok(false) => done.wrapped.push(number),
                 Err(e @ StateKeyError::Bucket(_)) => return Err(e),
                 Err(e) => done.lacking.push((number, e)),
+            }
+            if numbers.is_empty() {
+                // One drawn meanwhile, under fewer secrets keys.
+                numbers = self.list().await?.into_keys().collect();
+                numbers.retain(|number| !seen.contains(number));
             }
         }
         Ok(done)

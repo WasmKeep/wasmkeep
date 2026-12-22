@@ -80,7 +80,12 @@ struct Bucket {
     /// A command begins to draw a first key right after the next read that
     /// finds no `current`.
     appears: Mutex<bool>,
+    /// Once an object of this name is written, another command writes these.
+    follows: Mutex<Option<(String, Vec<Raw>)>>,
 }
+
+/// An object's name and body.
+type Raw = (String, Vec<u8>);
 
 fn failure() -> object_store::Error {
     object_store::Error::Generic {
@@ -167,6 +172,17 @@ impl ObjectStore for Bucket {
         };
         if matches!(fault, None | Some(Fault::Lost | Fault::LostThenDown)) {
             let answer = self.inner.put_opts(at, payload, options).await;
+            let follows = {
+                let mut follows = self.follows.lock().unwrap();
+                let now = follows
+                    .as_ref()
+                    .is_some_and(|(name, _)| at.filename() == Some(name));
+                now.then(|| follows.take()).flatten()
+            };
+            for (name, body) in follows.into_iter().flat_map(|(_, raw)| raw) {
+                let name = StorePath::from(format!("{FOLDER}/{name}"));
+                self.inner.put(&name, body.into()).await?;
+            }
             if fault.is_none() {
                 return answer;
             }
@@ -358,7 +374,7 @@ fn wrapping_shares_no_derived_key_with_secrets() {
     for (salt, label) in [
         (SALT, FORMAT),
         (b"wasmkeep-secrets", "wasmkeep-secrets 1"),
-        // Either part alone is enough.
+        // The label alone is enough.
         (SALT, "wasmkeep-secrets 1"),
         (b"wasmkeep-secrets", FORMAT),
     ] {
@@ -873,10 +889,11 @@ async fn a_number_once_taken_is_never_taken_again() {
         app.read(&keys, 0).await.map(drop),
         Err(StateKeyError::Unwrapped(0))
     );
-    // None left: refused, not wrapped around to 0.
+    // None left: refused by name, not wrapped around to 0.
     put_raw(&app, "ffffffffffffffff.id", b"x\n").await;
     let none = app.rotate(&keys, 5).await.map(drop);
-    assert_eq!(none, Err(StateKeyError::Busy));
+    let last = StateKeyError::LastNumber("ffffffffffffffff".into());
+    assert_eq!(none, Err(last));
 }
 
 /// `current` whose key is gone is an error: not the number below, which
@@ -969,12 +986,12 @@ async fn wrapping_again_covers_every_number_and_draws_none() {
     ));
     let copy = wrap(&third, &place(), 2, &plain(9)).unwrap();
     put_raw(&app, &copy_name(2, third.id()), &copy).await;
-    assert_eq!(app.rotate(old, 1).await.unwrap().number(), 3);
+    assert_eq!(app.rotate(&keys, 1).await.unwrap().number(), 3);
     put_raw(&app, &copy_name(4, RESERVATION), b"x\n").await;
     let damaged = copy_name(0, new[0].id());
     put_raw(&app, &damaged, b"damaged").await;
     let done = app.wrap_again(old, &new[0]).await.unwrap();
-    assert_eq!((done.wrapped, done.already), (vec![3], vec![1]));
+    assert_eq!((done.wrapped, done.already), (vec![], vec![1, 3]));
     let under = vec![third.id().to_owned()];
     assert_eq!(
         done.lacking,
@@ -987,6 +1004,114 @@ async fn wrapping_again_covers_every_number_and_draws_none() {
     // A damaged copy is left as it is, and another still opens the number.
     assert_eq!(body_of(&app, &damaged).await.unwrap(), b"damaged");
     assert!(app.open(&keys, 0).await.unwrap() == given[0].1);
+}
+
+/// The next number is never wrapped under fewer secrets keys than the one
+/// before: whoever holds one of the others only would lose it.
+#[tokio::test(start_paused = true)]
+async fn a_rotation_needs_every_secrets_key_of_the_number_before() {
+    let (bucket, app) = new_app();
+    let keys = two_keys();
+    let [old, new] = [&keys[..1], &keys[1..]];
+    app.first(&keys).await.unwrap();
+    let uncovered = |key: &SecretsKey| {
+        Err(StateKeyError::Uncovered {
+            number: 0,
+            missing: vec![key.id().to_owned()],
+        })
+    };
+    assert_eq!(app.rotate(old, 0).await.map(drop), uncovered(&new[0]));
+    assert_eq!(app.rotate(new, 0).await.map(drop), uncovered(&old[0]));
+    // Refused before a number is taken.
+    assert_eq!(app.list().await.unwrap().len(), 1);
+    assert_eq!(app.rotate(&keys, 0).await.unwrap().number(), 1);
+    check(&bucket, &keys, &[], "a rotation").await;
+
+    // A command that wraps every number again while a rotation is under way,
+    // after its first look: seen before `current` moves.
+    let (bucket, app) = new_app();
+    app.first(old).await.unwrap();
+    let first = app.open(old, 0).await.unwrap();
+    let copy = wrap(&new[0], &place(), 0, &first).unwrap();
+    let raw = (copy_name(0, new[0].id()), copy);
+    *bucket.follows.lock().unwrap() = Some((copy_name(1, old[0].id()), vec![raw]));
+    assert_eq!(app.rotate(old, 0).await.map(drop), uncovered(&new[0]));
+    assert_eq!(app.current().await.unwrap().unwrap().number, 0);
+    // With both, it goes past the number that was left.
+    assert_eq!(app.rotate(&keys, 0).await.unwrap().number(), 2);
+    check(&bucket, &keys, &[], "a rotation that was refused").await;
+
+    // And the other way round: a number drawn after the wrapping looked is
+    // wrapped too.
+    let (bucket, app) = new_app();
+    app.first(old).await.unwrap();
+    let late = plain(7);
+    let raw = vec![
+        (copy_name(1, RESERVATION), format!("{}\n", id_of(&late))),
+        (
+            copy_name(1, old[0].id()),
+            String::from_utf8(wrap(&old[0], &place(), 1, &late).unwrap()).unwrap(),
+        ),
+    ];
+    let raw = raw.into_iter().map(|(n, b)| (n, b.into_bytes())).collect();
+    *bucket.follows.lock().unwrap() = Some((copy_name(0, new[0].id()), raw));
+    let done = app.wrap_again(old, &new[0]).await.unwrap();
+    assert_eq!((done.wrapped, done.lacking), (vec![0, 1], vec![]));
+    assert!(app.open(new, 1).await.unwrap() == late);
+}
+
+/// Random bytes that repeat repeat no nonce, unless the copy is the same.
+#[test]
+fn randomness_that_repeats_repeats_no_nonce() {
+    let [one, two] = two_keys();
+    let random = [4; 32];
+    let nonce = |key: &SecretsKey, place: &Place<'_>, number, plain: &Plain, random| {
+        let object = wrap_with_random(key, place, number, plain, random).unwrap();
+        assert!(unwrap_copy(key, place, number, &object).unwrap() == *plain);
+        let text = String::from_utf8(object).unwrap();
+        text.lines().nth(2).unwrap().to_owned()
+    };
+    let blog = Place::new("prod", "acme", "blog");
+    let mut later = plain(9);
+    later[PLAIN_LEN - 1] ^= 1;
+    let mut nonces = vec![
+        nonce(&one, &place(), 7, &plain(9), &random),
+        nonce(&two, &place(), 7, &plain(9), &random),
+        nonce(&one, &blog, 7, &plain(9), &random),
+        nonce(&one, &place(), 8, &plain(9), &random),
+        nonce(&one, &place(), 7, &plain(8), &random),
+        nonce(&one, &place(), 7, &later, &random),
+        nonce(&one, &place(), 7, &plain(9), &[5; 32]),
+    ];
+    let all = nonces.len();
+    nonces.sort_unstable();
+    nonces.dedup();
+    assert_eq!(nonces.len(), all);
+}
+
+/// One request, and no listing, whatever is there.
+#[tokio::test]
+async fn a_glance_is_one_read() {
+    let (bucket, app) = new_app();
+    let keys = two_keys();
+    let glance = async || {
+        let before = bucket.plan().reads;
+        let found = app.glance().await;
+        assert_eq!(bucket.plan().reads, before + 1);
+        found
+    };
+    assert_eq!(glance().await, Ok(Glance::Absent));
+    put_raw(&app, CURRENT, NONE).await;
+    assert_eq!(glance().await, Ok(Glance::NoKey));
+    app.first(&keys).await.unwrap();
+    let unused = current(0, 0, Use::Unused);
+    assert_eq!(glance().await, Ok(Glance::Stands(unused)));
+    // Gone beside its keys: absent to a glance, an error to a whole read.
+    bucket.inner.delete(&app.path(CURRENT)).await.unwrap();
+    assert_eq!(glance().await, Ok(Glance::Absent));
+    assert_eq!(app.current().await, Err(StateKeyError::CurrentGone));
+    put_raw(&app, CURRENT, b"later\n").await;
+    assert_eq!(glance().await, Err(StateKeyError::Corrupt(CURRENT.into())));
 }
 
 /// Two keys for one number, which no command here writes: neither is used.

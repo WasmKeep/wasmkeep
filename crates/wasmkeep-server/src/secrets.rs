@@ -14,6 +14,7 @@ use ring::aead::{Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonc
 use ring::hkdf;
 use ring::rand::SystemRandom;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 /// The first line of a sealed object, and the start of the associated
 /// data and of the key derivation's info.
@@ -62,10 +63,11 @@ pub enum SecretsError {
     Random,
 }
 
-/// A secrets key and its id. `Debug` shows the id only.
+/// A secrets key and its id. `Debug` shows the id only. The bytes it holds are
+/// wiped when it is dropped; the text of its file, and copies, are not.
 #[derive(Clone)]
 pub struct SecretsKey {
-    bytes: [u8; KEY_LEN],
+    bytes: Zeroizing<[u8; KEY_LEN]>,
     id: String,
 }
 
@@ -81,7 +83,10 @@ impl SecretsKey {
         digest.update(b"wasmkeep-secrets-key-id");
         digest.update(bytes);
         let id = hex(&digest.finalize()[..8]);
-        Self { bytes, id }
+        Self {
+            bytes: Zeroizing::new(bytes),
+            id,
+        }
     }
 
     /// A new key from the system's random generator.
@@ -107,7 +112,7 @@ impl SecretsKey {
 
     /// What a key file holds (never logged: only `write_new` uses it).
     fn to_text(&self) -> String {
-        format!("{}\n", hex(&self.bytes))
+        format!("{}\n", hex(self.bytes.as_slice()))
     }
 
     /// Its id: the first 8 bytes of SHA-256("wasmkeep-secrets-key-id" ||
@@ -193,7 +198,7 @@ impl SecretsKey {
         for field in place.fields() {
             push_field(&mut info, field.as_bytes());
         }
-        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(&self.bytes);
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, salt).extract(self.bytes.as_slice());
         let info = [info.as_slice()];
         let okm = prk
             .expand(&info, algorithm)

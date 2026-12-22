@@ -128,23 +128,30 @@ formats/<tenant>/<app>/state-keys/current                      # how the app sta
   rotating the secrets key never renumbers a data key (section 7). A
   node opens the copy whose suffix names a secrets key it holds.
 
-  Each wrapped object has four lines: the header `wasmkeep-state-key 1`,
-  the secrets key id, the nonce in hex, and the ciphertext and its tag in
-  hex; 208 bytes. It is sealed in the way of ADR 0016's secrets set, with
-  AES-256-GCM, as the objects are (section 3), and under a key that nothing
-  else uses: HKDF-SHA256 of the secrets key with the salt
-  `"wasmkeep-state-key"` and, as info, `wasmkeep-state-key 1`, the bucket
-  prefix (without slashes around it), tenant and app, where secrets have
-  their own salt and header. Associated data: `wasmkeep-state-key 1`, the
-  bucket prefix, tenant, app, `n` as in the object's name, the secrets key
-  id. Every field is prefixed by its length as 4 big-endian bytes. The
-  plaintext is the data key, its **data key id**, 16 random bytes drawn with
-  it, and the time it was drawn at, in milliseconds since the epoch as 8
-  big-endian bytes. The nonce is 96 random bits: an app has a handful of these
-  objects, and a thousand wrapped under one key would repeat a nonce with a
-  probability of about 2^-77. Known objects
-  (`crates/wasmkeep-server/src/state_key_known_objects.txt`) pin the form,
-  and `scripts/test_state_key.py` makes them again on its own.
+  Each wrapped object has four lines: the header `wasmkeep-state-key 1`, the
+  secrets key id, the nonce in hex, and the ciphertext and its tag in hex; 208
+  bytes. It is sealed in the way of ADR 0016's secrets set, with AES-256-GCM,
+  as the objects are (section 3), and under a key that nothing else uses:
+  HKDF-SHA256 of the secrets key with the salt `"wasmkeep-state-key"` and, as
+  info, `wasmkeep-state-key 1`, the bucket prefix (without slashes around it),
+  tenant and app. Secrets have their own header there, and that is what keeps
+  the two apart; the salt is a constant and adds nothing to it. Associated
+  data: `wasmkeep-state-key 1`, the bucket prefix, tenant, app, `n` as in the
+  object's name, the secrets key id. Every field is prefixed by its length as
+  4 big-endian bytes. The plaintext is the data key, its **data key id**, 16
+  random bytes drawn with it, and the time it was drawn at, in milliseconds
+  since the epoch as 8 big-endian bytes. The nonce is 96 bits, as good as
+  random: an app has a handful of these objects, and a thousand wrapped under
+  one key would repeat a nonce with a probability of about 2^-77. Known
+  objects (`crates/wasmkeep-server/src/state_key_known_objects.txt`) pin the
+  form, and `scripts/test_state_key.py` makes them again on its own.
+
+  A writer makes the nonce as it makes an object's salt (section 3): from 32
+  random bytes, the associated data, and the key's id and time, through
+  HMAC-SHA256 under a key derived from the data key (info
+  `"wasmkeep-state nonce 1"`), cut to 96 bits. Random bytes that repeat then
+  repeat a nonce only for the same copy. The opener reads the nonce, so this
+  is no part of the format.
 
   **A key's age** counts from that time and from no date of an object:
   wrapping the key again, a restore and a copy keep the time and change the
@@ -226,7 +233,11 @@ fixed, for the first key and for each rotation:
    current, for 10 s; if it does, there is nothing left to draw. If it does
    not, it died: take the number after its own.
 3. Create one wrapped copy per secrets key given, then read each back from
-   the bucket and open it.
+   the bucket and open it. **The secrets keys given must be all those that
+   the current number is wrapped under**, or the command refuses, naming the
+   ones it lacks. It looks before it takes a number, and again now: a `secrets
+   rotate-key` under way at the same time lists the numbers again once it has
+   wrapped them all, so one of the two sees the other.
 4. Move `current` to the number, on the version read in step 2, whose MAC
    was checked. The oldest number accepted and the use go with it unchanged;
    a first key is `unused`. The new line's MAC is made with the new key.
@@ -261,7 +272,9 @@ not moved, to a number whose copies were proven.
 | Two copies of a number differ | Refused: neither is used |
 | The secrets key is rotated, and a data key is not wrapped again | The command names every number it could not wrap, and `--finish` refuses while there is one (section 7) |
 | A data key is drawn under the old secrets key while that one is being rotated | A number that is reserved and not wrapped counts as not wrapped: `--finish` refuses. A data key is only drawn while every live node holds the secrets key it is wrapped under (section 7), and `--finish` lists the numbers again right before it deletes a copy |
-| The secrets key file is lost or destroyed | **Not covered: the state is lost.** `state seal` requires `--key-is-backed-up` (section 7). `app delete` tells the operator to destroy the app's secrets key; for a sealed app it must say instead that its backups need it |
+| A data key is drawn by a command that holds fewer secrets keys than the number before it is wrapped under, and the key it used is then retired | Refused, before a number is taken and again before `current` moves. `rotate-key` lists again after it wrapped, so neither can miss the other; tests |
+| A backup lists the keys before the history, and an object is sealed under a number drawn in between | It lists them after, and `backup` and `backup verify` fail a run that holds an object whose number has no copy in it (section 7) |
+| The secrets key file is lost or destroyed | **Not covered: the state is lost.** `state seal` requires `--key-is-backed-up` (section 7). `app delete` told the operator to destroy the app's secrets key; that line is corrected in 0.17.6, since a backup may still need the key |
 | The bucket is lost, and its backup has no keys | A run of a sealed app carries every wrapped key (section 7, run format 3) |
 | The bucket is copied with another tool while a key is rotated | An object sealed under `n` was written after key `n` was: copy `formats/` last, or stop the cluster, as the backup page says already |
 | The prefix changes | The copies do not open under it. They do as those of the prefix they come from, which a restore is given (section 7) |
@@ -509,6 +522,16 @@ can no longer come into use: it stops counting once no object names it
 (the check of `state rotate-key --finish`, below). `--finish` checks
 first, as the other writers do, that this CLI may write to the app.
 
+Two states that it refuses need something from the operator, and it says so:
+
+- **A number above `current`, reserved and never wrapped**, whose command
+  died: one `state rotate-key` draws the number after it and moves `current`
+  past it.
+- **A damaged copy under the secrets key that is kept.** No command writes
+  over a copy, or deletes one that another may need. The operator deletes that
+  one object by hand, by the name the command gives, while another copy of
+  the number opens; then `secrets rotate-key` makes it again.
+
 **Rotating the data key** (`wasmkeep state rotate-key --app T/A`), after
 a suspected leak of a data key or of a secrets key that wrapped it, or
 because a policy asks for it at an age. An operator runs it. Running it by
@@ -560,8 +583,11 @@ hand; what is stored has what that needs (section 2).
    still needs `n` or older. It refuses, as `state seal --finish` does,
    while there is any, while an ownership record last written before T
    names a witness, or while a restore request is pending. Then it raises
-   the oldest number accepted to `n+1` (section 8): whoever holds a leaked
-   key `n` can no longer put an object of their own in the app. It
+   the oldest number accepted to `n+1` (section 8). From then, a node that
+   has seen the raised line takes no object sealed under the leaked key `n`.
+   One that never saw it can still be given an older line, or one that the
+   holder of key `n` made and that names `n`; and a command that finds such a
+   line carries it on, unless a live node reports a later one (section 8). It
    **deletes no data key.** Old wrapped data keys stay for good: an
    attacker who has key `n` gains nothing from its wrapped copy, and a
    backup taken before still needs it.
@@ -583,14 +609,17 @@ docs put this first. A lost data key object (deleted from the bucket)
 is the same loss for every object sealed under it; no command removes a
 data key (section 2), and a backup copies every wrapped key its run needs.
 
-**A backup** copies sealed objects as bytes (content-addressed, ADR
-0033) and every wrapped data key of the app, with its `current` as read at
-the start. A run that carries them is **backup run format
-3**: an older CLI refuses it (ADR 0043, section 2's backup row: what an
-older CLI must not drop in silence gets a new number); a run of an app
-that is not sealed stays format 2 or 1. `backup` itself needs
-the key, because it records each actor's head and checksum by replaying.
-`backup verify` checks digests without the key and content with it.
+**A backup** copies sealed objects as bytes (content-addressed, ADR 0033) and
+every wrapped data key of the app, with its `current`, **both read after the
+history was listed and copied**: a number is drawn before anything is sealed
+under it, so every number the run's objects name is then among its keys.
+`backup` checks that, and so does `backup verify`: a run that holds an object
+whose number it has no wrapped copy of has failed. A run that carries them is
+**backup run format 3**: an older CLI refuses it (ADR 0043, section 2's backup
+row: what an older CLI must not drop in silence gets a new number); a run of
+an app that is not sealed stays format 2 or 1. `backup` itself needs the key,
+because it records each actor's head and checksum by replaying. `backup
+verify` checks digests without the key and content with it.
 
 **Restore into another bucket or prefix, or another cluster.** History
 objects restore as they are: their associated data binds the app and the
@@ -763,24 +792,38 @@ it seals a run again.
   since it has a MAC. The command cannot know what the lost line said, and a
   line too low would quietly bring back what the lost one had closed: a
   retired number, perhaps of a leaked key, or plain history. So:
-  - it refuses while `current` is there and its MAC is right;
-  - it names the highest number whose key opens. It refuses if a higher one
-    has a wrapped copy, naming the secrets key ids that copy is under, or if
-    any object of the history names a higher one: that is a key the operator
-    lacks, and going on below it would split the history. A higher number
-    that is only reserved, and that no object names, was never in use; the
-    command says so and goes on;
-  - the oldest number is the operator's to give, and has no default. Without
-    it, the command lists the numbers there are, the ones that objects of the
-    history are sealed under, and says what a value too low accepts;
-  - it writes `sealed`, never `sealed-only`, and says that `state seal
-    --finish` moves it on;
-  - a later line that somebody saw wins. A live node says in its heartbeat
-    the furthest `current` it saw, and the command refuses to write one that
-    is behind it in number, in oldest number or in use, naming the node. A
-    node that is stopped cannot be asked: if the mark in its data directory
-    is further on, it refuses the app when it starts (rule 2 below), and the
-    command says so beforehand.
+  - it refuses while `current` is there, its MAC is right, and it is not
+    behind what any live node reports. A live node says in its heartbeat the
+    furthest `current` it saw, whose MAC it checked itself;
+  - **when a live node reports a line**, the command writes that one again:
+    the highest number, oldest number and use that live nodes report, field
+    by field, `sealed-only` included. This is the normal case, and nothing is
+    guessed. It needs the key of that number, and refuses naming the secrets
+    key ids it is wrapped under when it lacks them. `--oldest` may raise what
+    the nodes report, not lower it;
+  - **with no live node to ask**, it does not guess:
+    - it names the highest number whose key opens. It refuses if a higher one
+      has a wrapped copy, naming the secrets key ids that copy is under, or
+      if any object of the history names a higher one: that is a key the
+      operator lacks, and going on below it would split the history. A higher
+      number that is only reserved, and that no object names, was never in
+      use; the command says so and goes on;
+    - the oldest number is the operator's to give, and has no default.
+      Without it, the command lists the numbers there are, the ones that
+      objects of the history are sealed under, and says what a value too low
+      accepts;
+    - it writes `sealed`, never `sealed-only`, and says that `state seal
+      --finish` moves it on;
+  - a node that is stopped cannot be asked. If the mark in its data directory
+    is further on than what was written, it refuses the app when it starts
+    (rule 2 below), naming both lines and the mark's file. The operator who
+    is sure of the line that was written removes that one file while the node
+    is stopped; nothing else clears a mark. The command says so beforehand.
+
+  A heartbeat is an object of the bucket too. Whoever can write there can add
+  a report that makes the command write a stricter line than there was. Taking
+  the reports away only leads to the case with no live node, and the command
+  says that it is in it.
 
 #### Rules against going back
 
@@ -824,8 +867,11 @@ requests that build the parts they concern:
 
 **Every writer of `current`** (`state seal` and `state rotate-key`, their
 `--finish`, `deploy --recreate`, `backup restore`) reads the line, checks its
-MAC, changes the fields that are its own, and writes the whole with
-If-Match on what it read. None writes a line from what it knew before.
+MAC, **refuses it if it is behind what a live node reports**, changes the
+fields that are its own, and writes the whole with If-Match on what it read.
+None writes a line from what it knew before. Without the comparison, a command
+run after an old line was put back would carry it on, under a new MAC.
+`--rewrite-current` is the way out of that refusal.
 
 ### 9. The gate and mixed versions
 
@@ -834,7 +880,7 @@ Three rows in the gate table (ADR 0043, section 2):
 | Form | Rule |
 |---|---|
 | History content `WKSEAL\x00\x01` | Gate on the floor at the release that builds it and the word `sealed-state`; written only for an app whose `current` says `sealed` or `sealed-only` |
-| `wasmkeep-state-key 1`, and beside it the reservation `state-keys/<n>.id` and `state-keys/current`, exact bodies | Gate, same floor and word. `current` holds every setting of an app's sealing: a new use or a new field in it is a new form, with a gate of its own, and a reader refuses the app on one it does not know |
+| `wasmkeep-state-key 1`, and beside it the reservation `state-keys/<n>.id` and `state-keys/current`, exact bodies | Gate, same floor and word. `current` holds every setting of an app's sealing: a new use or a new field in it is a new form, with a gate of its own, and a reader refuses the app on one it does not know: it reads as corrupt, on purpose, since passing over it could take a stricter setting for none |
 | Backup run format 3 (carries the state keys and `current`) | Not a cluster format (CLI only): a newer CLI reads 1 to 3, an older one refuses 3 |
 
 - **Why a gate.** A node of the previous minor version reading a sealed
@@ -942,7 +988,8 @@ does not add.
 | `state seal` dies after `sealed` | The app is sealed, works, and does not go back. `state status` says that the conversion is not finished |
 | All of `state-keys/` is gone, or an older `current` was put back | A node that saw a later one refuses the app. A new one does once it meets a sealed object, naming what is missing and where a copy is (rule 2 of section 8) |
 | `state-keys/current` was altered | Its MAC is wrong: the app is refused by everyone who holds its key |
-| `state-keys/current` is lost and the operator lacks a higher key, or a live node saw a later line | `--rewrite-current` refuses, naming the secrets key id or the node |
+| `state-keys/current` is lost, or an older one was put back, and a live node saw a later line | `--rewrite-current` writes what the live nodes report; every other command refuses to carry the older line on |
+| `state-keys/current` is lost, no node is live, and the operator lacks a higher key | `--rewrite-current` refuses, naming the secrets key id |
 | A node paused past its lease comes back after a rotation or a conversion finished | It reads `current` at its next lease epoch, before it writes, and seals under what it finds |
 | `state-keys/current` is gone and the keys are there | The app is refused, not taken for one that is not sealed. Nothing draws a new key in its place |
 | A node has not read `sealed` yet and writes a plain object | Accepted until `--finish`, and converted by the re-sealing pass. `state seal` waits for every live node to say that it seals |
@@ -1061,9 +1108,16 @@ Tests the build must add:
 - `current` after a restore of a sealed run into a fresh root, in place,
   interrupted, given up and undone: never absent, `none` or `unused` over
   sealed history, and never `sealed-only` over plain history.
-- `--rewrite-current`: refused beside a `current` that checks out, without
-  `--oldest`, with a higher number that does not open or that the history
-  names, and against what a live node saw; it never writes `sealed-only`.
+- `--rewrite-current` beside a live node of a `sealed-only` app: writes back
+  what the node reports, `sealed-only` included, also over an authentic line
+  that is behind it. With no live node: refused without `--oldest`, and with
+  a higher number that does not open or that the history names; never
+  `sealed-only`. Refused beside a `current` that checks out and is behind
+  nobody.
+- Every other writer of `current` refuses a line behind what a live node
+  reports.
+- A data key drawn while a backup runs is in the run; a run that lacks the
+  key of one of its objects fails, in `backup` and in `backup verify`.
 - A run of a sealed app verified and restored from an archive copied under
   another prefix. A `sealed-only` run restored in place into an app that was
   not: the output says `sealed` and gives the command that finishes.
