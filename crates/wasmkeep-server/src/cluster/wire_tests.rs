@@ -230,6 +230,7 @@ async fn sender(base: &str) -> Arc<Cluster> {
             can_place: false,
             can_load_moves: false,
             can_incarnations: false,
+            believed_until_ms: u64::MAX,
             pool_claims: std::collections::BTreeMap::new(),
             traces: false,
             seen: None,
@@ -381,6 +382,71 @@ async fn the_callers_incarnation_is_signed_and_sent_to_a_node_that_takes_it() {
         );
         assert_eq!(mac, hmac_hex(SECRET, &msg));
     }
+}
+
+/// A view that says a node does not take the caller's incarnation is
+/// believed while the heartbeat it rests on is: past that, the call is not
+/// sent without it. One that carries none goes as before.
+#[tokio::test]
+async fn an_old_view_never_takes_the_callers_incarnation_out_of_a_call() {
+    let target = ActorAddress::new("t", "room", "a").unwrap();
+    for (age_ms, carries, sent) in [
+        (0, true, true),
+        (60_000, true, false),
+        (60_000, false, true),
+    ] {
+        let (base, captured) = recorder().await;
+        let me = sender(&base).await;
+        me.peers
+            .write()
+            .unwrap()
+            .get_mut("owner")
+            .unwrap()
+            .believed_until_ms = now_ms() + 30_000 - age_ms;
+        let mut req = Request::post("/")
+            .header(CALLER, "t/room/caller")
+            .body(http_body_util::Full::new(bytes::Bytes::new()))
+            .unwrap();
+        if carries {
+            req.headers_mut()
+                .insert(CALLER_INCARNATION, "0123456789abcdef.7".parse().unwrap());
+        }
+        let answer = me.call("owner", &target, &[], req).await;
+        assert_eq!(answer.is_ok(), sent, "{age_ms} {carries}: {answer:?}");
+        assert_eq!(captured.0.lock().unwrap().len(), usize::from(sent));
+    }
+}
+
+/// The gate of `actor restore` opens once every node has announced the word
+/// for as long as another node's view may rest on an older heartbeat of it.
+#[tokio::test(start_paused = true)]
+async fn the_gate_waits_for_the_views_of_the_other_nodes() {
+    let me = sender("http://unused").await;
+    let node = |id: &str, word: bool| {
+        let words = if word { "take incarnations" } else { "take" };
+        let body = format!(
+            "wasmkeep-node 3\nlive i\n1\n{id}\nhttp://{id}\n0.18.0\nt/default\n\n\nserving\n\n{words}\n"
+        );
+        NodeInfo::decode(body.as_bytes()).unwrap()
+    };
+    let settle = me.incarnations_settle();
+    assert!(settle > Duration::from_millis(me.heartbeat_horizon_ms));
+    let (a, old, new) = (node("a", true), node("b", false), node("b", true));
+    me.note_incarnations(&[a.clone(), old.clone()]);
+    tokio::time::advance(settle * 2).await;
+    let both = [a, new];
+    // Known by the gate's own listing alone: not yet.
+    assert!(!me.incarnations_settled(&both));
+    me.note_incarnations(&both);
+    tokio::time::advance(settle - Duration::from_millis(1)).await;
+    assert!(!me.incarnations_settled(&both), "the window is not over");
+    me.note_incarnations(&both);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(me.incarnations_settled(&both));
+    // Put back to the older version, then upgraded again: from the start.
+    me.note_incarnations(&[both[0].clone(), old]);
+    me.note_incarnations(&both);
+    assert!(!me.incarnations_settled(&both));
 }
 
 /// A hello from `me` to `owner`.

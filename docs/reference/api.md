@@ -346,8 +346,9 @@ decimal number without leading zeros, such as `3f9a1c0e5b7d2a44.2`. `n`
 grows by one with each `wasmkeep actor restore` of the actor. `scope`
 changes when the actor is deleted and used again, and when the whole app is
 restored or recreated. A failover, a move, a restart, an upgrade or a
-deploy changes neither. (The first restore of an actor created before 0.18
-changes the scope too.) Compare `n` only between two values of the same
+deploy changes neither. (Two more things change the scope, once: the first
+restore of an actor created before 0.18, and the first event on 0.18 of an
+actor an older node restored.) Compare `n` only between two values of the same
 scope; two scopes have no order.
 
 The host sets both, and removes them from what a guest or a client sends.

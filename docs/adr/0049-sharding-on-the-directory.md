@@ -2048,8 +2048,10 @@ operator restore and no delete cut. It is the text `<scope>.<n>`, such as
   whole-app restore renew. Two different scopes have no order.
 
 `life` and the count are two host metadata values of the actor's database,
-`life` and `restores`, beside `init_version` and `operator_restore`. They
-are replicated with it, so they follow a failover.
+`life` and `restores`, beside `init_version` and `operator_restore`. A
+third, `restore_counted`, is the marker (`operator_restore`) of the last
+restore that was counted. They are replicated with it, so they follow a
+failover.
 
 - **`life`**, 32 random hex digits, is **drawn by the first write of a new
   life**. That is the record of the first successful `on-init` (the same
@@ -2060,13 +2062,27 @@ are replicated with it, so they follow a failover.
   database whose next first write draws.
 - **`restores`** is written by `actor restore`, in the reset segment that
   carries its marker: the count of the database it replaces, plus one. The
-  life of the database it replaces is kept, if it names one.
+  life of the database it replaces is kept, if it names one. The marker is
+  written a second time as `restore_counted`.
 - **Neither is taken from the staged snapshot**: one of an earlier life or
   an earlier count cannot move the value back.
 - **An actor that has no life id reads as life `0`**: one whose life began
   before 0.18, or on a node before 0.18. `0` is never raised. The first
   `actor restore` of such an actor draws a life id, as over a deleted one,
   so `0` only ever comes with `n = 0`.
+
+- **A restore that was not counted is found afterwards.** A node before
+  0.18 writes the marker and nothing else, so the database it leaves names
+  the staged snapshot's life and count, values already given. The first
+  node of 0.18 to run the actor sees `operator_restore` differ from
+  `restore_counted`. It then draws a new life, sets the count to 0 and
+  records the marker, in one statement, uploaded before any guest code runs.
+  Not one more on the count: the snapshot may be from before a delete or
+  from before a counted restore, so that value may have been given too. An
+  actor restored before the upgrade is found the same way, once. The first
+  `on-init` after a delete records the marker the delete carried over, so
+  it is not found again. An actor never restored has no marker: nothing is
+  written for it.
 
 So the value **changes** on every `actor restore`, on a new life after any
 delete, and on a whole-app restore. It **does not change** on a failover, a
@@ -2105,17 +2121,35 @@ byte, what it was.
 ### The gate, and version 2 of the request
 
 A node before 0.18 that carried out an `actor restore` would not count it.
-Two things keep it from doing so:
+Two things make that rare:
 
 - **`actor restore` waits until every node of the app announces
   `incarnations`**, live or not, as it does for `actor-restore` and
   `blobs`. The command refuses, naming the node; a request already written
-  stays pending.
+  stays pending at an owner of 0.18.
 - **The request's header is `wasmkeep-restore 2`**, with the fields of
   version 1. A node before 0.18 reads version 1 only: as the owner it
   refuses the request, deletes it and replaces nothing. This covers a
   heartbeat out of date. A node of 0.18 carries out both versions, and
   counts both.
+
+**They do not prevent it.** A command before 0.18 knows neither the word nor
+the version: asked of an actor whose owner is before 0.18 too, the restore is
+done and not counted. `restore_counted` is what covers it, once a node of
+0.18 runs the actor. Until then the actor is on a node that sends no
+incarnation, so its calls say nothing, as every call of that node.
+
+**The gate also waits for the other nodes' views.** A node leaves the
+caller's header out of a call to a peer it last saw without the word. After
+the peer is upgraded, that view lasts at most the heartbeat horizon (three
+periods and the tolerated clock skew) by the sender's own clock: past it, a
+node no longer believes such a heartbeat, and refuses the call rather than
+send it without the header. So the owner carries a restore out only once it
+has itself seen every node announce the word for the horizon and one more
+skew: 11 seconds with the defaults. What it saw is in memory: a restore
+asked just after the owner started waits as long. A call already on its way
+without the header when the wait ends is not covered; it is read as an older
+node's.
 
 A whole-app restore has no such gate: it renews the epoch.
 
@@ -2160,8 +2194,10 @@ For the amendment that will use them, and for an app that reads them:
 and across a hop; the value across an eviction, a restart, a redeploy and a
 failover; one more per restore whatever the staged snapshot holds; a
 failover before and after the reset of a restore; every kind of delete; a
-removal; restores over a delete with no event between; an actor from before
-0.18; another epoch; no value before `on-init` is recorded; the gate. The
+removal; restores over a delete with no event between; restores nothing
+counted, from snapshots of before and after a counted one; an actor from
+before 0.18; another epoch; no value before `on-init` is recorded; the gate
+and its wait. The
 wire tests hold the bytes of a hop with the header and without it, and
-`scripts/mixed-version.sh` runs the gate and the refusal of version 2 with
-a real older node.
+`scripts/mixed-version.sh` runs the gate, the refusal of version 2 and a
+restore nobody counts with a real older node.
