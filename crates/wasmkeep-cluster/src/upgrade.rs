@@ -1190,6 +1190,16 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&[]),
         "a_sealed_object_of_a_later_form_is_refused",
     ),
+    // An app's data key, wrapped, with its reservation and `current` beside
+    // it under `formats/<tenant>/<app>/state-keys/` (ADR 0051): written by
+    // `wasmkeep-server`'s `state_keys`, which nothing calls yet. The word
+    // and `since` change as the row above says.
+    row(
+        "wasmkeep-state-key 1",
+        m(0, 18),
+        Rule::Gate(&[]),
+        "a_wrapped_key_of_a_later_form_is_refused",
+    ),
 ];
 
 /// The row of [`FORMATS`] named `name`.
