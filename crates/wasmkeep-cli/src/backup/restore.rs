@@ -162,6 +162,30 @@ pub(super) async fn acquire_lock(
     ))
 }
 
+/// Refuses to go on with a restore from another archive than the one it was
+/// begun with: `--from` alone may name a bucket at two endpoints, and the
+/// undo run is in one of them.
+fn same_archive(journal: &Value, endpoint: Option<&str>) -> anyhow::Result<()> {
+    // `endpoint_identity`'s names for a whole AWS partition.
+    let shown = |endpoint: &str| match endpoint {
+        "aws" => "AWS".to_owned(),
+        "aws-cn" => "AWS China".to_owned(),
+        other => other.to_owned(),
+    };
+    match (journal["binding"]["from_endpoint"].as_str(), endpoint) {
+        (Some(begun), now) => ensure!(
+            now == Some(begun),
+            "this restore was begun with --from-env, its archive at {0}: pass --from-env with the settings of {0}; nothing changed",
+            shown(begun)
+        ),
+        (None, Some(_)) => bail!(
+            "this restore was begun without --from-env, its archive opened with the AWS_* environment: rerun without --from-env, in that environment; nothing changed"
+        ),
+        (None, None) => {}
+    }
+    Ok(())
+}
+
 async fn save_journal(store: &Store, path: &str, journal: &Value) -> anyhow::Result<()> {
     replace_conditional(store, path, encode_bounded(journal, META_MAX - 1)?).await
 }
@@ -509,6 +533,7 @@ pub(super) async fn execute(
         args,
         archive,
         ap,
+        None,
         target,
         tp,
         late,
@@ -520,10 +545,14 @@ pub(super) async fn execute(
 /// [`execute`], recording this command's writes in `settle`, which the
 /// caller may also feed from the target's HTTP client
 /// (`wasmkeep_server::settle::observe`): every attempt, retries included.
+/// `archive_endpoint`: where `--from-env` opened the archive, `None` without
+/// the flag.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_settled(
     args: &Restore,
     archive: &Store,
     ap: &str,
+    archive_endpoint: Option<&str>,
     target: &Store,
     tp: &str,
     late: Duration,
@@ -656,6 +685,10 @@ pub(super) async fn execute_settled(
         journal["phase"] != "abort",
         "cleanup in progress; rerun --abort"
     );
+    // Before the archive is asked or given anything, its pin included.
+    if existing.is_some() {
+        same_archive(&journal, archive_endpoint)?;
+    }
     let id = match (&args.run, journal.get("run").and_then(Value::as_str)) {
         (Some(id), _) => id.clone(),
         (None, Some(id)) => id.to_owned(),
@@ -813,8 +846,13 @@ pub(super) async fn execute_settled(
     let undoing = existing.is_some()
         && journal["before_restore"].as_str() == Some(id.as_str())
         && journal["run"] != id;
-    let binding = json!({"run":id,"root":digest(&root),"from":args.from,"bucket":args.bucket,
+    let mut binding = json!({"run":id,"root":digest(&root),"from":args.from,"bucket":args.bucket,
         "app":name,"in_place":args.in_place,"deploy":format!("{choice:?}")});
+    // Only with `--from-env`: a journal without it stays one that older
+    // versions resume; they refuse this one, which they could not go on with.
+    if let Some(endpoint) = archive_endpoint {
+        binding["from_endpoint"] = json!(endpoint);
+    }
     // Refuse the retired marker-write path before any target mutation;
     // then check the app's nodes before the manifest gates.
     require_generation_floor(&gated, target, tp, &name).await?;
@@ -838,7 +876,7 @@ pub(super) async fn execute_settled(
                 || (undoing
                     && args.in_place
                     && choice == DeployChoice::Backup
-                    && ["from", "bucket", "app"]
+                    && ["from", "from_endpoint", "bucket", "app"]
                         .iter()
                         .all(|k| journal["binding"][k] == binding[k])),
             "another restore is fenced here; resume its exact options"

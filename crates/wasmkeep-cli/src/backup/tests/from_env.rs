@@ -41,13 +41,15 @@ impl Sides {
     /// late-write wait.
     async fn restore(&self, args: &Restore) -> anyhow::Result<()> {
         let settle = wasmkeep_server::settle::Settle::new();
-        let ((archive, ap), (target, tp)) = restore_sides(args, self.live.settings(), &settle)?;
+        let environment = Settings::of(self.live.settings());
+        let sides = restore_sides(args, &environment, &settle)?;
         restore::execute_settled(
             args,
-            &archive,
-            &ap,
-            &target,
-            &tp,
+            &sides.archive,
+            &sides.ap,
+            sides.archive_endpoint.as_deref(),
+            &sides.target,
+            &sides.tp,
             std::time::Duration::ZERO,
             settle,
         )
@@ -259,7 +261,8 @@ fn sides_of(
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect();
-    restore_sides(&args, environment, &wasmkeep_server::settle::Settle::new()).map(drop)
+    let environment = Settings::of(environment);
+    restore_sides(&args, &environment, &wasmkeep_server::settle::Settle::new()).map(drop)
 }
 
 /// The refusals of `create --to-env`, one for one
@@ -360,11 +363,169 @@ fn a_missing_settings_file_is_named() {
         ..restore_args("run", false)
     };
     let settle = wasmkeep_server::settle::Settle::new();
-    let error = restore_sides(&args, Vec::new(), &settle)
+    let error = restore_sides(&args, &Settings::of(Vec::new()), &settle)
         .map(drop)
         .unwrap_err();
     assert!(
         format!("{error:#}").contains("no-such-archive.env"),
         "{error:#}"
     );
+}
+
+/// No part of a settings file's line is ever in an error, whichever part a
+/// typing slip made of a secret: the file and the line are named instead.
+#[test]
+fn an_error_names_the_line_of_a_settings_file_and_none_of_its_text() {
+    let f = tempfile::tempdir().unwrap();
+    let path = f.path().join("archive.env");
+    for (line, why) in [
+        // The `=` is the token's own padding: the token is the "name".
+        ("AWS_SESSION_TOKEN: FQoGsecretZXIvYXdzE==", "unsupported"),
+        ("AWS_SECRET_ACCESS_KEY secret/abc=", "unsupported"),
+        ("AWS_SECRET_ACCESS_KEY: secret-with-no-equals", "NAME=value"),
+        ("secret", "NAME=value"),
+        ("secret=", "unsupported"),
+        ("AWS_BUCKET=secret", "bucket override"),
+        ("AWS_VIRTUAL_HOSTED_STYLE_REQUEST=secret", "virtual-hosted"),
+        // Two settings on one line, which the first one's value swallows.
+        (
+            "AWS_ALLOW_HTTP=true AWS_SECRET_ACCESS_KEY=secret",
+            "malformed value",
+        ),
+        ("AWS_TIMEOUT=secret", "malformed value"),
+        (
+            "AWS_REGION=eu-west-3 AWS_SECRET_ACCESS_KEY=secret",
+            "malformed value",
+        ),
+    ] {
+        // Line 4, after a comment, a blank line and a good one.
+        std::fs::write(
+            &path,
+            format!("# the archive\n\nAWS_ACCESS_KEY_ID=AKID\n  {line}\n"),
+        )
+        .unwrap();
+        let mut create = Create {
+            bucket: "s3://live/prod".into(),
+            to: "s3://archive/fleet".into(),
+            app: None,
+            all: true,
+            history: History::Head,
+            require_continuous: None,
+            history_retention_secs: 3600,
+            cache: None,
+            to_env: None,
+        };
+        create.to_env = Some(path.clone());
+        let restore = Restore {
+            from: "s3://archive/fleet".into(),
+            bucket: "s3://live/prod".into(),
+            from_env: Some(path.clone()),
+            ..restore_args("run", false)
+        };
+        let environment = Settings::of(vec![("AWS_REGION".to_owned(), "us-east-1".to_owned())]);
+        let settle = wasmkeep_server::settle::Settle::new();
+        for (flag, error) in [
+            ("--to-env", destination(&create).map(drop).unwrap_err()),
+            (
+                "--from-env",
+                restore_sides(&restore, &environment, &settle)
+                    .map(drop)
+                    .unwrap_err(),
+            ),
+        ] {
+            let error = format!("{error:#} {error:?}");
+            assert!(!error.contains("secret"), "{flag}: {error}");
+            assert!(!error.contains("AWS_"), "{flag}: {error}");
+            assert!(error.contains("archive.env:4: "), "{flag}: {error}");
+            assert!(error.contains(why), "{flag}, {line}: {error}");
+        }
+    }
+    // A key without its secret is no one line's fault.
+    std::fs::write(&path, "AWS_REGION=eu-west-3\nAWS_ACCESS_KEY_ID=AKID\n").unwrap();
+    let error = configured("s3://archive/fleet", Some(&path), None)
+        .map(drop)
+        .unwrap_err();
+    let error = format!("{error:#} {error:?}");
+    assert!(error.contains("archive.env: "), "{error}");
+    assert!(!error.contains("AKID"), "{error}");
+}
+
+/// The same URL may name a bucket at each of two endpoints. A restore begun
+/// with `--from-env` goes on with the archive it began with: a resume that
+/// opens another one, even a whole copy of it, is refused before anything
+/// is written to either.
+#[tokio::test]
+async fn a_resume_from_another_endpoints_copy_is_refused() {
+    let f = Fixture::new().await;
+    let mut create_args = f.args();
+    create_args.to = "s3://archive/fleet".into();
+    let own = S3::start("archive", "eu-west-3").await;
+    // The environment's endpoint: its bucket has the archive's name, and
+    // holds the target and a copy of the archive.
+    let env = S3::start("archive", "us-east-1").await;
+    let id = create(&create_args, &f.source, "", &own.store, "fleet")
+        .await
+        .unwrap();
+    for (tail, meta) in list_bounded(&own.store, "fleet/").await.unwrap() {
+        let bytes = read(&own.store, meta.location.as_ref(), MAX).await.unwrap();
+        put(&env.store, &format!("fleet/{tail}"), bytes, true)
+            .await
+            .unwrap();
+    }
+    let sides = Sides {
+        dir: tempfile::tempdir().unwrap(),
+        live: env,
+        archive: own,
+    };
+    std::fs::write(sides.env_file(), sides.archive.env_file()).unwrap();
+    let other = sides.dir.path().join("other.env");
+    std::fs::write(&other, sides.live.env_file()).unwrap();
+    let with = |from_env: Option<PathBuf>, resume: Option<&str>| Restore {
+        bucket: "s3://archive/prod".into(),
+        from_env,
+        resume: resume.map(str::to_owned),
+        ..sides.args(&id, false)
+    };
+    for begun_with_file in [true, false] {
+        let right = begun_with_file.then(|| sides.env_file());
+        sides.live.fail_puts(Some("prod/state/"));
+        assert!(sides.restore(&with(right.clone(), None)).await.is_err());
+        sides.live.fail_puts(None);
+        let journal = sides.journal().await;
+        let nonce = text(&journal, "nonce").unwrap().to_owned();
+        let before = (sides.live.keys().await, sides.archive.keys().await);
+        let (wrong, says): (Vec<_>, _) = if begun_with_file {
+            let address = sides.archive.settings()[3].1.clone();
+            assert_eq!(journal["binding"]["from_endpoint"], json!(address));
+            let says = format!("pass --from-env with the settings of {address}");
+            (vec![None, Some(other.clone())], says)
+        } else {
+            // As every older version writes and reads it.
+            let fields: Vec<_> = journal["binding"].as_object().unwrap().keys().collect();
+            assert_eq!(
+                fields,
+                ["app", "bucket", "deploy", "from", "in_place", "root", "run"]
+            );
+            let says = "rerun without --from-env".to_owned();
+            (vec![Some(sides.env_file()), Some(other.clone())], says)
+        };
+        for wrong in wrong {
+            for resume in [Some(nonce.as_str()), None] {
+                let error = sides
+                    .restore(&with(wrong.clone(), resume))
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains(&says), "{error:#}");
+                assert_eq!(sides.journal().await, journal);
+                let after = (sides.live.keys().await, sides.archive.keys().await);
+                assert_eq!(before, after);
+            }
+        }
+        // A key may change meanwhile, the endpoint not.
+        sides.restore(&with(right, Some(&nonce))).await.unwrap();
+        assert_eq!(sides.restored_txid().await, 1);
+        for (_, meta) in list_bounded(&sides.live.store, "prod/").await.unwrap() {
+            sides.live.store.delete(&meta.location).await.unwrap();
+        }
+    }
 }

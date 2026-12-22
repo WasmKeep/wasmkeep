@@ -310,21 +310,118 @@ async fn json_put(
     put(store, path, bytes, replace).await?;
     Ok(hash)
 }
-fn setting(name: &str) -> anyhow::Result<object_store::aws::AmazonS3ConfigKey> {
-    let config = name
-        .trim()
-        .to_ascii_lowercase()
-        .parse()
-        .map_err(|_| anyhow::anyhow!("unsupported S3 setting {name}"))?;
-    ensure!(
-        config != object_store::aws::AmazonS3ConfigKey::Bucket,
-        "bucket override forbidden: {name}"
-    );
-    ensure!(
-        config != object_store::aws::AmazonS3ConfigKey::VirtualHostedStyleRequest,
-        "virtual-hosted addressing is forbidden for online backup: {name}"
-    );
-    Ok(config)
+/// The S3 setting `name` names. The error leaves the name out: in a file it
+/// can be a part of a secret (`AWS_SESSION_TOKEN: abc==`).
+fn setting(name: &str) -> Result<object_store::aws::AmazonS3ConfigKey, &'static str> {
+    use object_store::aws::AmazonS3ConfigKey as C;
+    match name.trim().to_ascii_lowercase().parse() {
+        Err(_) => Err("unsupported S3 setting"),
+        Ok(C::Bucket) => Err("bucket override forbidden"),
+        Ok(C::VirtualHostedStyleRequest) => {
+            Err("virtual-hosted addressing is forbidden for online backup")
+        }
+        Ok(config) => Ok(config),
+    }
+}
+
+/// The `AWS_*` settings one store is opened with, and no others.
+struct Settings {
+    /// Their file (`--to-env`, `--from-env`); `None` for the environment's.
+    file: Option<PathBuf>,
+    /// The line of the file, the name and the value of each.
+    values: Vec<(usize, String, String)>,
+}
+impl Settings {
+    /// Those of the process.
+    fn environment() -> Self {
+        Self::of(
+            std::env::vars()
+                .filter(|(k, _)| {
+                    k.to_ascii_lowercase()
+                        .parse::<object_store::aws::AmazonS3ConfigKey>()
+                        .is_ok()
+                })
+                .collect(),
+        )
+    }
+    fn of(environment: Vec<(String, String)>) -> Self {
+        Self {
+            file: None,
+            values: environment.into_iter().map(|(k, v)| (0, k, v)).collect(),
+        }
+    }
+    /// Those of a file, `NAME=value` a line. Its errors, here and in
+    /// [`Self::builder`] and [`Self::refused`], name the file and the line,
+    /// never a part of the line: it may hold a secret, wherever its `=` is.
+    fn read(file: &std::path::Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(file)
+            .with_context(|| format!("reading the settings file {}", file.display()))?;
+        let mut values = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (k, v) = line.split_once('=').with_context(|| {
+                format!("{}:{}: the line is not NAME=value", file.display(), i + 1)
+            })?;
+            let v = v.trim().trim_matches(['\'', '"']);
+            values.push((i + 1, k.trim().to_owned(), v.to_owned()));
+        }
+        Ok(Self {
+            file: Some(file.to_owned()),
+            values,
+        })
+    }
+    fn builder(&self) -> anyhow::Result<object_store::aws::AmazonS3Builder> {
+        use object_store::aws::AmazonS3ConfigKey as C;
+        let mut builder = object_store::aws::AmazonS3Builder::new();
+        for (line, name, value) in &self.values {
+            let config = setting(name).map_err(|why| match &self.file {
+                Some(file) => anyhow::anyhow!("{}:{line}: {why}", file.display()),
+                // A name `environment` knows.
+                None => anyhow::anyhow!("{why}: {name}"),
+            })?;
+            // The region is a part of the default endpoint, which every
+            // request's error shows.
+            if let (Some(file), C::Region | C::DefaultRegion) = (&self.file, &config) {
+                ensure!(
+                    value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+                    "{}:{line}: malformed value",
+                    file.display()
+                );
+            }
+            builder = builder.with_config(config, value);
+        }
+        Ok(builder)
+    }
+    /// The refusal of these settings by the S3 client. Its error quotes the
+    /// value, so a file's is replaced by the line whose value it refuses.
+    fn refused(&self, error: object_store::Error) -> anyhow::Error {
+        let Some(file) = &self.file else {
+            return error.into();
+        };
+        let malformed = self.values.iter().find(|(_, name, value)| {
+            setting(name).is_ok_and(|config| {
+                object_store::aws::AmazonS3Builder::new()
+                    .with_bucket_name("probe")
+                    .with_access_key_id("probe")
+                    .with_secret_access_key("probe")
+                    .with_config(config, value)
+                    .build()
+                    .is_err()
+            })
+        });
+        match malformed {
+            Some((line, ..)) => anyhow::anyhow!("{}:{line}: malformed value", file.display()),
+            None => anyhow::anyhow!(
+                "{}: the S3 client refuses these settings together (an access key needs its secret, and a secret its access key)",
+                file.display()
+            ),
+        }
+    }
 }
 fn configured(
     url: &str,
@@ -332,40 +429,10 @@ fn configured(
     source_bucket: Option<&str>,
 ) -> anyhow::Result<(Store, String, String)> {
     let settings = match file {
-        Some(file) => file_settings(file)?,
-        None => environment(),
+        Some(file) => Settings::read(file)?,
+        None => Settings::environment(),
     };
-    configured_settled(url, settings, source_bucket, None)
-}
-
-/// The `AWS_*` settings of the process.
-fn environment() -> Vec<(String, String)> {
-    std::env::vars()
-        .filter(|(k, _)| {
-            k.to_ascii_lowercase()
-                .parse::<object_store::aws::AmazonS3ConfigKey>()
-                .is_ok()
-        })
-        .collect()
-}
-
-/// The settings of a `--to-env` or `--from-env` file, `NAME=value` a line.
-fn file_settings(file: &std::path::Path) -> anyhow::Result<Vec<(String, String)>> {
-    std::fs::read_to_string(file)
-        .with_context(|| format!("reading the settings file {}", file.display()))?
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('#'))
-        .map(|line| {
-            let (k, v) = line
-                .split_once('=')
-                .with_context(|| format!("{} needs NAME=value lines", file.display()))?;
-            Ok((
-                k.trim().to_owned(),
-                v.trim().trim_matches(['\'', '"']).to_owned(),
-            ))
-        })
-        .collect()
+    configured_settled(url, &settings, source_bucket, None)
 }
 
 /// Every HTTP attempt of a store, recorded in a [`wasmkeep_server::settle::Settle`]:
@@ -388,20 +455,17 @@ impl object_store::client::HttpConnector for Observed {
 /// the other side's, is refused as one that names `url`'s own.
 fn configured_settled(
     url: &str,
-    settings: Vec<(String, String)>,
+    settings: &Settings,
     other_bucket: Option<&str>,
     settle: Option<Arc<wasmkeep_server::settle::Settle>>,
 ) -> anyhow::Result<(Store, String, String)> {
-    use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey as C};
+    use object_store::aws::AmazonS3ConfigKey as C;
     let (bucket, prefix) = crate::parse_bucket(url)?;
     ensure!(
         Key::from(prefix).as_ref() == prefix,
         "bucket prefix must be canonical"
     );
-    let mut builder = AmazonS3Builder::new();
-    for (name, value) in settings {
-        builder = builder.with_config(setting(&name)?, value);
-    }
+    let mut builder = settings.builder()?;
     let endpoint = builder
         .get_config_value(&C::S3Endpoint)
         .or_else(|| builder.get_config_value(&C::Endpoint))
@@ -456,7 +520,10 @@ fn configured_settled(
     if let Some(settle) = settle {
         builder = builder.with_http_connector(Observed(settle));
     }
-    let store = builder.with_bucket_name(bucket).build()?;
+    let store = builder
+        .with_bucket_name(bucket)
+        .build()
+        .map_err(|e| settings.refused(e))?;
     Ok((Arc::new(store), prefix.to_owned(), endpoint))
 }
 fn endpoint_identity(endpoint: &str) -> anyhow::Result<String> {
@@ -509,26 +576,32 @@ fn disjoint(source: (&str, &str, &str), dest: (&str, &str, &str)) -> anyhow::Res
     );
     Ok(())
 }
-/// The two stores of a restore, each with its prefix: the archive, under
+/// The two stores of a restore, each with its prefix.
+struct RestoreSides {
+    archive: Store,
+    ap: String,
+    /// What `--from-env` opened the archive at ([`endpoint_identity`], no
+    /// credential in it): the journal records it. `None` without the flag.
+    archive_endpoint: Option<String>,
+    target: Store,
+    tp: String,
+}
+/// Opens the two sides of a restore: the archive, under
 /// `--from-env`'s settings alone when it is given, then the target, always
 /// under `environment`. Sends no request. Each side's endpoint is checked
 /// against both buckets: with two endpoints, one that serves the other
 /// side's bucket whatever the path would mix them.
-#[allow(clippy::type_complexity)]
 fn restore_sides(
     args: &Restore,
-    environment: Vec<(String, String)>,
+    environment: &Settings,
     settle: &Arc<wasmkeep_server::settle::Settle>,
-) -> anyhow::Result<((Store, String), (Store, String))> {
+) -> anyhow::Result<RestoreSides> {
     let (archive_bucket, _) = crate::parse_bucket(&args.from)?;
     let (target_bucket, _) = crate::parse_bucket(&args.bucket)?;
-    let archive_settings = match &args.from_env {
-        Some(file) => file_settings(file)?,
-        None => environment.clone(),
-    };
+    let file = args.from_env.as_deref().map(Settings::read).transpose()?;
     let (archive, ap, ae) = configured_settled(
         &args.from,
-        archive_settings,
+        file.as_ref().unwrap_or(environment),
         Some(target_bucket),
         Some(Arc::clone(settle)),
     )?;
@@ -539,7 +612,13 @@ fn restore_sides(
         Some(Arc::clone(settle)),
     )?;
     disjoint((&ae, archive_bucket, &ap), (&te, target_bucket, &tp))?;
-    Ok(((archive, ap), (target, tp)))
+    Ok(RestoreSides {
+        archive,
+        ap,
+        archive_endpoint: file.map(|_| ae),
+        target,
+        tp,
+    })
 }
 pub fn run(command: &Command) -> anyhow::Result<()> {
     crate::run_async(async {
@@ -552,13 +631,15 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                 // The archive's writes too (the undo run, its label): the
                 // lock is held while any write of this restore may land.
                 let settle = wasmkeep_server::settle::Settle::new();
-                let ((archive, ap), (target, tp)) = restore_sides(args, environment(), &settle)?;
+                let environment = Settings::environment();
+                let sides = restore_sides(args, &environment, &settle)?;
                 restore::execute_settled(
                     args,
-                    &archive,
-                    &ap,
-                    &target,
-                    &tp,
+                    &sides.archive,
+                    &sides.ap,
+                    sides.archive_endpoint.as_deref(),
+                    &sides.target,
+                    &sides.tp,
                     wasmkeep_server::apps::LATE_WRITES,
                     settle,
                 )

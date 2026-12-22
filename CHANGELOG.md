@@ -16,10 +16,17 @@ The text under a version's heading is its GitHub release text
   with the same refusals. An archive in another account, region or endpoint
   than the target no longer has to be copied next to it first. The pin and
   an in-place restore's undo run are written to the archive, everything else
-  to the target. Without the flag nothing changes.
+  to the target. A restore begun with it records the archive's endpoint, and
+  is resumed only from there. Without the flag nothing changes.
 
 ### Fixed
 
+- **A malformed line of a `--to-env` file no longer prints its text.** A line
+  such as `AWS_SESSION_TOKEN: abc==` split at the `=` inside the value, and the
+  error repeated the token. Errors now give the file and the line number, never
+  any part of the line; so do those of the S3 client about a value. The same
+  slip in an `--env`, `--front-env`, `--config` or `[dev] env` file could show
+  a name, only for a value with a control character: fixed too.
 - **An archive copied under another prefix is read.** A run names its chunks
   with the prefix it was written under, so a copy elsewhere was refused as
   `invalid/duplicate chunk`, and listed as `incomplete or invalid`. Each

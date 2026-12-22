@@ -333,11 +333,21 @@ wasmkeep backup restore --from s3://archive/prod --from-env backup.env \
   region, endpoint and keys in the file.
 - **The archive's key needs LIST, GET and PUT.** The restore writes its pin
   there (`restoring/<run>`), and with `--in-place` the undo run and its label
-  (`before-restore/<operation-id>`). It needs no DELETE. Everything else is
-  written to the target, with the environment's key.
+  (`before-restore/<operation-id>`). It needs no DELETE. If the upload of a
+  file over 16 MiB to the undo run fails, the restore also asks to abort that
+  multipart upload (`s3:AbortMultipartUpload`); where the key may not, the
+  parts stay until a lifecycle rule of the bucket removes them. Everything else
+  is written to the target, with the environment's key.
 - **Give the same file again** with `--resume`, on a retry, and to restore the
-  undo run: that run is in the archive. `--abort` sends the archive no request,
-  so it works with the file or without it.
+  undo run: that run is in the archive. The keys in it may have changed, the
+  endpoint not: the restore's journal records it (no credential), and a retry
+  that opens the archive at another one is refused before it writes anything,
+  even if a bucket of the same name there holds a copy. A restore begun without
+  the flag goes on without it. An older `wasmkeep` refuses to resume one begun
+  with it. `--abort` sends the archive no request, so it works with the file or
+  without it.
+- **An error in the file names its line** (`backup.env:3: ...`), and never
+  repeats any part of it.
 - `backup list`, `verify` and `prune` open the archive alone: run them with its
   settings in the environment. `actor restore --from` still opens both sides
   with one environment.

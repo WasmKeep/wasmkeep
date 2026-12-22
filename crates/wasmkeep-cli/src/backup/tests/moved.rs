@@ -174,6 +174,18 @@ async fn a_moved_run_keeps_every_membership_check() {
     let first = twice["apps"][0].clone();
     twice["apps"].as_array_mut().unwrap().push(first);
     cases.push((twice, "invalid/duplicate app record"));
+    // Every key under one base, that of another run.
+    let base = format!("fleet/runs/{id}/");
+    for other in ["fleet/runs/other/", "fleet/other/", "elsewhere/"] {
+        let mut complete = whole.clone();
+        for family in ["chunks", "apps"] {
+            for entry in complete[family].as_array_mut().unwrap() {
+                let moved = text(entry, "key").unwrap().replace(&base, other);
+                entry["key"] = json!(moved);
+            }
+        }
+        cases.push((complete, "is not of run"));
+    }
     for (complete, why) in &cases {
         for prefix in ["fleet", "copy"] {
             rewrite_complete(&f.dest, prefix, &id, complete).await;
@@ -257,5 +269,42 @@ async fn a_copy_is_continued_and_pruned() {
     verify(&f.dest, "copy", &old, None).await.unwrap();
     verify(&f.dest, "copy", &new, None).await.unwrap();
     // The original is untouched by the copy's life.
+    verify(&f.dest, "fleet", &old, None).await.unwrap();
+}
+
+/// `prune` on a copy deletes what no kept run names, and only that: the
+/// moved run's own content is named by records of another prefix.
+#[tokio::test]
+async fn prune_deletes_junk_beside_a_moved_run_and_keeps_the_run() {
+    let (mut f, old) = archived().await;
+    f.increment().await;
+    put(
+        &f.source,
+        "apps/acme/shop/current",
+        b"v1 3 3\n".to_vec(),
+        true,
+    )
+    .await
+    .unwrap();
+    let kept = create_under(&f, &f.dest, "fleet").await;
+    copy_archive(&f.dest, &f.dest, "copy").await;
+    let junk = format!("copy/data/{}", digest(b"junk"));
+    put(&f.dest, &junk, b"junk".to_vec(), false).await.unwrap();
+    // Named by the older run alone, which is not kept.
+    let dropped = format!("copy/data/{}", digest(b"v2 2 3\n"));
+    assert!(optional(&f.dest, &dropped).await.unwrap().is_some());
+    let original = list_bounded(&f.dest, "fleet/").await.unwrap().len();
+    prune::execute(&f.dest, "copy", 0, prune_time())
+        .await
+        .unwrap();
+    for gone in [&junk, &dropped] {
+        assert!(optional(&f.dest, gone).await.unwrap().is_none(), "{gone}");
+    }
+    assert!(load(&f.dest, "copy", &old).await.is_err());
+    verify(&f.dest, "copy", &kept, None).await.unwrap();
+    assert_eq!(
+        list_bounded(&f.dest, "fleet/").await.unwrap().len(),
+        original
+    );
     verify(&f.dest, "fleet", &old, None).await.unwrap();
 }
