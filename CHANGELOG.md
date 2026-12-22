@@ -16,9 +16,21 @@ The text under a version's heading is its GitHub release text
   the host: `actor restore` and a delete change the value, a failover or a
   deploy does not ([calls between actors](docs/concepts.md#incarnations),
   [#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
+- **`Admin::advice(&report)`, for a sharded map after a restore**: what to do
+  about a report of `check` or `repair`, with each copy's rows and versions
+  and the calls to make (Rust SDK,
+  [#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
 
 ### Changed
 
+- **A shard put back in the middle of a change waits for `repair`; it no longer
+  copies again by itself** (Rust SDK). The other shard keeps its copy, which can
+  hold writes the restore took back, and `check` reports it. **When both shards
+  are put back into a change that had ended, no shard serves the range until an
+  operator chooses.** Before, the source copied again, and later rows could be
+  lost. Restore a shard under the hold, as before
+  ([guide](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
+  [#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
 - **`wasmkeep actor restore` needs every node of the app at 0.18,** stopped
   ones included (`wasmkeep cluster forget` removes one that is not coming
   back). Just after an upgrade or a node's start it first waits about 45
@@ -30,6 +42,21 @@ The text under a version's heading is its GitHub release text
   a map behaves as on 0.17. An actor restored before the upgrade gets a new
   incarnation once, at its first event on 0.18
   ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
+
+### Fixed
+
+- **A restore of a shard with no hold could lose rows of the shard next to it**
+  ([#835](https://github.com/WasmKeep/wasmkeep/issues/835),
+  [#836](https://github.com/WasmKeep/wasmkeep/issues/836)). Affected: a sharded
+  map, a split or a merge running, and `actor restore` of the shard giving its
+  range, with no hold. The restored shard emptied the other's copy, which could
+  be the only one with the writes the restore took back. A page or a cleanup sent
+  before the restore could do the same after it. Rust SDK 0.18, and every node at
+  0.18. One case is left without the hold; the guide describes it
+  ([#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
+- **`Admin::clear_aside` can end a range set aside on both shards.** It refused
+  both, and only a restore of the map was left
+  ([#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
 
 ## 0.17.5 (2026-12-22)
 

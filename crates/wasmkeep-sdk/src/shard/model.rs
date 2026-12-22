@@ -15,7 +15,7 @@ use crate::kv::{Expect, KvStore, PutOptions};
 use rusqlite::Connection;
 use rusqlite::types::Value as Sv;
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const KEEPER: &str = "kv/m";
 const DRIVER: &str = "driver/main";
@@ -95,8 +95,9 @@ struct Faults {
     kills: u64,
     script: Option<Script>,
 }
-/// A call that timed out at its caller: `(from, to, op, body)`.
-type LateCall = (String, String, String, Vec<u8>);
+/// A call that timed out at its caller: `(from, to, op, body)`, and the
+/// caller's incarnation as it left.
+type LateCall = (String, String, String, Vec<u8>, Incarnations);
 type Snapshot = Vec<(String, Option<(String, Vec<Vec<Sv>>)>)>;
 struct Actor {
     conn: Connection,
@@ -107,6 +108,9 @@ struct Actor {
     restarts: u64,
     alarm: Option<u64>,
     dead: bool,
+    /// The host's: the app's epoch (its scope here) and the restores since.
+    scope: u64,
+    restores: u64,
 }
 fn snapshot(conn: &Connection) -> Snapshot {
     let mut stmt = conn
@@ -185,6 +189,26 @@ pub(super) struct World {
     calls: RefCell<BTreeMap<String, u64>>,
     /// The shard class's `WASMKEEP_SHARD_HOLD`, if set.
     hold: RefCell<Option<String>>,
+    /// Each shard's rows just before its last restore.
+    before_restore: RefCell<BTreeMap<String, Held>>,
+    /// The host says no incarnation (a node before 0.18).
+    no_header: Cell<bool>,
+    /// Shards whose SDK is before 0.18: they do not say that they are held.
+    older: RefCell<BTreeSet<String>>,
+    /// Calls refused for the incarnation of their caller.
+    refused: Cell<u64>,
+    /// Calls answered by a target whose copy names its source's incarnation.
+    heard: Cell<u64>,
+    /// Deletions that lose a row, and (`later`) those that are what the
+    /// same call would have done just before the restore.
+    audit: RefCell<Option<Audit>>,
+}
+/// A shard's rows: key, version and value.
+type Held = BTreeMap<Vec<u8>, (u64, Vec<u8>)>;
+#[derive(Debug, Default)]
+struct Audit {
+    lost: Vec<String>,
+    later: u64,
 }
 struct Ctx<'w> {
     w: &'w World,
@@ -205,6 +229,8 @@ impl World {
                     restarts: 0,
                     alarm: None,
                     dead: false,
+                    scope: 0,
+                    restores: 0,
                 }),
             );
         }
@@ -227,6 +253,12 @@ impl World {
             dir_late: RefCell::new(Vec::new()),
             carry_late: Cell::new(false),
             hold: RefCell::new(None),
+            before_restore: RefCell::default(),
+            no_header: Cell::new(false),
+            older: RefCell::default(),
+            refused: Cell::new(0),
+            heard: Cell::new(0),
+            audit: RefCell::default(),
         };
         for name in w.actors.keys() {
             let mut c = w.ctx(name, true);
@@ -288,8 +320,34 @@ impl World {
         self.actors[name].borrow_mut().dead = true;
         self.finish(name);
     }
+    /// What the host says of `name` on a call it makes now.
+    fn incarnation(&self, name: &str) -> Incarnations {
+        if self.no_header.get() {
+            return Incarnations::default();
+        }
+        Incarnations::of_caller(
+            self.actors
+                .get(name)
+                .map(|a| {
+                    let a = a.borrow();
+                    format!("{:016x}.{}", a.scope, a.restores)
+                })
+                .as_deref(),
+        )
+    }
     fn deliver(
         &self,
+        from: &str,
+        to: &str,
+        op: &str,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), String> {
+        self.deliver_as(&self.incarnation(from), from, to, op, body)
+    }
+    /// [`Self::deliver`], sent by the caller when it was `sent_by`.
+    fn deliver_as(
+        &self,
+        sent_by: &Incarnations,
         from: &str,
         to: &str,
         op: &str,
@@ -299,16 +357,35 @@ impl World {
             return Err("no such actor".into());
         }
         let caller = format!("default/{from}");
+        // An SDK before 0.18 adds nothing after the fields it knows.
+        let short = (self.older.borrow().contains(from) && matches!(op, "drop" | "reset"))
+            .then(|| body[..body.len().min(if op == "drop" { 8 } else { 16 })].to_vec());
+        let body = short.as_deref().unwrap_or(body);
+        let audited = matches!(op, "drop" | "reset") && self.audit.borrow().is_some();
+        let held = audited.then(|| self.held_by(to));
         let mut ctx = self.ctx(to, false);
         let r = if to == KEEPER {
             node::serve_keeper_with(&mut ctx, &mut MDir { w: self }, &caller, op, body)
         } else {
-            node::serve_with(&mut ctx, &KvStore, &self.config, &caller, op, body)
+            node::serve_from(&mut ctx, &KvStore, &self.config, &caller, sent_by, op, body)
         };
         let dead = self.actors[to].borrow().dead;
         self.finish(to);
+        if let Some(held) = held {
+            self.audit_cleanup(sent_by, from, to, op, &held);
+        }
         if dead {
             return Err("the callee died".into());
+        }
+        if r.as_ref().is_some_and(|r| {
+            r.0 == 409
+                && (r.1.starts_with(b"kept") || r.1.starts_with(incarnation::STALE.as_bytes()))
+        }) {
+            self.refused.set(self.refused.get() + 1);
+        }
+        if from.starts_with("kv/m.") && self.change_row(to).is_some_and(|c| c.copy.heard.is_some())
+        {
+            self.heard.set(self.heard.get() + 1);
         }
         let mut calls = self.calls.borrow_mut();
         *calls.entry(op.to_owned()).or_default() += 1;
@@ -316,6 +393,60 @@ impl World {
             *calls.entry("drop more".into()).or_default() += 1;
         }
         r.ok_or_else(|| "404".into())
+    }
+    fn held_by(&self, name: &str) -> Held {
+        let rows = self
+            .ctx(name, true)
+            .query("SELECT key, version, value FROM wasmkeep_shard_kv", &[])
+            .unwrap();
+        rows.iter()
+            .map(|r| {
+                let (k, v) = (
+                    node::blob(r.first()).unwrap(),
+                    node::blob(r.get(2)).unwrap(),
+                );
+                (k, (node::int(r.get(1)).unwrap(), v))
+            })
+            .collect()
+    }
+    /// A cleanup by `op` from the source `from` deleted rows of `to`: each
+    /// must be one the source holds. One it held just before its restore,
+    /// deleted by a call from then before the target heard the restored
+    /// source, is what the same call did a moment earlier: the restore took
+    /// that row from the source, whichever came first.
+    fn audit_cleanup(&self, by: &Incarnations, from: &str, to: &str, op: &str, held: &Held) {
+        let (after, source) = (self.held_by(to), self.held_by(from));
+        let has = |rows: &Held, k: &Vec<u8>, v: &(u64, Vec<u8>)| {
+            rows.get(k).is_some_and(|n| n.0 > v.0 || n == v)
+        };
+        let now = self.incarnation(from);
+        let heard = self.change_row(to).and_then(|r| r.copy.heard);
+        for (k, v) in held.iter().filter(|(k, v)| !has(&after, k, v)) {
+            if has(&source, k, v) {
+                continue;
+            }
+            let earlier = *by != now
+                && heard != now.caller
+                && self
+                    .before_restore
+                    .borrow()
+                    .get(from)
+                    .is_some_and(|b| has(b, k, v));
+            let mut audit = self.audit.borrow_mut();
+            let audit = audit.as_mut().unwrap();
+            if earlier {
+                audit.later += 1;
+            } else {
+                audit.lost.push(format!(
+                    "{op} by {:?} (now {:?}) deleted {} v{} {}",
+                    by.caller.as_ref().map(ToString::to_string),
+                    now.caller.as_ref().map(ToString::to_string),
+                    String::from_utf8_lossy(k),
+                    v.0,
+                    String::from_utf8_lossy(&v.1)
+                ));
+            }
+        }
     }
     fn fire(&self, name: &str) {
         self.actors[name].borrow_mut().alarm = None;
@@ -529,10 +660,13 @@ impl Env for Ctx<'_> {
         match fate {
             Fate::LostBefore => Err("lost".into()),
             Fate::Late => {
-                self.w
-                    .late
-                    .borrow_mut()
-                    .push((self.me.clone(), to.into(), op.into(), body));
+                self.w.late.borrow_mut().push((
+                    self.me.clone(),
+                    to.into(),
+                    op.into(),
+                    body,
+                    self.w.incarnation(&self.me),
+                ));
                 Err("timed out".into())
             }
             Fate::BumpThenDeliver => {
@@ -541,8 +675,8 @@ impl Env for Ctx<'_> {
             }
             Fate::LateFirst => {
                 let late: Vec<_> = self.w.late.borrow_mut().drain(..).collect();
-                for (from, to, op, body) in late {
-                    let _ = self.w.deliver(&from, &to, &op, &body);
+                for (from, to, op, body, sent_by) in late {
+                    let _ = self.w.deliver_as(&sent_by, &from, &to, &op, &body);
                 }
                 self.w.deliver(&self.me, to, op, &body)
             }
@@ -552,6 +686,7 @@ impl Env for Ctx<'_> {
                     to.into(),
                     op.into(),
                     body.clone(),
+                    self.w.incarnation(&self.me),
                 ));
                 self.w.deliver(&self.me, to, op, &body)
             }
@@ -1046,9 +1181,9 @@ impl Run {
                 one_server(&self.w, &self.c, "after a late directory change");
                 continue;
             }
-            if let Some((from, to, op, body)) = late {
+            if let Some((from, to, op, body, sent_by)) = late {
                 self.trace.push(format!("late {op} {from} -> {to}"));
-                let _ = self.w.deliver(&from, &to, &op, &body);
+                let _ = self.w.deliver_as(&sent_by, &from, &to, &op, &body);
                 one_server(&self.w, &self.c, "after a late call");
                 continue;
             }
@@ -1564,7 +1699,7 @@ fn random_schedules() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(200);
     let (mut kills, mut outcomes) = (0, BTreeMap::<String, u64>::new());
-    let (mut pages, mut drops_more) = (0, 0);
+    let (mut pages, mut drops_more, mut heard) = (0, 0, 0);
     for seed in 0..seeds {
         let mut r = Run::new(10_000 + seed, small());
         let mut rng = Rng::new(seed);
@@ -1647,6 +1782,9 @@ fn random_schedules() {
         r.w.carry_late.set(false);
         r.finish(&format!("seed {seed}, late calls drained"));
         kills += r.w.f.borrow().kills;
+        // No restore: no copy is ever kept, no call refused for its caller.
+        assert_eq!(r.w.refused.get(), 0, "seed {seed}: kept or stale");
+        heard += r.w.heard.get();
         let calls = r.w.calls.borrow();
         pages += calls.get("page").copied().unwrap_or(0);
         drops_more += calls.get("drop more").copied().unwrap_or(0);
@@ -1655,6 +1793,7 @@ fn random_schedules() {
     let n = |k: &str| outcomes.get(k).copied().unwrap_or(0);
     assert!(pages > seeds * 20, "{pages} pages");
     assert!(drops_more > 0, "no drop left rows for a next call");
+    assert!(heard > seeds * 20, "{heard} calls to a target that heard");
     assert!(kills >= seeds, "{kills} kills");
     assert!(n("done") >= seeds, "{outcomes:?}");
     assert!(n("merge done") >= seeds / 4, "{outcomes:?}");
@@ -1982,7 +2121,10 @@ fn a_retried_done_is_answered_only_once_the_end_is_in_the_bucket() {
 fn a_retried_drop_is_answered_only_once_the_end_is_in_the_bucket() {
     // The same for a cancelled change: the last `drop` commits while its
     // flush is still uploading; no retry ends it before the bucket has it.
+    // No incarnation said: a target told one first waits for what it heard
+    // to land, and would refuse here before it dropped anything.
     let mut r = Run::new(17, small());
+    r.w.no_header.set(true);
     let s = split_half(&mut r);
     let (t, op) = target_at(&mut r, &s, Step::Incoming);
     assert_eq!(r.cancel(&s).0, 200);
@@ -2104,3 +2246,6 @@ mod repairs;
 
 #[path = "model_auto.rs"]
 mod autos;
+
+#[path = "model_incarnation.rs"]
+mod restored_sources;

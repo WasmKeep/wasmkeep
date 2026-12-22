@@ -859,8 +859,11 @@ to M2.
    make section 9 a rule of the module instead of a step for the
    operator. It is a host fact, so not in this record. *The host's half
    is built in 0.18, as two headers on calls between actors
-   ([amendment of 2026-12-22](#amendment-of-2026-12-22-the-host-says-which-incarnation-calls));
-   the shards do not use them yet.*
+   ([amendment of 2026-12-22](#amendment-of-2026-12-22-the-host-says-which-incarnation-calls)),
+   and the shards' in the
+   [amendment after it](#amendment-of-2026-12-22-a-copy-belongs-to-one-incarnation-of-its-source):
+   a shard keeps what it should not delete. Section 9 stays a step for the
+   operator.*
 2. **A deadline per call.** The budget before the seal is exceeded
    most by a call that does not answer, whose deadline the caller
    cannot shorten.
@@ -2031,8 +2034,9 @@ address is the same before and after. This amendment has the host say it.
 It changes the host only: no WIT change, no host call, no storage format,
 no upgrade floor. It adds one capability word and one version of the
 restore request. **Section 12 no longer holds as written on that point.**
-What a shard does with the two headers is a later amendment; until then
-the limits above stand, and an app that ignores the headers sees no change.
+What a shard does with the caller's is the
+[next amendment](#amendment-of-2026-12-22-a-copy-belongs-to-one-incarnation-of-its-source);
+an app that ignores the headers sees no change.
 
 ### The incarnation
 
@@ -2206,3 +2210,179 @@ and its wait. The
 wire tests hold the bytes of a hop with the header and without it, and
 `scripts/mixed-version.sh` runs the gate, the refusal of version 2 and a
 restore nobody counts with a real older node.
+
+## Amendment of 2026-12-22: a copy belongs to one incarnation of its source
+
+Issues [#835](https://github.com/WasmKeep/wasmkeep/issues/835) and
+[#836](https://github.com/WasmKeep/wasmkeep/issues/836); "Not settled",
+item 1. A source put back by `actor restore` in the middle of a change, with
+no hold, found its target's copy ahead of it, emptied it, and copied again.
+The copy could hold the only rows with the writes the restore took back. The
+same happened with a page or a cleanup that left the source before the
+restore. From 0.18 the target tells the restored source from the one that
+filled its copy, by the caller's incarnation, and keeps what it holds. It
+changes the SDK: no WIT change, no host call. The Rust SDK has it with this
+amendment; the bytes and texts are pinned in
+`crates/wasmkeep-sdk/src/shard/incarnation-vectors.txt` for the TypeScript
+one.
+
+This replaces the last paragraph of section 9 where the source was put back:
+the guard still empties a target that was put back, and no longer one that
+holds a copy of another incarnation of its source.
+
+### What the target does
+
+- **It records two incarnations of its source with its copy**: `began`, the
+  one that sent page 1, and `heard`, the latest that called. A copy from
+  before 0.18 takes the first it hears for both. They are in the `request`
+  column of the target's change row, which only a source used: a tag, a
+  version, two flags, the two texts and a token. A target of 0.17 left the
+  column empty and leaves it as it finds it.
+- **An older incarnation is refused**, `409 stale: ...`: same scope, lower
+  count. The call left before a restore.
+- **Any other new one is recorded**, and in the bucket before the answer:
+  same scope and a higher count, or another scope, which has no order. The
+  copy is then **kept**.
+- **A kept copy takes no page and no plain `reset`** (`409 kept`), and a
+  `drop` is answered done and deletes nothing. `progress` and `open` are
+  answered as before: a kept copy sealed in the source's round is complete,
+  and opens.
+- **A call with no incarnation** is taken as before 0.18. It records
+  nothing, raises nothing and is refused nothing.
+- **A cleanup that has deleted a row takes the copy's seal**, in the same
+  transaction, and the copy takes no page until the cleanup has ended
+  (`409 emptying`). Its source then has the rest emptied and copies again.
+  Half a cleanup can no longer be taken for a complete copy.
+
+**An opened range is never kept.** It is no longer a copy: the target serves
+it, and clients write there. Were it kept, its source, put back to before its
+seal, would serve the range as well, with nothing to end one of the two. The
+two servers that such a restore already makes are `check`'s and `repair`'s, as
+before. Nothing is deleted at the target, which refuses `drop` and `reset` of
+an open range. What is lost is what the *restored source* takes meanwhile, a
+second server the map does not name: `repair` sets its range aside, and those
+writes are the operator's to export.
+
+### What the source does
+
+- **Before its seal** it holds every row it serves, so it cancels the change.
+  Its outcome is `cancelled: kept`. The copy stays at the target for `check`.
+- **Past its seal** it never serves the range again, and it still holds every
+  row it ever sent: it has nothing to learn from the copy. If the target asks
+  for the copy again, the source sends `reset`; the refusal of a kept copy
+  carries a **token**, and the source sends `reset` once more with it. The
+  target empties the copy only for its own latest token. It draws another
+  each time it hears of another incarnation, so a `reset` sent before that is
+  refused. Without this, two shards put back into the same change waited for
+  each other for ever.
+- **Under the hold** a source says so in its `reset` and `drop`, and a held
+  target refuses one that does not, `503 held: ...`. Only a source that
+  `repair` steps speaks under the hold; any other such call left before it.
+
+### What is still lost, and when
+
+**A `reset` or a `drop` that left the source before its restore, and runs at
+the target after it and before the restored source's first call, is obeyed.**
+Nothing the target knows tells it from the same call a moment earlier; a
+second confirmation would travel the same way. The rows it deletes are those
+that call would have deleted just before the restore: the source held them
+then, and the restore took them from it. No other row is ever lost by it. In
+the model's states with a `reset` on its way, it empties such rows when the
+map is not held, and none when it is. The hold closes it, and so the rule for
+the operator is one line: **restore a shard under the hold.**
+
+A restore made while `repair` is running is not covered: its calls say that
+their source is held.
+
+After a `repair` ended a kept copy's change, a second restore of the source to
+a point past its commit can read that end as an opening. This was so in 0.17.
+
+### Two copies, neither complete
+
+When both shards are put back into a change that had ended, the map names the
+target. 0.17 copied again and recovered by itself; that is also how it lost
+the target's later rows. From 0.18 the source gives the change up, the range
+is served by no shard, and an operator chooses. **This trades availability for
+rows, on purpose.** The end is `repair`'s `none` with both copies `aside`, as
+it already was for the same two restores under the hold (amendment of
+2026-12-19).
+
+That end had no way out but a restore of the map: `clear_aside` refused to
+reopen the target's copy, which was never opened, and the source's range,
+which the map does not name. Now:
+
+- `clear_aside` reopens the source's range when every other copy of it was
+  never opened. It is complete, as of the source's restore point.
+- It then drops the target's copy, though the map names the target, because
+  another shard serves all of the range.
+- `repair` moves the range to the target by the protocol, since the map gives
+  it to that shard.
+
+The other choice is to put the target back to a point after it opened the
+range, if its history has one. The target's copy can still not be served
+beside the source's, nor the source's rows dropped while no shard serves them.
+
+`Admin::advice` writes this out for a report: the range, each copy's rows, the
+highest version in each, and the calls with their arguments
+(`advice-vectors.txt`). A higher version at the target means later writes; the
+same or a lower one proves nothing, since a restored source gives versions
+again. It also says to run `check` once more after the hold is lifted: a
+source put back to its closed window beside a target of the same round reads
+as a change in progress until they speak.
+
+Ending without an operator when the two copies are equal was not built. The
+target's copy was never sealed, so equal rows would have to be proven by
+reading and hashing both ranges, for a case where the last page was all that
+was missing.
+
+### A whole-app restore
+
+It renews the epoch, so every actor has a new scope and every copy in
+progress is kept at its source's next call. Each actor comes back at the
+moment it was read. A backup reads the actors in the order of their names,
+the directory's class with the others:
+
+- **Held, checked and repaired, as the guide says, it ends exactly as with
+  0.17**, and so it does with no hold when the directory's class is listed
+  before the shards' (`directory` before `kv`): the map is then older than
+  every shard, and never names a target whose source was read before its seal.
+- **With no hold and the directory listed after the shards**, a change that
+  was before its seal when its source was read, and over when the map was
+  read, needs the operator. It takes a change that ends within one run,
+  between those two reads.
+
+### Versions side by side
+
+- A target of 0.17 ignores the token and the mark, and obeys a `reset` or a
+  `drop` as it does today (run against 0.17.5, Rust and TypeScript). Its copy
+  has the protection of 0.17.
+- A source of 0.17 takes `kept`, `stale` and `held` for a call that failed,
+  and asks again.
+- **A held source of 0.17 and a held target of 0.18 do not finish a repair
+  that needs a cleanup**: the source cannot say that it is held. `repair` then
+  ends with an error, and `check`'s advice says the same: which shards run
+  which side of 0.18, and to finish the deployment. The shards of a map run
+  one component, so this lasts as long as a rollout.
+- An SDK rolled back to 0.17 keeps what the column holds and applies none of
+  these rules.
+
+### Tests
+
+The model has the restores of a source, of its target and of both, any number
+of each, with new scopes among them, under late, lost and repeated calls. No
+cleanup may take a row that its source does not hold. Two exact schedules that
+lost rows in 0.17 are cases of their own, with two that did not and must not
+start to. The random schedules with no restore assert that no copy is kept and
+no call refused as old. Every pair of restores that ends with the operator is
+walked to its end both ways: the range is served, and a write there is still
+there after a kill. `crates/wasmkeep-server/tests/cluster/shard_restored.rs`
+does it once on real nodes, with real `actor restore`s.
+
+**Five tests changed their end.** They put a source back with no hold and
+expected it to copy again and finish. They now expect the copy to be kept, with
+every row, `check` to name it, and a held repair to end it:
+`restores_of_each_actor_stop_the_policy_or_start_nothing`,
+`an_older_source_round_never_replaces_a_newer_copy`,
+`a_source_put_back_inside_its_round_never_keeps_a_newer_copy`,
+`a_source_put_back_between_two_attempts_of_a_page_never_keeps_the_later_one`
+and `a_source_put_back_before_its_first_page_never_keeps_the_target_copy`.

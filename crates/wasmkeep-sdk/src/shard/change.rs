@@ -1,15 +1,20 @@
 //! A change (ADR 0049, section 5): the source's state machine, one row in
 //! its database driven by its alarm, and the target's handlers. Every step
 //! is repeatable; the target is the record of how far the copy got.
+use super::incarnation::{
+    EMPTYING_COPY, HELD, KEPT_COPY, Reset, STALE, decode_drop, encode_drop, is_kept, kept_token,
+    kept_with,
+};
 use super::node::{
-    Config, Db, Env, Row, Store, blob, corrupt, flush, i, int, opt_point_of, opt_pt, point_of, pt,
-    ranges_in, release_held, sql, text, transaction,
+    Config, Db, Env, Row, Store, blob, corrupt, flush, held_in, i, int, opt_point_of, opt_pt,
+    point_of, pt, ranges_in, release_held, sql, text, transaction,
 };
 use super::*;
 use crate::Value;
 
 /// The `change` table. `op` is the keeper's and is unknown until the grant,
-/// so it may be null; `request` is the source's 16 random bytes.
+/// so it may be null; `request` is the id of the source's request, and on a
+/// target what it knows of its copy's source ([`CopyMark`]).
 pub(crate) const CHANGE_TABLE: &str = "CREATE TABLE IF NOT EXISTS wasmkeep_shard_change (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     role TEXT NOT NULL, op INTEGER, request BLOB, kind TEXT, entry BLOB, at BLOB, keep TEXT,
@@ -118,6 +123,8 @@ pub struct ChangeRow {
     pub side: Side,
     pub op: Option<u64>,
     pub request: Vec<u8>,
+    /// The target's: whose copy it holds, stored in the same column.
+    pub copy: CopyMark,
     pub kind: Option<Kind>,
     /// The entry's `lo` (the source's), and its `hi`.
     pub entry: u64,
@@ -152,6 +159,7 @@ impl ChangeRow {
             side,
             op: None,
             request: Vec::new(),
+            copy: CopyMark::default(),
             kind: None,
             entry: lo,
             lo,
@@ -382,10 +390,16 @@ pub(crate) fn load(db: &mut dyn Db) -> Result<Option<ChangeRow>, Error> {
         Some("move") => Some(Kind::Move),
         _ => return Err(corrupt()),
     };
+    let request = blob(r.get(2)).unwrap_or_default();
+    let (request, copy) = match side {
+        Side::Source => (request, CopyMark::default()),
+        Side::Target => (Vec::new(), CopyMark::decode(&request)?),
+    };
     Ok(Some(ChangeRow {
         side,
         op: n(1),
-        request: blob(r.get(2)).unwrap_or_default(),
+        request,
+        copy,
         kind,
         entry: opt_point_of(r.get(4))?.unwrap_or(0),
         lo: point_of(r.get(7))?,
@@ -422,7 +436,11 @@ pub(crate) fn save(db: &mut dyn Db, r: &ChangeRow) -> Result<(), Error> {
         &[
             Value::Text(if r.side == Side::Source { "source" } else { "target" }.into()),
             opt(r.op),
-            Value::Blob(r.request.clone()),
+            Value::Blob(if r.side == Side::Source {
+                r.request.clone()
+            } else {
+                r.copy.encode()
+            }),
             kind,
             pt(r.entry),
             at,
@@ -503,6 +521,17 @@ pub(crate) fn outcome(
     )
     .map_err(sql)?;
     Ok(())
+}
+/// Whether [`kept`] noted that the target of this request's change keeps
+/// its copy.
+fn was_kept(db: &mut dyn Db, request: &[u8]) -> Result<bool, Error> {
+    let rows = db
+        .query(
+            "SELECT 1 FROM wasmkeep_shard_outcome WHERE request = ?1 AND result = 'kept'",
+            &[Value::Blob(request.to_vec())],
+        )
+        .map_err(sql)?;
+    Ok(!rows.is_empty())
 }
 fn set_range(db: &mut dyn Db, lo: u64, state: State, held: bool) -> Result<(), Error> {
     let n = db
@@ -1034,9 +1063,28 @@ fn reset_target<E: Env>(
     // The new round goes with `reset`, and the target keeps it as it empties
     // the range: a late page of the copy it held is refused from then on.
     let round = row.round.max(theirs.unwrap_or(0)).saturating_add(1);
-    match env.call(&target, "reset", u64s(&[op_of(row)?, round])) {
+    let op = op_of(row)?;
+    let mut reset = Reset {
+        op,
+        round,
+        token: Vec::new(),
+        held: held_in(env),
+    };
+    let mut answer = env.call(&target, "reset", reset.encode());
+    // Past its seal, this source is fenced and holds every row it sent: it
+    // has nothing to learn from a copy the target keeps, and says so with
+    // the token of that very refusal.
+    if row.sealed == row.round
+        && let Ok((409, body)) = &answer
+        && let Some(token) = kept_token(body)
+    {
+        reset.token = token;
+        answer = env.call(&target, "reset", reset.encode());
+    }
+    match answer {
         Ok((200, body)) if body == u64s(&[1]) => {}
         Ok((200, _)) => return Ok(Next::Yield),
+        Ok((409, body)) if is_kept(&body) => return kept(env, row, now),
         _ => return failed(env, row, now),
     }
     row.have = Some(0);
@@ -1144,12 +1192,45 @@ fn progress<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, 
         _ => failed(env, row, now),
     }
 }
-fn send<E: Env>(env: &mut E, row: &ChangeRow, page: &Page) -> Option<Progress> {
-    let target = row.peer.clone()?;
-    match env.call(&target, "page", page.encode()) {
-        Ok((200, body)) => Progress::decode(&body).ok(),
-        _ => None,
+/// What came back of a page.
+enum Sent {
+    Answered(Progress),
+    Kept,
+    /// A cleanup began on the copy and did not end: what is left of it is
+    /// not a copy of anything.
+    Emptying,
+    Failed,
+}
+fn send<E: Env>(env: &mut E, row: &ChangeRow, page: &Page) -> Result<Sent, Error> {
+    Ok(match env.call(&peer(row)?, "page", page.encode()) {
+        Ok((200, body)) => Progress::decode(&body).map_or(Sent::Failed, Sent::Answered),
+        Ok((409, body)) if is_kept(&body) => Sent::Kept,
+        Ok((409, body)) if body.starts_with(b"emptying:") => Sent::Emptying,
+        _ => Sent::Failed,
+    })
+}
+/// How long a source past its seal waits before it asks a target that keeps
+/// its copy again.
+const KEPT_RETRY_MS: u64 = 60_000;
+/// The target keeps a copy of another incarnation of this source: this one
+/// was put back by a restore (ADR 0049, amendment of 2026-12-22). Before the
+/// seal the change is cancelled: this source holds every row it serves, and
+/// the copy stays at the target for `check` and `repair`. Past the seal it
+/// never serves again by itself: it keeps its step and its rows, and says so
+/// in its outcomes.
+fn kept<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    outcome(env, &row.request, row.op, "kept", now)?;
+    let open =
+        matches!(row.step, Step::Copying) || (row.step == Step::Closed && row.sealed != row.round);
+    if open {
+        cancel_now(env, row, now, "kept")?;
+        return Ok(Next::Continue);
     }
+    row.retry_at = now.saturating_add(KEPT_RETRY_MS);
+    row.backoff = KEPT_RETRY_MS;
+    row.have = None;
+    save(env, row)?;
+    Ok(Next::Later(row.retry_at))
 }
 /// A page of the next `seq`, with a new id, recorded in the source's mark
 /// (#686); the caller flushes before it leaves.
@@ -1199,8 +1280,11 @@ fn walk<E: Env, S: Store>(
         _ => WALKED.to_vec(),
     };
     page.rows = rows;
-    let Some(p) = send(env, row, &page) else {
-        return failed(env, row, now);
+    let p = match send(env, row, &page)? {
+        Sent::Answered(p) => p,
+        Sent::Kept => return kept(env, row, now),
+        Sent::Emptying => return reset_target(env, row, now, None),
+        Sent::Failed => return failed(env, row, now),
     };
     if behind(row, &p) {
         return reset_target(env, row, now, p.round);
@@ -1268,8 +1352,11 @@ fn send_delta<E: Env>(
     page.absent = absent;
     page.last = last;
     page.seal = seal;
-    let Some(p) = send(env, row, &page) else {
-        return failed(env, row, now);
+    let p = match send(env, row, &page)? {
+        Sent::Answered(p) => p,
+        Sent::Kept => return kept(env, row, now),
+        Sent::Emptying => return reset_target(env, row, now, None),
+        Sent::Failed => return failed(env, row, now),
     };
     if behind(row, &p) {
         return reset_target(env, row, now, p.round);
@@ -1577,7 +1664,8 @@ fn drop_target<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Nex
     }
     let op = op_of(row)?;
     let target = peer(row)?;
-    match env.call(&target, "drop", u64s(&[op])) {
+    let body = encode_drop(op, held_in(env));
+    match env.call(&target, "drop", body) {
         Ok((200, body)) if body == u64s(&[1]) => {}
         Ok((200, _)) => return Ok(Next::Yield),
         _ => return failed(env, row, now),
@@ -1594,7 +1682,12 @@ fn drop_target<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Nex
             .map_err(sql)?;
         set_ended(db, op)?;
         super::node::coalesce(db)?;
-        outcome(db, &row.request, Some(op), "cancelled", now)
+        let how = if was_kept(db, &row.request)? {
+            "cancelled: kept"
+        } else {
+            "cancelled"
+        };
+        outcome(db, &row.request, Some(op), how, now)
     })?;
     let _ = flush(env)?;
     Ok(Next::Continue)
@@ -1698,15 +1791,25 @@ impl ShardStatus {
     }
 }
 
+/// Who sent a call: its address and, if the host said it, its incarnation.
+struct Caller<'a> {
+    name: &'a str,
+    incarnation: Option<&'a Incarnation>,
+}
+
 /// Serves a shard's protocol calls; `None` if `op` is not one.
 pub(crate) fn serve<E: Env, S: Store>(
     env: &mut E,
     store: &S,
     config: &Config,
-    caller: &str,
+    (caller, incarnations): (&str, &Incarnations),
     op: &str,
     body: &[u8],
 ) -> Option<(u16, Vec<u8>)> {
+    let from = &Caller {
+        name: caller,
+        incarnation: incarnations.caller.as_ref(),
+    };
     if matches!(op, "start" | "cancel") && super::node::held_in(env) {
         return Some(super::node::held_answer());
     }
@@ -1718,12 +1821,12 @@ pub(crate) fn serve<E: Env, S: Store>(
         "middle" => super::auto::middle(env, store, body),
         "aside" => super::auto::aside(env, store, config, body),
         "repair" => super::repair::serve(env, body),
-        "reset" => target_reset(env, store, config, caller, body),
-        "page" => page(env, store, caller, body),
-        "progress" => target_progress(env, caller, body),
-        "open" => target_open(env, caller, body),
-        "drop" => target_drop(env, store, config, caller, body),
-        "done" => target_done(env, caller, body),
+        "reset" => target_reset(env, store, config, from, body),
+        "page" => page(env, store, from, body),
+        "progress" => target_progress(env, from, body),
+        "open" => target_open(env, from, body),
+        "drop" => target_drop(env, store, config, from, body),
+        "done" => target_done(env, from, body),
         _ => return None,
     };
     Some(match result {
@@ -1915,11 +2018,11 @@ fn state_answer<E: Env>(
 fn page<E: Env, S: Store>(
     env: &mut E,
     store: &S,
-    caller: &str,
+    caller: &Caller<'_>,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
     let (names, _) = names_of(env)?;
-    let Some(from) = shard_caller(env, &names, caller) else {
+    let Some(from) = shard_caller(env, &names, caller.name) else {
         return text_answer(403, "only a shard of this map may send pages");
     };
     let page = Page::decode(body)?;
@@ -1943,6 +2046,8 @@ fn page<E: Env, S: Store>(
             row.have = Some(0);
             // A target's `round` is the highest round it took a page of.
             row.round = page.round.unwrap_or(1);
+            // The copy belongs to the incarnation that began it.
+            row.copy.hear(caller.incarnation, || [0; 16]);
             (row, true)
         }
         Some(row)
@@ -1956,6 +2061,19 @@ fn page<E: Env, S: Store>(
         }
         Some(_) => return text_answer(409, "busy: another change holds this shard"),
     };
+    if !creating {
+        if let Some(refused) = hear(env, &mut row, caller)? {
+            return Ok(refused);
+        }
+        if keeps(&row) {
+            return text_answer(409, KEPT_COPY);
+        }
+        // A cleanup has deleted rows of this copy: a page that came late
+        // could seal it with rows missing.
+        if row.copy.emptying {
+            return text_answer(409, EMPTYING_COPY);
+        }
+    }
     // A page of a round older than one this target took (#686) is from a
     // source put back by a restore: nothing of it is applied, and the answer
     // names the newer round so that the source moves past it.
@@ -2007,15 +2125,44 @@ fn page<E: Env, S: Store>(
     })?;
     state_answer(env, &row, PageDecision::Apply, page.round.is_some())
 }
+/// Whether the target keeps this copy: another incarnation of its source
+/// than the one that began it has called. The source was put back by a
+/// restore, and may lack rows the copy holds: no page is added to it, and no
+/// call deletes any of it. A range already opened is no longer a copy.
+fn keeps(row: &ChangeRow) -> bool {
+    row.copy.kept && row.step == Step::Incoming
+}
+/// Records the caller's incarnation, in the bucket before any answer that
+/// follows from it; or the refusal to send, for a call that left the source
+/// before it was put back.
+fn hear<E: Env>(
+    env: &mut E,
+    row: &mut ChangeRow,
+    caller: &Caller<'_>,
+) -> Result<Option<(u16, Vec<u8>)>, Error> {
+    match row.copy.hear(caller.incarnation, || env.random()) {
+        Heard::Stale => {
+            return text_answer(409, STALE).map(Some);
+        }
+        Heard::Same => {}
+        Heard::Raised => save(env, row)?,
+    }
+    // What an earlier call recorded and could not flush counts too; nothing
+    // is uploaded when there is nothing new.
+    if caller.incarnation.is_some() && row.step == Step::Incoming && !flush(env)? {
+        return text_answer(503, "not durable: still uploading").map(Some);
+    }
+    Ok(None)
+}
 /// The target's row for a call from the source, or the refusal to send.
 #[allow(clippy::type_complexity, reason = "a row or an answer")]
 fn target_row<E: Env>(
     env: &mut E,
-    caller: &str,
+    caller: &Caller<'_>,
     op: u64,
 ) -> Result<Result<Option<ChangeRow>, (u16, Vec<u8>)>, Error> {
     let (names, _) = names_of(env)?;
-    let Some(from) = shard_caller(env, &names, caller) else {
+    let Some(from) = shard_caller(env, &names, caller.name) else {
         return Ok(Err((403, b"only a shard of this map\n".to_vec())));
     };
     let (_, ended) = meta(env)?;
@@ -2023,12 +2170,15 @@ fn target_row<E: Env>(
         return Ok(Ok(None));
     }
     match load(env)? {
-        Some(row)
+        Some(mut row)
             if row.side == Side::Target
                 && row.op == Some(op)
                 && row.peer.as_deref() == Some(&from) =>
         {
-            Ok(Ok(Some(row)))
+            Ok(match hear(env, &mut row, caller)? {
+                Some(refused) => Err(refused),
+                None => Ok(Some(row)),
+            })
         }
         Some(_) => Ok(Err((
             409,
@@ -2045,7 +2195,7 @@ fn one(body: &[u8], n: usize) -> Result<Vec<u64>, Error> {
 }
 fn target_progress<E: Env>(
     env: &mut E,
-    caller: &str,
+    caller: &Caller<'_>,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
     let mut r = Reader::new(body);
@@ -2067,7 +2217,11 @@ fn target_progress<E: Env>(
 }
 /// P7 at the target: checks the seal of the source's round and commits the
 /// range `serving`; answers once that is flushed.
-fn target_open<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+fn target_open<E: Env>(
+    env: &mut E,
+    caller: &Caller<'_>,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Error> {
     let v = one(body, 3)?;
     let (op, round, version) = (v[0], v[1], v[2]);
     let mut row = match target_row(env, caller, op)? {
@@ -2110,18 +2264,42 @@ fn target_open<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, V
     }
     text_answer(200, "open")
 }
+/// Deletes up to `batch` rows of a copy, inside the caller's transaction;
+/// `true` once none is left. The first that deletes any marks the copy
+/// (`emptying`) and takes its seal: with rows missing it takes no page and
+/// is never opened, whoever asks, until the cleanup has ended.
+fn delete_batch(
+    db: &mut dyn Db,
+    store: &impl Store,
+    row: &mut ChangeRow,
+    batch: u64,
+) -> Result<bool, Error> {
+    let n = store.delete_range(db, row.lo, row.hi, batch)?;
+    if n > 0 && !row.copy.emptying {
+        row.copy.emptying = true;
+        row.sealed = 0;
+        save(db, row)?;
+    }
+    Ok(n < batch)
+}
 /// Drops what a cancelled change brought, a page per call; ends the `op`
 /// even when no row is left. Never drops an opened range.
 fn target_drop<E: Env, S: Store>(
     env: &mut E,
     store: &S,
     config: &Config,
-    caller: &str,
+    caller: &Caller<'_>,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
     let batch = config.clean_rows.max(1);
-    let op = one(body, 1)?[0];
-    let row = match target_row(env, caller, op)? {
+    let (op, held) = decode_drop(body)?;
+    // A call that left its source before the map was held may be of a past
+    // that a restore has since taken back: under the hold only a source
+    // that `repair` steps is obeyed, and it says that it is held.
+    if !held && held_in(env) {
+        return text_answer(503, HELD);
+    }
+    let mut row = match target_row(env, caller, op)? {
         Ok(Some(row)) => Some(row),
         // Ended here: a retry answers once that end is in the bucket, as the
         // first call does, or the source would end a change a restored
@@ -2135,12 +2313,17 @@ fn target_drop<E: Env, S: Store>(
         if row.step == Step::Open {
             return text_answer(409, "open: an opened range is never dropped");
         }
-        if store.delete_range(env, row.lo, row.hi, batch)? == batch {
-            return Ok((200, u64s(&[0])));
+        // Done as far as the source is concerned: it ends its change. The
+        // copy stays, with its row, for `check` and `repair`.
+        if keeps(row) {
+            return Ok((200, u64s(&[1])));
         }
     }
-    transaction(env, false, |db| {
-        if let Some(row) = &row {
+    let done = transaction(env, false, |db| {
+        if let Some(row) = &mut row {
+            if !delete_batch(db, store, row, batch)? {
+                return Ok(false);
+            }
             db.exec(
                 "DELETE FROM wasmkeep_shard_ranges WHERE lo = ?1 AND state = 'incoming'",
                 &[pt(row.lo)],
@@ -2148,8 +2331,12 @@ fn target_drop<E: Env, S: Store>(
             .map_err(sql)?;
             delete_row(db)?;
         }
-        set_ended(db, op)
+        set_ended(db, op)?;
+        Ok(true)
     })?;
+    if !done {
+        return Ok((200, u64s(&[0])));
+    }
     if !flush(env)? {
         return text_answer(503, "not durable: still uploading");
     }
@@ -2163,14 +2350,19 @@ fn target_reset<E: Env, S: Store>(
     env: &mut E,
     store: &S,
     config: &Config,
-    caller: &str,
+    caller: &Caller<'_>,
     body: &[u8],
 ) -> Result<(u16, Vec<u8>), Error> {
     let batch = config.clean_rows.max(1);
-    let mut r = Reader::new(body);
-    let op = num(&mut r)?;
-    // The source's new round, after the `op`, from 0.17 (#686).
-    let round = r.u64().unwrap_or(0);
+    let Reset {
+        op,
+        round,
+        token,
+        held,
+    } = Reset::decode(body)?;
+    if !held && held_in(env) {
+        return text_answer(503, HELD);
+    }
     let row = match target_row(env, caller, op)? {
         Ok(Some(row)) => Some(row),
         Ok(None) => return text_answer(409, "stale: that change has ended here"),
@@ -2180,6 +2372,9 @@ fn target_reset<E: Env, S: Store>(
     if let Some(mut row) = row {
         if row.step == Step::Open {
             return text_answer(409, "open: an opened range is never reset");
+        }
+        if keeps(&row) && token != row.copy.token {
+            return text_answer(409, &kept_with(&row.copy.token));
         }
         // A reset of a round this target already holds is done: it emptied
         // the range for that round, and a late or repeated call would empty
@@ -2191,9 +2386,10 @@ fn target_reset<E: Env, S: Store>(
         // transaction: a target never holds the new round over rows of the
         // old copy, nor an empty range under the old round.
         let emptied = transaction(env, false, |db| {
-            if store.delete_range(db, row.lo, row.hi, batch)? == batch {
+            if !delete_batch(db, store, &mut row, batch)? {
                 return Ok(false);
             }
+            row.copy.emptied();
             row.have = Some(0);
             row.cursor = Vec::new();
             row.last_id = Vec::new();
@@ -2212,7 +2408,11 @@ fn target_reset<E: Env, S: Store>(
     Ok((200, u64s(&[1])))
 }
 /// P8 at the target: the change is over.
-fn target_done<E: Env>(env: &mut E, caller: &str, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+fn target_done<E: Env>(
+    env: &mut E,
+    caller: &Caller<'_>,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Error> {
     let op = one(body, 1)?[0];
     match target_row(env, caller, op)? {
         Ok(Some(row)) if row.step == Step::Open => {

@@ -12,9 +12,9 @@ use std::collections::BTreeSet;
 /// directory's state.
 #[derive(Clone)]
 pub(super) struct Frame {
-    buckets: BTreeMap<String, Snapshot>,
-    dir: Option<directory::State>,
-    now: u64,
+    pub(super) buckets: BTreeMap<String, Snapshot>,
+    pub(super) dir: Option<directory::State>,
+    pub(super) now: u64,
 }
 impl World {
     pub(super) fn frame(&self) -> Frame {
@@ -143,6 +143,10 @@ pub(super) fn restored_with(
             .find(|(n, _)| n == name)
             .map_or(copy, |(_, f)| &f.buckets[name]);
         w.put_back(name, copy);
+        // The others are where the map left them: not restored.
+        if !back.iter().any(|(n, _)| n == name) {
+            w.actors[name].borrow_mut().restores = 0;
+        }
     }
     let dir = back
         .iter()
@@ -303,6 +307,21 @@ fn lifted(w: &World, c: &Clients, context: &str) {
     let before = w.rows();
     w.set_hold(None);
     w.settle(c, 20_000);
+    // A source put back before its seal beside a target in the same round:
+    // clean, since nothing says so before they speak. The target then keeps
+    // its copy and the source cancels; a second `check` finds it.
+    let kept =
+        |w: &World| (0..SHARDS).any(|n| w.change_row(&shard(n)).is_some_and(|r| r.copy.kept));
+    if !w.quiescent() && kept(w) {
+        assert!(
+            !w.report(Some(SHARDS - 1)).clean(),
+            "{context}: kept, and clean"
+        );
+        let (report, steps) = repair_held(w, c);
+        assert!(report.clean(), "{context}: after {steps:?}: {report:?}");
+        w.set_hold(None);
+        w.settle(c, 20_000);
+    }
     assert!(w.quiescent(), "not quiescent ({context})");
     // What the protocol does once the hold is lifted loses no write either
     // (#835: its guard once emptied a target ahead of its source).
@@ -325,6 +344,92 @@ fn lifted(w: &World, c: &Clients, context: &str) {
     assert!(covers_once(&serving), "{serving:?} ({context})");
 }
 
+/// One repair of the held map, whatever came before.
+pub(super) fn repair_once(w: &World) -> Result<Report, Error> {
+    w.set_hold(Some("m"));
+    let mut io = Io {
+        w,
+        waits: 0,
+        moved_pages: 0,
+        steps: vec![],
+        baseline: doubled(w),
+    };
+    repair::run(&Names::new("kv", "m"), &mut io)
+}
+/// Held, repaired and lifted, until `check` has nothing to say and nothing
+/// moves: how many times that took, or what is left.
+pub(super) fn repair_and_lift(w: &World, second: &BTreeSet<Vec<u8>>) -> String {
+    let mut twice = 0;
+    for round in 0..4 {
+        let before = w.rows();
+        for _ in 0..2_000 {
+            if w.quiescent() {
+                break;
+            }
+            let Some((t, n)) = w.next_alarm() else { break };
+            w.now.set(w.now.get().max(t) + 7);
+            w.fire(&n);
+        }
+        let report = w.report(Some(SHARDS - 1));
+        let served = w.served();
+        let after = w.rows();
+        let (known, gone): (Vec<_>, Vec<_>) = before
+            .difference(&after)
+            .filter(|(k, _, v)| served.get(k).is_none_or(|s| s < v))
+            .partition(|(_, value, _)| second.contains(value));
+        twice += known.len();
+        if !gone.is_empty() {
+            return format!("LOST {} rows after lift {round}", gone.len());
+        }
+        if report.clean() && w.quiescent() {
+            return format!(
+                "ok, {round} repairs{}",
+                if twice > 0 {
+                    ", a write of a second server gone"
+                } else {
+                    ""
+                }
+            );
+        }
+        w.set_hold(Some("m"));
+        let mut io = Io {
+            w,
+            waits: 19_500,
+            moved_pages: 0,
+            steps: vec![],
+            baseline: doubled(w),
+        };
+        let before = w.rows();
+        let r = repair::run(&Names::new("kv", "m"), &mut io);
+        let served = w.served();
+        let after = w.rows();
+        let (known, gone): (Vec<_>, Vec<_>) = before
+            .difference(&after)
+            .filter(|(k, _, v)| served.get(k).is_none_or(|s| s < v))
+            .partition(|(_, value, _)| second.contains(value));
+        twice += known.len();
+        if !gone.is_empty() {
+            return format!("LOST {} rows in repair {round}", gone.len());
+        }
+        match r {
+            Ok(r) if r.clean() => w.set_hold(None),
+            Ok(r) => {
+                let kinds: BTreeSet<String> = r
+                    .lines
+                    .iter()
+                    .filter(|l| l.blocks())
+                    .map(|l| l.to_string().split(' ').next().unwrap().to_owned())
+                    .collect();
+                return format!("operator {kinds:?}");
+            }
+            Err(e) => return format!("{e:?}").chars().take(45).collect(),
+        }
+    }
+    let report = w.report(Some(SHARDS - 1));
+    let lines: Vec<String> = report.lines.iter().map(ToString::to_string).collect();
+    format!("never clean: quiet {} {lines:?}", w.quiescent())
+}
+
 /// A run's frames: the world after every event of one change (and its
 /// start), with clients writing.
 fn frames(seed: u64, merge: bool) -> (Vec<Frame>, Clients) {
@@ -332,7 +437,7 @@ fn frames(seed: u64, merge: bool) -> (Vec<Frame>, Clients) {
 }
 /// [`frames`], the first `lost` `open` calls lost before the target: the
 /// frames then hold the target sealed and not yet opened.
-fn frames_with(seed: u64, merge: bool, lost: u32) -> (Vec<Frame>, Clients) {
+pub(super) fn frames_with(seed: u64, merge: bool, lost: u32) -> (Vec<Frame>, Clients) {
     let mut r = if merge {
         two(seed)
     } else {
@@ -378,7 +483,7 @@ fn frames_with(seed: u64, merge: bool, lost: u32) -> (Vec<Frame>, Clients) {
 /// A durable put of `value` at `key` through the current map, recorded as
 /// the clients' known value; retried after an event while the shard
 /// refuses it (a range held until the bucket has it).
-fn put_known(r: &mut Run, key: &[u8], value: &[u8]) {
+pub(super) fn put_known(r: &mut Run, key: &[u8], value: &[u8]) {
     for _ in 0..50 {
         let target =
             r.w.map()
@@ -405,7 +510,7 @@ fn put_known(r: &mut Run, key: &[u8], value: &[u8]) {
     panic!("{key:?}: a durable put was never acknowledged");
 }
 /// The keys of the upper half, which a split moves.
-fn upper_keys(r: &Run) -> Vec<Vec<u8>> {
+pub(super) fn upper_keys(r: &Run) -> Vec<Vec<u8>> {
     r.c.keys
         .iter()
         .filter(|k| directory::point(k) >= HALF)
@@ -418,7 +523,7 @@ fn upper_keys(r: &Run) -> Vec<Vec<u8>> {
 /// round's pages carry to the target. A source put back to before the
 /// reopening, with its target after those pages, is behind a target that
 /// holds acknowledged writes it does not.
-fn frames_reopened(seed: u64) -> (Vec<Frame>, Clients) {
+pub(super) fn frames_reopened(seed: u64) -> (Vec<Frame>, Clients) {
     let mut r = Run::new(seed, small());
     r.w.faults(true);
     r.w.f.borrow_mut().script = Some(Box::new({

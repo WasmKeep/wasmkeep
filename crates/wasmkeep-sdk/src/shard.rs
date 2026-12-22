@@ -64,6 +64,10 @@ const CLOSED: &[u8] = b"closed";
 /// never writes the hint: a caller of an SDK before 0.16 reads any byte
 /// after the version as a malformed refusal.
 pub const HINT_HEADER: &str = "x-wasmkeep-shard-hint";
+/// The request header in which the host says which incarnation of the
+/// calling actor made the call (ADR 0049, amendment of 2026-12-22): it
+/// changes when the caller is put back by `actor restore`.
+pub const CALLER_INCARNATION_HEADER: &str = "x-wasmkeep-caller-incarnation";
 /// The response header with which a shard names, on every key request it
 /// served (never on a refusal), the map version of the range that served
 /// it: the version of that range's last change, read from the shard's own
@@ -807,7 +811,11 @@ impl Admin {
     /// shard for all of it, or deletes its rows when the map names other
     /// shards for all of it and `check` finds each part served once. A copy
     /// never opened (a target's, set aside with its change) is not reopened
-    /// while another shard holds a range over it (#835). Runs
+    /// while another shard holds a range over it (#835). When both copies of
+    /// a change are aside and the map names the target (0.18), the source's
+    /// range can be reopened, then the target's copy dropped; a
+    /// [`Admin::repair`] after it moves the range to the target.
+    /// [`Admin::advice`] writes these calls out. Runs
     /// `check` first (with the bucket's highest shard number, as
     /// [`Admin::repair`]) and sends the count of rows it reported, so rows
     /// written since are never deleted. Deleting is the one deletion outside
@@ -840,6 +848,15 @@ impl Admin {
                 ));
             }
         }
+    }
+    /// What to do about a report of [`Admin::check`] or [`Admin::repair`],
+    /// in words, for the lines whose way out is a sequence of calls (0.18):
+    /// a copy a target keeps, a range two shards hold and none serves, and
+    /// what to do once the report is clean. Empty when there is nothing to
+    /// add to the lines.
+    #[cfg(feature = "actor")]
+    pub fn advice(&self, report: &Report) -> Vec<String> {
+        restore::advice(&self.names, report)
     }
     /// [`Admin::summary`] and the source's view of the change in progress
     /// (its step, closed time, reopenings, `delta`, `stalled`, pages): one
@@ -1079,6 +1096,17 @@ pub(crate) fn aside_decision(
         }
         at >= end(b)
     };
+    // Version 0: a target's incoming copy, set aside before it was opened.
+    let never_opened = report
+        .shards
+        .get(shard as usize)
+        .and_then(Option::as_ref)
+        .and_then(|v| {
+            v.ranges
+                .iter()
+                .find(|r| r.state == State::Aside && r.lo == lo)
+        })
+        .is_some_and(|r| r.version == 0);
     let how = match how {
         auto::AsideHow::Reopen => {
             // The rules below look for other copies of the range: a shard
@@ -1088,11 +1116,6 @@ pub(crate) fn aside_decision(
                     "check is not complete ({l}): reopening needs every shard, \
                      the keeper and the map"
                 )));
-            }
-            if !over.iter().all(|e| e.target == me) {
-                return Err(Error::Refused(
-                    "the map does not name that shard for all of the range".into(),
-                ));
             }
             // Nobody else serves any of it: reopened, it is served once.
             let elsewhere = report.shards.iter().enumerate().any(|(n, v)| {
@@ -1113,16 +1136,6 @@ pub(crate) fn aside_decision(
             // while another shard holds a range over it, in any state, it
             // would serve without rows only that one holds. It may be
             // reopened once it is the only copy.
-            let never_opened = report
-                .shards
-                .get(shard as usize)
-                .and_then(Option::as_ref)
-                .and_then(|v| {
-                    v.ranges
-                        .iter()
-                        .find(|r| r.state == State::Aside && r.lo == lo)
-                })
-                .is_some_and(|r| r.version == 0);
             let other = report.shards.iter().enumerate().find(|(n, v)| {
                 *n as u64 != shard
                     && v.as_ref()
@@ -1135,12 +1148,43 @@ pub(crate) fn aside_decision(
                     names.shard(n as u64)
                 )));
             }
+            // The map gives the range to a shard whose copy was never
+            // opened: that copy is not complete, this one is (as of this
+            // shard's restore point). Reopened here and the other dropped,
+            // a repair moves the range to where the map says (0.18).
+            let named = over.iter().all(|e| e.target == me);
+            let only_unopened = other.is_some()
+                && report.shards.iter().enumerate().all(|(n, v)| {
+                    n as u64 == shard
+                        || v.as_ref().is_some_and(|v| {
+                            v.ranges
+                                .iter()
+                                .filter(|r| overlaps(r.lo, r.hi))
+                                .all(|r| r.state == State::Aside && r.version == 0)
+                        })
+                });
+            if !named && !only_unopened {
+                return Err(Error::Refused(
+                    "the map does not name that shard for all of the range".into(),
+                ));
+            }
             auto::AsideHow::Reopen
         }
         auto::AsideHow::Drop { .. } => {
-            // No line that blocks, and every part of the range served
-            // by the shard the map names there.
-            if !report.clean() {
+            // A copy never opened, beside another shard that serves all of
+            // the range though the map does not name it (reopened above):
+            // the one line that blocks is that one.
+            let beside = never_opened
+                && repair::incomplete(report).is_none()
+                && report
+                    .lines
+                    .iter()
+                    .filter(|l| l.blocks())
+                    .all(|l| matches!(l, Line::Unnamed { lo, hi, .. } if overlaps(*lo, *hi)))
+                && (0..report.shards.len() as u64).any(|n| n != shard && serves(n, lo, hi));
+            // Otherwise no line that blocks, and every part of the range
+            // served by the shard the map names there.
+            if !beside && !report.clean() {
                 return Err(Error::Refused(
                     "check is not clean: drop an aside range only from a clean map".into(),
                 ));
@@ -1157,7 +1201,7 @@ pub(crate) fn aside_decision(
                         .shard_number(&e.target)
                         .is_some_and(|n| serves(n, a, b))
             });
-            if over.is_empty() || !covered {
+            if !beside && (over.is_empty() || !covered) {
                 return Err(Error::Refused(
                     "another shard does not serve all of the range".into(),
                 ));
@@ -1176,6 +1220,8 @@ pub(crate) fn aside_decision(
 pub mod auto;
 #[cfg(feature = "actor")]
 mod change;
+#[cfg(feature = "actor")]
+mod incarnation;
 #[cfg(feature = "actor")]
 mod keeper;
 #[cfg(feature = "actor")]
@@ -1240,6 +1286,10 @@ pub use change::{
     PAGE_GAP_MAX_MS, PAGE_GAP_MIN_MS, PAGE_ROWS, Page, PageDecision, Progress, ShardStatus, Side,
     Step, WALKED, next_action, older_round, page_decision, page_gap, retry,
 };
+#[cfg(feature = "actor")]
+pub(crate) use incarnation::{CopyMark, Heard};
+#[cfg(feature = "actor")]
+pub use incarnation::{Incarnation, Incarnations};
 /// The keeper's tables' form, for the schema module's tests.
 #[cfg(all(test, feature = "actor"))]
 pub(crate) use keeper::PATTERN as KEEPER_PATTERN;

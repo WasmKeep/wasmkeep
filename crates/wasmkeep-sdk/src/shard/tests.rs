@@ -1,6 +1,6 @@
 use super::*;
 use crate::directory::Entry;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 fn lines(s: &str) -> impl Iterator<Item = &str> {
     s.lines().filter(|s| !s.is_empty() && !s.starts_with('#'))
@@ -694,6 +694,7 @@ fn step_vectors() {
         }
         let f: Vec<_> = p[0].split(',').collect();
         let row = ChangeRow {
+            copy: CopyMark::default(),
             side: Side::Source,
             op: Some(1),
             request: vec![0; 16],
@@ -738,6 +739,7 @@ fn step_vectors() {
 #[test]
 fn retries_double_to_their_bound() {
     let mut row = ChangeRow {
+        copy: CopyMark::default(),
         side: Side::Source,
         op: Some(1),
         request: vec![],
@@ -1050,12 +1052,14 @@ fn first_bytes(message: &str) -> Vec<u8> {
         }
         "inspect" => {
             return ShardView {
+                marks: false,
                 held: true,
                 version: 2,
                 seen: 4,
                 ended: 3,
                 ranges: vec![
                     RangeView {
+                        latest: None,
                         lo: 0,
                         hi: Some(1 << 63),
                         state: State::Serving,
@@ -1065,6 +1069,7 @@ fn first_bytes(message: &str) -> Vec<u8> {
                         bytes: Some(120),
                     },
                     RangeView {
+                        latest: None,
                         lo: 1 << 63,
                         hi: None,
                         state: State::Closed,
@@ -1075,6 +1080,7 @@ fn first_bytes(message: &str) -> Vec<u8> {
                     },
                 ],
                 change: Some(ChangeView {
+                    kept: false,
                     source: true,
                     op: Some(4),
                     step: "closed".into(),
@@ -1382,6 +1388,7 @@ fn shard_view(names: &Names, s: &str) -> Option<ShardView> {
                 let (span, state) = r.split_once(':').unwrap();
                 let (lo, hi) = span_of(span);
                 RangeView {
+                    latest: None,
                     lo,
                     hi,
                     state: State::parse(state).unwrap_or(State::Serving),
@@ -1397,6 +1404,7 @@ fn shard_view(names: &Names, s: &str) -> Option<ShardView> {
         let p: Vec<_> = c.split(':').collect();
         let (lo, hi) = span_of(p[3]);
         ChangeView {
+            kept: false,
             source: p[0] == "src",
             op: p[1].parse().ok(),
             step: p[2].into(),
@@ -1420,6 +1428,7 @@ fn shard_view(names: &Names, s: &str) -> Option<ShardView> {
         }
     });
     Some(ShardView {
+        marks: false,
         held,
         version: 1,
         seen: 0,
@@ -1957,4 +1966,195 @@ fn a_policy_that_could_flap_is_refused() {
     };
     assert_eq!(small.check_shape(), Ok(()));
     assert!(small.check().is_err());
+}
+
+fn mark_of(p: &[&str]) -> CopyMark {
+    let some = |s: &str| (s != "-").then(|| Incarnation::parse(s).unwrap());
+    let flags: u64 = p[0].parse().unwrap();
+    CopyMark {
+        began: some(p[1]),
+        heard: some(p[2]),
+        kept: flags & 1 != 0,
+        emptying: flags & 2 != 0,
+        token: bytes_of(p[3]),
+    }
+}
+fn bytes_of(hex: &str) -> Vec<u8> {
+    if hex == "-" {
+        Vec::new()
+    } else {
+        crate::wire::unhex(hex).unwrap()
+    }
+}
+
+#[test]
+fn incarnation_vectors() {
+    use super::incarnation::{
+        EMPTYING_COPY, HELD, KEPT_COPY, Reset, STALE, decode_drop, encode_drop, is_kept,
+        kept_token, kept_with,
+    };
+    let mut seen = BTreeMap::<&str, u32>::new();
+    for line in lines(include_str!("incarnation-vectors.txt")) {
+        let p: Vec<_> = line.split('|').collect();
+        *seen.entry(p[0]).or_default() += 1;
+        match p[0] {
+            "parse" => {
+                let got = Incarnation::parse(p[1]);
+                let want = got.as_ref().map(|i| format!("{} {}", i.scope, i.n));
+                assert_eq!(want.unwrap_or("bad".into()), p[2], "{line}");
+                assert!(got.is_none_or(|i| i.to_string() == p[1]), "{line}");
+                assert_eq!(
+                    Incarnations::of_caller(Some(p[1])).caller.is_some(),
+                    p[2] != "bad"
+                );
+            }
+            "mark" => {
+                let mark = mark_of(&p[1..5]);
+                assert_eq!(mark.encode(), bytes_of(p[5]), "{line}");
+                assert_eq!(CopyMark::decode(&bytes_of(p[5])).unwrap(), mark, "{line}");
+            }
+            "unmark" => {
+                let got = CopyMark::decode(&bytes_of(p[1]));
+                if p[2] == "bad" {
+                    assert!(got.is_err(), "{line}");
+                } else {
+                    assert_eq!(got.unwrap(), mark_of(&p[2..6]), "{line}");
+                }
+            }
+            "hear" => {
+                let mut mark = mark_of(&p[1..5]);
+                let caller = Incarnations::of_caller(Some(p[5]).filter(|s| *s != "-")).caller;
+                let heard = mark.hear(caller.as_ref(), || bytes_of(p[6]).try_into().unwrap());
+                let heard = match heard {
+                    Heard::Stale => "stale",
+                    Heard::Same => "same",
+                    Heard::Raised => "raised",
+                };
+                assert_eq!((heard, mark), (p[7], mark_of(&p[8..12])), "{line}");
+            }
+            "reset" => {
+                let reset = Reset {
+                    op: p[1].parse().unwrap(),
+                    round: p[2].parse().unwrap(),
+                    token: bytes_of(p[3]),
+                    held: p[4] == "1",
+                };
+                assert_eq!(reset.encode(), bytes_of(p[5]), "{line}");
+                assert_eq!(Reset::decode(&bytes_of(p[5])).unwrap(), reset, "{line}");
+            }
+            "drop" => {
+                let (op, held) = (p[1].parse().unwrap(), p[2] == "1");
+                assert_eq!(encode_drop(op, held), bytes_of(p[3]), "{line}");
+                assert_eq!(decode_drop(&bytes_of(p[3])).unwrap(), (op, held), "{line}");
+            }
+            "answer" => {
+                let token = |s: &str| bytes_of(&s[5..37]);
+                let (status, text) = match p[1] {
+                    "page" => (409, KEPT_COPY.to_owned()),
+                    "reset" => (409, kept_with(&token(p[3]))),
+                    "stale" => (409, STALE.to_owned()),
+                    "emptying" => (409, EMPTYING_COPY.to_owned()),
+                    "held" => (503, HELD.to_owned()),
+                    other => panic!("{other}"),
+                };
+                assert_eq!((status.to_string().as_str(), text.as_str()), (p[2], p[3]));
+            }
+            "kept" => {
+                let token = kept_token(p[1].as_bytes());
+                let got = match (&token, is_kept(p[1].as_bytes())) {
+                    (Some(t), true) => crate::wire::hex(t),
+                    (None, true) => "yes".into(),
+                    (_, false) => "no".into(),
+                };
+                assert_eq!(got, p[2], "{line}");
+            }
+            other => panic!("{other}"),
+        }
+    }
+    assert_eq!(seen.len(), 8, "{seen:?}");
+    // A copy once emptied belongs to the source last heard.
+    let mut mark = mark_of(&["3", "00112233445566aa.0", "00112233445566aa.1", "0011"]);
+    mark.emptied();
+    assert_eq!(
+        mark,
+        mark_of(&["0", "00112233445566aa.1", "00112233445566aa.1", "-"])
+    );
+}
+
+/// The text of [`Admin::advice`], from what `check` reads: the calls it
+/// names are the way out, so they are pinned.
+#[test]
+fn advice_vectors() {
+    let names = Names::new("kv", "m");
+    let opt = |s: &str| (s != "-").then(|| s.parse::<u64>().unwrap());
+    let view = |s: &str| {
+        let mut p = s.split(' ');
+        let (held, marks) = (p.next() == Some("held"), p.next() == Some("0.18"));
+        let ranges = p.next().unwrap().split(',').map(|r| {
+            let f: Vec<_> = r.split(':').collect();
+            let (lo, hi) = span_of(f[0]);
+            RangeView {
+                lo,
+                hi,
+                state: State::parse(f[1]).unwrap(),
+                held: false,
+                version: f[2].parse().unwrap(),
+                rows: opt(f[3]),
+                bytes: opt(f[3]),
+                latest: opt(f[4]),
+            }
+        });
+        let ranges = ranges.collect();
+        let change = p.next().map(|c| {
+            let f: Vec<_> = c.split(':').collect();
+            let (lo, hi) = span_of(f[2]);
+            ChangeView {
+                source: false,
+                op: f[1].parse().ok(),
+                step: "incoming".into(),
+                kind: String::new(),
+                lo,
+                hi,
+                peer: names.shard(f[3].parse().unwrap()),
+                round: 1,
+                sealed: 0,
+                kept: f[0] == "kept",
+            }
+        });
+        let view = ShardView {
+            held,
+            version: 2,
+            seen: 3,
+            ended: 0,
+            ranges,
+            change,
+            marks,
+        };
+        // Through the wire, as `check` reads it: 0.17 says none of it.
+        ShardView::decode(&view.encode()).unwrap()
+    };
+    let mut seen = 0;
+    let mut texts = lines(include_str!("advice-vectors.txt")).peekable();
+    while let Some(line) = texts.next() {
+        let p: Vec<_> = line.split('|').collect();
+        assert_eq!(p.len(), 3, "{line}");
+        let shards: Vec<_> = p[1].split(';').map(|s| Some(view(s))).collect();
+        let (map, keeper) = (entries_of(&names, p[2]), KeeperStatus::default());
+        let highest = p[0].parse().ok();
+        let lines = analyze(&names, highest, &shards, Some(&keeper), Some(&map));
+        let report = Report {
+            highest,
+            lines,
+            shards,
+            keeper: Some(keeper),
+            map: Some(map),
+        };
+        let mut want = Vec::new();
+        while let Some(t) = texts.next_if(|t| t.starts_with("-> ")) {
+            want.push(t[3..].to_owned());
+        }
+        assert_eq!(restore::advice(&names, &report), want, "{line}");
+        seen += 1;
+    }
+    assert_eq!(seen, 7);
 }

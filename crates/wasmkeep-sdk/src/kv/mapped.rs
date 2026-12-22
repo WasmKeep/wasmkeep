@@ -235,6 +235,21 @@ impl Store for KvStore {
         )))
     }
 
+    fn latest(
+        &self,
+        db: &mut dyn Db,
+        lo: u64,
+        hi: Option<u64>,
+    ) -> Result<Option<u64>, crate::shard::Error> {
+        let rows = db
+            .query(
+                &format!("SELECT max(version) FROM {KV} NOT INDEXED WHERE {RANGE}"),
+                &[pt(lo), opt_pt(hi)],
+            )
+            .map_err(sql)?;
+        Ok(int(rows.first().and_then(|r| r.first())))
+    }
+
     fn middle(
         &self,
         db: &mut dyn Db,
@@ -805,7 +820,14 @@ pub mod mapped {
             let Some(body) = http::read_body(request, MAX_BODY + 64 * 1024) else {
                 return Ok((413, b"body too large\n".to_vec()));
             };
-            if let Some(r) = node::serve_with(&mut Host, &KvStore, config, caller, rest, &body) {
+            let headers = wire::request_headers(request);
+            let from = crate::shard::Incarnations::of_caller(wire::header(
+                &headers,
+                crate::shard::CALLER_INCARNATION_HEADER,
+            ));
+            if let Some(r) =
+                node::serve_from(&mut Host, &KvStore, config, caller, &from, rest, &body)
+            {
                 return Ok(r);
             }
         }

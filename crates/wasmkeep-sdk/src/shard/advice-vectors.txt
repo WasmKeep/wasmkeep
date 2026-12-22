@@ -1,0 +1,27 @@
+# What `Admin::advice` says of a report, for the Rust and TypeScript SDKs.
+# highest|shards|map, then a line "-> TEXT" for each advice, in order.
+# The class is kv and the map m; the keeper has no change. shards, ";"
+# separated: held or free, the SDK (0.18, or 0.17 for any before it),
+# ranges ("," separated, lo-hi:state:version:rows:latest, "-" not known),
+# and "kept:op:lo-hi:source" for a target that keeps its copy.
+#
+# nothing to add: a clean map that is not held
+1|free 0.18 0-8000000000000000:serving:2:5:40;free 0.18 8000000000000000-max:serving:2:4:41|0-8000000000000000:0,8000000000000000-max:1
+# clean and held
+1|held 0.18 0-8000000000000000:serving:2:5:40;held 0.18 8000000000000000-max:serving:2:4:41|0-8000000000000000:0,8000000000000000-max:1
+-> Clean. Lift the hold, then run check again: a shard put back in the middle of a change can read as in progress until its peer hears from it, and the peer then keeps its copy. If check says so, hold the map and run repair once more.
+# a copy is kept, not held then held
+1|free 0.18 0-max:serving:1:9:40;free 0.18 8000000000000000-max:incoming:0:4:- kept:3:8000000000000000-max:0|0-max:0
+-> kv/m.1 keeps its copy of change 3 (8000000000000000-max, 4 rows, no version known): its source, kv/m.0, was put back by a restore, and the copy may hold later writes. Nothing deletes it. Hold the map (WASMKEEP_SHARD_HOLD=m), then run repair.
+1|held 0.18 0-max:serving:1:9:40;held 0.18 8000000000000000-max:incoming:0:4:44 kept:3:8000000000000000-max:0|0-max:0
+-> kv/m.1 keeps its copy of change 3 (8000000000000000-max, 4 rows, latest version 44): its source, kv/m.0, was put back by a restore, and the copy may hold later writes. Nothing deletes it. The map is held: run repair.
+# two copies aside, none complete and later: the copy of the target is later,
+# is not, or a store that has no versions
+1|held 0.18 0-8000000000000000:serving:2:5:40,8000000000000000-max:aside:1:9:40;held 0.18 8000000000000000-max:aside:0:4:44|0-8000000000000000:0,8000000000000000-max:1
+-> 8000000000000000-max: no shard serves it. kv/m.0 holds 9 rows of it (latest version 40), complete at the point it was put back to. kv/m.1 holds a copy that was never opened: 4 rows (latest version 44), not complete. The copy of kv/m.1 holds later writes than kv/m.0 does. Either put kv/m.1 back to a point after it opened the range, if its history has one (wasmkeep actor restore), or serve the range from kv/m.0: 1. export both shards (wasmkeep actor export); 2. Admin::clear_aside(1, 0, 9223372036854775808, AsideHow::Reopen); 3. Admin::clear_aside(1, 1, 9223372036854775808, AsideHow::Drop { rows: 4 }), which deletes the copy; 4. Admin::repair(1), which moves the range to kv/m.1, as the map says; 5. once the hold is lifted, write again through the map each key the export of kv/m.1 holds later.
+1|held 0.18 0-8000000000000000:serving:2:5:40,8000000000000000-max:aside:1:9:40;held 0.18 8000000000000000-max:aside:0:4:39|0-8000000000000000:0,8000000000000000-max:1
+-> 8000000000000000-max: no shard serves it. kv/m.0 holds 9 rows of it (latest version 40), complete at the point it was put back to. kv/m.1 holds a copy that was never opened: 4 rows (latest version 39), not complete. By their versions, the copy of kv/m.1 holds nothing later than kv/m.0 does; compare the exports, since a version can be given again after a restore. Either put kv/m.1 back to a point after it opened the range, if its history has one (wasmkeep actor restore), or serve the range from kv/m.0: 1. export both shards (wasmkeep actor export); 2. Admin::clear_aside(1, 0, 9223372036854775808, AsideHow::Reopen); 3. Admin::clear_aside(1, 1, 9223372036854775808, AsideHow::Drop { rows: 4 }), which deletes the copy; 4. Admin::repair(1), which moves the range to kv/m.1, as the map says; 5. once the hold is lifted, write again through the map each key the export of kv/m.1 holds later.
+# two versions of the SDK, held, the store without versions
+1|held 0.17 0-8000000000000000:serving:2:5:40,8000000000000000-max:aside:1:9:-;held 0.18 8000000000000000-max:aside:0:-:-|0-8000000000000000:0,8000000000000000-max:1
+-> An SDK before 0.18 runs kv/m.0, one of 0.18 or later kv/m.1: while the map is held, the later ones delete nothing for the older ones, and a repair between them does not end. Finish the deployment of the class, so that every shard runs one version, then run repair again.
+-> 8000000000000000-max: no shard serves it. kv/m.0 holds 9 rows of it (no version known), complete at the point it was put back to. kv/m.1 holds a copy that was never opened: an unknown number of rows (no version known), not complete. Their versions are not known: compare the exports. Either put kv/m.1 back to a point after it opened the range, if its history has one (wasmkeep actor restore), or serve the range from kv/m.0: 1. export both shards (wasmkeep actor export); 2. Admin::clear_aside(1, 0, 9223372036854775808, AsideHow::Reopen); 3. Admin::clear_aside(1, 1, 9223372036854775808, AsideHow::Drop { rows: 0 }), which deletes the copy; 4. Admin::repair(1), which moves the range to kv/m.1, as the map says; 5. once the hold is lifted, write again through the map each key the export of kv/m.1 holds later.

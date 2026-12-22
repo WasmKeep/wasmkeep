@@ -186,7 +186,17 @@ admin.merge(1 << 59, Keep::Left)?;           // once the split has ended
   ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 - **An `aside` range** left by a `repair` is reopened or dropped with
   `admin.clear_aside(highest, shard, lo, how)` while the map is held.
-- **After restoring an app with a sharded store, hold the map and run `check`**
+  `admin.advice(&report)` (0.18) says which calls to make.
+- **A change that ends `cancelled: kept`** (0.18, in the source's `status`)
+  met a copy that its shard had filled before an `actor restore`. The other
+  shard keeps that copy: hold the map, then `check` and `repair`.
+- **An app that serves the shard's calls itself**, with
+  `shard::node::serve_with`, calls `serve_from` instead (0.18) and gives it
+  the request's `x-wasmkeep-caller-incarnation`
+  (`Incarnations::of_caller`). Without it a shard put back by a restore is
+  not told from the one it was. `kv::mapped` does it already.
+- **Hold the map before restoring an app with a sharded store, and run
+  `check` after**
   ([back up and restore](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
 ## Queues

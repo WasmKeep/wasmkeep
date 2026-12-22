@@ -22,6 +22,9 @@ pub struct RangeView {
     /// The store's rows in the range and their bytes, if the store counts.
     pub rows: Option<u64>,
     pub bytes: Option<u64>,
+    /// The highest version of a row in the range (0.18): read only while
+    /// the map is held, if the store has versions.
+    pub latest: Option<u64>,
 }
 /// A shard's change row, as `inspect` shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +41,9 @@ pub struct ChangeView {
     pub peer: String,
     pub round: u64,
     pub sealed: u64,
+    /// The target keeps its copy (0.18): its source was put back by a
+    /// restore, and no call of that source deletes or adds to the copy.
+    pub kept: bool,
 }
 /// What a shard shows of itself: whether the hold names its map, its map
 /// version, the highest `op` it has seen and ended, its ranges and its
@@ -50,6 +56,8 @@ pub struct ShardView {
     pub ended: u64,
     pub ranges: Vec<RangeView>,
     pub change: Option<ChangeView>,
+    /// Whether the shard's SDK says on a call that it is held (0.18).
+    pub marks: bool,
 }
 fn put_hi(w: &mut Writer, hi: Option<u64>) {
     w.u64(u64::from(hi.is_some())).u64(hi.unwrap_or(0));
@@ -99,6 +107,14 @@ impl ShardView {
                 w.bytes(c.peer.as_bytes()).u64(c.round).u64(c.sealed);
             }
         }
+        // From 0.18; a reader before it ignores what follows the change.
+        if self.marks {
+            w.u64(1)
+                .u64(u64::from(self.change.as_ref().is_some_and(|c| c.kept)));
+            for r in &self.ranges {
+                w.u64(opt(r.latest));
+            }
+        }
         w.finish()
     }
     /// Reads `inspect`'s answer; bytes after the fields are ignored.
@@ -123,9 +139,10 @@ impl ShardView {
                 version: r.u64()?,
                 rows: r.u64()?.checked_sub(1),
                 bytes: r.u64()?.checked_sub(1),
+                latest: None,
             });
         }
-        let change = match r.u64()? {
+        let mut change = match r.u64()? {
             0 => None,
             1 => {
                 let source = r.u64()? == 1;
@@ -144,10 +161,21 @@ impl ShardView {
                     peer: text(&mut r)?,
                     round: r.u64()?,
                     sealed: r.u64()?,
+                    kept: false,
                 })
             }
             _ => return None,
         };
+        let marks = r.u64() == Some(1);
+        if marks {
+            let kept = r.u64()? == 1;
+            if let Some(c) = &mut change {
+                c.kept = kept;
+            }
+            for v in &mut ranges {
+                v.latest = r.u64()?.checked_sub(1);
+            }
+        }
         Some(Self {
             held,
             version,
@@ -155,6 +183,7 @@ impl ShardView {
             ended,
             ranges,
             change,
+            marks,
         })
     }
     /// The store's rows and bytes over every range, if the store counts.
@@ -645,6 +674,131 @@ pub fn analyze(
     }
     lines
 }
+/// The shards of an SDK before 0.18 beside others of 0.18 or later: a held
+/// target of 0.18 deletes nothing at their request, since they cannot say
+/// that they are held too, and `repair` waits for a change that never ends.
+pub(crate) fn older(names: &Names, report: &Report) -> Option<String> {
+    let by = |marks: bool| {
+        let shards = report.shards.iter().enumerate();
+        let of: Vec<String> = shards
+            .filter(|(_, v)| v.as_ref().is_some_and(|v| v.marks == marks))
+            .map(|(n, _)| names.shard(n as u64))
+            .collect();
+        of
+    };
+    let (old, new) = (by(false), by(true));
+    (!old.is_empty() && !new.is_empty()).then(|| {
+        format!(
+            "An SDK before 0.18 runs {}, one of 0.18 or later {}: while the map is held, the \
+             later ones delete nothing for the older ones, and a repair between them does not \
+             end. Finish the deployment of the class, so that every shard runs one version, \
+             then run repair again.",
+            old.join(", "),
+            new.join(", ")
+        )
+    })
+}
+/// What to do about a report, in words, for what a line alone does not say
+/// (`advice-vectors.txt`): see [`Admin::advice`].
+pub(crate) fn advice(names: &Names, report: &Report) -> Vec<String> {
+    let mut out: Vec<String> = older(names, report).into_iter().collect();
+    let highest = report.highest.unwrap_or(0);
+    let count = |v: Option<u64>| v.map_or("an unknown number of".into(), |v| v.to_string());
+    let latest = |r: &RangeView| {
+        r.latest
+            .map_or("no version known".into(), |v| format!("latest version {v}"))
+    };
+    let held = report.shards.iter().flatten().any(|v| v.held);
+    for (n, v) in report.shards.iter().enumerate() {
+        let Some((v, c)) = v.as_ref().and_then(|v| Some((v, v.change.as_ref()?))) else {
+            continue;
+        };
+        if !c.kept {
+            continue;
+        }
+        let what = v.ranges.iter().find(|r| r.lo == c.lo).map_or_else(
+            || "rows not counted".into(),
+            |r| format!("{} rows, {}", count(r.rows), latest(r)),
+        );
+        out.push(format!(
+            "{me} keeps its copy of change {} ({}, {what}): its source, {}, was put back by a \
+             restore, and the copy may hold later writes. Nothing deletes it. {}run repair.",
+            c.op.unwrap_or(0),
+            span(c.lo, c.hi),
+            c.peer,
+            if held {
+                "The map is held: ".into()
+            } else {
+                format!("Hold the map (WASMKEEP_SHARD_HOLD={}), then ", names.map())
+            },
+            me = names.shard(n as u64),
+        ));
+    }
+    for l in &report.lines {
+        let Line::Unserved { lo, hi } = l else {
+            continue;
+        };
+        // Every copy of it, set aside: opened once (complete, as of its
+        // shard's restore point), or a target's never opened.
+        let copies: Vec<(u64, &RangeView)> = report
+            .shards
+            .iter()
+            .enumerate()
+            .filter_map(|(n, v)| Some((n as u64, v.as_ref()?)))
+            .flat_map(|(n, v)| v.ranges.iter().map(move |r| (n, r)))
+            .filter(|(_, r)| {
+                r.state == State::Aside
+                    && r.hi.is_none_or(|h| *lo < h)
+                    && hi.is_none_or(|h| r.lo < h)
+            })
+            .collect();
+        let (full, part): (Vec<_>, Vec<_>) = copies.into_iter().partition(|(_, r)| r.version > 0);
+        let ([(a, x)], [(b, y)]) = (&full[..], &part[..]) else {
+            continue;
+        };
+        let (from, to) = (names.shard(*a), names.shard(*b));
+        let later = match (x.latest, y.latest) {
+            (Some(x), Some(y)) if y > x => {
+                format!("The copy of {to} holds later writes than {from} does.")
+            }
+            (Some(_), _) => format!(
+                "By their versions, the copy of {to} holds nothing later than {from} does; \
+                 compare the exports, since a version can be given again after a restore."
+            ),
+            _ => "Their versions are not known: compare the exports.".into(),
+        };
+        out.push(format!(
+            "{range}: no shard serves it. {from} holds {} rows of it ({}), complete at the point \
+             it was put back to. {to} holds a copy that was never opened: {} rows ({}), not \
+             complete. {later} Either put {to} back to a point after it opened the range, if its \
+             history has one (wasmkeep actor restore), or serve the range from {from}: \
+             1. export both shards (wasmkeep actor export); \
+             2. Admin::clear_aside({highest}, {a}, {}, AsideHow::Reopen); \
+             3. Admin::clear_aside({highest}, {b}, {}, AsideHow::Drop {{ rows: {} }}), which \
+             deletes the copy; \
+             4. Admin::repair({highest}), which moves the range to {to}, as the map says; \
+             5. once the hold is lifted, write again through the map each key the export of {to} \
+             holds later.",
+            count(x.rows),
+            latest(x),
+            count(y.rows),
+            latest(y),
+            x.lo,
+            y.lo,
+            y.rows.unwrap_or(0),
+            range = span(*lo, *hi),
+        ));
+    }
+    if held && report.clean() {
+        out.push(
+            "Clean. Lift the hold, then run check again: a shard put back in the middle of a \
+             change can read as in progress until its peer hears from it, and the peer then \
+             keeps its copy. If check says so, hold the map and run repair once more."
+                .into(),
+        );
+    }
+    out
+}
 /// Adds a segment's line, merged into the last one when they are the same
 /// finding on adjacent segments.
 fn extend(lines: &mut Vec<Line>, line: Line) {
@@ -746,6 +900,12 @@ mod node_side {
         let mut views = Vec::new();
         for r in ranges {
             let size = store.size(env as &mut dyn Db, r.lo, r.hi)?;
+            // Not on every reading of a map with a policy: a second scan.
+            let latest = if held {
+                store.latest(env as &mut dyn Db, r.lo, r.hi)?
+            } else {
+                None
+            };
             views.push(RangeView {
                 lo: r.lo,
                 hi: r.hi,
@@ -754,6 +914,7 @@ mod node_side {
                 version: r.version,
                 rows: size.map(|s| s.0),
                 bytes: size.map(|s| s.1),
+                latest,
             });
         }
         let change = super::super::change::load(env)?.map(|c| ChangeView {
@@ -771,6 +932,9 @@ mod node_side {
             peer: c.peer.unwrap_or_default(),
             round: c.round,
             sealed: c.sealed,
+            kept: c.side == super::super::change::Side::Target
+                && c.step == super::super::change::Step::Incoming
+                && c.copy.kept,
         });
         let view = ShardView {
             held,
@@ -779,6 +943,7 @@ mod node_side {
             ended,
             ranges: views,
             change,
+            marks: true,
         };
         Ok((200, view.encode()))
     }

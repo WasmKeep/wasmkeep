@@ -1,6 +1,7 @@
 //! Shared with the cluster fixture so the HTTP API exercises the same client.
 use http::{IncomingRequest, Method, ResponseOutparam};
-use wasmkeep_sdk::{directory::Keep, env, headers::Headers, http, kv, shard::Admin};
+use wasmkeep_sdk::shard::{Admin, auto::AsideHow};
+use wasmkeep_sdk::{directory::Keep, env, headers::Headers, http, kv};
 
 fn param<'a>(path: &'a str, name: &str) -> Option<&'a str> {
     path.split_once('?')?
@@ -103,6 +104,9 @@ fn route(r: &IncomingRequest, headers: &mut Headers) -> Result<(u16, Vec<u8>), S
                 };
                 let report = admin.check(highest).map_err(|e| e.to_string())?;
                 let mut out: String = report.lines.iter().map(|l| format!("{l}\n")).collect();
+                for advice in admin.advice(&report) {
+                    out.push_str(&format!("-> {advice}\n"));
+                }
                 out.push_str(if report.clean() {
                     "clean\n"
                 } else {
@@ -118,12 +122,40 @@ fn route(r: &IncomingRequest, headers: &mut Headers) -> Result<(u16, Vec<u8>), S
                 };
                 let report = admin.repair(highest).map_err(|e| e.to_string())?;
                 let mut out: String = report.lines.iter().map(|l| format!("{l}\n")).collect();
+                for advice in admin.advice(&report) {
+                    out.push_str(&format!("-> {advice}\n"));
+                }
                 out.push_str(if report.clean() {
                     "clean\n"
                 } else {
                     "not clean\n"
                 });
                 Ok((if report.clean() { 200 } else { 409 }, out.into_bytes()))
+            }
+            // One of the calls `check` and `repair` advise, map held:
+            // `how=reopen` serves an `aside` range again, `how=drop` deletes
+            // its rows.
+            (Method::Post, "/admin/clear-aside") => {
+                let number = |k: &str| param(&path, k).and_then(|v| v.parse::<u64>().ok());
+                let how = match param(&path, "how") {
+                    Some("reopen") => Some(AsideHow::Reopen),
+                    Some("drop") => Some(AsideHow::Drop { rows: 0 }),
+                    _ => None,
+                };
+                let (Some(highest), Some(shard), Some(lo), Some(how)) =
+                    (number("highest"), number("shard"), number("lo"), how)
+                else {
+                    return Ok((
+                        400,
+                        b"give highest, shard and lo as decimal u64, how=reopen or how=drop\n"
+                            .to_vec(),
+                    ));
+                };
+                match admin.clear_aside(highest, shard, lo, how) {
+                    Ok(()) => text("done\n".into()),
+                    Err(wasmkeep_sdk::shard::Error::Refused(e)) => Ok((409, e.into_bytes())),
+                    Err(e) => Err(e.to_string()),
+                }
             }
             (Method::Get, "/admin/map") => text(
                 admin
