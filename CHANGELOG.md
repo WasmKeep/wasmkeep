@@ -7,6 +7,20 @@ command line; its notes say what changed and how to move.
 The text under a version's heading is its GitHub release text
 (`.github/workflows/release.yml` copies it).
 
+## 0.17.6 (unreleased)
+
+### Changed
+
+- **The warning about a connection URL file others can open says how to fix
+  a mounted secret.** Kubernetes and Docker Swarm mount a secret readable by
+  everyone by default, which **0.18 will refuse** for a `--connection` file,
+  as `--env` files are already. A `chmod` cannot change such a file: the
+  warning now gives the settings too, `defaultMode: 0440` with `fsGroup`, or
+  `mode: 0440` with `gid`, for the group the server runs as.
+  [Secret files in a container](docs/deploy/where-to-run.md#secret-files-in-a-container)
+  has the YAML to copy. Look for `0.18 will refuse it` in your nodes' logs
+  before you upgrade to 0.18.
+
 ## 0.17.5 (2026-12-22)
 
 **Upgrade soon if a node runs guests you do not fully trust and gives them a

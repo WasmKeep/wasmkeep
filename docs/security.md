@@ -377,7 +377,8 @@ files and for `wasmkeep dev`'s local values, which are read with a
 warning on a filesystem that keeps no file modes). A `--connection` or
 `[dev] connections` file, whose URLs can hold passwords, is judged by the
 same rule: in 0.17 one that fails it is read with a warning at start, and
-0.18 will refuse it.
+0.18 will refuse it. A secret mounted by Kubernetes or Docker Swarm fails it
+unless [its mode is set](deploy/where-to-run.md#secret-files-in-a-container).
 Values never reach the data directory, the bucket or the logs; parse errors
 name the file and line, never the value.
 

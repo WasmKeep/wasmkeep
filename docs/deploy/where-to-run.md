@@ -42,6 +42,63 @@ WebAssembly. Isolating tenants who may be hostile needs a stronger tier
   in a cluster the bucket is the source of truth and a node's disk can be
   lost.
 
+## Secret files in a container
+
+The files given to `--connection`, `--env` and `--front-env` hold secrets,
+and the node checks who can open them ([security](../security.md#configuration-and-secrets)).
+The way Kubernetes and Docker Swarm mount a secret by default fails that
+check: root's, and readable by everyone (`0644`, `0444`). An `--env` file is
+then refused; a `--connection` file is read with a warning at start, and
+0.18 will refuse it. The mode cannot be changed from inside the container:
+set it where the secret is mounted, readable by the server's group. The
+image runs as user and group 65532; the warning gives the group of the
+running server, if you changed it.
+
+Kubernetes, in the pod's spec (`fsGroup` makes the files the group's;
+without it, the server cannot open a `0440` file of root's):
+
+```yaml
+spec:
+  securityContext:
+    fsGroup: 65532
+  containers:
+    - name: wasmkeep
+      # ... --connection main=/etc/wasmkeep/connections/main.url
+      volumeMounts:
+        - name: connections
+          mountPath: /etc/wasmkeep/connections
+          readOnly: true
+  volumes:
+    - name: connections
+      secret:
+        secretName: wasmkeep-connections   # a key named main.url
+        defaultMode: 0440
+```
+
+Docker Swarm, in the service (`docker stack deploy`):
+
+```yaml
+services:
+  wasmkeep:
+    # ... --connection main=/etc/wasmkeep/main.url
+    secrets:
+      - source: main_url
+        target: /etc/wasmkeep/main.url
+        gid: "65532"
+        mode: 0440
+```
+
+Docker Compose without Swarm mounts the host's file with the host's owner
+and mode, whatever the service says: `sudo chown root:65532 FILE && sudo
+chmod 640 FILE` on the host. systemd's `LoadCredential=` gives a file only
+the service can read, which passes.
+
+These settings follow the documentation of Kubernetes and Docker; they were
+not run on a cluster.
+
+The secrets key (`--secrets-key`) has a stricter rule, which refuses a file
+its group can read.
+
 ## What is measured so far
 
 The numbers in [Benchmarks](../benchmarks.md) come from one workstation

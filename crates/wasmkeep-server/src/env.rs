@@ -166,6 +166,39 @@ pub fn check_connection_file(
     connection_file(file, path, dev, REFUSE_OPEN_CONNECTION_FILES)
 }
 
+/// What makes the connection file at `path` private, for a server running
+/// as `euid` and `egid`. A mounted secret is another user's (root's) and
+/// cannot be changed from inside the container, so for a server (not
+/// `dev`) the settings that mount it right are given too.
+#[cfg(unix)]
+fn connection_fix(path: &Path, owner: u32, euid: u32, egid: u32, dev: bool) -> String {
+    let shown = path.display();
+    // `chmod 600` on another user's file would take it from the server.
+    let (chmod, mounted) = if owner == euid {
+        (
+            format!("chmod 600 {shown}"),
+            // A server running as root, in a container that does.
+            (owner == 0).then(|| {
+                "`defaultMode: 0400` in Kubernetes, or `mode: 0400` in Docker Swarm".to_owned()
+            }),
+        )
+    } else {
+        (
+            format!("chmod 640 {shown}, with the server's group ({egid}) as its group"),
+            Some(format!(
+                "`defaultMode: 0440` and `fsGroup: {egid}` in Kubernetes, or `mode: 0440` and \
+                 `gid: \"{egid}\"` in Docker Swarm"
+            )),
+        )
+    };
+    match mounted {
+        Some(settings) if !dev => {
+            format!("{chmod}; if it is a secret mounted in a container, set {settings}")
+        }
+        _ => chmod,
+    }
+}
+
 #[cfg(unix)]
 fn connection_file(
     file: &std::fs::File,
@@ -192,12 +225,8 @@ fn connection_file(
             )));
         }
     }
-    // `chmod 600` on another user's file would take it from the server.
-    let fix = if owner == euid {
-        format!("chmod 600 {shown}")
-    } else {
-        format!("chmod 640 {shown}, with the server's group as its group")
-    };
+    let egid = rustix::process::getegid().as_raw();
+    let fix = connection_fix(path, owner, euid, egid, dev);
     if refuse {
         Err(format!("{shown}: {who}; it can hold a password: {fix}"))
     } else {
@@ -500,6 +529,48 @@ mod tests {
                     assert!(!text.contains("zq") && !text.contains("postgres"), "{text}");
                 }
             }
+        }
+    }
+
+    /// The fix fits who owns the file: a mounted secret is root's, and only
+    /// the settings that mount it can change its mode. What they give is
+    /// accepted.
+    #[cfg(unix)]
+    #[test]
+    fn the_fix_for_a_mounted_secret_is_how_it_is_mounted() {
+        const SERVER: u32 = 65532;
+        let path = Path::new("/run/secrets/main.url");
+        // Kubernetes' and Swarm's defaults, then what the fix gives.
+        assert!(open_to(0o644, 0, SERVER).is_some());
+        assert!(open_to(0o444, 0, SERVER).is_some());
+        assert!(open_to(0o440, 0, SERVER).is_none());
+        let fix = connection_fix(path, 0, SERVER, 65533, false);
+        for part in [
+            "chmod 640 /run/secrets/main.url, with the server's group (65533)",
+            "`defaultMode: 0440` and `fsGroup: 65533` in Kubernetes",
+            "`mode: 0440` and `gid: \"65533\"` in Docker Swarm",
+        ] {
+            assert!(fix.contains(part), "{fix}");
+        }
+        // A server that is root in its container.
+        assert!(open_to(0o444, 0, 0).is_some());
+        assert!(open_to(0o400, 0, 0).is_none());
+        let fix = connection_fix(path, 0, 0, 0, false);
+        assert!(
+            fix.contains("chmod 600 /run") && fix.contains("`defaultMode: 0400`"),
+            "{fix}"
+        );
+        // The server's own file, and a workstation's: a chmod.
+        for (owner, dev, chmod) in [
+            (SERVER, false, "600"),
+            (SERVER, true, "600"),
+            (0, true, "640"),
+        ] {
+            let fix = connection_fix(path, owner, SERVER, SERVER, dev);
+            assert!(
+                fix.contains(&format!("chmod {chmod}")) && !fix.contains("Kubernetes"),
+                "{fix}"
+            );
         }
     }
 
