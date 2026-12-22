@@ -20,6 +20,10 @@ The text under a version's heading is its GitHub release text
   [Secret files in a container](docs/deploy/where-to-run.md#secret-files-in-a-container)
   has the YAML to copy. Look for `0.18 will refuse it` in your nodes' logs
   before you upgrade to 0.18.
+- **`wasmkeep app delete` no longer tells you to destroy the app's secrets
+  key.** One key often serves several apps, and a backup of the deleted app
+  needs it to open its secrets. The command, its help and the guide now say
+  when it is safe.
 
 ### Fixed
 

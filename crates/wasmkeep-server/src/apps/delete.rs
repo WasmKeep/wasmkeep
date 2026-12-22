@@ -227,8 +227,9 @@ pub async fn delete_app(
                 let late = late_listings(&store, &app, &shown, id, now).await;
                 return Ok(format!(
                     "Deleted {shown}: {removed} object(s) removed. The tombstone stays; \
-                     `wasmkeep deploy --recreate` uses the name again. Destroy the app's \
-                     secrets key yourself if it had one.\n{late}"
+                     `wasmkeep deploy --recreate` uses the name again. The secrets key, if \
+                     it had one, is a file of yours: destroy it only if no other app uses \
+                     it and you will restore no backup of this one.\n{late}"
                 ));
             }
             tokio::time::sleep(Duration::from_millis(quiet_at - now)).await;
