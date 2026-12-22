@@ -51,14 +51,14 @@ pub enum SecretStoreError {
 }
 
 fn bucket(e: object_store::Error) -> SecretStoreError {
-    SecretStoreError::Bucket(bucket_description(&e).into())
+    SecretStoreError::Bucket(bucket_description(&e))
 }
 
 /// Provider errors can contain response bodies, URLs and credential-provider
 /// diagnostics. Keep the typed category without retaining their payloads,
 /// including in Debug output and the follower's direct Bucket logging.
-fn bucket_description(e: &object_store::Error) -> &'static str {
-    match e {
+fn bucket_description(e: &object_store::Error) -> String {
+    let category = match e {
         object_store::Error::NotFound { .. } => "object not found",
         object_store::Error::InvalidPath { .. } => "invalid object path",
         object_store::Error::NotSupported { .. } => "operation not supported",
@@ -69,8 +69,54 @@ fn bucket_description(e: &object_store::Error) -> &'static str {
         object_store::Error::PermissionDenied { .. } => "permission denied",
         object_store::Error::Unauthenticated { .. } => "authentication failed",
         object_store::Error::UnknownConfigurationKey { .. } => "invalid provider configuration",
-        _ => "provider request failed",
+        _ => {
+            return match request_failure(e) {
+                Some(why) => format!("provider request failed: {why}"),
+                None => "provider request failed".into(),
+            };
+        }
+    };
+    category.into()
+}
+
+/// Why a request to the provider failed, for an operator to act on: fixed
+/// text and an HTTP status, never the provider's own words. Without it a
+/// wrong endpoint, a timeout and a 503 all read the same.
+fn request_failure(e: &object_store::Error) -> Option<String> {
+    use object_store::client::{HttpError, HttpErrorKind};
+
+    // `object_store` does not export the error that holds the status; its
+    // text starts with these words, and only the digits after are kept.
+    const STATUS: &str = "Server returned non-2xx status code: ";
+    const REDIRECT: &str = "Received redirect without LOCATION";
+    let mut next = std::error::Error::source(e);
+    while let Some(cause) = next {
+        if let Some(http) = cause.downcast_ref::<HttpError>() {
+            return Some(
+                match http.kind() {
+                    HttpErrorKind::Connect => "cannot connect to the endpoint",
+                    HttpErrorKind::Timeout => "timed out",
+                    HttpErrorKind::Interrupted => "the connection was interrupted",
+                    HttpErrorKind::Decode => "the response could not be decoded",
+                    _ => "the request could not be completed",
+                }
+                .into(),
+            );
+        }
+        let text = cause.to_string();
+        if text.starts_with(REDIRECT) {
+            return Some("redirected, which usually means a wrong region".into());
+        }
+        if let Some(status) = text
+            .strip_prefix(STATUS)
+            .and_then(|rest| rest.get(..3))
+            .filter(|code| code.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Some(format!("HTTP {status}"));
+        }
+        next = cause.source();
     }
+    None
 }
 
 /// One sealed object, as listed.
@@ -745,6 +791,79 @@ mod tests {
             );
             assert_eq!(display, format!("bucket: {category}"));
         }
+    }
+
+    /// The real S3 client's errors, so a change to how it words or nests
+    /// them fails here instead of silently dropping the reason.
+    #[tokio::test]
+    async fn a_failed_request_says_why_without_the_providers_text() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const MARKER: &str = "synthetic-provider-private-marker";
+
+        async fn failure(endpoint: String) -> String {
+            let store = object_store::aws::AmazonS3Builder::new()
+                .with_endpoint(endpoint)
+                .with_allow_http(true)
+                .with_region("r")
+                .with_bucket_name(MARKER)
+                .with_access_key_id("k")
+                .with_secret_access_key("s")
+                .with_retry(object_store::RetryConfig {
+                    max_retries: 0,
+                    ..Default::default()
+                })
+                .with_client_options(
+                    object_store::ClientOptions::new()
+                        .with_allow_http(true)
+                        .with_timeout(Duration::from_millis(500)),
+                )
+                .build()
+                .unwrap();
+            let e = store.get(&StorePath::from(MARKER)).await.unwrap_err();
+            let error = bucket(e);
+            assert!(!format!("{error} {error:?}").contains(MARKER), "{error:?}");
+            error.to_string()
+        }
+
+        for (answer, expected) in [
+            (
+                Some(format!(
+                    "HTTP/1.1 503 Slow Down\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{MARKER}",
+                    MARKER.len()
+                )),
+                "bucket: provider request failed: HTTP 503",
+            ),
+            (
+                Some("HTTP/1.1 301 Moved\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into()),
+                "bucket: provider request failed: redirected, which usually means a wrong region",
+            ),
+            (None, "bucket: provider request failed: timed out"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut io, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = io.read(&mut request).await;
+                match answer {
+                    Some(answer) => {
+                        let _ = io.write_all(answer.as_bytes()).await;
+                        let _ = io.shutdown().await;
+                    }
+                    None => std::future::pending().await,
+                }
+            });
+            assert_eq!(failure(endpoint).await, expected);
+            server.abort();
+        }
+        // Nothing listens on a port just given back.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        assert_eq!(
+            failure(endpoint).await,
+            "bucket: provider request failed: cannot connect to the endpoint"
+        );
     }
 
     fn app(store: &Arc<dyn ObjectStore>) -> SecretStore {
