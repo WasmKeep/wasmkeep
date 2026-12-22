@@ -661,12 +661,39 @@ once a minute and, for each record:
   **Amendment (2026-12-22, 0.17.6): a judgement that finds the delete done
   writes nothing.** The fence is needed only to answer that the delete did
   not happen. An incarnation other than the record's is in the history the
-  hold restored, and every later state keeps it or replaces it: no late
-  upload brings the record's back. A fence above the delete's reset had a
+  hold restored, and every state built on that history keeps it or replaces
+  it. A fence above the delete's reset had a
   cost: the removal of ended actors (ADR 0054) took the actor for one
   written since and never removed it, and idle expiry, for a class with a
   limit, deleted it again, which left a new record to judge, again and
   again.
+
+  *What this assumes: no upload of a hold that restored the state before
+  the delete is still on its way when the judgement restores.* Hold H
+  deletes and lapses with its reset in flight. H' restores the old
+  incarnation before the reset lands, writes, and lapses with that segment
+  in flight too. The reset lands, the judgement finds the delete done,
+  fences nothing and removes the files; then the segment of H' lands above
+  the reset, by its higher generation. That the state goes back is the late
+  commit of ADR 0007. Rows that name removed files are new with this
+  amendment: the fence kept the segment out.
+
+  *How long an upload stays in flight.* A hold that lapsed sends no new
+  one. In a running process a segment's upload ends within 20 seconds plus
+  one per megabyte, and any single call to the bucket within the client's
+  retries (3 minutes) and one request timeout (30 seconds, or
+  `AWS_TIMEOUT`). A process frozen in between may send its request when it
+  wakes; AWS refuses one signed more than 15 minutes before.
+
+  *The ages of the judgements do not rule it out.* They count from the
+  delete, ten minutes, an hour or a day, and the wait counts from the lapse
+  of H', which can hold the actor for as long, only reading (a hold writes
+  nothing to the history until its first upload), and write and lapse just
+  before a judgement. So the window is open: a delete whose hold lapsed, a
+  hold that restored before its reset landed and never had an upload
+  acknowledged, and its lapse a few minutes at most before a judgement. The
+  simulation does not model it: there, a new hold keeps out every earlier
+  upload from its start.
 
   **Amendment (2026-12-22, 0.17.6): what runs on the judgement's hold
   ends its idle origin.** The hold keeps the record's `idle-since` for its

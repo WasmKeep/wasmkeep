@@ -72,8 +72,9 @@ impl ActorState {
         let judged = blob_sweep::judge(&listed.incarnation, current.as_deref());
         let sure = match judged {
             // The delete is in the history this hold restored, and every
-            // later state keeps or replaces its incarnation: nothing that
-            // lands now brings the record's back. Nothing is written: a
+            // state built on it keeps or replaces its incarnation. (Not
+            // one an earlier hold built on the state before the delete and
+            // that lands after this: ADR 0030.) Nothing is written: a
             // fence above the delete's reset would make the actor look
             // written since, never removed as ended (ADR 0054), and deleted
             // again by idle expiry, with a new record to judge, each time.

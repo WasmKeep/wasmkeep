@@ -28,10 +28,10 @@ The text under a version's heading is its GitHub release text
   recorded-head format (`wasmkeep app format --enable`). In the day after an
   actor is deleted, a node takes the address up to three times, for a moment, to
   check that the delete's files are gone. If the name had been used again and
-  was idle, and a request, a message, an alarm or any other event arrived during
-  that moment, the event ran, but the actor kept the idle age it had before it.
+  was idle, and a request or an alarm arrived during that
+  moment, it ran, but the actor kept the idle age it had before it.
   It was then expired, database and files, when that older age reached the
-  limit, or at the next pass if it already had. The event itself was answered as
+  limit, or at the next pass if it already had. The request itself was answered as
   usual. Only actors whose name was deleted in the last day or so were exposed,
   and only in a bucket without a prefix: with one, the check did not run.
   A delete erases the actor's history at once, so data lost this way is only in a
@@ -39,11 +39,13 @@ The text under a version's heading is its GitHub release text
 - **A deleted actor's last record is removed, whatever deleted it.** Since
   0.15.0, in an app with the recorded-head format, the same check wrote to the
   deleted actor's history, in a bucket without a prefix. The actor was then
-  never removed as ended, unless an operator had deleted it, and a class with
+  never removed as ended (one an operator had deleted, only if it was checked
+  once; the check runs two or three times), and a class with
   `expire-after-idle` deleted it again each time the limit passed: a few
-  requests and one more record to check, with no end. The check now writes nothing for a delete that happened. In a class
-  with an idle limit, the records left are removed after the next expiry; in
-  another they stay, a few small objects each.
+  requests and one more record to check, with no end. The check now writes
+  nothing for a delete that happened. In a class with an idle limit, the
+  records left are removed after the next expiry; in another they stay, a few
+  small objects each.
 - **In a bucket with a prefix, what a delete left of an actor's files is
   removed.** A delete removes the files at once; a sweep then finishes a
   removal that failed or was cut short, and takes uploads that landed late.

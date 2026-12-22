@@ -126,6 +126,9 @@ async fn records(store: &Arc<dyn ObjectStore>) -> usize {
 /// An event that comes while a judgement holds the actor runs on that hold:
 /// it is activity like any other. The release after it carries no older idle
 /// origin, and the actor outlives the limit counted from before it.
+///
+/// No socket here: it parks the judgement's hold (ADR 0024) and what comes
+/// next on it takes a new one, so no release carried the older origin.
 async fn an_event_behind_a_judgement(kind: &str) {
     let flaky = Arc::new(Flaky::new(
         Arc::new(InMemory::new()),
@@ -171,6 +174,7 @@ async fn an_event_behind_a_judgement(kind: &str) {
         flaky.held_wal_puts.load(Ordering::SeqCst) > 0
     })
     .await;
+    let judging = owner(&store, "used").await.unwrap().generation;
     let addr = a.addr;
     let event = match kind {
         "request" | "batched" => tokio::spawn(async move {
@@ -180,15 +184,6 @@ async fn an_event_behind_a_judgement(kind: &str) {
         "trap" => tokio::spawn(async move {
             let r = send(addr, "POST", "/actor/t/used/trap", "").await;
             assert_eq!(r.status, 500, "{}", r.body);
-        }),
-        "socket" => tokio::spawn(async move {
-            use futures_util::{SinkExt as _, StreamExt as _};
-            use tokio_tungstenite::tungstenite::Message;
-            let url = format!("ws://{addr}/actor/t/used");
-            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
-            ws.send(Message::text("hello")).await.unwrap();
-            assert!(ws.next().await.unwrap().unwrap().is_text());
-            ws.close(None).await.unwrap();
         }),
         "alarm" => tokio::spawn(async {}),
         other => panic!("{other}"),
@@ -207,6 +202,12 @@ async fn an_event_behind_a_judgement(kind: &str) {
     }
     let used = std::time::Instant::now();
     let record = released(&store, "used").await;
+    // An event that failed on the judgement's hold and ran again on another
+    // would prove nothing.
+    assert_eq!(
+        record.generation, judging,
+        "{kind}: not the judgement's hold"
+    );
     assert_eq!(
         record.recorded.expect("a recorded head").idle_since_ms,
         None,
@@ -227,11 +228,6 @@ async fn a_request_behind_a_judgement_begins_a_new_idle_period() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_that_traps_behind_a_judgement_begins_a_new_idle_period() {
     an_event_behind_a_judgement("trap").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_socket_behind_a_judgement_begins_a_new_idle_period() {
-    an_event_behind_a_judgement("socket").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
