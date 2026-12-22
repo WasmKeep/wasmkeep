@@ -5,6 +5,7 @@
 //! first request.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use hyper::body::Incoming;
@@ -30,6 +31,8 @@ pub(crate) struct AppSlot {
     /// `tenant/app`.
     pub(crate) name: String,
     state: RwLock<SlotState>,
+    /// Its starts that failed so far.
+    failed_starts: AtomicU64,
 }
 
 impl AppSlot {
@@ -39,6 +42,11 @@ impl AppSlot {
 
     pub(crate) fn get(&self) -> SlotState {
         self.state.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Counts a start that failed.
+    pub(crate) fn start_failed(&self) {
+        self.failed_starts.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -130,6 +138,7 @@ impl AppTable {
             slots.push(Arc::new(AppSlot {
                 name: name.clone(),
                 state: RwLock::new(SlotState::Starting),
+                failed_starts: AtomicU64::new(0),
             }));
         }
         let connections = Arc::new(crate::shares::Shares::new(max_connections as u64));
@@ -158,6 +167,18 @@ impl AppTable {
         {
             m.take();
         }
+    }
+
+    /// Every app of the process, running or not, for the metrics page.
+    pub(crate) fn runs(&self) -> Vec<crate::metrics::AppRun> {
+        self.slots
+            .iter()
+            .map(|s| crate::metrics::AppRun {
+                name: s.name.clone(),
+                up: matches!(s.get(), SlotState::Running(_)),
+                failed_starts: s.failed_starts.load(Ordering::Relaxed),
+            })
+            .collect()
     }
 
     /// Every app running now.

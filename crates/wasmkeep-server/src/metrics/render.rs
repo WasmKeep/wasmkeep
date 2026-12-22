@@ -3,8 +3,32 @@
 use super::*;
 
 /// [`render_for`], from `m`, for the nodes `identities` name (at least the
-/// implicit app's).
+/// implicit app's), whose apps run: a process of one app ends with it.
 pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) -> String {
+    let implicit = [Identity::default()];
+    let identities = if identities.is_empty() {
+        &implicit[..]
+    } else {
+        identities
+    };
+    let apps: Vec<AppRun> = identities
+        .iter()
+        .map(|i| AppRun {
+            name: format!("{}/{}", i.tenant, i.app),
+            up: true,
+            failed_starts: 0,
+        })
+        .collect();
+    render_page(m, gauges, identities, &apps)
+}
+
+/// [`render_with`], for the apps `runs`, running or not.
+pub(super) fn render_page(
+    m: &Metrics,
+    gauges: Gauges,
+    identities: &[Identity],
+    runs: &[AppRun],
+) -> String {
     let implicit = [Identity::default()];
     let identities = if identities.is_empty() {
         &implicit[..]
@@ -233,6 +257,38 @@ pub(super) fn render_with(m: &Metrics, gauges: Gauges, identities: &[Identity]) 
             info.push(("node", identity.node.as_str()));
         }
         let _ = writeln!(out, "wasmkeep_info{{{}}} 1", render_labels(&info));
+    }
+    let run_labels = |run: &AppRun| {
+        let (tenant, app) = run.name.split_once('/').unwrap_or(("", &run.name));
+        app_labels(tenant, app)
+    };
+    head(
+        &mut out,
+        "wasmkeep_app_up",
+        "gauge",
+        "1 for each app of the process that runs, 0 for one that does not (its start failed or is under way, or it was deleted); the log says why.",
+    );
+    for run in runs {
+        let _ = writeln!(
+            out,
+            "wasmkeep_app_up{{{}}} {}",
+            run_labels(run),
+            u8::from(run.up)
+        );
+    }
+    head(
+        &mut out,
+        "wasmkeep_app_start_failures_total",
+        "counter",
+        "Starts of an app of the process that failed; each is tried again within a minute.",
+    );
+    for run in runs {
+        let _ = writeln!(
+            out,
+            "wasmkeep_app_start_failures_total{{{}}} {}",
+            run_labels(run),
+            run.failed_starts
+        );
     }
     gauge(
         &mut out,
