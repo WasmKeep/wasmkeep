@@ -1040,6 +1040,24 @@ pub const FORMATS: &[Format] = &[
         Rule::Gate(&["actor-restore", "blobs"]),
         "a_later_header_is_never_read_as_a_known_one",
     ),
+    // From 0.18, gated on the words alone, never on the floor: a node
+    // before it refuses the request and replaces nothing. Version 1 is
+    // still read, and no longer written.
+    row(
+        "wasmkeep-restore 2",
+        m(0, 18),
+        Rule::Gate(&["actor-restore", "blobs", crate::incarnation::WORD]),
+        "a_later_header_is_never_read_as_a_known_one",
+    ),
+    // An actor's incarnation (ADR 0049, amendment of 2026-12-22): the
+    // hash two headers of a call carry. An older node sends neither, and
+    // is sent none it would have to verify.
+    row(
+        "wasmkeep-incarnation 1",
+        m(0, 18),
+        Rule::Extend,
+        "the_incarnation_is_these_bytes",
+    ),
     // Between nodes (section 7): a 0.9 node signs and sends as 0.8.1.
     row(
         "wasmkeep-call v4",

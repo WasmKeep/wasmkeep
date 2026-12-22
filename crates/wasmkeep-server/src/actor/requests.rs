@@ -223,6 +223,7 @@ impl ActorService {
                 .into()
         } else {
             req.headers_mut().remove(CALLER);
+            req.headers_mut().remove(crate::cluster::CALLER_INCARNATION);
             Arc::from(Vec::new())
         };
         // Only a node's signed call may hand an alarm off (ADR 0014); the
@@ -234,9 +235,10 @@ impl ActorService {
         req.headers_mut().remove(crate::cluster::TAKE);
         // The secret never reaches a guest, nor a hand-off's mark (ADR
         // 0027), which only relayed upgrades carry.
-        // The caller stays: the guest reads it (checked above).
+        // The caller and its incarnation stay: the guest reads them
+        // (checked above).
         for name in crate::cluster::HOP_PROOFS {
-            if name != CALLER {
+            if name != CALLER && name != crate::cluster::CALLER_INCARNATION {
                 req.headers_mut().remove(name);
             }
         }

@@ -6,6 +6,7 @@
 //! - `bg=MS`: leaves a task that adds 1000 after MS, past the response
 //! - `fetch=HOST:PORT`: an outbound GET through `wasi:http/client@0.3.0`;
 //!   answers `STATUS` or `error: CODE`
+//! - `header=NAME`: answers that request header, or `none`
 //! - `big`: a body of 17 MiB, over the host's 16 MiB cap
 //! - `alarm`: sets an alarm now; `on-alarm`, a synchronous export, then
 //!   waits on a 0.3 clock and adds 100
@@ -32,8 +33,11 @@ impl Guest for Actor {
             &[],
         )
         .map_err(|e| e.message)?;
-        storage::exec("INSERT OR IGNORE INTO counter (id, value) VALUES (1, 0)", &[])
-            .map_err(|e| e.message)?;
+        storage::exec(
+            "INSERT OR IGNORE INTO counter (id, value) VALUES (1, 0)",
+            &[],
+        )
+        .map_err(|e| e.message)?;
         Ok(())
     }
 
@@ -54,11 +58,13 @@ impl Guest for Actor {
 }
 
 fn param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
-    query.split('&').find_map(|pair| match pair.split_once('=') {
-        Some((k, v)) if k == name => Some(v),
-        None if pair == name => Some(""),
-        _ => None,
-    })
+    query
+        .split('&')
+        .find_map(|pair| match pair.split_once('=') {
+            Some((k, v)) if k == name => Some(v),
+            None if pair == name => Some(""),
+            _ => None,
+        })
 }
 
 impl Handler for Actor {
@@ -85,6 +91,10 @@ impl Handler for Actor {
         }
         if let Some(authority) = param(query, "fetch") {
             return Ok(respond(200, fetch(authority).await.into_bytes()));
+        }
+        if let Some(name) = param(query, "header") {
+            let value = request.get_headers().get(name).into_iter().next();
+            return Ok(respond(200, value.unwrap_or_else(|| b"none".to_vec())));
         }
         if param(query, "big").is_some() {
             return Ok(big());

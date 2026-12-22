@@ -352,6 +352,9 @@ actor of the same tenant and waits for the answer.
   client may do. In a cluster that includes calls from a node still
   talking plain HTTP to one that refuses it (a rollout done in the wrong
   order, see [cluster](cluster.md)): treat them like any client's.
+- Two more headers name the incarnation of the caller and of the callee,
+  which changes when an actor is restored or deleted
+  ([reference](reference/api.md#call)).
 - A call that would come back to an actor already waiting in the chain (A
   calls B calls A) is refused with `reentrant` instead of deadlocking.
 - **Several at once**: `calls.call-many([(address, request), ...])` (Rust

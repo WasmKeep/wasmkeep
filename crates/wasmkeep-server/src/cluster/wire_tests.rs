@@ -229,6 +229,7 @@ async fn sender(base: &str) -> Arc<Cluster> {
             instance: None,
             can_place: false,
             can_load_moves: false,
+            can_incarnations: false,
             pool_claims: std::collections::BTreeMap::new(),
             traces: false,
             seen: None,
@@ -333,6 +334,53 @@ async fn a_call_sends_these_bytes() {
         )
     );
     assert_eq!(redact(&raw, &base, Some(&nonce)), GOLDEN_CALL, "{raw}");
+}
+
+/// The caller's incarnation goes only to a node that announces it takes
+/// one, signed as the last line; to any other the call is, byte for byte,
+/// the one of [`a_call_sends_these_bytes`].
+#[tokio::test]
+async fn the_callers_incarnation_is_signed_and_sent_to_a_node_that_takes_it() {
+    let target = ActorAddress::new("t", "room", "a b").unwrap();
+    let chain = [
+        ActorAddress::new("t", "room", "one").unwrap(),
+        ActorAddress::new("t", "room", "caller").unwrap(),
+    ];
+    for takes in [false, true] {
+        let (base, captured) = recorder().await;
+        let me = sender(&base).await;
+        me.peers
+            .write()
+            .unwrap()
+            .get_mut("owner")
+            .unwrap()
+            .can_incarnations = takes;
+        let req = Request::post("/inner?x=1")
+            .header("x-guest", "kept")
+            .header(CALLER, "t/room/caller")
+            .header(CALLER_INCARNATION, "0123456789abcdef.7")
+            .body(http_body_util::Full::new(bytes::Bytes::from_static(
+                b"payload",
+            )))
+            .unwrap();
+        me.call("owner", &target, &chain, req).await.unwrap();
+        let raw = captured.take();
+        let (ts, nonce, hash, mac) = fields(header(&raw, INTERNAL));
+        if !takes {
+            assert_eq!(redact(&raw, &base, Some(&nonce)), GOLDEN_CALL, "{raw}");
+            continue;
+        }
+        assert_eq!(header(&raw, CALLER_INCARNATION), "0123456789abcdef.7");
+        let msg = format!(
+            "wasmkeep-call v4\n{ts}\n{nonce}\nowner\nPOST\n/actor/room/a%20b/inner?x=1\n{hash}\n\
+             x-wasmkeep-caller:t/room/caller\n\
+             x-wasmkeep-chain:t/room/one\n\
+             x-wasmkeep-chain:t/room/caller\n\
+             x-wasmkeep-app:t/default\n\
+             x-wasmkeep-caller-incarnation:0123456789abcdef.7\n"
+        );
+        assert_eq!(mac, hmac_hex(SECRET, &msg));
+    }
 }
 
 /// A hello from `me` to `owner`.

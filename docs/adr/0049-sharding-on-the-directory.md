@@ -11,7 +11,10 @@
   ([amendment of 2026-12-17](#amendment-of-2026-12-17-the-copy-yields-a-cheap-status-the-bound));
   a policy by which a map reshards itself by size, accepted and not
   built
-  ([amendment of 2026-12-18](#amendment-of-2026-12-18-a-map-that-reshards-itself-by-size)). Statements marked
+  ([amendment of 2026-12-18](#amendment-of-2026-12-18-a-map-that-reshards-itself-by-size));
+  the host's half of what lets a shard see that a peer was restored built
+  in 0.18
+  ([amendment of 2026-12-22](#amendment-of-2026-12-22-the-host-says-which-incarnation-calls)). Statements marked
   *(inferred)* were not read in the code; figures marked *(derived)*
   are computed from measured ones, not measured.
 - Milestone: `0.12.0`, "Sharding with controlled resharding on the
@@ -854,7 +857,10 @@ to M2.
 1. **A restore a shard could see.** A value a guest can read that a
    restore renews would let a shard refuse until checked, and would
    make section 9 a rule of the module instead of a step for the
-   operator. It is a host fact, so not in this record.
+   operator. It is a host fact, so not in this record. *The host's half
+   is built in 0.18, as two headers on calls between actors
+   ([amendment of 2026-12-22](#amendment-of-2026-12-22-the-host-says-which-incarnation-calls));
+   the shards do not use them yet.*
 2. **A deadline per call.** The budget before the seal is exceeded
    most by a call that does not answer, whose deadline the caller
    cannot shorten.
@@ -2013,3 +2019,149 @@ clean report too.
   target copy is dropped by the protocol, outside the repair). Both
   need the protocol's guard itself to set a target's copy aside rather
   than empty it, a later change.
+
+## Amendment of 2026-12-22: the host says which incarnation calls
+
+Issues [#835](https://github.com/WasmKeep/wasmkeep/issues/835) and
+[#836](https://github.com/WasmKeep/wasmkeep/issues/836); "Not settled",
+item 1. An `actor restore` of a shard in the middle of a change leaves its
+peer with a copy, and with calls still on their way, that belong to a past
+the restored shard does not have. The peer cannot tell: the caller's
+address is the same before and after. This amendment has the host say it.
+It changes the host only: no WIT change, no host call, no storage format,
+no upgrade floor. It adds one capability word and one version of the
+restore request. **Section 12 no longer holds as written on that point.**
+What a shard does with the two headers is a later amendment; until then
+the limits above stand, and an app that ignores the headers sees no change.
+
+### The incarnation
+
+An actor's **incarnation** names one stretch of its history that no
+operator restore and no delete cut. It is the text `<scope>.<n>`, such as
+`3f9a1c0e5b7d2a44.2`:
+
+- **`n`** is the number of `actor restore`s this life of the actor went
+  through, in decimal. Within one scope, a higher `n` is later.
+- **`scope`** is 16 lowercase hex digits: the first of the SHA-256 of
+  `wasmkeep-incarnation 1\n<app epoch>\n<life>`. The app's epoch is that of
+  its files (ADR 0030, section 2), which `deploy --recreate` and a
+  whole-app restore renew. Two different scopes have no order.
+
+`life` and the count are two host metadata values of the actor's database,
+`life` and `restores`, beside `init_version` and `operator_restore`. They
+are replicated with it, so they follow a failover.
+
+- **`life`**, 32 random hex digits, is **drawn by the first write of a new
+  life**. That is the record of the first successful `on-init` (the same
+  statement writes `init_version` and `life`: a crash leaves both or
+  neither), or the replacement an `actor restore` writes over a database
+  that names no life. Nothing else draws one: not a redeploy, which records
+  `init_version` again, nor a delete, an expiry or a removal, which leave a
+  database whose next first write draws.
+- **`restores`** is written by `actor restore`, in the reset segment that
+  carries its marker: the count of the database it replaces, plus one. The
+  life of the database it replaces is kept, if it names one.
+- **Neither is taken from the staged snapshot**: one of an earlier life or
+  an earlier count cannot move the value back.
+- **An actor that has no life id reads as life `0`**: one whose life began
+  before 0.18, or on a node before 0.18. `0` is never raised. The first
+  `actor restore` of such an actor draws a life id, as over a deleted one,
+  so `0` only ever comes with `n = 0`.
+
+So the value **changes** on every `actor restore`, on a new life after any
+delete, and on a whole-app restore. It **does not change** on a failover, a
+move, an eviction, a restart, an upgrade or a deploy. No value is given to
+two stretches of history, with one exception, below.
+
+Until the first `on-init` is recorded the actor has no incarnation. An
+actor opened and never written still writes nothing, so what "ended" means
+in ADR 0054 does not change. A node reads the value once when it opens the
+database, and again after a restore or a delete, never per call.
+
+### The two headers
+
+On a call whose caller is an actor (`actors.call`, `calls.call-many`):
+
+| Header | Value | Set by |
+|---|---|---|
+| `x-wasmkeep-caller-incarnation` | the calling actor's incarnation | the node that runs the caller, beside `x-wasmkeep-caller`; signed with it between nodes |
+| `x-wasmkeep-incarnation` | the called actor's own incarnation | the node that runs the callee, at delivery; never sent between nodes |
+
+A guest can set neither, and a client's are removed: both names are in the
+host's `x-wasmkeep-` range (ADR 0023). A request from outside and a call
+from the app's front carry neither.
+
+**A missing header means "not known", never life `0`.** It is missing when
+a node before 0.18 runs the caller or the callee, on a call made from inside
+the caller's first `on-init`, and on one made in the same event after
+`delete-self-durable`. A callee must take such a call as it did before.
+
+Between nodes, the caller's header is a line of the hop's signature, so a
+node before 0.18 would not verify a hop that carries it. It goes only to a
+node that announces the word `incarnations`, as `x-wasmkeep-placed` goes
+only to one that announces `place`; to any other the call is, byte for
+byte, what it was.
+
+### The gate, and version 2 of the request
+
+A node before 0.18 that carried out an `actor restore` would not count it.
+Two things keep it from doing so:
+
+- **`actor restore` waits until every node of the app announces
+  `incarnations`**, live or not, as it does for `actor-restore` and
+  `blobs`. The command refuses, naming the node; a request already written
+  stays pending.
+- **The request's header is `wasmkeep-restore 2`**, with the fields of
+  version 1. A node before 0.18 reads version 1 only: as the owner it
+  refuses the request, deletes it and replaces nothing. This covers a
+  heartbeat out of date. A node of 0.18 carries out both versions, and
+  counts both.
+
+A whole-app restore has no such gate: it renews the epoch.
+
+### Mixed versions
+
+While a cluster runs 0.17 and 0.18, calls to and from its older nodes carry
+no incarnation, and nothing can be concluded from them. A node before 0.18
+keeps `life` and `restores` in the databases it holds, and drops them with
+a delete, as any node does.
+
+The exception to "never twice": every life begun on a node before 0.18
+reads as life `0`, so two such lives of one actor, one deleted before the
+other began, share `<scope of 0>.0`. They are not told apart, as before
+this amendment. No value of life `0` with `n` above 0 exists, so no such
+life can be taken for an older one and refused. The next `actor restore`, or
+the next life on a node of 0.18, ends it.
+
+A first `on-init` whose commit is lost with its node before the bucket has
+it is run again elsewhere and draws another id. A peer that was called in
+between sees another scope, and nothing of that first life is left to
+confuse with it.
+
+### What a shard may conclude
+
+For the amendment that will use them, and for an app that reads them:
+
+- same scope, lower `n` than one already heard: a call sent before a
+  restore of the caller. It can be refused.
+- same scope, higher `n`: the caller was restored since.
+- **another scope: the two cannot be ordered**, and the safe reading is
+  that the caller is newer. For a target holding a copy, that means keeping
+  it: a kept copy takes no page and no reset, and a cleanup deletes none of
+  its rows. The first restore of an actor from before 0.18 is such a case:
+  its late calls are not recognized as old, which can cost a copy kept for
+  `check` and `repair`, never a row. Raising `0` instead would have kept
+  the order for that one restore, and repeated a value across two lives,
+  which can cost rows.
+
+### Tests
+
+`crates/wasmkeep-server/tests/cluster/incarnations.rs`: both headers here
+and across a hop; the value across an eviction, a restart, a redeploy and a
+failover; one more per restore whatever the staged snapshot holds; a
+failover before and after the reset of a restore; every kind of delete; a
+removal; restores over a delete with no event between; an actor from before
+0.18; another epoch; no value before `on-init` is recorded; the gate. The
+wire tests hold the bytes of a hop with the header and without it, and
+`scripts/mixed-version.sh` runs the gate and the refusal of version 2 with
+a real older node.

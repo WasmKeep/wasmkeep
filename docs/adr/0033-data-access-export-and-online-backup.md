@@ -989,6 +989,10 @@ exact `--if-head` comparison through socket draining and retries.
      (ADR 0028, section 3, step 5);
    - `operator_restore = <T> <id>`, and `replaced = restore <txid> <T>
      <id>` with the txid this upload will have;
+   - *(since 0.18)* `life` and `restores`, the actor's incarnation: the
+     current database's life, or a new one if it names none, and its count
+     plus one, never the staged database's
+     ([ADR 0049, amendment of 2026-12-22](0049-sharding-on-the-directory.md#amendment-of-2026-12-22-the-host-says-which-incarnation-calls));
    - the alarm: if the restored database has one at `a`, first **create
      a fresh index entry** for `a` (this hold's generation, a new nonce,
      R1) and set `alarm_indexed` to it; if not, clear `alarm_indexed`.
@@ -1024,7 +1028,9 @@ exact `--if-head` comparison through socket draining and retries.
 `operator_delete` (`delete-self`, `delete-self-durable`, the operator
 delete and idle expiry): a restore request left behind must not bring
 back an actor deleted after it was carried out. The CLI and owner require every recorded node of the app, including
-offline nodes, to announce `actor-restore` before executing a request.
+offline nodes, to announce `actor-restore` before executing a request
+(since 0.18, `incarnations` too, and the request's header is
+`wasmkeep-restore 2`: ADR 0049, amendment of 2026-12-22).
 Older nodes must be upgraded first; an unreadable membership listing refuses
 execution. This capability is separate from whole-app `restore` fences.
 

@@ -67,6 +67,8 @@ pub(super) fn state(
         moves: Arc::default(),
         secrets_blocked: Arc::default(),
         address,
+        epoch: "6e340b9cffb37a98".into(),
+        incarnation: None,
         class,
         runtime,
         storage,

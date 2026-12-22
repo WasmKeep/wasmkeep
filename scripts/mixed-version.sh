@@ -83,6 +83,14 @@
 #   is therefore the old minor version, node d of the new side serves; an
 #   `app delete` by the old CLI, which writes no marker, stops node d
 #   within a few seconds, as before the marker;
+# - incarnations and `actor restore` (ADR 0049, amendment of 2026-12-22,
+#   from a new side of 0.18): beside a node of the old release, a call
+#   between two new nodes carries the caller's incarnation and one to or
+#   from the old node does not; the new CLI refuses `actor restore`, naming
+#   the node; a request of the old CLI waits at a new owner; and a
+#   `wasmkeep-restore 2` request that reaches the old node as the owner is
+#   refused by it and replaces nothing. With every node new the restore is
+#   done, and counted in the actor's incarnation;
 # - CLI skew: the old CLI against the finalized cluster (`deploy`,
 #   `secrets set`, `cluster status`, `cluster drain`, `backup create`):
 #   each works and is read rightly, or is refused and changes nothing;
@@ -405,6 +413,10 @@ if [ $gated = 1 ] && minor_ge "$new_minor" 0.15 && ! minor_ge "$old_minor" 0.15;
 # rely on it from a floor of 0.17.
 gate_marker=0
 if [ $gated = 1 ] && minor_ge "$new_minor" 0.17 && ! minor_ge "$old_minor" 0.17; then gate_marker=1; fi
+# Incarnations on calls, and operator restores that count in them (ADR
+# 0049, amendment of 2026-12-22): a capability word, from 0.18.
+gate_incarnations=0
+if [ $gated = 1 ] && minor_ge "$new_minor" 0.18 && ! minor_ge "$old_minor" 0.18; then gate_incarnations=1; fi
 # Then the old side is 0.12, which has `peer-held`: the counter's class is
 # deployed so on the old cluster and stays so through the roll. An older
 # old side keeps its path: the class turns `peer-held` after the finalize.
@@ -1768,6 +1780,92 @@ header_seen() { # header_seen N ACTOR
   req_retry 20 GET "$1" "/actor/t/$2/header?name=traceparent" -H "traceparent: $TP"
 }
 
+# ---------------------------------------------------------------- incarnations
+# The header NAME that test-actor t/TO sees on a call from t/FROM, asked
+# through node N: in RB as `200:VALUE`, `200:none` without one.
+incarnation_seen() { # incarnation_seen N FROM TO NAME
+  req_retry 20 POST "$1" "/actor/t/$2/call?to=t/$3&path=%2Fheader%3Fname%3D$4"
+}
+# The restore requests of test-actor NAME: their keys, outcomes included.
+restore_keys() { # restore_keys NAME
+  local hex; hex=$(printf %s "$1" | od -An -tx1 | tr -d ' \n')
+  curl -sf "http://127.0.0.1:$moto_port/mixed-version?list-type=2&prefix=state/mv/test/restores/t/$hex/" \
+    | grep -o '<Key>[^<]*</Key>' | sed 's/<Key>//; s/<\/Key>$//' | sort
+}
+# The last transaction of test-actor NAME in the bucket.
+head_txid() { # head_txid NAME
+  local last
+  last=$(bucket_keys "state/mv/test/actors/t/$1/" | tr ' ' '\n' \
+    | sed -nE 's,.*/(wal|snapshot)/([0-9a-f]{16})-.*,\2,p' | sort | tail -n 1)
+  echo $((16#${last:-0}))
+}
+# Beside c on the old release, a and b new.
+incarnations_mixed() {
+  local caller=x-wasmkeep-caller-incarnation callee=x-wasmkeep-incarnation
+  local value='^200:[0-9a-f]{16}\.[0-9]+$' n key id staged ended deadline before
+  for n in a b c; do pin "$n" || return; done
+  incarnation_seen a at-a at-b $caller
+  if [ "$RS" = 200 ] && [[ $RB =~ $value ]]; then pass "a call new -> new carries the caller's incarnation: $RB"
+  else fail "a call from t/at-a (a) to t/at-b (b): $RS, the callee saw $caller '$RB'"; fi
+  incarnation_seen a at-a at-c $caller
+  if [ "$RS|$RB" = "200|200:none" ]; then pass "a call new -> $old_short carries no incarnation, and is answered"
+  else fail "a call from t/at-a (a) to t/at-c (c, $old_short): $RS, the callee saw $caller '$RB' (want 200:none)"; fi
+  incarnation_seen c at-c at-a $caller
+  if [ "$RS|$RB" = "200|200:none" ]; then pass "a call $old_short -> new carries no caller's incarnation"
+  else fail "a call from t/at-c (c, $old_short) to t/at-a (a): $RS, the callee saw $caller '$RB' (want 200:none)"; fi
+  incarnation_seen c at-c at-a $callee
+  if [ "$RS" = 200 ] && [[ $RB =~ $value ]]; then pass "its callee is told its own: $RB"
+  else fail "a call from t/at-c (c, $old_short) to t/at-a (a): $RS, the callee saw $callee '$RB'"; fi
+
+  # The new CLI: refused before anything is written.
+  pin_actor rst a || return
+  req_retry 20 POST a /actor/t/rst/durable
+  run_cli restore-mixed new actor restore --app "$APP" --bucket "$BUCKET" t/rst --txid "$(head_txid rst)"
+  if [ "$RC" != 0 ] && [[ $OUT == *"node c lacks"* ]] && [[ $OUT == *incarnations* ]] && [ -z "$(restore_keys rst)" ]; then
+    pass "actor restore by the new CLI beside c ($old_label) is refused, naming it: $OUT"
+  else fail "actor restore by the new CLI beside c ($old_label): exit $RC, keys '$(restore_keys rst)': $OUT"; fi
+  # The old CLI knows no such word: its request waits at a, a new owner.
+  run_cli restore-old-cli old actor restore --app "$APP" --bucket "$BUCKET" t/rst --txid "$(head_txid rst)" --no-wait
+  sleep 8
+  staged=$(restore_keys rst)
+  key=$(printf '%s\n' "$staged" | grep -E '/[0-9a-f]{16}$')
+  if [ "$RC" = 0 ] && [ -n "$key" ] && [ "$(printf '%s\n' "$staged" | wc -l)" = 2 ]; then
+    pass "a request of the $old_short CLI is not carried out by a (new) while c is on $old_short"
+  else fail "a request of the $old_short CLI at a (new): exit $RC, keys '$staged' (want the request and its data, no outcome): $OUT"; return; fi
+  # Taken back, and staged again as version 2 for an actor c holds: what a
+  # heartbeat out of date could let through.
+  s3 "$key" -o "$run/restore-v1" || true
+  s3 "$key.ltx" -o "$run/restore.ltx" || true
+  del_obj "$key"; del_obj "$key.ltx"
+  sed '1s/.*/wasmkeep-restore 2/' "$run/restore-v1" > "$run/restore-v2"
+  pin_actor rst c || return
+  req_retry 20 POST c /actor/t/rst/durable; before=$RB
+  id=00000000000000a2; key=${key%/*}/$id
+  s3 "$key.ltx" -X PUT --data-binary "@$run/restore.ltx" >/dev/null || fail "staging the restore's data failed"
+  s3 "$key" -X PUT --data-binary "@$run/restore-v2" >/dev/null || fail "staging the version 2 request failed"
+  s3 control/changed -X PUT --data-binary "$id" >/dev/null || fail "announcing the version 2 request failed"
+  ended=""; deadline=$((SECONDS + 60))
+  while [ $SECONDS -lt $deadline ]; do
+    ended=$(restore_keys rst | grep "/$id\.[a-z]*$" | grep -v '\.ltx$' || true)
+    [ -z "$ended" ] || break
+    sleep 1
+  done
+  req_retry 20 GET c /actor/t/rst/durable
+  if [ "$ended" = "$key.refused" ] && [[ $(s3obj "$key.refused") == *"invalid restore request"* ]] && [ "$RB" = "$before" ]; then
+    pass "a version 2 request at c ($old_short, the owner) is refused by it and replaces nothing (t/rst still $RB)"
+  else fail "a version 2 request at c ($old_short, on '$(holder t/rst)'): outcome '$ended' '$(s3obj "$ended")', t/rst '$before' then '$RB'"; fi
+}
+# Every node new: the restore is done, and counted.
+incarnations_new() {
+  local callee=x-wasmkeep-incarnation before after
+  incarnation_seen a at-a rst $callee; before=${RB#200:}
+  run_cli restore-new new actor restore --app "$APP" --bucket "$BUCKET" t/rst --txid "$(head_txid rst)"
+  incarnation_seen a at-a rst $callee; after=${RB#200:}
+  if [ "$RC" = 0 ] && [[ $before == *.0 ]] && [[ $after == *.1 ]] && [ "$before" != "$after" ]; then
+    pass "actor restore on a cluster of $(versions) is done, and counted: $before, then $after"
+  else fail "actor restore on a cluster of $(versions): exit $RC, incarnation '$before' then '$after' (want .0 then .1): $OUT"; fi
+}
+
 # ---------------------------------------------------------------- CLI skew
 # One CLI drains a node and puts it back, the new CLI reading the state.
 drain_by() { # drain_by CLI ID
@@ -2362,6 +2460,11 @@ if [ $gated = 1 ]; then
   # all have named the other node. The reading before the finalize, three
   # swaps later, must have one.
   if [ $gate_rewrite = 1 ]; then no_second_write "beside a live $old_short node" 0; fi
+  if [ $gate_incarnations = 1 ]; then
+    begin "incarnations-beside-$old_short"
+    incarnations_mixed
+    begin "gate-finalize-beside-$old_short"
+  fi
   # What the refusal sends the operator to: refused too, naming the node.
   run_cli finalize-mixed new cluster upgrade finalize --bucket "$BUCKET" --app "$APP" --yes
   if [ "$RC" != 0 ] && [[ $OUT == *"c ($old_label"* ]]; then
@@ -2537,6 +2640,7 @@ if [ $gated = 1 ]; then
     else fail "with every node new a URL with several hosts: exit $RC, want the floor $old_minor and finalize: $OUT"; fi
   fi
   if [ $gate_rewrite = 1 ]; then no_second_write "before the finalize"; fi
+  if [ $gate_incarnations = 1 ]; then incarnations_new; fi
   if [ $gate_move_ids = 1 ]; then
     move_twice ids-before
     if [ "$MV1|$MV2|$MVKEYS" = "0|0|mv-nobody " ]; then

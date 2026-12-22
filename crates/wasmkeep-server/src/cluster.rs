@@ -104,6 +104,13 @@ pub(crate) const LATE_LANDING: Duration = Duration::from_secs(30);
 pub(crate) const UPGRADE_MARK: &str = "x-wasmkeep-upgrade";
 /// The calling actor (`actors.call`).
 pub(crate) const CALLER: &str = "x-wasmkeep-caller";
+/// The calling actor's incarnation (ADR 0049, amendment of 2026-12-22),
+/// beside [`CALLER`]: signed with it on a hop, and sent only to a node
+/// that announces `incarnations` (another would not verify the hop).
+pub(crate) const CALLER_INCARNATION: &str = "x-wasmkeep-caller-incarnation";
+/// The called actor's own incarnation, added by the node that runs it,
+/// at delivery. Never sent between nodes.
+pub(crate) const INCARNATION: &str = "x-wasmkeep-incarnation";
 /// Actors waiting on a cross-node call, outermost first, one per value.
 pub(crate) const CHAIN: &str = "x-wasmkeep-chain";
 /// On every node-to-node hop (ADR 0022): the app (`tenant/app`) of the
@@ -122,7 +129,16 @@ pub(crate) const MULTI_APP_MISSING: &str =
 /// the request (a call, or a WebSocket's open): the signature, the
 /// sender's proof (ADR 0038), the caller and chain it vouches for, and a
 /// hand-off's upgrade mark.
-pub(crate) const HOP_PROOFS: [&str; 6] = [INTERNAL, SENDER, CALLER, CHAIN, UPGRADE_MARK, PLACED];
+pub(crate) const HOP_PROOFS: [&str; 8] = [
+    INTERNAL,
+    SENDER,
+    CALLER,
+    CALLER_INCARNATION,
+    INCARNATION,
+    CHAIN,
+    UPGRADE_MARK,
+    PLACED,
+];
 /// The app name of nodes given classes on the command line (`serve
 /// --actor`, `dev`): with their tenant, `default`, the implicit app
 /// `default/default` (ADR 0022).
@@ -840,6 +856,9 @@ pub(crate) struct Peer {
     /// It has moves by load on (heartbeat line 11, `load-moves`, ADR 0057,
     /// section 10).
     pub(crate) can_load_moves: bool,
+    /// It takes the caller's incarnation on a hop (heartbeat line 11,
+    /// `incarnations`, ADR 0049, amendment of 2026-12-22).
+    pub(crate) can_incarnations: bool,
     /// Its pool claims (ADR 0055, section 2), by binding.
     pub(crate) pool_claims: std::collections::BTreeMap<String, u32>,
     /// It has tracing on and sets `traceparent` itself on the hops it
@@ -945,6 +964,7 @@ impl Peer {
             instance: node.instance.clone(),
             can_place: node.can_place,
             can_load_moves: node.can_load_moves,
+            can_incarnations: node.can_incarnations,
             pool_claims: node.pool_claims.clone(),
             traces: node.can_trace,
             seen: node.load.map(|load| Seen {
@@ -2209,6 +2229,10 @@ impl Cluster {
         headers.insert(FORWARDED, hyper::header::HeaderValue::from_static("1"));
         // Signed below with the rest (ADR 0022).
         headers.insert(APP, self.app_header()?);
+        // A node that predates it would not verify the hop.
+        if !self.takes_incarnations(owner) {
+            headers.remove(CALLER_INCARNATION);
+        }
         headers.remove(CHAIN);
         for a in chain {
             if let Ok(v) = hyper::header::HeaderValue::from_str(&encode_address(a)) {
@@ -2470,6 +2494,7 @@ impl Cluster {
             instance: None,
             can_place: false,
             can_load_moves: false,
+            can_incarnations: false,
             pool_claims: std::collections::BTreeMap::new(),
             traces: false,
             seen: None,
@@ -2750,7 +2775,7 @@ impl Cluster {
         .await;
         if !matches!(nodes, Ok(Ok(nodes)) if nodes.iter().all(|node|
             node.app != format!("{}/{}", self.root.tenant(), self.root.app())
-                || (node.can_actor_restore && node.can_blobs)))
+                || (node.can_actor_restore && node.can_blobs && node.can_incarnations)))
         {
             return false;
         }
@@ -2927,6 +2952,16 @@ impl Cluster {
             return None;
         };
         self.address_in(peer)
+    }
+
+    /// Whether `node`, as this node last saw it, takes the caller's
+    /// incarnation on a hop.
+    fn takes_incarnations(&self, node: &str) -> bool {
+        self.peers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(node)
+            .is_some_and(|p| p.can_incarnations)
     }
 
     /// [`Self::address_of`] for a peer of the view at hand.

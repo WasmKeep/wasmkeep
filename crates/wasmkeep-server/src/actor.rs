@@ -58,6 +58,7 @@ pub(crate) use expiry::DeletedRecords;
 mod held;
 mod host;
 pub(crate) mod idle_sweep;
+mod incarnation;
 mod load;
 mod memory;
 mod moving;
@@ -1765,7 +1766,9 @@ pub(crate) const FRONT_NAME: &str = "main";
 /// The front is never in a call chain: it cannot be called back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Caller {
-    Actor(ActorAddress),
+    /// An actor, and its incarnation if it has one yet (ADR 0049,
+    /// amendment of 2026-12-22).
+    Actor(ActorAddress, Option<Arc<str>>),
     Front,
 }
 
@@ -1774,8 +1777,17 @@ impl Caller {
     /// percent-encoded), or `<tenant>/_front/main`.
     pub(crate) fn value(&self, tenant: &str) -> String {
         match self {
-            Self::Actor(a) => encode_address(a),
+            Self::Actor(a, _) => encode_address(a),
             Self::Front => format!("{tenant}/{FRONT_CLASS}/{FRONT_NAME}"),
+        }
+    }
+
+    /// The `x-wasmkeep-caller-incarnation` value: none for the front, nor
+    /// for an actor whose first `on-init` is not recorded yet.
+    pub(crate) fn incarnation(&self) -> Option<&str> {
+        match self {
+            Self::Actor(_, incarnation) => incarnation.as_deref(),
+            Self::Front => None,
         }
     }
 }
@@ -1785,6 +1797,9 @@ impl Caller {
 struct CallContext {
     service: Option<std::sync::Weak<ServiceInner>>,
     me: ActorAddress,
+    /// Its incarnation when the event started; none once it deleted itself
+    /// durably.
+    incarnation: Option<Arc<str>>,
     /// Actors waiting on this event; calling any of them would deadlock.
     chain: Chain,
     /// When this event's calls give up (ADR 0025): its wall less the

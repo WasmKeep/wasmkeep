@@ -620,7 +620,11 @@ pub(crate) async fn actor_meta(
     storage.open(class, name).unwrap().meta(key).unwrap()
 }
 
-async fn actor_restore_meta(store: &Arc<dyn ObjectStore>, name: &str, key: &str) -> Option<String> {
+pub(super) async fn actor_restore_meta(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    key: &str,
+) -> Option<String> {
     let (bytes, _) = actor_restore_stage(store, name).await;
     let tmp = tempfile::tempdir().unwrap();
     let storage = wasmkeep_storage::Storage::new(
