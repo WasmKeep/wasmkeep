@@ -398,7 +398,7 @@ Caller limits remain separate and are not extended:
 | Existing limit | Interaction with this gate |
 | --- | --- |
 | `FORWARD_TIMEOUT`, 30 s | Bounds a forwarded request, including the target's acquisition and restore; 15 s discovery plus replay can exceed it. Propagate the remaining deadline to the target and cancel abandoned work. |
-| `HAND_OVER_WAIT`, 30 s | Bounds the queued drain/hand-over job's queueing and start only, as `MOVE_WAIT` does (a job that starts later does nothing); its timeout does not create a fresh acquisition budget. |
+| `HAND_OVER_WAIT`, 120 s (30 s before 0.18) | Bounds the queued drain/hand-over job's queueing and start only, as `MOVE_WAIT` does (a job that starts later does nothing); its timeout does not create a fresh acquisition budget. |
 | `EXPIRE_WAIT`, 60 s | Bounds the queued idle-expiry job, including its conditional acquisition and restore. |
 | `limits.wall`, configured | Bounds guest execution and the existing wait for an old database connection to close; it is not currently a whole-restore deadline. Carry any caller's remaining deadline through both waits and execution. |
 | `MOVE_WAIT`, 30 s | The source's wait for the queued move job's queueing and start only: the job claims its attempt as it starts, and from then on the source waits for its result, however long its flush and its release take. Not a fresh restore allowance at the target. |

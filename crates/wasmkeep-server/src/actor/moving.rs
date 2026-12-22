@@ -158,9 +158,19 @@ impl Claim {
         }
     }
 
+    /// Tests: `open`, `claimed` or `abandoned`.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn word(&self) -> &'static str {
+        match self.state.load(Ordering::Acquire) {
+            CLAIM_CLAIMED => "claimed",
+            CLAIM_ABANDONED => "abandoned",
+            _ => "open",
+        }
+    }
+
     /// Tests: a claimed job waits here while its hold holds `true`.
     #[cfg(feature = "test-hooks")]
-    async fn gate(&self) {
+    pub(super) async fn gate(&self) {
         if let Some(held) = &self.held {
             let mut held = held.clone();
             let _ = held.wait_for(|h| !*h).await;
@@ -231,8 +241,8 @@ enum MoveOut {
     /// The actor held no lease here.
     NotHeld,
     /// The attempt was abandoned before the job ran, or, after the flush,
-    /// the node drains or the target can no longer take actors: the lease
-    /// kept.
+    /// the move is no longer wanted ([`wanted`]) or the target can no
+    /// longer take actors: the lease kept.
     Kept,
 }
 
@@ -434,13 +444,14 @@ impl ActorState {
         };
         // The release cannot be undone, and the attempt last looked before
         // queuing this job, up to the queue's wait and the flush ago: a
-        // node that drains since (its hand-over moves the actor), or a
-        // target that can no longer take actors, keeps it here, held,
-        // rather than leave it unowned until its next event (issue #848).
+        // node that drains since (its hand-over moves the actor), an
+        // operator's request withdrawn since (#856), or a target that can
+        // no longer take actors, keeps it here, held, rather than leave it
+        // unowned until its next event (issue #848).
         if self
             .cluster
             .as_ref()
-            .is_none_or(|c| c.draining() || !c.can_take(&target))
+            .is_none_or(|c| !wanted(c, &key) || !c.can_take(&target))
         {
             return MoveOut::Kept;
         }
@@ -1146,6 +1157,14 @@ async fn wait_for_closes_through_blinks(
     }
 }
 
+/// Whether the move of `key` is still wanted: this node does not drain (its
+/// hand-over moves the actor then), and an operator's move still has a
+/// request to its target. A `rebalance/` key has none to withdraw.
+fn wanted(cluster: &Cluster, key: &str) -> bool {
+    !cluster.draining()
+        && (key.starts_with("rebalance/") || cluster.moves().iter().any(|m| m.slot() == key))
+}
+
 /// The owner's side of a move. Whether the request is finished (done, or
 /// another node won); `false` keeps it for a later pass. `key` is the
 /// operator's request's slot ([`MoveIntent::slot`]: any request to this
@@ -1180,9 +1199,7 @@ pub(super) async fn move_resident(
             return (MoveEnd::Busy, 0);
         }
     };
-    let rebalance = key.starts_with("rebalance/");
-    let still_moving =
-        || !cluster.draining() && (rebalance || cluster.moves().iter().any(|m| m.slot() == key));
+    let still_moving = || wanted(cluster, &key);
     // While it waits for its target: still wanted, and still possible (the
     // actor held here under a valid node lease, the node not stopping, the
     // app not deleted).
@@ -1358,3 +1375,6 @@ mod active_tests;
 
 #[cfg(test)]
 mod stay_tests;
+
+#[cfg(test)]
+mod withdrawn_tests;

@@ -21,6 +21,17 @@ allows it.
   included; `--allow-outbound ADDRESS` allows one, and the node logs the value
   to give. Calls between actors are not affected ([#904](https://github.com/WasmKeep/wasmkeep/pull/904)).
 
+### Fixed
+
+- **A drain ends under a backlog of about 30 s.** With events arriving
+  steadily, a node could try to hand a busy actor over again and again and
+  never report `drained`; it now waits up to two minutes for the actor's
+  turn. A backlog that never falls below 30 s can still hold a drain
+  ([#915](https://github.com/WasmKeep/wasmkeep/pull/915)).
+- **`wasmkeep actor move`: a request replaced by one to another node, or
+  expired,** while its move waited no longer sends the actor to the first
+  node ([#915](https://github.com/WasmKeep/wasmkeep/pull/915)).
+
 ## 0.17.6 (2026-12-22)
 
 **Fixes for actors that are deleted, expire or use files.** Upgrade soon if

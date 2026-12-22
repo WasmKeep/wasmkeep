@@ -6,6 +6,8 @@ use wasmkeep_cluster::state_root::StateRoot;
 use wasmkeep_storage::{Storage, StorageConfig};
 
 const IDLE: Duration = Duration::from_millis(300);
+/// The key of the moves here: a rebalance's, wanted without a request.
+const KEY: &str = "rebalance/k";
 
 pub(super) struct Fixture {
     pub(super) mailboxes: Mailboxes<ActorState>,
@@ -76,12 +78,12 @@ impl Fixture {
         claim: Arc<Claim>,
     ) -> MoveOut {
         let active: Active = Arc::default();
-        active.lock().unwrap().insert("k".into(), 7);
+        active.lock().unwrap().insert(KEY.into(), 7);
         let job_keep = Arc::clone(keep);
         self.mailboxes
             .submit_if_resident(&self.address, move |s: &mut ActorState| {
                 Box::pin(async move {
-                    s.move_out("b".into(), "k".into(), token, active, &claim, job_keep)
+                    s.move_out("b".into(), KEY.into(), token, active, &claim, job_keep)
                         .await
                 })
             })
@@ -92,13 +94,13 @@ impl Fixture {
     /// The move job, as `move_resident` queues it.
     async fn move_job(&self, token: u64, keep: &Keep) -> MoveOut {
         let active: Active = Arc::default();
-        active.lock().unwrap().insert("k".into(), 7);
+        active.lock().unwrap().insert(KEY.into(), 7);
         let job_keep = Arc::clone(keep);
         self.mailboxes
             .submit_if_resident(&self.address, move |s: &mut ActorState| {
                 Box::pin(s.move_job(
                     "b".into(),
-                    "k".into(),
+                    KEY.into(),
                     token,
                     active,
                     Arc::default(),

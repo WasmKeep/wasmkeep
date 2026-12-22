@@ -123,10 +123,12 @@ pub(super) struct State {
     /// upgrade started (test hooks).
     #[cfg(feature = "test-hooks")]
     takes_held: tokio::sync::watch::Sender<bool>,
-    /// Move jobs wait, once they claimed their attempt, while this holds
-    /// `true` (test hooks).
+    /// Move and hand-over jobs wait, once they claimed their attempt, while
+    /// this holds `true` (test hooks).
     #[cfg(feature = "test-hooks")]
     move_jobs_held: tokio::sync::watch::Sender<bool>,
+    #[cfg(feature = "test-hooks")]
+    pub(super) hand_overs: super::drain::Hooks,
     #[cfg(feature = "test-hooks")]
     takes_waiting: AtomicU64,
     /// Take calls received here answered `503`, which their sender sends
@@ -175,6 +177,8 @@ impl Default for State {
             takes_held: tokio::sync::watch::channel(false).0,
             #[cfg(feature = "test-hooks")]
             move_jobs_held: tokio::sync::watch::channel(false).0,
+            #[cfg(feature = "test-hooks")]
+            hand_overs: super::drain::Hooks::default(),
             #[cfg(feature = "test-hooks")]
             takes_waiting: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
@@ -453,8 +457,8 @@ impl State {
         self.cold_joins.load(Ordering::Relaxed)
     }
 
-    /// Move jobs, once they claimed their attempt, wait from now on while
-    /// `held`, as a slow flush or release would.
+    /// Move and hand-over jobs, once they claimed their attempt, wait from
+    /// now on while `held`, as a slow flush or release would.
     #[cfg(feature = "test-hooks")]
     pub(super) fn hold_move_jobs(&self, held: bool) {
         self.move_jobs_held.send_replace(held);
@@ -464,6 +468,14 @@ impl State {
     #[cfg(feature = "test-hooks")]
     pub(super) fn move_jobs_held(&self) -> tokio::sync::watch::Receiver<bool> {
         self.move_jobs_held.subscribe()
+    }
+
+    /// The claim of a drain's hand-over attempt, held as a move job's is.
+    #[cfg(feature = "test-hooks")]
+    pub(super) fn hand_over_claim(&self) -> Arc<super::moving::Claim> {
+        let claim = Arc::new(super::moving::Claim::held_by(self.move_jobs_held()));
+        self.hand_overs.note(&claim);
+        claim
     }
 
     /// Whether moves by load leave out `peer` as a target (ADR 0057,
