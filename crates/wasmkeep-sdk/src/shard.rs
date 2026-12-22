@@ -955,8 +955,9 @@ impl Admin {
     /// held shard steps), and nothing is deleted outside it: of two copies
     /// it sets aside the one the directory does not name, and keeps an
     /// `incoming` range it cannot open. Returns the last report: what is
-    /// left in it is the operator's. Refused without a complete report or
-    /// with a shard not held; [`Error::NotBuilt`] when a move outlasts this
+    /// left in it is the operator's. Refused without a complete report, or
+    /// with a shard not held unless the report is clean (then it is
+    /// returned and nothing changes); [`Error::NotBuilt`] when a move outlasts this
     /// call's time (run it again).
     #[cfg(feature = "actor")]
     pub fn repair(&self, highest: u64) -> Result<Report, Error> {
@@ -1080,6 +1081,14 @@ pub(crate) fn aside_decision(
     };
     let how = match how {
         auto::AsideHow::Reopen => {
+            // The rules below look for other copies of the range: a shard
+            // that did not answer could hold one.
+            if let Some(l) = repair::incomplete(report) {
+                return Err(Error::Refused(format!(
+                    "check is not complete ({l}): reopening needs every shard, \
+                     the keeper and the map"
+                )));
+            }
             if !over.iter().all(|e| e.target == me) {
                 return Err(Error::Refused(
                     "the map does not name that shard for all of the range".into(),
