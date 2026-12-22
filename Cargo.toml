@@ -79,6 +79,8 @@ wit-parser = { version = "=0.262.0", default-features = false, features = ["std"
 sha2 = "=0.10.9"
 # AEAD, HKDF and RNG for secrets sealed in the bucket (ADR 0016); already in the tree via rustls and rcgen.
 ring = "=0.17.14"
+# Wipes data keys from memory when dropped (ADR 0051); already in the tree via rustls.
+zeroize = { version = "=1.9.2", default-features = false }
 criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "=3.27.0"
 wat = "=1.263.0"

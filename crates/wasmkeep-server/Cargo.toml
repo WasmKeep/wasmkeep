@@ -42,6 +42,7 @@ wasmkeep-cluster.workspace = true
 object_store = { workspace = true, features = ["cloud-base"] }
 sha2.workspace = true
 ring.workspace = true
+zeroize.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 wasmtime.workspace = true

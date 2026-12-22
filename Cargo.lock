@@ -4086,6 +4086,7 @@ dependencies = [
  "wasmtime-wasi-http",
  "wat",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]
