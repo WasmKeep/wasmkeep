@@ -29,7 +29,7 @@ fn sealed() -> Vec<u8> {
 }
 
 fn open_with(key: &DataKey, name: &ObjectName, object: &[u8]) -> Result<Opened, SealedError> {
-    open([key], name, object.to_vec(), LIMIT)
+    open([key], name, object.to_vec(), LIMIT, Accept::SealedOnly)
 }
 
 fn has(haystack: &[u8], needle: &[u8]) -> bool {
@@ -56,7 +56,70 @@ fn a_sealed_object_opens_as_itself() {
     );
     // Found among an app's other keys.
     let others = [DataKey::new(4, ID, &[1; 32]), key()];
-    assert!(open(&others, &name(), object, LIMIT).is_ok());
+    assert!(open(&others, &name(), object, LIMIT, Accept::SealedOnly).is_ok());
+}
+
+/// Every byte of what a sealing draws is random: over 1,000 draws each of the
+/// 32 positions takes many values. The salts would vary with fewer.
+#[test]
+fn every_byte_drawn_for_a_sealing_varies() {
+    let mut seen = vec![std::collections::BTreeSet::new(); SALT_LEN];
+    for _ in 0..1000 {
+        for (seen, byte) in seen.iter_mut().zip(draw().unwrap()) {
+            seen.insert(byte);
+        }
+    }
+    // 251 are expected of 256.
+    let fewest = seen.iter().map(std::collections::BTreeSet::len).min();
+    assert!(fewest > Some(200), "{fewest:?}");
+}
+
+/// A machine that draws the same bytes again, as one started twice from one
+/// snapshot of its memory does: another name, another content or another
+/// data key still has another salt, so another key. Only the same file under
+/// the same name repeats, and it is the same object.
+#[test]
+fn randomness_that_repeats_repeats_no_key() {
+    let random = [4; SALT_LEN];
+    let salt = |key: &DataKey, name: &ObjectName, file: Vec<u8>, random: &[u8; SALT_LEN]| {
+        let object = seal_with_random(key, name, file, random).unwrap();
+        assert!(open_with(key, name, &object).is_ok());
+        object[PEEK_LEN..HEADER_LEN].to_vec()
+    };
+    let mut other_file = file();
+    *other_file.last_mut().unwrap() ^= 1;
+    let mut longer = file();
+    longer.push(0);
+    let bob = ObjectName::history(&root(), "counter", "bob", OBJECT);
+    let mut salts = vec![
+        salt(&key(), &name(), file(), &random),
+        salt(&key(), &bob, file(), &random),
+        salt(&key(), &name(), other_file, &random),
+        salt(&key(), &name(), longer, &random),
+        salt(&DataKey::new(6, ID, &SECRET), &name(), file(), &random),
+        salt(
+            &DataKey::new(NUMBER, ID, &[1; 32]),
+            &name(),
+            file(),
+            &random,
+        ),
+    ];
+    // Each of the random bytes counts.
+    for at in 0..SALT_LEN {
+        let mut random = random;
+        random[at] ^= 1;
+        salts.push(salt(&key(), &name(), file(), &random));
+    }
+    // And none of them is the randomness itself.
+    salts.push(random.to_vec());
+    let all = salts.len();
+    salts.sort_unstable();
+    salts.dedup();
+    assert_eq!(salts.len(), all);
+    assert_eq!(
+        seal_with_random(&key(), &name(), file(), &random),
+        seal_with_random(&key(), &name(), file(), &random)
+    );
 }
 
 /// Two sealings of one object share no salt, so no key and no nonce.
@@ -220,14 +283,20 @@ fn without_the_key_the_answer_is_no_key_for_its_number() {
         id: ID,
     };
     let none: [DataKey; 0] = [];
-    assert_eq!(open(&none, &name(), sealed(), LIMIT), Err(missing.clone()));
+    assert_eq!(
+        open(&none, &name(), sealed(), LIMIT, Accept::SealedOnly),
+        Err(missing.clone())
+    );
     // Another number, even with the same bytes and id, is not it.
     let other = DataKey::new(NUMBER + 1, ID, &SECRET);
     assert_eq!(open_with(&other, &name(), &sealed()), Err(missing.clone()));
     // Nor does an altered body change the answer.
     let mut object = sealed();
     *object.last_mut().unwrap() ^= 1;
-    assert_eq!(open(&none, &name(), object, LIMIT), Err(missing.clone()));
+    assert_eq!(
+        open(&none, &name(), object, LIMIT, Accept::SealedOnly),
+        Err(missing.clone())
+    );
     assert!(missing.to_string().starts_with("no key for number 5 "));
 }
 
@@ -317,27 +386,43 @@ fn a_cut_or_longer_object_does_not_open() {
 #[test]
 fn an_object_over_the_limit_is_refused_before_it_is_opened() {
     let len = file().len() as u64;
-    assert!(open([&key()], &name(), sealed(), len).is_ok());
+    assert!(open([&key()], &name(), sealed(), len, Accept::SealedOnly).is_ok());
     assert_eq!(
-        open([&key()], &name(), sealed(), len - 1),
+        open([&key()], &name(), sealed(), len - 1, Accept::SealedOnly),
         Err(SealedError::TooLong {
             len: len + 80,
             limit: len + 79
         })
     );
-    assert!(open([&key()], &name(), file(), len).is_ok());
+    assert!(open([&key()], &name(), file(), len, Accept::PlainToo).is_ok());
     assert_eq!(
-        open([&key()], &name(), file(), len - 1),
+        open([&key()], &name(), file(), len - 1, Accept::PlainToo),
         Err(SealedError::TooLong {
             len,
             limit: len - 1
         })
     );
     // A caller without a limit still has the cipher's.
-    assert!(open([&key()], &name(), sealed(), u64::MAX).is_ok());
+    assert!(open([&key()], &name(), sealed(), u64::MAX, Accept::SealedOnly).is_ok());
     assert_eq!(MAX_LTX_LEN, ((1 << 39) - 256) / 8);
     assert_eq!(within(MAX_LTX_LEN, MAX_LTX_LEN), Ok(()));
     assert!(within(MAX_LTX_LEN + 1, MAX_LTX_LEN).is_err());
+}
+
+/// A caller that takes only sealed objects is never handed a plain file: it
+/// is refused as what it is, whether or not a key is held.
+#[test]
+fn a_plain_file_is_refused_where_only_sealed_objects_are_taken() {
+    let none: [DataKey; 0] = [];
+    for keys in [&[key()][..], &none] {
+        assert_eq!(
+            open(keys, &name(), file(), LIMIT, Accept::SealedOnly),
+            Err(SealedError::NotSealed)
+        );
+    }
+    // And one that takes both still opens a sealed one.
+    let opened = open([&key()], &name(), sealed(), LIMIT, Accept::PlainToo);
+    assert!(matches!(opened, Ok(Opened::Sealed { .. })), "{opened:?}");
 }
 
 #[test]
@@ -345,7 +430,7 @@ fn a_plain_file_is_plain_and_junk_is_neither() {
     assert_eq!(peek(&file()), Ok(Form::Plain));
     let none: [DataKey; 0] = [];
     assert_eq!(
-        open(&none, &name(), file(), LIMIT),
+        open(&none, &name(), file(), LIMIT, Accept::PlainToo),
         Ok(Opened::Plain(file()))
     );
     for junk in [
@@ -381,10 +466,15 @@ fn the_ltx_decoder_refuses_a_sealed_object() {
     assert!(ltx::Header::decode(&sealed()).is_err());
 }
 
+/// What is not sealed comes back as it was.
 #[test]
 fn only_an_ltx_file_is_sealed() {
-    for not_ltx in [sealed(), Vec::new(), b"junk".to_vec()] {
-        assert_eq!(seal(&key(), &name(), not_ltx), Err(SealedError::NotLtx));
+    for ltx in [sealed(), Vec::new(), b"junk".to_vec()] {
+        let failed = seal(&key(), &name(), ltx.clone()).unwrap_err();
+        let error = SealedError::NotLtx;
+        assert_eq!(failed, SealFailed { error, ltx });
+        assert_eq!(failed.to_string(), "not an LTX file: not sealed");
+        assert!(!format!("{failed:?}").contains("106, 117"), "{failed:?}");
     }
 }
 
@@ -401,7 +491,9 @@ fn sealing_and_opening_stay_in_the_buffer_they_are_given() {
     assert_eq!(object.as_ptr(), at, "sealed elsewhere");
     let object = Vec::from(bytes::Bytes::from(object));
     assert_eq!(object.as_ptr(), at, "copied from its `Bytes`");
-    let Ok(Opened::Sealed { ltx, .. }) = open([&key()], &name(), object, 8 << 20) else {
+    let Ok(Opened::Sealed { ltx, .. }) =
+        open([&key()], &name(), object, 8 << 20, Accept::SealedOnly)
+    else {
         unreachable!("it opens")
     };
     assert_eq!(ltx.as_ptr(), at, "opened elsewhere");
@@ -424,7 +516,7 @@ fn no_debug_and_no_error_shows_a_key_or_a_file() {
         key(),
         key(),
         open_with(&key(), &name(), &sealed()).unwrap(),
-        open_with(&key(), &name(), &file()).unwrap(),
+        open([&key()], &name(), file(), LIMIT, Accept::PlainToo).unwrap(),
     );
     for error in [missing, other, altered] {
         shown.push_str(&format!(" {error} {error:?}"));
@@ -444,10 +536,13 @@ fn no_debug_and_no_error_shows_a_key_or_a_file() {
     assert!(shown.contains(&ID.to_string()), "the id is shown: {shown}");
 }
 
+/// The key's own bytes are in a type that wipes them when it is dropped,
+/// wherever that is: held to by the type, since nothing may read them after.
 #[test]
-fn a_dropped_key_is_wiped() {
-    let mut key = key();
-    assert_eq!(*key.bytes, SECRET);
-    key.wipe(); // what its `Drop` calls
-    assert_eq!(*key.bytes, [0; KEY_LEN]);
+fn a_data_key_is_held_in_a_type_that_wipes_it() {
+    fn wiped<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+    let key = key();
+    let bytes: &Zeroizing<[u8; KEY_LEN]> = &key.bytes;
+    wiped(bytes);
+    assert_eq!(**bytes, SECRET);
 }

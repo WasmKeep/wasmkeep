@@ -6,34 +6,41 @@
 //! 0       8     magic "WKSEAL\x00\x01" (never "LTX1")
 //! 8       8     data key number n, big-endian
 //! 16      16    data key id
-//! 32      32    salt, random per sealing
+//! 32      32    salt, one per sealing
 //! 64      ...   ciphertext of the LTX bytes, then the 16-byte tag
 //! ```
 //!
 //! AES-GCM loses everything when a key and nonce pair repeats, so none may:
-//! each sealing draws 32 random bytes as its salt, derives its own key from
-//! the data key with them (HKDF-SHA256), and uses that key once, with a
-//! nonce of zeros. [`seal`] is the only way in and takes no salt.
+//! each sealing has a salt of its own, derives its own key from the data key
+//! with it (HKDF-SHA256), and uses that key once, with a nonce of zeros. The
+//! salt is 32 random bytes, the object's name and its content, through a
+//! keyed hash: should a machine draw the same bytes twice (one started again
+//! from a snapshot of its memory can), only the same file sealed under the
+//! same name gets the same key, and that is the same object. [`seal`] is the
+//! only way in and takes neither salt nor randomness.
 //!
 //! The object's name is associated data, always given by the caller, never
 //! taken from where the bytes were read: an object opens only as the object
 //! it was sealed as. Both ways work in the buffer they are given, so the
 //! largest snapshot is not held twice. Nothing here logs, and no error or
-//! `Debug` holds a key or a byte of a file.
+//! `Debug` shows a key or a byte of a file.
 //!
 //! Nothing writes a sealed object yet.
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use ring::hkdf;
 use ring::rand::SystemRandom;
+use ring::{hkdf, hmac};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_storage::ltx;
-use zeroize::Zeroize as _;
+use zeroize::Zeroizing;
 
 /// The first associated-data field: the form's name in the gate table.
 const FORMAT: &str = "wasmkeep-sealed 1";
 /// What HKDF derives an object's key for.
 const KEY_INFO: &[u8] = b"wasmkeep-state object 1";
+/// What HKDF derives the key that makes salts for. The opener never needs
+/// it: how a salt is made is not part of the format.
+const SALT_INFO: &[u8] = b"wasmkeep-state salt 1";
 /// The first seven bytes of every sealed form; the eighth is its number.
 const MAGIC: &[u8; 7] = b"WKSEAL\x00";
 /// The form this version writes and reads. It names the cipher and the key
@@ -96,6 +103,9 @@ pub enum SealedError {
     /// Neither an LTX file nor a sealed object.
     #[error("neither an LTX file nor a sealed object")]
     Unknown,
+    /// A plain LTX file, for a caller that takes only sealed objects.
+    #[error("a plain LTX file, where only sealed objects are taken")]
+    NotSealed,
     /// Only an LTX file is sealed (so never a sealed object again).
     #[error("not an LTX file: not sealed")]
     NotLtx,
@@ -105,6 +115,26 @@ pub enum SealedError {
     /// The cipher refused its input: not reached within the limits above.
     #[error("the cipher refused the object")]
     Cipher,
+}
+
+/// A file that was not sealed, given back as it came. `Debug` shows its
+/// length only.
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{error}")]
+pub struct SealFailed {
+    /// Why.
+    pub error: SealedError,
+    /// The file.
+    pub ltx: Vec<u8>,
+}
+
+impl std::fmt::Debug for SealFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealFailed")
+            .field("error", &self.error)
+            .field("len", &self.ltx.len())
+            .finish()
+    }
 }
 
 /// A data key's id: 16 random bytes drawn with the key, not derived from
@@ -135,12 +165,15 @@ impl std::fmt::Debug for DataKeyId {
 /// One of an app's data keys. `Debug` shows its number and id only.
 ///
 /// Its bytes stay in one heap allocation, which moving the value does not
-/// copy, and are wiped when it is dropped. It is not `Clone`: share it
+/// copy, and that allocation is wiped when it is dropped. What `ring` copies
+/// or derives while it uses the key is not. It is not `Clone`: share it
 /// behind an `Arc`.
+///
+/// It is only ever input to HKDF, each use with a label of its own.
 pub struct DataKey {
     number: u64,
     id: DataKeyId,
-    bytes: Box<[u8; KEY_LEN]>,
+    bytes: Box<Zeroizing<[u8; KEY_LEN]>>,
 }
 
 impl DataKey {
@@ -148,7 +181,7 @@ impl DataKey {
     /// caller's.
     #[must_use]
     pub fn new(number: u64, id: DataKeyId, bytes: &[u8; KEY_LEN]) -> Self {
-        let mut held = Box::new([0; KEY_LEN]);
+        let mut held = Box::new(Zeroizing::new([0; KEY_LEN]));
         held.copy_from_slice(bytes);
         Self {
             number,
@@ -169,8 +202,28 @@ impl DataKey {
         self.id
     }
 
-    fn wipe(&mut self) {
-        self.bytes.zeroize();
+    /// The salt of one sealing: HMAC-SHA256, under a key derived for it
+    /// alone, of the random bytes, the associated data and the file, each
+    /// after its length as 8 big-endian bytes.
+    fn salt(
+        &self,
+        random: &[u8; SALT_LEN],
+        associated: &[u8],
+        ltx: &[u8],
+    ) -> Result<[u8; SALT_LEN], SealedError> {
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, b"").extract(self.bytes.as_slice());
+        let okm = prk
+            .expand(&[SALT_INFO], hmac::HMAC_SHA256)
+            .map_err(|_| SealedError::Cipher)?;
+        let mut mac = hmac::Context::with_key(&hmac::Key::from(okm));
+        for field in [random.as_slice(), associated, ltx] {
+            mac.update(&(field.len() as u64).to_be_bytes());
+            mac.update(field);
+        }
+        mac.sign()
+            .as_ref()
+            .try_into()
+            .map_err(|_| SealedError::Cipher)
     }
 
     /// The key of the one object sealed with `salt`.
@@ -180,12 +233,6 @@ impl DataKey {
             .expand(&[KEY_INFO], &AES_256_GCM)
             .map_err(|_| SealedError::Cipher)?; // 32 bytes: within HKDF's limit
         Ok(LessSafeKey::new(UnboundKey::from(okm)))
-    }
-}
-
-impl Drop for DataKey {
-    fn drop(&mut self) {
-        self.wipe();
     }
 }
 
@@ -273,12 +320,22 @@ pub enum Form {
     },
 }
 
+/// Whether [`open`] takes a plain LTX file. Anyone who can write to the
+/// bucket can put one there: a caller takes one only while it knows that the
+/// app may still have some.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accept {
+    /// Only sealed objects: a plain file is [`SealedError::NotSealed`].
+    SealedOnly,
+    /// Plain files too: an app that is not sealed, or not yet converted.
+    PlainToo,
+}
+
 /// What [`open`] found. `Debug` shows lengths, never contents.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Opened {
     /// The object starts as an LTX file, and is returned as it was: nothing
-    /// proves who wrote it. Whether the app still takes one is the caller's
-    /// to decide.
+    /// proves who wrote it. Only with [`Accept::PlainToo`].
     Plain(Vec<u8>),
     /// The object was sealed, and opened.
     Sealed {
@@ -337,29 +394,59 @@ pub fn peek(first: &[u8]) -> Result<Form, SealedError> {
 ///
 /// # Errors
 /// [`SealedError::NotLtx`], [`SealedError::TooLong`] (over
-/// [`MAX_LTX_LEN`]), [`SealedError::Random`].
-pub fn seal(key: &DataKey, name: &ObjectName, ltx: Vec<u8>) -> Result<Vec<u8>, SealedError> {
-    let salt = ring::rand::generate::<[u8; SALT_LEN]>(&SystemRandom::new())
-        .map_err(|_| SealedError::Random)?
-        .expose();
-    seal_with_salt(key, name, ltx, &salt)
+/// [`MAX_LTX_LEN`]), [`SealedError::Random`]; the file comes back with it.
+pub fn seal(key: &DataKey, name: &ObjectName, ltx: Vec<u8>) -> Result<Vec<u8>, SealFailed> {
+    match draw() {
+        Ok(random) => seal_with_random(key, name, ltx, &random),
+        Err(error) => Err(SealFailed { error, ltx }),
+    }
+}
+
+/// The random part of one sealing's salt.
+fn draw() -> Result<[u8; SALT_LEN], SealedError> {
+    ring::rand::generate(&SystemRandom::new())
+        .map(ring::rand::Random::expose)
+        .map_err(|_| SealedError::Random)
+}
+
+/// [`seal`] with given random bytes: for it, which has just drawn them, and
+/// for the tests of what happens when they repeat.
+fn seal_with_random(
+    key: &DataKey,
+    name: &ObjectName,
+    ltx: Vec<u8>,
+    random: &[u8; SALT_LEN],
+) -> Result<Vec<u8>, SealFailed> {
+    let salted = check(&ltx)
+        .and_then(|()| key.salt(random, &name.associated_data(key.number, key.id), &ltx));
+    match salted {
+        Ok(salt) => seal_with_salt(key, name, ltx, &salt),
+        Err(error) => Err(SealFailed { error, ltx }),
+    }
+}
+
+/// Whether `ltx` is a file to seal.
+fn check(ltx: &[u8]) -> Result<(), SealedError> {
+    if !ltx.starts_with(ltx::MAGIC) {
+        return Err(SealedError::NotLtx);
+    }
+    within(ltx.len() as u64, MAX_LTX_LEN)
 }
 
 /// [`seal`] with a given salt. Two files sealed with one salt under one data
-/// key would give both away: only [`seal`], which has just drawn it, and the
-/// known-object test call this.
+/// key would give both away: only [`seal_with_random`] and the known-object
+/// test call this.
 fn seal_with_salt(
     key: &DataKey,
     name: &ObjectName,
     mut object: Vec<u8>,
     salt: &[u8; SALT_LEN],
-) -> Result<Vec<u8>, SealedError> {
-    if !object.starts_with(ltx::MAGIC) {
-        return Err(SealedError::NotLtx);
-    }
+) -> Result<Vec<u8>, SealFailed> {
     let len = object.len();
-    within(len as u64, MAX_LTX_LEN)?;
-    let cipher = key.object_key(salt)?;
+    let cipher = match check(&object).and_then(|()| key.object_key(salt)) {
+        Ok(cipher) => cipher,
+        Err(error) => return Err(SealFailed { error, ltx: object }),
+    };
 
     object.reserve_exact(OVERHEAD);
     object.resize(len + HEADER_LEN, 0);
@@ -370,21 +457,25 @@ fn seal_with_salt(
     header[8..16].copy_from_slice(&key.number.to_be_bytes());
     header[16..PEEK_LEN].copy_from_slice(&key.id.0);
     header[PEEK_LEN..].copy_from_slice(salt);
-    let tag = cipher
-        .seal_in_place_separate_tag(
-            // This key seals nothing else.
-            Nonce::assume_unique_for_key([0; NONCE_LEN]),
-            Aad::from(name.associated_data(key.number, key.id)),
-            body,
-        )
-        .map_err(|_| SealedError::Cipher)?;
+    let sealed = cipher.seal_in_place_separate_tag(
+        // This key seals nothing else.
+        Nonce::assume_unique_for_key([0; NONCE_LEN]),
+        Aad::from(name.associated_data(key.number, key.id)),
+        body,
+    );
+    let Ok(tag) = sealed else {
+        // Refused for its length, before a byte of it changed.
+        object.drain(..HEADER_LEN);
+        let error = SealedError::Cipher;
+        return Err(SealFailed { error, ltx: object });
+    };
     object.extend_from_slice(tag.as_ref());
     Ok(object)
 }
 
 /// Opens `object`, read whole, as `name`, with the one of `keys` its header
 /// names. `limit` is the longest LTX file the caller takes; a sealed object
-/// may be [`OVERHEAD`] longer.
+/// may be [`OVERHEAD`] longer. `accept` says whether a plain file will do.
 ///
 /// The buffer is opened in place, and nothing of an object that does not
 /// open is returned. A `Bytes` nobody else holds becomes the `Vec` without
@@ -398,9 +489,13 @@ pub fn open<'k>(
     name: &ObjectName,
     mut object: Vec<u8>,
     limit: u64,
+    accept: Accept,
 ) -> Result<Opened, SealedError> {
     let len = object.len() as u64;
     let Form::Sealed { number, id } = peek(&object)? else {
+        if accept == Accept::SealedOnly {
+            return Err(SealedError::NotSealed);
+        }
         within(len, limit)?;
         return Ok(Opened::Plain(object));
     };

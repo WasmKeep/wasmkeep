@@ -112,7 +112,7 @@ Two levels, as an envelope:
 
 ```text
 formats/<tenant>/<app>/state-keys/<n:016x>.<secrets key id>   # wrapped, immutable, conditional create
-formats/<tenant>/<app>/state-keys/current                      # "<n:016x>\n"
+formats/<tenant>/<app>/state-keys/current                      # "<n:016x> <oldest:016x>\n"
 ```
 
   They are beside the app's settings and not under `apps/<tenant>/<app>/`,
@@ -137,6 +137,11 @@ formats/<tenant>/<app>/state-keys/current                      # "<n:016x>\n"
   16 random bytes, drawn with it. A handful of objects per app, against
   the 2^32 that a random 96-bit nonce allows under one key.
 
+  `current` names the key new objects are sealed under, and the **oldest
+  number accepted**: an object sealed under a lower one is refused (section
+  8). It starts at 0 and never goes down. The two are one object, so that
+  they move together and neither can go missing alone.
+
   `current` moves with If-Match, as secrets' `current` does. Nodes seal
   new objects under the key it names; they open an object under whichever
   data key its header names. They read it, and the two settings of section
@@ -146,6 +151,9 @@ formats/<tenant>/<app>/state-keys/current                      # "<n:016x>\n"
   marker after it, as the writers of the six do. No command counts on a
   delay: one that needs every node to have seen a change waits until each
   live node says so in its heartbeat (section 9).
+
+A data key is only ever input to HKDF, each use with a label of its own: no
+cipher and no other hash is given it.
 
 Why wrapped and not derived from the secrets key: rotating the secrets
 key (routine, ADR 0016's four steps) then re-wraps a few small objects
@@ -160,7 +168,7 @@ offset  size  field
 0       8     magic "WKSEAL\x00\x01"       (never "LTX1")
 8       8     data key number n, big-endian
 16      16    data key id
-32      32    salt, random per sealing
+32      32    salt, one per sealing
 64      ...   ciphertext of the LTX bytes, then the 16-byte tag
 ```
 
@@ -174,9 +182,15 @@ offset  size  field
 - **A key per object, so that no key and nonce pair repeats.** The object
   key is HKDF-SHA256 (`ring::hkdf`) of the data key, with the object's
   32-byte salt as salt and `"wasmkeep-state object 1"` as info, 32 bytes
-  long. Each sealing draws a fresh salt from the system's generator, so
-  each sealing has its own key, uses it once, and the nonce is twelve zero
-  bytes. [Below](#why-no-key-and-nonce-pair-repeats) is the argument.
+  long. Each sealing has a salt of its own, so its own key, used once, and
+  the nonce is twelve zero bytes.
+  [Below](#why-no-key-and-nonce-pair-repeats) is the argument.
+- **The salt** is HMAC-SHA256, under a key derived from the data key for
+  this alone (HKDF-SHA256 with an empty salt and the info
+  `"wasmkeep-state salt 1"`), of three fields, each after its length as 8
+  big-endian bytes: 32 bytes from the system's generator, the associated
+  data, and the LTX file. The opener reads the salt and never makes it, so
+  this is a rule for writers and no part of the format.
 - **When a name is written twice.** History names are written once
   (conditional creates), but the same name can be sealed twice: a
   snapshot key names the position's generation, not its uploader, so two
@@ -197,9 +211,12 @@ offset  size  field
   opens only at its own name, in its own app, under its own key: a segment
   copied to another actor, another position or another app fails. The
   bucket prefix is **not** bound, so that a backup restores into another
-  bucket or prefix without rewriting history (section 7); a copy between
-  prefixes of the same app is opened only by holders of that app's data
-  key, who could read it anyway. **The name is given by the caller, never
+  bucket or prefix without rewriting history (section 7). It costs this: a
+  restored copy of an app has the same tenant, app, names, numbers and data
+  keys, and after the two part the same object names come again with other
+  content. Someone who can write to both can put one's object in the
+  other's place, and it opens. A new data key for the copy closes that
+  (section 8). **The name is given by the caller, never
   taken from where the bytes were read:** a backup replays from a scratch
   store, and an archive holds objects under their digests.
 - **Size:** 80 bytes more than the LTX object. The decoder refuses an
@@ -214,9 +231,11 @@ offset  size  field
   end of the buffer; without them it is grown once, which the allocator may
   do by copying, as at each step of the encoder that filled it. An encoder
   that reserves them rules that out.
-- **The keys in memory:** a data key is wiped when it is dropped. The key of
-  one object, and what HKDF derives it from, are values of `ring`, which
-  does not wipe them; each opens one object only.
+- **The keys in memory:** the bytes a node holds a data key in are wiped
+  when it drops the key. That is all: the buffer the key was read into is
+  its reader's to wipe, and what `ring` copies while it uses the key, and
+  derives from it, is not wiped. Memory, swap and core dumps of a node must
+  be taken to hold keys.
 - **Without the key**, a reader learns that it has no key for number `n`,
   and which data key id that is. It is told neither "plain" nor any byte.
 - **Pinned:** known objects in the sources
@@ -227,12 +246,14 @@ offset  size  field
 #### Why no key and nonce pair repeats
 
 AES-GCM used twice with one key and one nonce gives away the difference of
-the two files and the means to forge others. It must not happen once.
+the two files, so that whoever knows one reads the other without a key, and
+then the means to forge objects under that key. It must not happen once.
 
-The nonce is constant, so a pair repeats only if an object key does. Two
-sealings under one data key have the same object key only if they drew the
-same 32-byte salt, or if HKDF gives one 32-byte key for two salts. Over `q`
-sealings each has a probability of at most q²/2^257, so q²/2^256 together:
+The nonce is constant, so a pair repeats only if an object key does: if two
+sealings under one data key have the same salt, or if HKDF gives one
+32-byte key for two salts. With 32 fresh random bytes in each salt, over
+`q` sealings each has a probability of at most q²/2^257, so q²/2^256
+together:
 
 | Sealings under one data key | Probability that any two share a key |
 |---|---|
@@ -264,10 +285,32 @@ more. A reader's own limit is far below: about 2.1 GiB for a node with the
 default 1 GiB cap on a database. One attempt at forging an object of `b`
 blocks succeeds with a probability of about b/2^128, 2^-101 at 2 GiB.
 
-**What it rests on:** HKDF-SHA256, and the system's generator never giving
-the same 32 bytes twice. `ring` asks the kernel at each call and keeps no
-state that a copied process or a cloned machine could repeat. When the
-generator fails, nothing is sealed. No caller can choose a salt.
+**When the random bytes repeat.** They can. `ring` asks the kernel at each
+call and keeps nothing, but the kernel's generator is itself in a machine's
+memory: a virtual machine resumed twice from one snapshot, or rolled back
+to it, can give the same bytes again until the kernel mixes in new ones.
+With a salt of random bytes alone, two such sealings would share a key and
+a nonce, at the cost above. So the salt also takes the name and the
+content. If the random bytes repeat, two sealings have the same salt only
+if name, data key and content are all the same (or if HMAC-SHA256 gives one
+value for two inputs). They are then the same object, byte for byte, and
+nothing is given away but that it is.
+
+The salt tells nothing of the content to whoever has no key: it is a keyed
+hash, under a key derived from the data key, and that is not a function
+anyone else can compute, so no guess at the content can be checked against
+it. When the random bytes repeat, equal salts say that name and content are
+equal, no more.
+
+**What it rests on:** HMAC-SHA256 and HKDF-SHA256 being what they are taken
+for, and either random bytes that do not repeat or, when they do, names or
+contents that differ. When the generator fails, nothing is sealed. No
+caller chooses the salt or the random bytes.
+
+**What it costs:** one pass of SHA-256 over the file. Measured once on one
+machine with SHA and AES instructions (a Ryzen 9 7950X, `ring` alone), it
+takes about 2 µs for 4 KiB, 0.4 ms for 1 MiB and 0.8 s for 2 GiB, where the
+encryption takes 1 µs, 0.09 ms and 0.2 s. Opening pays none of it.
 
 Compression comes before sealing (LZ4 inside the LTX file). The sealed
 size therefore follows the compressed size, which follows the data's
@@ -281,7 +324,8 @@ A reader looks at the first bytes:
   decode the LTX bytes as today.
 - `LTX1`: plain. Accepted for an app that is not sealed, and for a
   sealed app until its conversion is finished (section 8). Refused, as a
-  corrupt object, once the app is **sealed-only**.
+  corrupt object, once the app is **sealed-only**. The opener takes this as
+  an argument: no caller is handed a plain file it did not ask for.
 - Anything else: refused as today.
 
 A failure to open (unknown data key number, a tag that does not verify,
@@ -395,12 +439,14 @@ a suspected leak of a data key or of a secrets key that wrapped it:
    restored for the backup and the feed, when nothing about it changed.
 4. `wasmkeep state rotate-key --finish` repeats the pass's check on every
    object under the app's `actors/` and `restores/` keys and reports what
-   still needs `n` or older. It **deletes no data key.** Old wrapped data
-   keys stay for good: an attacker who has key `n` gains nothing from its
-   wrapped copy, and deleting it would make a late witness upload, a
-   pending staged restore or an object the check missed unreadable. What
-   a rotation removes is new writes under the leaked key, and, once the
-   check is clean, every history object that needed it.
+   still needs `n` or older. It refuses, as `state seal --finish` does,
+   while there is any, while an ownership record last written before T
+   names a witness, or while a restore request is pending. Then it raises
+   the oldest number accepted to `n+1` (section 8): whoever holds a leaked
+   key `n` can no longer put an object of their own in the app. It
+   **deletes no data key.** Old wrapped data keys stay for good: an
+   attacker who has key `n` gains nothing from its wrapped copy, and a
+   backup taken before still needs it.
 
 The pass visits every actor the app has a record for, so its cost
 follows records, which today are never removed (#483); the record on
@@ -460,6 +506,11 @@ settings are not part of that step):
   are added beside the target's, never in place of them (their numbers
   are reserved as in section 7; a number already reserved with another
   data key id refuses the restore).
+- A run sealed under numbers the target no longer accepts (it was taken
+  before a rotation that finished, or before the app was deleted and
+  created again) is sealed again, object by object, under the target's
+  current number as it is written: the command holds the keys, and opens
+  each object anyway. Never by lowering the target's oldest number.
 
 ### 8. Opting in, converting, and turning it off
 
@@ -507,8 +558,8 @@ settings are not part of that step):
   Then it writes
   the second one-way setting `formats/<tenant>/<app>/sealed-only`
   (`wasmkeep-sealed-only 1\n`), conditionally. From
-  then a plain `LTX1` object in the app is refused (section 4): a bucket
-  writer can no longer slip plain history in.
+  then a plain `LTX1` object in the app is refused (section 4), for as long
+  as that setting is there (section 10).
 - **Turning it off: refused.** No command writes the history back in the
   clear. An operator who wants plain state exports it (`actor export`)
   into a new app. A later record may add a decrypting rewrite; nothing
@@ -518,6 +569,35 @@ settings are not part of that step):
   refuses the app's events with 503, stops claiming its actors as a
   draining node does, and reports not ready, naming the key id it lacks.
   It never writes a plain object for a sealed app.
+
+- **Files.** `state seal` refuses an app whose deployed version uses files
+  unless it is given `--files-stay-plain`, and says what that means.
+- **`wasmkeep state status --app T/A`** prints whether the app is sealed and
+  sealed-only, its data key numbers, the current and the oldest accepted
+  one, the ids of the secrets keys that wrap each, and how many plain
+  objects are left. Never a key.
+
+#### Rules against going back
+
+Everything above is in the bucket, so whoever can write there can put an
+older state of it back (section 10). Three rules bound that, for the pull
+requests that build the parts they concern:
+
+1. **An oldest number accepted**, one way, in `state-keys/current` (section
+   2). A reader refuses an object sealed under a lower number as corrupt.
+   `rotate-key --finish` raises it. So do `deploy --recreate` of a sealed app
+   and a restore into another prefix, each of which first draws a new
+   number and seals under it: objects of the deleted app, or of the app the
+   copy was made from, then no longer open there.
+2. **A node does not believe an app that stopped being sealed.** One that has
+   seen the setting, in this process or in a mark in its data directory, or
+   that finds `state-keys/current` with the setting absent, reads again and
+   then refuses the app, instead of taking it for one that is not sealed. A
+   `state seal` that died between the two writes is finished by running it
+   again.
+3. **These records are as strong as the bucket's permissions, and no
+   stronger.** They are plain objects. They stop mistakes, and a leaked data
+   key in hands that cannot write to `formats/`; not someone who can.
 
 ### 9. The gate and mixed versions
 
@@ -586,11 +666,39 @@ To a reader of the bucket or a backup without the key:
 The record says this in the operator docs in these words: sealing hides
 what actors store, not that they exist, how much they write or when.
 
+#### What someone who can write to the bucket can still do
+
+Without any key, they cannot alter a sealed object or open it under another
+name. They can:
+
+- **Roll an actor back.** Delete the end of its history and rewrite its
+  ownership record, which is plain. What is left is authentic, and older.
+- **Swap an app and its restored copy.** Both have the same names and data
+  keys until the copy has a number of its own (rule 1 of section 8).
+- **Bring a deleted app's data back** after its name is created again: its
+  keys are kept, and generations start over, so names come again (rule 1).
+- **With a leaked data key, forge** any object under that number, until the
+  oldest number accepted is above it (rule 1).
+- **Go back to plain.** Until `state seal --finish`, a plain file put in a
+  sealed object's place is read. After it, deleting `sealed-only` and
+  `sealed-state` has the same effect on a node that never saw them and
+  finds no `state-keys/current` either (rule 2).
+- **Lower what rules 1 and 2 stand on**, by writing `state-keys/current` or
+  the settings as they were (rule 3).
+
+And with read access only, they can read every copy made before the app was
+converted: a backup, an old version of an object in a bucket that keeps
+them, a copy elsewhere.
+
+Permissions that let nodes write under `state/` and only operators under
+`formats/` narrow the last two. Nothing here detects a rollback: that takes
+a record outside the bucket, which this one does not add.
+
 ### 11. Failure cases
 
 | Case | What happens |
 |---|---|
-| A node crashes between drawing data key 0 and writing the setting | The app is not sealed; the next `state seal` reuses the wrapped key or writes the next number. No object was sealed |
+| `state seal` dies after `state-keys/current` and before the setting | No object was sealed. Nodes refuse the app (rule 2 of section 8) until `state seal` is run again, which goes on with the key it finds. It says so before it starts |
 | A node has not read the setting yet and writes a plain object | Accepted until `--finish`, and converted by the re-sealing pass. `state seal` waits for every live node to say that it seals |
 | An upload is retried after an ambiguous failure | The same sealed bytes are sent; a landed first attempt is recognized as this upload's. Never sealed again |
 | Two holders race for one snapshot name | Different salts, different ciphertexts; one lands, the other gets 412, as today |
@@ -600,7 +708,7 @@ what actors store, not that they exist, how much they write or when.
 | The app is deleted, or an interrupted in-place restore is undone | The data keys and the settings stay: they are under `formats/` (section 2) |
 | The secrets key is rotated and a sealed app has no secrets | Its data keys are wrapped again all the same; `--finish` refuses while one is not (section 7) |
 | A plain object written into a sealed-only app | Refused as corrupt |
-| A witness holds bytes sealed under an older data key, or plain bytes, and a takeover uploads them late | They open: no data key is ever deleted, and `seal --finish` waited for every witness tenure begun before the setting |
+| A witness holds bytes sealed under an older data key, or plain bytes, and a takeover uploads them late | They open: `seal --finish` and `rotate-key --finish` refuse while a tenure begun before T is unresolved, and until then no number is refused |
 | A CLI of before the build stages a plain `actor restore` object | Accepted until sealed-only; afterwards the node refuses the request and writes the refusal (ADR 0033's outcome), nothing applied |
 | Two rotations race for one data key number | One creates the reservation; the other starts again at the next number |
 | A restore of an older plain run into a sealed-only app | Refused before anything is written |
@@ -615,16 +723,20 @@ what actors store, not that they exist, how much they write or when.
 ## Consequences
 
 - An app's history in the bucket and in its backups reads as nothing
-  without the secrets key. Integrity becomes cryptographic: a bucket
-  writer cannot forge, move or (after `--finish`) add plain history; it
-  can still delete objects, and still deploy code that reads the state
-  (ADR 0016's "does not protect against bucket writers" stands).
+  without the secrets key.
+- Integrity is per object. A bucket writer cannot alter an object or open it
+  under another name. It can delete, roll an actor back, put another
+  authentic object of the same name in an object's place, and bring plain
+  history back by removing the settings (section 10 has each case, section
+  8 the rules that narrow them). It can still deploy code that reads the
+  state: ADR 0016's "does not protect against bucket writers" stands.
 - Every reader of history needs the key: the CLI's data access, backup,
   `cluster verify` and the feed take `--secrets-key FILE` for a sealed
   app, and the machine running them is as sensitive as a node.
 - The `ltx` tool of ADR 0005 reads only unsealed apps.
 - Losing the key loses the state, for good.
-- Cost: one HKDF and one AEAD pass per object written and read. The
+- Cost: one HKDF and one AEAD pass per object written and read, and one
+  pass of SHA-256 per object written. The
   target, written before the build measures it: at most 10 % more CPU
   per durable write, and the exit cell's delivery p99 within 5 % (or
   2 ms) of the same app unsealed.
@@ -646,6 +758,13 @@ what actors store, not that they exist, how much they write or when.
 - **A separate state key file.** A second file to back up and rotate,
   with the same holders as the secrets key. Refused.
 - **One app key with random nonces.** The 2^32 bound (section 3).
+- **A salt of random bytes alone**, or of random bytes and the name. The
+  first gives two files away when a machine's generator repeats; the second
+  when a machine and its clone go on with one actor, and seal different
+  content under one name.
+- **Binding the bucket prefix.** Every restore into another prefix would
+  open and seal the whole history again. A new number for the copy (section
+  8) closes the same gap for new objects.
 - **ChaCha20-Poly1305, as secrets.** As sound here, and what this record
   first chose. AES-256-GCM was taken for what operators are asked for
   (section 3).
@@ -746,5 +865,29 @@ The sections above are the amended text. What changed:
    holds every reader and writer (section 9).
 
 Decided with them: AES-256-GCM for the objects and the wrapped keys
-(section 3); files stay readable in the first release (section 1); an app's
-data keys outlive `app delete` (section 2).
+(section 3); files stay readable in the first release (section 1), and
+`state seal` asks for `--files-stay-plain` (section 8); an app's data keys
+outlive `app delete` (section 2).
+
+Smaller changes:
+
+- A type holds readers to the opener and writers to the sealer, not a test
+  that searches the sources (section 5).
+- The wrapped key is derived under its own label, not as secrets are
+  (section 2).
+- The name an object is opened as is given by the caller (section 3).
+- `backup --cache` keeps no replayed database of a sealed app (section 6).
+- `actor restore --from` an archive of another cluster asks for that
+  cluster's key (section 7).
+- The database's checksum is among what stays visible (section 10).
+- `wasmkeep state status` shows an app's sealing (section 8).
+
+And from the security review of the sealed object:
+
+- The salt takes the object's name and content beside the random bytes,
+  because a machine's generator can repeat (section 3).
+- What someone who can write to the bucket can still do is listed (section
+  10), with three rules that narrow it (section 8). The record had claimed
+  that they could not move an object or add plain history.
+- What is wiped from memory is the data key's own buffer, no more (section
+  3).
