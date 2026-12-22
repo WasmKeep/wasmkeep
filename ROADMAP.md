@@ -3,7 +3,7 @@
 What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **pre-alpha**: releases are for trying it, side
 projects and staging, not production use. The latest
-published release is [0.17.4](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.4).
+published release is [0.17.5](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.5).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.17.md)
@@ -17,6 +17,10 @@ a guarantee that every item will ship in the next version.
 resharding and moves by load. The patches since then fix what use and
 review found:
 
+- **0.17.5**: stricter command and statement checks in the Redis, MySQL,
+  MariaDB and PostgreSQL connectors; restores straight from an archive in
+  another account or region; a large actor restored into a bucket with a
+  prefix ([changelog](CHANGELOG.md#0175-2026-12-22)).
 - **0.17.4**: `Admin::clear_aside` reopens nothing while a shard, the
   keeper or the map did not answer `check`, and secret-store errors say
   why a bucket request failed ([changelog](CHANGELOG.md#0174-2026-12-22)).
@@ -524,7 +528,7 @@ Started alongside M3; what is left of it is under [Now](#now) and
   [upgrading](docs/deploy/upgrading-to-0.17.md)). The remaining restore
   limitation is tracked by #836 above; neither automatic feature is on
   by default.
-- In `0.17.1` to `0.17.4`, fixes to moves, drains, shard repair, secrets
+- In `0.17.1` to `0.17.5`, fixes to moves, drains, shard repair, secrets
   and the inspector, listed under [Now](#now).
 
 ## Stretch goal: the benchmark showdown
