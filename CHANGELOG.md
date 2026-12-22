@@ -60,6 +60,25 @@ The text under a version's heading is its GitHub release text
   hold, a call already on its way at the restore can still empty a copy**; the
   guide says when
   ([#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
+- **A shard restored into a split or a merge could serve its range beside the
+  shard that had taken it**, both accepting writes, until an operator repaired the
+  map, and in one case for good
+  ([#919](https://github.com/WasmKeep/wasmkeep/issues/919)). It now gives way at
+  its next step: its range is set aside, nothing is deleted, and `check` names it
+  (Rust SDK, [#933](https://github.com/WasmKeep/wasmkeep/pull/933)).
+- **A restored shard could delete the only copy of a range it once gave away**
+  ([#930](https://github.com/WasmKeep/wasmkeep/issues/930)). Affected: the shards
+  of 0.17.0 to 0.17.5, and `actor restore` with no hold of a shard that had given
+  a range away and got it back, or whose change was cancelled. It now deletes only
+  what another shard serves, and says so in `check` while it waits. The rows are in
+  the shard's history. Rust SDK
+  ([#933](https://github.com/WasmKeep/wasmkeep/pull/933)).
+- **A shard restored while it was receiving a range could lose acknowledged
+  writes**, with one lost answer and no hold
+  ([#920](https://github.com/WasmKeep/wasmkeep/issues/920)). Affected: the shards
+  of 0.16.0 to 0.17.5, a split or a merge still copying, and `actor restore` of the
+  receiving shard. Rust SDK
+  ([#933](https://github.com/WasmKeep/wasmkeep/pull/933)).
 - **`Admin::clear_aside` can end a range set aside on both shards.** It refused
   both, and only a restore of the map was left
   ([#917](https://github.com/WasmKeep/wasmkeep/pull/917)).

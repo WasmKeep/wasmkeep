@@ -3,8 +3,8 @@
 //! source"): no call of another past of the source costs a row, and every
 //! change ends, by itself or by a repair and the calls its report names.
 use super::repairs::{
-    Frame, frames_reopened, frames_with, put_known, repair_and_lift, repair_checked, restored_with,
-    upper_keys,
+    Frame, frames_reopened, frames_with, put_known, repair_and_lift, repair_checked, restored,
+    restored_with, upper_keys,
 };
 use super::*;
 use crate::shard::auto::AsideHow;
@@ -125,8 +125,10 @@ fn a_page_delayed_across_a_restore_is_not_dropped_by_the_restored_source() {
     assert_eq!(c.r.w.late.borrow().len(), 1, "one page is on its way");
     c.r.w.put_back(&c.source, &c.before);
     assert_eq!(c.r.cancel(&c.source).0, 200);
+    // A cancel's first call: once the target has heard of the restore, it
+    // refuses the page as old.
     c.r.w.f.borrow_mut().script = Some(Box::new(|_, _, op, _| match op {
-        "drop" => Fate::LateFirst,
+        "progress" | "drop" => Fate::LateFirst,
         _ => Fate::Deliver,
     }));
     later(&c.r.w);
@@ -634,6 +636,638 @@ fn a_kept_copy_sealed_in_the_sources_round_opens() {
     assert!(w.report(Some(SHARDS - 1)).clean());
 }
 
+// ---- a source that gives way (#919) ----
+
+fn put_at(w: &World, name: &str, key: &[u8], value: &[u8]) -> u16 {
+    let options = PutOptions {
+        durable: true,
+        ..PutOptions::default()
+    };
+    let value = value.to_vec();
+    w.client(name, key, KeyOp::Put { value, options })
+        .unwrap()
+        .0
+}
+fn state_of(w: &World, name: &str, lo: u64) -> Option<State> {
+    let ranges = node::ranges_in(&mut w.ctx(name, true)).unwrap().0;
+    ranges.iter().find(|r| r.lo == lo).map(|r| r.state)
+}
+/// The points no shard serves while one holds them aside, opened once: with
+/// no repair, it gave way to a server that is not there.
+fn nobody(w: &World) -> Vec<u64> {
+    let ranges: Vec<_> = (0..SHARDS)
+        .map(|n| node::ranges_in(&mut w.ctx(&shard(n), true)).unwrap().0)
+        .collect();
+    let at = |p: u64, of: &dyn Fn(&Range) -> bool| {
+        let here = |r: &&Range| r.lo <= p && r.hi.is_none_or(|h| p < h);
+        ranges
+            .iter()
+            .flatten()
+            .filter(here)
+            .filter(|r| of(r))
+            .count()
+    };
+    [0, HALF]
+        .into_iter()
+        .filter(|p| {
+            at(*p, &|r| r.state == State::Serving) == 0
+                && at(*p, &|r| r.state == State::Aside && r.version > 0) > 0
+        })
+        .collect()
+}
+/// A split put back alone at its source, from before its seal, its target
+/// having opened the range; the hour after which it gives up long past.
+fn put_back_beside_an_open_target(config: Config) -> (World, Vec<Vec<u8>>, u64) {
+    let (f, keys) = mid_split(61);
+    let (s, t) = (shard(0), shard(1));
+    let step = |f: &Frame, n: &str| restored(61, f, &[]).change_row(n).map(|r| r.step);
+    let base = f
+        .iter()
+        .position(|f| step(f, &t) == Some(Step::Open))
+        .unwrap();
+    let back = f
+        .iter()
+        .position(|f| step(f, &s) == Some(Step::Copying))
+        .unwrap();
+    let w = restored_with(config, 61, &f[base], &[(&s, &f[back])]);
+    (w, keys, HALF)
+}
+
+/// The source's next step: it sets its range aside, with the writes it took
+/// since its restore, and the target serves alone. No operator, whatever
+/// the settings; `check` lists the rows and the advice says what to do.
+#[test]
+fn a_source_put_back_beside_an_open_target_gives_way() {
+    for config in [
+        Settings::Default.config(),
+        Settings::Whole.config(),
+        Settings::Short.config(),
+        Settings::Patient.config(),
+    ] {
+        let (w, keys, lo) = put_back_beside_an_open_target(config);
+        let (s, t) = (shard(0), shard(1));
+        assert_eq!(put_at(&w, &s, &keys[0], b"since"), 200);
+        let (own, theirs) = (w.held_by(&s), w.held_by(&t));
+        assert_eq!(state_of(&w, &s, lo), Some(State::Serving), "two servers");
+        // One event: its first call learns that the target opened.
+        w.fire(&s);
+        assert_eq!(state_of(&w, &s, lo), Some(State::Aside));
+        assert_eq!(state_of(&w, &t, lo), Some(State::Serving));
+        assert_eq!(w.held_by(&s), own, "nothing of the source deleted");
+        assert_eq!(w.held_by(&t), theirs, "nor of the target");
+        assert_ne!(put_at(&w, &s, &keys[1], b"late"), 200);
+        assert!(w.quiescent(), "the change ended at all three");
+        let status = w.deliver(DRIVER, &s, "status", &[]).unwrap();
+        let status = change::ShardStatus::decode(&status.1).unwrap();
+        assert!(status.outcomes[0].2.starts_with("done: gave way"));
+        // Told: a line, and what to do about it.
+        let report = w.report(Some(SHARDS - 1));
+        assert!(report.clean(), "{:?}", report.lines);
+        let aside = |l: &Line| matches!(l, Line::Aside { shard: 0, lo: l, .. } if *l == lo);
+        assert!(report.lines.iter().any(aside));
+        let advice = restore::advice(&Names::new("kv", "m"), &report);
+        assert!(advice[0].starts_with("kv/m.0 keeps "), "{advice:?}");
+        // As advised: exported, compared, then dropped.
+        w.set_hold(Some("m"));
+        clear_aside(&w, (0, lo), AsideHow::Drop { rows: 0 }).unwrap();
+        w.set_hold(None);
+        assert_eq!(state_of(&w, &s, lo), None);
+        assert_eq!(repair_and_lift(&w), "ok, 0 repairs");
+    }
+}
+
+/// A source already `cancelling` beside its open target, as one of 0.17
+/// was left: it gives way at its next step too. Under the hold it cannot,
+/// and the advice says to lift it.
+#[test]
+fn a_source_left_cancelling_beside_an_open_target_gives_way() {
+    let (w, _, lo) = put_back_beside_an_open_target(small());
+    let s = shard(0);
+    let mut row = w.change_row(&s).unwrap();
+    change::cancel_now(&mut w.ctx(&s, true), &mut row, w.now.get(), "cancelled").unwrap();
+    w.set_hold(Some("m"));
+    let report = super::repairs::repair_once(&w).unwrap();
+    assert!(!report.clean());
+    let advice = restore::advice(&Names::new("kv", "m"), &report);
+    assert!(advice[0].contains("Lift the hold"), "{advice:?}");
+    w.set_hold(None);
+    later(&w);
+    w.fire(&s);
+    assert_eq!(state_of(&w, &s, lo), Some(State::Aside));
+    assert_eq!(repair_and_lift(&w), "ok, 0 repairs");
+}
+
+/// The change ended long ago, at its target and its keeper: a source put
+/// back into it gives way as well, whether it asks its target first or, its
+/// hour long past, cancels first. But not if the map, put back too, names
+/// it: it serves, and the target is the one beside the map.
+#[test]
+fn a_source_put_back_into_an_ended_change_gives_way_if_the_map_says_so() {
+    let (f, _) = mid_split(61);
+    let (s, t) = (shard(0), shard(1));
+    let step = |f: &Frame, n: &str| restored(61, f, &[]).change_row(n).map(|r| r.step);
+    let w = restored(61, f.last().unwrap(), &[]);
+    while !w.quiescent() {
+        later(&w);
+        w.fire(&s);
+    }
+    for n in [&s, &t] {
+        w.ctx(n, true).flush().unwrap();
+    }
+    w.ctx(KEEPER, true).flush().unwrap();
+    let last = &w.frame();
+    let copying = f
+        .iter()
+        .find(|f| step(f, &s) == Some(Step::Copying))
+        .unwrap();
+    for config in [Settings::Default.config(), small()] {
+        for map_back in [false, true] {
+            let mut back: Vec<(&str, &Frame)> = vec![(&s, copying)];
+            if map_back {
+                back.push(("directory", copying));
+            }
+            let w = restored_with(config, 61, last, &back);
+            let named = w.map().lookup(HALF).unwrap().target.clone();
+            assert_eq!(named == s, map_back);
+            for _ in 0..20 {
+                w.now.set(w.now.get() + 5_000);
+                w.fire(&s);
+            }
+            let own = if map_back {
+                State::Serving
+            } else {
+                State::Aside
+            };
+            assert_eq!(state_of(&w, &s, HALF), Some(own), "map back {map_back}");
+            assert_eq!(state_of(&w, &t, HALF), Some(State::Serving));
+        }
+    }
+}
+
+/// A source put back to when it waited for the answer to its last page,
+/// with nothing newer than its target: its copy reads as its own, and only
+/// a next page refused tells it that the range is open there. It does not
+/// serve beside it until it gives up.
+#[test]
+fn a_source_whose_copy_reads_as_its_own_still_gives_way() {
+    let mut r = Run::new(100, Settings::Default.config());
+    let keys = upper_keys(&r);
+    for k in &keys {
+        put_known(&mut r, k, b"old");
+    }
+    let (s, t) = (split_half(&mut r), shard(1));
+    let w = &r.w;
+    faults_off_but(
+        w,
+        Box::new(|_, _, op, body| match op {
+            "page" if Page::decode(body).is_ok_and(|p| p.last > 0) => Fate::LostAfter,
+            _ => Fate::Deliver,
+        }),
+    );
+    let run = |done: &dyn Fn() -> bool| {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            w.now.set(w.now.get() + 500);
+            w.fire(&s);
+        }
+        panic!("never");
+    };
+    run(&|| w.change_row(&t).is_some_and(|t| t.sealed > 0));
+    assert_eq!(w.change_row(&s).unwrap().step, Step::Closed);
+    w.ctx(&s, true).flush().unwrap();
+    let before = w.bucket_of(&s);
+    w.faults(false);
+    run(&|| w.change_row(&t).is_some_and(|t| t.step == Step::Open));
+    w.put_back(&s, &before);
+    // Past the closed window: it reopens, and serves.
+    w.now.set(w.now.get() + 10_000);
+    let mut served = false;
+    for _ in 0..60 {
+        w.fire(&s);
+        w.now.set(w.now.get() + 5_000);
+        let own = state_of(w, &s, HALF);
+        if own == Some(State::Serving) && !served {
+            served = true;
+            assert_eq!(put_at(w, &s, &keys[0], b"since"), 200);
+        }
+    }
+    assert!(served, "it reopened");
+    assert_eq!(state_of(w, &s, HALF), Some(State::Aside));
+    assert_eq!(value_at(w, &s, &keys[0]).unwrap().1, b"since");
+    assert_eq!(state_of(w, &t, HALF), Some(State::Serving));
+}
+
+/// Put back to before its grant and cancelled at once: it has not cut the
+/// range out of its own yet, and gives way all the same.
+#[test]
+fn a_source_cancelled_as_it_is_granted_again_gives_way() {
+    let (f, _) = mid_split(61);
+    let (s, t) = (shard(0), shard(1));
+    let row = |f: &Frame, n: &str| restored(61, f, &[]).change_row(n);
+    let asked = f
+        .iter()
+        .find(|f| row(f, &s).is_some_and(|r| r.step == Step::Asked))
+        .unwrap();
+    let open = f
+        .iter()
+        .find(|f| row(f, &t).is_some_and(|r| r.step == Step::Open))
+        .unwrap();
+    let w = restored_with(small(), 61, open, &[(&s, asked)]);
+    let mut b = Writer::default();
+    b.u64(0).bytes(&w.change_row(&s).unwrap().request);
+    let a = w.deliver(DRIVER, &s, "cancel", &b.finish()).unwrap();
+    assert_eq!(a.0, 200);
+    for _ in 0..10 {
+        w.now.set(w.now.get() + 5_000);
+        w.fire(&s);
+    }
+    assert_eq!(state_of(&w, &s, 0), Some(State::Serving), "what it keeps");
+    assert_eq!(state_of(&w, &s, HALF), Some(State::Aside));
+    assert!(w.change_row(&s).is_none());
+}
+
+/// A source put back beside its open target takes a write and closes its
+/// range, and is then held: the repair takes it on from its commit, which
+/// used to delete that write with the rest of the range. It is set aside.
+#[test]
+fn a_write_a_restored_source_took_is_set_aside_by_a_repair_too() {
+    let (w, keys, lo) = put_back_beside_an_open_target(small());
+    let s = shard(0);
+    assert_eq!(put_at(&w, &s, &keys[0], b"since"), 200);
+    let mut row = w.change_row(&s).unwrap();
+    row.step = Step::Closed;
+    row.closed_at = Some(w.now.get());
+    change::save(&mut w.ctx(&s, true), &row).unwrap();
+    w.ctx(&s, true)
+        .exec(
+            "UPDATE wasmkeep_shard_ranges SET state = 'closed' WHERE lo = ?1",
+            &[node::pt(lo)],
+        )
+        .unwrap();
+    let report = super::repairs::repair_once(&w).unwrap();
+    assert!(report.clean(), "{:?}", report.lines);
+    assert_eq!(value_at(&w, &s, &keys[0]).unwrap().1, b"since");
+    assert_eq!(state_of(&w, &s, lo), Some(State::Aside));
+}
+
+/// The target is put back, to each of its past states, after it answered
+/// that it opened the range and before the source's change ended: the
+/// source asks once more whether it serves, and takes its range back if it
+/// does not. So too when a late cleanup then ends the change there.
+#[test]
+fn a_source_never_gives_way_to_a_target_put_back_since() {
+    let (s, t) = (shard(0), shard(1));
+    let (f, _) = mid_split(61);
+    let (mut back, mut stood) = (0, 0);
+    for (n, frame) in f.iter().enumerate() {
+        for late_drop in [false, true] {
+            let (w, _, lo) = put_back_beside_an_open_target(small());
+            let old = w.incarnation(&s);
+            faults_off_but(
+                &w,
+                Box::new(|_, _, op, _| match op {
+                    "inspect" => Fate::LostBefore,
+                    _ => Fate::Deliver,
+                }),
+            );
+            w.fire(&s);
+            assert_eq!(state_of(&w, &s, lo), Some(State::Aside), "gave way");
+            let op = change_op(&w, &s);
+            w.put_back(&t, &frame.buckets[&t].clone());
+            if late_drop {
+                let _ = w.deliver_as(&old, &s, &t, "drop", &op);
+            }
+            w.faults(false);
+            let serves = state_of(&w, &t, lo) == Some(State::Serving);
+            later(&w);
+            w.fire(&s);
+            let context = format!("target back to {n}, late drop {late_drop}");
+            if serves {
+                stood += 1;
+                assert_eq!(state_of(&w, &s, lo), Some(State::Aside), "{context}");
+            } else {
+                back += 1;
+                assert_eq!(state_of(&w, &s, lo), Some(State::Serving), "{context}");
+            }
+            for _ in 0..40 {
+                later(&w);
+                w.fire(&s);
+                assert!(nobody(&w).is_empty(), "{context}");
+            }
+        }
+    }
+    assert!(back > 0 && stood > 0, "{back} taken back, {stood} stood");
+}
+
+/// A map put back too, with its keeper: the keeper commits the change
+/// again, so that the map names the target, before the source gives way.
+#[test]
+fn a_source_gives_way_only_to_the_shard_the_map_names() {
+    let (f, _) = mid_split(61);
+    let (s, t) = (shard(0), shard(1));
+    let step = |f: &Frame, n: &str| restored(61, f, &[]).change_row(n).map(|r| r.step);
+    let base = f
+        .iter()
+        .position(|f| step(f, &t) == Some(Step::Open))
+        .unwrap();
+    let back = f
+        .iter()
+        .position(|f| step(f, &s) == Some(Step::Copying))
+        .unwrap();
+    let mut gave = 0;
+    for d in 0..base {
+        for k in 0..base {
+            let who: [(&str, &Frame); 3] = [(&s, &f[back]), (KEEPER, &f[k]), ("directory", &f[d])];
+            let w = restored_with(small(), 61, &f[base], &who);
+            for _ in 0..40 {
+                later(&w);
+                w.fire(&s);
+                if state_of(&w, &s, HALF) == Some(State::Aside) {
+                    gave += 1;
+                    let named = w.map().lookup(HALF).unwrap().target.clone();
+                    let ended = w.change_row(&s).is_none();
+                    assert!(named == t || !ended, "map {d} keeper {k}: names {named}");
+                    break;
+                }
+            }
+        }
+    }
+    assert!(gave > 0);
+}
+
+/// A split, then the merge back, and both shards put back to every pair of
+/// moments of it: each is the source of one change and the target of the
+/// other, and never does each give way to the other.
+#[test]
+fn two_shards_never_give_way_to_each_other() {
+    let mut r = Run::new(83, small());
+    let keys = upper_keys(&r);
+    for k in &keys {
+        put_known(&mut r, k, b"old");
+    }
+    let mut frames = Vec::new();
+    let mut run = |r: &mut Run, source: String| {
+        for _ in 0..5_000 {
+            for a in 0..2 {
+                r.w.ctx(&shard(a), true).flush().unwrap();
+            }
+            frames.push(r.w.frame());
+            if r.w.change_row(&source).is_none() || r.go(1, 0) && r.w.quiescent() {
+                return;
+            }
+        }
+        panic!("the change did not end");
+    };
+    let source = split_half(&mut r);
+    run(&mut r, source);
+    let keep = directory::Keep::Left;
+    let source = r.start(HALF, Kind::Merge { keep }).unwrap();
+    assert_eq!(source, shard(1));
+    run(&mut r, source);
+    let last = frames.len() - 1;
+    let (mut gave_way, mut pairs) = (0, 0);
+    let stride = (last / histories(4) as usize).max(1);
+    for now in (0..=last).step_by(stride).chain([last]) {
+        for (a, b) in (0..=now).flat_map(|a| (0..=now).map(move |b| (a, b))) {
+            if (a + b) % stride != 0 {
+                continue;
+            }
+            pairs += 1;
+            let back: [(&str, &Frame); 2] = [(&shard(0), &frames[a]), (&shard(1), &frames[b])];
+            let w = restored_with(small(), 83, &frames[now], &back);
+            for i in 0..60 {
+                later(&w);
+                w.fire(&shard(i % 2));
+                let context = format!("at {now}, shard 0 from {a}, shard 1 from {b}, event {i}");
+                assert!(nobody(&w).is_empty(), "{context}: {:?}", nobody(&w));
+            }
+            let mut gave = |n: &str| {
+                let status = w.deliver(DRIVER, n, "status", &[]).unwrap();
+                let status = change::ShardStatus::decode(&status.1).unwrap();
+                gave_way += u32::from(status.outcomes.iter().any(|o| o.2.contains("gave way")));
+            };
+            gave(&shard(0));
+            gave(&shard(1));
+        }
+    }
+    assert!(gave_way > 0, "{pairs} pairs, no source gave way");
+    eprintln!("{pairs} pairs, {gave_way} sources gave way");
+}
+
+// ---- a source deletes only what is served elsewhere ----
+
+/// The source's alarms, for a while.
+fn runs(w: &World, name: &str) {
+    for _ in 0..20 {
+        w.now.set(w.now.get() + 5_000);
+        w.fire(name);
+    }
+}
+fn lost_line(w: &World) -> bool {
+    let report = w.report(Some(SHARDS - 1));
+    report.lines.iter().any(|l| matches!(l, Line::Lost { .. }))
+}
+
+/// A cancel's `drop` marks the change ended at a target that holds nothing,
+/// put back to before it. The source, put back a second time, past its
+/// commit, hears that the change has ended there: it opened nothing, and
+/// these rows are the only copy.
+#[test]
+fn an_end_by_a_cancel_is_no_proof_that_the_range_is_served() {
+    let (f, _) = mid_split(61);
+    let (s, t) = (shard(0), shard(1));
+    let row = |f: &Frame, n: &str| restored(61, f, &[]).change_row(n);
+    let at = |step: Step| {
+        f.iter()
+            .find(|f| row(f, &s).is_some_and(|r| r.step == step))
+            .unwrap()
+    };
+    let (copying, cleaning) = (at(Step::Copying), at(Step::Cleaning));
+    let opened = f
+        .iter()
+        .find(|f| row(f, &t).is_some_and(|r| r.step == Step::Open))
+        .unwrap();
+    let back = [(&*s, copying), (&*t, &f[0])];
+    let w = restored_with(Settings::Default.config(), 61, cleaning, &back);
+    // Past the hour after which it gives up.
+    w.now.set(w.now.get() + 4_000_000);
+    runs(&w, &s);
+    assert!(w.change_row(&s).is_none(), "cancelled");
+    assert_eq!(state_of(&w, &t, HALF), None);
+    w.put_back(&s, &cleaning.buckets[&s].clone());
+    let own = w.held_by(&s);
+    let refused = |w: &World| {
+        let r = super::repairs::repair_once(w);
+        assert!(
+            matches!(&r, Err(Error::Refused(m)) if m.contains("lost")),
+            "{r:?}"
+        );
+        runs(w, &s);
+        w.set_hold(None);
+    };
+    runs(&w, &s);
+    assert_eq!(w.held_by(&s), own, "the only copy");
+    assert!(lost_line(&w));
+    refused(&w);
+    assert_eq!(w.held_by(&s), own, "nor under the hold");
+    // As `check`'s line `lost` says: the target after it opened the range.
+    w.put_back(&t, &opened.buckets[&t].clone());
+    runs(&w, &s);
+    assert!(w.change_row(&s).is_none(), "cleaned, and over");
+    assert_eq!(state_of(&w, &t, HALF), Some(State::Serving));
+    assert!(own.iter().all(|(k, v)| {
+        let to = if directory::point(k) < HALF { &s } else { &t };
+        value_at(&w, to, k).as_ref() == Some(v)
+    }));
+}
+
+/// The range moved on since: the shards the map names now are asked. A
+/// source put back cleans once each serves its part, and not before; nor if
+/// the map names this source again.
+#[test]
+fn a_range_that_moved_on_is_cleaned_only_once_its_shards_serve_it() {
+    const REST: u64 = HALF + HALF / 2;
+    let cleaning = |r: &mut Run, s: &str| {
+        r.w.faults(false);
+        for _ in 0..5_000 {
+            if r.w.change_row(s).is_some_and(|c| c.step == Step::Cleaning) {
+                r.w.ctx(s, true).flush().unwrap();
+                return r.w.bucket_of(s);
+            }
+            r.w.now.set(r.w.now.get() + 500);
+            r.w.fire(s);
+        }
+        panic!("never cleaned");
+    };
+    let moved = |then: (u64, Kind)| {
+        let mut r = Run::new(62, small());
+        for k in upper_keys(&r) {
+            put_known(&mut r, &k, b"v");
+        }
+        let s = split_half(&mut r);
+        let copy = cleaning(&mut r, &s);
+        assert!(r.go(5_000, 2));
+        let before = [1, 2].map(|n| r.w.bucket_of(&shard(n)));
+        r.start(then.0, then.1).unwrap();
+        assert!(r.go(5_000, 2));
+        (r, copy, before)
+    };
+    let s = shard(0);
+    let split = (HALF, Kind::Split { at: REST });
+
+    let (r, copy, _) = moved(split);
+    let w = &r.w;
+    assert_eq!(w.map().lookup(REST).unwrap().target, shard(2));
+    w.put_back(&s, &copy);
+    runs(w, &s);
+    assert!(w.change_row(&s).is_none(), "both serve: cleaned, and over");
+    assert_eq!(state_of(w, &s, HALF), None);
+
+    // One of the two serves nothing: that part stays here, and `check` says
+    // so. Its shard put back to when it served, the rest goes.
+    let (r, copy, before) = moved(split);
+    let w = &r.w;
+    let serving = w.bucket_of(&shard(2));
+    w.put_back(&shard(2), &before[1]);
+    w.put_back(&s, &copy);
+    let rest = |w: &World| -> Held {
+        let own = w.held_by(&s).into_iter();
+        own.filter(|(k, _)| directory::point(k) >= REST).collect()
+    };
+    let own = rest(w);
+    assert!(!own.is_empty());
+    runs(w, &s);
+    assert_eq!(rest(w), own, "a part of it is served by no shard");
+    assert!(lost_line(w));
+    w.put_back(&shard(2), &serving);
+    runs(w, &s);
+    assert!(w.change_row(&s).is_none());
+    assert!(rest(w).is_empty());
+
+    // Nor is the change over once no row is left here: `lost` stays said.
+    let (r, copy, before) = moved(split);
+    let w = &r.w;
+    w.put_back(&shard(2), &before[1]);
+    w.put_back(&s, &copy);
+    for k in w.held_by(&s).into_keys() {
+        if directory::point(&k) >= HALF {
+            let k = [crate::Value::Blob(k)];
+            let gone = "DELETE FROM wasmkeep_shard_kv WHERE key = ?1";
+            w.ctx(&s, true).exec(gone, &k).unwrap();
+        }
+    }
+    runs(w, &s);
+    assert!(w.change_row(&s).is_some() && lost_line(w));
+
+    // A keeper that does not know the question: nothing goes, and the
+    // report is not clean while it waits. Then it does: at most two shards
+    // are asked per batch, and each named one once more at the end.
+    let (r, copy, _) = moved(split);
+    let w = &r.w;
+    w.put_back(&s, &copy);
+    let own = w.held_by(&s);
+    faults_off_but(
+        w,
+        Box::new(|_, _, op, _| match op {
+            "named" => Fate::Answer(404, "no such op"),
+            _ => Fate::Deliver,
+        }),
+    );
+    runs(w, &s);
+    assert_eq!(w.held_by(&s), own);
+    let report = w.report(Some(SHARDS - 1));
+    let waits = |l: &Line| matches!(l, Line::Ungranted { shard: 0, .. });
+    assert!(
+        !report.clean() && report.lines.iter().any(waits),
+        "{:?}",
+        report.lines
+    );
+    let ranges = w.deliver(DRIVER, &shard(1), "inspect", restore::RANGES_ONLY);
+    let ranges = restore::ShardView::decode(&ranges.unwrap().1)
+        .unwrap()
+        .ranges;
+    assert!(!ranges.is_empty() && ranges.iter().all(|r| r.rows.is_none()));
+    let asked = std::rc::Rc::new(Cell::new((0, 0)));
+    let seen = asked.clone();
+    faults_off_but(
+        w,
+        Box::new(move |_, _, op, body| {
+            let (batches, asks) = seen.get();
+            match op {
+                "open" => seen.set((batches + 1, asks)),
+                "inspect" => {
+                    assert_eq!(body, restore::RANGES_ONLY, "no row is counted");
+                    seen.set((batches, asks + 1));
+                }
+                _ => {}
+            }
+            Fate::Deliver
+        }),
+    );
+    runs(w, &s);
+    assert!(w.change_row(&s).is_none());
+    let (batches, asks) = asked.get();
+    assert!(batches > 3 && asks <= 2 * batches + 2, "{batches} {asks}");
+
+    // Moved back here, and this source put back to before that.
+    let keep = directory::Keep::Left;
+    let (r, copy, _) = moved((HALF, Kind::Merge { keep }));
+    let w = &r.w;
+    assert_eq!(w.map().lookup(HALF).unwrap().target, s);
+    let last = w.bucket_of(&s);
+    w.put_back(&s, &copy);
+    let own = w.held_by(&s);
+    runs(w, &s);
+    assert_eq!(w.held_by(&s), own, "the map names this shard");
+    assert!(lost_line(w));
+    let advice = restore::advice(&Names::new("kv", "m"), &w.report(Some(SHARDS - 1)));
+    assert!(advice[0].contains("put kv/m.0 back"), "{advice:?}");
+    w.put_back(&s, &last);
+    assert_eq!(repair_and_lift(w), "ok, 0 repairs");
+}
+
 // ---- random histories ----
 
 /// The shards' settings of a history. These tests once ran only a source
@@ -696,9 +1330,6 @@ struct Ledger {
     lost: Vec<String>,
     /// Taken by a call from before a restore, as a moment before it.
     earlier: u64,
-    /// Written at a shard beside the one the map names, and deleted by a
-    /// source's cleaning: the second server's, a known loss.
-    second: u64,
 }
 impl Ledger {
     /// Every row of the frames, in the order of its version: the one history
@@ -818,7 +1449,6 @@ impl Story {
 struct End {
     lost: Vec<String>,
     earlier: u64,
-    second: u64,
     kept: bool,
     /// Served at the end with an older value, or though deleted.
     older: Vec<String>,
@@ -906,9 +1536,6 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64), cut: bool) -> End {
         n - 1 - rng.below(near as u64) as usize
     };
     let mut writes = 0;
-    // What the source took of a range the map gives its target: a second
-    // server's.
-    let mut second = BTreeSet::<Vec<u8>>::new();
     // What the source held just before each of its restores: a call from
     // before the first can land after the second.
     let mut held_then = Vec::<Held>::new();
@@ -961,8 +1588,6 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64), cut: bool) -> End {
         let old_before = olds(&w);
         let heard = w.change_row(&target).and_then(|r| r.copy.heard);
         let unheard = heard != w.incarnation(&source).caller;
-        let step = |w: &World| w.change_row(&source).map(|r| r.step);
-        let step_before = step(&w);
         let what = match action {
             0 if s_left > 0 => {
                 s_left -= 1;
@@ -1013,11 +1638,6 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64), cut: bool) -> End {
                     let now = value_at(&w, to, key).map(|v| v.1);
                     if now == value && now != old {
                         ledger.wrote(key, old, value.as_deref());
-                        if let Some(v) = &value
-                            && *to != named
-                        {
-                            second.insert(v.clone());
-                        }
                     }
                     let (key, put) = (String::from_utf8_lossy(key), value.is_some());
                     what += &format!("{to} takes n{writes} ({put}) of {key}: {r:?}; ");
@@ -1052,7 +1672,6 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64), cut: bool) -> End {
         trace.push(format!("{what} {}", show(&w)));
         if !restored {
             let excused = unheard && olds(&w) < old_before;
-            let cleans = [step_before, step(&w)].contains(&Some(Step::Cleaning));
             for fact in ledger.gone(&before, &w) {
                 let (key, value) = &fact;
                 // A write that no bucket held goes with an actor that dies.
@@ -1072,8 +1691,6 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64), cut: bool) -> End {
                 };
                 if excused && had(&held_then) {
                     ledger.earlier += 1;
-                } else if cleans && second.contains(value) {
-                    ledger.second += 1;
                 } else {
                     let text = String::from_utf8_lossy;
                     ledger
@@ -1114,14 +1731,10 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64), cut: bool) -> End {
         repaired = repair_checked(&w, false);
         trace.push(format!("{repaired} {}", show(&w)));
         for (key, value) in ledger.gone(&before, &w) {
-            if second.contains(&value) {
-                ledger.second += 1;
-            } else {
-                let text = String::from_utf8_lossy;
-                ledger
-                    .lost
-                    .push(format!("{} = {}: the repair", text(&key), text(&value)));
-            }
+            let text = String::from_utf8_lossy;
+            ledger
+                .lost
+                .push(format!("{} = {}: the repair", text(&key), text(&value)));
         }
     }
     // An actor that died took with it writes it had not made durable.
@@ -1134,7 +1747,6 @@ fn wander(seed: u64, story: &Story, restores: (u64, u64), cut: bool) -> End {
         older,
         lost: ledger.lost,
         earlier: ledger.earlier,
-        second: ledger.second,
         kept,
         repaired,
         trace,
@@ -1158,7 +1770,8 @@ fn follow(w: &World, mut held: bool, trace: &mut Vec<String>) -> String {
             let how = if f[3].starts_with("AsideHow::Reopen") {
                 AsideHow::Reopen
             } else {
-                AsideHow::Drop { rows: 0 }
+                let rows = number(call, "rows: ").expect("a count");
+                AsideHow::Drop { rows }
             };
             out.push(((f[1].parse().unwrap(), f[2].parse().unwrap()), how));
         }
@@ -1208,15 +1821,19 @@ fn follow(w: &World, mut held: bool, trace: &mut Vec<String>) -> String {
                 w.fire(&name);
             }
         } else if text.contains("Admin::clear_aside(") || text.contains("Admin::repair(") {
+            held = true;
+            w.set_hold(Some("m"));
             for (at, how) in calls(text) {
                 if let Err(e) = clear_aside(w, at, how) {
                     return format!("the advice was refused: {e:?}");
                 }
             }
-            assert_eq!(number(text, "Admin::repair("), Some(SHARDS - 1), "{text}");
-            repaired = true;
-            if let Some(end) = repair(w) {
-                return end;
+            if let Some(highest) = number(text, "Admin::repair(") {
+                assert_eq!(highest, SHARDS - 1, "{text}");
+                repaired = true;
+                if let Some(end) = repair(w) {
+                    return end;
+                }
             }
         } else if text.contains("run repair") {
             (held, repaired) = (true, true);
@@ -1244,8 +1861,8 @@ fn the_advice_followed_to_the_letter_ends() {
             let story = &stories[(seed % stories.len() as u64) as usize];
             let e = wander(seed, story, restores, true);
             let context = || format!("restores {restores:?} seed {seed}: {:#?}", e.trace);
-            // Lines no repair ends: a choice, or #919.
-            let choice = ["none ", "lost ", "stale ", "two "]
+            // Lines no repair ends.
+            let choice = ["none ", "lost ", "stale "]
                 .iter()
                 .any(|l| e.repaired.contains(l));
             if let Some(n) = e.repaired.strip_prefix("clean after ") {
@@ -1337,14 +1954,11 @@ fn stories() -> Vec<Story> {
 /// client wrote over ([`Ledger`]), and what does not end by itself ends in
 /// a repair, but for what is known:
 ///
-/// - a source put back beside a target already open can stay `cancelling`,
-///   both serving (#919);
 /// - with the target put back, a range can be `lost`, or both copies aside.
 ///
-/// Two losses are known too, and rare enough that no history of the default
-/// run meets one: a page counted short (#920) and a `reset` that outlives
-/// two restores of its target (#922). `WASMKEEP_SHARD_SEEDS` runs more of
-/// each kind, and in thousands finds both.
+/// One loss is known too, and rare enough that no history of the default run
+/// meets it: a `reset` that outlives two restores of its target (#922).
+/// `WASMKEEP_SHARD_SEEDS` runs more of each kind, and in thousands finds it.
 ///
 /// Not here: a policy, a map put back, a third shard, a restore while a
 /// repair runs.
@@ -1353,7 +1967,7 @@ fn restores_with_no_hold_cost_no_row_and_end() {
     let n = histories(24);
     let stories = stories();
     let mut ends = BTreeMap::<String, u64>::new();
-    let (mut kept, mut earlier, mut second) = (0, 0, 0);
+    let (mut kept, mut earlier) = (0, 0);
     for restores in [(0, 0), (1, 0), (3, 0), (0, 3), (1, 1), (2, 2)] {
         for seed in 0..n {
             let story = &stories[(seed % stories.len() as u64) as usize];
@@ -1362,16 +1976,11 @@ fn restores_with_no_hold_cost_no_row_and_end() {
             assert!(e.lost.is_empty(), "{:?} {}", e.lost, context());
             kept += u64::from(e.kept);
             earlier += u64::from(e.earlier > 0);
-            second += u64::from(e.second > 0);
-            let last = e.trace.last().unwrap();
-            let two = e.repaired.starts_with("operator {\"two\"")
-                && last.contains("[cancelling")
-                && last.contains("| open");
             let target = restores.1 > 0
                 && (e.repaired.starts_with("operator {\"none\"}")
                     || e.repaired.starts_with("Refused(\"lost"));
             let ok = e.repaired.starts_with("ok");
-            assert!(ok || target || two, "{} {}", e.repaired, context());
+            assert!(ok || target, "{} {}", e.repaired, context());
             if restores == (0, 0) {
                 assert!(!e.kept && e.repaired == "ok, 0 repairs", "{}", context());
                 assert!(e.older.is_empty(), "{:?} {}", e.older, context());
@@ -1384,14 +1993,73 @@ fn restores_with_no_hold_cost_no_row_and_end() {
     // What the ledger lets go of stays rare, or it would hide a loss.
     let few = 2 + n * 6 / 50;
     assert!(earlier <= few, "{earlier} histories excused by an old call");
-    assert!(
-        second <= few,
-        "{second} histories excused as a second server's"
-    );
     eprintln!(
         "restores with no hold ({n} of each): {kept} kept, {earlier} with rows as a moment \
-         earlier, {second} with a second server's, {ends:#?}"
+         earlier, {ends:#?}"
     );
+}
+
+/// The guard's count of pages: one whose answer was lost, and that
+/// `progress` confirmed, counts. The keys of the page after it left the
+/// delta with its answer, so a target put back by that one page has to
+/// start again: nothing sends those writes a second time.
+#[test]
+fn a_page_confirmed_by_progress_counts_for_the_guard() {
+    let mut r = Run::new(100, Settings::Default.config());
+    let keys = upper_keys(&r);
+    for k in &keys {
+        put_known(&mut r, k, b"old");
+    }
+    let (s, t) = (split_half(&mut r), shard(1));
+    let w = &r.w;
+    let row = |n: &str| w.change_row(n).unwrap();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        for _ in 0..300 {
+            if done() {
+                return;
+            }
+            w.now.set(w.now.get() + 100);
+            w.fire(&s);
+        }
+        panic!("never: {what}");
+    };
+    // The answer to one page of the walk is lost: `progress` confirms it.
+    faults_off_but(
+        w,
+        Box::new({
+            let mut lost = false;
+            move |_, _, op, _| {
+                if op == "page" && !lost {
+                    lost = true;
+                    return Fate::LostAfter;
+                }
+                Fate::Deliver
+            }
+        }),
+    );
+    until("the walk's last page but one", &|| {
+        w.change_row(&t)
+            .is_some_and(|c| c.have == Some(keys.len() as u64 / 3 - 1))
+    });
+    // More writes than a page holds: the next page of them leaves while
+    // the source still copies.
+    for k in &keys {
+        assert_eq!(put_at(w, &s, k, b"acknowledged"), 200);
+    }
+    let sent = || {
+        let held = w.held_by(&t);
+        keys.iter()
+            .filter(|k| held[*k].1 == b"acknowledged")
+            .count()
+    };
+    until("the walk's end", &|| row(&s).cursor == change::WALKED);
+    w.ctx(&t, true).flush().unwrap();
+    let (back, before) = (w.bucket_of(&t), sent());
+    until("a page of the writes", &|| sent() > before);
+    assert_eq!(row(&s).step, Step::Copying);
+    w.put_back(&t, &back);
+    until("the split's end", &|| w.change_row(&s).is_none());
+    assert_eq!(sent(), keys.len(), "an acknowledged write is on no shard");
 }
 
 /// The window a token leaves: its source is put back after it sent the
@@ -1651,6 +2319,12 @@ fn two_copies_of_which_none_is_complete_are_served_again_by_the_calls_advised() 
             let reopen = AsideHow::Reopen;
             let r = crate::shard::aside_decision(&names, &opened, full.0, full.1, reopen);
             assert!(matches!(r, Err(Error::Refused(_))), "{context}: {r:?}");
+            // Alone, it is the only copy there is.
+            let mut alone = report.clone();
+            let ranges = &mut alone.shards[part.0 as usize].as_mut().unwrap().ranges;
+            ranges.retain(|r| r.lo != part.1);
+            let r = crate::shard::aside_decision(&names, &alone, full.0, full.1, reopen);
+            assert!(r.is_ok(), "{context}: {r:?}");
             // Not the target's copy, nor the source's rows deleted, while
             // no shard serves the range.
             let r = clear_aside(&w, part, AsideHow::Reopen);

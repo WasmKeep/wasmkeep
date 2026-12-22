@@ -1148,21 +1148,20 @@ pub(crate) fn aside_decision(
                     names.shard(n as u64)
                 )));
             }
-            // The map gives the range to a shard whose copy was never
-            // opened: that copy is not complete, this one is (as of this
-            // shard's restore point). Reopened here and the other dropped,
+            // The map gives the range to a shard that holds nothing of it, or
+            // a copy that was never opened: that copy is not complete, this
+            // one is (as of this shard's restore point). Reopened here and the other dropped,
             // a repair moves the range to where the map says (0.18).
             let named = over.iter().all(|e| e.target == me);
-            let only_unopened = other.is_some()
-                && report.shards.iter().enumerate().all(|(n, v)| {
-                    n as u64 == shard
-                        || v.as_ref().is_some_and(|v| {
-                            v.ranges
-                                .iter()
-                                .filter(|r| overlaps(r.lo, r.hi))
-                                .all(|r| r.state == State::Aside && r.version == 0)
-                        })
-                });
+            let only_unopened = report.shards.iter().enumerate().all(|(n, v)| {
+                n as u64 == shard
+                    || v.as_ref().is_some_and(|v| {
+                        v.ranges
+                            .iter()
+                            .filter(|r| overlaps(r.lo, r.hi))
+                            .all(|r| r.state == State::Aside && r.version == 0)
+                    })
+            });
             if !named && !only_unopened {
                 return Err(Error::Refused(
                     "the map does not name that shard for all of the range".into(),

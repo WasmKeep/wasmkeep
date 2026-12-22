@@ -246,6 +246,7 @@ pub(crate) fn serve<E: Env, D: Dir>(
         "begin" => begin(env, dir, &names, &local, body),
         "commit" => commit(env, dir, &local, body),
         "end" => end_grant(env, &local, body),
+        "named" => named(env, dir, body),
         "status" => status(env),
         "raise" => held(env, &map).and_then(|()| raise(env, body)),
         "abandon" => held(env, &map).and_then(|()| abandon(env, body)),
@@ -705,6 +706,71 @@ fn commit<E: Env, D: Dir>(
     )
     .map_err(sql)?;
     flushed(env, answer)
+}
+/// Which shards the map names for a range, now (0.18): the map's version,
+/// then each entry over the range, cut to it. Reads only. A source asks
+/// before it gives its range up, or deletes it: a map put back can name it
+/// again.
+fn named<E: Env, D: Dir>(env: &mut E, dir: &mut D, body: &[u8]) -> Result<(u16, Vec<u8>), Error> {
+    let (lo, hi) = Named::ask_of(body).ok_or_else(invalid)?;
+    let Some(k) = load(env)? else {
+        return Ok(reply(409, "no: this keeper has no map"));
+    };
+    let map = match dir.entries(&k.directory) {
+        Ok(map) => map,
+        Err(e) => return Ok(reply(503, &format!("the directory did not answer: {e}"))),
+    };
+    let entries = map.entries.iter().filter_map(|e| {
+        let from = e.lo.max(lo);
+        let to = match (e.hi, hi) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        to.is_none_or(|t| from < t)
+            .then(|| (from, to, e.target.clone()))
+    });
+    let entries = entries.collect();
+    let version = map.version;
+    Ok((200, Named { version, entries }.encode()))
+}
+/// `named`'s answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Named {
+    pub version: u64,
+    pub entries: Vec<(u64, Option<u64>, String)>,
+}
+impl Named {
+    /// The question: a range, its end `0` for the last point.
+    pub(crate) fn ask(lo: u64, hi: Option<u64>) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(lo).u64(hi.unwrap_or(0));
+        w.finish()
+    }
+    fn ask_of(body: &[u8]) -> Option<(u64, Option<u64>)> {
+        let mut r = Reader::new(body);
+        let (lo, hi) = (r.u64()?, r.u64()?);
+        let hi = (hi > 0).then_some(hi);
+        hi.is_none_or(|h| lo < h).then_some((lo, hi))
+    }
+    fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(self.version).u64(self.entries.len() as u64);
+        for (lo, hi, target) in &self.entries {
+            w.u64(*lo).u64(hi.unwrap_or(0)).bytes(target.as_bytes());
+        }
+        w.finish()
+    }
+    pub(crate) fn decode(body: &[u8]) -> Option<Self> {
+        let mut r = Reader::new(body);
+        let (version, n) = (r.u64()?, r.u64()?);
+        let mut entries = Vec::new();
+        for _ in 0..n {
+            let (lo, hi) = (r.u64()?, r.u64()?);
+            let target = String::from_utf8(r.bytes()?.to_vec()).ok()?;
+            entries.push((lo, (hi > 0).then_some(hi), target));
+        }
+        Some(Self { version, entries })
+    }
 }
 /// Whether `map` holds `change`: a split's new entry; a merge's entry gone
 /// and its range given to the change's `target` (#686: a map without the

@@ -5,6 +5,7 @@ use super::incarnation::{
     EMPTYING_COPY, HELD, KEPT_COPY, Reset, STALE, decode_drop, encode_drop, is_kept, kept_token,
     kept_with,
 };
+use super::keeper::Named;
 use super::node::{
     Config, Db, Env, Row, Store, blob, corrupt, flush, held_in, i, int, opt_point_of, opt_pt,
     point_of, pt, ranges_in, release_held, sql, text, transaction,
@@ -1088,6 +1089,7 @@ fn reset_target<E: Env>(
         Ok((409, body)) if is_kept(&body) && row.sealed != row.round => {
             return kept(env, row, now);
         }
+        Ok((409, body)) if is_open(&body) => return give_way(env, row, now),
         _ => return failed(env, row, now),
     }
     row.have = Some(0);
@@ -1100,6 +1102,10 @@ fn reset_target<E: Env>(
     // Past the seal stays past it (never reopened); otherwise no seal of the
     // new round is seen yet.
     let past_seal = row.sealed == row.round;
+    // The target takes every row again, those writes too.
+    if past_seal {
+        row.cancel = false;
+    }
     row.round = round;
     row.sealed = if past_seal { row.round } else { 0 };
     if matches!(row.step, Step::Sealed | Step::Committed) {
@@ -1192,6 +1198,15 @@ fn progress<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, 
             save(env, row)?;
             Ok(Next::Continue)
         }
+        // Ended there, while this source has not seen the seal of its round:
+        // it was put back. Past the seal it has a commit to finish.
+        Ok((409, body))
+            if is_ended(&body)
+                && row.sealed != row.round
+                && target_serves(env, row)? == Some(true) =>
+        {
+            give_way(env, row, now)
+        }
         _ => failed(env, row, now),
     }
 }
@@ -1280,12 +1295,17 @@ fn walk<E: Env, S: Store>(
         Sent::Emptying => return reset_target(env, row, now, None),
         Sent::Failed => return failed(env, row, now),
     };
-    if behind(row, &p) {
+    // Refused though it was the next: the range is open there (#919), or the
+    // copy stands elsewhere than this source believes. `reset` tells.
+    if behind(row, &p) || (p.decision == PageDecision::Refuse && p.have + 1 == page.seq) {
         return reset_target(env, row, now, p.round);
     }
     adopt(row, &p, now);
     if p.last_id == page.id {
-        row.pages += 1;
+        // Its number, not one more: a page whose answer was lost and that
+        // `progress` confirmed is counted too, or the guard would miss a
+        // target put back to it (#920).
+        row.pages = page.seq;
         row.started = now;
     }
     succeeded(row);
@@ -1352,14 +1372,19 @@ fn send_delta<E: Env>(
         Sent::Emptying => return reset_target(env, row, now, None),
         Sent::Failed => return failed(env, row, now),
     };
-    if behind(row, &p) {
+    // Refused though it was the next: the range is open there (#919), or the
+    // copy stands elsewhere than this source believes. `reset` tells.
+    if behind(row, &p) || (p.decision == PageDecision::Refuse && p.have + 1 == page.seq) {
         return reset_target(env, row, now, p.round);
     }
     adopt(row, &p, now);
     if p.last_id == page.id {
         // A key leaves `delta` only on an answer naming the page that
         // carried it, in this event, where no write comes between.
-        row.pages += 1;
+        // Its number, not one more: a page whose answer was lost and that
+        // `progress` confirmed is counted too, or the guard would miss a
+        // target put back to it (#920).
+        row.pages = page.seq;
         transaction(env, false, |db| {
             for k in &keys {
                 db.exec(
@@ -1508,6 +1533,20 @@ fn commit<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Er
         _ => failed(env, row, now),
     }
 }
+/// Whether a repair took this source on from its commit though it never saw
+/// its seal (`cancel` then says so: nothing else sets it past a seal), and
+/// it holds writes its target never answered: it was put back beside a
+/// target already open and took them since. Its range is set aside, not
+/// cleaned.
+fn took_writes_since(db: &mut dyn Db, row: &ChangeRow) -> Result<bool, Error> {
+    if !row.cancel {
+        return Ok(false);
+    }
+    let rows = db
+        .query("SELECT 1 FROM wasmkeep_shard_delta LIMIT 1", &[])
+        .map_err(sql)?;
+    Ok(!rows.is_empty())
+}
 /// P7: the target's activation, after the seal and the commit.
 fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
     let target = peer(row)?;
@@ -1521,10 +1560,13 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
             reset_target(env, row, now, None)
         }
         // Ended at the target: it opened and its `done` came (a source put
-        // back before its `open`'s answer, section 9). A target ends a
-        // committed change no other way: it drops only a change cancelled
-        // before its commit.
+        // back before its `open`'s answer, section 9), or a cancel's `drop`
+        // did, after another restore of this source. `clean` tells them
+        // apart before it deletes anything.
         Ok((409, body)) if body.starts_with(b"stale: that change has ended here") => {
+            if took_writes_since(env, row)? {
+                return give_way(env, row, now);
+            }
             row.step = Step::Cleaning;
             row.closed_ms += now.saturating_sub(row.closed_at.unwrap_or(now));
             row.closed_at = None;
@@ -1533,6 +1575,9 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
             Ok(Next::Continue)
         }
         Ok((200, _)) => {
+            if took_writes_since(env, row)? {
+                return give_way(env, row, now);
+            }
             row.step = Step::Cleaning;
             row.closed_ms += now.saturating_sub(row.closed_at.unwrap_or(now));
             row.closed_at = None;
@@ -1545,11 +1590,20 @@ fn open<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Erro
 }
 /// P8: deletes the moved rows, a batch per alarm, then the range.
 ///
-/// Each batch first sends `open` again, which a target that opened the
-/// range answers at once: a target put back by a restore to before it
-/// opened (#786) would leave these rows the only copy. One holding the copy
-/// sealed in this round opens it; any other refuses, and the source keeps
-/// its rows and asks again (`check` reports the range `lost`).
+/// The one step that deletes what can be the only copy, so each batch first
+/// has proof that the range is served elsewhere, now. What each answer to
+/// `open`, sent again, proves:
+///
+/// - `200`: the target holds this change open, the range serving in its
+///   bucket: that is the proof. One put back to its copy sealed in this
+///   round opens it with that very call.
+/// - `stale: that change has ended here`: nothing. A `done` ended it, after
+///   which the range can have moved on, or a `drop`, which left the target
+///   without a row. The shards are asked ([`served_elsewhere`]).
+/// - Any other: `not sealed`, `no such change` (a target put back to before
+///   it opened, #786), `busy`, a refusal by incarnation, `503`, no answer.
+///   Nothing. The source keeps its rows and asks again, and `check` reports
+///   the range `lost` if no shard serves it.
 fn clean<E: Env, S: Store>(
     env: &mut E,
     store: &S,
@@ -1558,20 +1612,24 @@ fn clean<E: Env, S: Store>(
     now: u64,
 ) -> Result<Next, Error> {
     let body = u64s(&[op_of(row)?, row.round, row.version.ok_or_else(corrupt)?]);
-    match env.call(&peer(row)?, "open", body) {
-        Ok((200, _)) => {}
-        // Ended there: it opened, and a `done` came (a source put back
-        // after its `done`).
-        Ok((409, body)) if body.starts_with(b"stale: that change has ended here") => {}
+    let part = match env.call(&peer(row)?, "open", body) {
+        Ok((200, _)) => Some((row.lo, row.hi)),
+        Ok((409, body)) if is_ended(&body) => match served_elsewhere(env, store, row)? {
+            Proven::Part(lo, hi) => Some((lo, hi)),
+            Proven::Over => None,
+            Proven::Nothing => return failed(env, row, now),
+        },
         _ => return failed(env, row, now),
-    }
+    };
     // A guard that passes ends the backoff of one that failed (a target
     // still uploading answers 503).
     if row.backoff != 0 {
         succeeded(row);
         save(env, row)?;
     }
-    if store.delete_range(env, row.lo, row.hi, config.clean_rows.max(1))? > 0 {
+    if let Some((lo, hi)) = part
+        && store.delete_range(env, lo, hi, config.clean_rows.max(1))? > 0
+    {
         return Ok(Next::Yield);
     }
     let version = row.version.ok_or_else(corrupt)?;
@@ -1609,6 +1667,8 @@ fn end_body(db: &mut dyn Db, row: &ChangeRow, op: u64, default: &str) -> Result<
     }
     Ok(w.finish())
 }
+/// The outcome of a source that gave way ([`give_way`]).
+const GAVE_WAY: &str = "done: gave way, its own range set aside";
 /// P8's end: `done` to the target, `end` to the keeper, then the row.
 fn finish<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
     // `done` and `end` end the change elsewhere: the source's own progress
@@ -1619,6 +1679,16 @@ fn finish<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Er
     }
     let op = op_of(row)?;
     let target = peer(row)?;
+    let gave_way = gave_way(env, row)?;
+    // Before the end, and with this source's range already aside in the
+    // bucket: does the target serve it now? `done` does not say so.
+    if gave_way {
+        match target_serves(env, row)? {
+            Some(true) => {}
+            Some(false) => return take_back(env, row, now),
+            None => return failed(env, row, now),
+        }
+    }
     match env.call(&target, "done", u64s(&[op])) {
         Ok((200, _)) => {}
         // The target was put back by a restore to before it opened (#786).
@@ -1645,10 +1715,196 @@ fn finish<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Er
         delete_row(db)?;
         super::auto::forget(db, &row.request)?;
         set_ended(db, op)?;
-        outcome(db, &row.request, Some(op), "done", now)
+        let how = if gave_way { GAVE_WAY } else { "done" };
+        outcome(db, &row.request, Some(op), how, now)
     })?;
     let _ = flush(env)?;
     Ok(Next::Continue)
+}
+/// Whether a target refuses a `reset` or a `drop` because it opened the
+/// range: it serves it, or did when it answered this call.
+fn is_open(body: &[u8]) -> bool {
+    body.starts_with(b"open:")
+}
+/// Whether a target answers that it ended the change: it opened the range
+/// and was told `done`, or it dropped a copy.
+fn is_ended(body: &[u8]) -> bool {
+    body.starts_with(b"stale: that change has ended here")
+}
+/// Whether a shard serves all of `lo..hi` now, by its own `inspect`; `None`
+/// if it does not say, or if its bucket does not hold that yet.
+fn shard_serves<E: Env>(
+    env: &mut E,
+    shard: &str,
+    lo: u64,
+    hi: Option<u64>,
+) -> Result<Option<bool>, Error> {
+    Ok(
+        match env.call(shard, "inspect", super::restore::RANGES_ONLY.to_vec()) {
+            Ok((200, body)) => serves(&super::restore::ShardView::decode(&body)?, lo, hi),
+            _ => None,
+        },
+    )
+}
+/// Whether the change's target serves all of its range now.
+fn target_serves<E: Env>(env: &mut E, row: &ChangeRow) -> Result<Option<bool>, Error> {
+    shard_serves(env, &peer(row)?, row.lo, row.hi)
+}
+/// Which shards the map names for the change's range now, by the keeper;
+/// `None` if it does not say (one before 0.18 does not know the question).
+fn named<E: Env>(env: &mut E, row: &ChangeRow) -> Result<Option<Named>, Error> {
+    let keeper = keeper_of(env)?;
+    Ok(
+        match env.call(&keeper, "named", Named::ask(row.lo, row.hi)) {
+            Ok((200, body)) => Named::decode(&body),
+            _ => None,
+        },
+    )
+}
+/// What a source may delete now.
+enum Proven {
+    /// Rows of this part, which another shard serves.
+    Part(u64, Option<u64>),
+    /// Nothing is left of the range, and every part of it is served.
+    Over,
+    Nothing,
+}
+/// The first part of the range that still has rows here, if another shard
+/// serves it now: the target, all of it, or, once the range has moved on, the
+/// shard the map names for that part. One shard is asked per batch, whatever
+/// the map's size, and each once at the end. That the map no longer holds the
+/// change proves nothing by itself: put back too, it can name this source,
+/// which has nothing to serve but the rows it keeps (and is not asked: it
+/// runs this).
+fn served_elsewhere<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    row: &ChangeRow,
+) -> Result<Proven, Error> {
+    let left = |env: &mut E, lo, hi| -> Result<bool, Error> {
+        Ok(!store.rows_after(env, lo, hi, None, 1, 1)?.0.is_empty())
+    };
+    if target_serves(env, row)? == Some(true) {
+        return Ok(if left(env, row.lo, row.hi)? {
+            Proven::Part(row.lo, row.hi)
+        } else {
+            Proven::Over
+        });
+    }
+    let (names, me) = names_of(env)?;
+    let Some(map) = named(env, row)? else {
+        return Ok(Proven::Nothing);
+    };
+    let serves = |env: &mut E, (lo, hi, shard): &(u64, Option<u64>, String)| {
+        Ok::<_, Error>(
+            *shard != me
+                && names.shard_number(shard).is_some()
+                && shard_serves(env, shard, *lo, *hi)? == Some(true),
+        )
+    };
+    for part in &map.entries {
+        if left(env, part.0, part.1)? {
+            return Ok(if serves(env, part)? {
+                Proven::Part(part.0, part.1)
+            } else {
+                Proven::Nothing
+            });
+        }
+    }
+    for part in &map.entries {
+        if !serves(env, part)? {
+            return Ok(Proven::Nothing);
+        }
+    }
+    // A map covers every point: no entry is no answer.
+    Ok(if map.entries.is_empty() {
+        Proven::Nothing
+    } else {
+        Proven::Over
+    })
+}
+/// The target serves the range, and this source, put back by a restore to
+/// before it knew, serves it too (#919): the target opened it, past the
+/// commit, and may have ended the change since. The source gives way: its
+/// range is set aside, never deleted (it can hold writes taken since the
+/// restore), and the change goes to its end, where the target is asked once
+/// more whether it serves ([`finish`]).
+///
+/// The map decides, by its keeper: the source gives way only once the map
+/// names the target. A change the keeper still grants is committed again,
+/// which a map put back takes again; one it ended is looked up. A keeper
+/// before 0.18 cannot look it up, and the source goes on as it did.
+fn give_way<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    if row.kind != Some(Kind::Move) {
+        let (keeper, op, target) = (keeper_of(env)?, op_of(row)?, peer(row)?);
+        let version = match env.call(&keeper, "commit", u64s(&[op])) {
+            Ok((200, body)) => Some(num(&mut Reader::new(&body))?),
+            Ok((409, body)) if body.starts_with(b"stale:") => named(env, row)?
+                .filter(|m| !m.entries.is_empty() && m.entries.iter().all(|e| e.2 == target))
+                .map(|m| m.version),
+            _ => None,
+        };
+        if version.is_none() {
+            return failed(env, row, now);
+        }
+        row.version = version;
+    }
+    transaction(env, false, |db| {
+        // One cancelled as it was granted has not cut its range out yet.
+        if !ranges_in(db)?
+            .0
+            .iter()
+            .any(|r| r.lo == row.lo && r.hi == row.hi)
+        {
+            cut_out(db, row.lo, row.hi)?;
+        }
+        set_range(db, row.lo, State::Aside, false)?;
+        db.exec("DELETE FROM wasmkeep_shard_delta", &[])
+            .map_err(sql)?;
+        if let Some(version) = row.version {
+            db.exec(
+                "UPDATE wasmkeep_shard_meta SET version = max(version, ?1) WHERE id = 1",
+                &[i(version)],
+            )
+            .map_err(sql)?;
+        }
+        row.step = Step::Finishing;
+        row.closed_at = None;
+        succeeded(row);
+        save(db, row)
+    })?;
+    Ok(Next::Continue)
+}
+/// Whether this source gave way: its range is still here, aside, where a
+/// change that ends has deleted it.
+fn gave_way(db: &mut dyn Db, row: &ChangeRow) -> Result<bool, Error> {
+    let (ranges, _) = ranges_in(db)?;
+    let mine = |r: &Range| r.lo == row.lo && r.state == State::Aside;
+    Ok(row.step == Step::Finishing && ranges.iter().any(mine))
+}
+/// Whether a shard serves all of a range; `None` while a part of it serves
+/// only once the bucket holds that.
+pub(super) fn serves(view: &super::restore::ShardView, lo: u64, hi: Option<u64>) -> Option<bool> {
+    let (mut at, mut held) = (Some(lo), false);
+    for r in view.ranges.iter().filter(|r| r.state == State::Serving) {
+        if at.is_some_and(|p| r.lo <= p && r.hi.is_none_or(|h| p < h)) {
+            (at, held) = (r.hi, held || r.held);
+        }
+    }
+    let all = at.is_none_or(|p| hi.is_some_and(|h| h <= p));
+    (!(all && held)).then_some(all)
+}
+/// The target this source gave way to does not serve the range after all:
+/// it was put back since. The source takes the range back, or no shard
+/// would serve it, and cancels as before.
+fn take_back<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Next, Error> {
+    transaction(env, false, |db| {
+        set_range(db, row.lo, State::Serving, false)?;
+        row.step = Step::Cancelling;
+        row.have = None;
+        save(db, row)
+    })?;
+    failed(env, row, now)
 }
 /// A cancel's end: the target drops what it holds, a page per call, then
 /// the keeper's grant is released.
@@ -1658,10 +1914,20 @@ fn drop_target<E: Env>(env: &mut E, row: &mut ChangeRow, now: u64) -> Result<Nex
     }
     let op = op_of(row)?;
     let target = peer(row)?;
+    // A target that ended the change before this cancel asked it to: it
+    // opened the range, unless an earlier `drop` lost its answer.
+    if matches!(
+        env.call(&target, "progress", u64s(&[op, row.round])),
+        Ok((409, body)) if is_ended(&body)
+    ) && target_serves(env, row)? == Some(true)
+    {
+        return give_way(env, row, now);
+    }
     let body = encode_drop(op, held_in(env));
     match env.call(&target, "drop", body) {
         Ok((200, body)) if body == u64s(&[1]) => {}
         Ok((200, _)) => return Ok(Next::Yield),
+        Ok((409, body)) if is_open(&body) => return give_way(env, row, now),
         _ => return failed(env, row, now),
     }
     let keeper = keeper_of(env)?;
@@ -1811,7 +2077,7 @@ pub(crate) fn serve<E: Env, S: Store>(
         "start" => start(env, body),
         "cancel" => cancel(env, body),
         "status" => status(env, config),
-        "inspect" => super::restore::inspect(env, store),
+        "inspect" => super::restore::inspect(env, store, body),
         "middle" => super::auto::middle(env, store, body),
         "aside" => super::auto::aside(env, store, config, body),
         "repair" => super::repair::serve(env, body),

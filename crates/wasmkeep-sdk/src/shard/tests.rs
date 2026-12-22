@@ -2100,7 +2100,8 @@ fn advice_vectors() {
     let view = |s: &str| {
         let mut p = s.split(' ');
         let (held, marks) = (p.next() == Some("held"), p.next() == Some("0.18"));
-        let ranges = p.next().unwrap().split(',').map(|r| {
+        let ranges = p.next().unwrap().split(',').filter(|r| *r != "-");
+        let ranges = ranges.map(|r| {
             let f: Vec<_> = r.split(':').collect();
             let (lo, hi) = span_of(f[0]);
             RangeView {
@@ -2119,7 +2120,7 @@ fn advice_vectors() {
             let f: Vec<_> = c.split(':').collect();
             let (lo, hi) = span_of(f[2]);
             ChangeView {
-                source: f[0] == "cancelling",
+                source: matches!(f[0], "cancelling" | "cleaning"),
                 op: f[1].parse().ok(),
                 step: if f[0] == "kept" {
                     "incoming".into()
@@ -2181,7 +2182,7 @@ fn advice_vectors() {
         assert_eq!(restore::advice(&names, &report), want, "{line}");
         seen += 1;
     }
-    assert_eq!(seen, 12);
+    assert_eq!(seen, 17);
 }
 
 #[test]
@@ -2226,4 +2227,40 @@ fn kept_vectors() {
         seen += 1;
     }
     assert_eq!(seen, 7);
+}
+
+/// What a source takes as proof that a shard serves a range, and the
+/// keeper's answer to who the map names for it, byte for byte.
+#[test]
+fn a_range_is_served_only_whole_and_in_the_bucket() {
+    let names = Names::new("kv", "m");
+    let serves = |ranges: &str, held: bool, lo, hi| {
+        let mut v = shard_view(&names, ranges).unwrap();
+        v.ranges[0].held = held;
+        change::serves(&v, lo, hi)
+    };
+    let two = "0-8:serving,8-max:serving";
+    assert_eq!(serves(two, false, 4, None), Some(true), "adjacent ranges");
+    assert_eq!(serves(two, true, 4, None), None, "not in the bucket yet");
+    assert_eq!(serves(two, true, 8, None), Some(true), "that one is");
+    assert_eq!(serves("4-8:serving", false, 4, Some(8)), Some(true));
+    assert_eq!(serves("4-8:serving", false, 4, Some(9)), Some(false));
+    assert_eq!(serves("4-8:serving", false, 3, Some(8)), Some(false));
+    assert_eq!(serves("4-8:serving", false, 4, None), Some(false));
+    for state in ["closed", "incoming", "aside"] {
+        let r = serves(&format!("4-8:{state}"), false, 4, Some(8));
+        assert_eq!(r, Some(false), "{state}");
+    }
+
+    let named = keeper::Named {
+        version: 7,
+        entries: vec![(4, Some(8), "kv/m.1".into()), (8, None, "kv/m.2".into())],
+    };
+    let mut w = Writer::default();
+    w.u64(7).u64(2);
+    w.u64(4).u64(8).bytes(b"kv/m.1");
+    w.u64(8).u64(0).bytes(b"kv/m.2");
+    let body = w.finish();
+    assert_eq!(keeper::Named::decode(&body), Some(named));
+    assert_eq!(keeper::Named::decode(&body[..body.len() - 1]), None);
 }

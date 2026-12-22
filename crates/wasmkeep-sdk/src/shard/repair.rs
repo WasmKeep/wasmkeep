@@ -943,6 +943,7 @@ mod node_side {
                         // Fenced, the map names the target: on from the
                         // commit (an open the target refuses as not sealed
                         // sends the copy again, the guard).
+                        c.cancel = c.step == Phase::Closed && c.sealed != c.round;
                         c.step = Phase::Committed;
                         c.version = Some(version);
                         // Past the seal from now on: a copy sent again

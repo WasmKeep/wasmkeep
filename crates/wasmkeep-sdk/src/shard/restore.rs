@@ -790,9 +790,41 @@ pub(crate) fn advice(names: &Names, report: &Report) -> Vec<String> {
             c.peer,
         ));
     }
+    // Past its commit, and the shard the map names does not serve: only a
+    // restore of that shard ends it. A kept copy's was told above.
+    for l in &report.lines {
+        let Line::Lost { shard, op, lo, hi } = l else {
+            continue;
+        };
+        let told = report
+            .lines
+            .iter()
+            .any(|k| matches!(k, Line::Kept { op: o, .. } if o == op));
+        let Some(to) = report.map.as_ref().and_then(|m| m.lookup(*lo)) else {
+            continue;
+        };
+        if told {
+            continue;
+        }
+        let from = names.shard(*shard);
+        let point = if to.target == from {
+            "after the range last came back to it"
+        } else {
+            "after it opened the range"
+        };
+        out.push(format!(
+            "{}: no shard serves it, and no repair ends that. {from} gave it away in change {op} \
+             and deletes nothing more of it until a shard serves it. The map names {to}. Hold the \
+             map (WASMKEEP_SHARD_HOLD={}), export {from}, and put {to} back to a point {point} \
+             (wasmkeep actor restore).",
+            span(*lo, *hi),
+            names.map(),
+            to = to.target,
+        ));
+    }
     // Not clean, and nothing a repair can do while a change waits for the
     // hold: it ends first. Not one whose target serves the range beside its
-    // source (#919), which does not end so.
+    // source, which is told below.
     let mut waits = false;
     if held && !repairs && !report.clean() && out.is_empty() {
         for l in &report.lines {
@@ -813,6 +845,81 @@ pub(crate) fn advice(names: &Names, report: &Report) -> Vec<String> {
                     names.shard(*shard),
                 ));
             }
+        }
+    }
+    let views = || {
+        let shards = report.shards.iter().enumerate();
+        shards.filter_map(|(n, v)| Some((n as u64, v.as_ref()?)))
+    };
+    // A range aside beside a shard that serves all of it: a copy kept, or
+    // the range of a source that gave way to its target (#919). Only once
+    // the rest is over: `clear_aside` drops nothing from a map that is not
+    // clean.
+    let clean = report.clean();
+    for l in report.lines.iter().filter(|_| clean) {
+        let Line::Aside { shard, lo, hi, .. } = l else {
+            continue;
+        };
+        let serving = |v: &ShardView| {
+            v.ranges
+                .iter()
+                .find(|r| {
+                    r.state == State::Serving
+                        && r.lo <= *lo
+                        && r.hi.is_none_or(|h| hi.is_some_and(|x| x <= h))
+                })
+                .cloned()
+        };
+        let (Some((n, by)), Some(own)) = (
+            views().find_map(|(n, v)| Some((n, serving(v)?))),
+            views()
+                .find(|(n, _)| n == shard)
+                .and_then(|(_, v)| v.ranges.iter().find(|r| r.lo == *lo)),
+        ) else {
+            continue;
+        };
+        // Served where the map does not say: half way out, below.
+        if report
+            .lines
+            .iter()
+            .any(|l| matches!(l, Line::Unnamed { shard, .. } if *shard == n))
+        {
+            continue;
+        }
+        let (me, other) = (names.shard(*shard), names.shard(n));
+        out.push(format!(
+            "{me} keeps {} rows of {} aside ({}), a range {other} serves ({}). They can hold \
+             writes {other} does not have. Export {me} (wasmkeep actor export), compare, and write \
+             again through the map each key it holds later. Then, with the map held, \
+             Admin::clear_aside({highest}, {shard}, {lo}, AsideHow::Drop {{ rows: {} }}) deletes \
+             them.",
+            count(own.rows),
+            span(*lo, *hi),
+            latest(own),
+            latest(&by),
+            own.rows.unwrap_or(0),
+        ));
+    }
+    // Under the hold no source moves: one that would give way cannot.
+    for (n, v) in views() {
+        let Some(c) = v.change.as_ref().filter(|c| c.source) else {
+            continue;
+        };
+        let open = views().any(|(_, t)| {
+            t.change
+                .as_ref()
+                .is_some_and(|t| !t.source && t.op == c.op && t.step == "open")
+        });
+        if held && open && c.step == "cancelling" {
+            out.push(format!(
+                "{me} cancels change {}, whose range {} opened: both serve it. Lift the hold: at \
+                 its next step {me} sets its own rows aside and {} serves alone. Then run check \
+                 again.",
+                c.op.unwrap_or(0),
+                c.peer,
+                c.peer,
+                me = names.shard(n),
+            ));
         }
     }
     for l in &report.lines {
@@ -1001,18 +1108,24 @@ fn extend(lines: &mut Vec<Line>, line: Line) {
 }
 
 #[cfg(feature = "actor")]
-pub(crate) use node_side::inspect;
+pub(crate) use node_side::{RANGES_ONLY, inspect};
 #[cfg(feature = "actor")]
 mod node_side {
     use super::super::node::{Db, Env, Store, held_in, int, ranges_in, sql};
     use super::*;
 
+    /// The body of an `inspect` that asks only what the shard serves: no
+    /// row is counted (0.18; a shard before it ignores the body, and
+    /// counts).
+    pub(crate) const RANGES_ONLY: &[u8] = b"ranges";
     /// `inspect`: what `check` reads of a shard, served while the map is
     /// held. Reads only.
     pub(crate) fn inspect<E: Env, S: Store>(
         env: &mut E,
         store: &S,
+        body: &[u8],
     ) -> Result<(u16, Vec<u8>), Error> {
+        let count = body != RANGES_ONLY;
         let held = held_in(env);
         let (ranges, version) = ranges_in(env)?;
         let meta = env
@@ -1028,9 +1141,13 @@ mod node_side {
         );
         let mut views = Vec::new();
         for r in ranges {
-            let size = store.size(env as &mut dyn Db, r.lo, r.hi)?;
+            let size = if count {
+                store.size(env as &mut dyn Db, r.lo, r.hi)?
+            } else {
+                None
+            };
             // Not on every reading of a map with a policy: a second scan.
-            let latest = if held {
+            let latest = if held && count {
                 store.latest(env as &mut dyn Db, r.lo, r.hi)?
             } else {
                 None

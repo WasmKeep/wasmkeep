@@ -2266,6 +2266,8 @@ forgets the change, and those writes are then the operator's to export. If the
 change instead goes on from its commit, the source's cleaning deletes them with
 the rest of the range. A source that has given the change up can also stay
 beside its open target ([#919](https://github.com/WasmKeep/wasmkeep/issues/919)).
+The [next amendment](#amendment-of-2026-12-22-a-restored-source-gives-way) ends
+both.
 
 ### What the source does
 
@@ -2301,8 +2303,9 @@ rows of the target's copy:
 2. **The same `reset` with the copy's token**, its source put back between
    sending it and its arrival. The same rows, for the same reason.
 3. **A `reset` from before a restore of the *target***
-   ([#922](https://github.com/WasmKeep/wasmkeep/issues/922)). It takes a target
-   put back twice, the second time after its source had deleted its rows. The
+   ([#922](https://github.com/WasmKeep/wasmkeep/issues/922)). It takes a copy
+   that the source started again, then a target put back to before that, after its
+   source had deleted its rows. The
    range is then already `lost` to the live map, and the `reset` empties what
    the target had left. The rows are in the target's history.
 
@@ -2316,11 +2319,10 @@ restore again after a `repair`: stay held, wait until `check` lists no `change`,
 then 30 s more. That is the longest a call can wait before it starts at the
 shard it was sent to.
 
-A page of the copy counted short can lose writes when the target is put back
-([#920](https://github.com/WasmKeep/wasmkeep/issues/920)), in 0.17 as here.
-
-After a `repair` ended a kept copy's change, a second restore of the source to
-a point past its commit can read that end as an opening. This was so in 0.17.
+A source put back past its commit can also read a change's end as an opening,
+and delete the only copy ([#930](https://github.com/WasmKeep/wasmkeep/issues/930)):
+after a `repair` or a cancel ended the change, or after the range came back to
+that source. This was so in 0.17. The next amendment ends it.
 
 ### Two copies, neither complete
 
@@ -2418,3 +2420,104 @@ every row, `check` to name it, and a held repair to end it:
 `a_source_put_back_inside_its_round_leaves_a_newer_copy_to_a_repair`,
 `a_source_put_back_between_two_attempts_of_a_page_leaves_the_copy_to_a_repair`
 and `a_source_put_back_before_its_first_page_leaves_the_copy_to_a_repair`.
+
+## Amendment of 2026-12-22: a restored source gives way
+
+Issues [#919](https://github.com/WasmKeep/wasmkeep/issues/919) and
+[#920](https://github.com/WasmKeep/wasmkeep/issues/920). A source put back by
+`actor restore` to before its seal serves its range again. If its target serves
+it too, two shards answer for one range and both take writes. In 0.17 that lasted
+until an operator repaired the map, and `repair` did not end it once the source
+had given its change up. It is wider than a target still finishing the change:
+any restore of a source into a change that has ended since does it.
+
+### The source gives way
+
+At its first call after the restore, a source that has not seen its seal learns
+that its target opened the range (`409 open: ...`), or ended the change and
+serves the range. It then:
+
+1. **Has the map name the target.** It asks its keeper to `commit` the change,
+   which is idempotent and does it again in a map put back too. If the keeper has
+   ended the change, it asks **`named`**, a new question that only reads: which
+   shards does the map name for this range now? If that is not the target alone,
+   the source keeps its range and goes on as before. So the map decides, and two shards never give
+   way to each other.
+2. **Sets its range `aside`**, in the bucket before anything else. Nothing is
+   deleted: it can hold writes taken since the restore.
+3. **Asks the target once more whether it serves the range** (`inspect`), then
+   ends the change at the target and the keeper. A target put back in the meantime
+   does not serve it: the source takes its range back and cancels.
+
+Its outcome is `done: gave way, ...`. `check` has a line `aside`, which does not
+block, and `Admin::advice` says which shard keeps how many rows, up to which
+version, and how to compare and drop them.
+
+A source under the hold takes no step, so it cannot give way. `repair` sets its
+range aside when it is still copying. One already `cancelling` waits for the hold
+to be lifted, and the advice says so. A repair that takes a source on from its
+commit, though it never saw its seal, no longer has it clean writes that its
+target never answered: that range is set aside too.
+
+A keeper before 0.18 does not know `named`. The source then goes on as in 0.17.
+
+`clear_aside` also reopens a range that no other shard has any copy of, though the
+map names another shard: a target put back, and then told to drop its copy, can
+leave the source's aside range as the only one.
+
+### A source deletes only what another shard serves
+
+Issue [#930](https://github.com/WasmKeep/wasmkeep/issues/930). `clean` (P8) is
+the one step that deletes what can be the only copy. It took "that change has
+ended here" as "I opened it". It now deletes a batch only with proof that the
+range is served elsewhere at that moment:
+
+| Answer to `open` | What it proves |
+|---|---|
+| `200` | The target holds the change open, and its range serves, in its bucket. **Proof.** A target put back to its copy sealed in this round opens it with that call. |
+| `stale: that change has ended here` | Nothing: a `done`, a cancel's `drop` or a `repair` ended it. The source asks the target whether it serves the range (`inspect`). If not, the range may have moved on: it asks the keeper who the map names now (`named`), then the shard named for the part it is about to delete. **Proof for that part, if that shard serves all of it, in its bucket**, and is not the source itself. |
+| `not sealed`, `no such change`, `busy`, a refusal by incarnation, `503`, no answer | Nothing. |
+
+That the map no longer holds the change is no proof: after a restore, or once the
+range came back, it can name the source.
+
+Without proof the source keeps its rows and asks again, up to a minute apart. It
+never waits in silence: `check` says `lost` while no shard serves the range, and
+the advice names the shard to put back; if the range is served and the source only
+lacks an answer, `check` says `ungranted`, or `change` while the keeper still
+grants the change. With a keeper before 0.18, a source whose range moved on waits
+so until the keeper is upgraded.
+
+**The cost does not grow with the map.** In the common case (`200`) nothing is
+added. After a restore, a batch costs at most three calls more: the target, the
+keeper, and the one shard named for that part. Each named shard is asked once more
+at the end. These `inspect` calls ask for the ranges only, and count no row
+(`ranges` in the body; a shard before 0.18 ignores it, and counts).
+
+The proof is that the range is served, not that every row is there. If a restore
+took a value from every shard, and a later restore brings it back on a source that
+is cleaning, that value is deleted again. It is in the source's history.
+
+### The guard counts pages by their number
+
+The source compares what its target holds with the pages it answered (section 9).
+It added one per answer, so a page whose answer was lost, and that `progress`
+confirmed, was not counted. A target put back by one page then passed the guard,
+and the writes of that page were on no shard. The count is now the page's number.
+
+### Tests
+
+The random histories of the amendment above now end every restore of a source by
+itself or with one repair, and find none of #919, #920 and #930. In hundreds of
+thousands they still find two losses. Both take a copy that was started again (after
+a restore of the target, or when the source's node died just after a page was
+answered), then a restore of the target to the copy before it: #922, and a copy taken for another that ends at the same page number
+([#932](https://github.com/WasmKeep/wasmkeep/issues/932)), which `check` does not
+see. 0.17 has both. **The hold does not cover #932** when the source is already
+`closed`: `repair` leaves that change alone. A restore to a moment with no change
+running does. Directed cases cover
+every setting of the shard, the hold, a target put back to each of its states
+between its answer and the end, a map and keeper put back to each of theirs, and
+both shards put back to every pair of moments of a split and its merge back: the
+range always has a server. One real `actor restore` on a
+real node shows it end to end.

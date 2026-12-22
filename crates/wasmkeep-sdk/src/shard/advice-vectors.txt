@@ -3,8 +3,8 @@
 # The class is kv and the map m; the keeper grants the source's change, if any. shards, ";"
 # separated: held or free, the SDK (0.18, or 0.17 for any before it),
 # ranges ("," separated, lo-hi:state:version:rows:latest, "-" not known),
-# and a change "WHAT:op:lo-hi:peer": kept (a target that keeps its copy) or
-# cancelling (a source, granted).
+# and a change "WHAT:op:lo-hi:peer": kept (a target that keeps its copy), open
+# (a target), cancelling or cleaning (a source).
 #
 # nothing to add: a clean map that is not held
 1|free 0.18 0-8000000000000000:serving:2:5:40;free 0.18 8000000000000000-max:serving:2:4:41|0-8000000000000000:0,8000000000000000-max:1
@@ -40,3 +40,19 @@
 # held, not clean, and a change that only the hold keeps from ending
 1|held 0.18 0-max:serving:1:9:40 cancelling:3:8000000000000000-max:1;held 0.18 0-8000000000000000:closed:1:0:-|0-8000000000000000:0,8000000000000000-max:1
 -> kv/m.0 is at `cancelling` in change 3, which has to end first, and no shard moves while the map is held: repair does nothing here. Lift the hold, then run check again.
+# a source gave way to its target, or a copy kept was set aside: rows aside
+# beside the shard that serves them, not held then held
+1|free 0.18 0-8000000000000000:serving:2:5:-,8000000000000000-max:aside:1:9:-;free 0.18 8000000000000000-max:serving:2:8:-|0-8000000000000000:0,8000000000000000-max:1
+-> kv/m.0 keeps 9 rows of 8000000000000000-max aside (no version known), a range kv/m.1 serves (no version known). They can hold writes kv/m.1 does not have. Export kv/m.0 (wasmkeep actor export), compare, and write again through the map each key it holds later. Then, with the map held, Admin::clear_aside(1, 0, 9223372036854775808, AsideHow::Drop { rows: 9 }) deletes them.
+1|held 0.18 0-max:serving:1:9:40;held 0.18 8000000000000000-max:aside:0:4:44|0-max:0
+-> kv/m.1 keeps 4 rows of 8000000000000000-max aside (latest version 44), a range kv/m.0 serves (latest version 40). They can hold writes kv/m.0 does not have. Export kv/m.1 (wasmkeep actor export), compare, and write again through the map each key it holds later. Then, with the map held, Admin::clear_aside(1, 1, 9223372036854775808, AsideHow::Drop { rows: 4 }) deletes them.
+-> Clean. Lift the hold, then run check again: a shard put back in the middle of a change can read as in progress until its peer hears from it, and the peer then keeps its copy. If check says so, hold the map and run repair once more.
+# two servers, the source cancelling under the hold
+1|held 0.18 0-8000000000000000:serving:1:5:30,8000000000000000-max:serving:1:9:40 cancelling:3:8000000000000000-max:1;held 0.18 8000000000000000-max:serving:2:8:44 open:3:8000000000000000-max:0|0-8000000000000000:0,8000000000000000-max:1
+-> kv/m.0 cancels change 3, whose range kv/m.1 opened: both serve it. Lift the hold: at its next step kv/m.0 sets its own rows aside and kv/m.1 serves alone. Then run check again.
+# lost: the map names the target, put back to before it opened, then the
+# source itself, put back to a change before the range came back to it
+1|held 0.18 0-8000000000000000:serving:2:5:40,8000000000000000-max:closed:1:9:40 cleaning:3:8000000000000000-max:1;held 0.18 -|0-8000000000000000:0,8000000000000000-max:1
+-> 8000000000000000-max: no shard serves it, and no repair ends that. kv/m.0 gave it away in change 3 and deletes nothing more of it until a shard serves it. The map names kv/m.1. Hold the map (WASMKEEP_SHARD_HOLD=m), export kv/m.0, and put kv/m.1 back to a point after it opened the range (wasmkeep actor restore).
+1|free 0.18 0-8000000000000000:serving:2:5:-,8000000000000000-max:closed:1:9:- cleaning:3:8000000000000000-max:1;free 0.18 -|0-max:0
+-> 8000000000000000-max: no shard serves it, and no repair ends that. kv/m.0 gave it away in change 3 and deletes nothing more of it until a shard serves it. The map names kv/m.0. Hold the map (WASMKEEP_SHARD_HOLD=m), export kv/m.0, and put kv/m.0 back to a point after the range last came back to it (wasmkeep actor restore).
