@@ -129,6 +129,8 @@ mod golden_trace;
 #[path = "idle_pass.rs"]
 mod idle_pass;
 mod ingress_limits;
+#[path = "judging.rs"]
+mod judging;
 #[path = "legacy_layout.rs"]
 mod legacy_layout;
 #[path = "listings.rs"]

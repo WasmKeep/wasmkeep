@@ -945,11 +945,41 @@ impl LeaseHold {
     /// Keeps `origin_ms` as the record's idle origin at this hold's
     /// release (ADR 0030, decision 8): a hold that judged a sweep record
     /// ran no code, and must not make an idle actor look active. Only a
-    /// record in the recorded-head format carries it.
+    /// record in the recorded-head format carries it. What comes after on
+    /// the same hold ends it ([`Self::used`]).
     pub(crate) fn keep_idle_since(&self, origin_ms: u64) {
         if let Some(hold) = self.cell.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
             hold.head.idle_since_ms = Some(origin_ms);
         }
+    }
+
+    /// Something else than a judgement is about to run on this hold: its
+    /// release begins a new idle period, whatever origin a judgement kept.
+    /// A verified activation does the same (`hold_cell::verify`), but only
+    /// once, and before the judgement.
+    pub(crate) fn used(&self) {
+        let kept = self
+            .cell
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+            .and_then(|hold| hold.head.idle_since_ms.take());
+        if kept.is_some() {
+            self.cluster
+                .judged
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&*self.key);
+        }
+    }
+
+    /// Whether its release would carry an idle origin from before it.
+    pub(crate) fn keeps_idle_since(&self) -> bool {
+        self.cell
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|hold| hold.head.idle_since_ms.is_some())
     }
 
     /// The generation this node holds, while it holds it.

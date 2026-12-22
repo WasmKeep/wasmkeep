@@ -6,8 +6,8 @@
 //! Every removal is judged first, at the second and last listings too: a
 //! job in the actor's mailbox that runs no guest code (an acquisition only
 //! of a record naming nobody, as idle expiry acquires, or the hold already
-//! here; a restore; the fence; a read of the incarnation an instance would
-//! use). Another incarnation sweeps; the same one drops the record in the
+//! here; a restore; a read of the incarnation an instance would use; the
+//! fence, if that is the record's). Another incarnation sweeps; the same one drops the record in the
 //! mailbox, on the version listed, and touches no file; no judgement for
 //! 25 hours drops the record and touches no file either.
 
@@ -22,8 +22,8 @@ const JUDGE_WAIT: Duration = Duration::from_secs(60);
 impl ActorState {
     /// Judges a sweep record of `recorded` incarnation (`listed`, as the
     /// pass listed it): `None` when this job could not tell (held
-    /// elsewhere, a refused or failed acquisition or restore, the fence not
-    /// uploaded). A `NotDeleted` record is dropped here, in the mailbox,
+    /// elsewhere, a refused or failed acquisition or restore, a fence it
+    /// needs not uploaded). A `NotDeleted` record is dropped here, in the mailbox,
     /// and only if it is still the version listed: a delete that rewrote
     /// it since keeps it.
     pub(super) async fn judge_files(
@@ -69,19 +69,28 @@ impl ActorState {
             blob_sweep::Start::Use(i) => Some(i),
             blob_sweep::Start::Draw => None,
         };
-        // What was restored is the state only once this hold's own upload
-        // ends the history: until then a late reset could still land.
-        let fenced = self.fence().await;
+        let judged = blob_sweep::judge(&listed.incarnation, current.as_deref());
+        let sure = match judged {
+            // The delete is in the history this hold restored, and every
+            // later state keeps or replaces its incarnation: nothing that
+            // lands now brings the record's back. Nothing is written: a
+            // fence above the delete's reset would make the actor look
+            // written since, never removed as ended (ADR 0054), and deleted
+            // again by idle expiry, with a new record to judge, each time.
+            Judged::Deleted => self.held.as_ref().is_some_and(Held::is_valid),
+            // It is the state only once this hold's own upload ends the
+            // history: until then a late reset could still land.
+            Judged::NotDeleted => self.fence().await,
+        };
         // Last, after the restore's verification and the fence: the
         // release writes the idle origin the record had (decision 8).
         if let (Some(origin), Some(h)) = (kept_origin, self.held.as_ref()) {
             h.lease().keep_idle_since(origin);
             cluster.note_judged(&self.address);
         }
-        if !fenced {
+        if !sure {
             return None;
         }
-        let judged = blob_sweep::judge(&listed.incarnation, current.as_deref());
         if judged == Judged::NotDeleted {
             let blobs = self.blobs()?;
             match blobs.drop_record_if_listed(&listed).await {

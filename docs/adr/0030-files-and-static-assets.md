@@ -658,6 +658,24 @@ once a minute and, for each record:
   later leaks its file; the docs give a bucket lifecycle rule for
   `state/*/*/blobs/` as the backstop for such strays.
 
+  **Amendment (2026-12-22, 0.17.6): a judgement that finds the delete done
+  writes nothing.** The fence is needed only to answer that the delete did
+  not happen. An incarnation other than the record's is in the history the
+  hold restored, and every later state keeps it or replaces it: no late
+  upload brings the record's back. A fence above the delete's reset had a
+  cost: the removal of ended actors (ADR 0054) took the actor for one
+  written since and never removed it, and idle expiry, for a class with a
+  limit, deleted it again, which left a new record to judge, again and
+  again.
+
+  **Amendment (2026-12-22, 0.17.6): what runs on the judgement's hold
+  ends its idle origin.** The hold keeps the record's `idle-since` for its
+  release, since judging is not activity. An event that waited behind the
+  job in the mailbox runs on that same hold, already restored, and its
+  release wrote the old origin back: the actor was expired by it, however
+  recent the event. `ensure_owner_with`, where every event and every other
+  job takes the actor, now ends the origin on a hold it finds.
+
   **Correction (2026-12-22, #898).** Before 0.17.6 the pass read the
   ownership record of an actor nobody holds without the bucket's prefix:
   under a prefix it found none, judged nothing, and every such record aged

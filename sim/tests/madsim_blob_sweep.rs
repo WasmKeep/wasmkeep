@@ -330,17 +330,25 @@ impl World {
         self.swept += 1;
     }
 
-    /// The judging hold: restore, fence, read the incarnation an instance
-    /// would use (`None`: a fresh one).
+    /// The judging hold: restore, read the incarnation an instance would
+    /// use (`None`: a fresh one), and fence only to answer that the delete
+    /// did not happen. One that did is answered with nothing written: a
+    /// reset still in flight may land after that.
     fn judge(&mut self, recorded: &str) -> Judged {
         self.lapse();
-        if let Some(late) = self.late_reset.take()
+        // Landed before the restore, or still in flight.
+        if self.late_reset.is_some()
             && self.rng.chance(50)
+            && let Some(late) = self.late_reset.take()
         {
             self.history.push(late);
         }
         let head = self.head().clone();
-        blob_sweep::judge(recorded, self.effective(&head).as_deref())
+        let judged = blob_sweep::judge(recorded, self.effective(&head).as_deref());
+        if judged == Judged::NotDeleted {
+            self.late_reset = None;
+        }
+        judged
     }
 
     fn sweep_pass(&mut self) {
