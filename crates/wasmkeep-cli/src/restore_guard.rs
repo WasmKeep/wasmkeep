@@ -1,0 +1,712 @@
+//! `actor restore` of one actor of a sharded map (ADR 0049): refused while
+//! the map is not held, unless the operator accepts what that can cost.
+//!
+//! A split or a merge moves rows between two shards that trust each other's
+//! last word. Put back alone, one of them forgets its own, and the other
+//! deletes, or serves, on the strength of it. The guide's order avoids that:
+//! hold, wait, a quiet moment, `check`, `repair`, lift.
+use anyhow::bail;
+use wasmkeep_storage::{ActorDb, SqlValue};
+
+/// The shard class's configuration value that holds its maps, as the SDKs
+/// read it.
+const HOLD: &str = "WASMKEEP_SHARD_HOLD";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Shard,
+    Keeper,
+    Directory,
+}
+/// An actor's part in a sharded map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Member {
+    part: Part,
+    /// The class of the map's shards and keeper: the one whose
+    /// configuration holds the map.
+    class: String,
+    map: String,
+    /// A split or a merge was running, by this database.
+    pub(crate) changing: bool,
+}
+impl Member {
+    /// The map's keeper, `(class, name)`: it lists the map's changes.
+    pub(crate) fn keeper(&self) -> (&str, &str) {
+        (&self.class, &self.map)
+    }
+}
+
+/// How far from a change a moment must be: a shard finishes its part a
+/// little after the keeper has written the end. As long as a call may still
+/// arrive, too: the wait after a hold.
+const MARGIN_MS: i64 = 30_000;
+
+/// A map's changes as its keeper lists them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Changes {
+    /// When each began, and ended (`None`: it runs).
+    all: Vec<(i64, Option<i64>)>,
+    /// No change since this time is missing (`None`: any may be).
+    since: Option<i64>,
+}
+/// A moment against a map's changes.
+#[derive(Debug, PartialEq, Eq)]
+enum Near {
+    /// No change ran then, nor within the margin.
+    Quiet,
+    Busy,
+    /// The list does not say, and why.
+    Unknown(&'static str),
+}
+impl Changes {
+    /// From the keeper's database; one that is no keeper's lists none.
+    ///
+    /// A keeper forgets its oldest requests, the ones it refused counted
+    /// with the changes. They are numbered one by one, so the list is whole
+    /// from the last gap on. One that was itself put back may have forgotten
+    /// any: a restore before 0.18 left no trace of itself.
+    pub(crate) fn of(db: &mut ActorDb) -> anyhow::Result<Self> {
+        let rows = rows(
+            db,
+            "wasmkeep_shard_grants",
+            "SELECT seq, op, begun, ended FROM wasmkeep_shard_grants ORDER BY seq DESC",
+        )?;
+        let int = |v: Option<&SqlValue>| match v {
+            Some(SqlValue::Integer(n)) => Some(*n),
+            _ => None,
+        };
+        // A keeper that was asked nothing yet has nothing to have forgotten.
+        let keeper = self::rows(
+            db,
+            "wasmkeep_shard_keeper",
+            "SELECT 1 FROM wasmkeep_shard_keeper",
+        )?;
+        let mut since = (rows.is_empty() && !keeper.is_empty()).then_some(i64::MIN);
+        let (mut all, mut next) = (Vec::new(), None);
+        for row in &rows {
+            let (Some(seq), Some(begun)) = (int(row.first()), int(row.get(2))) else {
+                anyhow::bail!("a row of the keeper's list does not read");
+            };
+            if next.is_none_or(|n| n == seq) {
+                next = Some(seq - 1);
+                since = Some(if seq == 1 { i64::MIN } else { begun });
+            }
+            if int(row.get(1)).is_some() {
+                all.push((begun, int(row.get(3))));
+            }
+        }
+        let restored = db.meta(wasmkeep_cluster::incarnation::RESTORES_KEY)?;
+        let restored = restored.is_some_and(|n| n != "0");
+        Ok(Self {
+            since: since.filter(|_| !restored),
+            all,
+        })
+    }
+    fn near(&self, ms: i64) -> impl Iterator<Item = &(i64, Option<i64>)> {
+        self.all.iter().filter(move |(begun, ended)| {
+            begun.saturating_sub(MARGIN_MS) <= ms
+                && ended.is_none_or(|e| ms <= e.saturating_add(MARGIN_MS))
+        })
+    }
+    fn at(&self, ms: i64) -> Near {
+        if self.near(ms).next().is_some() {
+            return Near::Busy;
+        }
+        match self.since {
+            None => Near::Unknown("the keeper was itself put back, or is not there"),
+            Some(since) if ms < since => {
+                Near::Unknown("it is older than the changes the keeper still lists")
+            }
+            Some(_) => Near::Quiet,
+        }
+    }
+    /// The nearest whole seconds before and after `ms` that are quiet by
+    /// this list, each judged as it will be given.
+    fn quiet_around(&self, ms: i64) -> [Option<i64>; 2] {
+        let whole = |ms: i64| ms - ms.rem_euclid(1_000);
+        let mut before = whole(ms);
+        while let Some(begun) = self.near(before).map(|c| c.0).min() {
+            before = whole(begun.saturating_sub(MARGIN_MS + 1));
+        }
+        let mut after = Some(whole(ms) + 1_000);
+        while let Some(at) = after {
+            let Some(ends) = self
+                .near(at)
+                .map(|c| c.1)
+                .max_by_key(|e| e.unwrap_or(i64::MAX))
+            else {
+                break;
+            };
+            after = ends.map(|e| whole(e.saturating_add(MARGIN_MS)) + 1_000);
+        }
+        [Some(before), after].map(|m| m.filter(|m| self.at(*m) == Near::Quiet))
+    }
+}
+
+/// The moment asked for, and what is known of it.
+pub(crate) struct Moment {
+    pub(crate) ms: i64,
+    /// The keeper's list, or why it could not be read.
+    pub(crate) changes: Result<Changes, String>,
+}
+impl Moment {
+    /// Whether a change of the map ran then, by the actor's own database or
+    /// by the keeper's list.
+    fn is(&self, member: &Member) -> (Near, String) {
+        if member.changing {
+            return (Near::Busy, String::new());
+        }
+        match &self.changes {
+            Ok(changes) => (changes.at(self.ms), String::new()),
+            Err(e) => (
+                Near::Unknown("the keeper's list could not be read"),
+                format!(": {e}"),
+            ),
+        }
+    }
+    /// The moments worth offering in its place, none after `now`: whoever
+    /// offers one first sees that this actor's history has it, and that no
+    /// change ran in it.
+    pub(crate) fn others(&self, member: &Member, now: i64) -> [Option<i64>; 2] {
+        match &self.changes {
+            Ok(changes) if self.is(member).0 == Near::Busy => {
+                let around = changes.quiet_around(self.ms);
+                around.map(|m| m.filter(|m| *m <= now))
+            }
+            _ => [None, None],
+        }
+    }
+}
+pub(crate) fn now_ms() -> i64 {
+    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp_millis()
+}
+fn time(ms: i64) -> String {
+    let at = chrono::DateTime::from_timestamp_millis(ms);
+    at.map_or(format!("{ms} ms"), |t| {
+        t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    })
+}
+
+/// What `sql` gives, or nothing if `table` is not there.
+fn rows(db: &mut ActorDb, table: &str, sql: &str) -> anyhow::Result<Vec<Vec<SqlValue>>> {
+    let there = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+        &[SqlValue::Text(table.into())],
+    )?;
+    Ok(if there.values.is_empty() {
+        Vec::new()
+    } else {
+        db.query(sql, &[])?.values
+    })
+}
+
+/// `MAP.<n>`, `n` written without a leading zero.
+fn shard_name(name: &str) -> Option<&str> {
+    let (map, n) = name.split_once('.')?;
+    let number: u64 = n.parse().ok()?;
+    (number.to_string() == n).then_some(map)
+}
+
+/// What the actor `class/name` is, by the tables its database holds: those
+/// of the Rust and TypeScript SDKs, which share them. The name alone proves
+/// nothing (`cart/user.42`), and a directory is also a pattern of its own.
+pub(crate) fn member(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Member>> {
+    let mut rows = |table: &str, sql: &str| rows(db, table, sql);
+    let of = |part, class: &str, map: &str, changing| {
+        Some(Member {
+            part,
+            class: class.to_owned(),
+            map: map.to_owned(),
+            changing,
+        })
+    };
+    let keeper = rows(
+        "wasmkeep_shard_keeper",
+        "SELECT current FROM wasmkeep_shard_keeper",
+    )?;
+    if let Some(row) = keeper.first() {
+        let changing = row.first().is_some_and(|v| *v != SqlValue::Null);
+        return Ok(of(Part::Keeper, class, name, changing));
+    }
+    if let Some(map) = shard_name(name) {
+        let meta = rows("wasmkeep_shard_meta", "SELECT id FROM wasmkeep_shard_meta")?;
+        let ranges = rows(
+            "wasmkeep_shard_ranges",
+            "SELECT 1 FROM wasmkeep_shard_ranges LIMIT 1",
+        )?;
+        if !meta.is_empty() || !ranges.is_empty() {
+            let change = rows(
+                "wasmkeep_shard_change",
+                "SELECT 1 FROM wasmkeep_shard_change LIMIT 1",
+            )?;
+            return Ok(of(Part::Shard, class, map, !change.is_empty()));
+        }
+    }
+    let owner = rows(
+        "wasmkeep_directory_map",
+        "SELECT owner FROM wasmkeep_directory_map",
+    )?;
+    let target = rows(
+        "wasmkeep_directory_entries",
+        "SELECT target FROM wasmkeep_directory_entries LIMIT 1",
+    )?;
+    let text = |rows: &[Vec<SqlValue>]| match rows.first().and_then(|r| r.first()) {
+        Some(SqlValue::Text(t)) => Some(t.clone()),
+        _ => None,
+    };
+    let (Some(owner), Some(target)) = (text(&owner), text(&target)) else {
+        return Ok(None);
+    };
+    // The keeper `CLASS/MAP` owns it, and its entries are `CLASS/MAP.<n>`.
+    Ok(target.split_once('/').and_then(|(class, name)| {
+        let map = shard_name(name)?;
+        let keeper = format!("{class}/{map}");
+        let owned = owner == keeper || owner.ends_with(&format!("/{keeper}"));
+        owned.then(|| of(Part::Directory, class, map, false))?
+    }))
+}
+
+/// Whether the hold's value names `map`, as the SDKs read it.
+fn names(value: &str, map: &str) -> bool {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .any(|m| m == "*" || m == map)
+}
+
+/// The hold's value with `map` added: the file deployed replaces the one
+/// before, so the maps already held stay in it.
+fn with(value: Option<&str>, map: &str) -> String {
+    match value.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(held) => format!("{held},{map}"),
+        None => map.to_owned(),
+    }
+}
+
+/// What the guard needs of the command.
+pub(crate) struct Asked<'a> {
+    pub(crate) app: &'a wasmkeep_server::apps::AppRef,
+    /// `TENANT/APP`.
+    pub(crate) app_name: &'a str,
+    pub(crate) bucket: &'a str,
+    /// `CLASS/NAME`.
+    pub(crate) actor: &'a str,
+    pub(crate) moment: Moment,
+    /// Quiet moments before and after it, which this actor's history has.
+    pub(crate) others: [Option<i64>; 2],
+    /// `--accept-lost-writes`.
+    pub(crate) accepted: bool,
+}
+impl Asked<'_> {
+    /// Why the moment asked for is no good, and which are.
+    fn busy(&self) -> String {
+        let mut text = format!(
+            "At the moment you chose ({}), a split or a merge of the map was running, or was less \
+             than 30 s away. The hold does not help there: this actor would be put back into a \
+             change that another shard has finished since, repair can take it for one still \
+             running, and writes are lost once the hold is lifted.",
+            time(self.moment.ms)
+        );
+        let [before, after] = self.others;
+        if let Some(ms) = before {
+            text += &format!(
+                " --at {} is before it: a range that this actor received since is then gone from it.",
+                time(ms)
+            );
+        }
+        if let Some(ms) = after {
+            text += &format!(
+                " --at {} is after it: a range that this actor gave away in it stays given.",
+                time(ms)
+            );
+        }
+        if before.is_none() && after.is_none() {
+            text += " The keeper's status lists the last changes: choose a moment at least 30 s \
+                     from any.";
+        }
+        text + " Only the way out of a range that check says is lost, stale or served by two is a \
+                restore into or beside a change: for that one, with the map held, this refusal is \
+                expected, and --accept-lost-writes is the way."
+    }
+}
+
+/// Refuses the restore of a map's actor while the map is not held, or to a
+/// moment in a change, or says what is left to do. Nothing is written before
+/// this answers.
+pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<()> {
+    let Member {
+        part, class, map, ..
+    } = member;
+    let actor = asked.actor;
+    let what = match part {
+        Part::Shard => format!("{actor} is a shard of the sharded map {map}"),
+        Part::Keeper => format!("{actor} is the keeper of the sharded map {map}"),
+        Part::Directory => {
+            format!("{actor} is the directory of the sharded map {map} (class {class})")
+        }
+    };
+    let mut value = None;
+    let why = match asked.app.deployed_config(class).await {
+        Ok(config) => {
+            value = config.and_then(|c| c.get(HOLD).cloned());
+            match &value {
+                Some(v) if names(v, map) => None,
+                Some(v) => Some(format!(
+                    "{HOLD} is {v:?} in the deployed configuration of {class}, which does not \
+                     name it"
+                )),
+                None => Some(format!(
+                    "the deployed configuration of {class} does not set {HOLD}"
+                )),
+            }
+        }
+        Err(e) => Some(format!(
+            "the deployed configuration of {class} could not be read: {e}"
+        )),
+    };
+    let (near, detail) = asked.moment.is(member);
+    let busy = (near == Near::Busy).then(|| asked.busy());
+    if let Near::Unknown(why) = near {
+        eprintln!(
+            "warning: could not check whether a split or a merge was running at the moment you \
+             chose ({}): {why}{detail}. If one was, or was less than 30 s away, writes can be \
+             lost, held or not.",
+            time(asked.moment.ms)
+        );
+    }
+    let list = format!(
+        "wasmkeep actor list {} {class} --map {map} --bucket {}",
+        asked.app_name, asked.bucket
+    );
+    let after = format!(
+        "`{list}` gives the highest shard number. With it, call Admin::check, then Admin::repair, \
+         from your app's code (the sharded-kv example: POST admin/check?highest=N, then \
+         admin/repair?highest=N)."
+    );
+    let Some(why) = why else {
+        if let Some(busy) = &busy {
+            if !asked.accepted {
+                bail!("{what}, which is held. {busy} Nothing was changed.");
+            }
+            eprintln!("warning: {busy}");
+        }
+        // A call sent before the hold may still arrive: before 0.18 a held
+        // shard obeys it.
+        let taken = asked.app.deployed_at_ms().await.ok();
+        let now = now_ms();
+        let age = taken.map(|at| now.saturating_sub(at) / 1_000);
+        if let Some(age) = age.filter(|age| *age * 1_000 < MARGIN_MS)
+            && !asked.accepted
+        {
+            bail!(
+                "{what}, which is held, by a configuration deployed {age} s ago. A call sent \
+                 before every node took it can still arrive. Wait until at least 30 s after the \
+                 last node has taken it, then run this again. Nothing was changed."
+            );
+        }
+        let age = age.map_or_else(
+            || "at a time that could not be read".to_owned(),
+            |age| format!("{age} s ago"),
+        );
+        println!(
+            "{what}, which is held: {HOLD} names it in the configuration deployed {age}. A node's \
+             own --env, or a secret of that name, wins over it, and this command sees neither. \
+             After this restore: {after} Lift the hold only once check is clean."
+        );
+        return Ok(());
+    };
+    if asked.accepted {
+        eprintln!(
+            "warning: {what}, and the map is not known to be held ({why}). Restoring it now can \
+             lose acknowledged writes, and leave two shards serving one range. After it: {after}"
+        );
+        if let Some(busy) = busy {
+            eprintln!("warning: {busy}");
+        }
+        return Ok(());
+    }
+    bail!(
+        "{what}, and the map is not known to be held: {why}. Restoring one actor of a map that \
+         runs can lose acknowledged writes, and leave two shards serving one range. Nothing was \
+         changed. In this order:\n\
+         1. Hold the map: set {HOLD}={hold} in the configuration of {class} (the whole file: it \
+         replaces the one deployed), and `wasmkeep deploy --app {app} --config {class}=FILE \
+         --bucket {bucket}`.\n\
+         2. Wait until 30 s after the last node has taken it.\n\
+         3. Run this command again, {when}\n\
+         4. {after}\n\
+         5. Lift the hold only once check is clean. If it does not get clean, stay held, \
+         and see the guide.\n\
+         The guide: docs/deploy/backup-and-restore.md, \"A sharded key-value store\". To restore \
+         without all this, and lose what it can lose: --accept-lost-writes.",
+        app = asked.app_name,
+        bucket = asked.bucket,
+        hold = with(value.as_deref(), map),
+        when = busy.map_or_else(
+            || "with a moment when no split or merge was running, at least 30 s away from any. \
+                The keeper's status lists the last ones."
+                .to_owned(),
+            |busy| format!("with another moment. {busy}"),
+        ),
+    )
+}
+
+/// Whether the actor is part of a map could not be read.
+pub(crate) fn unknown(actor: &str, why: &str) -> String {
+    format!(
+        "warning: could not check whether {actor} is part of a sharded map ({why}). If it is a \
+         shard, a keeper or a directory of one, this restore can lose acknowledged writes unless \
+         the map is held first (docs/deploy/backup-and-restore.md, \"A sharded key-value store\")."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const META: &str = "CREATE TABLE wasmkeep_shard_meta (id INTEGER PRIMARY KEY)";
+    const RANGES: &str = "CREATE TABLE wasmkeep_shard_ranges (lo BLOB PRIMARY KEY, state TEXT)";
+    const CHANGE: &str = "CREATE TABLE wasmkeep_shard_change (id INTEGER PRIMARY KEY, op INTEGER)";
+    const KEEPER: &str =
+        "CREATE TABLE wasmkeep_shard_keeper (id INTEGER PRIMARY KEY, current INTEGER)";
+    const MAP: &str = "CREATE TABLE wasmkeep_directory_map (id INTEGER PRIMARY KEY, owner TEXT)";
+    const ENTRIES: &str =
+        "CREATE TABLE wasmkeep_directory_entries (lo BLOB PRIMARY KEY, target TEXT)";
+
+    fn of(class: &str, name: &str, sql: &[&str]) -> Option<Member> {
+        database(class, name, sql, |db| member(db, class, name).unwrap())
+    }
+    fn database<T>(
+        class: &str,
+        name: &str,
+        sql: &[&str],
+        read: impl FnOnce(&mut ActorDb) -> T,
+    ) -> T {
+        let dir = tempfile::tempdir().unwrap();
+        let state = wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "t".into(),
+        };
+        let config = wasmkeep_storage::StorageConfig::new(dir.path());
+        let mut db = wasmkeep_storage::Storage::new(config, state)
+            .open(class, name)
+            .unwrap();
+        for sql in sql {
+            db.exec(sql, &[]).unwrap();
+        }
+        read(&mut db)
+    }
+    #[allow(clippy::unnecessary_wraps, reason = "compared with `of`")]
+    fn part(part: Part, changing: bool) -> Option<Member> {
+        Some(Member {
+            part,
+            class: "kv".into(),
+            map: "users".into(),
+            changing,
+        })
+    }
+
+    /// By what its database holds, never by its name: a cart called
+    /// `users.3`, a class called `kv` and a directory of its own are none.
+    #[test]
+    fn a_maps_actors_are_known_by_their_tables() {
+        let row = "INSERT INTO wasmkeep_shard_meta VALUES (1)";
+        let range = "INSERT INTO wasmkeep_shard_ranges VALUES (x'00', 'serving')";
+        let shard = part(Part::Shard, false);
+        assert_eq!(of("kv", "users.3", &[META, row]), shard);
+        assert_eq!(of("kv", "users.3", &[RANGES, range]), shard);
+        assert_eq!(of("kv", "users.3", &[]), None);
+        assert_eq!(of("kv", "users.3", &[META, RANGES, CHANGE]), None);
+        assert_eq!(of("kv", "users.03", &[META, row]), None);
+        let change = "INSERT INTO wasmkeep_shard_change VALUES (1, 4)";
+        let all = [META, row, CHANGE, change];
+        assert_eq!(of("kv", "users.3", &all), part(Part::Shard, true));
+
+        let keeper = |current: &str| {
+            let row = format!("INSERT INTO wasmkeep_shard_keeper VALUES (1, {current})");
+            of("kv", "users", &[KEEPER, &row])
+        };
+        assert_eq!(keeper("NULL"), part(Part::Keeper, false));
+        assert_eq!(keeper("7"), part(Part::Keeper, true));
+        assert_eq!(of("kv", "users", &[KEEPER]), None);
+
+        let directory = |owner: &str, target: &str| {
+            let map = format!("INSERT INTO wasmkeep_directory_map VALUES (1, '{owner}')");
+            let entry =
+                format!("INSERT INTO wasmkeep_directory_entries VALUES (x'00', '{target}')");
+            of("directory", "shard:users", &[MAP, &map, ENTRIES, &entry])
+        };
+        for owner in ["kv/users", "acme/kv/users"] {
+            assert_eq!(
+                directory(owner, "kv/users.0"),
+                part(Part::Directory, false),
+                "{owner}"
+            );
+        }
+        for (owner, target) in [
+            ("routes/main", "kv/users.0"),
+            ("kv/users", "rooms/lobby"),
+            ("kv/users", "kv/users"),
+            ("xkv/users", "kv/users.0"),
+        ] {
+            assert_eq!(directory(owner, target), None, "{owner} {target}");
+        }
+    }
+
+    #[test]
+    fn the_hold_is_read_as_the_shards_read_it() {
+        for (value, held) in [
+            ("users", true),
+            ("carts, users", true),
+            ("carts users", true),
+            ("*", true),
+            ("", false),
+            ("users2", false),
+            ("users.0", false),
+        ] {
+            assert_eq!(names(value, "users"), held, "{value:?}");
+        }
+    }
+
+    fn listed(all: &[(i64, Option<i64>)], since: Option<i64>) -> Changes {
+        let all = all.to_vec();
+        Changes { all, since }
+    }
+
+    /// Each moment is judged by the changes near it. Those offered in its
+    /// place are judged as they are given, in whole seconds.
+    #[test]
+    fn a_quiet_moment_is_far_from_any_change() {
+        let all = [
+            (1_000_000, Some(1_010_000)),
+            (1_060_000, Some(1_070_500)),
+            (2_000_000, None),
+        ];
+        let changes = listed(&all, Some(i64::MIN));
+        for (ms, busy) in [
+            (969_999, false),
+            (970_000, true),
+            (1_040_000, true),
+            (1_100_500, true),
+            (1_100_501, false),
+            (9_000_000, true),
+        ] {
+            assert_eq!(changes.at(ms) == Near::Busy, busy, "{ms}");
+        }
+        // The change that runs has no other side.
+        let around = |ms| changes.quiet_around(ms);
+        assert_eq!(around(9_000_000), [Some(1_969_000), None]);
+        // The two first are too close to leave a moment between them.
+        assert_eq!(around(1_065_000), [Some(969_000), Some(1_101_000)]);
+        assert_eq!(around(1_005_000), [Some(969_000), Some(1_101_000)]);
+        // Rounded, a moment can fall back into the change before.
+        let tight = [(1_000_000, Some(1_000_200)), (1_060_900, Some(1_061_000))];
+        let tight = listed(&tight, Some(i64::MIN));
+        assert_eq!(tight.at(1_030_899), Near::Quiet);
+        assert_eq!(tight.quiet_around(1_060_900)[0], Some(969_000));
+    }
+
+    /// The list vouches only for what it cannot have forgotten: a moment
+    /// before that is not known, and is never offered.
+    #[test]
+    fn a_moment_older_than_the_list_is_not_known() {
+        let schema = "CREATE TABLE wasmkeep_shard_grants (seq INTEGER PRIMARY KEY, op INTEGER, begun INTEGER, ended INTEGER)";
+        let grants = |rows: &str, more: &[&str]| {
+            let rows = format!("INSERT INTO wasmkeep_shard_grants VALUES {rows}");
+            let sql = [&[schema, &rows], more].concat();
+            database("kv", "users", &sql, Changes::of)
+        };
+        // A change, one that runs, and a refused request, all numbered.
+        let whole = grants("(1, 1, 10, 20), (2, 2, 30, NULL), (3, NULL, 40, NULL)", &[]);
+        let all = [(30, None), (10, Some(20))];
+        assert_eq!(whole.unwrap(), listed(&all, Some(i64::MIN)));
+        // The oldest are gone: refusals took their room. One kept for its
+        // caller stands before the gap, and vouches for nothing.
+        let gap = grants(
+            "(7, 1, 1000000, 1001000), (90, NULL, 5000000, NULL), (91, 9, 6000000, 6001000)",
+            &[],
+        );
+        let gap = gap.unwrap();
+        assert_eq!(gap.since, Some(5_000_000));
+        assert_eq!(gap.at(1_000_500), Near::Busy);
+        assert!(matches!(gap.at(3_000_000), Near::Unknown(_)));
+        assert_eq!(
+            gap.quiet_around(6_000_500),
+            [Some(5_969_000), Some(6_032_000)]
+        );
+        assert_eq!(gap.quiet_around(1_000_500), [None, None]);
+        let mut early = gap;
+        early.since = Some(5_990_000);
+        assert_eq!(early.quiet_around(6_000_500)[0], None);
+        // Not a keeper; a keeper asked nothing yet; one put back.
+        let not = database("kv", "users", &[], |db| Changes::of(db).unwrap());
+        assert_eq!(not, listed(&[], None));
+        let new = [KEEPER, "INSERT INTO wasmkeep_shard_keeper VALUES (1, NULL)"];
+        let new = database("kv", "users", &new, |db| Changes::of(db).unwrap());
+        assert_eq!(new, listed(&[], Some(i64::MIN)));
+        let back = database(
+            "kv",
+            "users",
+            &[
+                schema,
+                "INSERT INTO wasmkeep_shard_grants VALUES (1, 1, 10, 20)",
+            ],
+            |db| {
+                db.set_meta(wasmkeep_cluster::incarnation::RESTORES_KEY, "1")
+                    .unwrap();
+                Changes::of(db).unwrap()
+            },
+        );
+        assert_eq!(back, listed(&[(10, Some(20))], None));
+        assert_eq!(back.quiet_around(15), [None, None]);
+        // A table of that name that is the app's own.
+        let other = ["CREATE TABLE wasmkeep_shard_grants (note TEXT)"];
+        assert!(database("kv", "users", &other, |db| Changes::of(db).is_err()));
+    }
+
+    /// The actor's own database, or the keeper's list, is enough to refuse;
+    /// a list that could not be read is said, never taken for a quiet time.
+    #[test]
+    fn a_moment_is_busy_by_either_account() {
+        let shard = |changing| part(Part::Shard, changing).unwrap();
+        let list = || Ok(listed(&[(1_000_000, Some(1_010_000))], Some(i64::MIN)));
+        let moment = |ms, changes| Moment { ms, changes };
+        let is = |changing, m: &Moment| m.is(&shard(changing)).0;
+        assert_eq!(is(false, &moment(5_000, list())), Near::Quiet);
+        assert_eq!(is(false, &moment(1_005_000, list())), Near::Busy);
+        assert_eq!(is(true, &moment(5_000, list())), Near::Busy);
+        let unread = moment(5_000, Err("no such actor".to_owned()));
+        assert!(matches!(is(false, &unread), Near::Unknown(_)));
+        assert_eq!(is(true, &unread), Near::Busy);
+        assert_eq!(unread.others(&shard(true), i64::MAX), [None, None]);
+        assert_eq!(
+            moment(5_000, list()).others(&shard(false), i64::MAX),
+            [None, None]
+        );
+        let busy = moment(1_005_000, list());
+        let both = [Some(969_000), Some(1_041_000)];
+        assert_eq!(busy.others(&shard(false), 1_041_000), both);
+        // Not in the future.
+        assert_eq!(busy.others(&shard(false), 1_040_999), [both[0], None]);
+    }
+
+    /// The file deployed replaces the one before: the maps held stay in it.
+    #[test]
+    fn a_map_is_added_to_those_held() {
+        for (value, want) in [
+            (None, "users"),
+            (Some(""), "users"),
+            (Some("carts, orders"), "carts, orders,users"),
+            (Some("carts orders "), "carts orders,users"),
+        ] {
+            let hold = with(value, "users");
+            assert_eq!(hold, want);
+            for map in ["users", "carts", "orders"] {
+                assert_eq!(
+                    names(&hold, map),
+                    map == "users" || value.is_some_and(|v| v.contains(map))
+                );
+            }
+        }
+    }
+}

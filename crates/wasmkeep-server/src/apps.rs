@@ -1022,6 +1022,26 @@ impl AppRef {
             .ok_or_else(|| DeployError::Corrupt(format!("{version}/manifest")))
     }
 
+    /// The deployed configuration of `class`, without any component: the
+    /// one every node of the app takes, under its secrets and a node's own
+    /// `--env`. `None` if the app has no deployed version or this one gives
+    /// the class none.
+    pub async fn deployed_config(&self, class: &str) -> Result<Option<Vars>, DeployError> {
+        let Some(current) = self.current().await? else {
+            return Ok(None);
+        };
+        let manifest = self.manifest(&current.version).await?;
+        let (_, mut config) = self.settings(&current.version, &manifest).await?;
+        Ok(config.remove(class))
+    }
+
+    /// When the bucket took the last deploy or rollback, by its clock.
+    pub async fn deployed_at_ms(&self) -> Result<i64, DeployError> {
+        let head = self.store.head(&self.path("current")).await;
+        let head = head.map_err(|e| DeployError::Bucket(e.to_string()))?;
+        Ok(head.last_modified.timestamp_millis())
+    }
+
     /// Everything a node needs to run `version`: its components, rules and
     /// configuration, each checked against the manifest's digests. Errors
     /// name objects and lines, never a configuration value.
