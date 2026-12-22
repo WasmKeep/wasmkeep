@@ -30,6 +30,7 @@ mod http;
 mod local_layout;
 mod logging;
 pub mod metrics;
+mod own_addresses;
 mod rate_limit;
 mod replica;
 pub mod secret_store;

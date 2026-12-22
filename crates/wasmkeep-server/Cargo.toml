@@ -27,7 +27,8 @@ opentelemetry-otlp.workspace = true
 reqwest.workspace = true
 # Private, automatically cleaned export scratch directories.
 tempfile.workspace = true
-rustix.workspace = true
+# `net`: the MTU of a route, to tell the node's own IPv6 addresses.
+rustix = { workspace = true, features = ["net"] }
 http.workspace = true
 http-body.workspace = true
 rustls.workspace = true
@@ -70,6 +71,9 @@ rusqlite.workspace = true
 async-trait.workspace = true
 # The NATS connector's JSON (a server's INFO, a JetStream acknowledgement, the CONNECT it writes); already in the tree through wasmkeep-cli and wit-component.
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2.workspace = true
 
 [dev-dependencies]
 # This crate with its test hooks, for its integration tests.

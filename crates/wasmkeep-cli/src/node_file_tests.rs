@@ -1116,3 +1116,51 @@ fn the_wasi_0_3_opt_in_is_a_process_switch_off_by_default() {
     );
     assert!(!serve(&[]).unwrap().experimental_wasi_0_3);
 }
+
+/// What a node's own flags or file say its addresses are, which guests'
+/// outbound HTTP is refused: IP addresses only, a name being possibly a
+/// proxy's or a CDN's.
+#[test]
+fn a_node_is_told_its_addresses_by_what_it_listens_on_and_advertises() {
+    let told = |args: &crate::ServeArgs| -> Vec<String> {
+        let told = crate::serve::told_addresses(args);
+        told.iter().map(ToString::to_string).collect()
+    };
+    let args = serve(&[
+        "--app=acme/shop",
+        "--bucket=s3://b",
+        "--node-id=n1",
+        "--listen=198.51.100.1:8080",
+        "--advertise=http://198.51.100.2:8080",
+        "--cluster-listen=198.51.100.3:7443",
+        "--cluster-advertise=https://[2001:db8::4]:7443",
+        "--metrics-listen=198.51.100.5:9100",
+        "--blob-link-base=https://198.51.100.6",
+    ])
+    .unwrap();
+    let mut all = told(&args);
+    all.sort();
+    assert_eq!(
+        all,
+        [
+            "198.51.100.1",
+            "198.51.100.2",
+            "198.51.100.3",
+            "198.51.100.5",
+            "198.51.100.6",
+            "2001:db8::4",
+        ]
+    );
+
+    let named = serve(&[
+        "--app=acme/shop",
+        "--bucket=s3://b",
+        "--node-id=n1",
+        "--listen=127.0.0.1:8080",
+        "--advertise=http://node1.example.com:8080",
+        "--cluster-plaintext=accept",
+        "--blob-link-base=https://shop.example.com",
+    ])
+    .unwrap();
+    assert_eq!(told(&named), ["127.0.0.1"]);
+}

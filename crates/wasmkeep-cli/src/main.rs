@@ -245,8 +245,9 @@ struct DevArgs {
     #[arg(long, default_value_t = 500)]
     poll_ms: u64,
 
-    /// Let actors' outbound HTTP reach this non-public range, as with
-    /// `serve` (for a local API: `--allow-outbound 127.0.0.1`). Repeatable.
+    /// Let actors' outbound HTTP reach this non-public range, or this
+    /// address of the machine's own, as with `serve` (for a local API:
+    /// `--allow-outbound 127.0.0.1`). Repeatable.
     #[arg(long = "allow-outbound", value_name = "CIDR")]
     allow_outbound: Vec<wasmkeep_server::IpRange>,
 
@@ -375,8 +376,8 @@ fn connect_policy(
         .trusting(roots))
 }
 
-/// The outbound policy: public addresses plus `allow`, public CAs plus the
-/// `--outbound-ca` files.
+/// The outbound policy: public addresses but the node's own, plus `allow`;
+/// public CAs plus the `--outbound-ca` files.
 fn egress_policy(
     allow: Vec<wasmkeep_server::IpRange>,
     ports: Vec<u16>,

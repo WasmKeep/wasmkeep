@@ -56,6 +56,8 @@ webpki-roots = "=1.0.11"
 rustls-webpki = { version = "=0.103.16", default-features = false, features = ["alloc"] }
 # Thread CPU clock for the per-event CPU budget; already in the tree via wasmtime.
 rustix = { version = "=1.1.6", default-features = false, features = ["std", "time", "fs", "process"] }
+# `SO_BINDTODEVICE`, to tell the node's own IPv6 addresses (own_addresses.rs); already in the tree via tokio.
+socket2 = { version = "=0.6.7", features = ["all"] }
 tokio = { version = "=1.54.1", features = ["rt", "sync", "time", "macros"] }
 opentelemetry = { version = "=0.33.1", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["trace"] }

@@ -216,10 +216,12 @@ pub(super) struct ServeArgs {
     #[arg(long = "metrics-host", value_name = "NAME", value_parser = parse_metrics_host)]
     pub(super) metrics_hosts: Vec<String>,
 
-    /// Let actors' outbound HTTP reach this non-public range (`10.0.0.0/8`,
-    /// `127.0.0.1`, `fd00::/8`). Repeatable. By default only public
-    /// addresses are reachable: never loopback, private networks or cloud
-    /// metadata endpoints.
+    /// Let actors' outbound HTTP reach this range (`10.0.0.0/8`,
+    /// `127.0.0.1`, `fd00::/8`), or this address of the node's own.
+    /// Repeatable. By default only public addresses that are not the
+    /// node's own are reachable: never loopback, private networks or cloud
+    /// metadata endpoints, nor the machine's public addresses, where
+    /// services closed only by a firewall in front of it would answer.
     #[arg(long = "allow-outbound", value_name = "CIDR")]
     pub(super) allow_outbound: Vec<wasmkeep_server::IpRange>,
 
@@ -470,12 +472,11 @@ pub(super) fn parse_metrics_host(s: &str) -> Result<String, String> {
     })
 }
 
-/// Calls between nodes travel in plain HTTP (signed, not encrypted): warn
-/// when the advertised address is a public IP, where others may see them.
-pub(super) fn warn_if_public(advertise: &str) {
-    let host = advertise
+/// The host of `url`, if it is an IP address.
+fn url_ip(url: &str) -> Option<std::net::IpAddr> {
+    let host = url
         .split_once("://")
-        .map_or(advertise, |(_, rest)| rest)
+        .map_or(url, |(_, rest)| rest)
         .split('/')
         .next()
         .unwrap_or_default();
@@ -485,9 +486,29 @@ pub(super) fn warn_if_public(advertise: &str) {
         .map_or(host, |(h, _)| h)
         .trim_start_matches('[')
         .trim_end_matches(']');
-    if let Ok(ip) = host.parse::<std::net::IpAddr>()
-        && wasmkeep_server::EgressPolicy::default().permits(ip)
-    {
+    host.parse().ok()
+}
+
+/// The addresses `args` say are this node's, which guests' outbound HTTP
+/// is refused: those it listens on, and those in the URLs it advertises
+/// and gives out. A name in one is not resolved: it may be a proxy's or a
+/// CDN's in front of the node, which guests may call.
+pub(super) fn told_addresses(args: &ServeArgs) -> Vec<std::net::IpAddr> {
+    let listens = [Some(args.listen), args.cluster_listen, args.metrics_listen];
+    let urls = [
+        &args.advertise,
+        &args.cluster_advertise,
+        &args.blob_link_base,
+    ];
+    (listens.into_iter().flatten().map(|a| a.ip()))
+        .chain(urls.into_iter().flatten().filter_map(|url| url_ip(url)))
+        .collect()
+}
+
+/// Calls between nodes travel in plain HTTP (signed, not encrypted): warn
+/// when the advertised address is a public IP, where others may see them.
+pub(super) fn warn_if_public(advertise: &str) {
+    if url_ip(advertise).is_some_and(wasmkeep_server::egress::is_public) {
         tracing::warn!(
             %advertise,
             "--advertise is a public address: calls between nodes are signed but not \
@@ -741,7 +762,14 @@ pub(super) fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         args.allow_outbound.clone(),
         args.allow_outbound_port.clone(),
         &args.outbound_ca,
-    )?;
+    )?
+    .on_node(
+        &args
+            .app
+            .as_ref()
+            .map_or_else(|| "default".to_owned(), |(t, a)| format!("{t}/{a}")),
+        &told_addresses(&args),
+    );
     if !egress.allow.is_empty() {
         let ranges: Vec<String> = egress.allow.iter().map(ToString::to_string).collect();
         tracing::info!(allowed = %ranges.join(", "), "outbound HTTP may also reach these ranges");

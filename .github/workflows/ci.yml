@@ -382,6 +382,8 @@ jobs:
         run: |
           ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests"
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
+      - name: Network namespaces without privileges (tests/support/namespace.rs)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/10 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
 
   # The required check: fails unless every shard passed, or all were
@@ -443,6 +445,8 @@ jobs:
         run: |
           ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests"
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
+      - name: Network namespaces without privileges (tests/support/namespace.rs)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo nextest run --workspace --locked --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/4
 
   test-linux-arm-result:

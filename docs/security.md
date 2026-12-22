@@ -143,8 +143,33 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   sent, bounded by the front door (see above); one that keeps those
   requests instead of dropping them holds up to that each.
 - Outbound HTTP: public addresses only (the host resolves, checks and
-  connects to the checked address; TLS verified against the name);
-  `--allow-outbound` and `--outbound-ca` open specific internal services.
+  connects to the checked address; TLS verified against the name), and
+  not the node's own: what a machine sends to its own public address
+  passes no firewall in front of it, so a guest would reach the services
+  closed only there, the metrics page included. The node's own addresses
+  are those of the machine (of its container, in one) and the ranges routed
+  to it, asked of the kernel at each connection, and the IP addresses in
+  what the node listens on, `--advertise`, `--cluster-advertise` and
+  `--blob-link-base`.
+  `--allow-outbound` and `--outbound-ca` open specific internal services;
+  an address allowed is open on every port HTTP may use, and a range
+  allowed includes the node's own addresses in it.
+  What this does not cover, for a firewall on the machine itself:
+  - the public address of the host of a container, or one behind NAT,
+    unless one of those settings gives it as an IP address (a name in them
+    is not resolved: it may be a proxy's or a CDN's, which guests may
+    call);
+  - the public addresses of the other nodes. Traffic to them leaves the
+    machine, so a firewall in front of them sees it, but one that trusts
+    the cluster's machines lets it in;
+  - an IPv6 range routed to the machine through another interface than
+    loopback (`ip -6 route add local RANGE dev eth0`), once the MTU of the
+    route to an address of it is below 65,536: set so, or lowered by an
+    ICMPv6 Packet Too Big, which another host can forge. Route the range
+    with `dev lo`, which has no such limit on Linux 5.7 or later (nor before
+    it, if the node has `CAP_NET_RAW`);
+  - connections to databases and brokers, whose addresses the operator
+    gives, and which have a list of their own (`--allow-connection`).
   The ports browsers block are refused too (the Fetch standard's list:
   SMTP 25, 465 and 587, FTP, SSH, IRC and other non-HTTP services), since
   a crafted HTTP request can drive some of those servers;

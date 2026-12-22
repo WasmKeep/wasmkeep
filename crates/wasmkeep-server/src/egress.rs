@@ -13,10 +13,15 @@
 //! resolve it again would let a name that changes its answer in between
 //! ("DNS rebinding") through.
 //!
+//! The node's own addresses are refused even when public: traffic a machine
+//! sends to itself passes no firewall in front of it, so a guest would
+//! reach services the operator closed only there (the metrics listener,
+//! another server on the machine).
+//!
 //! The sender follows `wasmtime_wasi_http::default_send_request` (Apache-2.0)
 //! for everything after the connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, poll_fn};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
@@ -175,15 +180,27 @@ impl std::fmt::Display for IpRange {
     }
 }
 
+/// Own addresses whose refusal one app logs, at most: a machine may have a
+/// whole range routed to it, which a guest could walk to fill the log.
+const MAX_OWN_LOGGED: usize = 64;
+
 /// Which addresses guests' outbound HTTP may connect to: every public
-/// address, plus the `allow` ranges. Everything else (loopback, private,
-/// link-local, shared, documentation, multicast, reserved; IPv6 included,
-/// and IPv4 addresses embedded in IPv6) is refused.
+/// address but the node's own, plus the `allow` ranges. Everything else
+/// (loopback, private, link-local, shared, documentation, multicast,
+/// reserved; IPv6 included, and IPv4 addresses embedded in IPv6) is
+/// refused.
 #[derive(Debug, Clone)]
 pub struct EgressPolicy {
-    /// Non-public ranges guests may reach anyway (a private API, a local
-    /// test server).
+    /// Ranges guests may reach anyway: non-public ones (a private API, a
+    /// local test server) or an address of the node's own.
     pub allow: Vec<IpRange>,
+    /// The app whose guests this policy is for, named in its log lines.
+    app_name: Arc<str>,
+    /// Addresses the node was told are its own, besides those the machine
+    /// has ([`EgressPolicy::on_node`]).
+    told: Vec<IpAddr>,
+    /// The refusals logged, once each.
+    logged: Arc<Mutex<Logged>>,
     /// Ports in [`BAD_PORTS`] guests may reach anyway (a mail relay).
     allow_ports: Vec<u16>,
     /// Node-wide budgets, shared by every actor using this policy (and
@@ -265,17 +282,32 @@ struct AppShare {
 }
 
 impl EgressPolicy {
-    /// Public addresses plus `allow`.
+    /// Public addresses but this machine's, plus `allow`.
     pub fn allowing(allow: Vec<IpRange>) -> Self {
         let limits = NodeLimits::default();
         Self {
             allow,
+            app_name: "default".into(),
+            told: Vec::new(),
+            logged: Arc::default(),
             allow_ports: Vec::new(),
             app: limits.app_share(),
             limits,
             extra_roots: Vec::new(),
             tls: Arc::default(),
         }
+    }
+
+    /// For the guests of `app` (`tenant/app`, for the log), on a node told
+    /// that `told` are its addresses (those it listens on or advertises):
+    /// refused like the ones the machine has, which are always asked of the
+    /// kernel. They matter where no interface shows them (behind NAT).
+    #[must_use]
+    pub fn on_node(mut self, app: &str, told: &[IpAddr]) -> Self {
+        self.app_name = app.into();
+        self.told = told.iter().copied().map(normalize).collect();
+        self.logged = Arc::default();
+        self
     }
 
     /// Takes its node budgets from `limits` instead of its own: every app
@@ -335,8 +367,84 @@ impl EgressPolicy {
 
     /// Whether a connection to `ip` is allowed.
     pub fn permits(&self, ip: IpAddr) -> bool {
-        is_public(ip) || self.allow.iter().any(|r| r.contains(ip))
+        self.refusal(normalize(ip)).is_none()
     }
+
+    /// Why a connection to `ip` (normalized) is refused, if it is.
+    fn refusal(&self, ip: IpAddr) -> Option<Refusal> {
+        if self.allow.iter().any(|r| r.contains(ip)) {
+            return None;
+        }
+        if !is_public(ip) {
+            return Some(Refusal::NotPublic);
+        }
+        if self.told.contains(&ip) {
+            return Some(Refusal::Own);
+        }
+        match crate::own_addresses::is_local(ip) {
+            Ok(true) => Some(Refusal::Own),
+            Ok(false) => None,
+            Err(e) => Some(Refusal::Unknown(e)),
+        }
+    }
+
+    /// [`EgressPolicy::permits`] for a request to `host`, which logs, once
+    /// per app and address, a refusal only for being the node's own.
+    fn admits(&self, ip: IpAddr, host: &str) -> bool {
+        let ip = normalize(ip);
+        let Some(refusal) = self.refusal(ip) else {
+            return true;
+        };
+        let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
+        // The guest's text: a DNS name's length at most, and escaped.
+        let host: String = host.chars().take(253).collect();
+        match refusal {
+            Refusal::NotPublic => {}
+            Refusal::Own => {
+                if logged.own.len() < MAX_OWN_LOGGED && logged.own.insert(ip) {
+                    tracing::warn!(
+                        app = &*self.app_name,
+                        address = %ip,
+                        "outbound HTTP to {host:?} refused: {ip} is this node's own address; \
+                         to let this app's guests reach every service on it, start the node \
+                         with --allow-outbound {ip} (in a node file, the app's \
+                         allow-outbound = [\"{ip}\"])"
+                    );
+                }
+            }
+            Refusal::Unknown(error) => {
+                if logged.unknown.insert(error.raw_os_error()) {
+                    tracing::warn!(
+                        app = &*self.app_name,
+                        address = %ip,
+                        %error,
+                        "outbound HTTP to {host:?} refused: cannot tell whether {ip} is this \
+                         node's own address (logged once per app and error)"
+                    );
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Why [`EgressPolicy`] refuses an address.
+enum Refusal {
+    /// Loopback, private or special.
+    NotPublic,
+    /// The node's own.
+    Own,
+    /// The kernel did not say whether it is the node's own.
+    Unknown(std::io::Error),
+}
+
+/// The refusals an app's policy has logged.
+#[derive(Debug, Default)]
+struct Logged {
+    own: HashSet<IpAddr>,
+    /// By the system's error number, so one a guest can cause does not hide
+    /// another.
+    unknown: HashSet<Option<i32>>,
 }
 
 /// Reads certificate authorities (PEM, one or more `CERTIFICATE` blocks)
@@ -717,7 +825,7 @@ async fn connect(
         .to_owned();
     if let Ok(ip) = bare.parse::<IpAddr>() {
         // A literal address reveals nothing: say plainly why it fails.
-        if !policy.permits(ip) {
+        if !policy.admits(ip, host) {
             tracing::debug!(host, "outbound request refused: address not allowed");
             return Err(Error::DestinationIpProhibited);
         }
@@ -734,7 +842,7 @@ async fn connect(
     let allowed: Vec<SocketAddr> = addrs
         .iter()
         .copied()
-        .filter(|a| policy.permits(a.ip()))
+        .filter(|a| policy.admits(a.ip(), host))
         .take(MAX_ADDRESSES)
         .collect();
     if allowed.is_empty() {
@@ -1083,6 +1191,87 @@ mod tests {
         assert!(policy.permits(ip("fd12::1")));
         assert!(!policy.permits(ip("169.254.169.254")));
         assert!(policy.permits(ip("8.8.8.8")));
+    }
+
+    /// A public address the node was told is its own is refused in every
+    /// form a guest can write it, and only `allow` opens it.
+    #[tokio::test]
+    async fn the_nodes_own_addresses_are_refused() {
+        let own = [ip("8.8.8.8"), ip("2606:4700::1111")];
+        let policy = EgressPolicy::default().on_node("acme/shop", &own);
+        for own in [
+            "8.8.8.8",
+            "::ffff:8.8.8.8",
+            "64:ff9b::8.8.8.8",
+            "2606:4700::1111",
+        ] {
+            assert!(!policy.permits(ip(own)), "{own}");
+        }
+        assert!(policy.permits(ip("8.8.4.4")));
+        assert!(policy.permits(ip("2606:4700::1112")));
+        for url in ["http://8.8.8.8:9100/metrics", "http://[::ffff:8.8.8.8]/"] {
+            assert!(
+                matches!(
+                    send_to(policy.clone(), url).await,
+                    Some(Error::DestinationIpProhibited)
+                ),
+                "{url}"
+            );
+        }
+
+        let policy =
+            EgressPolicy::allowing(vec!["8.8.8.8".parse().unwrap()]).on_node("acme/shop", &own);
+        assert!(policy.permits(ip("8.8.8.8")));
+        assert!(policy.permits(ip("::ffff:8.8.8.8")));
+        assert!(!policy.permits(ip("2606:4700::1111")));
+    }
+
+    /// The refusal is logged once per app and address, with the value that
+    /// opens it; a private address, refused for what it is, is not.
+    #[test]
+    fn an_own_address_is_logged_once_with_the_flag_that_allows_it() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let own = [ip("8.8.8.8"), ip("8.8.4.4"), ip("10.0.0.1")];
+            let shop = EgressPolicy::default().on_node("acme/shop", &own);
+            // The app's classes and its front have clones of one policy.
+            for policy in [shop.clone(), shop] {
+                assert!(!policy.admits(ip("8.8.8.8"), "shop.example.com"));
+                assert!(!policy.admits(ip("::ffff:8.8.8.8"), "[::ffff:8.8.8.8]"));
+                assert!(!policy.admits(ip("10.0.0.1"), "10.0.0.1"));
+            }
+            let blog = EgressPolicy::default().on_node("acme/blog", &own);
+            assert!(!blog.admits(ip("8.8.8.8"), "8.8.8.8"));
+            assert!(!blog.admits(ip("8.8.4.4"), "a\nb"));
+        });
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        for (line, app, host, ip) in [
+            (lines[0], "acme/shop", "shop.example.com", "8.8.8.8"),
+            (lines[1], "acme/blog", "8.8.8.8", "8.8.8.8"),
+            (lines[2], "acme/blog", r"a\nb", "8.8.4.4"),
+        ] {
+            assert!(line.contains(app), "{line}");
+            assert!(line.contains(&format!("to \"{host}\" refused")), "{line}");
+            assert!(line.contains(&format!("--allow-outbound {ip} ")), "{line}");
+        }
     }
 
     /// A request to `url` through hooks for `policy`; its error, if any
