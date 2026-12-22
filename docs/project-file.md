@@ -246,7 +246,7 @@ names the `[dev] env` file, by any path or link, is refused). The bucket is
 
 The `[dev] connections` file holds passwords and is never deployed: keep it
 out of version control, as `.env.local`, and private (`chmod 600`: `wasmkeep
-dev` warns otherwise, and from 0.18 will refuse it). A deploy is refused
+dev` refuses it otherwise). A deploy is refused
 when it is a `config` file (by any path or link), or inside the `[assets]`
 directory; the asset scan also refuses any file that is the same file under
 another name (a hard link), at any depth, judged on each file it opens. The

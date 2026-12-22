@@ -65,10 +65,10 @@ impl ActorEnv {
 /// Reads an env file of configuration and secrets (`--env`,
 /// `--front-env`). On Unix it is refused, as the secrets key is, if other
 /// users can open it, if its group can write it, or if its group can read
-/// it while it is the server's user's own file; see [`private_enough`].
-/// So `0600` or `0400` the server's user's, or `0640` or `0440` root's
-/// with the server's group (the service then cannot rewrite its own
-/// secrets). Symlinks are followed (the target's mode counts, as for a
+/// it while it is the server's user's own file; see `open_to`.
+/// So `0600` or `0400` the server's user's, or `0640` or `0440` another
+/// user's (root's) with the server's group (the service then cannot rewrite
+/// its own secrets). Symlinks are followed (the target's mode counts, as for a
 /// mounted secret), a fifo or other non-file is refused before it is
 /// opened, and the file is checked and read through one handle, so the
 /// path cannot be swapped in between.
@@ -108,70 +108,77 @@ enum Check {
     Local,
 }
 
-/// Whether a file of secrets with `mode`, owned by `owner`, may be read by
-/// a server running as `euid`: `Err` says why not and how to fix it.
+/// Who can open a file that should be private, with `mode` and owned by
+/// `owner`, given to a server running as `euid`; `None` when it is private.
+/// Its group may read it if it is another user's (root's, as a mounted
+/// secret is): the server then cannot change it.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn private_enough(mode: u32, owner: u32, euid: u32) -> Result<(), String> {
-    match open_to(mode, owner, euid) {
-        None => Ok(()),
-        Some((who, fix)) => Err(format!("{who}; it may hold secrets ({fix})")),
-    }
-}
-
-/// Who can open a file that should be private, and the fix; `None` when it
-/// is.
-#[cfg_attr(not(unix), allow(dead_code))]
-fn open_to(mode: u32, owner: u32, euid: u32) -> Option<(String, &'static str)> {
+fn open_to(mode: u32, owner: u32, euid: u32) -> Option<String> {
     let shown = mode & 0o777;
     if mode & 0o007 != 0 {
-        return Some((
-            format!("other users can open it (mode {shown:o})"),
-            "chmod o= FILE",
-        ));
+        return Some(format!("other users can open it (mode {shown:o})"));
     }
     if mode & 0o020 != 0 {
-        return Some((
-            format!("its group can write it (mode {shown:o})"),
-            "chmod g-w FILE",
-        ));
+        return Some(format!("its group can write it (mode {shown:o})"));
     }
     if mode & 0o040 != 0 && owner == euid && owner != 0 {
-        return Some((
-            format!("its group can read it (mode {shown:o}) and it is the server's own file"),
-            "chmod 600 FILE, or make root its owner and the server's group its group",
+        return Some(format!(
+            "its group can read it (mode {shown:o}) and it is the server's own file"
         ));
     }
     None
 }
 
-/// THE SWITCH for 0.18: `true` makes a connection file that is not private
-/// ([`check_connection_file`]) an error, as it is for an `--env` file. In
-/// 0.17 such a file is read, with a warning.
-const REFUSE_OPEN_CONNECTION_FILES: bool = false;
-
 /// Checks who can open a file of connection URLs, which can hold passwords
 /// (`--connection`, or `[dev] connections` when `dev`): the rule of
-/// [`read_file`]. The warning to log, if any: that 0.18 will refuse the
-/// file and how to fix it or, for `dev`, that its filesystem keeps no file
-/// modes. Neither it nor an error holds any of the file's content. What is
-/// not a regular file (a pipe) has no mode to judge.
+/// [`read_file`]. The warning to log, if any, for `dev`: that the file is
+/// open but its filesystem keeps no file modes. Neither it nor an error
+/// holds any of the file's content. What is not a regular file (a pipe) has
+/// no mode to judge.
 ///
 /// # Errors
-/// The file is not private, once [`REFUSE_OPEN_CONNECTION_FILES`] is set.
+/// The file is not private: who can open it, and how to fix it.
 pub fn check_connection_file(
     file: &std::fs::File,
     path: &Path,
     dev: bool,
 ) -> Result<Option<String>, String> {
-    connection_file(file, path, dev, REFUSE_OPEN_CONNECTION_FILES)
+    let Some((who, fix)) = open_file(file, path, dev)? else {
+        return Ok(None);
+    };
+    let shown = path.display();
+    #[cfg(unix)]
+    if dev {
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+        if !modes_kept(dir.unwrap_or(Path::new("."))) {
+            return Ok(Some(format!(
+                "{shown}: {who}; its filesystem keeps no file modes"
+            )));
+        }
+    }
+    Err(format!("{shown}: {who}; it can hold a password: {fix}"))
 }
 
-/// What makes the connection file at `path` private, for a server running
+/// A warning if a file of bucket credentials (`--to-env`, `--from-env`) is
+/// not private, by the same rule; it is read all the same.
+///
+/// # Errors
+/// The file's owner and mode cannot be read.
+pub fn check_credentials_file(file: &std::fs::File, path: &Path) -> Result<Option<String>, String> {
+    Ok(open_file(file, path, false)?.map(|(who, fix)| {
+        format!(
+            "{}: {who}; it can hold the bucket's credentials: {fix}",
+            path.display()
+        )
+    }))
+}
+
+/// What makes the file of secrets at `path` private, for a server running
 /// as `euid` and `egid`. A mounted secret is another user's (root's) and
 /// cannot be changed from inside the container, so for a server (not
 /// `dev`) the settings that mount it right are given too.
 #[cfg(unix)]
-fn connection_fix(path: &Path, owner: u32, euid: u32, egid: u32, dev: bool) -> String {
+fn private_fix(path: &Path, owner: u32, euid: u32, egid: u32, dev: bool) -> String {
     let shown = path.display();
     // `chmod 600` on another user's file would take it from the server.
     let (chmod, mounted) = if owner == euid {
@@ -199,50 +206,30 @@ fn connection_fix(path: &Path, owner: u32, euid: u32, egid: u32, dev: bool) -> S
     }
 }
 
+/// Who can open `file`, which should be private, and how to fix it; `None`
+/// when it is, or is not a regular file.
 #[cfg(unix)]
-fn connection_file(
+fn open_file(
     file: &std::fs::File,
     path: &Path,
     dev: bool,
-    refuse: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, String)>, String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let shown = path.display();
-    let meta = file.metadata().map_err(|e| format!("{shown}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.is_file() {
         return Ok(None);
     }
     let euid = rustix::process::geteuid().as_raw();
-    let (mode, owner) = (meta.permissions().mode(), meta.uid());
-    let Some((who, _)) = open_to(mode, owner, euid) else {
-        return Ok(None);
-    };
-    if dev {
-        let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-        if !modes_kept(dir.unwrap_or(Path::new("."))) {
-            return Ok(Some(format!(
-                "{shown}: {who}; its filesystem keeps no file modes"
-            )));
-        }
-    }
     let egid = rustix::process::getegid().as_raw();
-    let fix = connection_fix(path, owner, euid, egid, dev);
-    if refuse {
-        Err(format!("{shown}: {who}; it can hold a password: {fix}"))
-    } else {
-        Ok(Some(format!(
-            "{shown}: {who}; it can hold a password, and WasmKeep 0.18 will refuse it: {fix}"
-        )))
-    }
+    let owner = meta.uid();
+    Ok(open_to(meta.permissions().mode(), owner, euid)
+        .map(|who| (who, private_fix(path, owner, euid, egid, dev))))
 }
 
 #[cfg(not(unix))]
-fn connection_file(
-    _: &std::fs::File,
-    _: &Path,
-    _: bool,
-    _: bool,
-) -> Result<Option<String>, String> {
+fn open_file(_: &std::fs::File, _: &Path, _: bool) -> Result<Option<(String, String)>, String> {
     Ok(None)
 }
 
@@ -297,23 +284,22 @@ fn read(path: &Path, check: Check) -> Result<(Vars, Option<String>), String> {
         return Err(format!("{shown}: larger than {MAX_FILE} bytes"));
     }
     let mut warning = None;
-    #[cfg(unix)]
     if check != Check::None {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let euid = rustix::process::geteuid().as_raw();
-        let verdict = private_enough(meta.permissions().mode(), meta.uid(), euid);
-        let verdict = if check == Check::Local && verdict.is_err() {
-            let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-            local_verdict(verdict, modes_kept(dir.unwrap_or(Path::new("."))))
-        } else {
-            verdict.map(|()| None)
+        let dev = check == Check::Local;
+        let verdict = match open_file(&file, path, dev)? {
+            None => Ok(()),
+            Some((who, fix)) => Err(format!("{shown}: {who}; it may hold secrets: {fix}")),
         };
-        warning = verdict
-            .map_err(|why| format!("{shown}: {why}"))?
-            .map(|w| format!("{shown}: {w}"));
+        #[cfg(unix)]
+        if dev && verdict.is_err() {
+            let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+            warning = local_verdict(verdict, modes_kept(dir.unwrap_or(Path::new("."))))?;
+        } else {
+            verdict?;
+        }
+        #[cfg(not(unix))]
+        verdict?;
     }
-    #[cfg(not(unix))]
-    let _ = check;
     let mut text = String::new();
     file.take(MAX_FILE + 1)
         .read_to_string(&mut text)
@@ -473,7 +459,7 @@ mod tests {
             (0o600, ROOT, ROOT),
         ] {
             assert!(
-                private_enough(mode, owner, euid).is_ok(),
+                open_to(mode, owner, euid).is_none(),
                 "{mode:o} {owner} {euid}"
             );
         }
@@ -488,17 +474,19 @@ mod tests {
             (0o620, ROOT, ME),
             (0o666, OTHER, ME),
         ] {
-            let e = private_enough(mode, owner, euid).unwrap_err();
-            assert!(e.contains("chmod"), "{mode:o} {owner} {euid}: {e}");
+            assert!(
+                open_to(mode, owner, euid).is_some(),
+                "{mode:o} {owner} {euid}"
+            );
         }
     }
 
-    /// A connection file others can open is read with a warning that names
-    /// it, the fix and 0.18, and refused once the switch is set; neither
-    /// text holds any of its content.
+    /// A connection file others can open is refused, by its name, its mode
+    /// and the fix; a file of bucket credentials is warned about. Neither
+    /// text holds any of the content.
     #[cfg(unix)]
     #[test]
-    fn connection_files_others_can_open_are_warned_about() {
+    fn connection_files_others_can_open_are_refused() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("main.url");
@@ -511,16 +499,14 @@ mod tests {
         for dev in [false, true] {
             for mode in [0o600, 0o400] {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-                for refuse in [false, true] {
-                    assert_eq!(connection_file(&file, &path, dev, refuse), Ok(None));
-                }
+                assert_eq!(check_connection_file(&file, &path, dev), Ok(None));
+                assert_eq!(check_credentials_file(&file, &path), Ok(None));
             }
             for &mode in &open {
                 std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-                let warning = connection_file(&file, &path, dev, false).unwrap().unwrap();
-                let refusal = connection_file(&file, &path, dev, true).unwrap_err();
-                assert!(warning.contains("0.18 will refuse it"), "{warning}");
-                for text in [&warning, &refusal] {
+                let refusal = check_connection_file(&file, &path, dev).unwrap_err();
+                let warning = check_credentials_file(&file, &path).unwrap().unwrap();
+                for text in [&refusal, &warning] {
                     assert!(
                         text.contains(&format!("chmod 600 {}", path.display()))
                             && text.contains(&format!("{mode:o}")),
@@ -544,7 +530,7 @@ mod tests {
         assert!(open_to(0o644, 0, SERVER).is_some());
         assert!(open_to(0o444, 0, SERVER).is_some());
         assert!(open_to(0o440, 0, SERVER).is_none());
-        let fix = connection_fix(path, 0, SERVER, 65533, false);
+        let fix = private_fix(path, 0, SERVER, 65533, false);
         for part in [
             "chmod 640 /run/secrets/main.url, with the server's group (65533)",
             "`defaultMode: 0440` and `fsGroup: 65533` in Kubernetes",
@@ -555,7 +541,7 @@ mod tests {
         // A server that is root in its container.
         assert!(open_to(0o444, 0, 0).is_some());
         assert!(open_to(0o400, 0, 0).is_none());
-        let fix = connection_fix(path, 0, 0, 0, false);
+        let fix = private_fix(path, 0, 0, 0, false);
         assert!(
             fix.contains("chmod 600 /run") && fix.contains("`defaultMode: 0400`"),
             "{fix}"
@@ -566,7 +552,7 @@ mod tests {
             (SERVER, true, "600"),
             (0, true, "640"),
         ] {
-            let fix = connection_fix(path, owner, SERVER, SERVER, dev);
+            let fix = private_fix(path, owner, SERVER, SERVER, dev);
             assert!(
                 fix.contains(&format!("chmod {chmod}")) && !fix.contains("Kubernetes"),
                 "{fix}"
@@ -595,7 +581,8 @@ mod tests {
         for mode in refused {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             let e = read_file(&path).unwrap_err();
-            assert!(e.contains("chmod"), "{mode:o}: {e}");
+            let fix = format!("chmod 600 {}", path.display());
+            assert!(e.contains(&fix), "{mode:o}: {e}");
             assert!(!e.contains("secret-value"), "{e}");
         }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();

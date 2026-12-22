@@ -9,11 +9,11 @@ The text under a version's heading is its GitHub release text
 
 ## 0.18.0 (unreleased)
 
-**Before you upgrade: do your guests call a service on their own node's
-machine through its public address,** such as the app's own public URL behind
-a proxy on that machine? 0.18 refuses it, because no firewall in front of the
-machine sees that traffic. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) has the setting that
-allows it.
+**Two things to check before you upgrade.** A node given a connection URL file
+that others can open does not start: Kubernetes and Docker Swarm mount a
+secret that way by default. And a guest can no longer call its own node's
+machine through a public address, such as the app's own URL behind a proxy
+there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find out, and the settings.
 
 ### Added
 
@@ -25,6 +25,9 @@ allows it.
 
 ### Changed
 
+- **A connection URL file others can open is refused,** as `--env` files are:
+  the node does not start, nor does `wasmkeep dev`. 0.17.5 and 0.17.6 warn of
+  it ([#914](https://github.com/WasmKeep/wasmkeep/pull/914)).
 - **Outbound HTTP to the node's own addresses is refused,** public ones
   included; `--allow-outbound ADDRESS` allows one, and the node logs the value
   to give. Calls between actors are not affected ([#904](https://github.com/WasmKeep/wasmkeep/pull/904)).
@@ -39,6 +42,8 @@ allows it.
   a map behaves as on 0.17. An actor restored before the upgrade gets a new
   incarnation once, at its first event on 0.18
   ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
+- **`backup --to-env`, `--from-env` and `actor restore --from-env`** warn about
+  a file others can open, and refuse one over 1 MiB ([#914](https://github.com/WasmKeep/wasmkeep/pull/914)).
 
 ### Fixed
 

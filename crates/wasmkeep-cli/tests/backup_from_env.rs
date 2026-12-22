@@ -359,3 +359,39 @@ async fn variables_without_the_aws_prefix_are_not_settings() {
         assert_eq!(server.refused(), [""; 0]);
     }
 }
+
+/// A settings file others can open is read, with one warning that names it
+/// and the fix; one too large is refused. Neither text holds any of it.
+#[cfg(unix)]
+#[test]
+fn a_settings_file_is_checked_as_it_is_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("archive.env");
+    let large = format!("# {}\n", "zq".repeat(512 * 1024));
+    // Read to a line that stops the command before any bucket.
+    for (text, mode, warnings, error) in [
+        ("zqsecret\n", 0o644, 1, "archive.env:1: "),
+        ("zqsecret\n", 0o600, 0, "archive.env:1: "),
+        (large.as_str(), 0o600, 0, "larger than"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        for args in [
+            "backup create --all --bucket s3://live/a --to s3://archive/b --to-env",
+            "backup restore --bucket s3://live/a --from s3://archive/b --run r --app acme/shop --from-env",
+        ] {
+            let out = std::process::Command::new(env!("CARGO_BIN_EXE_wasmkeep"))
+                .args(args.split(' '))
+                .arg(&file)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{log}");
+            assert!(log.contains(error), "{args}: {log}");
+            assert_eq!(log.matches("WARNING: ").count(), warnings, "{args}: {log}");
+            assert_eq!(log.matches("chmod 600").count(), warnings, "{args}: {log}");
+            assert!(!log.contains("zq"), "{args}: {log}");
+        }
+    }
+}

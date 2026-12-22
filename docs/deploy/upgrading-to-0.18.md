@@ -4,6 +4,73 @@
 operator; the versions a rolling upgrade can start from are added with the
 release. The previous page is [upgrading to 0.17](upgrading-to-0.17.md).
 
+## Connection files others can open are refused
+
+**Check this before upgrading: a node that fails it does not start.** 0.18
+refuses a `--connection` file, or a `[dev] connections` file of
+`wasmkeep dev`, that other users can open, as `--env` files have been since
+0.8. **Kubernetes and Docker Swarm mount a secret that way by default.**
+With several apps in a [node file](../reference/node-file.md), the app whose
+file fails does not start, and the others are served: **the node looks
+healthy with that app missing** (below).
+
+To find out, on every node:
+
+- if it runs 0.17.5 or 0.17.6, search its log since its last start for
+  `0.18 will refuse it`. The line names the file and the fix, which 0.17.6
+  words for mounted secrets too;
+- **0.17.4 and older say nothing.** Look at the mode and owner of each file:
+  `stat -L -c '%a %U:%G %n' FILE`. It must be `600` or `400` and the
+  server's user's, or `640` or `440` and another user's (root's), with the
+  server's group.
+  The image has no shell: look at the pod's or the service's definition
+  instead. No `defaultMode` in Kubernetes, or no `mode` in Swarm, is refused.
+
+For a file on the machine: `chmod 600 FILE` if the server's user owns it,
+else `chown root:GROUP FILE && chmod 640 FILE`, with the server's group. For
+Kubernetes, in the pod's spec (65532 is the image's user and group):
+
+```yaml
+spec:
+  securityContext:
+    fsGroup: 65532          # or the server cannot open the files
+  volumes:
+    - name: connections
+      secret:
+        secretName: wasmkeep-connections
+        defaultMode: 0440
+```
+
+Swarm takes `gid: "65532"` and `mode: 0440` on the service's secret. The
+whole of both, Compose and systemd are in
+[secret files in a container](where-to-run.md#secret-files-in-a-container).
+0.17 accepts these settings: apply them first, then upgrade one node and
+see it ready before the next.
+
+**With several apps in a node file, ask for each app.** `/_wasmkeep/ready`
+answers for the app of the hostname it is asked with: 503 for the app that
+did not start, 200 for the others. `/_wasmkeep/health` answers 200, and the
+metrics page has no line for an app that is not running. So after each node,
+before the next, with a hostname of every app:
+
+```bash
+for host in shop.example.com blog.example.com; do
+  curl -s -o /dev/null -w "$host %{http_code}\n" -H "Host: $host" \
+    http://10.0.0.11:8080/_wasmkeep/ready          # 200 for each
+done
+```
+
+An app with no hostname is seen in the node's log only: `the app's runtime
+did not start`, with the reason, repeated at each try. The node tries again
+by itself, at most a minute apart, so once the file is right it needs no
+restart.
+
+`wasmkeep dev` stops at a `[dev] connections` file made with the usual umask
+(`0644`): `chmod 600 .connections.local`, or the name your project gives it.
+
+A file given to `backup --to-env`, `--from-env` or `actor restore --from-env`
+is only warned about, and may be 1 MiB at most.
+
 ## Outbound HTTP to the node's own addresses
 
 **Before upgrading, check whether your guests call a service on their own

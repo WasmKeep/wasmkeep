@@ -396,14 +396,16 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
 `--env CLASS=FILE` (`NAME=value` files, readable only by the server: on
 Unix a file is refused at start if other users can open it, if its group
 can write it, or if its group can read it while it is the server's user's
-own. So `0600` the server's user's, or `0640` root's with the server's
-group, which the service cannot rewrite. The same holds for `--front-env`
+own. So `0600` the server's user's, or `0640` another user's (root's)
+with the server's group, which the service cannot rewrite. The same holds for `--front-env`
 files and for `wasmkeep dev`'s local values, which are read with a
 warning on a filesystem that keeps no file modes). A `--connection` or
 `[dev] connections` file, whose URLs can hold passwords, is judged by the
-same rule: in 0.17 one that fails it is read with a warning at start, and
-0.18 will refuse it. A secret mounted by Kubernetes or Docker Swarm fails it
+same rule from 0.18: one that fails it is refused at start, where 0.17 read
+it with a warning. A secret mounted by Kubernetes or Docker Swarm fails it
 unless [its mode is set](deploy/where-to-run.md#secret-files-in-a-container).
+A file of bucket credentials given to `backup --to-env`, `--from-env` or
+`actor restore --from-env` is read with a warning when it fails the rule.
 Values never reach the data directory, the bucket or the logs; parse errors
 name the file and line, never the value.
 
