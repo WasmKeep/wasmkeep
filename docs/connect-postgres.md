@@ -74,7 +74,9 @@ not gated.
 
 A node without the app's secrets takes the URL from a file:
 `wasmkeep serve --connection main=FILE` (the file readable by the
-server's user only), and `wasmkeep dev` from the `[dev] connections` file
+server's user only, or root's with the server's group, `0640`: it is
+refused at start otherwise, as an `--env` file is), and `wasmkeep dev`
+from the `[dev] connections` file
 (`main=postgres://...` lines, kept out of version control; a deploy is
 refused when that file sits inside the `[assets]` directory, under any
 name, or is a class's configuration file). A node's value wins over the

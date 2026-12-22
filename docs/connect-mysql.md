@@ -97,7 +97,8 @@ const { changed, lastInsertId } = mysql.exec("main",
   `UNLOCK`, `LOAD`, `HANDLER`, `PREPARE`, `EXECUTE`, `DEALLOCATE`,
   `RESET`, `FLUSH`, `KILL`, `SHUTDOWN`, `RESTART`), an executable comment
   (`/*!`, `/*M!`) before the first word, an empty statement, and several
-  statements in one string. In a `batch`, also the statements MySQL
+  statements in one string (after an executable comment, any `;` but a
+  last one counts as several). In a `batch`, also the statements MySQL
   commits on its own (`CREATE`, `ALTER`, `DROP`, `RENAME`, `TRUNCATE`,
   `GRANT`, `REVOKE`, `ANALYZE`, `OPTIMIZE`, `REPAIR`, `INSTALL`,
   `UNINSTALL`, `CACHE`, `CHECK`, `STOP`, `CHANGE`, `PURGE`, `IMPORT`,

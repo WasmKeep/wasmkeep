@@ -206,10 +206,8 @@ fn past_comments(sql: &str) -> Result<&str, String> {
     let mut rest = sql;
     loop {
         rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if let Some(after) = rest.strip_prefix('#') {
-            rest = after.find(['\n', '\r']).map_or("", |i| &after[i..]);
-        } else if dash_comment(rest) {
-            rest = rest.find(['\n', '\r']).map_or("", |i| &rest[i..]);
+        if rest.starts_with('#') || dash_comment(rest) {
+            rest = &rest[line_comment_len(rest)..];
         } else if let Some(after) = rest.strip_prefix("/*") {
             if after.starts_with('!') || after.starts_with("M!") {
                 return Err(
@@ -238,8 +236,16 @@ fn dash_comment(s: &str) -> bool {
     })
 }
 
+/// The bytes of the `#` or `-- ` comment `s` starts with: up to a line
+/// feed, as MySQL and MariaDB end one.
+fn line_comment_len(s: &str) -> usize {
+    s.find('\n').unwrap_or(s.len())
+}
+
 /// Whether a `;` outside quotes and comments is followed by anything but
-/// whitespace and comments.
+/// whitespace and comments. An executable comment (`/*!`, `/*M!`) runs or
+/// not by the server's version, so from one on, any `;` but a last one
+/// counts.
 fn several(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let mut i = 0;
@@ -264,15 +270,11 @@ fn several(sql: &str) -> bool {
                 }
                 i += 1;
             }
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                    i += 1;
-                }
-            }
-            b'-' if dash_comment(&sql[i..]) => {
-                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                    i += 1;
-                }
+            b'#' => i += line_comment_len(&sql[i..]),
+            b'-' if dash_comment(&sql[i..]) => i += line_comment_len(&sql[i..]),
+            b'/' if sql[i..].starts_with("/*!") || sql[i..].starts_with("/*M!") => {
+                let rest = sql[i..].trim_end();
+                return rest.strip_suffix(';').unwrap_or(rest).contains(';');
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => match sql[i + 2..].find("*/") {
                 Some(end) => i += end + 4,
@@ -377,6 +379,11 @@ mod tests {
             ";COMMIT",
             "SELECT 1; COMMIT",
             "SELECT 1;SELECT 2",
+            "SELECT 1 /*! ; SELECT 2 */",
+            "SELECT 1 /*M! ; SELECT 2 */",
+            // A line comment ends at a line feed: nothing follows these.
+            "# a comment\rSELECT 1",
+            "-- a comment\rSELECT 1",
         ] {
             assert!(refused(sql, false).is_some(), "{sql:?}");
         }
@@ -390,6 +397,9 @@ mod tests {
             "SELECT 'it''s; fine'",
             "SELECT 'a\\'; b'",
             "SELECT 1 /*! , 2 */",
+            "SELECT 1 /*! , 2 */;",
+            "# a comment\r\nSELECT 1",
+            "SELECT 1; -- done\rwith it",
             "SELECT --1",
             "(SELECT 1)",
             "INSERT INTO t VALUES (?)",

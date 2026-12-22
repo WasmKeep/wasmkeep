@@ -1356,30 +1356,18 @@ pub(crate) fn refuse_unbuilt_connections(what: &str) -> anyhow::Result<()> {
 
 /// Reads `--connection NAME=FILE` files (ADR 0032, section 3): each holds
 /// one URL (one trailing newline removed), checked against the closed
-/// grammar. Later files win by name. Errors name the binding, the file
-/// and the reason, never a part of the URL.
+/// grammar. A URL can hold a password, so the file is refused as an
+/// `--env` file is when others can open it. Later files win by name.
+/// Errors name the binding, the file and the reason, never a part of the
+/// URL.
 pub(crate) fn load_connections(
     files: &[(String, PathBuf)],
 ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
     let mut out = std::collections::BTreeMap::new();
     for (binding, path) in files {
         let shown = path.display();
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(
-            &mut std::io::Read::take(
-                std::fs::File::open(path)
-                    .map_err(|e| anyhow::anyhow!("--connection {binding}: {shown}: {e}"))?,
-                MAX_URL_FILE + 1,
-            ),
-            &mut bytes,
-        )
-        .map_err(|e| anyhow::anyhow!("--connection {binding}: {shown}: {e}"))?;
-        anyhow::ensure!(
-            bytes.len() as u64 <= MAX_URL_FILE,
-            "--connection {binding}: {shown}: larger than {MAX_URL_FILE} bytes"
-        );
-        let text = String::from_utf8(bytes)
-            .map_err(|_| anyhow::anyhow!("--connection {binding}: {shown}: not UTF-8"))?;
+        let text = wasmkeep_server::env::read_private_text(path, MAX_URL_FILE)
+            .map_err(|e| anyhow::anyhow!("--connection {binding}: {e}"))?;
         let url = text
             .strip_suffix("\r\n")
             .or_else(|| text.strip_suffix('\n'))
@@ -1393,26 +1381,18 @@ pub(crate) fn load_connections(
 
 /// Reads a file of `NAME=URL` lines (`[dev] connections`, ADR 0032,
 /// section 3): blank lines and `#` comments skipped, each URL checked
-/// against the closed grammar, a name given once. Errors name the line and
-/// the reason, never a part of a URL.
+/// against the closed grammar, a name given once. The file's mode is
+/// checked as `[dev] env`'s is. Errors name the line and the reason,
+/// never a part of a URL.
 pub(crate) fn read_connections_file(
     path: &std::path::Path,
 ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
     let shown = path.display();
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(
-        &mut std::io::Read::take(
-            std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{shown}: {e}"))?,
-            MAX_URL_FILE + 1,
-        ),
-        &mut bytes,
-    )
-    .map_err(|e| anyhow::anyhow!("{shown}: {e}"))?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_URL_FILE,
-        "{shown}: larger than {MAX_URL_FILE} bytes"
-    );
-    let text = String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("{shown}: not UTF-8"))?;
+    let (text, warning) = wasmkeep_server::env::read_local_text(path, MAX_URL_FILE)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(warning) = warning {
+        tracing::warn!("[dev] connections: {warning}");
+    }
     let mut out = std::collections::BTreeMap::new();
     for (i, line) in text.lines().enumerate() {
         let n = i + 1;

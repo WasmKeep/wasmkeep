@@ -1960,6 +1960,11 @@ const WAL_FRAME_HEADER_BYTES: u64 = 24;
 /// which takes a raw function pointer) could reach into the host.
 const ALLOWED_MODULES: &[&str] = &["fts3", "fts4", "fts5", "rtree", "rtree_i32"];
 
+/// Virtual tables that exist without being created and describe the
+/// database file: every table in it, the host's included, with its sizes,
+/// or its raw pages.
+const DENIED_TABLES: &[&str] = &["dbstat", "sqlite_dbpage"];
+
 /// Functions guests may not call.
 const DENIED_FUNCTIONS: &[&str] = &["load_extension", "fts3_tokenizer"];
 
@@ -2041,6 +2046,13 @@ fn authorize(ctx: &AuthContext<'_>) -> Authorization {
     use AuthAction as A;
     if table_name(&ctx.action).is_some_and(is_reserved)
         || object_name(&ctx.action).is_some_and(is_reserved)
+    {
+        return Authorization::Deny;
+    }
+    if let A::Read { table_name, .. } | A::CreateTable { table_name } = ctx.action
+        && DENIED_TABLES
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(table_name))
     {
         return Authorization::Deny;
     }

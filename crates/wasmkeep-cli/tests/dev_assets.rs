@@ -75,6 +75,11 @@ fn an_asset_replaced_by_a_link_to_the_url_file_is_not_served_before_the_next_sca
         "main=postgres://u:hunter2@127.0.0.1/d\n",
     )
     .unwrap();
+    std::fs::set_permissions(
+        dir.join("db.urls"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
     std::fs::write(
         dir.join("wasmkeep.toml"),
         "[app]\ntenant='acme'\nname='site'\n[assets]\ndir='public'\n[dev]\nconnections='db.urls'\n",

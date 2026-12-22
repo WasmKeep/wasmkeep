@@ -200,6 +200,8 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   exist). Host statements run with
   triggers and foreign key enforcement off, so they run nothing a guest
   wrote.
+- `dbstat` and `sqlite_dbpage`, SQLite's tables that describe the database
+  file, are refused to guests: they list every table with its sizes.
 - Before 0.8 a guest could give a view, index or trigger a reserved name,
   rename a table onto one, or declare a foreign key to a host table. Such
   objects found in a database are logged once per process at open (a
@@ -371,7 +373,8 @@ Unix a file is refused at start if other users can open it, if its group
 can write it, or if its group can read it while it is the server's user's
 own. So `0600` the server's user's, or `0640` root's with the server's
 group, which the service cannot rewrite. The same holds for `--front-env`
-files and for `wasmkeep dev`'s local values, which are read with a
+files, for `--connection` files, whose URL can hold a password, and for
+`wasmkeep dev`'s local values and connection URLs, which are read with a
 warning on a filesystem that keeps no file modes).
 Values never reach the data directory, the bucket or the logs; parse errors
 name the file and line, never the value.

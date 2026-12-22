@@ -1023,7 +1023,7 @@ mod connection_tests {
         // A node's `--connection` file and `[dev] connections`.
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("main.url");
-        std::fs::write(&file, format!("{BAD}\n")).unwrap();
+        private_file(&file, &format!("{BAD}\n"));
         let e = crate::serve::load_connections(&[("main".into(), file.clone())]).unwrap_err();
         let e = format!("{e:#} {e:?}");
         assert!(
@@ -1035,6 +1035,7 @@ mod connection_tests {
         let read = crate::serve::load_connections(&[("main".into(), file.clone())]).unwrap();
         assert_eq!(read["main"], GOOD);
         let urls = dir.path().join(".connections.local");
+        private_file(&urls, "");
         for (text, says) in [
             (format!("# urls\nmain={GOOD}\n\nother={BAD}\n"), ":4:"),
             (format!("main={GOOD}\nmain={GOOD}\n"), "twice"),
@@ -1053,6 +1054,48 @@ mod connection_tests {
             crate::serve::read_connections_file(&urls).unwrap()["main"],
             GOOD
         );
+    }
+
+    /// Writes `text` to `path`, for its owner alone.
+    fn private_file(path: &std::path::Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+    }
+
+    /// The files that hold connection URLs are refused, as an `--env` file
+    /// is, when others can open them.
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_file_others_can_open_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("main.url");
+        let urls = dir.path().join(".connections.local");
+        std::fs::write(&file, format!("{GOOD}\n")).unwrap();
+        std::fs::write(&urls, format!("main={GOOD}\n")).unwrap();
+        let read = |mode| {
+            for path in [&file, &urls] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            [
+                crate::serve::load_connections(&[("main".into(), file.clone())]),
+                crate::serve::read_connections_file(&urls),
+            ]
+        };
+        for mode in [0o600, 0o400] {
+            for urls in read(mode) {
+                assert_eq!(urls.unwrap()["main"], GOOD, "{mode:o}");
+            }
+        }
+        for mode in [0o644, 0o604, 0o620] {
+            for urls in read(mode) {
+                let e = format!("{:#}", urls.unwrap_err());
+                assert!(e.contains("chmod"), "{mode:o}: {e}");
+                clean(&e);
+            }
+        }
     }
 
     /// A URL with several hosts is written only behind the floor at 0.15

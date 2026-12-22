@@ -101,6 +101,25 @@ pub fn read_config_file(path: &Path) -> Result<Vars, String> {
     read(path, Check::None).map(|(vars, _)| vars)
 }
 
+/// Reads a file of secrets that is not `NAME=value` lines (a connection's
+/// URL), at most `max` bytes, with the checks of [`read_file`].
+///
+/// # Errors
+/// The file cannot be read, is too large, is not UTF-8, or is open to
+/// others.
+pub fn read_private_text(path: &Path, max: u64) -> Result<String, String> {
+    read_text(path, Check::Private, max).map(|(text, _)| text)
+}
+
+/// [`read_private_text`] for a file of `wasmkeep dev`'s, with the exception
+/// and the warning of [`read_local_file`].
+///
+/// # Errors
+/// As [`read_private_text`].
+pub fn read_local_text(path: &Path, max: u64) -> Result<(String, Option<String>), String> {
+    read_text(path, Check::Local, max)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Check {
     None,
@@ -168,6 +187,12 @@ fn modes_kept(dir: &Path) -> bool {
 }
 
 fn read(path: &Path, check: Check) -> Result<(Vars, Option<String>), String> {
+    let (text, warning) = read_text(path, check, MAX_FILE)?;
+    let vars = parse(&text).map_err(|e| format!("{}:{e}", path.display()))?;
+    Ok((vars, warning))
+}
+
+fn read_text(path: &Path, check: Check, max: u64) -> Result<(String, Option<String>), String> {
     use std::io::Read as _;
     let shown = path.display();
     // Before opening: opening a fifo would block.
@@ -180,8 +205,8 @@ fn read(path: &Path, check: Check) -> Result<(Vars, Option<String>), String> {
     if !meta.is_file() {
         return Err(format!("{shown}: not a file"));
     }
-    if meta.len() > MAX_FILE {
-        return Err(format!("{shown}: larger than {MAX_FILE} bytes"));
+    if meta.len() > max {
+        return Err(format!("{shown}: larger than {max} bytes"));
     }
     let mut warning = None;
     #[cfg(unix)]
@@ -202,14 +227,13 @@ fn read(path: &Path, check: Check) -> Result<(Vars, Option<String>), String> {
     #[cfg(not(unix))]
     let _ = check;
     let mut text = String::new();
-    file.take(MAX_FILE + 1)
+    file.take(max + 1)
         .read_to_string(&mut text)
         .map_err(|e| format!("{shown}: {e}"))?;
-    if text.len() as u64 > MAX_FILE {
-        return Err(format!("{shown}: larger than {MAX_FILE} bytes"));
+    if text.len() as u64 > max {
+        return Err(format!("{shown}: larger than {max} bytes"));
     }
-    let vars = parse(&text).map_err(|e| format!("{shown}:{e}"))?;
-    Ok((vars, warning))
+    Ok((text, warning))
 }
 
 /// Parses `NAME=value` lines, as systemd's `EnvironmentFile=` and most

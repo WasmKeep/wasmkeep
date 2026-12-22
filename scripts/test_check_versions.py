@@ -139,6 +139,18 @@ class Versions(unittest.TestCase):
         readme.write_text('```bash\nv=1.2.2\nf=x\n```\n')
         self.fails('README.md:2: release-pinned text names 1.2.2, the workspace version is 1.2.3')
 
+    def test_a_signing_identity_at_another_version_fails(self):
+        shutil.copy2(SCRIPTS / 'release_bump.py', self.root / 'scripts/release_bump.py')
+        guide = self.root / 'guide.md'
+        identity = 'https://github.com/WasmKeep/wasmkeep/.github/workflows/release.yml@refs/tags/v'
+        guide.write_text(f'{identity}1.2.3\n{identity}$v\n{identity}X.Y.Z\n')
+        subprocess.run(['git', 'init', '-q'], cwd=self.root, check=True)
+        subprocess.run(['git', 'add', '-A'], cwd=self.root, check=True)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        guide.write_text(f'\n{identity}1.2.2\n')
+        self.fails('guide.md:2: release-pinned text names 1.2.2, the workspace version is 1.2.3')
+
     def test_an_example_lockfile_with_another_sdk_version_fails(self):
         self.example('ts-jobs', '0.0.0')
         self.fails('examples/ts-jobs/package-lock.json: packages.../../sdks/typescript.version is 0.0.0')

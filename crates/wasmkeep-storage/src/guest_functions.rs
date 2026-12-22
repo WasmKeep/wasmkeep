@@ -227,25 +227,12 @@ fn trim(ctx: &Context<'_>, budget: &Budget, sides: Sides) -> Result<Option<RawTe
         }
         return Ok(Some(RawText(input[lo..hi].to_vec())));
     }
-    // Each character as (offset, length) in the set: 8 bytes each, outside
-    // SQLite's heap cap.
-    let mut chars: Vec<(u32, u32)> = Vec::new();
-    let mut z = 0;
-    while z < set.len() {
-        let start = z;
-        z += 1;
-        if set[start] >= 0xc0 {
-            while z < set.len() && set[z] & 0xc0 == 0x80 {
-                z += 1;
-            }
-        }
-        let span = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        chars.push((span(start), span(z - start)));
-    }
+    // The set's characters are read where they are, at each position of the
+    // input: a list of them would be memory outside SQLite's heap cap.
     let mut meter = Meter { budget, work: 0 };
     if sides.0 & 1 != 0 {
         while lo < hi {
-            match first_match(set, &chars, &mut meter, &input[lo..hi], false)? {
+            match first_match(set, &mut meter, &input[lo..hi], false)? {
                 Some(len) => lo += len,
                 None => break,
             }
@@ -253,7 +240,7 @@ fn trim(ctx: &Context<'_>, budget: &Budget, sides: Sides) -> Result<Option<RawTe
     }
     if sides.0 & 2 != 0 {
         while lo < hi {
-            match first_match(set, &chars, &mut meter, &input[lo..hi], true)? {
+            match first_match(set, &mut meter, &input[lo..hi], true)? {
                 Some(len) => hi -= len,
                 None => break,
             }
@@ -262,18 +249,19 @@ fn trim(ctx: &Context<'_>, budget: &Budget, sides: Sides) -> Result<Option<RawTe
     Ok(Some(RawText(input[lo..hi].to_vec())))
 }
 
-/// The length of the first character of `chars`, in order, that `rest`
+/// The length of the first character of `set`, in order, that `rest`
 /// starts with (or ends with, from the right).
 fn first_match(
     set: &[u8],
-    chars: &[(u32, u32)],
     meter: &mut Meter<'_>,
     rest: &[u8],
     right: bool,
 ) -> Result<Option<usize>> {
-    for &(at, len) in chars {
-        let (at, len) = (at as usize, len as usize);
-        let c = &set[at..at + len];
+    let mut next = 0;
+    while next < set.len() {
+        let at = next;
+        next = utf8_skip(set, at);
+        let c = &set[at..next];
         meter.charge(c.len())?;
         let here = if right {
             rest.len().checked_sub(c.len()).map(|at| &rest[at..])
