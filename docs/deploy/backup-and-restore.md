@@ -733,10 +733,12 @@ known ways, and `check` does not see all of them
 - **Run `check` once more after the lift.** After a restore of the directory, a
   change that had one step left can end then, and leave a range that no shard
   serves though `check` was clean: it now says `unnamed`. Nothing is lost. Hold
-  the map again and run `repair`.
+  the map again, wait 30 s as above, and run `repair`.
 
 **To restore several actors of one map, do it one at a time,** under the same
-hold: put one back, run `check` and `repair` until clean, then the next. With
+hold: put one back, run `check` and `repair` until clean, **wait 30 s**, then the
+next. A call that `repair` gave up on can still arrive that late, and a held shard
+of 0.17 obeys it. Wait as long before you put the same actor back again. With
 several put back before one `repair`, an old copy on one shard can hide that
 another holds the only new one: `repair` deletes the new copy, and `check` is
 clean ([#943](https://github.com/WasmKeep/wasmkeep/issues/943)). **Do not go on to
