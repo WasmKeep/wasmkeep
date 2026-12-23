@@ -66,6 +66,7 @@ fn args(out: &Path, state: &Path) -> Args {
         max_bytes: 2 << 20,
         list_concurrency: 16,
         secrets_keys: vec![],
+        accept_current: false,
     }
 }
 fn files(path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -1339,11 +1340,21 @@ async fn escaped_actor_names_keep_their_names() {
 
 /// A store that records the key of every GET (and HEAD) it is sent.
 #[derive(Debug)]
-struct CountingGets {
+pub(super) struct CountingGets {
     inner: Arc<dyn ObjectStore>,
     gets: std::sync::Mutex<Vec<String>>,
     /// Refuses, with a 403, the GETs of keys that contain this.
     denied: Option<&'static str>,
+}
+impl CountingGets {
+    /// One that may not read how the app stands.
+    pub(super) fn denying(inner: &Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner: Arc::clone(inner),
+            gets: Default::default(),
+            denied: Some("/state-keys/"),
+        }
+    }
 }
 impl std::fmt::Display for CountingGets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

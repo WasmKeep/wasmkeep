@@ -15,7 +15,7 @@ use wasmkeep_cluster::state_root::StateRoot;
 use super::Error;
 use crate::sealed::{self, Accept, DataKey, Form, ObjectName, Opened, SealedError};
 use crate::secrets::SecretsKey;
-use crate::state_keys::{Current, Glance, StateKeyError, StateKeys, Use};
+use crate::state_keys::{Current, Glance, NoAnswer, StateKeyError, StateKeys, Use};
 
 /// Opens the history of one app. It reads how the app stands
 /// (`state-keys/current`) before the first object, once: use one per command
@@ -115,6 +115,14 @@ impl Opener {
         self.seen.lock().await.as_ref()?.current
     }
 
+    /// Why nothing is known of how the app stands, if the
+    /// [`look`](Self::look) was denied.
+    pub async fn denied(&self) -> Option<String> {
+        let seen = self.seen.lock().await;
+        let denied = seen.as_ref().is_some_and(|seen| seen.denied);
+        denied.then(|| format!("the credentials may not read {}", self.folder()))
+    }
+
     /// What to tell the operator, once, after the [`look`](Self::look), of an app read as one that is not
     /// sealed: that nobody could check, for want of permission, or that the
     /// secrets key given says otherwise.
@@ -152,7 +160,7 @@ impl Opener {
                 })
             };
             let current = match current {
-                Err(StateKeyError::Denied) => {
+                Err(StateKeyError::Bucket(NoAnswer::Denied { .. })) => {
                     return Ok(Seen {
                         denied: true,
                         ..Seen::default()
@@ -182,7 +190,7 @@ impl Opener {
     /// Why data key `number` does not open without a secrets key.
     async fn without(&self, number: u64) -> Error {
         match self.keys.list().await {
-            Err(StateKeyError::Denied) => Error::Refused(format!(
+            Err(StateKeyError::Bucket(NoAnswer::Denied { .. })) => Error::Refused(format!(
                 "{} is encrypted in the bucket and no secrets key was given; which one it takes \
                  is not known, since the credentials may not list {}",
                 self.app(),
@@ -211,7 +219,7 @@ impl Opener {
 
     fn refused(&self, e: StateKeyError) -> Error {
         match e {
-            StateKeyError::Denied => Error::Refused(format!(
+            StateKeyError::Bucket(NoAnswer::Denied { .. }) => Error::Refused(format!(
                 "{} cannot be read: the credentials may not read {}, which says how it is \
                  encrypted",
                 self.app(),

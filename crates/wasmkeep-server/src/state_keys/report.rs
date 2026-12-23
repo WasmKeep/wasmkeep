@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use super::{
-    Current, History, Plain, RESERVATION, StateKeyError, StateKeys, Use, age, copy_name,
+    Current, History, Plain, RESERVATION, StateKeyError, StateKeys, Use, age, answered, copy_name,
     created_ms, id_of, parse_copy, unwrap_copy,
 };
 use crate::secrets::SecretsKey;
@@ -121,23 +121,21 @@ impl StateKeys {
             };
             let mut reserved = None;
             if listed.reserved {
-                match self.reserved(number).await {
+                match answered(self.reserved(number).await)? {
                     Ok(id) => reserved = id,
-                    Err(e @ StateKeyError::Bucket(_)) => return Err(e),
                     Err(e) => report.problems.push(e.to_string()),
                 }
             }
             let mut opened: Option<Plain> = None;
             for id in listed.under {
                 let name = copy_name(number, &id);
-                let read = match self.fetch(&name).await {
+                let read = match answered(self.fetch(&name).await)? {
                     // Gone since the listing.
                     Ok(None) => continue,
                     Ok(Some((object, _))) => match keys.iter().find(|key| key.id() == id) {
                         Some(key) => unwrap_copy(key, &self.place(), number, &object).map(Some),
                         None => parse_copy(&name, &id, &object).map(|_| None),
                     },
-                    Err(e @ StateKeyError::Bucket(_)) => return Err(e),
                     Err(e) => Err(e),
                 };
                 let copy = match read {
@@ -169,20 +167,18 @@ impl StateKeys {
     }
 
     async fn standing(&self, keys: &[SecretsKey]) -> Result<Standing, StateKeyError> {
-        let found = match self.current_version().await {
+        let found = match answered(self.current_version().await)? {
             Ok((None, None)) => return Ok(Standing::NoKeys),
             Ok((None, Some(_))) => return Ok(Standing::Drawing),
             Ok((Some(line), _)) => line,
-            Err(e @ StateKeyError::Bucket(_)) => return Err(e),
             Err(why) => return Ok(Standing::Broken { why, says: None }),
         };
         let line = found.current;
-        match self.check(keys, &found).await {
+        match answered(self.check(keys, &found).await)? {
             Ok(_) => Ok(Standing::Line {
                 line,
                 unchecked: None,
             }),
-            Err(e @ StateKeyError::Bucket(_)) => Err(e),
             // No given key opens the data key: not a fault of the line.
             Err(e @ StateKeyError::OtherSecretsKeys { .. }) => Ok(Standing::Line {
                 line,

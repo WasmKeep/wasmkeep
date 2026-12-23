@@ -23,7 +23,8 @@ use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload};
 
 use super::{
-    ATTEMPTS, Listed, PAUSE, RESERVATION, SENDS, StateKeyError, StateKeys, bucket, copy_name,
+    ATTEMPTS, Listed, PAUSE, RESERVATION, SENDS, StateKeyError, StateKeys, answered, bucket,
+    copy_name,
 };
 use crate::secrets::SecretsKey;
 
@@ -75,11 +76,15 @@ impl StateKeys {
     pub async fn any(&self) -> Result<bool, StateKeyError> {
         let folder = StorePath::from(self.base());
         let first = self.store.list(Some(&folder)).try_next().await;
-        Ok(first.map_err(bucket)?.is_some())
+        Ok(first.map_err(self.failed("list"))?.is_some())
+    }
+
+    fn retired_folder(&self) -> String {
+        format!("{}-retired", self.base())
     }
 
     fn retired_path(&self, secrets_key_id: &str) -> StorePath {
-        StorePath::from(format!("{}-retired/{secrets_key_id}", self.base()))
+        StorePath::from(format!("{}/{secrets_key_id}", self.retired_folder()))
     }
 
     /// Whether a run of [`Self::retire_other_keys`] gave this secrets key up.
@@ -90,7 +95,7 @@ impl StateKeys {
         match self.store.head(&self.retired_path(key.id())).await {
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
-            Err(e) => Err(bucket(e)),
+            Err(e) => Err(bucket("read", self.retired_folder())(e)),
         }
     }
 
@@ -120,7 +125,7 @@ impl StateKeys {
                 Err(e) => last = Some(e),
             }
         }
-        Err(last.map_or(StateKeyError::Busy, bucket))
+        Err(last.map_or(StateKeyError::Busy, bucket("write", self.retired_folder())))
     }
 
     /// Those of `numbers` whose reservation is so old, by the bucket's clock,
@@ -141,7 +146,7 @@ impl StateKeys {
                     }
                 }
                 Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(bucket(e)),
+                Err(e) => return Err(self.failed("read")(e)),
             }
         }
         Ok(dead)
@@ -172,17 +177,11 @@ impl StateKeys {
         }
         let key = std::slice::from_ref(keep);
         // Only an authentic line, or `none`, says what is not in use.
-        let stands = match self.read_current(key).await {
-            Ok(current) => Some(current.map(|(line, _)| line.number)),
-            Err(e @ StateKeyError::Bucket(_)) => return Err(e),
-            Err(_) => None,
-        };
+        let stands = answered(self.read_current(key).await)?.ok();
+        let stands = stands.map(|current| current.map(|(line, _)| line.number));
         // What it names must open too, even if nothing is left of it.
-        let named = match self.current().await {
-            Ok(line) => line.map(|line| line.number),
-            Err(e @ StateKeyError::Bucket(_)) => return Err(e),
-            Err(_) => None,
-        };
+        let named = answered(self.current().await)?.ok().flatten();
+        let named = named.map(|line| line.number);
         let listed: BTreeSet<u64> = self.list().await?.into_keys().chain(named).collect();
         let mut kept = Kept::default();
         let mut unwrapped = BTreeSet::new();
@@ -191,9 +190,8 @@ impl StateKeys {
             if opened.is_ok() && !old.is_empty() {
                 opened = self.open(key.iter().chain(old), number).await;
             }
-            match opened {
+            match answered(opened)? {
                 Ok(_) => drop(kept.open.insert(number)),
-                Err(e @ StateKeyError::Bucket(_)) => return Err(e),
                 Err(StateKeyError::Unwrapped(_)) => drop(unwrapped.insert(number)),
                 Err(e) => kept.lacking.push((number, e)),
             }
@@ -285,7 +283,7 @@ impl StateKeys {
                 match self.store.delete(&self.path(&copy)).await {
                     Ok(()) => retired.deleted += 1,
                     Err(object_store::Error::NotFound { .. }) => {}
-                    Err(e) => return Err(bucket(e)),
+                    Err(e) => return Err(self.failed("delete")(e)),
                 }
                 if !deleted.insert(copy.clone()) {
                     return Err(StateKeyError::StillThere(copy));
@@ -319,11 +317,8 @@ impl StateKeys {
         keep: &SecretsKey,
         kept: &mut Kept,
     ) -> Result<Option<BTreeMap<u64, Listed>>, StateKeyError> {
-        let current = match self.current().await {
-            Ok(line) => line.map(|line| line.number),
-            Err(e @ StateKeyError::Bucket(_)) => return Err(e),
-            Err(_) => None,
-        };
+        let current = answered(self.current().await)?.ok().flatten();
+        let current = current.map(|line| line.number);
         let listed = self.list().await?;
         for number in listed.keys().copied().chain(current) {
             let under = listed.get(&number).map(|listed| &listed.under);
@@ -337,9 +332,8 @@ impl StateKeys {
             kept.unused.remove(&number);
             // Proven or not, it was not there before: whoever drew it may still
             // be at work, so all is looked at again.
-            let why = match self.open(std::slice::from_ref(keep), number).await {
+            let why = match answered(self.open(std::slice::from_ref(keep), number).await)? {
                 Ok(_) => StateKeyError::Moved(Some(number)),
-                Err(e @ StateKeyError::Bucket(_)) => return Err(e),
                 Err(e) => e,
             };
             kept.lacking.push((number, why));
@@ -373,7 +367,8 @@ pub async fn apps_with_data_keys(
     let root = StorePath::from(format!("{prefix}{slash}formats"));
     let folders = async |of: &StorePath| {
         let listed = store.list_with_delimiter(Some(of)).await;
-        listed.map(|l| l.common_prefixes).map_err(bucket)
+        let failed = bucket("list", of.as_ref());
+        listed.map(|l| l.common_prefixes).map_err(failed)
     };
     let mut out = Vec::new();
     for tenant in folders(&root).await? {

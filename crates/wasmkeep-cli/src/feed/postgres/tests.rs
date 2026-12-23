@@ -15,6 +15,7 @@ fn args() -> Args {
         max_bytes: 2 << 20,
         list_concurrency: 1,
         secrets_keys: vec![],
+        accept_current: false,
     }
 }
 async fn connect(dsn: &str) -> Client {
@@ -742,7 +743,17 @@ async fn a_sealed_app_is_written_with_its_key_alone() {
     assert_eq!(noted(STANDS).await.unwrap(), "[0,0,false]");
     // Gone since: this schema saw it.
     let e = poll(&lost).await.unwrap_err();
-    assert!(e.to_string().contains("went back"), "{e:#}");
+    assert!(e.to_string().contains("no longer says so"), "{e:#}");
+    // Nor is a denied look a line that went back.
+    let denied: Arc<dyn ObjectStore> = Arc::new(poll_tests::CountingGets::denying(&source));
+    let opener = history::Opener::new(&denied, &root, Vec::new());
+    opener.look().await.unwrap();
+    let last = &mut |_: &str| Ok(());
+    let keyless = args();
+    let e = poll_dsn(&keyless, &denied, "", &opener, last, 10, 1 << 30, &db.dsn);
+    let e = e.await.unwrap_err().to_string();
+    assert!(e.contains("may not read formats/t/a/state-keys/"), "{e}");
+    assert!(!e.contains("went back") && !e.contains("deleted"), "{e}");
     let rows = db.client.query("SELECT v FROM c_items ORDER BY v", &[]);
     let rows: Vec<String> = rows.await.unwrap().iter().map(|r| r.get(0)).collect();
     assert_eq!(rows, ["a", "b"]);

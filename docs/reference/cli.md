@@ -74,6 +74,7 @@ Usage: `wasmkeep feed [OPTIONS] --bucket <BUCKET> --to <TO> <TENANT/APP>`
 | `--max-bytes <MAX_BYTES>` | `2147483648` |  |
 | `--list-concurrency <LIST_CONCURRENCY>` | `16` | Concurrent history LIST ranges after the first poll (1-64); 1 is sequential |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+| `--accept-current` |  | Go on although `state-keys/current`, which says how the app is encrypted, went back since an earlier poll: for one that was written again on purpose. |
 
 #### `wasmkeep feed compact`
 

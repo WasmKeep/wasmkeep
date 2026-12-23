@@ -507,7 +507,9 @@ any file:
   corrupt. A number up to `current` that is reserved and has no wrapped copy
   left is a lost key, and refuses the app.
 - The feed keeps the furthest `current` it saw in its own state, as a node does
-  (rule 2 of section 8), and refuses an app that went back.
+  (rule 2 of section 8), and refuses an app that went back. A line that was
+  written again on purpose is accepted with `--accept-current`, for one poll and
+  with a secrets key; an app that no longer says it is sealed is not.
 
 ### 5. Writing: every history writer seals
 

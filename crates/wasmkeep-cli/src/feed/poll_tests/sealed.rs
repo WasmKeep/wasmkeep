@@ -171,11 +171,7 @@ async fn a_sealed_object_without_the_apps_keys_stops_the_poll() {
 #[tokio::test]
 async fn a_poll_that_may_not_read_how_the_app_stands_warns_once() {
     let inner = fixture().await;
-    let store: Arc<dyn ObjectStore> = Arc::new(CountingGets {
-        inner: Arc::clone(&inner),
-        gets: Default::default(),
-        denied: Some("/state-keys/"),
-    });
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingGets::denying(&inner));
     let dir = tempfile::tempdir().unwrap();
     let (key, file) = secrets_key(dir.path(), "key");
     let (out, state) = (dir.path().join("out"), dir.path().join("state"));
@@ -235,11 +231,25 @@ async fn a_feed_refuses_an_app_that_went_back() {
         e.contains("went back") && e.contains("no plain object"),
         "{e}"
     );
-    // All of it deleted, and the history in the clear.
+    assert!(e.contains("--accept-current"), "{e}");
+    // Accepted once: from then on it is what the feed knows.
+    let accepting = Args {
+        accept_current: true,
+        ..with_keys(args(&out, &state), &[&file])
+    };
+    assert_eq!(poll(&accepting, &store, "").await.unwrap(), 0);
+    assert_eq!(poll(&given, &store, "").await.unwrap(), 0);
+    // Nobody could look: that is what is said, and not that it went back.
+    let denied: Arc<dyn ObjectStore> = Arc::new(CountingGets::denying(&store));
+    let e = poll(&args(&out, &state), &denied, "").await.unwrap_err();
+    let e = e.to_string();
+    assert!(e.contains("may not read formats/t/a/state-keys/"), "{e}");
+    assert!(!e.contains("went back") && !e.contains("deleted"), "{e}");
+    // All of it deleted, and the history in the clear: not to be accepted.
     let bare = fixture().await;
-    for args in [args(&out, &state), with_keys(args(&out, &state), &[&file])] {
+    for args in [args(&out, &state), accepting] {
         let e = poll(&args, &bare, "").await.unwrap_err().to_string();
-        assert!(e.contains("went back"), "{e}");
+        assert!(e.contains("no longer says so"), "{e}");
     }
     assert_eq!(files(&out), before);
     // Forward is no matter, and a new feed knows nothing.

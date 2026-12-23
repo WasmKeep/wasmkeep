@@ -33,7 +33,7 @@ use wasmkeep_cluster::upgrade::{
 
 use super::{
     CURRENT, Current, History, Line, NONE, PAUSE, Report, SENDS, Standing, StateKeyError,
-    StateKeys, Use, bucket,
+    StateKeys, Use, answered,
 };
 use crate::apps::{AppRef, DeployError, Readers};
 use crate::sealed::DataKey;
@@ -411,12 +411,11 @@ impl Operator {
         let mut highest = None;
         let mut failed = std::collections::BTreeMap::new();
         for &number in report.numbers.keys().rev() {
-            match self.keys.read(secrets, number).await {
+            match answered(self.keys.read(secrets, number).await)? {
                 Ok(key) => {
                     highest = Some(key.number());
                     break;
                 }
-                Err(e @ StateKeyError::Bucket(_)) => return Err(e.into()),
                 Err(StateKeyError::Unwrapped(_)) => {}
                 Err(e) => drop(failed.insert(number, e.to_string())),
             }
@@ -589,7 +588,7 @@ impl StateKeys {
                 version: meta.version,
             })),
             Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(bucket(e)),
+            Err(e) => Err(self.failed("read")(e)),
         }
     }
 

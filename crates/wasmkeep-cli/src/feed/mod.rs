@@ -62,6 +62,11 @@ pub struct Args {
     /// during a key change. Readable by its owner only.
     #[arg(long = "secrets-key", value_name = "FILE")]
     secrets_keys: Vec<PathBuf>,
+    /// Go on although `state-keys/current`, which says how the app is
+    /// encrypted, went back since an earlier poll: for one that was written
+    /// again on purpose. Prints both, and is needed for one poll.
+    #[arg(long, requires = "secrets_keys")]
+    accept_current: bool,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -268,7 +273,7 @@ async fn poll_inner(
     }
     // Copies of actor data land here: this account's alone (0700).
     wasmkeep_storage::prepare_data_root(&scratch)?;
-    let stood = went_back(note(&db, STANDS)?, opener.stands().await)?;
+    let stood = went_back(note(&db, STANDS)?, &opener, args.accept_current).await?;
     set_note(&db, STANDS, stood.as_deref())?;
     let warning = opener.warning().await;
     if note(&db, WARNED)? != warning {
@@ -578,9 +583,22 @@ fn set_note(db: &Connection, key: &str, value: Option<&str>) -> anyhow::Result<(
 /// `before`: refused if it is behind (ADR 0051, section 8, rule 2). The bucket
 /// does not tell that an older line was put back, or that all of it was
 /// deleted; the feed's own state does.
-fn went_back(before: Option<String>, now: Option<Current>) -> anyhow::Result<Option<String>> {
+async fn went_back(
+    before: Option<String>,
+    opener: &history::Opener,
+    accept: bool,
+) -> anyhow::Result<Option<String>> {
+    let now = opener.stands().await;
     let written = |of: Current| {
         serde_json::json!([of.number, of.oldest, of.used == Use::SealedOnly]).to_string()
+    };
+    let shown = |of: Current| {
+        let plain = match of.used {
+            Use::SealedOnly => "no plain object accepted",
+            Use::Sealed | Use::Unused => "plain objects accepted",
+        };
+        let (number, oldest) = (of.number, of.oldest);
+        format!("data key {number}, none accepted below {oldest}, {plain}")
     };
     let Some(noted) = before else {
         return Ok(now.map(written));
@@ -594,17 +612,37 @@ fn went_back(before: Option<String>, now: Option<Current>) -> anyhow::Result<Opt
     };
     match now {
         Some(now) if !now.is_behind(&seen) => Ok(Some(written(now))),
-        _ => anyhow::bail!(
-            "the app's state-keys/current went back: at an earlier poll of this feed the app was \
-             encrypted{}, with data key {number} and none accepted below {oldest}. An older one \
-             was put back, or it was deleted, so nothing is read. If it was written again on \
-             purpose, start a new feed (new --out and --state, or a new schema)",
-            if only {
-                ", and took no plain object"
-            } else {
-                ""
-            }
+        Some(now) if accept => {
+            eprintln!(
+                "The app's state-keys/current went back, and is accepted as you ask. Before: {}. \
+                 Now: {}.",
+                shown(seen),
+                shown(now)
+            );
+            Ok(Some(written(now)))
+        }
+        Some(now) => anyhow::bail!(
+            "the app's state-keys/current went back since an earlier poll of this feed. Before: \
+             {}. Now: {}. An older one was put back, so nothing is read. If it was written again \
+             on purpose (wasmkeep state seal --rewrite-current), pass --accept-current once",
+            shown(seen),
+            shown(now)
         ),
+        None => match opener.denied().await {
+            // Not that it went back: nobody could look.
+            Some(denied) => anyhow::bail!(
+                "at an earlier poll of this feed the app was encrypted in the bucket, and how it \
+                 stands now is not known: {denied}, and no secrets key was given. Nothing is \
+                 read. Give the credentials GET and LIST there, and the key with --secrets-key"
+            ),
+            None => anyhow::bail!(
+                "at an earlier poll of this feed the app was encrypted in the bucket ({}), and \
+                 its state-keys/current no longer says so: it was deleted, or an older one was \
+                 put back. Nothing is read. Bring it back from a version the bucket kept, or \
+                 write it again (wasmkeep state seal --rewrite-current)",
+                shown(seen)
+            ),
+        },
     }
 }
 

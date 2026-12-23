@@ -49,8 +49,14 @@ only after one without it.
 
 The feed remembers how the app stood, in its `--state` or in a table
 `_wk_notes` in PostgreSQL, and refuses an app that went back: one that was
-encrypted and no longer says so, or that says less than it did. If that was
-done on purpose, start a new feed.
+encrypted and no longer says so, or that says less than it did. After a
+`wasmkeep state seal --rewrite-current` that wrote a lower line on purpose, run
+one poll with `--accept-current` and `--secrets-key`: it prints the line from
+before and the one that is there now, goes on, and remembers the new one. It
+does not accept an app that no longer says that it is encrypted: bring its line
+back first. A feed that saw the app encrypted, and is later run with
+credentials that may not read `formats/TENANT/APP/state-keys/`, is refused too,
+and says so.
 
 ## Who can read the output
 

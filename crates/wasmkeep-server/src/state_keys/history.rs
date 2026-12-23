@@ -112,7 +112,8 @@ impl StateKeys {
         let mut forms = listed
             .map_ok(|meta| first_bytes(Arc::clone(&self.store), meta))
             .try_buffer_unordered(AT_ONCE);
-        while let Some((key, form)) = forms.try_next().await.map_err(bucket)? {
+        let failed = bucket("read", format!("{}{}", root.prefix(), root.bucket()));
+        while let Some((key, form)) = forms.try_next().await.map_err(&failed)? {
             if let Some(form) = form {
                 found.add(&key, form);
             }
