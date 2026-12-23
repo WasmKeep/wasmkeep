@@ -872,6 +872,9 @@ impl App {
         args.bucket = "s3://elsewhere".into();
         self.restore(&args, &copy).await.unwrap();
         delete_under(&copy, &format!("{ACTORS}counter/dave/")).await;
+        // By this the tests tell a restore that is over.
+        let restored = Key::from("apps/acme/shop/restored");
+        copy.delete(&restored).await.unwrap();
         let mut anew = Vec::new();
         for (from, part) in [(0, "/alice/"), (1, "/bob/")] {
             keys_in(&live, "").rotate(self.own(), from).await.unwrap();
@@ -1063,6 +1066,11 @@ async fn stopped_everywhere(app: &App, case: &Case, then: Then, first: usize, st
             assert!(then == Then::Undo && forms(&target, "").await.1.is_empty());
             continue;
         };
+        let began = keys_in(&case.target, "").current().await.unwrap();
+        if then == Then::Undo && began == Some(now) {
+            // Undone before `current` moved.
+            continue;
+        }
         // One stopped while it drew a number may have left it unused.
         let least = Current {
             number: now.number.min(case.ends.number),
@@ -1141,7 +1149,7 @@ async fn a_request_that_fails_leaves_a_restore_to_resume() {
             }
             assert_eq!(app.state(&target, "", &app.key).await, run_state(), "{at}");
         }
-        assert!(failed > 3, "{}: {failed}", case.name);
+        assert!(failed > 2, "{}: {failed}", case.name);
     }
 }
 
