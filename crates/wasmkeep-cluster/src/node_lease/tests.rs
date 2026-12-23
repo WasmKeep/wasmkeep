@@ -710,6 +710,67 @@ fn an_acquire_whose_write_landed_unanswered_holds_it() {
     }
 }
 
+/// The resolver of an acquisition whose write went unanswered, after a later
+/// acquisition took the very generation it tried and its hold ended: that
+/// hold's release says what it acknowledged, and the resolver leaves the
+/// record to it. Once it has landed, or was given up, there is nothing to
+/// leave.
+#[test]
+fn the_resolver_leaves_the_record_to_a_later_holds_release() {
+    use crate::hold_cell::HoldHead;
+    use crate::lease::tests::{At, Mem, run};
+    use crate::recorded_head::Position;
+    use std::cell::Cell;
+    let mem = Mem::default();
+    let t = Cell::new(1_000);
+    let owners = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg());
+    owners.set_recorded_head(true);
+    let record = || {
+        let (body, _) = run((&mem).get("owners/x")).unwrap().unwrap();
+        OwnerRecord::decode(&body).unwrap()
+    };
+    let mut hold = run(owners.acquire("owners/x", || true, async || Ok(1))).unwrap();
+    let head = Position::Known {
+        generation: 1,
+        txid: 9,
+        checksum: 9,
+    };
+    hold.head = HoldHead {
+        acknowledged: Some(head),
+        ..hold.head
+    };
+    // Its release not sent yet, then sent and unanswered.
+    for sent in [false, true] {
+        if sent {
+            mem.refuse_next_write.set(true);
+            assert_eq!(run(owners.release(&hold)), Released::Pending);
+        }
+        assert_eq!(
+            run(owners.resolve("owners/x", 1, None, true)),
+            Released::Superseded,
+            "sent: {sent}"
+        );
+        assert!(record().holder.is_some(), "left to the hold's release");
+    }
+    assert_eq!(run(owners.release(&hold)), Released::Released);
+    assert_eq!(record().recorded.map(|r| r.head), Some(head));
+    assert_eq!(
+        run(owners.resolve("owners/x", 1, None, true)),
+        Released::Superseded
+    );
+    // Given up: the resolver may release what still names this process.
+    let next = run(owners.acquire("owners/x", || true, async || Ok(1))).unwrap();
+    assert_eq!(
+        run(owners.resolve("owners/x", 2, None, true)),
+        Released::Superseded
+    );
+    owners.ended("owners/x", next.generation);
+    assert_eq!(
+        run(owners.resolve("owners/x", 2, None, true)),
+        Released::Released
+    );
+}
+
 /// #800: an acquisition that read the record one generation back while this
 /// process's hold there has ended, its release unanswered. Its write
 /// conflicts, and the record read back is byte for byte what it tried: the
@@ -754,7 +815,7 @@ fn the_record_of_an_ended_hold_is_never_a_later_attempts_write() {
     let next = acquire().unwrap();
     assert_eq!(next.generation, 3);
     assert_eq!(run(owners.release(&ended)), Released::Superseded);
-    assert_eq!(owners.own().get("owners/x"), Some(&3));
+    assert_eq!(owners.own().get("owners/x").map(|o| o.generation), Some(3));
     assert_eq!(run(owners.release(&next)), Released::Released);
     // A write that landed unanswered, and no hold given: the resolver's
     // release of it is unanswered too.

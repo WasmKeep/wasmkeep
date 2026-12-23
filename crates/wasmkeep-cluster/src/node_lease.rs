@@ -2629,6 +2629,9 @@ pub enum OwnersFault {
     /// An acquisition takes the record of a hold that ended here for its
     /// own write (#800).
     TakesEndedRecord,
+    /// The resolver of an unanswered acquisition releases a record that a
+    /// later hold of the same generation has yet to release.
+    ResolverIgnoresHold,
 }
 
 /// What a hold's second write of its record did ([`Owners::rewrite`]).
@@ -2653,6 +2656,15 @@ pub enum Rewritten {
 /// it ([`Owners::set_witness_format`]): past this, a record that must carry
 /// a pointer is not written until the gate is read again.
 pub const WITNESS_FORMAT_TTL_MS: u64 = 10_000;
+
+/// A generation of this process's own ([`Owners::own`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Own {
+    generation: u64,
+    /// A hold was given there. `false`: only a resolver's release was sent,
+    /// of an acquisition that no hold was given for.
+    held: bool,
+}
 
 /// Ownership records for one node.
 #[derive(Debug)]
@@ -2687,7 +2699,7 @@ pub struct Owners<B, C> {
     /// hold's, never a later attempt's write ([`Self::read_back`]). An
     /// entry ends once the record is known to name this process there no
     /// more, so there is one per actor held, or whose release is pending.
-    own: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    own: std::sync::Mutex<std::collections::HashMap<String, Own>>,
     /// Called on every [`OwnersEvent`] (counters, logs).
     report: Option<OwnersReport>,
 }
@@ -3017,7 +3029,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         }))
     }
 
-    fn own(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, u64>> {
+    fn own(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Own>> {
         self.own
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3025,12 +3037,14 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
 
     /// This process's record of `key` at `generation` is a hold's, or is
     /// being released ([`Self::own`]).
-    fn note_own(&self, key: &str, generation: u64) {
+    fn note_own(&self, key: &str, generation: u64, held: bool) {
         let mut own = self.own();
         match own.get_mut(key) {
-            Some(g) => *g = (*g).max(generation),
+            Some(o) if o.generation > generation => {}
+            Some(o) if o.generation == generation => o.held |= held,
+            Some(o) => *o = Own { generation, held },
             None => {
-                own.insert(key.to_owned(), generation);
+                own.insert(key.to_owned(), Own { generation, held });
             }
         }
     }
@@ -3042,7 +3056,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// removal's mark replaced its record, a release was given up).
     pub fn ended(&self, key: &str, generation: u64) {
         let mut own = self.own();
-        if own.get(key).is_some_and(|g| *g <= generation) {
+        if own.get(key).is_some_and(|o| o.generation <= generation) {
             own.remove(key);
         }
     }
@@ -3065,7 +3079,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         inherited: Option<Requirement>,
         attempted: &OwnerRecord,
     ) -> Hold {
-        self.note_own(key, attempted.generation);
+        self.note_own(key, attempted.generation, true);
         Hold {
             key: key.to_owned(),
             generation: attempted.generation,
@@ -3190,7 +3204,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         naming: Naming,
     ) -> Result<Hold, AcquireError> {
         // Before any read: a release that lands meanwhile ends the entry.
-        let own = self.own().get(key).copied();
+        let own = self.own().get(key).map(|o| o.generation);
         let read = self
             .bucket
             .get(key)
@@ -3317,7 +3331,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             u64,
         ) -> Result<Option<(Requirement, u64)>, AcquireError>,
     ) -> Result<Hold, AcquireError> {
-        let own = self.own().get(key).copied();
+        let own = self.own().get(key).map(|o| o.generation);
         let Some((body, version)) = self
             .bucket
             .get(key)
@@ -3508,7 +3522,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     pub async fn release_answer(&self, hold: &Hold) -> ReleaseAnswer {
         // Before it is sent: a resolver's release is of a record no hold
         // was given for.
-        self.note_own(&hold.key, hold.generation);
+        self.note_own(&hold.key, hold.generation, false);
         let answer = self.send_release(hold).await;
         // The record names this process there no more, unless that is not
         // known (no answer, a record not readable).
@@ -3880,6 +3894,14 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// (every acquisition raises the generation, a release keeps it and
     /// names nobody), so an equal record is the same state; a version token
     /// is never compared.
+    ///
+    /// `Superseded` too, with nothing read or sent, once this process was
+    /// given a hold at that very generation (a later acquisition that read
+    /// the same record, before this write or its own landed) whose release
+    /// has not landed: the record is that hold's, and its release says what
+    /// it acknowledged. The bytes here say only what the acquisition
+    /// inherited: released first, they would leave the record with an older
+    /// head than was acknowledged, and that hold's release superseded.
     pub async fn resolve(
         &self,
         key: &str,
@@ -3887,6 +3909,15 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         before: Option<&OwnerRecord>,
         wait: bool,
     ) -> Released {
+        let held = self
+            .own()
+            .get(key)
+            .is_some_and(|o| o.held && o.generation == generation);
+        #[cfg(madsim)]
+        let held = held && self.fault != OwnersFault::ResolverIgnoresHold;
+        if held {
+            return Released::Superseded;
+        }
         match self.bucket.get(key).await {
             Ok(Some((body, version))) => match OwnerRecord::decode(&body) {
                 // A version 2 attempt of this process that landed: released

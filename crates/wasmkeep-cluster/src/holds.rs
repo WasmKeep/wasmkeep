@@ -476,7 +476,10 @@ mod tests {
         );
         assert_eq!(read("owners/x").holder, None);
         // An unresolved acquire that landed, with no hold here: released.
-        let landed = run(owners.acquire("owners/x", || true, async || Ok(1))).unwrap();
+        // Another value of the same process writes it: `owners` was given
+        // no hold for it.
+        let unanswered = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg);
+        let landed = run(unanswered.acquire("owners/x", || true, async || Ok(1))).unwrap();
         let entry = PendingEntry::Unresolved {
             key: "owners/x".into(),
             generation: landed.generation,
