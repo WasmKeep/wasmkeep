@@ -390,15 +390,16 @@ fn dev_rebuilds_on_watch_and_a_failed_build_keeps_the_previous_version() {
             .count()
     };
     let reloads = |log: &str| log.matches("reloaded").count();
+    // One change to whoever looks: the file takes its place already written
+    // and dated. Written, then dated in place, it is two, and a poll between
+    // them rightly builds twice (seen on a loaded runner).
     let edit = |n: u64| {
-        let path = dev.dir.as_path().join("src/lib");
-        std::fs::write(&path, n.to_string()).unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(std::time::SystemTime::now() + Duration::from_secs(10 * n))
+        let next = dev.dir.as_path().join("lib.next");
+        let file = std::fs::File::create(&next).unwrap();
+        std::io::Write::write_all(&mut &file, n.to_string().as_bytes()).unwrap();
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(10 * n))
             .unwrap();
+        std::fs::rename(&next, dev.dir.as_path().join("src/lib")).unwrap();
     };
     assert_eq!(builds(dev.dir.as_path()), 1, "{}", dev.log());
     assert_eq!(request(addr, "GET", "/actor/c/x", "", "").unwrap().0, 200);
