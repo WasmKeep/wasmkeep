@@ -78,13 +78,23 @@ Per process and second, default 3 s periods:
 
 | Source | One app | Two apps | Note |
 |---|---|---|---|
-| Node lease | 0.333 PUT | 0.667 PUT | One lease per app (ADR 0038) |
+| Node lease | 0.500 PUT | 1.000 PUT | One lease per app (ADR 0038), renewed every 2 s (corrected below) |
 | `nodes/*` bodies | 1.000 GET | 4.000 GET | Each app's runtime reads every logical node: **apps² × nodes** |
 | `control/changed` | 0.333 GET | 0.667 GET | Usually absent |
 | App pointers: `current`, `deleted`, `restoring`, `recreated`, `restored`, `secrets/current` | 2.000 GET | 4.000 GET | Four or five of the six are absent at rest |
 | File usage | 0.017 GET | 0.033 GET | |
 | LISTs: `nodes/` every 30 s, four intent listings a minute, the alarm sweep | 0.117 LIST | 0.233 LIST | Plus passes on the collecting node |
-| **Total** | **0.333 PUT, 0.117 LIST, 3.350 GET** | **0.667 / 0.233 / 8.700** | **2.017 and 4.033 GET/s answered not found** |
+| **Total** | **0.500 PUT, 0.117 LIST, 3.350 GET** | **1.000 / 0.233 / 8.700** | **2.017 and 4.033 GET/s answered not found** |
+
+**Corrected 2026-12-23:** this table had the lease at 0.333 PUT, one a
+heartbeat period (3 s). Since 0.10 it is renewed every 2 s at the defaults
+(a quarter of its ttl less its safety margin: ADR 0020, amendment of
+2026-11-27), which the measured counts show. What this record derives from
+0.333 is low by a third: 1.0 PUT/s for one app on three processes is 1.5,
+the three leases' $13 a month are $19.50, and target 6's 1,200 an hour are
+1,800. The GETs are those of the measured build, before options 2 and 3:
+[the idle model](../cluster.md#what-an-idle-cluster-asks-of-the-bucket) has
+today's.
 
 Per app, on its collecting node: idle expiry (every 10 min), the removal
 pass (every 10 min), the idle sweep (every 30 min, lists all of

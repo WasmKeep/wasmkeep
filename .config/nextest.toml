@@ -34,7 +34,7 @@ redis-cluster = { max-threads = 1 }
 redis-sentinel = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(cluster) | binary(cluster_over_tls) | binary(revocation) | binary(cluster_tls) | binary(failover) | binary(cluster_status)'
+filter = 'binary(cluster) | binary(cluster_over_tls) | binary(revocation) | binary(cluster_tls) | binary(failover) | binary(cluster_status) | binary(request_ledger)'
 test-group = 'cluster'
 
 [[profile.default.overrides]]

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Three local nodes at rest; count every bucket request by node, key and status.
+"""Three local nodes at rest; count every bucket request by node, key and
+status, at each number of apps, and show how they grow with it.
 
 Build wasmkeep and examples/counter first. Start the existing moto test fixture
 (e.g. uvx --from 'moto[server]==5.2.5' moto_server -H 127.0.0.1 -p 5055).
@@ -7,16 +8,16 @@ Run: python3 bench/idle-requests.py --endpoint http://127.0.0.1:5055 \
   --wasm examples/counter/target/wasm32-wasip2/release/counter.wasm \
   --output bench/results/DATE-COMMIT-idle-bucket-requests.csv
 No remote endpoints or credentials are accepted. No actor traffic is generated.
-Each GET source must be within 10% of the model (unknown keys fail); a read
-once a minute, within one read per key of its share of the window.
-Peer bodies (`nodes/*`) are read once a period, and again at each listing of
-`nodes/` (every ten periods), either by each app's runtime or once by the
-process: the harness accepts both, the same number of reads for every body,
-and writes the number of readers it measured (a `model` row).
+One model (`model`) says every request each process sends and how often. A
+request it does not have fails the run, and so does a key asked for more than
+10% off its rate, or one request a loop for the slow ones: a change of what a
+node asks for at rest changes the model with it.
 Every request is read by key family, from the wire and from the server's
 `family` label; the two must agree, and none may be `other`.
-The CSV contains exact key/status counts and separate summed server metrics;
-not_found is a subset of GET, never added to it. Startup is excluded.
+The CSV contains exact key/status counts (`wire`), separate summed server
+metrics (`metric`) and the model's own figure (`model`): three views of the
+same requests, never added. not_found is a subset of GET. Startup is excluded.
+The table printed last is requests a second of one process, the mean of three.
 """
 import argparse
 from collections import Counter
@@ -117,79 +118,89 @@ def check_families(wire, metric, allowance=10):
                                  f'metric {metric[op, family, status]}')
 
 
-PERIOD = 3  # seconds: the default heartbeat and pointer period
-# A reader's scheduled listing of `nodes/` every this many periods reads each
-# body (wasmkeep_cluster::membership::FULL_LISTING_EVERY): one read in
-# eleven of a body comes with that listing.
-LISTING_EVERY = 10
-PEER_READS = 1 + 1 / LISTING_EVERY
+# Seconds between two of the same request, at the default settings.
+PERIOD = 3    # heartbeats, the cluster's and the app's change markers
+RENEWAL = 2   # a node lease: a quarter of its ttl less its safety margin
+LISTING = 30  # `nodes/`, every ten periods; each body is read again then
+REMOVAL = 15  # `nodes/` again, by the app's lowest node: ttl plus grace
+MINUTE = 60   # the app's pointers, the intents, the alarm index, the files
+
+POINTERS = ('current', 'deleted', 'restoring', 'recreated', 'restored', 'secrets/current')
 
 
-def peer_reads_per_period(counts, apps, elapsed):
-    """How many readers read each `nodes/<id>` body: `apps` when every
-    app's runtime reads its peers itself, 1 when the process reads each
-    once. Each reader reads every body once a period and again at each of
-    its listings; every one of the 3 × apps bodies the same, within 10%."""
-    reads = Counter()
-    for (op, key, _), count in counts.items():
-        if op == 'get' and key.startswith('nodes/'):
-            reads[key] += count
-    if len(reads) != 3 * apps:
-        raise AssertionError(f'nodes: {len(reads)} bodies read, {3 * apps} expected')
-    per_period = {key: count * PERIOD / elapsed for key, count in reads.items()}
-    for k in sorted({1, apps}):
-        if all(abs(r / (k * PEER_READS) - 1) <= .10 for r in per_period.values()):
-            return k
-    raise AssertionError(f'nodes: reads a period {sorted(per_period.items())}, '
-                         f'expected each {PEER_READS:.2f} or {apps * PEER_READS:.2f}')
+def model(apps, node):
+    """What process `node` of three (`a`, the lowest, does the work of one
+    node per app) sends at rest, its apps finalized at 0.17 or later:
+    {(operation, key): (loops that send it, requests a second of them all)}.
+    Every request must be here, and at this rate."""
+    expected = {}
+    for app in range(apps):
+        for peer in 'abc':
+            # Once a period for the whole process, and again at each app's
+            # own listing: the part that grows with the square of the apps.
+            expected['get', f'nodes/{peer}-{app}'] = 1 + apps, 1 / PERIOD + apps / LISTING
+        expected['get', f'apps/idle/app{app}/changed'] = 1, 1 / PERIOD
+        for pointer in POINTERS:
+            expected['get', f'apps/idle/app{app}/{pointer}'] = 1, 1 / MINUTE
+        expected['put', f'nodes/{node}-{app}'] = 1, 1 / RENEWAL
+        state = f'state/idle/app{app}'
+        expected['get', f'{state}/blob-usage'] = 1, 1 / MINUTE
+        for prefix in ('moves', 'deletes', 'restores', 'alarms'):
+            expected['list', f'{state}/{prefix}/'] = 1, 1 / MINUTE
+        if node == 'a':
+            expected['list', f'{state}/blob-sweeps/'] = 1, 1 / MINUTE
+    expected['get', 'control/changed'] = apps, apps / PERIOD
+    expected['list', 'control/drain/'] = apps, apps / MINUTE
+    removals = apps / REMOVAL if node == 'a' else 0
+    expected['list', 'nodes/'] = apps, apps / LISTING + removals
+    return expected
 
 
-# Reads made once a minute per app, by key. A window of a few minutes
-# catches each once more or once fewer by where it starts (its phase), far
-# more than 10%: each key is checked within one read of the window's
-# share instead.
-MINUTE_READS = {'blob-usage': lambda apps: [f'state/idle/app{i}/blob-usage' for i in range(apps)]}
-
-
-def check_get_model(counts, apps, elapsed):
-    """Fail on an unaccounted GET or a source outside 10% of its cadence
-    (a minute read: outside one read of its window, per key)."""
-    peers = peer_reads_per_period(counts, apps, elapsed)
-    expected = {'nodes': peers * PEER_READS * 3 * apps / PERIOD, 'control/changed': apps / PERIOD,
-                'blob-usage': apps / 60}
-    expected.update({key: apps / PERIOD for key in
-                     ('current', 'deleted', 'restoring', 'recreated', 'restored', 'secrets/current')})
+def check_model(counts, apps, node, elapsed):
+    """Fail on a request the model does not have, or on a key asked for more
+    or less than it says: by more than 10%, and than one request of each of
+    its loops (a window catches a slow loop once more or once less by where
+    it starts)."""
+    expected = model(apps, node)
     measured = Counter()
-    by_key = Counter()
     for (op, key, status), count in counts.items():
-        if op != 'get':
-            continue
-        if status not in (200, 404):
-            raise AssertionError(f'unexpected GET status: {key} {status}')
-        if key.startswith('nodes/'):
-            source = 'nodes'
-        elif key.startswith('state/idle/') and key.split('/')[-1] == 'blob-usage':
-            source = 'blob-usage'
-        elif key.startswith('apps/idle/'):
-            source = '/'.join(key.split('/')[3:])
-        else:
-            source = key
-        if source not in expected:
-            raise AssertionError(f'unmodeled GET: {key}')
-        measured[source] += count / elapsed
-        by_key[key] += count
-    for source, keys in MINUTE_READS.items():
-        share = round(elapsed / 60)
-        for key in keys(apps):
-            if abs(by_key[key] - share) > 1:
-                raise AssertionError(f'{key}: {by_key[key]} reads in {elapsed:.0f} s, '
-                                     f'model {share} (one more or fewer by phase)')
-    for source, rate in expected.items():
-        if source in MINUTE_READS:
-            continue
-        if abs(measured[source] / rate - 1) > .10:
-            raise AssertionError(f'{source}: measured {measured[source]:.6f}, model {rate:.6f}')
-    return measured
+        if (op, key) not in expected:
+            raise AssertionError(f'unmodeled {op.upper()}: {key} ({count} in {elapsed:.0f} s)')
+        if status != 200 and (op, status) != ('get', 404):
+            raise AssertionError(f'unexpected {op.upper()} status: {key} {status}')
+        measured[op, key] += count
+    for (op, key), (loops, rate) in expected.items():
+        share = rate * elapsed
+        if abs(measured[op, key] - share) > max(share * .10, loops) + 1e-6:
+            raise AssertionError(f'{op.upper()} {key}: {measured[op, key]} in {elapsed:.0f} s, '
+                                 f'model {share:.1f}')
+
+
+def model_rates(apps, node):
+    """The model's requests a second, by operation and key family."""
+    rates = Counter()
+    for (op, key), (_, rate) in model(apps, node).items():
+        rates[op, key_family(key)] += rate
+    return rates
+
+
+def growth(rows):
+    """The table of `rows` ({apps: (operation, family) requests a second of
+    one process}): each number of apps, and what each app more adds."""
+    columns = [('GET nodes', lambda r: r['get', 'nodes']),
+               ('other GET', lambda r: sum(v for (op, f), v in r.items() if op == 'get' and f != 'nodes')),
+               ('PUT', lambda r: sum(v for (op, _), v in r.items() if op == 'put')),
+               ('LIST', lambda r: sum(v for (op, _), v in r.items() if op == 'list')),
+               ('all', lambda r: sum(r.values()))]
+    lines = ['| Apps | ' + ' | '.join(name for name, _ in columns) + ' | each app more |',
+             '| --- |' + ' --- |' * (len(columns) + 1)]
+    before = None
+    for apps in sorted(rows):
+        values = [read(rows[apps]) for _, read in columns]
+        more = '' if before is None else f'+{(values[-1] - before[1]) / (apps - before[0]):.2f}'
+        lines.append(f'| {apps} | ' + ' | '.join(f'{v:.2f}' for v in values) + f' | {more} |')
+        before = apps, values[-1]
+    return '\n'.join(lines)
 
 
 class Proxy(ThreadingHTTPServer):
@@ -258,6 +269,8 @@ def main():
     p.add_argument('--output', required=True)
     p.add_argument('--seconds', type=int, default=120)
     p.add_argument('--warmup', type=int, default=40)
+    p.add_argument('--apps', type=lambda v: [int(n) for n in v.split(',')], default=[1, 2, 5, 10],
+                   help='how many apps each process serves, one run each')
     args = p.parse_args()
     endpoint = urlsplit(args.endpoint)
     if endpoint.scheme != 'http' or endpoint.hostname != '127.0.0.1' or endpoint.path not in ('', '/'):
@@ -270,10 +283,11 @@ def main():
            'TOKIO_WORKER_THREADS': '2'}
     env.pop('AWS_SESSION_TOKEN', None)
     commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    grown = {}
     with open(args.output, 'w', newline='') as output:
         writer = csv.writer(output)
         writer.writerow(['commit', 'apps', 'node', 'seconds', 'source', 'operation', 'key', 'family', 'status', 'count', 'per_s'])
-        for apps in (1, 2):
+        for apps in args.apps:
             with tempfile.TemporaryDirectory(prefix='idle-requests-') as temp:
                 root = Path(temp)
                 bucket = root.name
@@ -336,10 +350,12 @@ def main():
                         metric_get = sum(c for (op, _, _), c in metric.items() if op == 'get')
                         print(f'  {node}: {get_count / elapsed:.4f} GET/s; wire={get_count}, metrics={metric_get}', flush=True)
                         check_families(wire, metric)
-                        check_get_model(wire, apps, elapsed)
-                        peers = peer_reads_per_period(wire, apps, elapsed)
-                        print(f'  {node}: each peer body read by {peers} reader(s)', flush=True)
-                        writer.writerow([commit, apps, node, f'{elapsed:.6f}', 'model', 'get', 'nodes/', 'nodes', 'readers', peers, ''])
+                        for (op, family), rate in sorted(model_rates(apps, node).items()):
+                            writer.writerow([commit, apps, node, f'{elapsed:.6f}', 'model', op, '', family, '', f'{rate * elapsed:.1f}', f'{rate:.6f}'])
+                        output.flush()
+                        check_model(wire, apps, node, elapsed)
+                        for (op, family, _), count in by_family(wire).items():
+                            grown.setdefault(apps, Counter())[op, family] += count / elapsed / 3
                     output.flush()
                 except BaseException:
                     for log in logs:
@@ -361,6 +377,7 @@ def main():
                         proxy.server_close()
                     for log in logs:
                         log.close()
+    print(f'\nRequests a second of one process, at {commit[:8]}:\n{growth(grown)}')
 
 
 if __name__ == '__main__':

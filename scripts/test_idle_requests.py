@@ -44,86 +44,89 @@ class IdleAccounting(unittest.TestCase):
             ('list', 'nodes/', 200): 1,
         })
 
-    def fixture(self, apps):
+    def fixture(self, apps, node='b', elapsed=120):
+        """The window of a node that does what the model says."""
+        found = re.compile(r'nodes/|apps/.*/changed$|.*/current$')
         counts = Counter()
-        for node in 'abc':
-            for app in range(apps):
-                counts['get', f'nodes/{node}-{app}', 200] = 44 * apps
-        counts['get', 'control/changed', 404] = 40 * apps
-        for app in range(apps):
-            counts['get', f'state/idle/app{app}/blob-usage', 404] = 2
-            for key in ('current', 'deleted', 'restoring', 'recreated', 'restored', 'secrets/current'):
-                counts['get', f'apps/idle/app{app}/{key}', 200 if key == 'current' else 404] = 40
+        for (op, key), (_, rate) in bench.model(apps, node).items():
+            present = op != 'get' or (found.match(key) and 'secrets' not in key)
+            counts[op, key, 200 if present else 404] = round(rate * elapsed)
         return counts
 
-    def test_one_and_two_apps_include_negative_gets(self):
-        for apps, total, missing in [(1, 414, 242), (2, 1092, 484)]:
-            counts = self.fixture(apps)
-            rates = bench.check_get_model(counts, apps, 120)
-            self.assertAlmostEqual(sum(rates.values()), total / 120)
-            self.assertEqual(sum(c for (_, _, status), c in counts.items() if status == 404), missing)
+    def test_the_model_is_what_a_node_was_seen_to_send(self):
+        # The totals of 120 s of a real run with one app, on nodes a and b.
+        for node, lists in [('a', 24), ('b', 14)]:
+            counts = self.fixture(1, node)
+            total = Counter()
+            for (op, _, status), count in counts.items():
+                total[op] += count
+                total[status] += count
+            self.assertEqual((total['get'], total[404], total['put'], total['list']),
+                             (226, 52, 60, lists))
+            bench.check_model(counts, 1, node, 120)
 
-    def test_a_minute_read_is_caught_once_to_three_times_by_phase(self):
-        # A read once a minute falls once, twice or three times in a
-        # 120 s window, by where the window starts: one event either way
-        # per key, not a rate miss.
-        for apps in (1, 2):
-            for caught in (1, 3):
-                counts = self.fixture(apps)
-                for app in range(apps):
-                    counts['get', f'state/idle/app{app}/blob-usage', 404] = caught
-                bench.check_get_model(counts, apps, 120)
+    def test_the_part_that_grows_with_the_square_of_the_apps(self):
+        # Each app's listing reads the bodies of every app's nodes.
+        for apps, per_second in [(1, 1.1), (2, 2.4), (5, 7.5), (10, 20)]:
+            self.assertAlmostEqual(bench.model_rates(apps, 'b')['get', 'nodes'], per_second)
+            bench.check_model(self.fixture(apps), apps, 'b', 120)
+        # Bodies read once a period by every app, as before 0.17, or never
+        # at a listing: neither is what the model says.
+        for each in (5 * 44, 40):
+            counts = self.fixture(5)
+            for op, key, status in counts:
+                if op == 'get' and key.startswith('nodes/'):
+                    counts[op, key, status] = each
+            with self.assertRaisesRegex(AssertionError, 'GET nodes/'):
+                bench.check_model(counts, 5, 'b', 120)
 
-    def test_a_minute_read_is_checked_per_key(self):
-        # Two apps: one app's minute read missing is not made up by the
-        # other's extra reads.
-        for other in (3, 4):
-            counts = self.fixture(2)
-            counts['get', 'state/idle/app0/blob-usage', 404] = 0
-            counts['get', 'state/idle/app1/blob-usage', 404] = other
-            with self.assertRaisesRegex(AssertionError, 'app0/blob-usage'):
-                bench.check_get_model(counts, 2, 120)
-        counts = self.fixture(1)
-        counts['get', 'state/idle/app0/blob-usage', 404] = 4
-        with self.assertRaisesRegex(AssertionError, 'blob-usage'):
-            bench.check_get_model(counts, 1, 120)
-
-    def test_omitted_safety_reads_fail(self):
-        for key in ('restoring', 'recreated', 'restored'):
-            counts = self.fixture(1)
-            del counts['get', f'apps/idle/app0/{key}', 404]
+    def test_one_more_request_a_period_fails(self):
+        for op, key in bench.model(1, 'a'):
+            counts = self.fixture(1, 'a')
+            status = next(s for o, k, s in counts if (o, k) == (op, key))
+            counts[op, key, status] += 40
             with self.assertRaisesRegex(AssertionError, key):
-                bench.check_get_model(counts, 1, 120)
+                bench.check_model(counts, 1, 'a', 120)
 
-    def test_peer_bodies_read_per_app_or_once_per_process(self):
-        # Before shared reads every app's runtime reads each body once a
-        # period and at its scheduled listing (`apps` readers of each key);
-        # with them the process reads each once. Both pass; others fail.
-        for apps, per_key, reads in [(1, 44, 1), (2, 88, 2), (2, 44, 1), (3, 132, 3), (3, 44, 1)]:
-            counts = self.fixture(apps)
-            for node in 'abc':
-                for app in range(apps):
-                    counts['get', f'nodes/{node}-{app}', 200] = per_key
-            self.assertEqual(bench.peer_reads_per_period(counts, apps, 120), reads)
-            rates = bench.check_get_model(counts, apps, 120)
-            self.assertAlmostEqual(rates['nodes'], reads * apps * 1.1)
-        for per_key in (66, 22, 110):
+    def test_a_slow_request_is_caught_once_to_three_times_by_phase(self):
+        # Once a minute falls once, twice or three times in 120 s, by where
+        # the window starts: checked for each key, so that one app's missing
+        # read is not made up by another's.
+        for caught in (1, 3):
             counts = self.fixture(2)
-            for node in 'abc':
-                for app in range(2):
-                    counts['get', f'nodes/{node}-{app}', 200] = per_key
-            with self.assertRaisesRegex(AssertionError, 'nodes'):
-                bench.check_get_model(counts, 2, 120)
+            counts['get', 'state/idle/app0/blob-usage', 404] = caught
+            bench.check_model(counts, 2, 'b', 120)
+        for caught in (0, 4):
+            counts = self.fixture(2)
+            counts['get', 'state/idle/app0/blob-usage', 404] = caught
+            with self.assertRaisesRegex(AssertionError, 'app0/blob-usage'):
+                bench.check_model(counts, 2, 'b', 120)
 
-    def test_peer_bodies_read_unevenly_or_missing_fail(self):
-        counts = self.fixture(2)
-        counts['get', 'nodes/a-0', 200] = 44
-        with self.assertRaisesRegex(AssertionError, 'nodes'):
-            bench.check_get_model(counts, 2, 120)
-        counts = self.fixture(2)
-        del counts['get', 'nodes/c-1', 200]
-        with self.assertRaisesRegex(AssertionError, 'nodes'):
-            bench.check_get_model(counts, 2, 120)
+    def test_a_missing_or_unknown_request_fails(self):
+        for pointer in bench.POINTERS:
+            counts = self.fixture(1)
+            for status in (200, 404):
+                del counts['get', f'apps/idle/app0/{pointer}', status]
+            with self.assertRaisesRegex(AssertionError, pointer):
+                bench.check_model(counts, 1, 'b', 120)
+        for op, key in [('get', 'unexpected'), ('head', 'nodes/a-0'), ('put', 'nodes/a-0'),
+                        ('list', 'state/idle/app0/blob-sweeps/')]:
+            counts = self.fixture(1)
+            counts[op, key, 200] = 1
+            with self.assertRaisesRegex(AssertionError, 'unmodeled'):
+                bench.check_model(counts, 1, 'b', 120)
+        counts = self.fixture(1)
+        counts['put', 'nodes/b-0', 503] = 1
+        with self.assertRaisesRegex(AssertionError, 'unexpected PUT status'):
+            bench.check_model(counts, 1, 'b', 120)
+
+    def test_the_growth_says_what_each_app_more_adds(self):
+        rows = {apps: bench.model_rates(apps, 'b') for apps in (1, 2, 5, 10)}
+        table = bench.growth(rows).splitlines()
+        self.assertEqual(len(table), 6)
+        self.assertTrue(table[2].startswith('| 1 | 1.10 | 0.78 | 0.50 |'), table[2])
+        more = [float(line.split('|')[-2]) for line in table[3:]]
+        self.assertGreater(more[-1], more[0] + 1)
 
     def test_key_family_matches_the_servers(self):
         source = (Path(__file__).resolve().parents[1]
@@ -170,16 +173,6 @@ class IdleAccounting(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'other'):
             bench.check_families(wire + Counter({('get', 'elsewhere/x', 200): 1}),
                                  metric + Counter({('get', 'other', 'ok'): 1}))
-
-    def test_extra_requests_and_unknown_keys_fail(self):
-        counts = self.fixture(1)
-        counts['get', 'apps/idle/app0/current', 200] *= 2
-        with self.assertRaisesRegex(AssertionError, 'current'):
-            bench.check_get_model(counts, 1, 120)
-        counts = self.fixture(1)
-        counts['get', 'unexpected', 200] = 1
-        with self.assertRaisesRegex(AssertionError, 'unmodeled GET'):
-            bench.check_get_model(counts, 1, 120)
 
 
 if __name__ == '__main__':

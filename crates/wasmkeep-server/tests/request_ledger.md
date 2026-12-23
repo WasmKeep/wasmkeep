@@ -1,0 +1,41 @@
+# The request ledger
+
+What each single operation of an actor asks of the bucket, checked by
+`request_ledger.rs` at every pull request: a change that moves a number
+fails there, and prints the line to put here if it is meant.
+
+- **In sequence**: how many of the requests before the answer are waited
+  for one after the other. With a bucket 50 ms away, that many times 50 ms
+  is the least the caller waits. Requests sent together count once.
+- **Before the answer**: the operation's own requests, by operation and by
+  key family (the `family` label of `wasmkeep_bucket_requests_total`). A
+  read of an absent object counts like any other.
+- **After the answer**: what the operation still causes once its caller
+  has its answer. An actor going to sleep answers nobody: all it asks for is
+  in the first two columns.
+
+Two nodes, a and b, and every actor on a. What nodes send at rest
+(heartbeats, their leases, listings) is not here: `bench/idle-requests.py`
+counts it. `other` is the app's generation floor, and one listing of the
+app's folders when it has none yet. "The first actor of an app" is also the
+first its node acquires: the app's floor is written once, and
+`formats/.../recorded-head` is read once per node, so neither is in the
+lines below it.
+
+| Operation | In sequence | Before the answer | After the answer |
+| --- | --- | --- | --- |
+| create, the first actor of an app | 17 | 4 GET apps, 2 GET formats, 2 GET nodes, 1 GET other, 2 GET owners, 2 LIST history, 1 LIST nodes, 1 LIST other, 1 PUT other, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
+| create | 7 | 1 GET other, 2 GET owners, 2 LIST history, 1 PUT owners, 1 PUT snapshot | 1 PUT wal |
+| read, resident | 0 | - | - |
+| read, forwarded, over 1 s after the last | 1 | 1 GET owners | - |
+| read, forwarded, under 1 s after the last | 0 | - | - |
+| write, strict, plain | 0 | - | 1 PUT wal |
+| write, strict, durable | 1 | 1 PUT wal | - |
+| write, batched, plain | 0 | - | 1 PUT wal |
+| sleep, after a write | 3 | 1 LIST history, 1 PUT owners, 1 PUT snapshot | - |
+| wake, released, same node | 4 | 2 GET owners, 1 LIST history, 1 PUT owners | - |
+| sleep, nothing written | 1 | 1 PUT owners | - |
+| wake, released, other node | 5 | 2 GET owners, 1 GET snapshot, 1 LIST history, 1 PUT owners | - |
+| sleep, a socket open (parked) | 2 | 1 LIST history, 1 PUT snapshot | - |
+| wake, parked | 3 | 1 GET owners, 1 LIST history, 1 PUT owners | - |
+| takeover, its node fenced | 6 | 1 GET nodes, 2 GET owners, 1 GET snapshot, 1 GET wal, 1 LIST history, 1 PUT owners | - |
