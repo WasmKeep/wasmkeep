@@ -1670,7 +1670,17 @@ async fn execute_in(
             },
         )
         .await;
-    result?;
+    // Nothing of the state is replaced yet, and no node serves the app.
+    if journal["phase"] == "prepare" {
+        result.map_err(|e| {
+            anyhow::anyhow!(
+                "{e:#}. The restore still holds {name}: no node serves it. Its state was not \
+                 replaced; go on with the same command, or let the app go with --abort"
+            )
+        })?;
+    } else {
+        result?;
+    }
     unlock?;
     Ok(())
 }

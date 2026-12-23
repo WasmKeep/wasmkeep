@@ -975,3 +975,41 @@ async fn a_restore_over_an_encrypted_app_is_refused_and_leaves_it() {
     delete_under(source, KEYS).await;
     refused(source, &["encrypted in the target bucket", ACTOR]).await;
 }
+
+/// Sealed in part, and its data keys gone. The oldest object is plain still, as
+/// it is until an app is converted: the newest says it, before the fence. Where
+/// that one is plain, the undo backup finds the other: the app is held then, and
+/// the error says so and how to let it go.
+#[tokio::test]
+async fn a_restore_over_an_app_sealed_in_part_says_so() {
+    let late = std::time::Duration::ZERO;
+    for plain in [1, 2] {
+        let app = App::plain().await;
+        let run = app.create(&[]).await.unwrap();
+        app.seal(Use::Sealed).await;
+        put_plain(&app, plain).await;
+        let source = &app.f.source;
+        delete_under(source, KEYS).await;
+        let before = everything(source).await;
+        let mut args = restore_args(&run, true);
+        let refused = restore::execute(&args, &app.f.dest, "", source, "", late).await;
+        if plain == 1 {
+            let said = why(refused, &["encrypted in the target bucket", &segment(2)]);
+            assert!(said.contains("Nothing was changed"), "{said}");
+            assert_eq!(before, everything(source).await);
+            continue;
+        }
+        why(refused, &["still holds acme/shop", "--abort", &segment(1)]);
+        let state = |all: Vec<(String, Option<String>)>| {
+            let of_it = |(key, _): &(String, _)| key.starts_with("state/acme/shop/actors/");
+            all.into_iter().filter(of_it).collect::<Vec<_>>()
+        };
+        assert_eq!(state(before), state(everything(source).await));
+        (args.abort, args.run) = (true, None);
+        restore::execute(&args, &app.f.dest, "", source, "", late)
+            .await
+            .unwrap();
+        let fence = optional(source, "apps/acme/shop/restoring").await;
+        assert!(fence.unwrap().is_none());
+    }
+}

@@ -201,14 +201,19 @@ What it checks:
   ([ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md); no release
   encrypts one yet). Its encrypted and its plain objects are counted, by the
   first bytes of each, which takes no key and one small read per object (not
-  with `--sample` or `--actor`). Of any other app one object is looked at: an
-  encrypted one means that the app's data keys are gone. `--deep` opens them with `--secrets-key FILE`,
-  the file `serve` takes. Without the key, or with another, `--deep` reads no
+  with `--sample` or `--actor`). Of any other app one object is looked at, the
+  newest of one actor: an encrypted one means that the app's data keys are gone.
+  **This misses** an app whose keys are gone and whose history is only partly
+  encrypted, if that object is a plain one: with `--secrets-key` every object is
+  looked at, and `--deep` reads all that a restore would. `--deep` opens encrypted
+  objects with `--secrets-key FILE`, the file `serve` takes. Without the key, or with another, `--deep` reads no
   history of that app and gives no verdict (exit code 2), naming the key it
   needs. Data keys that are missing, an altered `state-keys/current`, a plain
   object in an app that takes none, or one under a data key that was retired
   are problems. Read access to `formats/<tenant>/<app>/state-keys/`
   (GET and LIST) is needed: without it a note says that this was not checked.
+  From 0.18, `cluster verify` needs GET on `state/<tenant>/<app>/actors/`
+  without `--deep` too: where that is denied, it ends with 2.
 
 What it does not check:
 

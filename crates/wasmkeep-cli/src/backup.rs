@@ -1713,7 +1713,8 @@ async fn verify_read(
         .await?;
     }
     println!(
-        "Verified {count}/{} actors in {id}{}{}{}",
+        "{} {count}/{} actors in {id}{}{}{}",
+        if unopened > 0 { "Checked" } else { "Verified" },
         run.actors.len(),
         if sample.is_some() {
             " (sample only)"

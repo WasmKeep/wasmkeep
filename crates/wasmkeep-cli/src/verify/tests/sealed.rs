@@ -200,16 +200,74 @@ async fn an_app_whose_keys_or_line_are_gone_is_a_problem() {
     }
 }
 
-/// Answers every request under `state-keys/` with an error.
+/// Sealed in part, and its data keys gone. With a key every object is looked at;
+/// without one the newest of an actor is, which can be a plain one.
+#[tokio::test]
+async fn an_app_sealed_in_part_whose_keys_are_gone() {
+    for (plain, found_without) in [(snap(1), true), (wal(3), false)] {
+        let (store, key, _) = sealed(Use::Sealed).await;
+        let body = if plain == snap(1) {
+            snapshot(1, 1)
+        } else {
+            segment(3, 2, 3)
+        };
+        store.put(&object(&plain), body.into()).await.unwrap();
+        let listed: Vec<_> = store
+            .list(Some(&Key::from(KEYS)))
+            .try_collect()
+            .await
+            .unwrap();
+        for meta in listed {
+            store.delete(&meta.location).await.unwrap();
+        }
+        let report = check_with(&store, false, &[&key]).await;
+        finding(&report, false, KEYS, &["3 history objects are sealed"]);
+        assert_eq!(state(&report), ("not encrypted", Some((3, 1, 0))));
+        let report = check_with(&store, false, &[]).await;
+        assert_eq!(report.exit_code(), i32::from(found_without));
+        if found_without {
+            finding(&report, false, KEYS, &["is sealed", &wal(3)]);
+        }
+        // `--deep` reads all that a restore would.
+        let report = check_with(&store, true, &[]).await;
+        finding(&report, false, KEYS, &["nothing says that the app is"]);
+    }
+}
+
+/// An object of a sealed form that this version does not know is no plain one.
+#[tokio::test]
+async fn an_object_of_a_later_form_is_a_problem() {
+    let store = whole_bucket().await;
+    let later = [&b"WKSEAL\0\x02"[..], &[7; 200]].concat();
+    let at = object(&wal(3));
+    store.put(&at, later.into()).await.unwrap();
+    let key = SecretsKey::generate().unwrap();
+    for keys in [&[][..], &[&key]] {
+        let report = check_with(&store, false, keys).await;
+        assert_eq!(report.exit_code(), 1);
+        assert_eq!(report.problems_total, 1, "{}", report.to_text());
+        assert_eq!(report.problems[0].check, "encryption");
+        let said = report.to_text();
+        assert!(
+            said.contains(at.as_ref()) && said.contains("form 2"),
+            "{said}"
+        );
+    }
+}
+
+/// Answers with an error every GET under a folder, and, for `state-keys/`, every
+/// listing too.
 #[derive(Debug)]
 struct NoKeys {
     inner: Store,
+    at: &'static str,
     error: fn() -> object_store::Error,
 }
 impl NoKeys {
     fn of(inner: &Store, error: fn() -> object_store::Error) -> Store {
         Arc::new(Self {
             inner: Arc::clone(inner),
+            at: "/state-keys/",
             error,
         })
     }
@@ -241,7 +299,7 @@ impl ObjectStore for NoKeys {
         path: &Key,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        if path.as_ref().contains("/state-keys/") {
+        if path.as_ref().contains(self.at) {
             return Err((self.error)());
         }
         self.inner.get_opts(path, options).await
@@ -256,7 +314,8 @@ impl ObjectStore for NoKeys {
         &self,
         prefix: Option<&Key>,
     ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
-        if prefix.is_some_and(|p| p.as_ref().contains("/state-keys")) {
+        let keys = self.at == "/state-keys/";
+        if keys && prefix.is_some_and(|p| p.as_ref().contains("/state-keys")) {
             return futures_util::stream::iter([Err((self.error)())]).boxed();
         }
         self.inner.list(prefix)
@@ -324,6 +383,26 @@ async fn no_answer_is_no_verdict() {
     }
 }
 
+/// The one object that is looked at may not be read: no verdict.
+#[tokio::test(start_paused = true)]
+async fn history_that_may_not_be_read_is_no_verdict() {
+    let store: Store = Arc::new(NoKeys {
+        inner: whole_bucket().await,
+        at: "/actors/",
+        error: || object_store::Error::PermissionDenied {
+            path: "x".into(),
+            source: "403".into(),
+        },
+    });
+    let report = check_with(&store, false, &[]).await;
+    finding(
+        &report,
+        true,
+        KEYS,
+        &["was not checked", "permission denied"],
+    );
+}
+
 /// An app that is not encrypted costs three small requests more, and its report
 /// says nothing new, unless a key was given for it.
 #[tokio::test]
@@ -336,7 +415,7 @@ async fn an_app_that_is_not_encrypted_is_verified_as_before() {
     let key = SecretsKey::generate().unwrap();
     let report = check_with(&store, true, &[&key]).await;
     assert!(report.whole());
-    assert_eq!(state(&report), ("not encrypted", None));
+    assert_eq!(state(&report), ("not encrypted", Some((0, 4, 0))));
     assert_eq!(
         report.to_json()["apps"][0]["encryption"]["state"],
         "not encrypted"

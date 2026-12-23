@@ -208,7 +208,8 @@ may count more files than N. The last line and the report say how many were
 read.
 
 **The report, `runs/<id>/verified`, is of a full run when `sample` is `null` and
-`file_bodies` equals `files`**, with no `refused`. A run that is refused has its
+`file_bodies` equals `files`**, with no `refused` and no `verdict`
+([an app that is encrypted](#an-app-that-is-encrypted-in-the-bucket)). A run that is refused has its
 report replaced by one that says why (`refused`), so an earlier pass, with
 `--skip-file-bodies` for example, no longer stands. A verification that could
 not reach the archive, or was cut short, changes no report: `at_ms` says when
@@ -279,7 +280,9 @@ No release encrypts actor state in the bucket yet
 ([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)), and restores
 do not take such an app yet: `backup restore` and `actor restore --from` refuse
 a run of it, and a restore in place over it is refused, each before anything is
-written to the target. `backup create` and `backup verify` read one already. `create` needs the app's secrets
+written to the target. If the app's data keys are gone and its history is only
+partly encrypted, a restore in place can find that out later, as it backs up the
+state: nothing is replaced then, and `--abort` lets the app go. `backup create` and `backup verify` read one already. `create` needs the app's secrets
 key, the file `serve --secrets-key` takes, since it replays each actor:
 
 ```bash

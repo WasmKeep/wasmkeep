@@ -402,14 +402,13 @@ pub(super) async fn refuse_encrypted_target(
     }
     // Nothing says that it is. One object of its history may.
     let keys = StateKeys::new(Arc::clone(target), tp, tenant, app);
-    let sample = keys.history(Some(1)).await;
-    let sample = sample.map_err(|e| unread(e.to_string()))?;
-    match sample.sealed.values().next() {
-        None => Ok(()),
-        Some(under) => Err(refused(format!(
-            ", by {}, and nothing says so: its data keys, or its state-keys/current, are missing",
-            under.example
+    let sample = keys.sample().await;
+    match sample.map_err(|e| unread(e.to_string()))? {
+        Some((object, form)) if says_sealed(&form) => Err(refused(format!(
+            ", by {object}, and nothing says so: its data keys, or its state-keys/current, are \
+             missing"
         ))),
+        _ => Ok(()),
     }
 }
 
@@ -420,9 +419,13 @@ pub(super) fn replayed(cache: &std::path::Path, prefix: &str) -> PathBuf {
 
 /// Whether an object says that it is sealed, whatever its form or its length.
 pub(super) fn is_sealed(bytes: &[u8]) -> bool {
+    says_sealed(&peek(bytes))
+}
+
+fn says_sealed(form: &Result<Form, wasmkeep_server::sealed::SealedError>) -> bool {
     use wasmkeep_server::sealed::SealedError;
     matches!(
-        peek(bytes),
+        form,
         Ok(Form::Sealed { .. }) | Err(SealedError::LaterForm(_) | SealedError::CutShort(_))
     )
 }

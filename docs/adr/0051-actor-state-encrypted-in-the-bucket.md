@@ -518,9 +518,10 @@ any file:
 unanswered request for a finding: those give no verdict (exit code 2). A key
 that is missing gives none either, with `--deep`; what the bucket holds that is
 wrong is a problem (exit code 1). It counts sealed and plain objects by their
-first bytes, for an app that says it is sealed. Of any other, it looks at one
-object: a sealed one shows that the app's data keys are gone, with no key given
-and without `--deep`. That costs such an app two small GETs and a listing more,
+first bytes, for an app that says it is sealed or that a key was given for. Of
+any other, it looks at one object, the newest of one actor: a sealed one shows
+that the app's data keys are gone, with no key given and without `--deep`. A
+plain one shows nothing of an app that was only partly sealed. That costs such an app two small GETs and a listing more,
 and no pass over its objects.
 
 **`backup create`** looks at every app before it writes anything, and reads the

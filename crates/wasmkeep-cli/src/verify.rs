@@ -52,6 +52,7 @@ use wasmkeep_cluster::replication::{
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_cluster::{alarm_index, app_format, blob_sweep};
 use wasmkeep_server::history;
+use wasmkeep_server::sealed::{Form, SealedError};
 use wasmkeep_server::secrets::SecretsKey;
 use wasmkeep_server::state_keys::{StateKeys, Use};
 
@@ -1314,28 +1315,30 @@ impl Run {
             root.app(),
         );
         let folder = state_keys_folder(root);
-        let found = match keys.history(Some(1)).await {
-            Ok(history) => {
-                let Some(under) = history.sealed.into_values().next() else {
-                    return;
-                };
-                let example = under.example;
-                match view.opener.denied().await {
-                    Some(denied) => unread(
-                        folder,
-                        "encryption",
-                        format!("{example} is sealed, and {denied}"),
-                    ),
-                    None => problem(
-                        folder,
-                        "encryption",
-                        format!(
-                            "{example} is sealed, and nothing says that the app is: its data \
+        let found = match keys.sample().await {
+            Ok(None | Some((_, Ok(Form::Plain)))) => return,
+            // `--deep` reads it, and says so of the object.
+            Ok(Some((_, Err(SealedError::Unknown)))) if self.deep => return,
+            Ok(Some((example, Err(e)))) => problem(
+                example,
+                "encryption",
+                format!("neither a plain nor an encrypted history object: {e}"),
+            ),
+            Ok(Some((example, Ok(Form::Sealed { .. })))) => match view.opener.denied().await {
+                Some(denied) => unread(
+                    folder,
+                    "encryption",
+                    format!("{example} is sealed, and {denied}"),
+                ),
+                None => problem(
+                    folder,
+                    "encryption",
+                    format!(
+                        "{example} is sealed, and nothing says that the app is: its data \
                              keys, or its state-keys/current, are missing"
-                        ),
                     ),
-                }
-            }
+                ),
+            },
             Err(e) => unread(
                 folder,
                 "encryption",
@@ -1345,13 +1348,14 @@ impl Run {
         self.add([found]);
     }
 
-    /// Counts the encrypted and the plain objects of an app that is encrypted:
-    /// a small ranged GET per object, which the other apps are spared.
+    /// Counts the encrypted and the plain objects of an app that is encrypted,
+    /// or that a secrets key was given for: a small ranged GET per object, which
+    /// the other apps are spared.
     async fn forms(&self, view: &AppView, report: &mut AppReport) {
         let Some(encryption) = &mut report.encryption else {
             return;
         };
-        if matches!(encryption.state, "not known" | "not encrypted") {
+        if encryption.state == "not known" {
             return;
         }
         let root = &view.root;
@@ -1385,6 +1389,16 @@ impl Run {
         let example = |under: Option<&wasmkeep_server::state_keys::Under>| {
             under.map_or_else(String::new, |under| format!(" ({})", under.example))
         };
+        // Said already, if a body that was read showed it.
+        let unopened = view.unopened.load(std::sync::atomic::Ordering::Relaxed);
+        if encryption.state == "not encrypted" && sealed > 0 && !unopened {
+            let why = format!(
+                "{sealed} history objects are sealed{}, and nothing says that the app is: its \
+                 data keys, or its state-keys/current, are missing",
+                example(history.sealed.values().next())
+            );
+            self.add([problem(state_keys_folder(root), "encryption", why)]);
+        }
         let Some(current) = stands else { return };
         if current.used == Use::SealedOnly && history.plain > 0 {
             let why = format!(
@@ -1645,7 +1659,10 @@ impl Run {
         }
         drop(listing);
         self.generation_floor(&view, report).await;
-        self.sample_form(&view).await;
+        // With a key every object is looked at, and otherwise one.
+        if self.sample.is_some() || self.secrets.is_empty() {
+            self.sample_form(&view).await;
+        }
         if self.sample.is_none() {
             self.forms(&view, report).await;
         }
