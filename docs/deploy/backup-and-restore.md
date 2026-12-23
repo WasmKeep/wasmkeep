@@ -202,9 +202,17 @@ content with the digest `backup create` took as it copied it, a part of
 at most 16 MiB in memory at a time. That costs the bucket's egress for all of
 them: with `--skip-file-bodies` it only checks that each file is there, with
 its size, which finds neither a damaged byte nor two files of one size put in
-each other's place. `--sample N` reads the content of N files of each app, and
-checks the others by size. The last line and the report
-(`runs/<id>/verified`: `files`, `file_bodies`) say how many were read.
+each other's place. `--sample N` reads N objects of each app's files, and
+checks the others by size; files of the same content share one object, so it
+may count more files than N. The last line and the report say how many were
+read.
+
+**The report, `runs/<id>/verified`, is of a full run when `sample` is `null` and
+`file_bodies` equals `files`**, with no `refused`. A run that is refused has its
+report replaced by one that says why (`refused`), so an earlier pass, with
+`--skip-file-bodies` for example, no longer stands. A verification that could
+not reach the archive, or was cut short, changes no report: `at_ms` says when
+the one there was made.
 Up to 0.17 `verify` never read a file: run it again on an archive you
 count on. Assets, whose content it always read, are not concerned.
 

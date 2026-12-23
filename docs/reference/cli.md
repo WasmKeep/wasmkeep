@@ -125,7 +125,7 @@ Usage: `wasmkeep backup verify [OPTIONS] --from <FROM>`
 |---|---|---|
 | `--from <FROM>` |  |  |
 | `--run <RUN>` |  |  |
-| `--sample <N>` |  | Verify only N actors, and the content of N files of each app, at random |
+| `--sample <N>` |  | Verify only N actors, and the content of N objects of each app's files, at random. |
 | `--skip-file-bodies` |  | Do not download the files' content: only check that each is there, with its size. |
 
 #### `wasmkeep backup restore`

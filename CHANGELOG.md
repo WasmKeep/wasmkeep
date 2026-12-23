@@ -96,8 +96,9 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   the same size, or two files of one size put in each other's place: until
   now it checked only that each was there. **Run it again on an archive you count
   on.** It now downloads every file; `--skip-file-bodies` leaves them out, and
-  the last line says so. A restore already refused such a file, but only as it
-  copied it ([#949](https://github.com/WasmKeep/wasmkeep/pull/949)).
+  the last line says so. A run it refuses no longer keeps the report of an
+  earlier pass. A restore already refused such a file, but only as it copied
+  it ([#949](https://github.com/WasmKeep/wasmkeep/pull/949)).
 - **`backup restore --abort` with no restore in progress says that,** and no
   longer that an abort is only safe in `prepare`
   ([#949](https://github.com/WasmKeep/wasmkeep/pull/949)).

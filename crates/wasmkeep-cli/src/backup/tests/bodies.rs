@@ -252,3 +252,112 @@ async fn an_aborted_restore_in_place_leaves_the_app_its_files() {
         assert_eq!(own(keys_of(&f.source).await), own(before));
     }
 }
+
+/// The report of a run says the last thing known of it: a refusal takes the
+/// place of an earlier pass, a bucket that does not answer changes nothing.
+#[tokio::test]
+async fn a_refused_run_no_longer_has_the_report_of_a_pass() {
+    let (f, id, bodies) = three_files().await;
+    let path = format!("runs/{id}/verified");
+    let body = async || read(&f.dest, &path, MAX).await.unwrap();
+    verify_with(&f.dest, &id, None, true).await.unwrap();
+    let passed = body().await;
+    // The archive stops answering: every read of a file fails.
+    let silent: Store = Arc::new(Unanswered(f.dest.clone()));
+    verify_with(&silent, &id, None, false).await.unwrap_err();
+    assert_eq!(body().await, passed);
+    let damaged = Key::from(format!("data/{}", digest(&bodies[0])));
+    f.dest
+        .put(&damaged, b"FIRST".to_vec().into())
+        .await
+        .unwrap();
+    let why = verify_with(&f.dest, &id, None, false).await.unwrap_err();
+    let refused: Value = serde_json::from_slice(&body().await).unwrap();
+    assert_eq!(refused["refused"], format!("{why:#}"));
+    assert!(refused.get("checked").is_none() && refused.get("files").is_none());
+    // Repaired: a full pass, as the guide says to tell one.
+    f.dest
+        .put(&damaged, bodies[0].clone().into())
+        .await
+        .unwrap();
+    verify_with(&f.dest, &id, None, false).await.unwrap();
+    let full: Value = serde_json::from_slice(&body().await).unwrap();
+    assert!(full["sample"].is_null() && full["file_bodies"] == full["files"]);
+    assert!(full.get("refused").is_none());
+    // A run that is not there gets no report.
+    verify_with(&f.dest, "20260101T000000Z-00000000", None, false)
+        .await
+        .unwrap_err();
+    assert!(
+        !keys_of(&f.dest)
+            .await
+            .iter()
+            .any(|k| k.contains("20260101T"))
+    );
+}
+
+/// An archive whose files' objects cannot be read.
+#[derive(Debug)]
+struct Unanswered(Store);
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("archive that does not answer")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for Unanswered {
+    async fn put_opts(
+        &self,
+        key: &Key,
+        payload: object_store::PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.0.put_opts(key, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        key: &Key,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.0.put_multipart_opts(key, opts).await
+    }
+    async fn get_opts(
+        &self,
+        key: &Key,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if key.as_ref().starts_with("data/") {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "no answer".into(),
+            });
+        }
+        self.0.get_opts(key, opts).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&Key>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+    fn delete_stream(
+        &self,
+        keys: futures_util::stream::BoxStream<'static, object_store::Result<Key>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Key>> {
+        self.0.delete_stream(keys)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Key>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Key,
+        to: &Key,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.0.copy_opts(from, to, opts).await
+    }
+}
