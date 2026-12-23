@@ -173,6 +173,15 @@ filter = 'package(wasmkeep-sdk) & test(/^shard::model::/)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.default.overrides]]
+# The restores stopped at every request, then resumed, undone or aborted:
+# deterministic, on a paused clock, and CPU-bound, so their time follows the
+# runner. a_stop_with_a_damaged_object_is_undone_1 took 59 to 104 s on hosted
+# runners, then went past two minutes on one. Ended after five minutes if it
+# hangs.
+filter = 'package(wasmkeep-cli) & test(/^backup::tests::(before_clear|late|parallel)::/)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.default.overrides]]
 # `wasmkeep new`: each test builds a generated project from cold (a fresh
 # target directory, release builds with LTO), then serves it.
 filter = 'binary(new_project)'
