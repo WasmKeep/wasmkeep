@@ -281,18 +281,16 @@ impl Node {
             .owners
             .acquire_prepared(KEY, || true, async || Ok(1), prepare)
             .await;
-        let acquired = acquired.and_then(|hold| {
+        if let Ok(hold) = &acquired {
             let mut local = self.local.lock().unwrap();
-            if self.breaks.keep_on_landing
+            let kept = self.breaks.keep_on_landing
                 && local
                     .get(KEY)
-                    .is_some_and(|e| e.generation >= hold.generation)
-            {
-                return Ok(hold);
+                    .is_some_and(|e| e.generation >= hold.generation);
+            if !kept {
+                local.transferred(KEY);
             }
-            local.transferred(KEY);
-            Ok(hold)
-        });
+        }
         count(
             Counter::OwnRecord,
             matches!(acquired, Err(AcquireError::StaleRecord)),
