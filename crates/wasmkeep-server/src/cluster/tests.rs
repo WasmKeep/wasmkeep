@@ -5199,6 +5199,149 @@ async fn a_re_acquire_inherits_the_head_its_predecessor_froze() {
     assert_eq!(a.pending.local_head(&key), None);
 }
 
+/// A store that answers one read of an ownership record from an earlier
+/// copy of the bucket.
+#[derive(Debug)]
+struct StaleOnce {
+    inner: Arc<dyn ObjectStore>,
+    earlier: Mutex<Option<Arc<dyn ObjectStore>>>,
+}
+
+impl std::fmt::Display for StaleOnce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StaleOnce({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for StaleOnce {
+    async fn put_opts(
+        &self,
+        location: &StorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &StorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &StorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if location.as_ref().starts_with("state/t/default/owners/") {
+            let earlier = self.earlier.lock().unwrap().take();
+            if let Some(earlier) = earlier {
+                return earlier.get_opts(location, options).await;
+            }
+        }
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// #800: an acquisition reads an ownership record as it was before the hold
+/// that just ended here (one generation back, or none at all) while that
+/// hold's release is pending. Its write conflicts. It gets no hold, not even
+/// the ended one's own record, which one generation back is byte for byte
+/// what it tried to write; the evidence stays, and the next acquisition
+/// carries it.
+#[tokio::test]
+async fn a_stale_read_of_the_record_costs_no_local_evidence() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::recorded_head::Position;
+    for back in [true, false] {
+        let gate = quiet_gate();
+        let stale = Arc::new(StaleOnce {
+            inner: Arc::clone(&gate) as Arc<dyn ObjectStore>,
+            earlier: Mutex::new(None),
+        });
+        let store: Arc<dyn ObjectStore> = Arc::clone(&stale) as Arc<dyn ObjectStore>;
+        let a = stall_tolerant_node("a", &store);
+        a.identity().await.unwrap();
+        wait_lease_valid(&a).await;
+        let x = ActorAddress::new("t", "c", "x").unwrap();
+        let key = a.owner_key(&x);
+        drop(LeaseHold::acquire(&a, &x).await.unwrap());
+        assert!(a.releases_done(Duration::from_secs(5)).await);
+        let earlier: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        if back {
+            let at = a.location(&key);
+            let body = gate.inner.get(&at).await.unwrap().bytes().await.unwrap();
+            earlier.put(&at, body.into()).await.unwrap();
+        }
+        // The hold that acknowledges, ended, its release refused.
+        let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+        let generation = hold.generation().unwrap();
+        let head = Position::Known {
+            generation,
+            txid: 3,
+            checksum: 9,
+        };
+        hold.view().verify(Position::Empty).unwrap();
+        hold.view().acknowledge(Some(head)).unwrap();
+        gate.refuse_owner_releases
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(hold);
+        *stale.earlier.lock().unwrap() = Some(earlier);
+        assert!(
+            matches!(
+                LeaseHold::acquire(&a, &x).await,
+                Err(OwnershipError::Unavailable(_))
+            ),
+            "one generation back: {back}"
+        );
+        assert!(stale.earlier.lock().unwrap().is_none(), "read stale");
+        assert!(a.pending.local_head(&key).is_some());
+        let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+        assert_eq!(hold.generation(), Some(generation + 1));
+        let carried = hold.view().inherited().expect("the evidence is carried");
+        assert_eq!((carried.head, carried.set_at), (head, generation));
+        assert_eq!(a.pending.local_head(&key), None, "transferred to the hold");
+        // Ended at once, it leaves its own.
+        a.pending.end_all(true);
+        assert_eq!(a.pending.local_head(&key), Some(carried));
+    }
+}
+
 /// The app's upgrade floor, read before the first lease write: above this
 /// binary's minor version, the start stops with both versions named and
 /// no lease written; unreadable, it refuses to start; at or below this

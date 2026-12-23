@@ -32,11 +32,22 @@
 //!   process re-acquiring: every record carries H, complete, with its
 //!   stamp, and no late release overwrites a newer hold.
 //!
+//! - **a stale read** (#800): an acquisition reads an earlier version of
+//!   the record, or none, once. Its write never lands, and the acquisition
+//!   after it carries H; it never takes the ended hold's own record for its
+//!   write.
+//! - **a recreated record** (#800): the record is removed and written anew
+//!   by another node, below H's generation, or up to it (its holder gone):
+//!   H is not carried into it, and the hold that lands there leaves its own
+//!   evidence.
+//!
 //! An unverified hold re-freezes what it inherited, stamp unchanged.
 //! Broken variants must each be caught: dropping H on re-acquire,
 //! keeping superseded evidence after a remote takeover, draining the live
-//! set before freezing, and restamping an inherited floor with each new
-//! generation. Every case must be exercised.
+//! set before freezing, restamping an inherited floor with each new
+//! generation, dropping H when the record is read and not when the write
+//! lands, keeping it past a landing, and using the ended hold's own record.
+//! Every case must be exercised.
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --target-dir target/madsim`
 
@@ -89,7 +100,13 @@ struct Faults {
     /// The next get of the owner record fails.
     fail_get: bool,
     lose_acquire_readback: bool,
+    /// The next get of the owner record returns this earlier version of it
+    /// (`Some(None)`: it shows no record).
+    stale_get: Option<Stale>,
 }
+
+/// An earlier version of the owner record.
+type Stale = Option<(Vec<u8>, u64)>;
 
 /// Key -> (body, version).
 type Objects = Arc<Mutex<BTreeMap<String, (Vec<u8>, u64)>>>;
@@ -137,6 +154,11 @@ impl Bucket for Mem {
         self.pause().await;
         if key == KEY && std::mem::take(&mut self.faults.lock().unwrap().fail_get) {
             return Err(BucketError::Unavailable("no answer".into()));
+        }
+        if key == KEY
+            && let Some(stale) = self.faults.lock().unwrap().stale_get.take()
+        {
+            return Ok(stale.map(|(b, v)| (b, Version(v.to_string()))));
         }
         Ok(self
             .objects
@@ -189,6 +211,12 @@ struct Breaks {
     keep_superseded: bool,
     drain_before_freeze: bool,
     restamp: bool,
+    /// H goes when the record read is absent or below it, before the write.
+    drop_on_read: bool,
+    /// A landed acquisition leaves an entry of its generation or above.
+    keep_on_landing: bool,
+    /// The ended hold's own record is taken for a landing.
+    use_own_record: bool,
 }
 
 type Cell = Arc<Mutex<Option<Hold>>>;
@@ -223,9 +251,9 @@ impl Node {
 
     /// `LeaseHold::acquire_with`.
     async fn acquire(&self) -> Result<Cell, AcquireError> {
-        let mut prepared = false;
+        let mut tried = None;
         let prepare = |record: Option<&OwnerRecord>, attempted: u64| {
-            prepared = true;
+            tried = Some(attempted);
             *self.landed_at_prepare.lock().unwrap() = *self.landed.lock().unwrap();
             let live = self.live.lock().unwrap();
             if live.as_ref().is_some_and(|c| c.lock().unwrap().is_some()) {
@@ -235,6 +263,11 @@ impl Node {
             let carried = local
                 .prepare(KEY, record, attempted, "a", "i1")
                 .zip(local.get(KEY).map(|e| e.generation));
+            if self.breaks.drop_on_read
+                && record.map(|r| r.generation) < local.get(KEY).map(|e| e.generation)
+            {
+                *local = LocalHeads::default();
+            }
             if self.breaks.keep_superseded && carried.is_none() {
                 // Broken: a retired entry is not retired.
                 return Ok(KEPT.with(|k| *k.borrow()).map(|r| (r, u64::MAX)));
@@ -249,15 +282,28 @@ impl Node {
             .owners
             .acquire_prepared(KEY, || true, async || Ok(1), prepare)
             .await;
+        let acquired = acquired.and_then(|hold| {
+            let mut local = self.local.lock().unwrap();
+            if self.breaks.keep_on_landing
+                && local
+                    .get(KEY)
+                    .is_some_and(|e| e.generation >= hold.generation)
+            {
+                return Ok(hold);
+            }
+            if local.transferred(&hold) || self.breaks.use_own_record {
+                return Ok(hold);
+            }
+            count(Counter::OwnRecord, true);
+            Err(AcquireError::Unavailable)
+        });
         if matches!(acquired, Ok(_) | Err(AcquireError::Held { .. })) {
             *self.parked.lock().unwrap() = None;
         }
         match acquired {
             Ok(hold) => {
-                let generation = hold.generation;
                 let cell = Arc::new(Mutex::new(Some(hold)));
                 *self.live.lock().unwrap() = Some(Arc::clone(&cell));
-                self.local.lock().unwrap().transferred(KEY, generation);
                 Ok(cell)
             }
             Err(AcquireError::Unresolved { generation, before }) => {
@@ -268,8 +314,8 @@ impl Node {
                 Err(AcquireError::Unavailable)
             }
             Err(e) => {
-                if prepared {
-                    self.local.lock().unwrap().finished(KEY);
+                if let Some(attempted) = tried {
+                    self.local.lock().unwrap().finished(KEY, attempted);
                 }
                 Err(e)
             }
@@ -354,7 +400,7 @@ impl Node {
                     self.unresolved.lock().unwrap().push((generation, before));
                 }
                 Released::Released | Released::Superseded => {
-                    self.local.lock().unwrap().finished(KEY);
+                    self.local.lock().unwrap().finished(KEY, generation);
                 }
             }
         }
@@ -391,6 +437,8 @@ enum Case {
     Remote,
     Race,
     V2Release,
+    StaleRead,
+    Recreated,
 }
 
 #[derive(Debug, Default)]
@@ -418,9 +466,29 @@ fn simulate(seed: u64, breaks: Breaks, case: Case) -> Outcome {
             landed: Mutex::new(false),
             landed_at_prepare: Mutex::new(false),
         });
-        // Case 7 runs with the recorded-head format enabled.
-        node.owners.set_recorded_head(case == Case::V2Release);
+        // Case 7 runs with the recorded-head format enabled; the last two
+        // with it or not.
+        node.owners.set_recorded_head(match case {
+            Case::V2Release => true,
+            Case::StaleRead => rng.chance(50),
+            // Carried into another incarnation, H's `set-at` would trip the
+            // debug assertion on an acquired record first.
+            Case::Recreated => rng.chance(50) && !breaks.keep_superseded,
+            _ => false,
+        });
         let mut out = Outcome::default();
+        // Earlier holds, for the cases that need an earlier record: each
+        // version of the record they left.
+        let mut earlier: Vec<Stale> = vec![None];
+        if matches!(case, Case::StaleRead | Case::Recreated) {
+            for _ in 0..2 + rng.below(3) {
+                let cell = node.acquire().await.unwrap();
+                earlier.push(mem.objects.lock().unwrap().get(KEY).cloned());
+                let hold = node.take(&cell).unwrap();
+                assert_eq!(node.release(&hold).await, Released::Released);
+                earlier.push(mem.objects.lock().unwrap().get(KEY).cloned());
+            }
+        }
         // A first hold, verified, that acknowledges up to H.
         let cell = node.acquire().await.unwrap();
         hold_cell::verify(&cell, || true, Position::Empty).unwrap();
@@ -577,6 +645,91 @@ fn simulate(seed: u64, breaks: Breaks, case: Case) -> Outcome {
                 }
                 count(Counter::Retired, carried.is_none());
             }
+            Case::StaleRead => {
+                // H in a pending release, its record still naming this
+                // process; one read of it stale, the last one often.
+                node.end_all().await;
+                let back = if rng.chance(50) {
+                    earlier.len() - 1
+                } else {
+                    usize::try_from(rng.below(earlier.len() as u64)).unwrap()
+                };
+                mem.faults.lock().unwrap().stale_get = Some(earlier[back].clone());
+                if let Ok(c) = node.acquire().await {
+                    let carried = carried_of(&c);
+                    fail(
+                        &mut out,
+                        format!("a stale read gave a hold that carries {carried:?}"),
+                    );
+                    return out;
+                }
+                count(Counter::Stale, true);
+                if rng.chance(50) {
+                    node.resolve().await;
+                }
+                let c = node.acquire().await.unwrap();
+                let carried = carried_of(&c);
+                if carried != Some(want) {
+                    fail(
+                        &mut out,
+                        format!("after a stale read: carried {carried:?}, want H"),
+                    );
+                }
+            }
+            Case::Recreated => {
+                // H in a pending release; the record removed, and written
+                // anew by another node, up to H's generation or below it.
+                node.end_all().await;
+                // Versions go on from the last one.
+                mem.put("removed", Vec::new());
+                mem.objects.lock().unwrap().remove(KEY);
+                let b = Owners::new(mem.clone(), SimClock, "b", "j1", "nodes/", cfg);
+                b.set_recorded_head(node.owners.recorded_head());
+                let climbs = rng.chance(50);
+                loop {
+                    let theirs = b.acquire(KEY, || true, async || Ok(1)).await.unwrap();
+                    if climbs && theirs.generation == g1 {
+                        // Its node stops here, holding it.
+                        break;
+                    }
+                    assert_eq!(b.release(&theirs).await, Released::Released);
+                    if !climbs && (theirs.generation + 1 == g1 || rng.chance(40)) {
+                        break;
+                    }
+                }
+                let fenced = NodeLeaseObject {
+                    state: NodeState::Fenced,
+                    instance: Some("j1".into()),
+                    written_at_ms: 0,
+                };
+                mem.put("nodes/b", fenced.encode());
+                if rng.chance(50) {
+                    node.retry_pending().await;
+                }
+                let c = node.acquire().await.unwrap();
+                let carried = carried_of(&c);
+                if carried.is_some() {
+                    fail(
+                        &mut out,
+                        format!("recreated: carried {carried:?} into another incarnation"),
+                    );
+                }
+                count(Counter::Recreated, carried.is_none());
+                // This hold writes, and ends into a pending release: the
+                // next one carries its head, not nothing.
+                let g = c.lock().unwrap().as_ref().unwrap().generation;
+                hold_cell::verify(&c, || true, Position::Empty).unwrap();
+                hold_cell::acknowledge(&c, || true, Some(h_at(txid + 1))).unwrap();
+                node.end_all().await;
+                let c = node.acquire().await.unwrap();
+                let carried = carried_of(&c).map(|r| (r.head, r.set_at));
+                if carried != Some((h_at(txid + 1), g)) {
+                    fail(
+                        &mut out,
+                        format!("recreated: then carried {carried:?}, want its own head"),
+                    );
+                }
+            }
             Case::V2Release => {
                 // Case 7. The release lands with its reply lost; its retry
                 // meets its own landed write. The record carries H,
@@ -640,10 +793,13 @@ enum Counter {
     SawLive,
     LostWake,
     Retired,
+    Stale,
+    OwnRecord,
+    Recreated,
 }
 
 thread_local! {
-    static COUNTS: std::cell::RefCell<[u64; 5]> = const { std::cell::RefCell::new([0; 5]) };
+    static COUNTS: std::cell::RefCell<[u64; 8]> = const { std::cell::RefCell::new([0; 8]) };
 }
 
 fn count(c: Counter, yes: bool) {
@@ -661,22 +817,34 @@ fn case_of(seed: u64) -> Case {
         Case::Remote,
         Case::Race,
         Case::V2Release,
-    ][usize::try_from(seed % 7).unwrap()]
+        Case::StaleRead,
+        Case::Recreated,
+    ][usize::try_from(seed % 9).unwrap()]
 }
 
 #[test]
 fn local_evidence_survives_every_same_process_hand_over() {
-    COUNTS.with(|k| *k.borrow_mut() = [0; 5]);
+    COUNTS.with(|k| *k.borrow_mut() = [0; 8]);
     for seed in 0..seeds() {
         let case = case_of(seed);
         if let Some(why) = simulate(seed, Breaks::default(), case).violation {
             panic!("seed {seed} ({case:?}): {why}");
         }
     }
-    let [carried, refused, saw_live, lost_wake, retired] = COUNTS.with(|k| *k.borrow());
+    let [
+        carried,
+        refused,
+        saw_live,
+        lost_wake,
+        retired,
+        stale,
+        own,
+        recreated,
+    ] = COUNTS.with(|k| *k.borrow());
     eprintln!(
         "{} seeds: {carried} carried, {refused} refused, {saw_live} saw the live hold, \
-         {lost_wake} lost wakes, {retired} retired",
+         {lost_wake} lost wakes, {retired} retired, {stale} stale reads ({own} found the \
+         ended hold's own record), {recreated} recreated",
         seeds()
     );
     let floor = (seeds() / 60).max(1);
@@ -684,6 +852,9 @@ fn local_evidence_survives_every_same_process_hand_over() {
     assert!(lost_wake >= floor, "lost wakes {lost_wake}");
     assert!(retired >= floor, "retired {retired}");
     assert!(saw_live >= floor, "saw the live hold {saw_live}");
+    assert!(stale >= floor, "stale reads {stale}");
+    assert!(own >= 1, "own records found {own}");
+    assert!(recreated >= floor, "recreated {recreated}");
 }
 
 fn caught(breaks: Breaks, cases: &[Case]) -> u64 {
@@ -711,7 +882,7 @@ fn every_broken_variant_is_caught() {
                 keep_superseded: true,
                 ..Breaks::default()
             },
-            &[Case::Remote][..],
+            &[Case::Remote, Case::Recreated][..],
         ),
         (
             "drain before freezing",
@@ -728,6 +899,30 @@ fn every_broken_variant_is_caught() {
                 ..Breaks::default()
             },
             &[Case::Pending][..],
+        ),
+        (
+            "drop H on the read, not on the landing",
+            Breaks {
+                drop_on_read: true,
+                ..Breaks::default()
+            },
+            &[Case::StaleRead][..],
+        ),
+        (
+            "keep H past a landing",
+            Breaks {
+                keep_on_landing: true,
+                ..Breaks::default()
+            },
+            &[Case::Recreated][..],
+        ),
+        (
+            "use the ended hold's own record",
+            Breaks {
+                use_own_record: true,
+                ..Breaks::default()
+            },
+            &[Case::StaleRead][..],
         ),
     ] {
         let n = caught(breaks, cases);

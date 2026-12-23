@@ -253,8 +253,8 @@ impl Pending {
     /// 0035, section 2), after its authoritative read found `record`:
     /// refused while a live hold of the actor remains here (it is ending:
     /// its frozen head is not registered yet); otherwise the local
-    /// evidence, retired if the record proves a remote successor, and
-    /// reserved until the acquisition finishes.
+    /// evidence it carries, if any, reserved until the acquisition
+    /// finishes.
     fn prepare(
         &self,
         key: &str,
@@ -363,9 +363,9 @@ impl Pending {
         self.local().released(&hold.key, hold.generation);
     }
 
-    /// An acquisition of `key` that prepared finished without a hold.
-    fn acquisition_finished(&self, key: &str) {
-        self.local().finished(key);
+    /// The acquisition of `key` at `attempted` finished without a hold.
+    fn acquisition_finished(&self, key: &str, attempted: u64) {
+        self.local().finished(key, attempted);
     }
 
     /// The local evidence of `key` (tests).
@@ -776,16 +776,17 @@ impl LeaseHold {
         let acquired = loop {
             // ADR 0035, section 2: after the authoritative read, before the
             // write, this process's local evidence goes into the attempt.
-            let mut prepared = false;
+            let mut reserved = None;
             let prepare = |record: Option<&OwnerRecord>, attempted: u64| {
-                prepared = true;
-                cluster.pending.prepare(
+                let carried = cluster.pending.prepare(
                     &key,
                     record,
                     attempted,
                     cluster.owners.node(),
                     cluster.owners.instance(),
-                )
+                )?;
+                reserved = carried.map(|_| attempted);
+                Ok(carried)
             };
             let acquired = match listed {
                 None => {
@@ -813,11 +814,13 @@ impl LeaseHold {
                         .await
                 }
             };
-            // A prepared acquisition's reservation ends now unless a hold
-            // inherits it (below) or its write is unresolved (the resolver
-            // ends it).
-            if prepared && !matches!(acquired, Ok(_) | Err(AcquireError::Unresolved { .. })) {
-                cluster.pending.acquisition_finished(&key);
+            // Its reservation, if it carries any evidence, ends now unless
+            // a hold inherits it (below) or its write is unresolved (the
+            // resolver ends it).
+            if let Some(attempted) = reserved
+                && !matches!(acquired, Ok(_) | Err(AcquireError::Unresolved { .. }))
+            {
+                cluster.pending.acquisition_finished(&key, attempted);
             }
             if matches!(acquired, Err(AcquireError::WitnessFormat))
                 && !gate_read
@@ -840,6 +843,16 @@ impl LeaseHold {
             }
             break acquired;
         };
+        // The write landed: the new hold carries the local evidence now, or
+        // proved it another incarnation's. Told before the hold is
+        // registered, so that one ended at once (a lapse) leaves its own.
+        let acquired = acquired.and_then(|hold| {
+            if cluster.pending.local().transferred(&hold) {
+                return Ok(hold);
+            }
+            tracing::warn!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), generation = hold.generation, "a stale read of an ownership record: the acquisition found the record of this node's ended hold, not a write of its own; to be tried again");
+            Err(AcquireError::Unavailable)
+        });
         // A parked hold of this actor (ADR 0024): dropped if this write may
         // have moved the record.
         if cluster.pending.after_wake(&key, &acquired) && acquired.is_ok() {
@@ -861,8 +874,6 @@ impl LeaseHold {
                 cluster.note_acquired_name(&key, generation, address);
                 let cell = Arc::new(Mutex::new(Some(hold)));
                 cluster.pending.register(&key, &cell);
-                // The new hold carries the local evidence now.
-                cluster.pending.local().transferred(&key, generation);
                 Ok(Self {
                     cell,
                     epoch,
@@ -2375,7 +2386,7 @@ impl Cluster {
                             })
                             .await;
                         if retried == Retried::Ended {
-                            self.pending.acquisition_finished(&key);
+                            self.pending.acquisition_finished(&key, tried);
                             self.forget_parked_behind(&key, tried).await;
                         }
                         retried

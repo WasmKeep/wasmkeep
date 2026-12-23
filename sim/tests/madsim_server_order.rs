@@ -680,7 +680,7 @@ async fn retry_pending(ctx: &Ctx, proc: &Arc<Proc>) {
 
 /// `LeaseHold::acquire_with`.
 async fn acquire(proc: &Arc<Proc>) -> Result<Hold, AcquireError> {
-    let mut prepared = false;
+    let mut tried = None;
     let acquired = proc
         .owners
         .acquire_prepared(
@@ -688,7 +688,7 @@ async fn acquire(proc: &Arc<Proc>) -> Result<Hold, AcquireError> {
             || true,
             async || Ok(1),
             |record, attempted| {
-                prepared = true;
+                tried = Some(attempted);
                 let mut local = proc.local.lock().unwrap();
                 Ok(local
                     .prepare(KEY, record, attempted, proc.owners.node(), &proc.instance)
@@ -696,10 +696,11 @@ async fn acquire(proc: &Arc<Proc>) -> Result<Hold, AcquireError> {
             },
         )
         .await;
-    match &acquired {
-        Ok(hold) => proc.local.lock().unwrap().transferred(KEY, hold.generation),
-        Err(_) if prepared => proc.local.lock().unwrap().finished(KEY),
-        Err(_) => {}
+    match (&acquired, tried) {
+        // No read is stale here: what an acquisition gives, landed.
+        (Ok(hold), _) => assert!(proc.local.lock().unwrap().transferred(hold)),
+        (Err(_), Some(attempted)) => proc.local.lock().unwrap().finished(KEY, attempted),
+        (Err(_), None) => {}
     }
     acquired
 }

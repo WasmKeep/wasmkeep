@@ -1180,7 +1180,10 @@ wasmkeep app delete --app acme/legacy --bucket s3://acme-wasmkeep/prod
 
 The command refuses before writing anything if a live node of the app
 runs a version that ignores a tombstone (its heartbeat lacks `ends`), and
-the implicit app `default/default` (its nodes do not follow deploys).
+the implicit app `default/default` (its nodes do not follow deploys): to
+empty that one, stop all its nodes, then remove `state/default/default/`
+from the bucket. Removed under a running node, some of its actors can answer
+503 from then on.
 Nodes still live after the wait: it stops, the tombstone written and
 nothing removed; run it again (it goes on where it stopped). `--force`
 removes the data anyway: only after `wasmkeep cluster fence` of each node
