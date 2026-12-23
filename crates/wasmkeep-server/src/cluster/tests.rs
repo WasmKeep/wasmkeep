@@ -3692,6 +3692,42 @@ async fn the_resolver_releases_a_landed_acquire_but_never_a_live_hold() {
     assert!(a.nothing_pending());
 }
 
+/// A bucket that refuses writes stops a pass after a number of refusals in a
+/// row. Unresolved acquires that end without a request, behind the releases
+/// of later holds, say nothing of the bucket and do not start the count
+/// again.
+#[tokio::test]
+async fn an_acquire_ended_unasked_does_not_reset_the_refusals() {
+    let gate = quiet_gate();
+    let store: Arc<dyn ObjectStore> = Arc::clone(&gate) as Arc<dyn ObjectStore>;
+    let a = stall_tolerant_node("a", &store);
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    let mut holds = Vec::new();
+    for i in 0..160 {
+        let x = ActorAddress::new("t", "c", format!("x{i}")).unwrap();
+        let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+        holds.push(hold.take_for_removal().unwrap().0);
+    }
+    let seq = std::sync::atomic::Ordering::SeqCst;
+    gate.refuse_owner_releases.store(true, seq);
+    let before = gate.owner_writes.load(seq);
+    for hold in holds {
+        let (key, generation) = (hold.key.clone(), hold.generation);
+        a.pending.push(PendingEntry::Release(hold));
+        a.pending.push(PendingEntry::Unresolved {
+            key,
+            generation,
+            before: None,
+            until_ms: now_ms() + 30_000,
+        });
+    }
+    a.retry_pending().await;
+    // The refusals that stop it, and what was in flight then.
+    let sent = gate.owner_writes.load(seq) - before;
+    assert!(sent <= 64, "{sent} writes to a bucket that refuses them");
+}
+
 /// ADR 0020, section 3: an unresolved acquire whose record has not changed
 /// stays pending while its wait lasts (a drain is not drained), and a
 /// write that lands after the resolver's first read is released; past its

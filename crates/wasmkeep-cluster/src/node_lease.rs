@@ -3061,6 +3061,18 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         }
     }
 
+    /// Whether this value gave a hold of `key` at `generation` whose release
+    /// has not landed ([`Self::own`]): the record there is that hold's.
+    pub fn held_at(&self, key: &str, generation: u64) -> bool {
+        #[cfg(madsim)]
+        if self.fault == OwnersFault::ResolverIgnoresHold {
+            return false;
+        }
+        self.own()
+            .get(key)
+            .is_some_and(|o| o.held && o.generation == generation)
+    }
+
     /// How many actors this value keeps a generation of its own for
     /// ([`Self::own`]): those held, or whose release is under way.
     pub fn own_kept(&self) -> usize {
@@ -3909,13 +3921,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         before: Option<&OwnerRecord>,
         wait: bool,
     ) -> Released {
-        let held = self
-            .own()
-            .get(key)
-            .is_some_and(|o| o.held && o.generation == generation);
-        #[cfg(madsim)]
-        let held = held && self.fault != OwnersFault::ResolverIgnoresHold;
-        if held {
+        if self.held_at(key, generation) {
             return Released::Superseded;
         }
         match self.bucket.get(key).await {
