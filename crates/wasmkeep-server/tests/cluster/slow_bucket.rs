@@ -504,9 +504,9 @@ struct Relayed {
 }
 
 /// Requests for `t/x`, which a holds, sent to b for five seconds: one every
-/// `every`, or each once the one before is answered. The bucket takes 400 ms
-/// to answer b's reads of ownership records and of node leases.
-async fn relayed_on_a_slow_bucket(every: Option<Duration>) -> Relayed {
+/// `every`, or each once the one before is answered. The bucket takes
+/// `read_ms` to answer b's reads of ownership records and of node leases.
+async fn relayed_on_a_slow_bucket(every: Option<Duration>, read_ms: u64) -> Relayed {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let flaky_b = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
     let seen_by_b: Arc<dyn ObjectStore> = Arc::clone(&flaky_b) as Arc<dyn ObjectStore>;
@@ -546,8 +546,8 @@ async fn relayed_on_a_slow_bucket(every: Option<Duration>) -> Relayed {
     settle().await;
     let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
     assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
-    flaky_b.delay_lease_get_ms.store(400, Ordering::SeqCst);
-    flaky_b.delay_node_gets_ms.store(400, Ordering::SeqCst);
+    flaky_b.delay_lease_get_ms.store(read_ms, Ordering::SeqCst);
+    flaky_b.delay_node_gets_ms.store(read_ms, Ordering::SeqCst);
 
     let before = flaky_b.lease_gets.load(Ordering::SeqCst);
     let addr = b.addr;
@@ -588,12 +588,24 @@ async fn relayed_on_a_slow_bucket(every: Option<Duration>) -> Relayed {
 /// ledger).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_actor_is_relayed_to_by_a_name_remembered_on_a_slow_bucket() {
-    let one = relayed_on_a_slow_bucket(None).await;
+    let one = relayed_on_a_slow_bucket(None, 400).await;
     assert!(one.reads as usize * 4 < one.requests, "{one:?}");
     // Those that come during a read make one of their own.
-    let steady = relayed_on_a_slow_bucket(Some(Duration::from_millis(50))).await;
+    let steady = relayed_on_a_slow_bucket(Some(Duration::from_millis(50)), 400).await;
     assert!(
         steady.reads as usize * 4 < steady.requests * 3,
         "{steady:?}"
+    );
+}
+
+/// The same with 1.2 s for each read: longer than a name is remembered, so
+/// only the owner's own answers keep it, and one read is enough while they
+/// come more than once a second.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owners_answers_keep_its_name_on_a_bucket_slower_than_a_second() {
+    let one = relayed_on_a_slow_bucket(None, 1_200).await;
+    assert!(
+        one.reads <= 3 && one.reads as usize * 4 < one.requests,
+        "{one:?}"
     );
 }

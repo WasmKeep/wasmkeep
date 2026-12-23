@@ -1189,6 +1189,9 @@ refused is not sent straight back to it. So:
   relayed WebSocket upgrade's `503` when the actor's mailbox is full; the
   relaying node drops it before the client sees the answer. A node of
   0.13.0 does not send it, and is suspected for that refusal as before.)
+  (2026-12-23: a forwarded request with no body, or a call, that is refused
+  with this mark is sent once more by its sender, by a new read of the
+  record: ADR 0020, amendment (2) of that day.)
 - **The same choice from every node.** The set does not depend on which
   node wakes the edge (the pusher's, a relay's, the sweep's), so two
   nodes waking one edge agree, and a test can say in advance where each

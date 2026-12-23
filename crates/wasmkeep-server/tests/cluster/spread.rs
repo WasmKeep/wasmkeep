@@ -75,7 +75,7 @@ fn rendezvous(key: &str, nodes: &[&str]) -> String {
 }
 
 /// Where `edge/<name>` is predicted to wake, over `nodes`.
-fn choice(name: &str, nodes: &[&str]) -> String {
+pub(super) fn choice(name: &str, nodes: &[&str]) -> String {
     rendezvous(&format!("default/edge/{name}"), nodes)
 }
 

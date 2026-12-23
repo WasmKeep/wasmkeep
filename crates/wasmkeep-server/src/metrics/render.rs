@@ -484,7 +484,7 @@ pub(super) fn render_page(
     family(
         &mut out,
         "wasmkeep_forwards_total",
-        "Requests and calls sent to the node owning the actor, by kind.",
+        "Requests, sockets and calls sent to the node owning the actor, by kind: each time one is sent, so twice for one sent again after a refusal.",
         &m.forwards,
     );
     family(

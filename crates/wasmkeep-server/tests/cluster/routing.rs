@@ -836,3 +836,164 @@ async fn an_expected_body_the_handler_does_not_read_is_not_asked_for() {
     let r = send(p.a.addr, "GET", "/actor/t/x/durable", "").await;
     assert_eq!(r.body.trim(), durable.to_string());
 }
+
+/// An actor moved from a to b while c still remembers a: a refuses what c
+/// sends it, since the record names b, and has not run it. A request with no
+/// body and a call are then sent once more, to b, and run once; both got
+/// the refusal before. A request with a body, which c no longer has, still
+/// gets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_former_owner_refuses_goes_to_the_new_one() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let idle = Duration::from_secs(60);
+    let mut nodes = Vec::new();
+    for (id, dir) in ["a", "b", "c"].into_iter().zip(&dirs) {
+        nodes.push(node_unplaced(id, dir.path(), &store, idle, "t", test_actor_wasm()).await);
+    }
+    let [a, _b, c] = &nodes[..] else {
+        unreachable!()
+    };
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    // The caller, on c.
+    let r = send(c.addr, "GET", "/actor/t/y/plain", "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("c")));
+    request_move(&store, "x", "b").await;
+    eventually("x moved to b", async || {
+        lease_holder(&store, "x").await.as_deref() == Some("b")
+    })
+    .await;
+    // The record names b before a has b's answer to the take: until then a
+    // still hands x over, and refuses without the mark, as a draining node.
+    let forwarded = "x-wasmkeep-forwarded: 1\r\nx-wasmkeep-app: default/default\r\n";
+    eventually("a is done with the move", async || {
+        let r = send(a.addr, "GET", "/actor/t/x/plain", forwarded).await;
+        r.header("x-wasmkeep-owner-seen").is_some()
+    })
+    .await;
+    // Beside the mailboxes, or in the state of a mailbox kept here.
+    let mut count = 1;
+    for in_state in [false, true] {
+        let remember_a = async || {
+            // The mailbox an earlier one left has gone, y's alone is here:
+            // on its way out it would take the hint with it.
+            eventually("x's mailbox went", async || c.service.resident() == 1).await;
+            let kept = c
+                .service
+                .hint_owner_for_tests("t", "x", "a", in_state)
+                .await;
+            assert_eq!(kept.is_some(), in_state, "no mailbox to keep");
+            kept
+        };
+
+        let kept = remember_a().await;
+        count += 1;
+        let r = send_reachable(c.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!(
+            (r.status, r.node.as_deref(), r.body.trim()),
+            (200, Some("b"), count.to_string().as_str()),
+            "in the state: {in_state}: {}",
+            r.head
+        );
+        drop(kept);
+        let kept = remember_a().await;
+        count += 1;
+        let call = "/actor/t/y/call?to=t/x&path=%2Fdurable";
+        let r = send(c.addr, "POST", call, "").await;
+        assert_eq!(
+            (r.status, r.body.trim()),
+            (200, format!("200:{count}").as_str()),
+            "in the state: {in_state}: {}",
+            r.head
+        );
+        drop(kept);
+
+        let kept = remember_a().await;
+        let body = "POST /actor/t/x/durable HTTP/1.1\r\nHost: t\r\nContent-Length: 2\r\n\
+                    Connection: close\r\n\r\nhi";
+        let r = exchange(c.addr, body).await;
+        assert_eq!(r.status, 503, "{}", r.head);
+        assert!(r.header("x-wasmkeep-owner-seen").is_some(), "{}", r.head);
+        drop(kept);
+    }
+    let r = send_reachable(c.addr, "GET", "/actor/t/x/durable", "").await;
+    assert_eq!(
+        (r.status, r.body.trim()),
+        (200, count.to_string().as_str()),
+        "ran though refused"
+    );
+    drop(nodes);
+}
+
+/// An owner that lets go of the actor after every answer (its idle timeout is
+/// a tenth of a second; an eviction does the same) takes it back at each
+/// request sent on its name, and every answer keeps that name. It ends: ten
+/// seconds after the record was read it is read again, and the actor, which
+/// nobody holds, goes where a request for it goes, here the node asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_that_lets_go_after_every_answer_does_not_keep_the_actor_for_ever() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, dc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let wasm = test_actor_wasm();
+    let brief = Duration::from_millis(100);
+    let a = node_unplaced("a", da.path(), &store, brief, "t", wasm).await;
+    let c = node_unplaced("c", dc.path(), &store, Duration::from_secs(60), "t", wasm).await;
+    settle().await;
+    let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    let started = std::time::Instant::now();
+    let mut on_a = 0;
+    loop {
+        let r = send_runnable(c.addr, "GET", "/actor/t/x/plain", "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        if r.node.as_deref() == Some("c") {
+            break;
+        }
+        on_a += 1;
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "still on a after {on_a} answers"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    drop((a, c));
+}
+
+/// The name an owner's answers keep is not used while this node suspects that
+/// owner: the record is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_suspected_owners_answers_no_longer_route() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let seen_by_b = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    let b_store: Arc<dyn ObjectStore> = Arc::clone(&seen_by_b) as Arc<dyn ObjectStore>;
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let idle = Duration::from_secs(60);
+    let wasm = test_actor_wasm();
+    let a = node_unplaced("a", da.path(), &shared, idle, "t", wasm).await;
+    let b = node_unplaced("b", db.path(), &b_store, idle, "t", wasm).await;
+    settle().await;
+    let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    let reads = || seen_by_b.lease_gets.load(Ordering::SeqCst);
+    // One second from the record's read, a second and more from the answers'.
+    let read_then = async |suspected: bool| {
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        for _ in 0..2 {
+            let r = send_reachable(b.addr, "GET", "/actor/t/x/plain", "").await;
+            assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        let before = reads();
+        if suspected {
+            b.service.suspect_for_tests("a");
+        }
+        let r = send_reachable(b.addr, "GET", "/actor/t/x/plain", "").await;
+        assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+        reads() - before
+    };
+    assert_eq!(read_then(false).await, 0, "routed by the answers");
+    assert_eq!(read_then(true).await, 1, "the record read");
+    drop((a, b));
+}

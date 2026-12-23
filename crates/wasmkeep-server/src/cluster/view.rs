@@ -1208,6 +1208,18 @@ impl Cluster {
         self.suspect_for(peer, self.heartbeat_horizon_ms);
     }
 
+    /// Whether this node would send to `peer` now and does not suspect it.
+    pub(crate) fn trusts(&self, peer: &str) -> bool {
+        let now = now_ms();
+        let suspected = self
+            .suspects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(peer)
+            .is_some_and(|(until, _)| now < *until);
+        !suspected && self.reaches(peer)
+    }
+
     /// How long a peer that fires no alarms is left out of alarm hand-offs
     /// before it is asked again.
     const NO_ALARMS_FOR_MS: u64 = 60_000;
