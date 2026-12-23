@@ -592,6 +592,76 @@ pub fn pointer(record: &OwnerRecord) -> Option<(NodeName, RecordStore, u64)> {
         .map(|w| (w.node, w.store, record.generation))
 }
 
+/// Whether `record`, the actor's ownership record as read now, shows that
+/// no takeover will ask a store for the actor's tenure at `generation`
+/// again (ADR 0046, amendment of 2026-12-23), so that what a store still
+/// holds of it is read by nobody:
+///
+/// - the tenure ended: a later one was acquired, or the record is the
+///   tenure's own release;
+/// - and the record points at no store for it or an earlier one. A record
+///   loses such a pointer in three ways only: the backlog landed (rule 5),
+///   a takeover resolved the tail and verified its restore (rules 2 and
+///   3), or an operator accepted the loss.
+///
+/// Neither is undone: generations only rise, and a pointer is only ever
+/// copied from the record before. A tenure still held at `generation`, or
+/// one whose tail any later record still carries, is not over: its bytes
+/// may be the only copy of acknowledged writes.
+pub fn tenure_over(record: &OwnerRecord, generation: u64) -> bool {
+    let ended = record.generation > generation
+        || (record.generation == generation && record.holder.is_none());
+    ended && pointer(record).is_none_or(|(_, _, of)| of > generation)
+}
+
+/// Why nothing asks a store for a tenure any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    /// The record moved on and points at none of it ([`tenure_over`]): its
+    /// writes reached the bucket, or a loss was accepted that the record no
+    /// longer shows.
+    Record,
+    /// As [`Over::Record`], and the record still has the unknown head that
+    /// an accepted loss leaves ([`loss_accepted`]), kept until a hold's
+    /// restore is verified and released: the bucket may never have held
+    /// what the store does.
+    LossAccepted,
+    /// The actor's record was removed ([`removed_over`]).
+    Removed,
+}
+
+/// [`tenure_over`], with why.
+pub fn over(record: &OwnerRecord, generation: u64) -> Option<Over> {
+    tenure_over(record, generation).then(|| {
+        let unknown = record
+            .recorded
+            .as_ref()
+            .is_some_and(|r| r.head == crate::recorded_head::Position::Unknown);
+        if record.generation > generation && unknown {
+            Over::LossAccepted
+        } else {
+            Over::Record
+        }
+    })
+}
+
+/// Whether the tenure at `generation` of an actor that has no ownership
+/// record, though it had one at `generation`, is over (ADR 0046, amendment
+/// of 2026-12-23): the app's generation floor, read too, is `floor`, at or
+/// above it.
+///
+/// A record that is gone once is gone for good with its pointer: the next
+/// one is written over nothing, and carries no tail. Only a removal (ADR
+/// 0054, which takes a record with no pointer), a whole-app restore or a
+/// delete of the app takes one away. The floor is a second witness of that:
+/// a removal raises it to the record's generation before it writes its
+/// mark, and a floor that is not there says that the state was not removed
+/// by one, or not read where it is. An unreadable record is not an absent
+/// one, and neither is a mark.
+pub fn removed_over(floor: u64, generation: u64) -> bool {
+    floor >= generation
+}
+
 /// What the ownership records of an app say of one node as a witness
 /// ([`records_naming`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

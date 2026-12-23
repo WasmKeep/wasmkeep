@@ -274,11 +274,11 @@ pub struct ClusterConfig {
     /// the command line; tests shorten it.
     pub ended_record_age: Duration,
     /// How long no owner may have called about a tenure held on this
-    /// node's witness store before its sweep asks the bucket whether it
-    /// holds the tenure's last segment (ADR 0046, amendment of
-    /// 2026-12-12): a day. No flag sets it; tests shorten it. The sweep's
-    /// safety does not rest on it (it drops only what the bucket returned):
-    /// it keeps a live owner's bytes off the bucket's path.
+    /// node's witness store before its sweep asks the bucket about it (ADR
+    /// 0046, amendments of 2026-12-12 and 2026-12-23): an hour. No flag
+    /// sets it; tests shorten it. The sweep's safety does not rest on it
+    /// (it drops only what the ownership record or the bucket shows): it
+    /// keeps a live owner's bytes off the bucket's path.
     pub witness_sweep_age: Duration,
     /// Whether the collecting node runs the removal pass over the ended
     /// index (ADR 0054, section 5): always, but in tests of idle expiry's

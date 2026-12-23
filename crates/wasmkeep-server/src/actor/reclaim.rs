@@ -254,7 +254,19 @@ impl Marker {
 /// written again (another root, none, unreadable, or a floor gone down),
 /// so nothing written before is reclaimed. `Err`: the marker could not be
 /// written.
-pub(crate) fn marker_since(dir: &Path, root: &str, floor: u64) -> std::io::Result<Option<u64>> {
+///
+/// `held`: the app's folder in this node's witness store, whose tenures the
+/// marker binds to the root as it does the copies ([`removed_ground`]): a
+/// new time is after them too.
+pub(crate) fn marker_since(
+    dir: &Path,
+    held: Option<&Path>,
+    root: &str,
+    floor: u64,
+) -> std::io::Result<Option<u64>> {
+    // The reclaim's pass and the witness store's sweep both keep it.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|p| p.into_inner());
     let path = dir.join(MARKER);
     let found = std::fs::read_to_string(&path)
         .ok()
@@ -286,7 +298,8 @@ pub(crate) fn marker_since(dir: &Path, root: &str, floor: u64) -> std::io::Resul
             }
             // After every file there now, whatever the clock did: a step
             // back would date a file written before as after.
-            let since_ms = now_ms().max(newest_ms(dir).unwrap_or(0)) + 1;
+            let newest = newest_ms(dir).max(held.and_then(newest_ms));
+            let since_ms = now_ms().max(newest.unwrap_or(0)) + 1;
             write(&Marker {
                 since_ms,
                 max_floor: floor,
@@ -415,6 +428,14 @@ pub(super) async fn reclaim_loop(
     let epoch: Arc<str> = Arc::from(epoch);
     let mut sweep = Sweep::default();
     let dir = storage.config().data_dir.join(&storage.state().dir);
+    let held = crate::cluster::witness::folder_of(
+        &storage.config().data_dir,
+        &format!(
+            "{}/{}",
+            cluster.state_root().tenant(),
+            cluster.state_root().app()
+        ),
+    );
     // The root, read once (the process serves one); the first pass at
     // once, so the marker is written (or kept) before this node writes any
     // sidecar under this root, once the app is at the upgrade floor of
@@ -473,8 +494,8 @@ pub(super) async fn reclaim_loop(
             },
         };
         let since = {
-            let dir = dir.clone();
-            tokio::task::spawn_blocking(move || marker_since(&dir, &root, floor)).await
+            let (dir, held) = (dir.clone(), held.clone());
+            tokio::task::spawn_blocking(move || marker_since(&dir, Some(&held), &root, floor)).await
         };
         let since_ms = match since {
             Ok(Ok(Some(since))) => since,
@@ -491,6 +512,48 @@ pub(super) async fn reclaim_loop(
         let bounds = Bounds { floor, since_ms };
         reclaim_pass(&inner, &cluster, dir.clone(), bounds, &epoch, &mut sweep).await;
     }
+}
+
+/// What an absent ownership record must rest on for the witness store's
+/// sweep to take its actor for removed (ADR 0046, amendment of 2026-12-23):
+/// the reclaim's own guard, since a store on this node's disk outlives its
+/// bucket as local copies do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ground {
+    /// The app's generation floor, read now.
+    pub(crate) floor: u64,
+    /// The marker's time: only what this node wrote after it is of this
+    /// bucket root.
+    pub(crate) since_ms: u64,
+}
+
+/// That guard, for the app of `cluster`, the marker in `dir` and the app's
+/// tenures in `held`: this node's lease is valid, the app is neither
+/// deleted nor restoring nor of another epoch, removals may have run in it,
+/// and the root is the one the marker names, its generation floor never
+/// gone down. `None`: one of these does not hold, or the marker was just
+/// written, so nothing here is known to be of this root. `Err`: no answer.
+pub(crate) async fn removed_ground(
+    cluster: &Cluster,
+    dir: &Path,
+    held: &Path,
+) -> Result<Option<Ground>, String> {
+    let refused = || cluster.app_refusal().is_some() || !cluster.node_lease_valid();
+    if refused() || cluster.removal_app_epoch_ok().await.is_err() {
+        return Ok(None);
+    }
+    let Some((removals, floor)) = cluster.reclaim_floor().await? else {
+        return Ok(None);
+    };
+    let root = root_name(cluster).await?;
+    let (dir, held) = (dir.to_owned(), held.to_owned());
+    let since = tokio::task::spawn_blocking(move || marker_since(&dir, Some(&held), &root, floor))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("the marker of the bucket root: {e}"))?;
+    Ok(since
+        .filter(|_| removals && !refused())
+        .map(|since_ms| Ground { floor, since_ms }))
 }
 
 /// The object naming the bucket root, under the app's folder of control
@@ -952,8 +1015,8 @@ mod tests {
             .unwrap()
             .set_modified(ahead)
             .unwrap();
-        assert_eq!(marker_since(d, "s p/a id1", 4).unwrap(), None);
-        let since = marker_since(d, "s p/a id1", 4).unwrap().unwrap();
+        assert_eq!(marker_since(d, None, "s p/a id1", 4).unwrap(), None);
+        let since = marker_since(d, None, "s p/a id1", 4).unwrap().unwrap();
         let ahead_ms = u64::try_from(
             ahead
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -967,7 +1030,7 @@ mod tests {
         assert!(d.join(MARKER).exists());
         assert!(forget_marker(d, Some("s q/a")).unwrap());
         assert!(!d.join(MARKER).exists());
-        assert_eq!(marker_since(d, "s p/a id1", 4).unwrap(), None);
+        assert_eq!(marker_since(d, None, "s p/a id1", 4).unwrap(), None);
         assert!(forget_marker(d, None).unwrap());
         assert!(!forget_marker(d, None).unwrap());
     }
@@ -977,19 +1040,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         // None at first: written now, nothing older reclaimed.
-        assert_eq!(marker_since(d, "s p/a", 4).unwrap(), None);
-        let since = marker_since(d, "s p/a", 4).unwrap().unwrap();
+        assert_eq!(marker_since(d, None, "s p/a", 4).unwrap(), None);
+        let since = marker_since(d, None, "s p/a", 4).unwrap().unwrap();
         // The floor rises: the same time.
-        assert_eq!(marker_since(d, "s p/a", 9).unwrap(), Some(since));
+        assert_eq!(marker_since(d, None, "s p/a", 9).unwrap(), Some(since));
         // Another root: written again.
         std::thread::sleep(Duration::from_millis(5));
-        assert_eq!(marker_since(d, "s q/a", 9).unwrap(), None);
-        let other = marker_since(d, "s q/a", 9).unwrap().unwrap();
+        assert_eq!(marker_since(d, None, "s q/a", 9).unwrap(), None);
+        let other = marker_since(d, None, "s q/a", 9).unwrap().unwrap();
         assert!(other > since);
         // Its floor goes down (a bucket rolled back): written again.
         std::thread::sleep(Duration::from_millis(5));
-        assert_eq!(marker_since(d, "s q/a", 3).unwrap(), None);
-        assert!(marker_since(d, "s q/a", 3).unwrap().unwrap() > other);
+        assert_eq!(marker_since(d, None, "s q/a", 3).unwrap(), None);
+        assert!(marker_since(d, None, "s q/a", 3).unwrap().unwrap() > other);
     }
 
     /// ADR 0043, section 2: a marker this node cannot read (a later form,
@@ -1000,10 +1063,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         std::fs::write(d.join(MARKER), "wasmkeep-reclaim 2\n1\n4\ns p/a\n").unwrap();
-        assert_eq!(marker_since(d, "s p/a", 4).unwrap(), None);
+        assert_eq!(marker_since(d, None, "s p/a", 4).unwrap(), None);
         let text = std::fs::read_to_string(d.join(MARKER)).unwrap();
         assert!(text.starts_with("wasmkeep-reclaim 1\n"), "{text}");
-        assert!(marker_since(d, "s p/a", 4).unwrap().unwrap() > 1);
+        assert!(marker_since(d, None, "s p/a", 4).unwrap().unwrap() > 1);
     }
 
     /// ADR 0043, section 2: a root id of any other form, a later one

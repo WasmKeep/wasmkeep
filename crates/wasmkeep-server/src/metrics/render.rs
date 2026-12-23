@@ -185,8 +185,14 @@ pub(super) fn render_page(
     counter(
         &mut out,
         "wasmkeep_witness_swept_bytes_total",
-        "Bytes the witness store's sweep dropped, once the bucket returned what they ended with.",
+        "Bytes the witness store's sweep dropped.",
         m.witness_swept_bytes.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "wasmkeep_witness_name_list_pages_total",
+        "List requests (1,000 keys each) of ownership records by the witness store's sweep, for the actors it holds by a digest of their name.",
+        m.witness_name_pages.load(Ordering::Relaxed),
     );
     counter(
         &mut out,

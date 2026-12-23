@@ -505,6 +505,9 @@ impl ActorService {
                 if let Err(e) = reclaim::forget_marker(&dir, Some(&place)) {
                     tracing::warn!(error = %e, "reclaim: the marker of the bucket root could not be checked");
                 }
+                if let Some(witness) = &service.inner.witness {
+                    witness.set_marker_dir(dir);
+                }
             }
             tokio::spawn(reclaim::reclaim_loop(
                 Arc::downgrade(&service.inner),

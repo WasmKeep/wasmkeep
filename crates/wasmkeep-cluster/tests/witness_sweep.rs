@@ -73,7 +73,15 @@ fn in_order(generation: u64, upto: u64) -> BTreeSet<String> {
 /// listing every segment up to it, in one call.
 fn sweep(s: &mut Store<MemoryDisk>, judged: &Held, last: Option<&[u8]>) -> Result<Swept, Error> {
     let keys = in_order(judged.generation, judged.segment.txid);
-    s.sweep(judged, Shown { last, keys: &keys }, usize::MAX)
+    s.sweep(
+        judged,
+        Shown {
+            last,
+            keys: &keys,
+            over: false,
+        },
+        usize::MAX,
+    )
 }
 
 /// #620: a sweep allowed `most` segments a call drops that many, with a
@@ -96,6 +104,7 @@ fn a_sweep_drops_in_bounded_steps_each_a_landing() {
     let shown = Shown {
         last: Some(&last),
         keys: &keys,
+        over: false,
     };
     assert_eq!(s.sweep(&judged, shown, 2), Ok(Swept::More(16)));
     assert_eq!(s.bytes(), 24);
@@ -123,6 +132,7 @@ fn a_sweep_drops_in_bounded_steps_each_a_landing() {
     let shown = Shown {
         last: Some(&last),
         keys: &keys,
+        over: false,
     };
     assert_eq!(s.sweep(&judged, shown, 2), Ok(Swept::Dropped(8)));
     assert_eq!(s.bytes(), 0);
@@ -146,6 +156,7 @@ fn a_step_after_the_tenure_changed_drops_nothing_more() {
     let shown = Shown {
         last: Some(&last),
         keys: &keys,
+        over: false,
     };
     assert_eq!(s.sweep(&judged, shown, 1), Ok(Swept::More(8)));
     while s.forget("tenant/").unwrap().is_some() {}
@@ -179,6 +190,7 @@ fn a_step_that_does_not_judge_again_drops_another_tenures_bytes() {
     let shown = Shown {
         last: Some(&last),
         keys: &keys,
+        over: false,
     };
     assert_eq!(s.sweep(&judged, shown, 1), Ok(Swept::More(8)));
     while s.forget("tenant/").unwrap().is_some() {}
@@ -208,6 +220,7 @@ fn a_tenure_whose_earlier_segment_the_bucket_does_not_list_is_kept() {
     let shown = Shown {
         last: Some(&last),
         keys: &keys,
+        over: false,
     };
     assert_eq!(s.sweep(&judged, shown, usize::MAX), Ok(Swept::NotCovered));
     assert_eq!(s.sweep(&judged, shown, 1), Ok(Swept::NotCovered));
@@ -256,7 +269,11 @@ fn a_snapshot_above_missing_segments_shows_nothing() {
         (Some(b"other"), in_order(1, 5)),
     ];
     for (last, keys) in &cases {
-        let shown = Shown { last: *last, keys };
+        let shown = Shown {
+            last: *last,
+            keys,
+            over: false,
+        };
         assert_eq!(s.sweep(&judged, shown, usize::MAX), Ok(Swept::NotCovered));
         assert_eq!(s.sweep(&judged, shown, 1), Ok(Swept::NotCovered));
     }
@@ -487,6 +504,7 @@ fn a_sweep_in_steps_cut_short_at_any_step_leaves_one_chain() {
             let shown = Shown {
                 last: Some(&last),
                 keys: &keys,
+                over: false,
             };
             disk.fail(call, after);
             let failed = loop {
@@ -520,6 +538,79 @@ fn a_sweep_in_steps_cut_short_at_any_step_leaves_one_chain() {
                 assert_eq!(s.sweep(&judged, shown, 1), Ok(expected));
             }
             assert_eq!(s.append(ID, segment(1, 3, 1)), Ok(Answer::Held));
+        }
+    }
+}
+
+/// #622: the actor's record shows the tenure over, and a later
+/// generation's compaction left nothing of it in the bucket: everything
+/// held up to the segment judged goes, in steps, and nothing above it. The
+/// step judges the tenure again like any other.
+#[test]
+fn a_tenure_its_record_shows_over_is_emptied_whatever_the_bucket_lists() {
+    let disk = MemoryDisk::default();
+    let mut s = open(&disk);
+    for txid in 1..=3 {
+        s.append(ID, segment(1, txid, 1)).unwrap();
+    }
+    let judged = held(&s, 1);
+    let collected: BTreeSet<String> = [snapshot(2, 9)].into();
+    let mut shown = Shown {
+        last: None,
+        keys: &collected,
+        over: false,
+    };
+    assert_eq!(s.sweep(&judged, shown, 2), Ok(Swept::NotCovered));
+    shown.over = true;
+    s.append(ID, segment(1, 4, 1)).unwrap();
+    assert_eq!(s.sweep(&judged, shown, 2), Ok(Swept::More(16)));
+    assert_eq!(s.sweep(&judged, shown, 2), Ok(Swept::Dropped(8)));
+    assert_eq!(held(&s, 1).segment, at(1, 4), "above the judgment: kept");
+    // Known again since under the same name (an app created again): the
+    // old judgment drops nothing of it.
+    let judged = held(&s, 1);
+    while s.forget("tenant/app/").unwrap().is_some() {}
+    for txid in 1..=4 {
+        s.append(ID, segment(1, txid, 1)).unwrap();
+    }
+    assert_eq!(s.sweep(&judged, shown, 2), Ok(Swept::Gone));
+    assert_eq!(s.bytes(), 32);
+}
+
+/// The same sweep cut at each disk step: the store opens holding a suffix
+/// of the tenure on one chain, and the next sweep finishes it.
+#[test]
+fn a_sweep_of_a_tenure_that_is_over_cut_at_any_step_leaves_one_chain() {
+    for call in 1..=10 {
+        for after in [false, true] {
+            let disk = MemoryDisk::default();
+            let mut s = open(&disk);
+            s.append(ID, segment(1, 1, 1)).unwrap();
+            s.append(ID, segment(1, 2, 1)).unwrap();
+            let judged = held(&s, 1);
+            let shown = Shown {
+                last: None,
+                keys: &BTreeSet::new(),
+                over: true,
+            };
+            disk.fail(call, after);
+            while let Ok(swept) = s.sweep(&judged, shown, 1) {
+                assert_eq!(swept, Swept::More(8), "call {call} after {after}");
+            }
+            drop(s);
+            disk.crash();
+            let mut s = open(&disk);
+            let left = s.bytes();
+            assert!([0, 8, 16].contains(&left), "call {call} after {after}");
+            if left > 0 {
+                let judged = held(&s, 1);
+                assert_eq!(judged.segment, at(1, 2));
+                assert_eq!(
+                    s.sweep(&judged, shown, usize::MAX),
+                    Ok(Swept::Dropped(left))
+                );
+            }
+            assert_eq!(s.bytes(), 0);
         }
     }
 }
