@@ -192,9 +192,9 @@ WebSocket open, message or close, an alarm, or a call from another actor.
 - SQL has its own CPU budget: **2 s per event** for all of the event's
   statements together (`--sql-cpu-budget-ms`). Past it, the running
   statement stops with `quota-exceeded` and later ones are refused until
-  the event ends. The computation of a single row is not interrupted,
-  however long it takes, nor is a sort, which can take tens of seconds on a
-  large table ([security](security.md)).
+  the event ends. A statement is stopped wherever it is, in a sort or
+  in the computation of one row too, but for a step on very large values,
+  which ends first ([security](security.md)).
 - An event that traps or is stopped **fails**: a request gets a `500`, a
   transaction it left open is rolled back, and the actor's instance is
   discarded (the next event gets a fresh one, with the same database).

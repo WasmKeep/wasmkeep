@@ -1,0 +1,115 @@
+# SQLite, as WasmKeep builds it
+
+This is [`libsqlite3-sys`](https://crates.io/crates/libsqlite3-sys), the crate
+that builds SQLite for `rusqlite`, with a few changes to SQLite: it looks in more
+places whether to stop the running statement, so that an actor's time and CPU
+limits hold for every statement. The workspace's `Cargo.toml` puts it in place of
+the published crate (`[patch.crates-io]`).
+
+| File | What it is |
+| --- | --- |
+| `sqlite3/`, `src/`, `Cargo.toml`, `LICENSE`, `wrapper*.h` | upstream's, byte for byte; `UPSTREAM.sha256` has their digests |
+| `stops.rs` | our changes to `sqlite3.c`: each is a text found exactly once and what takes its place, with the reason above it |
+| `build.rs` | upstream's, with two places marked `WasmKeep:` that apply `stops.rs` |
+| `../upstream/` | the published crate's name and version, for the security advisories only |
+
+Left out of upstream's crate: SQLCipher, the WebAssembly VFS, the bindings of
+older versions and its documents.
+
+**Never edit `sqlite3.c`.** A change goes in `stops.rs`. To build without any of
+them: `WASMKEEP_UPSTREAM_SQLITE=1 cargo build`. Actors then work the same, and a
+few kinds of statement run long past their limits.
+
+## Why each kind of change is there
+
+SQLite asks its progress handler whether to go on where a loop of its bytecode
+turns, and where a row is returned. Everything between two of those runs to its
+end. The changes add a look:
+
+- before an opcode, once every so many of them, whichever they are. A step on a
+  large value counts for more, by its bytes. This also replaces the look at the
+  end of a statement, which could answer "interrupted" for one that had committed;
+- in a sort in memory, and for each page of a `count(*)`;
+- in the calls whose time grows with the square of their input: `json_patch`,
+  fts5's `highlight` and `snippet`;
+- in those that read a large value once for each argument: `max`, `min`,
+  `json_extract`, `json_set` and its like, `json_remove`;
+- while a query is prepared, where views are copied into it.
+
+## Update SQLite
+
+A new SQLite comes with a new `rusqlite`. If there is a security fix and no time
+for the rest, see [In a hurry](#in-a-hurry).
+
+1. **Take the new files.** Set `rusqlite` in the workspace's `Cargo.toml`. Get the
+   `.crate` file of the `libsqlite3-sys` it needs, and replace the files of the
+   table's first row with the ones in it. Take the new `build.rs` too, and put the
+   two marked places back: `git diff` shows them.
+2. **Name the version once more.** Set it in `../upstream/Cargo.toml`, then:
+
+   ```sh
+   cargo update --manifest-path vendor/upstream/Cargo.toml
+   scripts/vendored.py record
+   scripts/vendored.py compare path/to/libsqlite3-sys-X.Y.Z.crate
+   ```
+
+   `compare` checks the file against the digest that crates.io gave to that
+   `Cargo.lock`, then each vendored file against it. Do not skip it: `record` alone
+   would record whatever is there.
+3. **Build.** It fails, on purpose, with the version of SQLite that `stops.rs` was
+   read against. Do not change `SOURCE_ID` yet.
+4. **Read each change again.** For each entry of `stops.rs`, open its place in the
+   old and the new `sqlite3.c`, and read the function around it. An entry whose text
+   is still there can be wrong all the same: ask the questions below.
+5. **Set `SOURCE_ID`** to the new one. The build now fails at the first entry whose
+   text is no longer found once; correct them one by one.
+6. **Run the tests** in the next section, then `scripts/check.sh`.
+
+### Is a stop still right?
+
+At each place, the new look must be one where SQLite can already fail:
+
+- **An error can leave from here.** The code after it frees what the function
+  holds, and closes its cursors. Look at how an out-of-memory error leaves the same
+  place: the stop takes the same way.
+- **The error is `SQLITE_INTERRUPT`,** and reaches the statement's result. A write
+  that ends with it has its transaction rolled back by SQLite; a caller that turns
+  it into another error, or drops it, breaks that.
+- **Nothing is committed yet.** No look comes after the commit in `OP_Halt`.
+- **What the caller reads is set.** An output parameter has a value, even on a stop.
+- **It is not looked at too often.** A look calls the host, which reads a clock.
+
+And for SQLite as a whole: is there a new loop, over input that an actor chooses,
+with no look in it? The release notes name new functions; start there.
+
+### What tells
+
+| Command | What it shows |
+| --- | --- |
+| `cargo nextest run -p wasmkeep-storage --test sqlite_stops` | each place still looks (`each_place_looks`: one line for each, which fails without its change), and some 40 statements stopped at many looks leave what an interrupt leaves |
+| the same with `WASMKEEP_EVERY_STOP=1` | the same, stopped at every look: about 90,000 stops, two minutes |
+| the same with `WASMKEEP_UPSTREAM_SQLITE=1` | the build without the changes: `each_place_looks` then checks that the looks are not there |
+| `cargo nextest run -p wasmkeep-storage` | the limits hold for the statements that needed the changes |
+| SQLite's own tests, with `SQLITE_DEBUG`, on the changed source | that nothing else changed. They are not in this crate: they need SQLite's source tree, of the same version. `target/*/build/libsqlite3-sys-*/out/sqlite3.c` is the changed source |
+
+A new place needs a line in `each_place_looks`, a statement in `STATEMENTS`, and
+its reason in `stops.rs`. Take the change out once and see its line fail.
+
+### In a hurry
+
+Steps 1 and 2, then build with `WASMKEEP_UPSTREAM_SQLITE=1`. That is the new
+SQLite as published. Say in the release's notes that statements can run past their
+limits again, and do the rest after.
+
+## What CI checks
+
+- `scripts/vendored.py check`: the digests, and that the build, the advisories and
+  `stops.rs` are all about one version.
+- `cargo deny` on `../upstream/`: the security advisories. A crate at a path is
+  skipped by `cargo deny`, so the build's own lockfile would show none. An advisory
+  is known there once it is filed for `libsqlite3-sys`, which can be some days after
+  SQLite's own announcement.
+- The storage tests, with the changes and without them.
+
+In the SBOM, the crate has the address of the published release, which is what a
+scanner looks up, and a pedigree that names `stops.rs` as a patch on it.

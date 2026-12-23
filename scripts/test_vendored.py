@@ -1,0 +1,132 @@
+"""Tests for scripts/vendored.py: the vendored libsqlite3-sys as it is, and
+each way in which it can stop being what it says."""
+import importlib.util
+import io
+import json
+import pathlib
+import shutil
+import tarfile
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location('vendored', HERE / 'vendored.py')
+vendored = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(vendored)
+NAME = vendored.NAME
+
+
+class Vendored(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
+        shutil.copytree(vendored.ROOT / 'vendor', self.root / 'vendor')
+        shutil.copy(vendored.ROOT / 'Cargo.lock', self.root)
+        self.crate = self.root / 'vendor' / NAME
+        self.version = vendored.check(self.root)
+
+    def change(self, path, old, new):
+        file = self.root / path
+        text = file.read_text()
+        self.assertIn(old, text)
+        file.write_text(text.replace(old, new))
+
+    def refused(self, why):
+        with self.assertRaises(vendored.Wrong) as caught:
+            vendored.check(self.root)
+        self.assertIn(why, str(caught.exception))
+
+    def test_an_edit_of_sqlite_is_refused(self):
+        with open(self.crate / 'sqlite3/sqlite3.c', 'a') as file:
+            file.write('\n')
+        self.refused("sqlite3.c: not upstream's")
+
+    def test_an_edit_of_its_header_is_refused(self):
+        with open(self.crate / 'sqlite3/sqlite3.h', 'a') as file:
+            file.write('\n')
+        self.refused("sqlite3.h: not upstream's")
+
+    def test_a_file_more_or_less_is_refused(self):
+        (self.crate / 'src/more.rs').touch()
+        self.refused('more.rs: not a file of upstream')
+        (self.crate / 'src/more.rs').unlink()
+        (self.crate / 'LICENSE').unlink()
+        self.refused('LICENSE: in UPSTREAM.sha256, and missing')
+
+    def test_advisories_read_for_another_version_are_refused(self):
+        self.change('vendor/upstream/Cargo.lock', f'"{self.version}"', '"0.24.2"')
+        self.refused('the advisories are read for 0.24.2')
+
+    def test_advisories_read_for_the_copy_itself_are_refused(self):
+        self.change('vendor/upstream/Cargo.lock', f'"{self.version}"\nsource = "{vendored.REGISTRY}"',
+                    f'"{self.version}"')
+        self.refused('not one libsqlite3-sys of crates.io')
+
+    def test_a_build_with_the_published_crate_is_refused(self):
+        self.change('Cargo.lock', f'name = "{NAME}"\nversion = "{self.version}"',
+                    f'name = "{NAME}"\nversion = "{self.version}"\nsource = "{vendored.REGISTRY}"')
+        self.refused('does not use the vendored')
+
+    def test_changes_read_against_another_sqlite_are_refused(self):
+        self.change(f'vendor/{NAME}/stops.rs', 'const SOURCE_ID: &str =\n    "20',
+                    'const SOURCE_ID: &str =\n    "19')
+        self.refused('was read against another SQLite')
+
+    def published(self, change=None):
+        """A .crate file of the vendored files, whose digest the lock has."""
+        path = self.root / f'{NAME}-{self.version}.crate'
+        with tarfile.open(path, 'w:gz') as tar:
+            for name, file in vendored.upstream_files(self.crate).items():
+                data = file.read_bytes() + (b'\n' if name == change else b'')
+                info = tarfile.TarInfo(f'{NAME}-{self.version}/{name}')
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        _, checksum = vendored.upstream_release(self.root)
+        self.change('vendor/upstream/Cargo.lock', checksum, vendored.digest(path.read_bytes()))
+        return path
+
+    def test_compare_reads_the_published_file(self):
+        self.assertEqual(vendored.compare(self.root, self.published()), self.version)
+        with self.assertRaises(vendored.Wrong) as caught:
+            vendored.compare(self.root, self.published(change='sqlite3/sqlite3.c'))
+        self.assertIn('sqlite3.c: differs', str(caught.exception))
+
+    def test_compare_refuses_another_file(self):
+        path = self.published()
+        path.write_bytes(path.read_bytes() + b'\n')
+        with self.assertRaises(vendored.Wrong) as caught:
+            vendored.compare(self.root, path)
+        self.assertIn('not libsqlite3-sys', str(caught.exception))
+
+    def test_the_sbom_names_the_release_and_the_patch(self):
+        ref, user = f'path+file:///somewhere/vendor/{NAME}#{self.version}', 'registry#rusqlite'
+        component = {'type': 'library', 'bom-ref': ref, 'name': NAME, 'version': self.version,
+                     'purl': f'pkg:cargo/{NAME}@{self.version}?download_url=file://../../vendor'}
+        path = self.root / 'sbom.json'
+        path.write_text(json.dumps({
+            'components': [component, {'name': 'rusqlite', 'version': '1', 'bom-ref': user}],
+            'dependencies': [{'ref': user, 'dependsOn': ['other', ref]}, {'ref': ref}]}))
+        vendored.sbom(self.root, path)
+        written = path.read_text()
+        self.assertNotIn('file://', written)
+        document = json.loads(written)
+        ours, other = document['components']
+        self.assertEqual(ours['purl'], f'pkg:cargo/{NAME}@{self.version}')
+        self.assertEqual(ours['pedigree']['patches'][0]['type'], 'unofficial')
+        self.assertIn('stops.rs', ours['pedigree']['patches'][0]['diff']['url'])
+        self.assertEqual(ours['pedigree']['ancestors'][0]['purl'], ours['purl'])
+        self.assertEqual(document['dependencies'],
+                         [{'ref': user, 'dependsOn': ['other', ours['bom-ref']]},
+                          {'ref': ours['bom-ref']}])
+        self.assertNotIn('pedigree', other)
+
+    def test_an_sbom_without_the_crate_is_refused(self):
+        path = self.root / 'sbom.json'
+        path.write_text(json.dumps({'components': [], 'dependencies': []}))
+        with self.assertRaises(vendored.Wrong):
+            vendored.sbom(self.root, path)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -2485,7 +2485,11 @@ fn a_virtual_table_cannot_put_its_tables_under_the_reserved_prefix() {
 #[test]
 fn guest_connections_have_sqlite_limits() {
     let dir = tempfile::tempdir().unwrap();
-    let mut db = storage(&dir).open("c", "a").unwrap();
+    // Compiling the largest statement below stops at the event's SQL CPU too,
+    // and can take 2 s of it on a slow machine without optimisations.
+    let mut config = StorageConfig::new(dir.path());
+    config.max_sql_cpu_per_event = std::time::Duration::from_secs(60);
+    let mut db = rooted(config).open("c", "a").unwrap();
     let columns = |n: usize| (0..n).map(|i| format!("{i}")).collect::<Vec<_>>().join(",");
     db.query(&format!("SELECT {}", columns(2000)), &[]).unwrap();
     db.query(&format!("SELECT {}", columns(2001)), &[])
@@ -2791,6 +2795,96 @@ fn a_statement_of_few_slow_steps_stops_at_the_sql_cpu_budget() {
         "stopped after {:?}",
         started.elapsed()
     );
+}
+
+/// What SQLite as published does not interrupt: a row of many expressions,
+/// a sort, and three calls whose time grows with the square of their input.
+/// Each takes from several seconds to minutes there. Fails if the changes
+/// of `vendor/libsqlite3-sys/stops.rs` are not in the build.
+#[test]
+fn a_row_a_sort_and_a_slow_call_stop_at_the_sql_cpu_budget() {
+    if option_env!("WASMKEEP_UPSTREAM_SQLITE") == Some("1") {
+        return; // built without the changes, on purpose
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let open = |cpu| {
+        rooted(StorageConfig {
+            max_sql_cpu_per_event: cpu,
+            ..StorageConfig::new(dir.path())
+        })
+        .open("c", "a")
+        .unwrap()
+    };
+    // What the statements work on takes a slow machine longer than they may.
+    let mut db = open(std::time::Duration::from_secs(60));
+    let object = |key: &str| {
+        let pairs = (0..60_000).map(|i| format!("\"{key}{i}\":1"));
+        V::Text(format!("{{{}}}", pairs.collect::<Vec<_>>().join(",")))
+    };
+    for (sql, params) in [
+        ("CREATE TABLE big (v)", vec![]),
+        (
+            "INSERT INTO big VALUES (printf('%.*c', 16000000, 'a'))",
+            vec![],
+        ),
+        ("CREATE TABLE long (v)", vec![]),
+        (
+            "INSERT INTO long WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 \
+             FROM c WHERE x < 40000) SELECT printf('%.*c', 10000, 'a') || x FROM c",
+            vec![],
+        ),
+        ("CREATE VIRTUAL TABLE f USING fts5(a)", vec![]),
+        (
+            "INSERT INTO f VALUES (?1)",
+            vec![V::Text("a b ".repeat(250_000))],
+        ),
+        ("CREATE TABLE j (a, b)", vec![]),
+        (
+            "INSERT INTO j VALUES (?1, ?2)",
+            vec![object("k"), object("m")],
+        ),
+    ] {
+        db.exec(sql, &params).unwrap();
+        db.end_event().unwrap();
+    }
+    // Fifteen views, each the one below twice: long to prepare.
+    db.exec("CREATE VIEW v0 AS SELECT a FROM j", &[]).unwrap();
+    for i in 1..=15 {
+        let below = i - 1;
+        let view = format!("CREATE VIEW v{i} AS SELECT x.a FROM v{below} x, v{below} y");
+        db.exec(&view, &[]).unwrap();
+        db.end_event().unwrap();
+    }
+    drop(db);
+    let mut db = open(std::time::Duration::from_millis(500));
+    let arguments = format!(
+        "SELECT length(max(v COLLATE NOCASE, {})) FROM big",
+        vec!["v"; 998].join(", ")
+    );
+    let row = format!(
+        "SELECT {} FROM big",
+        vec!["length(lower(upper(v)))"; 2000].join(", ")
+    );
+    for sql in [
+        row.as_str(),
+        "SELECT count(*) FROM (SELECT row_number() OVER (ORDER BY v COLLATE NOCASE) FROM long)",
+        "SELECT length(highlight(f, 0, '<', '>')) FROM f('a')",
+        "SELECT length(snippet(f, 0, '<', '>', '', 60)) FROM f('a b')",
+        "SELECT length(json_patch(a, b)) FROM j",
+        arguments.as_str(),
+        "SELECT * FROM v15",
+    ] {
+        let started = std::time::Instant::now();
+        let err = db.query(sql, &[]).unwrap_err();
+        let took = started.elapsed();
+        // The sort takes about 3 s by itself, the others more.
+        let limit = std::time::Duration::from_secs(if sql.contains("OVER") { 2 } else { 5 });
+        let sql = &sql[..sql.len().min(80)];
+        assert_eq!(err.kind, SqlErrorKind::QuotaExceeded, "{sql}: {err:?}");
+        assert!(err.message.contains("CPU"), "{sql}: {err:?}");
+        assert!(took < limit, "{sql}: stopped after {took:?}");
+        db.end_event().unwrap();
+    }
 }
 
 /// A guest does not read the virtual tables that describe the database
