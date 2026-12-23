@@ -19,7 +19,9 @@
 //! (#633, #634), in key order, at most
 //! [`MAX_PER_PASS`](wasmkeep_cluster::expiry::MAX_PER_PASS) per pass,
 //! [`PARALLEL`](wasmkeep_cluster::expiry::PARALLEL) at a time, and starts
-//! none once the pass period has passed. A pass cut short lists again,
+//! none once the pass period has passed, except a first round if it has
+//! visited nobody yet: a pass whose listings alone outlast the period
+//! still gets on. A pass cut short lists again,
 //! next time, from just after the last candidate it visited
 //! ([`next_cursor`](wasmkeep_cluster::expiry::next_cursor)); the classes
 //! take turns being first.
@@ -487,6 +489,13 @@ pub(super) async fn expiry_loop(service: std::sync::Weak<ServiceInner>, cluster:
 /// records from that class's cursor (`cursors`, kept between passes), the
 /// classes taken in turn from the `turn`th, so a class listed first does
 /// not spend the budget of the others pass after pass.
+///
+/// Past its period a pass lists no other class and starts no other round,
+/// but it lists one class and visits one round of what it found due
+/// first: stopping before that, a pass whose listings outlast the period
+/// would leave its cursor in place, and every later one would do the same.
+/// Passes never overlap: the loop waits a period after each one ends. One
+/// that outlasted its period is logged.
 async fn pass(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
@@ -520,14 +529,17 @@ async fn pass(
     // class not reached (the budget spent first) is not listed, so not
     // counted.
     let mut due_seen = 0_u64;
+    // Whether this pass listed a class, and whether it visited anyone.
+    let (mut listed_one, mut visited_one) = (false, false);
     let first = turn % limits.len().max(1);
     for (class, idle) in limits[first..].iter().chain(&limits[..first]) {
-        if budget.round() == 0 || started.elapsed() >= cluster.expiry_every {
+        if budget.round() == 0 || (listed_one && started.elapsed() >= cluster.expiry_every) {
             break;
         }
         if !read(&inner.classes).contains_key(class) {
             continue;
         }
+        listed_one = true;
         // A class this collector has not listed yet starts at a point
         // drawn among its records, not at its first (#599): restarts and
         // changes of collector spread over the class. A walk that failed
@@ -617,7 +629,7 @@ async fn pass(
         let mut due = due.into_iter().peekable();
         let mut visited: Option<String> = None;
         loop {
-            if started.elapsed() >= cluster.expiry_every {
+            if visited_one && started.elapsed() >= cluster.expiry_every {
                 break;
             }
             let take = budget.round().min(VISITS_PER_ROUND);
@@ -626,6 +638,7 @@ async fn pass(
                 break;
             };
             visited = Some(last.name.clone());
+            visited_one = true;
             crate::metrics::METRICS
                 .expiry_candidates
                 .fetch_add(chosen.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -645,6 +658,15 @@ async fn pass(
     crate::metrics::METRICS
         .expiry_due
         .store(due_seen, std::sync::atomic::Ordering::Relaxed);
+    let took = started.elapsed();
+    if took >= cluster.expiry_every {
+        tracing::warn!(
+            took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+            period_ms = u64::try_from(cluster.expiry_every.as_millis()).unwrap_or(u64::MAX),
+            due = due_seen,
+            "idle expiry: a pass took longer than its period; idle actors it did not reach wait for a later pass"
+        );
+    }
 }
 
 /// Where this collector's first pass of `class` lists from (#599): a point

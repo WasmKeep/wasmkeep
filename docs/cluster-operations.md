@@ -1106,7 +1106,9 @@ runs a version from before (its heartbeat lacks the word `ends`).
   at the class's end. It ends at most 1,000 actors a pass, in key order
   within the window, and starts none once the pass period (ten minutes)
   has passed; a pass stopped by either lists again from just after the
-  last actor it visited. A pass's cost no longer grows with the records a
+  last actor it visited. On a bucket so slow that the listings alone take
+  the period, a pass still ends up to 100 actors, and the node logs
+  `idle expiry: a pass took longer than its period`. A pass's cost no longer grows with the records a
   class holds, but a full cycle of a class with a million records takes
   about 100 passes (17 hours), so an actor may wait that long past its
   limit. The alarm index is keyed by due time, so a pass cannot read one

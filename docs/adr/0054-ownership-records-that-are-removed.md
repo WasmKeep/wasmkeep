@@ -1479,3 +1479,18 @@ What the build found, and what it changed in the record above.
     ends or ages out and only a delete writes another. An actor already fenced this way is removed after its
     next delete, which idle expiry makes for a class with a limit;
     otherwise it stays, as before.
+
+## Amendment of 2026-12-23
+
+32. **An expiry pass that outlasts its period still gets on** (section 6).
+    A pass starts no visit once its period has passed, and its listings
+    count. When the listings alone took the period, the pass visited
+    nobody and left its cursor in place, and so did every pass after it:
+    nothing expired for as long as the listings stayed that slow. At the
+    period as built, ten minutes, that takes a bucket that answers each of
+    about a hundred requests in seconds. A pass now lists at least one
+    class and visits at least one round (100 actors at most) of what it
+    found due, so its cursor moves; the period ends it after that. Passes
+    still never overlap, each waiting a period after the one before ended,
+    and one that outlasted its period is logged. The removal pass already
+    examined a round before it looked at the time.
