@@ -18,9 +18,9 @@ import urllib.parse
 
 
 SCOPES = ("bench", "docs", "CHANGELOG.md")
-# CHANGELOG.md's sections move to docs/changelog/X.Y.md at the next minor
-# release: both are one document here, so a path is reviewed when its entry
-# is written and not when a release moves it.
+# CHANGELOG.md and the pages of docs/changelog are one document here: a path
+# is reviewed when its entry is written, not when a release moves the entry
+# from unreleased.md to the version's page.
 CHANGELOG = "docs/changelog/"
 SYSTEM_ROOTS = ("/proc", "/sys", "/usr", "/bin", "/sbin", "/etc", "/lib", "/lib64")
 SYSTEM_DEVICES = {"/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/stdin", "/dev/stdout", "/dev/stderr"}

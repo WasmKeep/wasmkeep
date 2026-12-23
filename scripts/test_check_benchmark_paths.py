@@ -552,7 +552,7 @@ class PublicationPaths(unittest.TestCase):
         self.assertIn("docs/notes/example.md:1:", result.stderr)
 
     def test_the_changelog_is_checked_before_a_release_moves_it(self):
-        for name in ("CHANGELOG.md", "docs/changelog/0.17.md"):
+        for name in ("CHANGELOG.md", "docs/changelog/unreleased.md", "docs/changelog/0.17.0.md"):
             with self.subTest(name=name):
                 self.stage(name, "## 0.17.0\n\nThe examples' `/setup`.\n")
                 self.assertEqual(self.check().returncode, 0)

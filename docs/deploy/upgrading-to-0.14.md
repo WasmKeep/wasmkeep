@@ -3,7 +3,7 @@
 0.14.0 is the sixth minor release a cluster can move to one node at a
 time. The supported pair is **0.13.x to 0.14.0**: start with every served
 app finalized at 0.13. The issues known at release are in the
-[changelog](../changelog/0.14.md#0140-2026-12-11). For an earlier version, follow each minor
+[changelog](../changelog/0.14.0.md). For an earlier version, follow each minor
 version's upgrading page first ([0.13](upgrading-to-0.13.md)).
 
 What 0.14.0 changes for an operator, in one list:
@@ -51,7 +51,7 @@ What 0.14.0 changes for an operator, in one list:
   the bucket client may (`AWS_TIMEOUT`, at least 30 s); a new gauge,
   `wasmkeep_expiry_due`; and version collection also deletes versions
   outside the rollback chain
-  ([changelog](../changelog/0.14.md#0140-2026-12-11)).
+  ([changelog](../changelog/0.14.0.md)).
 
 Nothing is removed in 0.14: the formats 0.13 writes are all read, and no
 old path leaves with this release.
@@ -80,7 +80,7 @@ one whose generation floor does not say `markers none`, cannot start.
 With a 0.14.0 `wasmkeep` on either side, do not run `backup restore
 --in-place`, or delete an app and deploy it again, beside a deploy or
 `assets collect` of the same app (#563 in the
-[changelog](../changelog/0.14.md#0140-2026-12-11)). From 0.14.1 on, once every
+[changelog](../changelog/0.14.0.md)). From 0.14.1 on, once every
 `wasmkeep` that deploys, collects, restores or recreates the app is
 0.14.1 or later, they may run together, for an app with static assets
 too (#576), within the limits ADR 0012 states (a collecting process

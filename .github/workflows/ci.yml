@@ -209,11 +209,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - name: CHANGELOG.md has a section for the workspace version
+      - name: The changelog has a page for the workspace version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ -n "$(./scripts/release-notes.sh "$version")" ] \
-            || { echo "::error::CHANGELOG.md has no section for $version"; exit 1; }
+            || { echo "::error::docs/changelog/$version.md has no notes"; exit 1; }
       - name: Every SDK manifest carries the workspace version
         run: python3 -I scripts/check-versions.py
       - name: The toolchain image pins the tools this workflow installs

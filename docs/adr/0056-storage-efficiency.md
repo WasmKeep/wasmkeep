@@ -46,12 +46,12 @@ numerical target in this record has been met.
   (option 1), the first removal-throughput step of option 4 (class
   fairness, backlog-dependent parallelism and batched generation-floor
   updates), and the alarm-entry rule from option 5
-  ([release notes](../changelog/0.16.md#0161-2026-12-19)). Sharing removal
+  ([release notes](../changelog/0.16.1.md)). Sharing removal
   work across all live nodes and the remaining tuning are separate work.
 - **0.17.0:** shared heartbeat reads (option 2) and the per-app change
   marker (option 3). The marker takes effect after the app's upgrade
   floor is finalized to 0.17
-  ([release notes](../changelog/0.17.md#0170-2026-12-20),
+  ([release notes](../changelog/0.17.0.md),
   [upgrade guide](../deploy/upgrading-to-0.17.md)).
 - The measurement rows, later options and conclusions marked unverified
   below remain requirements or proposals, not shipped guarantees.

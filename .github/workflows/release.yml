@@ -5,7 +5,7 @@ name: release
 # binaries, signs them and opens a draft pre-release with them, once CI has
 # passed on the tagged commit, on main or on a release branch for a patch
 # (the `ci` job waits for it), its text
-# taken from the version's section of CHANGELOG.md; a maintainer reviews and
+# taken from the version's page in docs/changelog; a maintainer reviews and
 # publishes it. Run by hand (workflow_dispatch) it builds and
 # signs the same files as a workflow artifact, with no release: a dry run.
 # A run by hand starts only on a `v*` tag or on `main` (the `ci` job refuses
@@ -390,7 +390,7 @@ jobs:
           echo "LABEL=$label" >> "$GITHUB_ENV"
       - name: Versions (every SDK manifest equals the workspace version, so the tag)
         run: python3 -I scripts/check-versions.py
-      - name: Release notes (a tag needs its section in CHANGELOG.md)
+      - name: Release notes (a tag needs its page in docs/changelog)
         env:
           REF_TYPE: ${{ github.ref_type }}
         run: |
@@ -399,10 +399,10 @@ jobs:
           if [ -s notes.md ]; then
             cat notes.md
           elif [ "$REF_TYPE" = tag ]; then
-            echo "::error::CHANGELOG.md has no section for $version"
+            echo "::error::docs/changelog/$version.md has no notes"
             exit 1
           else
-            echo "::warning::CHANGELOG.md has no section for $version yet"
+            echo "::warning::docs/changelog/$version.md has no notes yet"
           fi
       - name: Check the host matches the target
         run: |
@@ -546,7 +546,6 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
-            CHANGELOG.md
             docs/changelog/
             scripts/release-notes.sh
           sparse-checkout-cone-mode: false
@@ -561,7 +560,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           ./scripts/release-notes.sh "${TAG#v}" > notes.md
-          [ -s notes.md ] || { echo "::error::CHANGELOG.md has no section for ${TAG#v}"; exit 1; }
+          [ -s notes.md ] || { echo "::error::docs/changelog/${TAG#v}.md has no notes"; exit 1; }
           if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             # Never replace the files of a published release.
             [ "$draft" = true ] || { echo "::error::release $TAG is already published"; exit 1; }

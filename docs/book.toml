@@ -10,7 +10,7 @@ src = "docs"
 git-repository-url = "https://github.com/wasmkeep/wasmkeep"
 edit-url-template = "https://github.com/wasmkeep/wasmkeep/edit/main/{path}"
 
-# A search loads the index of the whole site: the old versions' changelogs
+# A search loads the index of the whole site: the versions' notes
 # stay out of it, and out of the results.
 [output.html.search.chapter]
 "changelog" = { enable = false }

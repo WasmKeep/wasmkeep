@@ -125,7 +125,12 @@ prepare() {
       && die "a local branch $branch exists: delete it or push it, then run this again"
     say "bumping $old to $version on $branch, from origin/$base"
     git switch --quiet --no-track -c "$branch" "origin/$base"
-    python3 -I scripts/release_bump.py bump "$old" "$version" "$(date -u +%F)"
+    # Refused before it writes anything, for a release without its texts
+    # above all: the branch goes too, so that the next try starts clean.
+    python3 -I scripts/release_bump.py bump "$old" "$version" "$(date -u +%F)" || {
+      [ -n "$(git status --porcelain)" ] || { git switch --quiet - && git branch --quiet -D "$branch"; }
+      die "the bump failed (above): fix it on $base, then run this again"
+    }
     local locks=() lock dir
     mapfile -t locks < <(git ls-files '*Cargo.lock')
     for lock in "${locks[@]}"; do
@@ -136,14 +141,14 @@ prepare() {
     python3 -I scripts/release_bump.py check-locks "$old" "$version" "${locks[@]}" \
       || die "a lockfile changed beyond the WasmKeep versions (above): nothing committed; to start again: git restore . && git clean -fdq docs/changelog && git switch - && git branch -D $branch"
     python3 -I scripts/check-versions.py || die "scripts/check-versions.py failed after the bump"
-    [ -n "$(scripts/release-notes.sh "$version")" ] || die "CHANGELOG.md has no text for $version"
+    [ -n "$(scripts/release-notes.sh "$version")" ] || die "docs/changelog/$version.md has no text"
     git add -A
-    git commit --quiet -m "$title" -m "The version, every lockfile's WasmKeep packages, the SDK manifests, the release-pinned links in the docs, and the date of the CHANGELOG section. A new minor version also moves the previous one's sections to docs/changelog."
+    git commit --quiet -m "$title" -m "The version, every lockfile's WasmKeep packages, the SDK manifests, the release-pinned links in the docs, and the changelog: the unreleased notes become docs/changelog/$version.md, with their entry in CHANGELOG.md."
     [ "$(git log -1 --format=%G?)" = G ] || die "the commit is not signed with a good signature (git log --format=%G? says $(git log -1 --format=%G?)): check git's signing configuration"
     git push --quiet -u origin "$branch"
   fi
   pr=$(gh pr create --repo "$REPO" --base "$base" --head "$branch" --title "$title" \
-    --body "Release $version: the version bump of \`scripts/release.sh prepare\`. Its section in CHANGELOG.md is the release text. Once this is merged, \`scripts/release.sh tag $version\` waits for CI on the merge commit (scripts/ci-gate.sh).") \
+    --body "Release $version: the version bump of \`scripts/release.sh prepare\`. \`docs/changelog/$version.md\` is the release text. Once this is merged, \`scripts/release.sh tag $version\` waits for CI on the merge commit (scripts/ci-gate.sh).") \
     || die "cannot open the pull request"
   say "opened $pr: merge it once its checks pass, then scripts/release.sh tag $version"
 }

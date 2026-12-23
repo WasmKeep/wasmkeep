@@ -17,7 +17,7 @@
 #      parent has a run on those branches whose "full suite" concluded
 #      success, and one run of the commit itself has every job of LIGHT
 #      below concluded success (not skipped): the checks that read what a
-#      release commit changes (versions, lockfiles, CHANGELOG.md, docs).
+#      release commit changes (versions, lockfiles, changelog, docs).
 #      The parent's full suite tested the same code but for the versions.
 #      A full suite of the commit's own that concluded anything but
 #      success (a failure, a cancellation, a skip) turns rule 2 off, and

@@ -64,7 +64,7 @@ Capacity is 150 per edge, with the SDK's normal minute hysteresis. A room grows
 by splitting ranges and closing moved sockets with 4801. Relay fan-out begins
 above 16 edges. A room deployed with 0.6.0 (four classes) moves its edges and
 map to the pusher by itself once the five classes are deployed together; see
-the [changelog](../../docs/changelog/0.7.md#070). The room uses plain writes (`confirm`
+the [changelog](../../docs/changelog/0.7.0.md). The room uses plain writes (`confirm`
 defaults to false); on a
 cluster, choose batched writes in deployment configuration for throughput, and
 set `confirm: true` in `src/room.ts` when delivery must wait for upload. The
