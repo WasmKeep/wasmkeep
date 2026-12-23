@@ -458,7 +458,10 @@ never from the command line, and are never printed or logged.
   once no node holds the old key, which deletes the objects it sealed)
   does not change the values. Whoever held the old key, or a copy of the
   bucket from before, can still open them: after a key compromise, rotate
-  the values themselves too ([Changing the key](cluster.md)).
+  the values themselves too ([Changing the key](cluster.md)). Finish with
+  the version of `wasmkeep` that ran the first step: an older one does not
+  look at an app's data keys
+  ([Finishing a key change](cluster-deploying.md)).
 - **A node that cannot open the current secrets** (no key, another key, an
   altered object at once; 30 s without reaching the current set) refuses
   the app's events with 503, hands its actors to a node that can, takes

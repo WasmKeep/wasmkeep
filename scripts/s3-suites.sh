@@ -3,7 +3,7 @@
 # lease and ownership tests on an S3 API, failover with production timings,
 # two nodes over the cluster listener, `cluster status` and deploy
 # configuration against a bucket, `cluster diagnose` (the bucket
-# conformance check) and `actor list`, plus files, static asset
+# conformance check), `actor list` and data keys, plus files, static asset
 # deploy/collection and the feed.
 #
 # With WASMKEEP_TEST_S3_BUCKET and the AWS_* variables already set, they run
@@ -80,7 +80,7 @@ fi
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-cluster --test s3 --locked
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-cli --locked --no-capture \
   --test failover --test cluster_tls --test cluster_status --test deploy_config --test cluster_diagnose \
-  --test actor_list
+  --test actor_list --test state_keys
 
 cargo nextest run --build-jobs 4 --test-threads "$threads" -p wasmkeep-server --test cluster --locked -E 'test(::s3_)'
 

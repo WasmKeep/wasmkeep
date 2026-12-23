@@ -654,7 +654,7 @@ Usage: `wasmkeep secrets list [OPTIONS] --bucket <BUCKET> --app <APP> --key <KEY
 
 #### `wasmkeep secrets rotate-key`
 
-Re-seal an app's secrets under a new key (`--all`: every app under the prefix).
+Re-seal an app's secrets under a new key, and wrap its data keys (ADR 0051) under it too (`--all`: every app under the prefix).
 
 Usage: `wasmkeep secrets rotate-key [OPTIONS] --bucket <BUCKET> --new-key <NEW_KEY>`
 
@@ -662,8 +662,8 @@ Usage: `wasmkeep secrets rotate-key [OPTIONS] --bucket <BUCKET> --new-key <NEW_K
 |---|---|---|
 | `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] |
 | `--app <APP>` |  | The app, as TENANT/APP (or `--all`) |
-| `--all` |  | Every app under the prefix that has secrets |
-| `--key <KEY>` |  | The key the secrets are sealed with now |
+| `--all` |  | Every app under the prefix that has secrets or data keys, deleted apps that still have data keys included |
+| `--key <KEY>` |  | The key the secrets are sealed with now. |
 | `--new-key <NEW_KEY>` |  | The key to seal them with (with `--finish`: the key to keep) |
 | `--nodes-have-new-key` |  | Every node of the app already has the new key (`serve --secrets-key`, given twice during the change). |
 | `--finish` |  | The last step, once the old key is removed from every node: delete every sealed object another key sealed, so the old key opens nothing left in the bucket. |
@@ -682,6 +682,55 @@ Usage: `wasmkeep secrets reset [OPTIONS] --bucket <BUCKET> --app <APP> --new-key
 | `--from <FROM>` |  | The whole set, in the sealed format |
 | `--force` |  | Reset even while a live node of the app does not read secrets |
 | `--nodes-have-new-key` |  | Every node of the app already has the new key (`serve --secrets-key`, given twice during the change). |
+
+### `wasmkeep state`
+
+The keys an app's state is encrypted under in the bucket (ADR 0051): what there is of them now; encrypting comes with a later release
+
+Usage: `wasmkeep state [OPTIONS] <COMMAND>`
+
+#### `wasmkeep state status`
+
+Show whether an app's state is encrypted in the bucket, and its data keys: the number and age of each, the ids of the secrets keys that wrap it, and what is missing or damaged.
+
+Usage: `wasmkeep state status [OPTIONS] --bucket <BUCKET> --app <APP>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--app <APP>` |  | The app, as TENANT/APP |
+| `--secrets-key <FILE>` |  | The secrets key file, to check that the data keys open and to tell their age. |
+| `--history` |  | Also count the plain and the encrypted objects of the history, by data key, by the first bytes of each: none is opened, so this proves nothing of their content. |
+| `--json` |  | Print it as JSON |
+
+#### `wasmkeep state seal`
+
+Encrypt an app's state in the bucket from now on, for good.
+
+Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-key <FILE>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--app <APP>` |  | The app, as TENANT/APP |
+| `--secrets-key <FILE>` |  | The secrets key file, which wraps the data key. |
+| `--key-is-backed-up [<FILE>]` |  | Say that the secrets key file is backed up, away from the nodes and from the bucket. |
+| `--rewrite-current` |  | Write `state-keys/current` again, once lost or damaged. |
+| `--oldest <NUMBER>` |  | The oldest data key number the app accepts. |
+| `--give-up-older-objects` |  | Give up, for good, the objects of the history that are encrypted under a lower number than `--oldest`: they can never be read again |
+| `--sealed-only` |  | Say that the lost object said `sealed-only`: plain history is refused. |
+
+#### `wasmkeep state rotate-key`
+
+Draw a new data key for an app: new state is encrypted under it, and what is there stays under the keys before.
+
+Usage: `wasmkeep state rotate-key [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-key <FILE>`
+
+| Flag or argument | Default | Meaning |
+|---|---|---|
+| `--bucket <BUCKET>` |  | Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from the AWS_* environment variables) |
+| `--app <APP>` |  | The app, as TENANT/APP |
+| `--secrets-key <FILE>` |  | The secrets key file, which opens the current data key and wraps the new one. |
 
 ### `wasmkeep new`
 

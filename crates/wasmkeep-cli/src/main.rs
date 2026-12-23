@@ -25,6 +25,7 @@ mod project;
 mod secrets_cmd;
 mod serve;
 mod serve_many;
+mod state_cmd;
 mod status;
 mod upgrade_cmd;
 mod usage;
@@ -97,6 +98,10 @@ enum Command {
     /// app with `--secrets-key` read them within a few seconds.
     #[command(subcommand)]
     Secrets(secrets_cmd::SecretsCommand),
+    /// The keys an app's state is encrypted under in the bucket (ADR 0051):
+    /// what there is of them now; encrypting comes with a later release.
+    #[command(subcommand)]
+    State(state_cmd::StateCommand),
     /// Write a new project into an empty directory: a class (a counter),
     /// optionally a front, its wasmkeep.toml, a README, .gitignore and an
     /// .env.local example. It builds and runs with `wasmkeep dev`.
@@ -823,6 +828,7 @@ fn main() -> anyhow::Result<()> {
         Command::App(AppCommand::Delete(args)) => app_delete::run(&args),
         Command::App(AppCommand::Format(args)) => app_format_cmd::run(&args),
         Command::Secrets(command) => secrets_cmd::run(command),
+        Command::State(command) => state_cmd::run(command),
         Command::Dev(args) => dev(args),
         Command::New(args) => new_cmd::run(&args),
     }

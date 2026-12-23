@@ -1,0 +1,1700 @@
+//! What the commands do with an app's data keys: `wasmkeep state status`,
+//! `seal` and `rotate-key`, and the end of a change of secrets key.
+
+use wasmkeep_cluster::app_format::floor::{self, Minor};
+use wasmkeep_cluster::state_root::{Family, StateRoot};
+use wasmkeep_cluster::upgrade::{STATE_SEALING_BUILT, STATE_SEALING_RELEASE};
+
+use super::*;
+use crate::sealed::{ObjectName, seal};
+
+const NEXT: Minor = STATE_SEALING_RELEASE;
+
+fn root() -> StateRoot {
+    StateRoot::new("prod", "acme", "shop")
+}
+
+async fn put_at(app: &StateKeys, key: &str, body: &[u8]) {
+    let body = PutPayload::from(body.to_vec());
+    app.store.put(&StorePath::from(key), body).await.unwrap();
+}
+
+/// A history object, sealed under `key` or plain. Its name in the bucket.
+async fn history_object(app: &StateKeys, n: u64, key: Option<&DataKey>) -> String {
+    let object = format!("wal/{n:016x}");
+    let ltx = b"LTX1 and a file".to_vec();
+    let name = ObjectName::history(&root(), "cart", "78", &object);
+    let body = key.map_or_else(|| ltx.clone(), |key| seal(key, &name, ltx.clone()).unwrap());
+    let at = root().bucket_key(Family::History, &format!("cart/78/{object}"));
+    put_at(app, &at, &body).await;
+    at
+}
+
+/// Everything in the bucket but the probes, to see that nothing changed.
+async fn all(app: &StateKeys) -> BTreeMap<String, Vec<u8>> {
+    let metas: Vec<_> = app.store.list(None).try_collect().await.unwrap();
+    let mut out = BTreeMap::new();
+    for meta in metas {
+        let body = app.store.get(&meta.location).await.unwrap();
+        let body = body.bytes().await.unwrap().to_vec();
+        out.insert(meta.location.to_string(), body);
+    }
+    out
+}
+
+/// An app whose floor is at the release that seals state, and its operator, as
+/// a `wasmkeep` of that release.
+async fn next_release() -> (Arc<Bucket>, StateKeys, Operator) {
+    let (bucket, app) = new_app();
+    put_at(&app, "prod/formats/acme/shop/floor", &floor::encode(NEXT)).await;
+    let operator = Operator::new(bucket.clone(), "/prod/", "acme", "shop").with_built(NEXT);
+    (bucket, app, operator)
+}
+
+/// The text and the JSON of a report hold no 4 bytes in a row of a data key,
+/// of a secrets key or of a wrapped copy, in hex or as numbers.
+async fn assert_no_key(app: &StateKeys, keys: &[SecretsKey], shown: &str) {
+    let mut secret: Vec<Vec<u8>> = Vec::new();
+    for number in app.list().await.unwrap().into_keys() {
+        if let Ok(plain) = app.open(keys, number).await {
+            secret.push(plain[..KEY_LEN].to_vec());
+        }
+    }
+    secret.push(vec![0x11; 4]);
+    secret.push(vec![0x22; 4]);
+    for bytes in secret {
+        for part in bytes.windows(4) {
+            assert!(!shown.contains(&hex(part)), "{shown}");
+            assert!(!shown.contains(&format!("{part:?}")), "{shown}");
+        }
+    }
+}
+
+const DAY: u64 = 24 * 60 * 60 * 1000;
+
+#[tokio::test]
+async fn a_status_says_what_it_can_with_and_without_a_key() {
+    let (bucket, app) = new_app();
+    let keys = two_keys();
+    let now = crate::alarm::now_ms();
+    let none = app.report(&[], None, now).await.unwrap();
+    assert_eq!(
+        (none.sealed(), &none.standing),
+        (Some(false), &Standing::NoKeys)
+    );
+    // Nothing there: so says the bucket, and the history was not read.
+    assert!(none.problems.is_empty() && none.not_checked.len() == 1);
+    assert!(!none.is_checked() && none.to_text().contains("NOT READ"));
+    let read = app.history(None).await.unwrap();
+    let none = app.report(&[], Some(read), now).await.unwrap();
+    assert!(none.is_checked() && none.not_checked.is_empty());
+    assert!(!none.to_text().contains("NOT READ"));
+
+    app.first(&keys[..1]).await.unwrap();
+    let unused = app.report(&keys, None, now).await.unwrap();
+    assert_eq!(unused.sealed(), Some(false));
+    assert_eq!(unused.to_json()["state"], "unused");
+    app.advance(
+        &keys,
+        current(0, 0, Use::Unused),
+        current(0, 0, Use::Sealed),
+    )
+    .await
+    .unwrap();
+    app.rotate(&keys, 0).await.unwrap();
+    app.wrap_again(&keys, &keys[1]).await.unwrap();
+
+    // With both keys: nothing left to check but the history.
+    let later = crate::alarm::now_ms() + 41 * DAY + DAY / 8;
+    let whole = app.report(&keys, None, later).await.unwrap();
+    assert_eq!(whole.sealed(), Some(true));
+    assert!(whole.problems.is_empty(), "{:?}", whole.problems);
+    assert_eq!(whole.not_checked.len(), 1, "{:?}", whole.not_checked);
+    let text = whole.to_text();
+    for part in [
+        "acme/shop: sealed; plain history is still read",
+        "data key 1, oldest accepted 0, use sealed (authentic)",
+        "data key 0: age 41 d 3 h",
+        "data key 1 (current): age 41 d 3 h",
+        &format!("under secrets key {}: opens", keys[1].id()),
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let json = whole.to_json();
+    assert_eq!(json["current"]["authentic"], true);
+    assert_eq!(
+        (&json["sealed"], &json["checked"]),
+        (&true.into(), &true.into())
+    );
+    assert!(!text.contains("NOT CHECKED") && text.contains("static assets"));
+    assert_eq!(
+        json["data_keys"][1]["age_secs"],
+        (41 * DAY + DAY / 8) / 1000
+    );
+
+    // Without a key: the numbers and who wraps them, no age, and no claim.
+    let blind = app.report(&[], None, later).await.unwrap();
+    assert_eq!(blind.sealed(), Some(true));
+    assert!(blind.problems.is_empty(), "{:?}", blind.problems);
+    let blind_text = blind.to_text();
+    assert!(
+        blind_text.contains("use sealed (not checked)"),
+        "{blind_text}"
+    );
+    assert!(blind_text.contains("age unknown"), "{blind_text}");
+    assert!(
+        blind_text.contains("no secrets key was given"),
+        "{blind_text}"
+    );
+    // The line, four copies, the history.
+    assert_eq!(blind.not_checked.len(), 6, "{blind_text}");
+    let blind_json = blind.to_json();
+    assert!(blind_json["current"]["authentic"].is_null());
+    assert_eq!(blind_json["checked"], false);
+    let headline = blind_text.lines().next().unwrap();
+    assert!(headline.contains("As written, NOT CHECKED"), "{headline}");
+    assert!(blind_json["data_keys"][0]["age_secs"].is_null());
+
+    // With a key that wraps none of them: named, and not taken for a damage.
+    let third = [secrets_key("33")];
+    let other = app.report(&third, None, later).await.unwrap();
+    assert!(other.problems.is_empty(), "{:?}", other.problems);
+    assert!(other.to_text().contains(keys[0].id()));
+
+    // A clock that is behind, or was: unknown, not zero and not negative.
+    let behind = app.report(&keys, None, now - DAY).await.unwrap();
+    assert_eq!(behind.age(0), None);
+    let behind_text = behind.to_text();
+    assert!(
+        behind_text.contains("data key 0: age unknown"),
+        "{behind_text}"
+    );
+    // Of the current one, which no rotation by age would come for: to act on.
+    assert_eq!(behind.to_do.len(), 1, "{behind_text}");
+    assert!(behind.to_do[0].contains("age of data key 1, the current one"));
+    assert!(behind_text.contains("To do:") && behind.problems.is_empty());
+    assert!(whole.to_do.is_empty() && blind.to_do.is_empty());
+
+    for report in [&whole, &blind, &other, &behind] {
+        let shown = format!("{report:?} {} {:#}", report.to_text(), report.to_json());
+        assert_no_key(&app, &keys, &shown).await;
+    }
+    check(&bucket, &keys, &[], "reports").await;
+}
+
+type Damage = (&'static str, String, Option<Vec<u8>>, bool, &'static str);
+
+/// Each way in which something is missing or damaged is named, with a key and,
+/// where names and forms are enough, without.
+#[tokio::test]
+async fn a_status_names_what_is_missing_or_damaged() {
+    let keys = two_keys();
+    let id = |n: usize| keys[n].id().to_owned();
+    let damages: Vec<Damage> = vec![
+        // What, the object, what is put there (`None`: deleted), whether it
+        // is seen without a key, what is said.
+        ("the line", CURRENT.into(), None, true, "current is missing"),
+        (
+            "the line's form",
+            CURRENT.into(),
+            Some(b"x\n".into()),
+            true,
+            "corrupt",
+        ),
+        (
+            "the line's MAC",
+            CURRENT.into(),
+            Some(
+                format!(
+                    "{} {}\n",
+                    current(1, 0, Use::Sealed).text(),
+                    "00".repeat(32)
+                )
+                .into(),
+            ),
+            false,
+            "not authentic",
+        ),
+        (
+            "a reservation",
+            copy_name(0, RESERVATION),
+            None,
+            true,
+            "its reservation",
+        ),
+        (
+            "a reservation's form",
+            copy_name(0, RESERVATION),
+            Some(b"x\n".into()),
+            true,
+            "corrupt state-keys/0000000000000000.id",
+        ),
+        (
+            "a reservation of another key",
+            copy_name(0, RESERVATION),
+            Some(format!("{}\n", "ab".repeat(16)).into()),
+            false,
+            "copies that differ",
+        ),
+        (
+            "a copy's form",
+            copy_name(0, &id(0)),
+            Some(b"wasmkeep-state-key 1\n".into()),
+            true,
+            "data key 0, under secrets key",
+        ),
+        (
+            "a copy too long to be one",
+            copy_name(0, &id(0)),
+            Some(vec![b'x'; MAX_OBJECT + 1]),
+            true,
+            "data key 0, under secrets key",
+        ),
+        (
+            "a copy of a later form",
+            copy_name(0, &id(0)),
+            Some(b"wasmkeep-state-key 2\nx\n".into()),
+            true,
+            "later form",
+        ),
+        (
+            "a copy of another number",
+            copy_name(0, &id(0)),
+            Some(wrap(&keys[0], &place(), 1, &plain(9)).unwrap()),
+            false,
+            "does not open",
+        ),
+        (
+            "a copy of another key",
+            copy_name(0, &id(0)),
+            Some(wrap(&keys[0], &place(), 0, &plain(9)).unwrap()),
+            false,
+            "copies that differ",
+        ),
+    ];
+    for (what, name, body, seen_blind, said) in damages {
+        let (_, app) = new_app();
+        app.first(&keys).await.unwrap();
+        let (unused, sealed) = (current(0, 0, Use::Unused), current(0, 0, Use::Sealed));
+        app.advance(&keys, unused, sealed).await.unwrap();
+        app.rotate(&keys, 0).await.unwrap();
+        match body {
+            Some(body) => put_raw(&app, &name, &body).await,
+            None => app.store.delete(&app.path(&name)).await.unwrap(),
+        }
+        let before = all(&app).await;
+        for (given, seen) in [(&keys[..], true), (&[][..], seen_blind)] {
+            let report = app.report(given, None, 0).await.unwrap();
+            let problems = report.problems.join("\n");
+            assert_eq!(problems.contains(said), seen, "{what}: {problems}");
+            assert_eq!(report.problems.is_empty(), !seen, "{what}: {problems}");
+            assert!(report.to_text().contains("Missing or damaged:") == seen);
+        }
+        assert_eq!(all(&app).await, before, "{what}: a status wrote");
+    }
+}
+
+/// A number is only ever taken after all the others: one that is skipped was
+/// there. One that has no copy is told by what is sealed under it.
+#[tokio::test(start_paused = true)]
+async fn a_status_tells_a_lost_number_from_one_never_used() {
+    let (_, app) = new_app();
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let second = app.rotate(&keys, 0).await.unwrap();
+    let reserved = format!("{}\n", "ab".repeat(16));
+    put_raw(&app, &copy_name(2, RESERVATION), reserved.as_bytes()).await;
+    app.rotate(&keys, 1).await.unwrap();
+    let (from, to) = (current(3, 0, Use::Unused), current(3, 0, Use::Sealed));
+    app.advance(&keys, from, to).await.unwrap();
+    let report = async |history| app.report(&keys, history, 0).await.unwrap();
+    let blind = report(None).await;
+    assert!(blind.problems.is_empty(), "{:?}", blind.problems);
+    let note = blind.notes.join("\n");
+    assert!(note.contains("data key 2") && note.contains("--history"));
+
+    history_object(&app, 1, Some(&second)).await;
+    let clear = report(Some(app.history(None).await.unwrap())).await;
+    assert!(clear.problems.is_empty(), "{:?}", clear.problems);
+    assert!(
+        clear
+            .notes
+            .join(" ")
+            .contains("No object of the history names it")
+    );
+
+    let gone = DataKey::new(2, DataKeyId::new([0xab; ID_LEN]), &[7; KEY_LEN]);
+    history_object(&app, 2, Some(&gone)).await;
+    let lost = report(Some(app.history(None).await.unwrap())).await;
+    assert!(
+        lost.problems[0].contains("data key 2"),
+        "{:?}",
+        lost.problems
+    );
+    assert!(
+        lost.problems[0].contains("cannot be read"),
+        "{:?}",
+        lost.problems
+    );
+
+    // Nothing left of 0 and 1, and of what `current` names.
+    for number in [0, 1, 3] {
+        for suffix in [RESERVATION, keys[0].id(), keys[1].id()] {
+            let at = app.path(&copy_name(number, suffix));
+            app.store.delete(&at).await.unwrap();
+        }
+    }
+    let lost = report(None).await.problems.join("\n");
+    assert!(lost.contains("data keys 0 to 1: nothing is left"), "{lost}");
+    assert!(lost.contains("data key 3: nothing is left"), "{lost}");
+    assert!(lost.contains("data key 3 is missing"), "{lost}");
+}
+
+/// The history is counted by first bytes: segments, snapshots and staged
+/// databases, not the requests beside them.
+#[tokio::test]
+async fn a_history_is_counted_by_first_bytes() {
+    let (_, app) = new_app();
+    let keys = two_keys();
+    let first = app.first(&keys).await.unwrap();
+    let second = app.rotate(&keys, 0).await.unwrap();
+    assert_eq!(app.history(None).await.unwrap(), History::default());
+    history_object(&app, 0, None).await;
+    let example = history_object(&app, 1, Some(&first)).await;
+    history_object(&app, 2, Some(&first)).await;
+    history_object(&app, 3, Some(&second)).await;
+    let staged = root().bucket_key(Family::Restores, "cart/78/00");
+    put_at(&app, &staged, b"a request").await;
+    put_at(&app, &format!("{staged}.ltx"), b"LTX1").await;
+    // Another app's, and what is no history.
+    put_at(&app, "prod/state/acme/shop2/actors/cart/78/wal/1", b"LTX1").await;
+    put_at(&app, "prod/state/acme/shop/owners/cart/78", b"x").await;
+    let found = app.history(None).await.unwrap();
+    assert_eq!((found.plain, found.unreadable, found.total()), (2, 0, 5));
+    let under = &found.sealed[&0];
+    assert_eq!((under.count(), found.sealed[&1].count()), (2, 1));
+    assert_eq!(under.by_id[&first.id().to_string()], 2);
+    assert!(under.example.starts_with(&example[..example.len() - 1]));
+    assert_eq!((found.below(0), found.below(1), found.below(2)), (0, 2, 3));
+    assert_eq!(app.history(Some(3)).await.unwrap().total(), 3);
+
+    let base = root().bucket_base(Family::History);
+    put_at(&app, &format!("{base}/cart/78/wal/empty"), b"").await;
+    put_at(
+        &app,
+        &format!("{base}/cart/78/wal/later"),
+        b"WKSEAL\x00\x02 and more",
+    )
+    .await;
+    let found = app.history(None).await.unwrap();
+    assert_eq!((found.unreadable, found.total()), (2, 7));
+    let report = app.report(&keys, Some(found), 0).await.unwrap();
+    let problems = report.problems.join("\n");
+    assert!(problems.contains("wal/empty (empty)"), "{problems}");
+    // The app has data keys that nothing uses, and sealed history.
+    assert!(
+        problems.contains("does not say that the app is sealed"),
+        "{problems}"
+    );
+}
+
+/// What readers refuse is a problem in a status that read the history.
+#[tokio::test]
+async fn a_status_names_history_that_readers_refuse() {
+    let (_, app) = new_app();
+    let keys = two_keys();
+    let first = app.first(&keys).await.unwrap();
+    let steps = [current(0, 0, Use::Unused), current(0, 0, Use::SealedOnly)];
+    app.advance(&keys, steps[0], steps[1]).await.unwrap();
+    app.rotate(&keys, 0).await.unwrap();
+    let (from, to) = (
+        current(1, 0, Use::SealedOnly),
+        current(1, 1, Use::SealedOnly),
+    );
+    app.advance(&keys, from, to).await.unwrap();
+    history_object(&app, 0, None).await;
+    history_object(&app, 1, Some(&first)).await;
+    let foreign = DataKey::new(1, DataKeyId::new([1; ID_LEN]), &[7; KEY_LEN]);
+    history_object(&app, 2, Some(&foreign)).await;
+    let beyond = DataKey::new(9, DataKeyId::new([1; ID_LEN]), &[7; KEY_LEN]);
+    history_object(&app, 3, Some(&beyond)).await;
+    let history = app.history(None).await.unwrap();
+    let report = app.report(&keys, Some(history), 0).await.unwrap();
+    let problems = report.problems.join("\n");
+    for said in [
+        "1 object(s) are sealed under a number below the oldest accepted, 1",
+        "1 object(s) are plain, in an app that is sealed-only",
+        "1 object(s) name data key 1 with an id it does not have",
+        "1 object(s) are sealed under data key 9, of which nothing is here",
+    ] {
+        assert!(problems.contains(said), "{said}: {problems}");
+    }
+    assert_eq!(report.problems.len(), 4, "{problems}");
+}
+
+/// Every app with anything under `state-keys/` is found, without its secrets,
+/// its `current` or the app itself; one with only a floor is not.
+#[tokio::test]
+async fn apps_with_data_keys_are_found_whatever_else_they_have() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for prefix in ["", "p/q"] {
+        assert!(
+            apps_with_data_keys(&store, prefix)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let slash = if prefix.is_empty() { "" } else { "/" };
+        for key in [
+            "formats/b/whole/state-keys/current",
+            "formats/a/no-line/state-keys/0000000000000000.id",
+            "formats/a/no-line/floor",
+            "formats/a/floor-only/floor",
+            "formats/a/state-keys/floor",
+            "apps/a/secrets-only/secrets/current",
+        ] {
+            let at = StorePath::from(format!("{prefix}{slash}{key}"));
+            store.put(&at, "x".into()).await.unwrap();
+        }
+        let found = apps_with_data_keys(&store, &format!("/{prefix}/")).await;
+        let expected = [("a", "no-line"), ("b", "whole")].map(|(t, a)| (t.into(), a.into()));
+        assert_eq!(found.unwrap(), expected, "{prefix:?}");
+    }
+}
+
+/// What a command that holds `key` alone writes when it draws `number`, in
+/// order: the reservation, the copy, and `current`.
+fn drawn_by(key: &SecretsKey, line: Current) -> [Raw; 3] {
+    let drawn = plain(9);
+    let number = line.number;
+    let line = line.sign(&data_key(number, &drawn), &place()).unwrap();
+    [
+        (
+            copy_name(number, RESERVATION),
+            format!("{}\n", id_of(&drawn)).into_bytes(),
+        ),
+        (
+            copy_name(number, key.id()),
+            wrap(key, &place(), number, &drawn).unwrap(),
+        ),
+        (CURRENT.into(), line.encode()),
+    ]
+}
+
+/// The names of the wrapped copies there are.
+async fn copies(app: &StateKeys) -> Vec<(u64, Vec<String>)> {
+    let listed = app.list().await.unwrap().into_iter();
+    listed
+        .map(|(n, l)| (n, l.under.into_iter().collect()))
+        .collect()
+}
+
+/// The old copies go once every data key opens under the key that is kept,
+/// and not one before: with one that does not, nothing is deleted.
+#[tokio::test(start_paused = true)]
+async fn copies_are_retired_only_once_every_data_key_is_kept() {
+    let (_, app) = new_app();
+    let keys = two_keys();
+    let [old, new] = [&keys[..1], &keys[1..]];
+    app.first(old).await.unwrap();
+    let given = app.open(old, 0).await.unwrap();
+    app.wrap_again(old, &new[0]).await.unwrap();
+    // One more, that the change of key did not see.
+    for (name, body) in drawn_by(&old[0], current(1, 0, Use::Unused)) {
+        put_raw(&app, &name, &body).await;
+    }
+    let before = all(&app).await;
+    let retired = app.retire_other_keys(&new[0], &[]).await.unwrap();
+    let under = vec![old[0].id().to_owned()];
+    let lacking = StateKeyError::OtherSecretsKeys { number: 1, under };
+    assert_eq!(retired.kept.lacking, [(1, lacking)]);
+    assert_eq!((retired.deleted, all(&app).await), (0, before));
+
+    app.wrap_again(old, &new[0]).await.unwrap();
+    // A damaged copy under the kept key is none.
+    let name = copy_name(0, new[0].id());
+    let good = body_of(&app, &name).await.unwrap();
+    put_raw(&app, &name, b"damaged").await;
+    let before = all(&app).await;
+    let retired = app.retire_other_keys(&new[0], &[]).await.unwrap();
+    assert_eq!(
+        retired.kept.lacking,
+        [(0, StateKeyError::Corrupt(name.clone()))]
+    );
+    assert_eq!((retired.deleted, all(&app).await), (0, before));
+    put_raw(&app, &name, &good).await;
+
+    let retired = app.retire_other_keys(&new[0], &[]).await.unwrap();
+    assert_eq!((retired.deleted, retired.kept.is_whole()), (2, true));
+    assert_eq!(retired.kept.open, BTreeSet::from([0, 1]));
+    let kept = vec![new[0].id().to_owned()];
+    assert_eq!(copies(&app).await, [(0, kept.clone()), (1, kept)]);
+    assert!(app.open(new, 0).await.unwrap() == given);
+    assert_eq!(app.read_current(new).await.unwrap().unwrap().0.number, 1);
+    let again = app.retire_other_keys(&new[0], &[]).await.unwrap();
+    assert_eq!((again.deleted, again.kept.is_whole()), (0, true));
+}
+
+/// A number that is reserved and has no copy may be about to be wrapped under
+/// the key that goes. Below `current` it cannot, and it counts only if an
+/// object names it, or may.
+#[tokio::test(start_paused = true)]
+async fn a_number_without_a_copy_holds_the_old_key_unless_it_cannot_matter() {
+    let (_, app) = new_app();
+    let keys = two_keys();
+    let new = &keys[1];
+    app.first(&keys).await.unwrap();
+    let id = format!("{}\n", "ab".repeat(16));
+    put_raw(&app, &copy_name(1, RESERVATION), id.as_bytes()).await;
+    let lacking = [(1, StateKeyError::Unwrapped(1))];
+    let above = app.retire_other_keys(new, &[]).await.unwrap();
+    assert_eq!((above.deleted, &above.kept.lacking[..]), (0, &lacking[..]));
+
+    let second = app.rotate(&keys, 0).await.unwrap();
+    assert_eq!(second.number(), 2, "the reserved number is not taken again");
+    // Named by an object: its copies were deleted.
+    let gone = DataKey::new(1, DataKeyId::new([0xab; ID_LEN]), &[7; KEY_LEN]);
+    let object = history_object(&app, 0, Some(&gone)).await;
+    let named = app.retire_other_keys(new, &[]).await.unwrap();
+    assert_eq!((named.deleted, &named.kept.lacking[..]), (0, &lacking[..]));
+    // One that cannot be read may name it.
+    put_at(&app, &object, b"junk").await;
+    let unclear = app.retire_other_keys(new, &[]).await.unwrap();
+    assert_eq!(
+        (unclear.deleted, &unclear.kept.lacking[..]),
+        (0, &lacking[..])
+    );
+    // `current` that is not authentic does not say what is below it.
+    history_object(&app, 0, Some(&second)).await;
+    let line = body_of(&app, CURRENT).await.unwrap();
+    let forged = format!(
+        "{} {}\n",
+        current(2, 0, Use::Unused).text(),
+        "00".repeat(32)
+    );
+    put_raw(&app, CURRENT, forged.as_bytes()).await;
+    let unproven = app.retire_other_keys(new, &[]).await.unwrap();
+    assert_eq!(
+        (unproven.deleted, &unproven.kept.lacking[..]),
+        (0, &lacking[..])
+    );
+
+    put_raw(&app, CURRENT, &line).await;
+    let retired = app.retire_other_keys(new, &[]).await.unwrap();
+    assert_eq!((retired.deleted, retired.kept.is_whole()), (2, true));
+    assert_eq!(retired.kept.unused, BTreeSet::from([1]));
+}
+
+/// A command that died after its reservation does not hold a change of key up
+/// for ever: after a while, by the bucket's clock, its number counts no more.
+/// Not while an object names it, nor while the line does not tell what is in
+/// use.
+#[tokio::test(start_paused = true)]
+async fn a_reservation_counts_no_more_once_its_command_is_dead() {
+    let (_, app) = new_app();
+    let keys = two_keys();
+    let new = &keys[1];
+    app.first(&keys).await.unwrap();
+    let id = format!("{}\n", "ab".repeat(16));
+    put_raw(&app, &copy_name(1, RESERVATION), id.as_bytes()).await;
+    let lacking = [(1, StateKeyError::Unwrapped(1))];
+    let young = app.kept_under(new, &[]).await.unwrap();
+    assert_eq!(young.lacking, lacking);
+    let mut later = app.clone();
+    later.dead_after = Duration::ZERO;
+    let dead = later.kept_under(new, &[]).await.unwrap();
+    assert_eq!((dead.is_whole(), dead.unused), (true, BTreeSet::from([1])));
+
+    let line = body_of(&app, CURRENT).await.unwrap();
+    damage(&app, None).await;
+    assert_eq!(later.kept_under(new, &[]).await.unwrap().lacking, lacking);
+    put_raw(&app, CURRENT, &line).await;
+    let gone = DataKey::new(1, DataKeyId::new([0xab; ID_LEN]), &[7; KEY_LEN]);
+    history_object(&app, 0, Some(&gone)).await;
+    assert_eq!(later.kept_under(new, &[]).await.unwrap().lacking, lacking);
+}
+
+/// With the old key at hand, two copies that differ are seen, though each opens
+/// and no reservation is there to tell which is right.
+#[tokio::test]
+async fn copies_that_differ_are_not_retired() {
+    let (_, app) = new_app();
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let other = wrap(&keys[1], &place(), 0, &plain(9)).unwrap();
+    put_raw(&app, &copy_name(0, keys[1].id()), &other).await;
+    let reservation = app.path(&copy_name(0, RESERVATION));
+    app.store.delete(&reservation).await.unwrap();
+    // Neither the line, made with the other key, is authentic to it.
+    let before = all(&app).await;
+    let differ = [(0, StateKeyError::Differ(0))];
+    let retired = app.retire_other_keys(&keys[1], &keys[..1]).await.unwrap();
+    assert_eq!(
+        (retired.deleted, &retired.kept.lacking[..]),
+        (0, &differ[..])
+    );
+    assert_eq!(all(&app).await, before);
+}
+
+/// The keys are what must not be lost: they are wrapped again, and the old
+/// copies retired, with a `current` that is damaged or gone.
+#[tokio::test]
+async fn a_change_of_key_does_not_need_the_line() {
+    for damage in [None, Some(&b"damaged"[..]), Some(&[b'x'; MAX_OBJECT + 1])] {
+        let (_, app) = new_app();
+        let keys = two_keys();
+        app.first(&keys[..1]).await.unwrap();
+        match damage {
+            Some(body) => put_raw(&app, CURRENT, body).await,
+            None => app.store.delete(&app.path(CURRENT)).await.unwrap(),
+        }
+        let done = app.wrap_again(&keys[..1], &keys[1]).await.unwrap();
+        assert_eq!((done.wrapped, done.lacking), (vec![0], vec![]));
+        let retired = app.retire_other_keys(&keys[1], &[]).await.unwrap();
+        assert_eq!((retired.deleted, retired.kept.is_whole()), (1, true));
+        assert!(app.open(&keys[1..], 0).await.is_ok());
+    }
+}
+
+/// Writes some objects right before the nth request of any kind.
+#[derive(Debug)]
+struct Raced {
+    inner: Arc<InMemory>,
+    requests: std::sync::atomic::AtomicUsize,
+    at: usize,
+    objects: Vec<(StorePath, Vec<u8>)>,
+    /// Deleted right before that request too.
+    removed: Vec<StorePath>,
+    /// Which requests were deletes.
+    deletes: Mutex<Vec<usize>>,
+    /// Deletes are answered and do nothing.
+    keeps: bool,
+    /// What was asked for and absent, if the store goes on saying so.
+    absent: Option<Mutex<BTreeSet<StorePath>>>,
+}
+
+impl Raced {
+    fn sent(&self) -> usize {
+        self.requests.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn request(&self) {
+        let nth = self
+            .requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if nth == self.at {
+            for (at, body) in &self.objects {
+                self.inner.put(at, body.clone().into()).await.unwrap();
+            }
+            for at in &self.removed {
+                self.inner.delete(at).await.unwrap();
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Meanwhile(Arc<Raced>);
+
+impl std::fmt::Display for Meanwhile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("meanwhile")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Meanwhile {
+    async fn put_opts(
+        &self,
+        at: &StorePath,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.0.request().await;
+        self.0.inner.put_opts(at, payload, options).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        at: &StorePath,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.0.inner.put_multipart_opts(at, options).await
+    }
+    async fn get_opts(&self, at: &StorePath, o: GetOptions) -> object_store::Result<GetResult> {
+        self.0.request().await;
+        let answer = self.0.inner.get_opts(at, o).await;
+        let Some(absent) = &self.0.absent else {
+            return answer;
+        };
+        let mut absent = absent.lock().unwrap();
+        if answer.is_err() || absent.contains(at) {
+            absent.insert(at.clone());
+            return Err(object_store::Error::NotFound {
+                path: at.to_string(),
+                source: "remembered".into(),
+            });
+        }
+        answer
+    }
+    fn delete_stream(&self, locations: Stream<StorePath>) -> Stream<StorePath> {
+        let this = Arc::clone(&self.0);
+        futures_util::stream::once(async move {
+            let locations: Vec<_> = locations.collect().await;
+            // The probe aside.
+            let ours = |at: &StorePath| at.as_ref().starts_with(FOLDER);
+            if locations.iter().any(|at| at.as_ref().is_ok_and(ours)) {
+                this.deletes.lock().unwrap().push(this.sent());
+            }
+            this.request().await;
+            let locations = futures_util::stream::iter(locations).boxed();
+            if this.keeps {
+                locations
+            } else {
+                this.inner.delete_stream(locations)
+            }
+        })
+        .flatten()
+        .boxed()
+    }
+    fn list(&self, prefix: Option<&StorePath>) -> Stream<ObjectMeta> {
+        let (this, prefix) = (Arc::clone(&self.0), prefix.cloned());
+        futures_util::stream::once(async move {
+            this.request().await;
+            this.inner.list(prefix.as_ref())
+        })
+        .flatten()
+        .boxed()
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<ListResult> {
+        self.0.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.0.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A command that holds the old key alone rotates while its copies are being
+/// retired: at every request, and stopped after each of its own writes. The old
+/// key is never let go while it is all that opens a data key, and no copy that
+/// was the last one is deleted. With the old key given, the new data key is
+/// wrapped too, and the change of key ends.
+#[tokio::test(start_paused = true)]
+async fn a_data_key_drawn_while_the_old_key_is_retired_is_not_lost() {
+    let keys = two_keys();
+    let [old, new] = [&keys[..1], &keys[1..]];
+    let writes = drawn_by(&old[0], current(2, 0, Use::Unused));
+    for given in [&[][..], old] {
+        // The last: `current` alone, naming a number of which nothing is there.
+        // No command leaves that, since a copy comes before the line that names
+        // it. So when it comes between the two reads of one look, `current` and
+        // then the listing, it is the next look that sees it, if there is one.
+        let cases = [&writes[..1], &writes[..2], &writes[..], &writes[2..]];
+        for (case, objects) in cases.into_iter().enumerate() {
+            let has_copy = case == 1 || case == 2;
+            let mut met = 0;
+            for at in 0.. {
+                let when = format!("{} key(s), case {case} at {at}", given.len());
+                let inner = Arc::new(InMemory::new());
+                let app = app_in(inner.clone());
+                app.first(&keys).await.unwrap();
+                app.rotate(&keys, 0).await.unwrap();
+                let objects = objects.iter().cloned();
+                let store = Arc::new(Raced {
+                    inner,
+                    requests: 0.into(),
+                    at,
+                    objects: objects.map(|(n, body)| (app.path(&n), body)).collect(),
+                    removed: Vec::new(),
+                    deletes: Mutex::default(),
+                    keeps: false,
+                    absent: None,
+                });
+                let racing = app_in(Arc::new(Meanwhile(Arc::clone(&store))));
+                let retired = racing.retire_other_keys(&new[0], given).await.unwrap();
+                assert!(app.open(new, 0).await.is_ok(), "{when}");
+                assert!(app.open(new, 1).await.is_ok(), "{when}");
+                if store.sent() <= at {
+                    assert!(retired.kept.is_whole() && retired.deleted == 2, "{when}");
+                    break;
+                }
+                if given.is_empty() {
+                    // Seen before the next delete: none is sent after it came.
+                    let deletes = store.deletes.lock().unwrap();
+                    let seen_by = at + usize::from(case == 3);
+                    let late = deletes.iter().any(|n| *n > seen_by);
+                    assert!(!late, "{when}: {deletes:?}");
+                }
+                met += 1;
+                if case == 3 && store.sent() == at + 1 {
+                    continue; // at the last request of all
+                }
+                let opens = app.open(new, 2).await.is_ok();
+                assert!(
+                    opens || app.open(old, 2).await.is_ok() || !has_copy,
+                    "{when}"
+                );
+                assert!(opens || !retired.kept.is_whole(), "{when}: {retired:?}");
+                // It cannot be wrapped before its command did, nor without
+                // the old key.
+                let ends = has_copy && !given.is_empty();
+                // Found at the first look, it is `rotate-key`'s to wrap.
+                let at_first = retired.deleted == 0 && !retired.kept.is_whole();
+                assert!(
+                    at_first || retired.kept.is_whole() == ends,
+                    "{when}: {retired:?}"
+                );
+                if retired.kept.is_whole() {
+                    assert_eq!(retired.wrapped, [2], "{when}");
+                    let left = vec![new[0].id().to_owned()];
+                    let left = [0, 1, 2].map(|n| (n, left.clone()));
+                    assert_eq!(copies(&app).await, left, "{when}");
+                }
+            }
+            assert!(met >= 8, "{met}");
+        }
+    }
+}
+
+/// The copy under the kept key goes away while the others are being retired,
+/// by a hand or a rule of the bucket: the one that is left is not deleted, but
+/// if its delete was the very next request.
+#[tokio::test]
+async fn a_kept_copy_that_goes_away_is_missed_before_the_next_delete() {
+    let keys = two_keys();
+    let [old, new] = [&keys[..1], &keys[1..]];
+    for number in [0, 1] {
+        let mut saved = 0;
+        for at in 0.. {
+            let inner = Arc::new(InMemory::new());
+            let app = app_in(inner.clone());
+            app.first(&keys).await.unwrap();
+            app.rotate(&keys, 0).await.unwrap();
+            let store = Arc::new(Raced {
+                inner,
+                requests: 0.into(),
+                at,
+                objects: Vec::new(),
+                removed: vec![app.path(&copy_name(number, new[0].id()))],
+                deletes: Mutex::default(),
+                keeps: false,
+                absent: None,
+            });
+            let racing = app_in(Arc::new(Meanwhile(Arc::clone(&store))));
+            let retired = racing.retire_other_keys(&new[0], &[]).await.unwrap();
+            if store.sent() <= at {
+                break;
+            }
+            let when = format!("data key {number}, at {at}: {retired:?}");
+            let deletes = store.deletes.lock().unwrap().clone();
+            assert!(deletes.iter().all(|n| *n <= at), "{when}");
+            assert!(!retired.kept.is_whole(), "{when}");
+            let left = app.open(old, number).await.is_ok();
+            saved += usize::from(left);
+            assert!(left || !deletes.is_empty(), "{when}");
+        }
+        assert!(saved >= 8, "{saved}");
+    }
+}
+
+/// Two runs, by turns: the first up to its request `first`, then the second up
+/// to its request `second`, then the first to its end, then the second.
+#[derive(Debug, Default)]
+struct Turns {
+    sent: [std::sync::atomic::AtomicUsize; 2],
+    over: [std::sync::atomic::AtomicBool; 2],
+    first: usize,
+    second: usize,
+}
+
+impl Turns {
+    fn reached(&self, run: usize, request: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.over[run].load(Relaxed) || self.sent[run].load(Relaxed) >= request
+    }
+
+    /// Waits for the turn of `run`'s next request.
+    async fn wait(&self, run: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let nth = self.sent[run].load(Relaxed);
+        let mine = |nth: usize| match run {
+            0 => nth < self.first || self.reached(1, self.second),
+            _ => self.reached(0, self.first) && (nth < self.second || self.reached(0, usize::MAX)),
+        };
+        while !mine(nth) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    fn done(&self, run: usize) {
+        self.sent[run].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The bucket as one of the two runs sees it.
+#[derive(Debug, Clone)]
+struct ByTurns {
+    inner: Arc<InMemory>,
+    turns: Arc<Turns>,
+    run: usize,
+}
+
+impl std::fmt::Display for ByTurns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("by turns")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for ByTurns {
+    async fn put_opts(
+        &self,
+        at: &StorePath,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.turns.wait(self.run).await;
+        let answer = self.inner.put_opts(at, payload, options).await;
+        self.turns.done(self.run);
+        answer
+    }
+    async fn put_multipart_opts(
+        &self,
+        at: &StorePath,
+        options: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(at, options).await
+    }
+    async fn get_opts(&self, at: &StorePath, o: GetOptions) -> object_store::Result<GetResult> {
+        self.turns.wait(self.run).await;
+        let answer = self.inner.get_opts(at, o).await;
+        self.turns.done(self.run);
+        answer
+    }
+    fn delete_stream(&self, locations: Stream<StorePath>) -> Stream<StorePath> {
+        let this = self.clone();
+        futures_util::stream::once(async move {
+            this.turns.wait(this.run).await;
+            let answers: Vec<_> = this.inner.delete_stream(locations).collect().await;
+            this.turns.done(this.run);
+            futures_util::stream::iter(answers)
+        })
+        .flatten()
+        .boxed()
+    }
+    fn list(&self, prefix: Option<&StorePath>) -> Stream<ObjectMeta> {
+        let (this, prefix) = (self.clone(), prefix.cloned());
+        futures_util::stream::once(async move {
+            this.turns.wait(this.run).await;
+            let listed: Vec<_> = this.inner.list(prefix.as_ref()).collect().await;
+            this.turns.done(this.run);
+            futures_util::stream::iter(listed)
+        })
+        .flatten()
+        .boxed()
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// Two `--finish` at once, each keeping the key that the other gives up. At
+/// whatever requests they pass each other, every data key still opens, and with
+/// the key that a run which ended says to keep. At most one of them ends.
+#[tokio::test(start_paused = true)]
+async fn two_runs_in_opposite_directions_never_delete_both_copies() {
+    let keys = two_keys();
+    for numbers in [1, 2] {
+        for given in [false, true] {
+            let mut requests = 0;
+            let (mut ended, mut both_refused, mut passed) = ([0, 0], 0, 0);
+            let mut first = 0;
+            while first <= requests {
+                let mut second = 0;
+                while second <= requests {
+                    let when = format!("{numbers} data key(s), {given}, at {first} and {second}");
+                    let inner = Arc::new(InMemory::new());
+                    let app = app_in(inner.clone());
+                    app.first(&keys).await.unwrap();
+                    if numbers == 2 {
+                        app.rotate(&keys, 0).await.unwrap();
+                    }
+                    let turns = Arc::new(Turns {
+                        first,
+                        second,
+                        ..Turns::default()
+                    });
+                    let run = async |run: usize| {
+                        let store = ByTurns {
+                            inner: inner.clone(),
+                            turns: Arc::clone(&turns),
+                            run,
+                        };
+                        let old = if given {
+                            std::slice::from_ref(&keys[1 - run])
+                        } else {
+                            &[]
+                        };
+                        let app = app_in(Arc::new(store));
+                        let said = app.retire_other_keys(&keys[run], old).await;
+                        turns.over[run].store(true, std::sync::atomic::Ordering::Relaxed);
+                        said
+                    };
+                    let (one, two) = tokio::join!(run(0), run(1));
+                    let said = [one, two].map(|said| match said {
+                        Ok(retired) => retired.kept.is_whole(),
+                        // The other run made the copy again: this one stops.
+                        Err(StateKeyError::Retired(_) | StateKeyError::StillThere(_)) => false,
+                        Err(e) => panic!("{when}: {e}"),
+                    });
+                    for number in 0..numbers {
+                        assert!(app.open(&keys, number).await.is_ok(), "{when}: lost");
+                        for (key, ended) in keys.iter().zip(said) {
+                            let opens = app.open(std::slice::from_ref(key), number).await;
+                            assert!(!ended || opens.is_ok(), "{when}: {said:?}");
+                        }
+                    }
+                    assert!(said != [true, true], "{when}");
+                    ended[0] += usize::from(said[0]);
+                    ended[1] += usize::from(said[1]);
+                    both_refused += usize::from(said == [false, false]);
+                    passed += 1;
+                    let sent =
+                        |run: usize| turns.sent[run].load(std::sync::atomic::Ordering::Relaxed);
+                    requests = requests.max(sent(0)).max(sent(1));
+                    second += 1;
+                }
+                first += 1;
+            }
+            println!(
+                "{numbers} data key(s), old key given: {given}: {passed} ways to pass each other, \
+                 up to {requests} requests; ended: {ended:?}; both refused: {both_refused}"
+            );
+            assert!(requests >= 12 && ended[0] > 0 && ended[1] > 0 && both_refused > 0);
+        }
+    }
+}
+
+/// A bucket that answers a delete and does not do it, or a listing that is
+/// behind: the run ends, and says so.
+#[tokio::test]
+async fn a_copy_that_stays_after_its_delete_ends_the_run() {
+    let inner = Arc::new(InMemory::new());
+    let app = app_in(inner.clone());
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let store = Arc::new(Raced {
+        inner,
+        requests: 0.into(),
+        at: usize::MAX,
+        objects: Vec::new(),
+        removed: Vec::new(),
+        deletes: Mutex::default(),
+        keeps: true,
+        absent: None,
+    });
+    let kept = app_in(Arc::new(Meanwhile(store)));
+    let ended = kept.retire_other_keys(&keys[1], &[]).await;
+    let copy = copy_name(0, keys[0].id());
+    assert_eq!(ended, Err(StateKeyError::StillThere(copy)));
+}
+
+/// A store that remembers that an object was absent, as a cache of 404s does,
+/// would hide one run's mark from the other: nothing is marked, deleted,
+/// wrapped or drawn there.
+#[tokio::test]
+async fn a_bucket_that_remembers_what_was_absent_is_refused() {
+    let inner = Arc::new(InMemory::new());
+    let app = app_in(inner.clone());
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let before = all(&app).await;
+    let store = Arc::new(Raced {
+        inner,
+        requests: 0.into(),
+        at: usize::MAX,
+        objects: Vec::new(),
+        removed: Vec::new(),
+        deletes: Mutex::default(),
+        keeps: false,
+        absent: Some(Mutex::default()),
+    });
+    let cached = app_in(Arc::new(Meanwhile(store)));
+    for refused in [
+        cached.retire_other_keys(&keys[1], &[]).await.map(drop),
+        cached.wrap_again(&keys, &secrets_key("33")).await.map(drop),
+        cached.rotate(&keys, 0).await.map(drop),
+    ] {
+        let said = refused.unwrap_err();
+        assert!(
+            matches!(&said, StateKeyError::Unsafe(why) if why.contains("HEAD")),
+            "{said}"
+        );
+    }
+    assert_eq!(all(&app).await, before);
+}
+
+/// A probe whose delete failed goes with a later command, once it is older than
+/// any command runs: another's may be at work.
+#[tokio::test]
+async fn a_probe_that_was_left_behind_is_cleaned_later() {
+    let (_, app) = new_app();
+    let left = app.under_prefix(&probe_key());
+    put_at(&app, left.as_ref(), b"probe\n").await;
+    app.check_bucket().await.unwrap();
+    assert_eq!(
+        all(&app).await.len(),
+        1,
+        "another command's, for all it knows"
+    );
+    let mut later = app.clone();
+    later.dead_after = Duration::ZERO;
+    later.check_bucket().await.unwrap();
+    assert!(all(&app).await.is_empty());
+}
+
+/// A run whose requests fail anywhere, in every way, then the same again, then
+/// the other way: the first direction goes on to its end, the other is refused
+/// from the first mark on.
+#[tokio::test(start_paused = true)]
+async fn a_run_that_stopped_goes_on_and_the_other_way_is_refused() {
+    let keys = two_keys();
+    let mut refused_early = 0;
+    for fault in FAULTS {
+        for nth in 0.. {
+            let when = format!("{fault:?} at {nth}");
+            let (bucket, app) = new_app();
+            app.first(&keys).await.unwrap();
+            *bucket.plan() = Plan {
+                fault: Some((nth, fault)),
+                ..Plan::default()
+            };
+            let stopped = app.retire_other_keys(&keys[1], &[]).await;
+            if !bucket.heal().await {
+                assert!(stopped.unwrap().kept.is_whole(), "{when}");
+                break;
+            }
+            let copies_left = copies(&app).await[0].1.len();
+            let marked = app.is_retired(&keys[0]).await.unwrap();
+            assert!(
+                marked || copies_left == 2,
+                "{when}: deleted before the mark"
+            );
+            let other = app.kept_under(&keys[0], &[]).await;
+            let refused = matches!(other, Err(StateKeyError::Retired(_)));
+            assert_eq!(refused, marked, "{when}");
+            refused_early += usize::from(marked && copies_left == 2);
+            let again = app.retire_other_keys(&keys[1], &[]).await.unwrap();
+            assert!(again.kept.is_whole(), "{when}");
+            assert!(app.open(&keys[1..], 0).await.is_ok(), "{when}");
+            let other = app.retire_other_keys(&keys[0], &[]).await;
+            let id = keys[0].id().to_owned();
+            assert_eq!(other, Err(StateKeyError::Retired(id)), "{when}");
+        }
+    }
+    assert!(refused_early > 0);
+}
+
+/// The mark is written for good and is no data key: nothing that lists the
+/// app's data keys sees it.
+#[tokio::test]
+async fn a_mark_is_no_data_key() {
+    let (_, app) = new_app();
+    let keys = two_keys();
+    app.mark_retired(keys[0].id()).await.unwrap();
+    app.mark_retired(keys[0].id()).await.unwrap();
+    assert!(app.is_retired(&keys[0]).await.unwrap());
+    assert!(!app.is_retired(&keys[1]).await.unwrap());
+    assert!(!app.any().await.unwrap());
+    assert_eq!(app.current().await, Ok(None));
+    assert!(app.list().await.unwrap().is_empty());
+    let store = Arc::clone(&app.store);
+    assert!(
+        apps_with_data_keys(&store, "prod")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// This build's operator, whatever the app: refused, naming the release, with
+/// no request sent.
+#[tokio::test]
+async fn nothing_is_sealed_or_rotated_before_its_release() {
+    let (bucket, app) = new_app();
+    let keys = two_keys();
+    app.first(&keys).await.unwrap();
+    let before = all(&app).await;
+    let requests = |plan: MutexGuard<'_, Plan>| (plan.reads, plan.writes);
+    let sent = requests(bucket.plan());
+    let operator = Operator::new(bucket.clone(), "prod", "acme", "shop");
+    if STATE_SEALING_BUILT {
+        return;
+    }
+    for refused in [
+        operator.seal(&keys).await.map(drop),
+        operator.rotate(&keys, None).await.map(drop),
+        operator.plan_rewrite(&keys, 0).await.map(drop),
+    ] {
+        let release = STATE_SEALING_RELEASE;
+        assert_eq!(refused, Err(OperateError::NotBuilt { release }));
+        let said = refused.unwrap_err().to_string();
+        assert!(said.contains(&format!("arrives with WasmKeep {release}")));
+    }
+    assert_eq!(requests(bucket.plan()), sent);
+    assert_eq!(all(&app).await, before);
+}
+
+async fn live_node(app: &StateKeys, id: &str, version: &str) {
+    let now = crate::alarm::now_ms();
+    let body = format!(
+        "wasmkeep-node 3\nlive test\n{now}\n{id}\nhttp://10.0.0.9:8080\n{version}\nacme/shop\n\n\n\
+         serving\nsecrets\ntake\n"
+    );
+    put_at(app, &format!("prod/nodes/{id}"), body.as_bytes()).await;
+}
+
+/// `state seal` as the release that has it will run it: one line, forward, and
+/// again without harm. Refused, with nothing written, for an app that cannot be
+/// read by every node of it.
+#[tokio::test]
+async fn an_app_is_sealed_once_and_for_good() {
+    let (bucket, app, operator) = next_release().await;
+    let keys = two_keys();
+    history_object(&app, 0, None).await;
+    let refused = async |said: &str| {
+        let before = all(&app).await;
+        for refused in [
+            operator.seal(&keys).await.map(drop),
+            operator.rotate(&keys, None).await.map(drop),
+        ] {
+            let refused = refused.unwrap_err().to_string();
+            assert!(refused.contains(said), "{said}: {refused}");
+        }
+        assert_eq!(all(&app).await, before, "{said}");
+    };
+    // A node that does not say what it holds; one of the version before.
+    live_node(&app, "n1", &format!("{NEXT}.0")).await;
+    refused("do not say which secrets keys they hold").await;
+    live_node(&app, "n1", "0.17.5").await;
+    refused("needs every live node at").await;
+    let node = StorePath::from("prod/nodes/n1");
+    app.store.delete(&node).await.unwrap();
+    // The app's upgrade is not finalized, or is ahead of this `wasmkeep`.
+    let floor = "prod/formats/acme/shop/floor";
+    for (at, said) in [
+        (NEXT.previous().unwrap(), "upgrade finalize"),
+        (NEXT.next(), "older than the cluster"),
+    ] {
+        put_at(&app, floor, &floor::encode(at)).await;
+        refused(said).await;
+    }
+    put_at(&app, floor, &floor::encode(NEXT)).await;
+    for (marker, said) in [("deleted", "deleted"), ("restoring", "restoring")] {
+        let at = format!("prod/apps/acme/shop/{marker}");
+        put_at(&app, &at, b"x").await;
+        refused(said).await;
+        app.store.delete(&StorePath::from(at)).await.unwrap();
+    }
+    assert_eq!(
+        operator.rotate(&keys, None).await,
+        Err(OperateError::NotSealed)
+    );
+
+    let sealed = current(0, 0, Use::Sealed);
+    let done = operator.seal(&keys).await.unwrap();
+    assert_eq!((done.current, done.already), (sealed, false));
+    for key in &keys {
+        let key = std::slice::from_ref(key);
+        assert_eq!(app.read_current(key).await.unwrap().unwrap().0, sealed);
+    }
+    let done = operator.seal(&keys).await.unwrap();
+    assert_eq!((done.current, done.already), (sealed, true));
+    bucket.broken.lock().unwrap().clear(); // the objects this test placed
+    check(&bucket, &keys, &[], "sealed").await;
+}
+
+/// A command that died after it drew the first key: the next goes on with it.
+#[tokio::test]
+async fn sealing_goes_on_from_the_line_it_finds() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    let first = app.first(&keys).await.unwrap();
+    let done = operator.seal(&keys).await.unwrap();
+    assert_eq!(done.current, current(0, 0, Use::Sealed));
+    assert_eq!(app.read(&keys, 0).await.unwrap().id(), first.id());
+}
+
+/// An app that lost all of `state-keys/`: a key drawn now would take the
+/// number of one that a backup still holds.
+#[tokio::test]
+async fn an_app_that_lost_its_data_keys_gets_no_others() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    let lost = DataKey::new(0, DataKeyId::new([1; ID_LEN]), &[7; KEY_LEN]);
+    let object = history_object(&app, 0, Some(&lost)).await;
+    let before = all(&app).await;
+    let expected = OperateError::KeysLost(object);
+    assert_eq!(operator.seal(&keys).await, Err(expected.clone()));
+    let rewritten = operator.plan_rewrite(&keys, 0).await.map(drop);
+    assert_eq!(rewritten, Err(expected));
+    assert_eq!(all(&app).await, before);
+}
+
+/// A rotation takes no terminal: a caller says from which number, and of
+/// several one rotates.
+#[tokio::test]
+async fn a_rotation_is_for_any_caller() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    operator.seal(&keys).await.unwrap();
+    let racing = futures_util::future::join_all((0..4).map(|_| operator.rotate(&keys, Some(0))));
+    let mut done = Vec::new();
+    for one in racing.await {
+        match one {
+            Ok(rotated) => done.push(rotated),
+            Err(e) => assert!(
+                matches!(e, OperateError::Keys(StateKeyError::Moved(Some(1)))),
+                "{e}"
+            ),
+        }
+    }
+    assert_eq!(done, [Rotated { from: 0, to: 1 }]);
+    // While the secrets key is being changed, it takes both, and says so.
+    let one = operator.rotate(&keys[..1], None).await.unwrap_err();
+    assert_eq!(
+        one,
+        OperateError::EverySecretsKey(vec![keys[1].id().into()])
+    );
+    let said = one.to_string();
+    assert!(said.contains(keys[1].id()) && said.contains("give both key files"));
+    // Decided on what is not current any more: nothing is drawn.
+    let late = operator.rotate(&keys, Some(0)).await;
+    let moved = StateKeyError::Moved(Some(1));
+    assert_eq!(late, Err(OperateError::Keys(moved)));
+    assert_eq!(app.list().await.unwrap().len(), 2);
+    let next = operator.rotate(&keys, None).await.unwrap();
+    assert_eq!(next, Rotated { from: 1, to: 2 });
+    let line = app.read_current(&keys).await.unwrap().unwrap().0;
+    assert_eq!(line, current(2, 0, Use::Sealed));
+}
+
+fn lost(oldest: u64, give_up_older: bool) -> Lost {
+    Lost {
+        oldest,
+        give_up_older,
+        sealed_only: false,
+    }
+}
+
+/// An app sealed, rotated twice and sealed-only, whose oldest number is 1.
+async fn worn() -> (Arc<Bucket>, StateKeys, Operator, [SecretsKey; 2]) {
+    let (bucket, app, operator) = next_release().await;
+    let keys = two_keys();
+    operator.seal(&keys).await.unwrap();
+    operator.rotate(&keys, None).await.unwrap();
+    let (from, to) = (current(1, 0, Use::Sealed), current(1, 1, Use::SealedOnly));
+    app.advance(&keys, from, to).await.unwrap();
+    operator.rotate(&keys, None).await.unwrap();
+    for number in [1, 2] {
+        let key = app.read(&keys, number).await.unwrap();
+        history_object(&app, number, Some(&key)).await;
+    }
+    (bucket, app, operator, keys)
+}
+
+const DAMAGES: [Option<&[u8]>; 4] = [None, Some(b"damaged"), Some(b"none\n"), Some(b"")];
+
+async fn damage(app: &StateKeys, body: Option<&[u8]>) {
+    match body {
+        Some(body) => put_raw(app, CURRENT, body).await,
+        None => app.store.delete(&app.path(CURRENT)).await.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn a_lost_line_is_written_again_as_the_operator_says() {
+    let too_long = vec![b'x'; MAX_OBJECT + 1];
+    for body in DAMAGES.into_iter().chain([Some(&too_long[..])]) {
+        let (bucket, app, operator, keys) = worn().await;
+        damage(&app, body).await;
+        let before = all(&app).await;
+        let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+        assert_eq!((plan.number, plan.never_used.len()), (2, 0));
+        // It lists what there is, and never says which oldest number to give.
+        let help = plan.oldest_help();
+        for said in ["does not guess", "data keys 0, 1, 2", "sealed under is 1"] {
+            assert!(help.contains(said), "{said}: {help}");
+        }
+        assert_eq!(all(&app).await, before, "a plan wrote");
+        // What cannot be, and what would give up history unless told.
+        let high = operator.rewrite(&keys, &plan, lost(3, true)).await;
+        let error = OperateError::OldestTooHigh {
+            oldest: 3,
+            number: 2,
+        };
+        assert_eq!(high, Err(error));
+        let error = OperateError::OlderObjects {
+            oldest: 2,
+            objects: 1,
+        };
+        assert_eq!(
+            operator.rewrite(&keys, &plan, lost(2, false)).await,
+            Err(error)
+        );
+        assert_eq!(all(&app).await, before);
+
+        let line = operator
+            .rewrite(&keys, &plan, lost(1, false))
+            .await
+            .unwrap();
+        // `sealed`, though it was sealed-only: the command cannot know.
+        assert_eq!(line, current(2, 1, Use::Sealed));
+        for key in &keys {
+            let key = std::slice::from_ref(key);
+            assert_eq!(app.read_current(key).await.unwrap().unwrap().0, line);
+        }
+        assert!(plan.to_text().contains("It will say `sealed`"));
+        let again = operator.plan_rewrite(&keys, 0).await.map(drop);
+        assert_eq!(again, Err(OperateError::LineIsRight(line)));
+        // Written on what was read: not over a line that came since.
+        let late = operator.rewrite(&keys, &plan, lost(0, true)).await;
+        let moved = StateKeyError::Moved(Some(2));
+        assert_eq!(late, Err(OperateError::Keys(moved)));
+        drop(bucket);
+    }
+    let (_, app, operator, keys) = worn().await;
+    damage(&app, None).await;
+    // The key it names is under each secrets key given before it is named.
+    let copy = app.path(&copy_name(2, keys[1].id()));
+    app.store.delete(&copy).await.unwrap();
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    let told = operator.rewrite(&keys, &plan, lost(2, true)).await.unwrap();
+    assert_eq!(told, current(2, 2, Use::Sealed));
+    assert_eq!(app.read_current(&keys[1..]).await.unwrap().unwrap().0, told);
+}
+
+/// A line that says something, and is not authentic: shown, not believed.
+#[tokio::test]
+async fn a_forged_line_is_shown_and_not_believed() {
+    let (_, app, operator, keys) = worn().await;
+    let forged = format!(
+        "{} {}\n",
+        current(2, 2, Use::Unused).text(),
+        "00".repeat(32)
+    );
+    put_raw(&app, CURRENT, forged.as_bytes()).await;
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    let text = plan.to_text();
+    assert!(text.contains("not authentic, says: data key 2, oldest accepted 2, use unused"));
+    let line = operator
+        .rewrite(&keys, &plan, lost(1, false))
+        .await
+        .unwrap();
+    assert_eq!(line, current(2, 1, Use::Sealed));
+}
+
+/// A higher data key that was in use and does not open is one the operator
+/// lacks. One that was only reserved was never in use.
+#[tokio::test]
+async fn a_line_is_not_written_below_a_key_that_was_used() {
+    let third = secrets_key("33");
+    let refused = async |app: &StateKeys, operator: &Operator, keys: &[SecretsKey], said: &str| {
+        let before = all(app).await;
+        match operator.plan_rewrite(keys, 0).await {
+            Err(OperateError::HigherKey {
+                number: 3,
+                highest: 2,
+                why,
+            }) => assert!(why.contains(said), "{said}: {why}"),
+            other => panic!("{said}: {:?}", other.map(drop)),
+        }
+        assert_eq!(all(app).await, before);
+    };
+    // Under a secrets key that was not given: named.
+    let (_, app, operator, keys) = worn().await;
+    let every = [keys[0].clone(), keys[1].clone(), third.clone()];
+    for (name, body) in drawn_by(&third, current(3, 1, Use::SealedOnly)) {
+        put_raw(&app, &name, &body).await;
+    }
+    refused(&app, &operator, &keys, third.id()).await; // `current` is right, but not checked
+    damage(&app, None).await;
+    refused(&app, &operator, &keys, third.id()).await;
+    // Given, it opens, and is the one to name.
+    let plan = operator.plan_rewrite(&every, 0).await.unwrap();
+    assert_eq!(plan.number, 3);
+
+    // Damaged under a key that was given.
+    let (_, app, operator, keys) = worn().await;
+    put_raw(&app, &copy_name(3, keys[0].id()), b"damaged").await;
+    damage(&app, None).await;
+    refused(&app, &operator, &keys, "corrupt").await;
+
+    // Only reserved: said, and passed over, until an object names it.
+    let (_, app, operator, keys) = worn().await;
+    let id = format!("{}\n", "ab".repeat(16));
+    put_raw(&app, &copy_name(3, RESERVATION), id.as_bytes()).await;
+    damage(&app, None).await;
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    assert_eq!((plan.number, &plan.never_used[..]), (2, &[3][..]));
+    assert!(
+        plan.to_text()
+            .contains("Data key 3 is higher and was only reserved")
+    );
+    let beyond = DataKey::new(3, DataKeyId::new([0xab; ID_LEN]), &[7; KEY_LEN]);
+    let object = history_object(&app, 3, Some(&beyond)).await;
+    refused(&app, &operator, &keys, &object).await;
+}
+
+#[tokio::test]
+async fn a_line_is_not_written_for_an_app_that_never_was_sealed() {
+    let (_, app, operator) = next_release().await;
+    let keys = two_keys();
+    let plan = async |keys: &[SecretsKey]| operator.plan_rewrite(keys, 0).await.map(drop);
+    assert_eq!(plan(&keys).await, Err(OperateError::NotSealed));
+    put_raw(&app, CURRENT, NONE).await;
+    assert_eq!(plan(&keys).await, Err(OperateError::NeverSealed));
+    app.first(&keys).await.unwrap();
+    let unused = OperateError::LineIsRight(current(0, 0, Use::Unused));
+    assert_eq!(plan(&keys).await, Err(unused));
+    damage(&app, None).await;
+    let other = plan(&[secrets_key("33")]).await.unwrap_err();
+    assert!(matches!(&other, OperateError::NoKeyOpens(why) if why.contains(keys[0].id())));
+}
+
+/// Live nodes cannot say yet what they saw, so none may be live: before the
+/// plan, and between it and the write.
+#[tokio::test]
+async fn a_line_is_not_written_beside_a_live_node() {
+    let (_, app, operator, keys) = worn().await;
+    damage(&app, None).await;
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    let text = plan.to_text();
+    assert!(text.contains("No node of the app is live"), "{text}");
+    assert!(text.contains("remembers a later line"), "{text}");
+    assert_no_key(&app, &keys, &text).await;
+    live_node(&app, "n1", &format!("{NEXT}.0")).await;
+    let before = all(&app).await;
+    let refused = OperateError::NodesNotAsked(vec!["n1".into()]);
+    let planned = operator.plan_rewrite(&keys, 0).await.map(drop);
+    assert_eq!(planned, Err(refused.clone()));
+    let written = operator.rewrite(&keys, &plan, lost(1, false)).await;
+    assert_eq!(written, Err(refused));
+    assert_eq!(all(&app).await, before);
+}
+
+/// An operator who is sure that the lost line said `sealed-only` says so, and
+/// cannot while that would refuse history that is there.
+#[tokio::test]
+async fn a_line_is_sealed_only_when_the_operator_is_sure() {
+    let sure = Lost {
+        sealed_only: true,
+        ..lost(1, false)
+    };
+    let (_, app, operator, keys) = worn().await;
+    damage(&app, None).await;
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    let line = operator.rewrite(&keys, &plan, sure).await.unwrap();
+    assert_eq!(line, current(2, 1, Use::SealedOnly));
+
+    let (_, app, operator, keys) = worn().await;
+    history_object(&app, 7, None).await;
+    damage(&app, None).await;
+    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+    let refused = operator.rewrite(&keys, &plan, sure).await;
+    assert_eq!(refused, Err(OperateError::PlainObjects(1)));
+}
+
+/// All of `state-keys/` wiped under a sealed history: a status that did not read
+/// the history says so, and one that did does not call the app not sealed.
+#[tokio::test]
+async fn an_app_whose_keys_were_wiped_is_not_called_plain() {
+    let (_, app, _, keys) = worn().await;
+    let folder = StorePath::from(FOLDER);
+    let listed: Vec<_> = app.store.list(Some(&folder)).try_collect().await.unwrap();
+    for one in listed {
+        app.store.delete(&one.location).await.unwrap();
+    }
+    let blind = app.report(&keys, None, 0).await.unwrap();
+    assert!(!blind.is_checked());
+    assert!(blind.to_text().contains("Its history was NOT READ"));
+    assert!(blind.not_checked[0].contains("lost its data keys"));
+    let history = app.history(None).await.unwrap();
+    let read = app.report(&keys, Some(history), 0).await.unwrap();
+    assert_eq!((read.sealed(), read.is_checked()), (None, false));
+    assert!(
+        read.to_text()
+            .contains("BROKEN: it says that it is not sealed")
+    );
+    assert!(read.to_json()["sealed"].is_null());
+    assert!(
+        read.problems[0].contains("are missing"),
+        "{:?}",
+        read.problems
+    );
+}
+
+/// Every write and read of a rewrite fails in every way: the line is the one
+/// asked for or is still lost, no key is lost, and run again it ends.
+#[tokio::test(start_paused = true)]
+async fn no_failure_of_a_rewrite_leaves_another_line() {
+    for body in [None, Some(&b"damaged"[..])] {
+        for fault in FAULTS {
+            for nth in 0.. {
+                let when = format!("{body:?}, {fault:?} at {nth}");
+                let (bucket, app, operator, keys) = worn().await;
+                let mut given = Vec::new();
+                for number in 0..3 {
+                    given.push((number, app.open(&keys, number).await.unwrap()));
+                }
+                damage(&app, body).await;
+                let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+                bucket.broken.lock().unwrap().clear();
+                *bucket.plan() = Plan {
+                    fault: Some((nth, fault)),
+                    ..Plan::default()
+                };
+                let said = operator.rewrite(&keys, &plan, lost(1, false)).await;
+                let met = bucket.heal().await;
+                let wanted = current(2, 1, Use::Sealed);
+                let stands = app.read_current(&keys).await.map(|now| now.unwrap().0);
+                match (&said, &stands) {
+                    (_, Ok(line)) => assert_eq!(*line, wanted, "{when}"),
+                    (Err(_), Err(_)) => {}
+                    (Ok(_), Err(e)) => panic!("{when}: {e}"),
+                }
+                if stands.is_err() {
+                    let plan = operator.plan_rewrite(&keys, 0).await.unwrap();
+                    operator
+                        .rewrite(&keys, &plan, lost(1, false))
+                        .await
+                        .unwrap();
+                }
+                check(&bucket, &keys, &given, &when).await;
+                if !met {
+                    assert!(said.is_ok(), "{when}: {said:?}");
+                    assert!(nth >= 3, "{when}");
+                    break;
+                }
+            }
+        }
+    }
+}

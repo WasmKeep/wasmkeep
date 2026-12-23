@@ -1192,8 +1192,9 @@ pub const FORMATS: &[Format] = &[
     ),
     // An app's data key, wrapped, with its reservation and `current` beside
     // it under `formats/<tenant>/<app>/state-keys/` (ADR 0051): written by
-    // `wasmkeep-server`'s `state_keys`, which nothing calls yet. The word
-    // and `since` change as the row above says.
+    // `wasmkeep-server`'s `state_keys`, whose `operate` asks this row and the
+    // one above, and refuses until [`STATE_SEALING_BUILT`]. The word and
+    // `since` change as the row above says.
     row(
         "wasmkeep-state-key 1",
         m(0, 18),
@@ -1201,6 +1202,20 @@ pub const FORMATS: &[Format] = &[
         "a_wrapped_key_of_a_later_form_is_refused",
     ),
 ];
+
+/// Whether this build seals the state of an app that opts in (ADR 0051):
+/// every reader and every writer of history, on a node and in the CLI, does.
+/// Until then `wasmkeep state seal` and `wasmkeep state rotate-key` refuse,
+/// naming [`STATE_SEALING_RELEASE`]. Set by the change that opens the gate, in
+/// a minor version's first release, and by nothing else: there is no flag or
+/// setting that turns it on.
+pub const STATE_SEALING_BUILT: bool = false;
+
+/// The release that seals state, as a build without it names it: the `since`
+/// of the rows `wasmkeep-sealed 1` and `wasmkeep-state-key 1`, and always
+/// above this build's version while [`STATE_SEALING_BUILT`] is off (a test
+/// holds both).
+pub const STATE_SEALING_RELEASE: Minor = m(0, 18);
 
 /// The row of [`FORMATS`] named `name`.
 pub fn format(name: &str) -> Option<&'static Format> {
