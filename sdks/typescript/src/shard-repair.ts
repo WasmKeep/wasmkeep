@@ -586,7 +586,7 @@ export function repairRun<R extends Checked>(names: Names, io: RepairIo<R>): R {
         const report = io.report();
         if (repairing(report)) {
             if (!io.wait())
-                throw new ShardError('not-built', 'repair is moving a range; run repair again');
+                throw new ShardError('not-built', 'repair is moving a range: keep the map held, and run repair again');
             continue;
         }
         // A clean report may still hold a change the hold must end (#835: a

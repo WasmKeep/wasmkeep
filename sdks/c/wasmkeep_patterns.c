@@ -3080,7 +3080,7 @@ bool wk_shard_repair_run(const wk_shard_names *n, const wk_shard_repair_io *io, 
     if (repairing(&report)) {
       wk_shard_report_free(&report);
       if (!io->wait(io->ctx)) {
-        shard_fail(err, WK_SHARD_NOT_BUILT, "repair is moving a range; run repair again");
+        shard_fail(err, WK_SHARD_NOT_BUILT, "repair is moving a range: keep the map held, and run repair again");
         break;
       }
       continue;

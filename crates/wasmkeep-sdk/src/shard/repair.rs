@@ -996,7 +996,7 @@ pub(crate) fn run(names: &Names, io: &mut impl RepairIo) -> Result<Report, Error
         if repairing(&report) {
             if !io.wait() {
                 return Err(Error::NotBuilt(
-                    "repair is moving a range; run repair again".into(),
+                    "repair is moving a range: keep the map held, and run repair again".into(),
                 ));
             }
             continue;

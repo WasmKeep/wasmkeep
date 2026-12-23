@@ -778,6 +778,9 @@ fix them):
   put back in the middle of a change that its other side has finished: `check` is
   then clean, and writes are lost once the hold is lifted.
 - **Run `check`, then `repair`** (steps 2 to 4), until `check` is clean.
+- **If `repair` stops before its end,** by an error, a time-out or your own hand,
+  keep the map held and run it again. Between two of its steps, two shards can
+  serve one range: only the hold keeps clients away from it.
 - **Only then lift the hold.** While `check` says `lost`, a shard may delete the
   last copy as soon as the hold is gone. If `check` does not get clean, stay held:
   export the shards it names, and restore again to another such moment.
@@ -930,7 +933,8 @@ is retained: `wasmkeep actor export` reads an earlier moment.
      clean map (0.17.1).
 
    It runs `check` again after its steps and returns the last report;
-   run it again if it says a move is still running.
+   run it again, the map still held, if it says a move is still running
+   or stops on an error. The hold is lifted on a clean `check` only.
 5. **Deploy without the hold** once `check` is clean.
 
 ### What is left to you
