@@ -8,6 +8,7 @@
 - Amended 2026-11-19 (0.7.0): an event's end leaves a delivery in flight for the same time alone, a covered or dropped delivery is delivered again, a local redelivery of a time the hold already ran skips the stale-hint clear, and that clear's DELETEs run off the mailbox. See "Amendment of 2026-11-19" below.
 - Amended 2026-11-20 (0.7.0): what `on-alarm` sets or clears is its new alarm, the delivered time included; only an alarm it left untouched is cleared after delivery, and inside `on-alarm` `get-alarm` answers none until the handler touches the alarm. See "Amendment of 2026-11-20" below.
 - Amended 2026-12-18: an alarm moved later by less than a window, the sweep period or the overdue age (a lease period plus grace) if that is shorter, keeps its earlier entry; a delivery that finds its alarm not yet due writes the true entry. An entry is never kept later than its alarm. See "Amendment of 2026-12-18" below.
+- Amended 2026-12-23: a strict actor no longer waits for the DELETE of the entry an event replaced; it runs behind the actor once the replacing segment is in the bucket, at most 64 at once for an app on a node. See "Amendment of 2026-12-23" below.
 - Date: 2026-11-03
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
 
@@ -651,3 +652,41 @@ applies to it.
   sweep, meeting an entry at the committed time while the state names one
   kept earlier, first writes the true entry, as the server's delivery
   does. Every earlier mutant of both models is still caught.
+
+## Amendment of 2026-12-23: the replaced entry goes behind the actor
+
+An event that replaces its alarm's entry makes three requests one after the
+other after its answer in a strict class: the new entry's PUT, the segment's,
+then the DELETE of the entry it replaced. The next event waited for all
+three, and so did the caller of an `exec-durable` or a `flush` that carried a
+new alarm. A batched class has not waited for the DELETE since ADR 0034,
+section 9: it runs on the segment's upload task.
+
+- **The DELETE is decided where it was, and sent behind the actor.** The
+  conditions are read on the actor's path as before: the segment that no
+  longer names the entry is in the bucket (R2; its PUT acknowledged, or in a
+  tenure with a witness, ADR 0046, an empty backlog), the hold is still this
+  node's, and the entry is no newer owner's (R3). Then the actor goes on. At
+  an event's end, in a delivery that writes the true entry, in
+  `exec-durable` and in `flush`.
+- **A late DELETE is nothing new.** A tagged key is never written again (R1),
+  so it can remove no entry but the one it was sent for, however late it
+  lands and whoever owns the actor by then; a request that timed out could
+  already land late. The stale-hint clear has sent its DELETEs this way since
+  the amendment of 2026-11-19.
+- **Still waited for:** a legacy key, which a node of an older version may
+  write again, and the entry of an actor being deleted.
+- **Bounded.** At most 64 such DELETEs of an app are under way on a node. Past that an
+  actor waits for its own, as before: a bucket that answers none slows the
+  actors down instead of piling requests up.
+- **What a stop leaves.** A process that ends drops the DELETEs under way, as
+  it did a batched class's: each leaves an entry no state names, which costs
+  one wake-up when it comes due and is then removed.
+
+Checked by cluster tests (`an_actor_does_not_wait_for_its_replaced_alarm_entry_to_go`,
+`a_replaced_alarm_entry_stays_until_its_segment_is_in_the_bucket`,
+`a_bucket_that_answers_no_delete_slows_actors_down_past_a_bound`), by the
+request ledger (an event queued behind one that sets its alarm again waits for
+two requests, not three), and by `sim/tests/madsim_alarm_index.rs`, whose
+owners now send this DELETE behind their back too: the invariant that a
+committed alarm's named entry exists is checked every 50 ms as before.

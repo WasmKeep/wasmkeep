@@ -20,7 +20,9 @@ use wasmkeep_server::LeaseConfig;
 #[path = "support/operations.rs"]
 mod operations;
 
-use operations::{ASLEEP, AWAKE, Bed, Counts, FIRST, Observed, Pace, SLOW, Settings, TAKEOVER};
+use operations::{
+    ALARMS, ASLEEP, AWAKE, Bed, Counts, FIRST, Observed, Pace, SLOW, Settings, TAKEOVER,
+};
 
 const TABLE: &str = include_str!("request_ledger.md");
 
@@ -188,6 +190,7 @@ async fn requests_of_an_actor_in_use() {
     let mut seen = vec![operations::first(&bed).await];
     seen.extend(operations::awake(&bed, "x").await);
     seen.push(operations::slow(&bed, "slow").await);
+    seen.extend(operations::alarms(&bed, "alarmed").await);
     check(&seen);
 }
 
@@ -209,7 +212,15 @@ async fn requests_of_a_takeover() {
 #[test]
 fn the_table_has_a_line_for_each_operation_and_no_other() {
     let lines: Vec<String> = table(TABLE).into_iter().map(|row| row.operation).collect();
-    let measured: Vec<&str> = [&[FIRST], &AWAKE[..], &[SLOW], &ASLEEP[..], &[TAKEOVER]].concat();
+    let measured: Vec<&str> = [
+        &[FIRST],
+        &AWAKE[..],
+        &[SLOW],
+        &ALARMS[..],
+        &ASLEEP[..],
+        &[TAKEOVER],
+    ]
+    .concat();
     assert_eq!(lines, measured);
 }
 

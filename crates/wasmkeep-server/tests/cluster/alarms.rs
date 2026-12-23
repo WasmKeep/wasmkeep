@@ -1612,3 +1612,148 @@ async fn a_delivery_that_finds_a_kept_entry_early_writes_the_true_one() {
     wait_unindexed(&shared, name, Duration::from_secs(5)).await;
     drop(a);
 }
+
+/// A node, alone, whose alarm-index DELETEs are answered only after
+/// `slow_ms`, with actor `t/x` alarmed a day from now.
+async fn node_with_slow_alarm_deletes(
+    slow_ms: u64,
+    adjust: impl FnOnce(&mut ActorConfig),
+) -> (Node, Arc<Flaky>, tempfile::TempDir) {
+    let flaky = Arc::new(Flaky::new(Arc::new(InMemory::new()), Arc::default()));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let data = tempfile::tempdir().unwrap();
+    let a = node_configured(
+        "a",
+        data.path(),
+        &store,
+        Duration::from_secs(60),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        adjust,
+    )
+    .await;
+    settle().await;
+    let r = send(a.addr, "POST", "/actor/t/x/alarm?in=86400000", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let first = alarm_index(&flaky.inner, |keys| keys.len() == 1).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    // Answered once the event before it is done: its segment is in the bucket.
+    let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    flaky
+        .delay_alarm_deletes_ms
+        .store(slow_ms, Ordering::SeqCst);
+    (a, flaky, data)
+}
+
+/// The replaced entry's DELETE does not hold the actor (ADR 0009, amendment
+/// of 2026-12-23): with DELETEs that take eight seconds, an event that sets
+/// the alarm again, a durable write and a flush that do, and the event
+/// queued behind each, are all answered before the first DELETE is, as the
+/// four entries still there show. Each still goes, but the one the actor's
+/// state names.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_does_not_wait_for_its_replaced_alarm_entry_to_go() {
+    let (a, flaky, _data) = node_with_slow_alarm_deletes(8_000, |_| {}).await;
+    for (path, hours) in [
+        ("alarm?in", 25),
+        ("durable?alarm", 26),
+        ("flush?n=1&alarm", 27),
+    ] {
+        let ms = hours * 3_600_000;
+        let r = send(a.addr, "POST", &format!("/actor/t/x/{path}={ms}"), "").await;
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
+        let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
+        assert_eq!(r.status, 200, "{path}: {}", r.body);
+    }
+    let entries = index_entries_for_x(&flaky.inner).await;
+    assert_eq!(
+        entries.len(),
+        4,
+        "an event waited for a DELETE: {entries:?}"
+    );
+    let named = send(a.addr, "GET", "/actor/t/x/alarm", "").await;
+    let named: u64 = named.body.trim().parse().unwrap();
+    eventually("the three replaced entries went", async || {
+        index_entries_for_x(&flaky.inner).await.len() == 1
+    })
+    .await;
+    let left = index_entries_for_x(&flaky.inner).await;
+    assert_eq!(entry_due(&left[0]), u128::from(named), "{left:?}");
+}
+
+/// An entry goes only once what replaced it is in the bucket: with the
+/// event's segment held, its new entry is listed and the old one stays; a
+/// failed upload gives the actor up and leaves both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_alarm_entry_stays_until_its_segment_is_in_the_bucket() {
+    let (a, flaky, _data) = node_with_slow_alarm_deletes(0, |_| {}).await;
+    let before = index_entries_for_x(&flaky.inner).await;
+    flaky.hold_wal_puts.send_replace(true);
+    let r = send(a.addr, "POST", "/actor/t/x/alarm?in=176400000", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    eventually("the segment waits at the bucket", async || {
+        flaky.held_wal_puts.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = index_entries_for_x(&flaky.inner).await;
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!(held.contains(&before[0]), "removed too early: {held:?}");
+    flaky.hold_wal_puts.send_replace(false);
+    eventually("the replaced entry went", async || {
+        let left = index_entries_for_x(&flaky.inner).await;
+        left.len() == 1 && left != before
+    })
+    .await;
+    let before = index_entries_for_x(&flaky.inner).await;
+
+    flaky.fail_wal.store(3, Ordering::SeqCst);
+    let r = send(a.addr, "POST", "/actor/t/x/alarm?in=266400000", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    eventually("x was given up", async || {
+        flaky.fail_wal.load(Ordering::SeqCst) == 0
+            && owner_record(&flaky.inner, "x")
+                .await
+                .is_some_and(|(holder, _)| holder.is_none())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let left = index_entries_for_x(&flaky.inner).await;
+    assert!(left.contains(&before[0]), "the state names it: {left:?}");
+}
+
+/// The DELETEs actors do not wait for are bounded on a node: with 64 that
+/// the bucket does not answer, the next actor waits for its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bucket_that_answers_no_delete_slows_actors_down_past_a_bound() {
+    let (a, flaky, _data) = node_with_slow_alarm_deletes(8_000, |_| {}).await;
+    let started = std::time::Instant::now();
+    for n in 0..64_u64 {
+        let ms = (48 + n) * 3_600_000;
+        let r = send(a.addr, "POST", &format!("/actor/t/x/alarm?in={ms}"), "").await;
+        assert_eq!(r.status, 200, "{n}: {}", r.body);
+    }
+    let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!(r.status, 200);
+    assert!(
+        started.elapsed() < Duration::from_millis(7_500),
+        "this machine is too busy for 64 events before the first DELETE is answered"
+    );
+    let r = send(a.addr, "POST", "/actor/t/x/alarm?in=720000000", "").await;
+    assert_eq!(r.status, 200);
+    let sent = std::time::Instant::now();
+    let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!(r.status, 200);
+    assert!(
+        sent.elapsed() > Duration::from_millis(2_000),
+        "the 65th was not waited for: {:?}",
+        sent.elapsed()
+    );
+    eventually("every replaced entry went", async || {
+        index_entries_for_x(&flaky.inner).await.len() == 1
+    })
+    .await;
+}

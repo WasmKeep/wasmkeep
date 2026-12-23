@@ -1974,7 +1974,7 @@ impl ActorState {
             return Err(format!("removing the actor's files: {e}"));
         }
         // Only once the delete is in the bucket.
-        self.retire_alarm_entry(stale).await;
+        self.retire_alarm_entry_now(stale).await;
         if !files_removed {
             // The old files are still here: give the actor up, so its
             // next event restores from the bucket, which sets them
@@ -2692,7 +2692,7 @@ impl ActorState {
                         crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "deleting the actor database failed after a durable delete; the bucket records it empty anyway");
                     }
                     self.after_durable_delete(empty).await;
-                    self.retire_alarm_entry(stale).await;
+                    self.retire_alarm_entry_now(stale).await;
                     self.live = None;
                     self.db = None;
                     // Flushed: the reset is the acknowledged head (ADR
