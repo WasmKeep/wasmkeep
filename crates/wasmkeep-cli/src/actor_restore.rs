@@ -199,17 +199,20 @@ async fn execute(
         move |db: &mut wasmkeep_storage::ActorDb| restore_guard::member(db, &class, &name)
     };
     let member = match member {
+        Ok(Some(member)) => Ok(Some(member)),
         // What it is now; not whether a change ran at the moment asked for.
-        Ok(None) => {
+        then => {
             let now = read_at(&store, &root, &address, Point::Head, of()).await;
-            now.map(|member| {
-                member.map(|mut m| {
+            match now {
+                Ok(Some(mut m)) => {
                     m.changing = false;
-                    m
-                })
-            })
+                    Ok(Some(m))
+                }
+                // Neither shows a part: what could not be read then is said.
+                Ok(None) => then,
+                Err(e) => Err(e),
+            }
         }
-        member => member,
     };
     let member = member.unwrap_or_else(|e| {
         let actor = address.to_string();
@@ -505,6 +508,13 @@ mod tests {
     /// cannot be read, the restore, which may be the way to mend it, goes on.
     #[tokio::test]
     async fn a_shard_put_back_to_before_its_map_is_known_by_its_latest_state() {
+        // Its staged database holds none of the tables, or one of the app's
+        // own that bears such a name.
+        for own in ["data", "wasmkeep_shard_keeper"] {
+            put_back_to_before_its_map(own).await;
+        }
+    }
+    async fn put_back_to_before_its_map(own: &str) {
         use object_store::{ObjectStoreExt as _, path::Path};
         let store: std::sync::Arc<dyn object_store::ObjectStore> =
             std::sync::Arc::new(object_store::memory::InMemory::new());
@@ -522,7 +532,8 @@ mod tests {
             let key = Path::from(format!("state/t/a/actors/kv/users.1/{file}.ltx"));
             store.put(&key, bytes.into()).await.unwrap();
         };
-        db.exec("CREATE TABLE data (n INTEGER)", &[]).unwrap();
+        db.exec(&format!("CREATE TABLE {own} (n INTEGER)"), &[])
+            .unwrap();
         db.start_capture().unwrap();
         let first = db.snapshot().unwrap().to_ltx(1, 1, 1).unwrap();
         put("snapshot/0000000000000001-0000000000000001", first).await;

@@ -63,8 +63,10 @@ impl Changes {
     ///
     /// A keeper forgets its oldest requests, the ones it refused counted
     /// with the changes. They are numbered one by one, so the list is whole
-    /// from the last gap on. One that was itself put back may have forgotten
-    /// any: a restore before 0.18 left no trace of itself.
+    /// from the last gap on. A refused one is written while another change
+    /// runs, whose own row can be gone: only a change that was let in shows
+    /// that none ran before it. One that was itself put back may have
+    /// forgotten any: a restore before 0.18 left no trace of itself.
     pub(crate) fn of(db: &mut ActorDb) -> anyhow::Result<Self> {
         let rows = rows(
             db,
@@ -87,11 +89,16 @@ impl Changes {
             let (Some(seq), Some(begun)) = (int(row.first()), int(row.get(2))) else {
                 anyhow::bail!("a row of the keeper's list does not read");
             };
+            let granted = int(row.get(1)).is_some();
             if next.is_none_or(|n| n == seq) {
                 next = Some(seq - 1);
-                since = Some(if seq == 1 { i64::MIN } else { begun });
+                if seq == 1 {
+                    since = Some(i64::MIN);
+                } else if granted {
+                    since = Some(begun);
+                }
             }
-            if int(row.get(1)).is_some() {
+            if granted {
                 all.push((begun, int(row.get(3))));
             }
         }
@@ -113,7 +120,9 @@ impl Changes {
             return Near::Busy;
         }
         match self.since {
-            None => Near::Unknown("the keeper was itself put back, or is not there"),
+            None => Near::Unknown(
+                "the keeper was itself put back, is not there, or lists only requests it refused",
+            ),
             Some(since) if ms < since => {
                 Near::Unknown("it is older than the changes the keeper still lists")
             }
@@ -187,6 +196,18 @@ fn time(ms: i64) -> String {
     })
 }
 
+/// The age of a deploy, by this machine's clock against the bucket's.
+fn ago(seconds: i64) -> String {
+    if seconds >= 0 {
+        return format!("{seconds} s ago");
+    }
+    format!(
+        "{} s in the future by this machine's clock, which is likely behind: set it right, or run \
+         this from another machine",
+        seconds.unsigned_abs()
+    )
+}
+
 /// What `sql` gives, or nothing if `table` is not there.
 fn rows(db: &mut ActorDb, table: &str, sql: &str) -> anyhow::Result<Vec<Vec<SqlValue>>> {
     let there = db.query(
@@ -210,43 +231,73 @@ fn shard_name(name: &str) -> Option<&str> {
 /// What the actor `class/name` is, by the tables its database holds: those
 /// of the Rust and TypeScript SDKs, which share them. The name alone proves
 /// nothing (`cart/user.42`), and a directory is also a pattern of its own.
+///
+/// Each part is judged on its own: a table of the app's own that bears the
+/// name of another part's does not hide what the actor is.
 pub(crate) fn member(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Member>> {
-    let mut rows = |table: &str, sql: &str| rows(db, table, sql);
-    let of = |part, class: &str, map: &str, changing| {
-        Some(Member {
-            part,
-            class: class.to_owned(),
-            map: map.to_owned(),
-            changing,
-        })
-    };
+    let mut unread = None;
+    for part in [keeper, shard, directory] {
+        match part(db, class, name) {
+            Ok(None) => {}
+            Ok(member) => return Ok(member),
+            Err(e) => unread = unread.or(Some(e)),
+        }
+    }
+    unread.map_or(Ok(None), Err)
+}
+
+fn keeper(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Member>> {
     let keeper = rows(
+        db,
         "wasmkeep_shard_keeper",
         "SELECT current FROM wasmkeep_shard_keeper",
     )?;
-    if let Some(row) = keeper.first() {
-        let changing = row.first().is_some_and(|v| *v != SqlValue::Null);
-        return Ok(of(Part::Keeper, class, name, changing));
+    Ok(keeper.first().map(|row| Member {
+        part: Part::Keeper,
+        class: class.to_owned(),
+        map: name.to_owned(),
+        changing: row.first().is_some_and(|v| *v != SqlValue::Null),
+    }))
+}
+
+fn shard(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Member>> {
+    let Some(map) = shard_name(name) else {
+        return Ok(None);
+    };
+    let meta = rows(
+        db,
+        "wasmkeep_shard_meta",
+        "SELECT id FROM wasmkeep_shard_meta",
+    )?;
+    let ranges = rows(
+        db,
+        "wasmkeep_shard_ranges",
+        "SELECT 1 FROM wasmkeep_shard_ranges LIMIT 1",
+    )?;
+    if meta.is_empty() && ranges.is_empty() {
+        return Ok(None);
     }
-    if let Some(map) = shard_name(name) {
-        let meta = rows("wasmkeep_shard_meta", "SELECT id FROM wasmkeep_shard_meta")?;
-        let ranges = rows(
-            "wasmkeep_shard_ranges",
-            "SELECT 1 FROM wasmkeep_shard_ranges LIMIT 1",
-        )?;
-        if !meta.is_empty() || !ranges.is_empty() {
-            let change = rows(
-                "wasmkeep_shard_change",
-                "SELECT 1 FROM wasmkeep_shard_change LIMIT 1",
-            )?;
-            return Ok(of(Part::Shard, class, map, !change.is_empty()));
-        }
-    }
+    let change = rows(
+        db,
+        "wasmkeep_shard_change",
+        "SELECT 1 FROM wasmkeep_shard_change LIMIT 1",
+    )?;
+    Ok(Some(Member {
+        part: Part::Shard,
+        class: class.to_owned(),
+        map: map.to_owned(),
+        changing: !change.is_empty(),
+    }))
+}
+
+fn directory(db: &mut ActorDb, _: &str, _: &str) -> anyhow::Result<Option<Member>> {
     let owner = rows(
+        db,
         "wasmkeep_directory_map",
         "SELECT owner FROM wasmkeep_directory_map",
     )?;
     let target = rows(
+        db,
         "wasmkeep_directory_entries",
         "SELECT target FROM wasmkeep_directory_entries LIMIT 1",
     )?;
@@ -262,7 +313,12 @@ pub(crate) fn member(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Resul
         let map = shard_name(name)?;
         let keeper = format!("{class}/{map}");
         let owned = owner == keeper || owner.ends_with(&format!("/{keeper}"));
-        owned.then(|| of(Part::Directory, class, map, false))?
+        owned.then(|| Member {
+            part: Part::Directory,
+            class: class.to_owned(),
+            map: map.to_owned(),
+            changing: false,
+        })
     }))
 }
 
@@ -319,9 +375,12 @@ impl Asked<'_> {
                 time(ms)
             );
         }
-        if before.is_none() && after.is_none() {
+        if before.is_none() && after.is_none() && !self.accepted {
             text += " The keeper's status lists the last changes: choose a moment at least 30 s \
                      from any.";
+        }
+        if self.accepted {
+            return text;
         }
         text + " Only the way out of a range that check says is lost, stale or served by two is a \
                 restore into or beside a change: for that one, with the map held, this refusal is \
@@ -398,15 +457,14 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
             && !asked.accepted
         {
             bail!(
-                "{what}, which is held, by a configuration deployed {age} s ago. A call sent \
-                 before every node took it can still arrive. Wait until at least 30 s after the \
-                 last node has taken it, then run this again. Nothing was changed."
+                "{what}, which is held, by a configuration deployed {}. A call sent before \
+                 every node took it can still arrive. Wait until at least 30 s after the last \
+                 node has taken it, then run this again. To restore without the wait, and lose \
+                 what that can lose: --accept-lost-writes. Nothing was changed.",
+                ago(age)
             );
         }
-        let age = age.map_or_else(
-            || "at a time that could not be read".to_owned(),
-            |age| format!("{age} s ago"),
-        );
+        let age = age.map_or_else(|| "at a time that could not be read".to_owned(), ago);
         println!(
             "{what}, which is held: {HOLD} names it in the configuration deployed {age}. A node's \
              own --env, or a secret of that name, wins over it, and this command sees neither. \
@@ -530,6 +588,12 @@ mod tests {
         assert_eq!(keeper("7"), part(Part::Keeper, true));
         assert_eq!(of("kv", "users", &[KEEPER]), None);
 
+        // Beside a table of the app's own that bears another part's name.
+        let own = "CREATE TABLE wasmkeep_shard_keeper (note TEXT)";
+        assert_eq!(of("kv", "users.3", &[own, META, row]), shard);
+        let alone = |db: &mut ActorDb| member(db, "kv", "users.3").is_err();
+        assert!(database("kv", "users.3", &[own], alone));
+
         let directory = |owner: &str, target: &str| {
             let map = format!("INSERT INTO wasmkeep_directory_map VALUES (1, '{owner}')");
             let entry =
@@ -566,6 +630,15 @@ mod tests {
         ] {
             assert_eq!(names(value, "users"), held, "{value:?}");
         }
+    }
+
+    /// A clock that is behind would refuse again and again: it is named.
+    #[test]
+    fn a_deploy_in_the_future_is_a_clock_that_is_behind() {
+        assert_eq!(ago(12), "12 s ago");
+        let behind = ago(-90);
+        assert!(behind.starts_with("90 s in the future"), "{behind}");
+        assert!(behind.contains("clock"), "{behind}");
     }
 
     fn listed(all: &[(i64, Option<i64>)], since: Option<i64>) -> Changes {
@@ -623,7 +696,7 @@ mod tests {
         // The oldest are gone: refusals took their room. One kept for its
         // caller stands before the gap, and vouches for nothing.
         let gap = grants(
-            "(7, 1, 1000000, 1001000), (90, NULL, 5000000, NULL), (91, 9, 6000000, 6001000)",
+            "(7, 1, 1000000, 1001000), (90, 8, 5000000, 5000100), (91, 9, 6000000, 6001000)",
             &[],
         );
         let gap = gap.unwrap();
@@ -638,6 +711,17 @@ mod tests {
         let mut early = gap;
         early.since = Some(5_990_000);
         assert_eq!(early.quiet_around(6_000_500)[0], None);
+        // One change ran from 1,000,000 to 10,000,000. The requests refused
+        // in it took the room of its own row: they vouch for nothing.
+        let refused: Vec<_> = (35..=290)
+            .map(|n| format!("({n}, NULL, {}, NULL)", 1_000_000 + n * 31_000))
+            .collect();
+        let only = grants(&refused.join(", "), &[]).unwrap();
+        assert_eq!(only, listed(&[], None));
+        let next = format!("{}, (291, 2, 11000000, 11001000)", refused.join(", "));
+        let next = grants(&next, &[]).unwrap();
+        assert_eq!(next.since, Some(11_000_000));
+        assert!(matches!(next.at(9_500_000), Near::Unknown(_)));
         // Not a keeper; a keeper asked nothing yet; one put back.
         let not = database("kv", "users", &[], |db| Changes::of(db).unwrap());
         assert_eq!(not, listed(&[], None));
