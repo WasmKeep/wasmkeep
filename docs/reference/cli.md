@@ -714,7 +714,7 @@ Usage: `wasmkeep state status [OPTIONS] --bucket <BUCKET> --app <APP>`
 
 #### `wasmkeep state seal`
 
-Encrypt an app's state in the bucket from now on, for good.
+Refused by this version: it encrypts nothing.
 
 Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-key <FILE>`
 
@@ -731,7 +731,7 @@ Usage: `wasmkeep state seal [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-ke
 
 #### `wasmkeep state rotate-key`
 
-Draw a new data key for an app: new state is encrypted under it, and what is there stays under the keys before.
+Refused by this version, as `state seal` is.
 
 Usage: `wasmkeep state rotate-key [OPTIONS] --bucket <BUCKET> --app <APP> --secrets-key <FILE>`
 

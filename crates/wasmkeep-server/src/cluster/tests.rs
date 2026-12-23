@@ -5206,7 +5206,7 @@ async fn a_re_acquire_inherits_the_head_its_predecessor_froze() {
 #[tokio::test]
 async fn a_floor_above_this_version_stops_the_start() {
     use wasmkeep_cluster::app_format::floor::{self, Minor};
-    let this = Minor::of_version(env!("CARGO_PKG_VERSION")).unwrap();
+    let this: Minor = wasmkeep_cluster::upgrade::this_minor().unwrap();
     let key = StorePath::from(floor::key("", "t", "default"));
     let above = Minor {
         minor: this.minor + 1,
@@ -5278,7 +5278,7 @@ async fn a_floor_above_this_version_stops_the_start() {
 async fn the_floor_read_after_the_first_write_waits_for_an_answer() {
     use wasmkeep_cluster::app_format::floor::{self, Minor};
     use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState};
-    let this = Minor::of_version(env!("CARGO_PKG_VERSION")).unwrap();
+    let this: Minor = wasmkeep_cluster::upgrade::this_minor().unwrap();
     let key = StorePath::from(floor::key("", "t", "default"));
     let above = Minor {
         minor: this.minor + 1,

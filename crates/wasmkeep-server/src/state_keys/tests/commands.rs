@@ -1623,7 +1623,7 @@ async fn an_app_is_sealed_once_and_for_good() {
     // A node that does not say what it holds; one of the version before.
     live_node(&app, "n1", &format!("{NEXT}.0")).await;
     refused("do not say which secrets keys they hold").await;
-    live_node(&app, "n1", "0.17.5").await;
+    live_node(&app, "n1", &format!("{}.5", NEXT.previous().unwrap())).await;
     refused("needs every live node at").await;
     let node = StorePath::from("prod/nodes/n1");
     app.store.delete(&node).await.unwrap();
