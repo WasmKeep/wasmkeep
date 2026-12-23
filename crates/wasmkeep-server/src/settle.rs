@@ -22,7 +22,9 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
-use object_store::client::{HttpClient, HttpError, HttpRequest, HttpResponse, HttpService};
+use object_store::client::{
+    HttpClient, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -45,6 +47,8 @@ struct State {
     unsettled_ms: Option<u64>,
     /// Answers that asked to slow down (503, 429), of reads too.
     throttled: u64,
+    /// Attempts that ran out of time, of reads too.
+    timed_out: u64,
 }
 
 impl Settle {
@@ -85,8 +89,24 @@ impl Settle {
             .throttled
     }
 
+    /// How many HTTP attempts so far ran out of time before their answer, as
+    /// [`Self::throttled`] counts: too much was sent at once for the network.
+    #[must_use]
+    pub fn timed_out(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .timed_out
+    }
+
     fn saw(&self, result: &std::result::Result<HttpResponse, HttpError>) {
         use http::StatusCode;
+        if matches!(result, Err(e) if e.kind() == HttpErrorKind::Timeout) {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .timed_out += 1;
+        }
         if matches!(result, Ok(r) if [StatusCode::SERVICE_UNAVAILABLE, StatusCode::TOO_MANY_REQUESTS].contains(&r.status()))
         {
             self.state

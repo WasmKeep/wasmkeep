@@ -34,6 +34,8 @@ struct Log {
     now: usize,
     /// The next deletion is answered 503.
     slow_delete: bool,
+    /// The next PUT under this prefix takes 3 s.
+    slow_put: Option<String>,
 }
 
 /// Where a multipart upload fails.
@@ -124,6 +126,11 @@ impl S3 {
         self.log.lock().unwrap().slow_delete = true;
     }
 
+    /// Takes 3 s, then answers, for the next PUT under `prefix`, once.
+    pub fn stall_next_put(&self, prefix: &str) {
+        self.log.lock().unwrap().slow_put = Some(prefix.to_owned());
+    }
+
     pub fn fail_upload(&self, fail: Option<FailUpload>) {
         self.log.lock().unwrap().fail_upload = fail;
     }
@@ -210,6 +217,14 @@ impl S3 {
                 log.most.map(|most| log.now > most)
             }
         };
+        let stalled = {
+            let mut log = self.log.lock().unwrap();
+            let slow = |prefix: &String| key.as_ref().is_some_and(|k| k.starts_with(prefix));
+            method == "PUT" && log.slow_put.take_if(|prefix| slow(prefix)).is_some()
+        };
+        if stalled {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
         if most == Some(false) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }

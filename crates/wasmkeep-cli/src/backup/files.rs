@@ -98,6 +98,7 @@ pub(super) async fn entries(store: &Store, dp: &str, app: &Value) -> anyhow::Res
     );
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut names = BTreeSet::new();
     for chunk in chunks.as_array().context("invalid manifest files")? {
         let path = text(chunk, "key")?;
         ensure!(
@@ -106,7 +107,9 @@ pub(super) async fn entries(store: &Store, dp: &str, app: &Value) -> anyhow::Res
         );
         let value = checked_json(store, path, text(chunk, "sha256")?).await?;
         for entry in value.as_array().context("file chunk is not an array")? {
-            check_rel(text(entry, "rel")?)?;
+            let rel = text(entry, "rel")?;
+            check_rel(rel)?;
+            ensure!(names.insert(rel.to_owned()), "duplicate file: {rel}");
             text(entry, "sha256")?;
             number(entry, "size")?;
             out.push(entry.clone());
@@ -153,6 +156,7 @@ pub(super) async fn copy_app(
     previous: &BTreeMap<String, Value>,
     cache: Option<&std::path::Path>,
     epoch: Option<&str>,
+    lanes: &Lanes,
 ) -> anyhow::Result<Value> {
     // A restore's undo run copies the epoch from before that restore wrote
     // `restored` (its journal recorded it); every other run the current one.
@@ -174,7 +178,12 @@ pub(super) async fn copy_app(
             if let Some(old) = old.filter(|old| same(&meta, old)) {
                 return Ok(Some(old));
             }
-            let Some(mut entry) = copy_in(source, &meta, dest, dp, cache).await? else {
+            let copied = lanes
+                .carry(held(meta.size), async || {
+                    copy_in(source, &meta, dest, dp, cache).await
+                })
+                .await?;
+            let Some(mut entry) = copied else {
                 return Ok(None);
             };
             entry["rel"] = json!(rel);
@@ -198,6 +207,12 @@ pub(super) async fn copy_app(
         chunks.push(flush(dest, run_base, tenant, app, chunks.len(), &mut chunk).await?);
     }
     Ok(json!({"blob_epoch":epoch,"files":chunks,"file_count":count}))
+}
+
+/// What a file on its way holds in memory: all of it, or of a larger one a
+/// part on its way and one filling.
+fn held(size: u64) -> u64 {
+    size.min(2 * SPOOL_FROM as u64)
 }
 
 async fn flush(
@@ -335,9 +350,9 @@ pub(super) async fn verify(
                 hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
                 "invalid file digest"
             );
-            let _flight = lanes.start(0).await?;
-            let meta = store
-                .head(&Key::from(key(dp, &format!("data/{hash}"))))
+            let path = Key::from(key(dp, &format!("data/{hash}")));
+            let meta = lanes
+                .carry(0, async || Ok(store.head(&path).await?))
                 .await
                 .with_context(|| format!("missing file object {hash}"))?;
             ensure!(
@@ -382,19 +397,14 @@ pub(super) async fn restore_app(
             if let Some(ctype) = entry["content_type"].as_str() {
                 attributes.insert(Attribute::ContentType, ctype.to_owned().into());
             }
-            // A larger file goes in parts: one on its way, one filling.
-            let held = number(entry, "size")?.min(2 * SPOOL_FROM as u64);
-            let _flight = lanes.start(held).await?;
-            copy_out(
-                archive,
-                &key(ap, &format!("data/{}", text(entry, "sha256")?)),
-                text(entry, "sha256")?,
-                target,
-                &Key::parse(key(state, &format!("blobs/{epoch}/{rel}")))?,
-                attributes,
-                lanes,
-            )
-            .await?;
+            let hash = text(entry, "sha256")?;
+            let from = key(ap, &format!("data/{hash}"));
+            let to = Key::parse(key(state, &format!("blobs/{epoch}/{rel}")))?;
+            lanes
+                .carry(held(number(entry, "size")?), async || {
+                    copy_out(archive, &from, hash, target, &to, attributes.clone(), lanes).await
+                })
+                .await?;
             lanes.did(0, 1);
             Ok(())
         })

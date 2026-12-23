@@ -4,6 +4,7 @@ use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_ke
 use wasmkeep_storage::{StateDir, Storage, StorageConfig};
 
 mod from_env;
+mod late;
 mod moved;
 mod parallel;
 mod s3;
@@ -789,19 +790,9 @@ async fn chunks_stay_below_loader_cap() {
     let mut actors = vec![
         json!({"prefix":"large", "objects": {"one": "x".repeat(3 << 20), "two": "y".repeat(3 << 20)}}),
     ];
-    let mut writes = Vec::new();
-    flush_chunk(
-        &dest,
-        "runs/test",
-        &mut chunks,
-        &mut actors,
-        &Lanes::one(),
-        &mut writes,
-    )
-    .await
-    .unwrap();
-    // One at a time leaves none for later, as `backup create` counts on.
-    assert!(writes.is_empty());
+    flush_chunk(&dest, "runs/test", &mut chunks, &mut actors, &mut None)
+        .await
+        .unwrap();
     for chunk in chunks {
         checked_json(
             &dest,

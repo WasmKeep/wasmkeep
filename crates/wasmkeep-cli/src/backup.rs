@@ -867,9 +867,8 @@ async fn load_with_budget(
     lanes.step("reading the backup's index", 0, chunks.len() as u64);
     let mut chunks = futures_util::stream::iter(chunks)
         .map(|(own, hash)| async move {
-            let _flight = lanes.start(1 << 20).await?;
             lanes
-                .patient(async || checked_json(store, &own, hash).await)
+                .carry(1 << 20, async || checked_json(store, &own, hash).await)
                 .await
         })
         .buffered(lanes.width());
@@ -1333,7 +1332,14 @@ async fn verify_actor_in(
             objects.keys().map(String::as_str),
         ))
         .await?;
-    let near = lanes::Near::of(lanes, store, prefix, actor).await?;
+    let (near, database) = lanes::Near::of(lanes, store, prefix, objects.values()).await?;
+    // A replay copies the plan beside its database; the ranges keep a second
+    // database where a snapshot meets the segments below it.
+    let plan = array(actor, "plan")?.iter().filter_map(Value::as_str);
+    let copies = lanes::archived_bytes(actor, plan);
+    let _databases = lanes
+        .databases(database.saturating_mul(2).saturating_add(copies))
+        .await?;
     verify_actor(&near, prefix, actor).await
 }
 
@@ -2114,18 +2120,45 @@ async fn app_metadata(
     }
     Ok(json!({"app":format!("{tenant}/{app}"),"objects":objects.into_values().collect::<Vec<_>>()}))
 }
-/// Writes the chunks [`flush_chunk`] named and left for later.
-async fn write_chunks(
-    dest: &Store,
-    lanes: &Lanes,
-    writes: &mut Vec<(String, Vec<u8>)>,
-) -> anyhow::Result<()> {
-    lanes
-        .each(writes.drain(..), |(path, bytes)| async move {
-            let _flight = lanes.start(bytes.len() as u64).await?;
-            put(dest, &path, bytes, false).await
-        })
-        .await
+/// Index chunks [`flush_chunk`] named, kept in a scratch directory until the
+/// actors are copied, then written several at once: a copy still under way
+/// holds its place among the requests, which these would wait for.
+struct LateChunks {
+    dir: tempfile::TempDir,
+    chunks: Vec<(String, u64)>,
+}
+
+impl LateChunks {
+    /// `None`: each is written as it is named, as `backup create` does.
+    fn of(lanes: &Lanes) -> anyhow::Result<Option<Self>> {
+        if lanes.width() == 1 {
+            return Ok(None);
+        }
+        let (dir, chunks) = (crate::private_tempdir()?, Vec::new());
+        Ok(Some(Self { dir, chunks }))
+    }
+
+    fn keep(&mut self, path: String, bytes: &[u8]) -> anyhow::Result<()> {
+        std::fs::write(self.dir.path().join(self.chunks.len().to_string()), bytes)?;
+        self.chunks.push((path, bytes.len() as u64));
+        Ok(())
+    }
+
+    async fn write(&self, dest: &Store, lanes: &Lanes) -> anyhow::Result<()> {
+        lanes
+            .each(
+                self.chunks.iter().enumerate(),
+                |(n, (path, size))| async move {
+                    let bytes = std::fs::read(self.dir.path().join(n.to_string()))?;
+                    lanes
+                        .carry(*size, async || {
+                            restore::same_or_create(dest, path, bytes.clone()).await
+                        })
+                        .await
+                },
+            )
+            .await
+    }
 }
 
 async fn flush_chunk(
@@ -2133,8 +2166,7 @@ async fn flush_chunk(
     base: &str,
     chunks: &mut Vec<Value>,
     actors: &mut Vec<Value>,
-    lanes: &Lanes,
-    writes: &mut Vec<(String, Vec<u8>)>,
+    late: &mut Option<LateChunks>,
 ) -> anyhow::Result<()> {
     if actors.is_empty() {
         return Ok(());
@@ -2161,9 +2193,9 @@ async fn flush_chunk(
             let path = key(base, &format!("actors/{:08}", chunks.len()));
             let bytes = encode_bounded(&record, META_MAX - 1)?;
             chunks.push(json!({"key":path,"sha256":digest(&bytes)}));
-            writes.push((path, bytes));
-            if writes.len() >= lanes.width() {
-                write_chunks(dest, lanes, writes).await?;
+            match late {
+                Some(late) => late.keep(path, &bytes)?,
+                None => put(dest, &path, bytes, false).await?,
             }
             rest = tail;
             part += 1;
@@ -2283,7 +2315,7 @@ async fn create_undo(
     let mut actors = Vec::new();
     let mut actor_count = 0usize;
     let mut chunks = Vec::new();
-    let mut chunk_writes = Vec::new();
+    let mut late_chunks = LateChunks::of(lanes)?;
     let mut failures = Vec::new();
     let mut app_records = Vec::new();
     let mut floors = false;
@@ -2309,7 +2341,19 @@ async fn create_undo(
                         .map(|path| disk_actor(path))
                         .transpose()?
                         .filter(|actor| actor["status"] == "copied");
-                    let result = copier.actor(&actor_prefix, group, previous.as_ref()).await;
+                    let previous = previous.as_ref();
+                    // Its requests follow each other: one place, for the
+                    // largest object it may carry.
+                    let result = if lanes.width() == 1 {
+                        copier.actor(&actor_prefix, group, previous).await
+                    } else {
+                        let largest = group.values().map(|m| m.size).max().unwrap_or(0);
+                        lanes
+                            .carry(largest, async || {
+                                copier.actor(&actor_prefix, group.clone(), previous).await
+                            })
+                            .await
+                    };
                     Ok::<_, anyhow::Error>((actor_prefix, result))
                 }
             })
@@ -2372,15 +2416,7 @@ async fn create_undo(
             members.insert(actor_prefix, actor["status"].clone());
             actor_count += 1;
             actors.push(actor);
-            flush_chunk(
-                dest,
-                &base,
-                &mut chunks,
-                &mut actors,
-                lanes,
-                &mut chunk_writes,
-            )
-            .await?;
+            flush_chunk(dest, &base, &mut chunks, &mut actors, &mut late_chunks).await?;
             lanes.did(1, 0);
         }
         let mut previous_files = BTreeMap::new();
@@ -2404,6 +2440,7 @@ async fn create_undo(
             &previous_files,
             args.cache.as_deref(),
             files_epoch.as_deref(),
+            lanes,
         )
         .await?;
         drop(previous_files);
@@ -2451,7 +2488,9 @@ async fn create_undo(
         app_records.push(json!({"key":path,"sha256":hash}));
     }
     // Every chunk is in before the run can be complete.
-    write_chunks(dest, lanes, &mut chunk_writes).await?;
+    if let Some(late) = &late_chunks {
+        late.write(dest, lanes).await?;
+    }
     // Serialize publication with deletion, including the complete -> latest gap.
     let publication_lock = key(dp, "prune-lock");
     let (lock_version, lock_nonce) = restore::acquire_lock(
@@ -2568,8 +2607,11 @@ async fn verify_app(
     lanes.step("verifying the backup's deploy", 0, objects.len() as u64);
     lanes
         .each(objects.values(), |object| async move {
-            let _flight = lanes.start(number(object, "size")?).await?;
-            lanes.blob(store, dp, object).await?;
+            lanes
+                .carry(number(object, "size")?, async || {
+                    blob(store, dp, object).await
+                })
+                .await?;
             lanes.did(0, 1);
             Ok(())
         })

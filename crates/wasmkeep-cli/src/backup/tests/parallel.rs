@@ -179,7 +179,7 @@ impl ObjectStore for Busy {
     }
 }
 
-fn segment(txid: u64) -> String {
+pub(super) fn segment(txid: u64) -> String {
     segment_key(&Segment {
         id: SegmentId {
             generation: 1,
@@ -243,20 +243,31 @@ async fn history(
 
 /// A small app with one of each: a snapshot with its boundary and segments,
 /// segments alone, actors of one object, alarms, files, assets, secrets.
-struct App {
+pub(super) struct App {
     _dir: tempfile::TempDir,
     storage: Storage,
-    source: Arc<InMemory>,
-    archive: Arc<InMemory>,
+    pub(super) source: Arc<InMemory>,
+    pub(super) archive: Arc<InMemory>,
     run: String,
 }
 
-fn dynamic(store: &Arc<InMemory>) -> Store {
+pub(super) fn dynamic(store: &Arc<InMemory>) -> Store {
     Arc::<InMemory>::clone(store)
 }
 
 impl App {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
+        Self::of(Arc::new(InMemory::new()), async |store, storage| {
+            history(store, storage, "alice", Some(2), 5, true).await;
+            history(store, storage, "bob", None, 4, false).await;
+            history(store, storage, "carol", Some(1), 1, true).await;
+            history(store, storage, "dave", None, 1, false).await;
+        })
+        .await
+    }
+
+    /// The same app, of what `fill` writes in place of its actors.
+    pub(super) async fn of(source: Arc<InMemory>, fill: impl AsyncFn(&Store, &Storage)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::new(
             StorageConfig::new(dir.path()),
@@ -266,13 +277,9 @@ impl App {
                 tenant: "acme".into(),
             },
         );
-        let source = Arc::new(InMemory::new());
         let archive = Arc::new(InMemory::new());
         let store = dynamic(&source);
-        history(&store, &storage, "alice", Some(2), 5, true).await;
-        history(&store, &storage, "bob", None, 4, false).await;
-        history(&store, &storage, "carol", Some(1), 1, true).await;
-        history(&store, &storage, "dave", None, 1, false).await;
+        fill(&store, &storage).await;
         for (path, body) in [
             ("apps/acme/shop/v1/manifest", "wasmkeep-manifest 1\n"),
             ("apps/acme/shop/secrets/current", "0123456789abcdef"),
@@ -317,7 +324,7 @@ impl App {
 
     /// The live bucket an in-place restore replaces: the source after more
     /// writes, a new actor and an old actor's marker.
-    async fn moved_on(&self) -> Arc<InMemory> {
+    pub(super) async fn moved_on(&self) -> Arc<InMemory> {
         let live = Arc::new(self.source.fork());
         let store = dynamic(&live);
         history(&store, &self.storage, "eve", None, 3, false).await;
@@ -334,14 +341,18 @@ impl App {
         live
     }
 
-    fn args(&self, in_place: bool) -> Restore {
+    pub(super) fn args(&self, in_place: bool) -> Restore {
         let mut args = restore_args(&self.run, in_place);
         args.deploy = Some(DeployChoice::Backup);
         args
     }
 }
 
-async fn restore_now(args: &Restore, archive: &Store, target: &Store) -> anyhow::Result<()> {
+pub(super) async fn restore_now(
+    args: &Restore,
+    archive: &Store,
+    target: &Store,
+) -> anyhow::Result<()> {
     restore::execute(args, archive, "", target, "", Duration::ZERO).await
 }
 
@@ -367,7 +378,7 @@ async fn killed(
 }
 
 /// What the guide has the operator do after a killed command.
-async fn clear_locks(archive: &Store, target: &Store) {
+pub(super) async fn clear_locks(archive: &Store, target: &Store) {
     for (store, lock) in [
         (target, "apps/acme/shop/restore-lock"),
         (archive, "prune-lock"),
@@ -388,7 +399,7 @@ async fn journal(target: &Store) -> Option<Value> {
 /// Everything the bucket holds, but for what each operation draws anew: its
 /// ID, here and in the alarms' keys, the epoch of its files, its lock and
 /// its change marker.
-async fn contents(target: &Store) -> BTreeMap<String, Vec<u8>> {
+pub(super) async fn contents(target: &Store) -> BTreeMap<String, Vec<u8>> {
     let epoch = restored_epoch(target).await;
     let nonce = optional(target, "apps/acme/shop/restored").await.unwrap();
     let nonce = nonce.map(|n| String::from_utf8(n).unwrap());
@@ -411,7 +422,12 @@ async fn contents(target: &Store) -> BTreeMap<String, Vec<u8>> {
 /// The orders a restore keeps, looked at where it stopped: an actor reads as
 /// it was backed up or not at all, and nothing of a later step is there
 /// before all of an earlier one.
-async fn orders_hold(target: &Store, whole: &BTreeMap<String, Vec<u8>>, in_place: bool, at: &str) {
+pub(super) async fn orders_hold(
+    target: &Store,
+    whole: &BTreeMap<String, Vec<u8>>,
+    in_place: bool,
+    at: &str,
+) {
     if journal(target).await.is_none_or(|j| j["phase"] != "copy") {
         return;
     }
@@ -471,7 +487,10 @@ async fn orders_hold(target: &Store, whole: &BTreeMap<String, Vec<u8>>, in_place
 }
 
 /// What a restore that nothing interrupted leaves.
-async fn reference(app: &App, live: Option<&Arc<InMemory>>) -> BTreeMap<String, Vec<u8>> {
+pub(super) async fn reference(
+    app: &App,
+    live: Option<&Arc<InMemory>>,
+) -> BTreeMap<String, Vec<u8>> {
     let target = Arc::new(live.map_or_else(InMemory::new, |live| live.fork()));
     let archive = dynamic(&Arc::new(app.archive.fork()));
     let target = dynamic(&target);
@@ -482,10 +501,75 @@ async fn reference(app: &App, live: Option<&Arc<InMemory>>) -> BTreeMap<String, 
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Then {
+pub(super) enum Then {
     Resume,
     Abort,
     Undo,
+}
+
+/// Of what an undo brings back, all but the records a restore never does and
+/// the higher floor it leaves in their place.
+pub(super) fn kept(all: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    let mut all = all.clone();
+    all.retain(|k, _| {
+        ["/actors/", "/blobs/", "/v1/", "/v2/", "_assets/content"]
+            .iter()
+            .any(|part| k.contains(part))
+            || k.contains("/secrets/")
+            || k.ends_with("shop/current")
+    });
+    all
+}
+
+/// The command that goes on from where a restore stopped, if there is one.
+pub(super) async fn go_on(
+    app: &App,
+    in_place: bool,
+    then: Then,
+    target: &Store,
+) -> Option<Restore> {
+    let journal = journal(target).await;
+    let phase = journal.as_ref().map(|j| text(j, "phase").unwrap());
+    let restored = optional(target, "apps/acme/shop/restored").await.unwrap();
+    let over = phase.is_none() && restored.is_some();
+    match (then, phase) {
+        (Then::Abort | Then::Undo, None) | (Then::Undo, Some("prepare")) => None,
+        (Then::Abort, _) => {
+            let mut abort = app.args(in_place);
+            abort.run = None;
+            abort.abort = true;
+            Some(abort)
+        }
+        (Then::Undo, _) => {
+            let mut undo = app.args(true);
+            let run = &journal.as_ref().unwrap()["before_restore"];
+            undo.run = Some(run.as_str().unwrap().into());
+            Some(undo)
+        }
+        // Over, if it left its marker and no fence; else not begun.
+        (Then::Resume, None) if over => None,
+        (Then::Resume, _) => Some(app.args(in_place)),
+    }
+}
+
+/// What the bucket holds once that command ended.
+pub(super) fn ended(
+    then: Then,
+    left: &BTreeMap<String, Vec<u8>>,
+    whole: &BTreeMap<String, Vec<u8>>,
+    before: &BTreeMap<String, Vec<u8>>,
+    at: &str,
+) {
+    match then {
+        Then::Resume => assert_eq!(left, whole, "{at}"),
+        Then::Undo => assert_eq!(kept(left), kept(before), "{at}"),
+        // The upgrade floor stays, as the guide says.
+        Then::Abort => assert!(
+            left.keys()
+                .all(|k| k == "apps/acme/shop/restored" || k.starts_with("formats/")),
+            "{at}: {left:?}"
+        ),
+    }
 }
 
 /// Kills a restore at each of its requests, one restore a request, and goes
@@ -515,62 +599,21 @@ async fn stop_everywhere(in_place: bool, then: Then, part: (usize, usize)) {
         }
         clear_locks(&archive, &target).await;
         orders_hold(&target, &whole, in_place, &at).await;
-        let journal = journal(&target).await;
-        let phase = journal.as_ref().map(|j| text(j, "phase").unwrap());
-        phases.insert(phase.map(str::to_owned));
-        let resume = match (then, phase) {
-            // Nothing begun, or all done but the lock.
-            (Then::Abort | Then::Undo, None) => continue,
-            (Then::Abort, _) => {
-                let mut abort = app.args(in_place);
-                abort.run = None;
-                abort.abort = true;
-                restore_now(&abort, &archive, &target).await.expect(&at);
-                let left = contents(&target).await;
-                let left: Vec<_> = left.keys().filter(|k| !k.starts_with("formats/")).collect();
-                assert!(
-                    left.iter().all(|k| *k == "apps/acme/shop/restored"),
-                    "{at}: {left:?}"
-                );
-                continue;
+        let phase = journal(&target)
+            .await
+            .map(|j| text(&j, "phase").unwrap().to_owned());
+        phases.insert(phase.clone());
+        let Some(next) = go_on(&app, in_place, then, &target).await else {
+            if then == Then::Resume {
+                assert_eq!(contents(&target).await, whole, "{at}");
             }
-            (Then::Undo, Some("prepare")) => continue,
-            (Then::Undo, _) => {
-                let mut undo = app.args(true);
-                let run = &journal.as_ref().unwrap()["before_restore"];
-                undo.run = Some(run.as_str().unwrap().into());
-                undo
-            }
-            (Then::Resume, _) => app.args(in_place),
-        };
-        // An empty root whose restore ended is not empty any more.
-        if phase.is_none() && !in_place && !keys_of(&target).await.is_empty() {
-            assert_eq!(contents(&target).await, whole, "{at}");
             continue;
-        }
+        };
         let traffic = Traffic::new(stop as u64 + 7, None, None, false);
-        killed(&resume, &archive, &target, &traffic)
+        killed(&next, &archive, &target, &traffic)
             .await
             .unwrap_or_else(|e| panic!("{at}: {e:#}"));
-        let left = contents(&target).await;
-        if then == Then::Undo {
-            // What was there, but for the records a restore never brings
-            // back and the higher floor it leaves in their place.
-            let kept = |all: &BTreeMap<String, Vec<u8>>| -> BTreeMap<_, _> {
-                let mut all = all.clone();
-                all.retain(|k, _| {
-                    ["/actors/", "/blobs/", "/v1/", "/v2/", "_assets/content"]
-                        .iter()
-                        .any(|part| k.contains(part))
-                        || k.contains("/secrets/")
-                        || k.ends_with("shop/current")
-                });
-                all
-            };
-            assert_eq!(kept(&left), kept(&before), "{at}");
-        } else if phase.is_some() || !in_place {
-            assert_eq!(left, whole, "{at}");
-        }
+        ended(then, &contents(&target).await, &whole, &before, &at);
     }
     assert!(peak > 4, "only {peak} requests at once");
     let copy = Some("copy".to_owned());
@@ -943,4 +986,162 @@ async fn an_unanswered_deletion_is_waited_out_before_the_copy() {
     assert_eq!(settle.throttled(), 1);
     // The attempt ended a little before the last deletion did.
     assert!(empty > late / 2, "written {empty:?} after the clear");
+}
+
+/// An oracle that is not the restore itself: what a shuffled restore wrote
+/// under the actors, the files and the deploy is what the source held.
+#[tokio::test(start_paused = true)]
+async fn a_shuffled_restore_writes_the_sources_bytes() {
+    let app = App::new().await;
+    let source = dynamic(&app.source);
+    let mut held = BTreeMap::new();
+    for path in keys_of(&source).await {
+        // A deploy's own marker, which no backup copies.
+        if path.contains("/deploying/") {
+            continue;
+        }
+        held.insert(path.clone(), read(&source, &path, MAX).await.unwrap());
+    }
+    let histories: Vec<_> = held
+        .iter()
+        .filter(|(k, _)| k.contains("/actors/"))
+        .collect();
+    let distinct: BTreeSet<_> = histories.iter().map(|(_, bytes)| digest(bytes)).collect();
+    assert!(
+        distinct.len() > 8,
+        "actors that hold the same prove nothing"
+    );
+    for seed in 0..12 {
+        let archive = dynamic(&Arc::new(app.archive.fork()));
+        let target = dynamic(&Arc::new(InMemory::new()));
+        let traffic = Traffic::new(seed, None, None, false);
+        assert!(
+            !killed(&app.args(false), &archive, &target, &traffic)
+                .await
+                .unwrap()
+        );
+        let epoch = restored_epoch(&target).await;
+        let mut got = BTreeMap::new();
+        for path in keys_of(&target).await {
+            got.insert(path.clone(), read(&target, &path, MAX).await.unwrap());
+        }
+        for (path, bytes) in &held {
+            let there = if let Some(rest) = path.strip_prefix("state/acme/shop/blobs/") {
+                let rel = rest.split_once('/').unwrap().1;
+                format!("state/acme/shop/blobs/{epoch}/{rel}")
+            } else {
+                path.clone()
+            };
+            if path.contains("/actors/") || path.contains("/blobs/") || path.starts_with("apps/") {
+                assert_eq!(got.get(&there), Some(bytes), "seed {seed}: {path}");
+            }
+        }
+        let actors = |all: &BTreeMap<String, Vec<u8>>| {
+            all.keys()
+                .filter(|k| k.contains("/actors/"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(actors(&got), actors(&held), "seed {seed}");
+    }
+}
+
+/// `base_last` on histories of several generations.
+#[test]
+fn a_part_of_a_history_of_several_generations_never_reads() {
+    let seg = |txid: u64, generation: u64, parent: u64| {
+        segment_key(&Segment {
+            id: SegmentId { generation, txid },
+            parent_generation: parent,
+        })
+    };
+    let snap = |txid: u64, generation: u64| snapshot_key(SegmentId { generation, txid });
+    let plans: Vec<Vec<String>> = vec![
+        vec![
+            seg(1, 1, 0),
+            seg(2, 1, 1),
+            seg(3, 2, 1),
+            seg(4, 2, 2),
+            seg(5, 3, 2),
+        ],
+        vec![
+            snap(2, 1),
+            seg(2, 1, 1),
+            seg(3, 2, 1),
+            seg(4, 3, 2),
+            seg(5, 3, 3),
+        ],
+        vec![snap(3, 2), seg(4, 3, 2), seg(5, 4, 3)],
+        vec![snap(1, 1), seg(1, 1, 0), seg(2, 2, 1), seg(3, 2, 2)],
+        vec![snap(1, 3), seg(2, 4, 3)],
+        vec![snap(7, 2), seg(7, 2, 2)],
+    ];
+    for plan in plans {
+        let of = |keys: &[&str]| plan_restore(&Listing::from_keys(keys.iter().copied()));
+        let all: Vec<&str> = plan.iter().map(String::as_str).collect();
+        let whole = of(&all).unwrap();
+        let (any, last) = restore::base_last(all.clone()).unwrap();
+        assert_eq!(any.len() + last.len(), all.len());
+        for part in 1u32..1 << any.len() {
+            let held: Vec<_> = (0..any.len())
+                .filter(|i| part & (1 << i) != 0)
+                .map(|i| any[i])
+                .collect();
+            assert!(of(&held).is_err(), "{held:?} of {plan:?} reads");
+        }
+        for n in 1..=last.len() {
+            let held = [&any[..], &last[..n]].concat();
+            if let Ok(read) = of(&held) {
+                assert_eq!(read.head(), whole.head(), "{held:?} of {plan:?}");
+            }
+        }
+    }
+}
+
+/// A copy left as 0.17.6 leaves it (a prefix of a plan, in plan order) is
+/// finished by this version.
+#[tokio::test(start_paused = true)]
+async fn a_copy_begun_by_0_17_6_is_finished() {
+    let app = App::new().await;
+    let whole = reference(&app, None).await;
+    let args = app.args(false);
+    let mut tried = 0;
+    for stop in (0..).step_by(7) {
+        let archive = dynamic(&Arc::new(app.archive.fork()));
+        let target = dynamic(&Arc::new(InMemory::new()));
+        let traffic = Traffic::new(stop as u64, Some(stop), None, false);
+        if !killed(&args, &archive, &target, &traffic).await.unwrap() {
+            break;
+        }
+        clear_locks(&archive, &target).await;
+        if journal(&target).await.is_none_or(|j| j["phase"] != "copy") {
+            continue;
+        }
+        // Rewrite the state as a sequential copy stopped in the middle
+        // would have left it: all of alice but her last segment, nothing
+        // of the others, and nothing of the later steps.
+        for path in keys_of(&target).await {
+            if path.starts_with("state/acme/shop/") {
+                target.delete(&Key::from(path)).await.unwrap();
+            }
+        }
+        let alice = "state/acme/shop/actors/counter/alice/";
+        let source = dynamic(&app.source);
+        let mut keys: Vec<_> = keys_of(&source)
+            .await
+            .into_iter()
+            .filter(|k| k.starts_with(alice))
+            .collect();
+        // snapshot/ sorts first, then wal/ ascending: plan order.
+        keys.sort();
+        keys.pop();
+        for path in keys {
+            let bytes = read(&source, &path, MAX).await.unwrap();
+            put(&target, &path, bytes, false).await.unwrap();
+        }
+        restore_now(&args, &archive, &target).await.unwrap();
+        assert_eq!(contents(&target).await, whole, "stopped at {stop}");
+        tried += 1;
+    }
+    assert!(tried > 3, "{tried}");
 }

@@ -62,7 +62,13 @@ pub(super) async fn same_or_create(
     {
         Ok(_) => Ok(()),
         Err(e) => {
-            let found = history::get(store, &path, None, MAX + (MAX / 16) + (1 << 20)).await?;
+            let found = match history::get(store, &path, None, OBJECT_MAX).await {
+                // Not written: why, never that it is missing.
+                Err(history::Error::Missing(_)) => {
+                    return Err(anyhow::Error::from(e).context(format!("writing {path}")));
+                }
+                found => found?,
+            };
             ensure!(
                 found.as_ref() == bytes.as_slice(),
                 "restore conflict at {path}: {e}"
@@ -419,10 +425,11 @@ async fn record(
     {
         return Ok((rel, None));
     }
-    let _flight = lanes.start(0).await?;
     let path = Key::parse(key(state, &rel))?;
     let body = lanes
-        .patient(async || Ok(history::get(target, &path, None, META_MAX).await?))
+        .carry(0, async || {
+            Ok(history::get(target, &path, None, META_MAX).await?)
+        })
         .await?;
     Ok((rel, Some(body.to_vec())))
 }
@@ -485,10 +492,17 @@ async fn alarm_address(
             let local = &local;
             async move {
                 let object = &actor["objects"][tail];
-                let _flight = lanes.start(number(object, "size")?).await?;
-                put(local, tail, lanes.blob(archive, ap, object).await?, false).await
+                let bytes = lanes
+                    .carry(number(object, "size")?, async || {
+                        blob(archive, ap, object).await
+                    })
+                    .await?;
+                put(local, tail, bytes, false).await
             }
         })
+        .await?;
+    let _databases = lanes
+        .databases(lanes::largest_database(tmp.path())?)
         .await?;
     let db = tmp.path().join("address.db");
     history::replay(&local, "", &db, MAX).await?;
@@ -589,8 +603,9 @@ async fn delete_all(
 ) -> anyhow::Result<()> {
     lanes
         .each(objects, |meta| async move {
-            let _flight = lanes.start(0).await?;
-            target.delete(&meta.location).await?;
+            lanes
+                .carry(0, async || Ok(target.delete(&meta.location).await?))
+                .await?;
             lanes.did(0, 1);
             Ok(())
         })
@@ -627,9 +642,12 @@ async fn copy_history(
 ) -> anyhow::Result<()> {
     let copy = async |tail: &str| -> anyhow::Result<()> {
         let object = &actor["objects"][tail];
-        let _flight = lanes.start(number(object, "size")?).await?;
-        let bytes = lanes.blob(archive, ap, object).await?;
-        same_or_create(target, &key(prefix, tail), bytes).await?;
+        lanes
+            .carry(number(object, "size")?, async || {
+                let bytes = blob(archive, ap, object).await?;
+                same_or_create(target, &key(prefix, tail), bytes).await
+            })
+            .await?;
         lanes.did(0, 1);
         Ok(())
     };
@@ -671,8 +689,10 @@ async fn write_alarms(
     }
     for entry in entries {
         let tail = wasmkeep_cluster::alarm_index::key_tail(class, decoded, &entry);
-        let _flight = lanes.start(0).await?;
-        same_or_create(target, &key(state, &format!("alarms/{tail}")), Vec::new()).await?;
+        let path = key(state, &format!("alarms/{tail}"));
+        lanes
+            .carry(0, async || same_or_create(target, &path, Vec::new()).await)
+            .await?;
     }
     Ok(())
 }
@@ -690,12 +710,9 @@ async fn verify_restored(
         .room(lanes::archived_bytes(actor, plan_of(actor)?))
         .await?;
     let prefix = format!("{}/", key(state, &format!("actors/{name}")));
-    let listing = {
-        let _flight = lanes.start(0).await?;
-        lanes
-            .patient(async || list_bounded(target, &prefix).await)
-            .await?
-    };
+    let listing = lanes
+        .carry(0, async || list_bounded(target, &prefix).await)
+        .await?;
     let plan = plan_restore(&Listing::from_keys(listing.keys().map(String::as_str)))?;
     ensure!(
         plan.head().generation == number(actor, "generation")?
@@ -714,12 +731,10 @@ async fn verify_restored(
         .each(tails, |tail| {
             let (local, listing, prefix) = (&local, &listing, &prefix);
             async move {
-                let _flight = lanes
-                    .start(listing.get(&tail).map_or(0, |meta| meta.size))
-                    .await?;
+                let size = listing.get(&tail).map_or(0, |meta| meta.size);
                 let path = key(prefix, &tail);
                 let bytes = lanes
-                    .patient(async || {
+                    .carry(size, async || {
                         Ok(history::get(target, &Key::parse(&path)?, None, OBJECT_MAX).await?)
                     })
                     .await?;
@@ -728,6 +743,9 @@ async fn verify_restored(
                 Ok(())
             }
         })
+        .await?;
+    let _databases = lanes
+        .databases(lanes::largest_database(tmp.path())?)
         .await?;
     let result = history::replay(&local, "", &tmp.path().join("verify.db"), MAX).await?;
     ensure!(
@@ -1053,14 +1071,10 @@ async fn execute_in(
                 judged.push((tail, object));
             }
         }
-        let mut judged = futures_util::stream::iter(judged)
-            .map(|(tail, object)| async move {
-                let flight = lanes.start(number(object, "size")?).await?;
-                let bytes = lanes.blob(archive, ap, object).await?;
-                Ok::<_, anyhow::Error>((tail, bytes, flight))
-            })
-            .buffered(lanes.width());
-        while let Some((tail, bytes, _flight)) = judged.try_next().await? {
+        let near = judged.iter().map(|(_, object)| *object);
+        let (near, _) = lanes::Near::of(lanes, archive, ap, near).await?;
+        for (tail, object) in judged {
+            let bytes = blob(&near, ap, object).await?;
             if tail == "current" {
                 let current = apps::Current::parse(&bytes).context("invalid current in backup")?;
                 served_version = Some(current.version);
@@ -1459,8 +1473,10 @@ async fn execute_in(
             lanes.each(payloads, |(tail, object)| {
                 let base = &base;
                 async move {
-                    let _flight = lanes.start(number(object, "size")?).await?;
-                    same_or_create(target, &key(base, tail), lanes.blob(archive, ap, object).await?).await?;
+                    lanes.carry(number(object, "size")?, async || {
+                        let bytes = blob(archive, ap, object).await?;
+                        same_or_create(target, &key(base, tail), bytes).await
+                    }).await?;
                     lanes.did(0, 1);
                     Ok(())
                 }
@@ -1490,6 +1506,9 @@ async fn execute_in(
         nodes(args, target, tp).await?;
         lanes.step("checking the restored actors", actors, objects);
         verify_target(&run, &source_root, target, &state, lanes).await?;
+        // Once the fence is gone a node may write: nothing of this restore
+        // may land after it, on a file or a pointer written since.
+        wait_settled(&settle, late_ms, "A write of this restore got no answer: opening the app in").await;
         // Last: any failure above leaves the fence and journal for a retry.
         target.delete(&Key::from(fence.as_str())).await?;
         // `current` and `secrets/current` were written above, and the fence
