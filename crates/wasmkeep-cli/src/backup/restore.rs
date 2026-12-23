@@ -434,6 +434,19 @@ async fn record(
     Ok((rel, Some(body.to_vec())))
 }
 
+/// The files' namespaces the restored databases name.
+fn blob_namespaces(run: &Run, source_root: &str) -> anyhow::Result<BTreeSet<String>> {
+    let mut namespaces = BTreeSet::new();
+    for path in &run.actors {
+        if let Some((_, actor)) = app_actor(disk_actor(path)?, source_root)?
+            && let Some(namespace) = actor["blob_namespace"].as_str()
+        {
+            namespaces.insert(namespace.to_owned());
+        }
+    }
+    Ok(namespaces)
+}
+
 fn plan_of(actor: &Value) -> anyhow::Result<Vec<&str>> {
     array(actor, "plan")?
         .iter()
@@ -1239,6 +1252,18 @@ async fn execute_in(
             "non-empty app root requires --in-place"
         );
     }
+    // In place, the files too, while nothing has been removed and, unless a
+    // restore was begun, nothing written: what a stop here leaves is what was
+    // there. After the clear they are checked only as they are copied.
+    let known = if args.in_place
+        && !args.skip_file_bodies
+        && (existing.is_none() || journal["phase"] == "prepare")
+    {
+        let wanted = blob_namespaces(&run, &source_root)?;
+        Some(files::check_first(archive, ap, app, wanted, lanes).await?)
+    } else {
+        None
+    };
     let lock = key(&base, "restore-lock");
     let (lock_version, lock_nonce) = acquire_lock(target, &lock, &binding).await?;
     let result = async {
@@ -1318,14 +1343,22 @@ async fn execute_in(
                         require_continuous: Some(true), history_retention_secs: 3600, cache: None, to_env: None };
                     let fence_bytes = read(target, &fence, META_MAX).await?;
                     lanes.step("backing up the state it replaces", 0, 0);
-                    let undo = create_undo(&create_args, target, tp, archive, ap, Some(&fence_bytes), lanes).await?;
+                    let undo = create_undo(&create_args, target, tp, archive, ap, Some(&fence_bytes), known.as_ref(), lanes).await?;
                     verify_undo(archive, ap, &undo, args.force, lanes).await?;
                     journal["before_restore"] = json!(undo);
+                    if known.is_some() { journal["undo_files"] = json!("read"); }
                     // Persist before publishing the undo label: a retry must
                     // never replace the label with a different run.
                     save_journal(target, &fence, &journal).await?;
                 } else {
-                    verify_undo(archive, ap, text(&journal, "before_restore")?, args.force, lanes).await?;
+                    let undo = verify_undo(archive, ap, text(&journal, "before_restore")?, args.force, lanes).await?;
+                    // Made without reading what it carried over (an older
+                    // `wasmkeep`, or the flag): read now.
+                    if let Some(known) = &known && journal["undo_files"] != "read" {
+                        files::check_undo(archive, ap, &undo, &name, known, lanes).await?;
+                        journal["undo_files"] = json!("read");
+                        save_journal(target, &fence, &journal).await?;
+                    }
                 }
                 let undo = text(&journal, "before_restore")?;
                 same_or_create(archive, &key(ap, &format!("before-restore/{}", text(&journal, "nonce")?)),
@@ -1505,12 +1538,7 @@ async fn execute_in(
         }).await?;
         // Then the files of the incarnation each restored database names,
         // and the front's, under the epoch `restored` just gave the app.
-        let mut namespaces = BTreeSet::new();
-        for path in &run.actors {
-            let actor = disk_actor(path)?;
-            if actor["status"] == "failed" || !text(&actor, "prefix")?.starts_with(&source_root) { continue; }
-            if let Some(ns) = actor["blob_namespace"].as_str() { namespaces.insert(ns.to_owned()); }
-        }
+        let namespaces = blob_namespaces(&run, &source_root)?;
         let files = files::restore_app(archive, ap, app, namespaces, target, &base, &state, lanes).await?;
         if files > 0 { println!("Restored {files} files of {name}; each written after its actor's row, so a file may be newer than the rows that name it."); }
         nodes(args, target, tp).await?;

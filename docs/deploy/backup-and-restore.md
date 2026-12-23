@@ -216,11 +216,31 @@ the one there was made.
 Up to 0.17 `verify` never read a file: run it again on an archive you
 count on. Assets, whose content it always read, are not concerned.
 
-**A restore refuses a damaged file, but late.** It compares each file with its
-digest as it copies it, and never writes a damaged one. That is after the
-actors' histories, and in place after the old state was removed: the app stays
-fenced until the file is repaired in the archive, or the undo run restored.
-Run a full `backup verify` before a restore in place.
+**A restore never writes a damaged file.** It compares each with its digest as
+it copies it. Into an empty root it is refused there, and nothing is lost.
+**In place, it reads the files before it removes anything** (from 0.18.0): the
+state it replaces may be the only good copy left.
+
+- The files it will restore are read first, and a damaged or missing one is
+  refused, by its name, with nothing written or removed.
+- The undo run then takes no object of the archive at its name. A live file
+  whose copy in the archive was not just read, or is damaged, is written there
+  again, which also repairs it for the other runs that hold it.
+- The command says how many files and MiB it reads, and where it is every 10
+  seconds. `--skip-file-bodies` leaves this out: a damaged file is then found
+  only once the old state is gone.
+
+It costs at most one more download of the backup's files: files × *t* / 32,
+then their size over your bandwidth ([*t*](#how-long-a-restore-takes)).
+Where the live files are still those of the backup, reading them spares the
+undo run as many uploads. Measured in that case, at 200 ms a request and with
+no limit of bandwidth
+([`2026-12-22-restore-in-place-files-moto-200ms.csv`](../../bench/results/2026-12-22-restore-in-place-files-moto-200ms.csv)):
+
+| Restored in place | With the check | `--skip-file-bodies` |
+| --- | --- | --- |
+| 10 actors, 1,000 files of 100 KiB | 82 s | 81 s |
+| 10 actors, 10 files of 100 MiB | 79 s | 72 s |
 
 `backup restore` writes the files back after the actors' history and
 before the app is opened, under the restored app's new file epoch

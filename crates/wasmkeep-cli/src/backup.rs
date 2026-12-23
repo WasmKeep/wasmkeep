@@ -165,6 +165,9 @@ pub struct Restore {
     abort: bool,
     #[arg(long, value_enum)]
     deploy: Option<DeployChoice>,
+    /// With --in-place: do not read the content of the backup's files, nor of those the undo backup carries over, before the old state is removed. A damaged one is then found only after.
+    #[arg(long, requires = "in_place")]
+    skip_file_bodies: bool,
     /// Allow old nodes and a partial undo backup, with a warning; never live nodes.
     #[arg(long)]
     force: bool,
@@ -2350,9 +2353,10 @@ async fn create(
     dest: &Store,
     dp: &str,
 ) -> anyhow::Result<String> {
-    create_undo(args, source, sp, dest, dp, None, &Lanes::one()).await
+    create_undo(args, source, sp, dest, dp, None, None, &Lanes::one()).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_undo(
     args: &Create,
     source: &Store,
@@ -2360,6 +2364,8 @@ async fn create_undo(
     dest: &Store,
     dp: &str,
     undo_fence: Option<&[u8]>,
+    // The archive's files already read; `None`: those carried over are not.
+    known: Option<&files::Known>,
     lanes: &Lanes,
 ) -> anyhow::Result<String> {
     let started_at = now_ms()?;
@@ -2578,6 +2584,7 @@ async fn create_undo(
             &previous_files,
             args.cache.as_deref(),
             files_epoch.as_deref(),
+            known,
             lanes,
         )
         .await?;

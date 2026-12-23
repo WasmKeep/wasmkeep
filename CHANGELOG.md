@@ -45,6 +45,11 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   small objects 15 to 70 times faster,** the same way: up to 32 requests in
   flight, and progress on stderr every 10 seconds
   ([#944](https://github.com/WasmKeep/wasmkeep/pull/944)).
+- **`wasmkeep backup restore --in-place` reads the backup's files before it
+  removes anything,** and refuses a damaged one while the app is still whole.
+  Its undo run no longer counts on an archived copy that nobody has read.
+  `--skip-file-bodies` leaves the check out
+  ([#955](https://github.com/WasmKeep/wasmkeep/pull/955)).
 - **`wasmkeep actor restore` needs every node of the app at 0.18,** stopped
   ones included (`wasmkeep cluster forget` removes one that is not coming
   back). Just after an upgrade or a node's start it first waits about 45

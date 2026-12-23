@@ -108,6 +108,7 @@ struct Progress {
     step: &'static str,
     actors: (u64, u64),
     objects: (u64, u64),
+    bytes: (u64, u64),
 }
 
 /// The place of one request, or of a read and the write of what it read.
@@ -323,6 +324,18 @@ impl Lanes {
         progress.step = step;
         progress.actors = (0, actors);
         progress.objects = (0, objects);
+        progress.bytes = (0, 0);
+    }
+
+    /// The step begun reads so many bytes, which it says too.
+    pub(super) fn step_bytes(&self, bytes: u64) {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        progress.bytes = (0, bytes);
+    }
+
+    pub(super) fn did_bytes(&self, bytes: u64) {
+        let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        progress.bytes.0 += bytes;
     }
 
     /// So many more of the step's actors and objects are done.
@@ -342,6 +355,10 @@ impl Lanes {
             if of > 0 {
                 line.push_str(&format!(", {done} of {of} {what}"));
             }
+        }
+        if progress.bytes.1 > 0 {
+            let (done, of) = (progress.bytes.0 >> 20, progress.bytes.1.div_ceil(1 << 20));
+            line.push_str(&format!(", {done} of {of} MiB"));
         }
         let seconds = progress.began.map_or(0, |began| began.elapsed().as_secs());
         line.push_str(&format!(" ({} min {} s)", seconds / 60, seconds % 60));
