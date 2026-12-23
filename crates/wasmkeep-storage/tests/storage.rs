@@ -1943,6 +1943,18 @@ fn reserved_names_are_refused_for_every_guest_object() {
         "ALTER TABLE t RENAME TO \u{FEFF}_wasmkeep_x",
         // Fails closed: any non-ASCII byte before the prefix.
         "CREATE TABLE é_wasmkeep_x (a)",
+        // The name without its last underscore: a module's own tables
+        // would come under the prefix.
+        "CREATE TABLE _wasmkeep (x)",
+        "CREATE TABLE IF NOT EXISTS main.\"_WasmKeep\" (x)",
+        "CREATE TABLE _wasmkeep AS SELECT 1",
+        "CREATE VIEW _wasmkeep AS SELECT 1",
+        "CREATE INDEX _wasmkeep ON t (x)",
+        "CREATE TRIGGER _wasmkeep AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE VIRTUAL TABLE _wasmkeep USING fts5(a)",
+        "CREATE VIRTUAL TABLE [_WasmKeep] USING rtree(id, a, b)",
+        "ALTER TABLE t RENAME TO _wasmkeep",
+        "ALTER TABLE t RENAME TO [_WasmKeep]",
     ] {
         let err = db.exec(sql, &[]).unwrap_err();
         assert_eq!(err.kind, SqlErrorKind::NotAllowed, "{sql}: {err:?}");
@@ -1962,6 +1974,56 @@ fn reserved_names_are_refused_for_every_guest_object() {
     // A name that merely contains the prefix is the guest's own.
     db.exec("CREATE TABLE app_wasmkeep_state (x)", &[]).unwrap();
     db.exec("CREATE INDEX my_wasmkeep_i ON t (x)", &[]).unwrap();
+    // And so is text that holds the word.
+    db.exec(
+        "ALTER TABLE t ADD COLUMN url DEFAULT '/_wasmkeep/files'",
+        &[],
+    )
+    .unwrap();
+    db.exec("CREATE TABLE u (url DEFAULT '/_wasmkeep/files')", &[])
+        .unwrap();
+}
+
+/// A virtual table cannot take the name that would put its module's own
+/// tables under the reserved prefix, for each module a guest may use.
+#[test]
+fn a_virtual_table_cannot_put_its_tables_under_the_reserved_prefix() {
+    for module in [
+        "fts5(a)",
+        "fts4(a)",
+        "fts3(a)",
+        "rtree(id, a, b)",
+        "rtree_i32(id, a, b)",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = storage(&dir).open("c", "a").unwrap();
+        db.exec(&format!("CREATE VIRTUAL TABLE f USING {module}"), &[])
+            .unwrap();
+        for sql in [
+            "ALTER TABLE f RENAME TO _wasmkeep".to_owned(),
+            "ALTER TABLE f RENAME TO [_WasmKeep]".to_owned(),
+            format!("CREATE VIRTUAL TABLE _wasmkeep USING {module}"),
+        ] {
+            let err = db.exec(&sql, &[]).unwrap_err();
+            assert_eq!(err.kind, SqlErrorKind::NotAllowed, "{sql}: {err:?}");
+        }
+        let names = db
+            .query(
+                "SELECT name FROM sqlite_master \
+                 WHERE lower(substr(name, 1, 9)) = '_wasmkeep' ORDER BY name",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            names.values,
+            [["_wasmkeep_alarm"], ["_wasmkeep_meta"]]
+                .map(|row| row.map(|n| V::Text(n.into())).to_vec()),
+            "{module}"
+        );
+        // The table itself is as it was, and another name is fine.
+        db.exec("ALTER TABLE f RENAME TO g", &[]).unwrap();
+        db.query("SELECT count(*) FROM g", &[]).unwrap();
+    }
 }
 
 #[test]
@@ -2166,6 +2228,38 @@ fn slow_string_functions_stop_at_the_sql_cpu_budget() {
         );
         db.end_event().unwrap();
     }
+}
+
+/// A statement of few steps, each slow (a function over a large value, once
+/// a row), stops at the event's SQL CPU budget: it takes far fewer steps
+/// than an ordinary statement of the same length.
+#[test]
+fn a_statement_of_few_slow_steps_stops_at_the_sql_cpu_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = rooted(StorageConfig {
+        max_sql_cpu_per_event: std::time::Duration::from_millis(100),
+        ..StorageConfig::new(dir.path())
+    });
+    let mut db = s.open("c", "a").unwrap();
+    db.exec("CREATE TABLE t (v)", &[]).unwrap();
+    db.exec("INSERT INTO t VALUES (printf('%.*c', 16000000, 'a'))", &[])
+        .unwrap();
+    db.end_event().unwrap();
+    let started = std::time::Instant::now();
+    let err = db
+        .query(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 500) \
+             SELECT sum(length(upper(v || x))) FROM c, t",
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, SqlErrorKind::QuotaExceeded, "{err:?}");
+    assert!(err.message.contains("CPU"), "{err:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "stopped after {:?}",
+        started.elapsed()
+    );
 }
 
 /// A guest does not read the virtual tables that describe the database

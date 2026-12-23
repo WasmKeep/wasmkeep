@@ -500,8 +500,8 @@ While it drains, the node ([ADR 0014](adr/0014-draining-a-node-and-moving-an-act
 **A drain that takes long.** Each actor is handed over once the events
 already queued before its hand-over ran, so an actor with a long queue
 keeps the node `draining` for as long as that queue takes, and nothing
-bounds it but the queue itself. Events sent later never push it back
-(since 0.18.0). The other actors go on meanwhile, though sixteen slow ones
+bounds it but the queue itself. Events sent later do not push it back
+(since 0.18.0), unless the queue is full. The other actors go on meanwhile, though sixteen slow ones
 can hold them up for about two minutes, and each sixteen more for as long
 again.
 
@@ -516,7 +516,9 @@ again.
   minutes. HTTP requests are accepted throughout; those still queued at the
   hand-over run on the new owner.
 - An actor whose queue stays full (its callers get `429`) can keep a
-  hand-over from joining it: the drain tries again every period.
+  hand-over from joining it: the drain tries again every period, from the
+  start. If the queue was full just after the actor's WebSockets were
+  closed, those that reconnected are closed again at the next try.
 - Sending the actor less ends the drain sooner. `undrain` ends the wait at
   once.
 

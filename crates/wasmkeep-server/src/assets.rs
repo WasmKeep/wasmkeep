@@ -49,18 +49,7 @@ fn encode(s: &str) -> String {
     out
 }
 fn decode(s: &str) -> Option<String> {
-    let mut bytes = Vec::new();
-    let mut rest = s.as_bytes();
-    while let Some((&b, tail)) = rest.split_first() {
-        if b == b'%' {
-            bytes.push(u8::from_str_radix(std::str::from_utf8(rest.get(1..3)?).ok()?, 16).ok()?);
-            rest = rest.get(3..)?;
-        } else {
-            bytes.push(b);
-            rest = tail;
-        }
-    }
-    String::from_utf8(bytes).ok()
+    crate::http::percent_decode(s)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

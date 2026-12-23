@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use futures_util::{StreamExt as _, TryStreamExt as _};
+use futures_util::{StreamExt as _, TryFutureExt as _, TryStreamExt as _};
 use object_store::path::Path as StorePath;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt as _};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
@@ -99,6 +99,7 @@ impl StateKeys {
         let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
         let [actors, restores] =
             [Family::History, Family::Restores].map(|f| StorePath::from(root.bucket_base(f)));
+        let folder = format!("{}{}", root.prefix(), root.bucket());
         let listed = self
             .store
             .list(Some(&actors))
@@ -110,9 +111,12 @@ impl StateKeys {
             .take(limit.unwrap_or(usize::MAX));
         let mut found = History::default();
         let mut forms = listed
-            .map_ok(|meta| first_bytes(Arc::clone(&self.store), meta))
+            .map_err(bucket("list", &folder))
+            .map_ok(|meta| {
+                first_bytes(Arc::clone(&self.store), meta).map_err(bucket("read", &folder))
+            })
             .try_buffer_unordered(AT_ONCE);
-        while let Some((key, form)) = forms.try_next().await.map_err(bucket)? {
+        while let Some((key, form)) = forms.try_next().await? {
             if let Some(form) = form {
                 found.add(&key, form);
             }

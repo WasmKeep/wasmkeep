@@ -32,6 +32,57 @@ pub fn open_bucket_unchecked(
     Ok((store, prefix.to_owned()))
 }
 
+/// `--secrets-key`, for a command that reads actors' history.
+#[derive(Debug, Default, clap::Args)]
+#[command(about = None, long_about = None)]
+pub struct SecretsKeyArgs {
+    /// The app's secrets key file (`wasmkeep secrets new-key`): needed once
+    /// the app's state is encrypted in the bucket (ADR 0051). Given twice
+    /// during a key change. Readable by its owner only.
+    #[arg(long = "secrets-key", value_name = "FILE")]
+    files: Vec<std::path::PathBuf>,
+}
+
+impl SecretsKeyArgs {
+    /// The keys in the files.
+    pub fn load(&self) -> anyhow::Result<Vec<wasmkeep_server::secrets::SecretsKey>> {
+        load_secrets_keys(&self.files)
+    }
+}
+
+fn load_secrets_keys(
+    files: &[std::path::PathBuf],
+) -> anyhow::Result<Vec<wasmkeep_server::secrets::SecretsKey>> {
+    let load = wasmkeep_server::secrets::SecretsKey::load;
+    files.iter().map(|file| Ok(load(file)?)).collect()
+}
+
+/// What opens the history of the app of `root`, once it is known that `keys`
+/// do: a command calls this before it writes anything, and prints what
+/// [`Opener::warning`](wasmkeep_server::history::Opener::warning) says.
+pub async fn history_opener(
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    root: &wasmkeep_server::StateRoot,
+    keys: Vec<wasmkeep_server::secrets::SecretsKey>,
+) -> anyhow::Result<wasmkeep_server::history::Opener> {
+    use wasmkeep_server::history::{Error, Opener};
+    let opener = Opener::new(store, root, keys);
+    match opener.look().await {
+        Ok(_) => Ok(opener),
+        Err(e @ Error::NeedsKey { .. }) => {
+            anyhow::bail!("{e}; give that key's file with --secrets-key")
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Prints the opener's warning, if it has one.
+pub async fn print_warning(opener: &wasmkeep_server::history::Opener) {
+    if let Some(why) = opener.warning().await {
+        eprintln!("Warning: {why}");
+    }
+}
+
 /// The bucket client a collection sends its deletes with (`wasmkeep
 /// deploy`'s pass and `assets collect`, `AppRef::with_collector_store`):
 /// configured from the AWS_* environment as [`open_bucket_unchecked`]'s,

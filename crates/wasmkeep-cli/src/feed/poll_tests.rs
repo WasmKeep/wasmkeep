@@ -65,6 +65,8 @@ fn args(out: &Path, state: &Path) -> Args {
         classes: vec![],
         max_bytes: 2 << 20,
         list_concurrency: 16,
+        secrets_keys: vec![],
+        accept_current: None,
     }
 }
 fn files(path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -1338,9 +1340,21 @@ async fn escaped_actor_names_keep_their_names() {
 
 /// A store that records the key of every GET (and HEAD) it is sent.
 #[derive(Debug)]
-struct CountingGets {
+pub(super) struct CountingGets {
     inner: Arc<dyn ObjectStore>,
     gets: std::sync::Mutex<Vec<String>>,
+    /// Refuses, with a 403, the GETs of keys that contain this.
+    denied: Option<&'static str>,
+}
+impl CountingGets {
+    /// One that may not read how the app stands.
+    pub(super) fn denying(inner: &Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner: Arc::clone(inner),
+            gets: Default::default(),
+            denied: Some("/state-keys/"),
+        }
+    }
 }
 impl std::fmt::Display for CountingGets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1370,6 +1384,12 @@ impl ObjectStore for CountingGets {
         o: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         self.gets.lock().unwrap().push(p.to_string());
+        if self.denied.is_some_and(|part| p.as_ref().contains(part)) {
+            return Err(object_store::Error::PermissionDenied {
+                path: p.to_string(),
+                source: "403".into(),
+            });
+        }
         self.inner.get_opts(p, o).await
     }
     fn delete_stream(
@@ -1471,6 +1491,7 @@ async fn a_poll_after_an_idle_pass_reads_nothing_but_the_markers() {
     let counting = Arc::new(CountingGets {
         inner: Arc::clone(&inner),
         gets: std::sync::Mutex::default(),
+        denied: None,
     });
     let store: Arc<dyn ObjectStore> = Arc::clone(&counting) as Arc<dyn ObjectStore>;
     let out = tempfile::tempdir().unwrap();
@@ -1508,11 +1529,27 @@ async fn a_poll_after_an_idle_pass_reads_nothing_but_the_markers() {
     assert_eq!(poll(&args, &store, "").await.unwrap(), 0);
     let read = std::mem::take(&mut *counting.gets.lock().unwrap());
     assert!(
-        read.iter().all(|k| k.starts_with("apps/t/a/")),
+        read.iter()
+            .all(|k| k.starts_with("apps/t/a/") || k == "formats/t/a/state-keys/current"),
         "the second poll read history: {read:?}"
     );
-    assert_eq!(read.len(), 4, "{read:?}");
+    assert_eq!(read.len(), 5, "{read:?}");
     assert_eq!(files(out.path()), published, "a batch was committed");
+}
+
+/// The poll's arguments are optional beside `compact`: given, they are there.
+#[test]
+fn a_poll_has_its_arguments() {
+    #[derive(Debug, clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        feed: CommandArgs,
+    }
+    let line = "feed t/a --bucket s3://b --to parquet --out o --state s --secrets-key old \
+                --secrets-key new";
+    let parsed = <Cli as clap::Parser>::parse_from(line.split_whitespace());
+    let poll = parsed.feed.poll.expect("the poll's arguments");
+    assert_eq!(poll.secrets_keys, ["old", "new"].map(PathBuf::from));
 }
 
 #[test]
@@ -1567,3 +1604,5 @@ fn postgres_arguments_require_dsn_but_no_local_progress() {
         );
     }
 }
+
+pub(super) mod sealed;
