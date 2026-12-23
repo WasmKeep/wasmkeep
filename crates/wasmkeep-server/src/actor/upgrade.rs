@@ -7,9 +7,12 @@ use super::sockets::Refused;
 use super::*;
 
 /// An owner's answer to a relayed upgrade, as the client gets it: without
-/// the node-to-node [`crate::cluster::ACTOR_BUSY`] mark, read already.
+/// the node-to-node marks ([`crate::cluster::ACTOR_BUSY`],
+/// [`crate::cluster::OWNER_SEEN`]), read already.
 fn relayed(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingBody> {
-    response.headers_mut().remove(crate::cluster::ACTOR_BUSY);
+    for mark in [crate::cluster::ACTOR_BUSY, crate::cluster::OWNER_SEEN] {
+        response.headers_mut().remove(mark);
+    }
     response
 }
 
@@ -165,12 +168,19 @@ impl ActorService {
         let home = cluster.spread_home(address)?;
         // A home that cannot take it now: not answering take calls, a take
         // that failed a moment ago (backed off, doubling), or no room by
-        // ADR 0041's candidate conditions.
+        // ADR 0041's candidate conditions. An old load counts all the same
+        // while the home is live now (amendment of 2026-12-23): waking the
+        // actor here is no safer than asking, and in the gap of a move home
+        // it takes the actor from that move. Live by its heartbeat's own
+        // horizon: the view keeps a dead node while no read lands.
         let peer = cluster
             .rebalance_peers()
             .into_iter()
             .find(|p| p.node == home);
-        let room = peer.as_ref().and_then(|p| p.load);
+        let room = peer.as_ref().and_then(|p| {
+            let last = || p.last_load.filter(|_| cluster.reaches(&home));
+            p.load.or_else(last)
+        });
         let instance = peer.as_ref().and_then(|p| p.instance.clone());
         let backed_off = self
             .inner
@@ -319,17 +329,38 @@ impl ActorService {
         let mut ticket = None;
         // A spread actor's home is asked to take it once per upgrade.
         let mut home_asked = false;
+        // Relayed here, and another owner seen: maybe from this node's own
+        // hint, stale now, so the record is read once more, as for a
+        // request (`ActorService::handle`). Still another owner: answered
+        // marked, so the sender does not suspect this node (ADR 0040,
+        // section 14, amendment of 2026-12-23).
+        let mut reread = false;
+        // The route that read gave, for the next pass.
+        let mut routed = None;
         // Once, unless the upgrade is kept: then again from here each time
         // it asks for the actor.
         loop {
-            let route = self.inner.upgrade_route(&address).await;
+            let route = match routed.take() {
+                Some(route) => route,
+                None => self.inner.upgrade_route(&address).await,
+            };
+            let past_hints = route == super::routing::Cold::Reread;
             let remote = match &route {
                 super::routing::Cold::Owner(owner) => Some(owner.clone()),
-                super::routing::Cold::Nobody | super::routing::Cold::Here => None,
+                super::routing::Cold::Nobody
+                | super::routing::Cold::Here
+                | super::routing::Cold::Reread => None,
             };
             if let Some(owner) = remote
                 && let Some(cluster) = &self.inner.cluster
             {
+                if crate::cluster::never_forward(&req) {
+                    if std::mem::replace(&mut reread, true) {
+                        return crate::cluster::owner_changing(None);
+                    }
+                    routed = Some(self.inner.reread_route(&address).await);
+                    continue;
+                }
                 match self
                     .hold(cluster, &mut ticket, &owner, &address, deadline, kind)
                     .await
@@ -414,7 +445,10 @@ impl ActorService {
                 let probe = self
                     .inner
                     .mailboxes
-                    .submit_wait(&address, ADMISSION_WAIT, |state: &mut ActorState| {
+                    .submit_wait(&address, ADMISSION_WAIT, move |state: &mut ActorState| {
+                        if past_hints {
+                            state.owner_hint = None;
+                        }
                         Box::pin(async move {
                             match state.ensure_owner().await {
                                 Ok(()) => {
@@ -444,7 +478,19 @@ impl ActorService {
                         }
                     }
                     Ok(Err(Some((owner, false)))) => {
+                        if crate::cluster::never_forward(&req)
+                            && !std::mem::replace(&mut reread, true)
+                        {
+                            let again = self.inner.reread_route(&address).await;
+                            if !matches!(again, super::routing::Cold::Owner(_)) {
+                                routed = Some(again);
+                                continue;
+                            }
+                        }
                         self.inner.mailboxes.hibernate(&address);
+                        if crate::cluster::never_forward(&req) {
+                            return crate::cluster::owner_changing(None);
+                        }
                         self.inner.remember_owner(&address, &owner);
                         match self
                             .hold(cluster, &mut ticket, &owner, &address, deadline, kind)

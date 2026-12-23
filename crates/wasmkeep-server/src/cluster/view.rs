@@ -2059,6 +2059,9 @@ pub(crate) struct RebalancePeer {
     pub(crate) serving_for: Option<Duration>,
     pub(crate) can_take: bool,
     pub(crate) load: Option<wasmkeep_cluster::placement::RoomLoad>,
+    /// Its load as its last heartbeat gave it, fresh or not: it outlives
+    /// that heartbeat's horizon while the view is not refreshed.
+    pub(crate) last_load: Option<wasmkeep_cluster::placement::RoomLoad>,
     pub(crate) suspected: bool,
     /// The process its heartbeat names.
     pub(crate) instance: Option<String>,
@@ -2267,6 +2270,10 @@ impl Cluster {
                     .as_ref()
                     .and_then(|s| s.fresh(period))
                     .map(|l| wasmkeep_cluster::placement::RoomLoad::from(*l)),
+                last_load: peer
+                    .seen
+                    .as_ref()
+                    .map(|s| wasmkeep_cluster::placement::RoomLoad::from(s.load)),
                 suspected: suspects.contains(id),
                 instance: peer.instance.clone(),
                 load_moves: peer.can_load_moves,

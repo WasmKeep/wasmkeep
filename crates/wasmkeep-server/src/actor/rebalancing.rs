@@ -1627,6 +1627,7 @@ mod load_tests {
             serving_for: None,
             can_take: true,
             load: None,
+            last_load: None,
             suspected,
             instance: Some("i1".into()),
             load_moves: true,
