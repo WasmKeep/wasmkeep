@@ -182,6 +182,9 @@ pub(super) struct ActorState {
     /// The step before a drop last found the hold at its barrier: a drop
     /// with anything still pending is then `unbarriered`, not a panic's.
     pub(super) stepped: bool,
+    /// Whether a completion job of this state waits in its queue
+    /// (`uploads::post_completion`).
+    pub(super) completion_waiting: Arc<std::sync::atomic::AtomicBool>,
     /// The generation of the hold under which a guest event last ran:
     /// only such a hold takes an idle snapshot (ADR 0042, section 2), not
     /// one a maintenance job took (a delete's fence, a blob sweep).

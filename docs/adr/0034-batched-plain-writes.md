@@ -279,6 +279,19 @@ flight wait in the WAL, uncaptured, and the next segment takes them all.
   3) awaits the upload task directly, not the job, which would queue
   behind that event. The completion job is not an event for idle
   expiry (ADR 0028): it does not refresh the actor's last activity.
+  **Amendment (2026-12-23, 0.18.0): one waits at a time.** Each landing
+  queued a job of its own, behind every event waiting, while the events'
+  ends applied the landings and started the next segments. With events
+  longer than an upload, the jobs took up to a slot for each event
+  waiting, and callers were refused from about half the queue. A landing
+  now queues a job only if none of this actor's waits already: the one
+  ahead applies whatever has landed when it runs, no later than the new
+  one would have. The landing is recorded before the mark is read, and
+  the job clears the mark before it reads the landings, so a landing it
+  may miss queues the next. The mark goes with the job: one refused or
+  never run leaves none. Boundaries, flushes and steps before a drop
+  apply landings themselves, as before, so the loss bound (section 3) and
+  a flush's wait (section 4) do not depend on it.
 - **The byte cap**, 1 MiB of encoded segment, estimated at each boundary
   from the distinct pages the capture would carry (the count above,
   times the page size, plus LTX headers: a bound on the LZ4-compressed
