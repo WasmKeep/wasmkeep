@@ -799,8 +799,9 @@ once a minute and, for each record:
     listed, or a live node of the app that does not announce
     `recorded-head`. No idle actor is judged in that pass, whatever an
     earlier epoch read, and the next pass asks again. An actor this node
-    holds is judged as before: it was taken under the setting. A record
-    past 25 hours ages out, as any that nobody could judge.
+    holds is judged as before: it was taken under the setting. The log says
+    why: each reason once in an epoch, and again every hour while it lasts.
+    A record past 25 hours ages out, as any that nobody could judge.
   - *A lapse during a pass.* The judgement of an idle actor is an
     acquisition, which reads the setting again in its new epoch and
     refuses without an answer.
