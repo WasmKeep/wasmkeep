@@ -25,7 +25,7 @@ The SQL box uses the same verified, lease-free bucket export and constrained
 SQLite reader as [`actor sql`](actor-data-access.md). It neither wakes an
 actor nor writes to the bucket. Use bucket credentials restricted to LIST
 and GET. SQL runs on a temporary local plaintext copy, removed when the
-query completes. Interruption while a SQL worker owns the copy, or forcibly
+query completes (a `0600` file in a `0700` directory). Interruption while a SQL worker owns the copy, or forcibly
 killing the process, can leave scratch files. Only one bucket operation runs
 at a time.
 
@@ -36,6 +36,13 @@ tables are denied. Export is capped at 2 GiB and uses the existing replay
 checks and retry deadlines. Integers are JSON decimal strings to preserve
 64-bit precision; blobs are base64 objects. Hashed long actor names cannot
 be reversed: use `actor sql` with the original name for those actors.
+
+For an app that is encrypted in the bucket, give the app's secrets key with
+`--secrets-key FILE`. Without it, or with another, the lists and the history
+are still shown, since names and sizes are not encrypted, and a query is
+refused, naming the key it needs
+([more](actor-data-access.md#an-app-that-is-encrypted-in-the-bucket)). Query
+results are shown in your browser in the clear.
 
 These are independent bucket reads, not a consistent cluster-wide snapshot.
 A head may contain unacknowledged uploads. Ownership generation is only a

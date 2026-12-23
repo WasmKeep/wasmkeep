@@ -365,7 +365,11 @@ fn percent_decode(s: &str) -> Option<String> {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' {
+            // Two hex digits, never a sign (`from_str_radix` takes `+`).
             let hex = s.get(i + 1..i + 3)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
             out.push(u8::from_str_radix(hex, 16).ok()?);
             i += 3;
         } else {
@@ -471,6 +475,8 @@ mod tests {
             Some("lobby 1/a%\u{e9}")
         );
         assert_eq!(percent_encode("Az09-._~"), "Az09-._~");
+        // A sign is not a digit.
+        assert_eq!(percent_decode("a%+4"), None);
     }
 
     #[test]

@@ -226,6 +226,41 @@ class Queue(unittest.TestCase):
         })
         self.assertEqual(statuses, [(HEAD, "failure"), (ENTRY, "failure")])
 
+    def test_the_summary_shows_a_trailers_text_as_code(self):
+        # A name that is not an address, an account name taken from an
+        # address, and a name with a backtick: none of it is Markdown.
+        link = "[CLA](https://example.test)"
+        change = commit(HEAD, STRANGER)
+        change["commit"]["message"] = (
+            "change\n\n"
+            f"Co-authored-by: {link} x\n"
+            f"Co-authored-by: a`{link}` <nobody@example.test>\n"
+            f"Co-authored-by: Zo\u00eb <7+{link}@users.noreply.github.com>\n"
+            f"Co-authored-by: Robot <8+{link}[bot]@users.noreply.github.com>\n"
+            "Co-authored-by: Helper <9+helper[bot]@users.noreply.github.com>\n"
+            "Co-authored-by: <nobody@example.test>\n"
+            f"Co-authored-by: {'n' * 500} <nobody@example.test>\n")
+        proc, statuses = self.run_queue({
+            "pulls": {"762": pull(762, HEAD, SIGNER)},
+            "commits": {"762": [change]},
+            "store": store([SIGNER["id"]]),
+        })
+        self.assertEqual(statuses, [(HEAD, "failure"), (ENTRY, "failure")])
+        items = [l for l in proc.stdout.splitlines() if l.startswith("- ")]
+        self.assertEqual(len(items), 8, proc.stdout)
+        for item in items:
+            # Outside code (`...`), nothing of a link is left.
+            outside = "".join(item.split("`")[::2])
+            self.assertEqual(item.count("`") % 2, 0, item)
+            self.assertNotIn("](", outside)
+            self.assertNotIn("example.test", outside)
+            self.assertLess(len(item), 300)
+        text = "\n".join(items)
+        self.assertIn("- @stranger has not signed", text)
+        self.assertIn("- @helper[bot] is a bot", text)
+        self.assertIn(f"`{link} x` (commit", text)
+        self.assertIn("(no name) (commit", text)
+
     def test_closed_pull_request_fails_the_entry_only(self):
         proc, statuses = self.run_queue({
             "pulls": {"762": pull(762, HEAD, SIGNER, state="closed")},

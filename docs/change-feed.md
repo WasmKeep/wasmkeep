@@ -24,6 +24,60 @@ limits the size of an actor read. `--list-concurrency N` (default 16,
 range 1–64) bounds concurrent history listings; use 1 for the sequential path.
 Repeat the command with a scheduler, without overlapping invocations: the state directory is locked during a poll.
 
+## An app that is encrypted in the bucket
+
+Give the app's secrets key with `--secrets-key FILE`
+([more](actor-data-access.md#an-app-that-is-encrypted-in-the-bucket)). Without
+it, or with another, the command exits 1 before it creates a directory, a file
+or a table. An altered object leaves its one actor for the next poll, as
+corrupt history does (exit 2). A sealed object in an app whose data keys are
+gone stops the poll (exit 1): the batch being gathered is not published, and
+the ones before it stay.
+
+**The output is in the clear**: Parquet files under `--out`, or rows in
+PostgreSQL. With `--secrets-key`, the feed creates its files `0600` and its
+directories `0700`, under `--state` too, and `feed compact` keeps them so. To
+let another account read them, open them on purpose. Files from before keep
+their mode, and a directory of yours that is open to other accounts is named
+in a warning. Without `--secrets-key`, see
+[Who can read the output](#who-can-read-the-output).
+
+Credentials that may not read `formats/TENANT/APP/state-keys/` still poll an
+app that is not encrypted. A warning about it, or about a key given for an app
+that nothing says is encrypted, is printed at the first such poll, and again
+only after one without it.
+
+The feed remembers how the app stood, in its `--state` or in a table
+`_wk_notes` in PostgreSQL, and refuses an app that went back: one that was
+encrypted and no longer says so, or that says less than it did. The refusal
+shows the line from before and the one that is there now. If a
+`wasmkeep state seal --rewrite-current` wrote the lower one on purpose, run one
+poll with the argument that the refusal gives, `--accept-current LINE`, and
+`--secrets-key`. It accepts that line and no other, so one that changed since is
+refused, and a poll with nothing that went back fails: do not leave the
+argument in a scheduler. An app that no longer says that it is encrypted is not
+accepted: bring its line back, or start a new feed if the app was deleted and
+made again. A feed that saw the app encrypted, and is later run with
+credentials that may not read `formats/TENANT/APP/state-keys/`, is refused too,
+and says so.
+
+## Who can read the output
+
+The files under `--out` hold the actors' data in the clear, and `--state` holds
+their names. For an app that is not encrypted their modes follow your umask,
+usually `0644` in `0755` directories: every account of the machine can read
+them. To keep them to yours, make both directories private before the first
+poll; whatever is written inside is then out of reach:
+
+```sh
+mkdir -m 700 shop-feed shop-feed-state
+```
+
+For directories that are there already, `chmod 700 shop-feed shop-feed-state`
+does the same.
+
+## What a poll reads
+
 The shared backup/feed history grouper allows **32 MiB (33,554,432 bytes) per
 actor** of retained listing allocations: full key, ETag and version string
 capacities and metadata vector slots (including spare capacity). Object bodies
@@ -49,7 +103,8 @@ further overlap because store offsets strip trailing slashes; overlapping
 keys are discarded locally. For 100,000 actors with 20 objects each,
 the baseline remains 2,000 pages per poll, about 86.4 million LISTs in 30 days
 at one poll per minute. Changed actors also cost a full restore; unchanged
-actors need no history GETs. There are four marker GETs per poll. These LIST
+actors need no history GETs. There are four marker GETs per poll, and one that
+asks whether the app is encrypted (three, if it is). These LIST
 costs assume server-side offsets, as in regular S3. A backend that filters
 offsets locally can re-list earlier ranges; use concurrency 1 there.
 
@@ -148,8 +203,7 @@ SELECT key, kind, reason, seq FROM shop_feed._wk_heads ORDER BY key;
 The PostgreSQL tests use `WASMKEEP_TEST_POSTGRES_URL`; when unset they print a
 skip message. Setting it requires a reachable test database and permission to
 create temporary test schemas; connection failures then fail the tests. The
-Linux CLI test job supplies a PostgreSQL service only on nightly scheduled
-runs and manually started (`workflow_dispatch`) runs; it does not run on pull requests.
+Linux test shards of the CI supply a PostgreSQL service, on pull requests too.
 
 ## Query Parquet directly with DuckDB
 

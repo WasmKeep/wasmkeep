@@ -2,8 +2,9 @@
 
 - Status: proposed (2026-12-10), amended before its build (2026-12-22; see
   [Amendment of 2026-12-22](#amendment-of-2026-12-22)). Of it, only the
-  sealed object of section 3 and the wrapped data keys of section 2 are in
-  the sources, and nothing in the product writes either.
+  sealed object of section 3, the wrapped data keys of section 2 and the
+  first readers (section 4, "Commands that read without a lease") are in the
+  sources, and nothing in the product writes a sealed object.
 - Milestone: `0.14.0` for this record; the build comes after `0.15.0`.
   The [roadmap](../../ROADMAP.md) says which release builds it; this
   record calls it "the release that builds it".
@@ -68,7 +69,7 @@ opens a sealed object in the build, or the build is not done:
 | Restore at acquisition, takeover, move | `replica/restore.rs`, `replica/takeover.rs`, `actor/state.rs` | Yes |
 | The idle snapshot and periodic snapshots (read back for checks) | `replica/snapshots.rs`, `actor/compaction.rs` | Yes, when they read content |
 | `actor restore`, the node's side (the staged object, under `restores/`, read by its own GET in `cluster.rs`, not the replica's reader) | `actor/restores.rs`, `cluster.rs` | Yes |
-| `actor read`, `actor export`, `actor sql` | CLI `actor_read.rs` | Yes |
+| `actor export`, `actor sql`, `actor history --deep` | CLI `actor_read.rs` | Yes |
 | `actor restore`, the command (builds and stages the database) | CLI `actor_restore.rs` | Yes, and it seals the staged object |
 | `backup` (manifest of heads), `backup verify`, `backup restore` (step 5 replays every head) | CLI `backup.rs`, `backup/` | `backup` and `backup restore`: yes. `backup verify`: digests without it, content with it |
 | `cluster verify` | CLI `verify.rs`, `verify/` | Yes for content; listing checks without |
@@ -473,6 +474,45 @@ open is a corrupt object. Without the key (`backup verify` on digests
 alone) its size, its time and a second listing are all there is, and the
 output says so.
 
+**Commands that read without a lease** (`actor export`, `actor sql`, `actor
+history --deep`, `inspect`, the feed) read `current` once, before they write
+any file:
+
+- Without a secrets key it is one GET and no listing, so that an app that is
+  not sealed costs no more. From `sealed` on they refuse the app, naming the
+  secrets key it takes. `current` absent passes for an app that is not
+  sealed, whatever is beside it, until a sealed object is met: they then
+  list, and refuse the app (rule 2 of section 8).
+- Without a secrets key, credentials that may not read `current` (403) pass
+  for `current` absent, with one warning: they may date from before there was
+  anything there to read, and S3 answers 403 for an absent object to whoever
+  may not list. A sealed object then refuses the app, naming the missing key
+  and the missing permission. With a secrets key it is an error, and so is
+  every other failure to read `current`.
+
+  **What this lets through:** whether the app is `sealed-only` is not known to
+  such a reader, so an actor whose history is all plain is read, and planted
+  plain objects pass for genuine. That is no more than whoever deletes
+  `current` gets from a reader without a key (section 10), but it takes
+  nobody to delete anything. The warning is what is left to tell.
+- With one, the line is checked, and `current` absent with anything beside it
+  refuses the app at once. For an app without data keys that is one empty
+  listing. A line that the key given does not open refuses the app, `unused`
+  too, since nothing checked it. An app that reads as not sealed is read, and
+  the command says that a key was given all the same.
+- A sealed object that names a number above `current` makes them read
+  `current` again, since a key may have been drawn meanwhile. If the number is
+  still above it and the object opens, an older line was put back, and the app
+  is refused. If there is no such key, or it does not open, the object is
+  corrupt. A number up to `current` that is reserved and has no wrapped copy
+  left is a lost key, and refuses the app.
+- The feed keeps the furthest `current` it saw in its own state, as a node does
+  (rule 2 of section 8), and refuses an app that went back. A line that was
+  written again on purpose is accepted with a secrets key and
+  `--accept-current LINE`, LINE being the one that the operator was shown: any
+  other is refused, and so is a poll where nothing went back. An app that no
+  longer says it is sealed is not accepted.
+
 ### 5. Writing: every history writer seals
 
 Every writer of an LTX object for a sealed app seals it before it leaves
@@ -500,7 +540,9 @@ only the sealer builds, sealed for a sealed app and as it is for another.
   witness's disk holds nothing readable: its store checks no LTX content.
 - **CLI caches** (`actor sql`'s cached database, `actor export`'s output,
   the feed's local files) are plain: they are outputs, protected like the
-  bucket credentials that produced them, as the feed's docs already say.
+  bucket credentials that produced them, as the feed's docs already say. For
+  a sealed app, and in the feed for whoever gives a secrets key, they are this
+  account's alone: files 0600, directories 0700.
   One is not an output anybody asked for: `backup --cache` keeps the
   replayed database of every actor. For a sealed app it keeps the sealed
   objects instead.

@@ -36,6 +36,7 @@ Usage: `wasmkeep inspect [OPTIONS] --app <APP>`
 | `--bucket <BUCKET>` |  | s3://BUCKET[/PREFIX]; defaults to WASMKEEP_BUCKET |
 | `--bind <BIND>` | `127.0.0.1` | Bind only to 127.0.0.1 or ::1 |
 | `--port <PORT>` | `0` | Local port; zero chooses a free port |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 
 ### `wasmkeep assets`
 
@@ -72,6 +73,8 @@ Usage: `wasmkeep feed [OPTIONS] --bucket <BUCKET> --to <TO> <TENANT/APP>`
 | `--classes <CLASSES>` |  |  |
 | `--max-bytes <MAX_BYTES>` | `2147483648` |  |
 | `--list-concurrency <LIST_CONCURRENCY>` | `16` | Concurrent history LIST ranges after the first poll (1-64); 1 is sequential |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
+| `--accept-current <LINE>` |  | Accept that `state-keys/current`, which says how the app is encrypted, went back since an earlier poll: LINE is the one the refusal shows, and no other is accepted. |
 
 #### `wasmkeep feed compact`
 
@@ -459,6 +462,7 @@ Usage: `wasmkeep actor history [OPTIONS] --bucket <BUCKET> <TENANT/APP> <ACTOR>`
 | `--bucket <BUCKET>` |  |  |
 | `--deep` |  |  |
 | `--json` |  |  |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 
 #### `wasmkeep actor export`
 
@@ -476,6 +480,7 @@ Usage: `wasmkeep actor export [OPTIONS] --bucket <BUCKET> --output <FILE> <TENAN
 | `--max-bytes <MAX_BYTES>` | `2147483648` | Maximum replayed database bytes (twice the default server cap) |
 | `--tmpdir <DIR>` |  | Parent directory for the plaintext scratch copy |
 | `--require-owner-match` |  | Refuse an unavailable or mismatched owner hint (exit 3). |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 | `-o, --output <FILE>` |  | New output SQLite file; existing files are never overwritten |
 
 #### `wasmkeep actor sql`
@@ -495,6 +500,7 @@ Usage: `wasmkeep actor sql [OPTIONS] --bucket <BUCKET> <TENANT/APP> <ACTOR> <QUE
 | `--max-bytes <MAX_BYTES>` | `2147483648` | Maximum replayed database bytes (twice the default server cap) |
 | `--tmpdir <DIR>` |  | Parent directory for the plaintext scratch copy |
 | `--require-owner-match` |  | Refuse an unavailable or mismatched owner hint (exit 3). |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 | `--format <FORMAT>` |  | Output format (default: table on a terminal, csv otherwise) One of: table, csv, tsv, json, jsonl. |
 
 #### `wasmkeep actor move`
@@ -621,7 +627,7 @@ Usage: `wasmkeep secrets set [OPTIONS] --bucket <BUCKET> --app <APP> --key <KEYS
 | `--class <CLASS>` |  | The class, with NAME (value from stdin) |
 | `--front` |  | The front's secret NAME (ADR 0023), read with `env.get` by the app's front (value from stdin) |
 | `--connection <NAME>` |  | The URL of the app's connection NAME (ADR 0032), from stdin: the whole `postgres://` URL, read by the node alone, never by `env.get`. |
-| `--file <FILE>` |  | Several secrets at once, in the sealed format (`<class> <name> <length>\n<value>\n` per secret; `_front` as the class for the front's, `_connection` for a connection's URL) |
+| `--file <FILE>` |  | Several secrets at once, in the sealed format (`<class> <name> <length>\n<value>\n` per secret; `_front` as the class for the front's, `_connection` for a connection's URL). |
 
 #### `wasmkeep secrets unset`
 

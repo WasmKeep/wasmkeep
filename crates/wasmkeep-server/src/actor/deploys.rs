@@ -390,6 +390,16 @@ impl ActorService {
         &self,
         req: &mut hyper::Request<B>,
     ) -> Option<hyper::Response<wasmtime_wasi_http::p2::body::HyperOutgoingBody>> {
+        // First, whatever the app's policies: no node's forward arrives
+        // here, so its marks are a client's text.
+        if self
+            .inner
+            .cluster
+            .as_ref()
+            .is_none_or(|cluster| cluster.no_node_sends_here(req))
+        {
+            crate::cluster::strip_forward_marks(req.headers_mut());
+        }
         {
             let _classes = read_lock(&self.inner.classes);
             let limits = read_lock(&self.inner.limits);

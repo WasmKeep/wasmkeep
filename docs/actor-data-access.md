@@ -14,11 +14,63 @@ wasmkeep actor sql acme/shop cart/u-1842 'SELECT sku, qty FROM items ORDER BY sk
 
 Bucket endpoint, region and credentials use the same `AWS_*` environment
 variables as other bucket commands. Grant LIST/GET on the app's
-`state/TENANT/APP/actors/` prefix. GET on its `owners/` prefix is optional
+`state/TENANT/APP/actors/` prefix and on
+`formats/TENANT/APP/state-keys/`. GET on its `owners/` prefix is optional
 and supplies the ownership-generation hint. Credentials are never printed.
 The output file contains plaintext application data and internal
 `_wasmkeep_*` tables, whose layout may change between releases. Protect it
 like the bucket. On Unix it is created with permissions `0600`.
+
+## An app that is encrypted in the bucket
+
+No release encrypts actor state in the bucket yet; these commands can read it
+already ([ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md)). Give
+the app's secrets key, the file `serve --secrets-key` takes: `0600`, owned by
+the user who runs the command, and given twice during a key change.
+
+```bash
+wasmkeep actor export acme/shop cart/u-1842 --bucket s3://my-bucket/prefix \
+  --secrets-key secrets.key -o cart.db
+```
+
+`actor export`, `actor sql`, `actor history --deep`,
+[`wasmkeep inspect`](inspector.md) and [`wasmkeep feed`](change-feed.md) take
+it, and answer in the same way:
+
+- **Without the key, or with another**, the command exits 1 before it writes
+  any file, and names the id of the secrets key it needs.
+- **An altered encrypted object** is reported as corrupt history, with its name. It is
+  not read again, and never reported as missing.
+- **A sealed object in an app that nothing says is encrypted** refuses the
+  whole app: its data keys, or the object that says how it stands, are gone
+  from `formats/TENANT/APP/state-keys/`. The same goes for a `current` there
+  that is altered, or older than the object.
+- **A plain object** is read until the app's conversion is finished, and is
+  corrupt history after it.
+
+If `--secrets-key` is given and nothing says that the app is encrypted, the
+command reads it as an app that is not, and says so on stderr.
+
+**The credentials** need both GET and LIST on `formats/TENANT/APP/state-keys/`,
+which says whether the app is encrypted. S3 answers 403, not 404, for an
+object that is not there when the credentials may not list the bucket, so with
+GET alone every app that is not encrypted looks like one that may not be
+read. Without the permission:
+
+- an app that is not encrypted is read as before, with a warning on stderr that
+  this was not checked. A plain object is then accepted even in an app whose
+  conversion is finished;
+- a sealed object refuses the app, naming both causes: no key, and no
+  permission;
+- with `--secrets-key` it is an error, before any file is written.
+
+Only a refusal for want of permission (403) is taken so: any other failure to
+read there is an error.
+
+What these commands write is **in the clear**, whatever the bucket holds: the
+export (`0600`), the scratch copies (in directories that are `0700`), and
+[the feed's files](change-feed.md#an-app-that-is-encrypted-in-the-bucket).
+Protect that machine as you protect a node.
 
 ## Which state is read
 
@@ -109,6 +161,10 @@ Each invocation lists the actor's prefix, downloads its snapshot and replay
 segments, and reads capture-time evidence. Historical time selection may read
 older retained segments too, and read selected segments again during replay.
 One optional GET reads the ownership hint. There is no SQL cache in this slice.
+One small GET reads how the app stands, before anything else. With
+`--secrets-key`, an app that has no data keys costs one small listing more; an
+encrypted app costs two small GETs more, for its data key, and two for each
+older data key its objects name.
 
 ## Read-only SQL and formats
 

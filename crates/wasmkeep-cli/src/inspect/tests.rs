@@ -82,10 +82,12 @@ async fn http_authentication_covers_page_api_and_assets() {
                 prefix: String::new(),
                 bucket: "memory".into(),
                 app: ("t".into(), "a".into()),
+                keys: Vec::new(),
                 bootstrap: std::sync::Mutex::new(Some(Token(secret.clone()))),
                 token: Token::new().unwrap(),
                 address,
                 work: Arc::new(tokio::sync::Semaphore::new(1)),
+                warned: Default::default(),
             });
             let server = tokio::task::spawn_local(async move {
                 loop {
@@ -192,10 +194,12 @@ async fn bucket_listing_pages_are_scoped_to_app_and_class() {
         prefix: String::new(),
         bucket: "memory".into(),
         app: ("t".into(), "a".into()),
+        keys: Vec::new(),
         token: Token::new().unwrap(),
         bootstrap: std::sync::Mutex::new(Some(Token::new().unwrap())),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        warned: Default::default(),
     };
     let call = async |input| {
         api(
@@ -257,10 +261,12 @@ async fn sql_and_history_use_verified_bucket_replay() {
         prefix: "prefix".into(),
         bucket: "memory".into(),
         app: ("t".into(), "a".into()),
+        keys: Vec::new(),
         token: Token::new().unwrap(),
         bootstrap: std::sync::Mutex::new(Some(Token::new().unwrap())),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        warned: Default::default(),
     };
     let call = async |input| {
         api(
@@ -323,10 +329,12 @@ async fn bootstrap_cannot_be_reused() {
                 prefix: String::new(),
                 bucket: "memory".into(),
                 app: ("t".into(), "a".into()),
+                keys: Vec::new(),
                 bootstrap: std::sync::Mutex::new(Some(Token(secret.clone()))),
                 token: Token::new().unwrap(),
                 address,
                 work: Arc::new(tokio::sync::Semaphore::new(1)),
+                warned: Default::default(),
             });
             let server = tokio::task::spawn_local(async move {
                 loop {
@@ -405,10 +413,12 @@ async fn excess_listing_is_reported() {
         prefix: String::new(),
         bucket: "memory".into(),
         app: ("t".into(), "a".into()),
+        keys: Vec::new(),
         token: Token::new().unwrap(),
         bootstrap: std::sync::Mutex::new(None),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        warned: Default::default(),
     };
     for op in ["classes", "actors", "history"] {
         let error = api(
@@ -462,10 +472,12 @@ async fn hostile_checksum_valid_snapshot_fails_inspect_and_export() {
         prefix: String::new(),
         bucket: "memory".into(),
         app: ("t".into(), "a".into()),
+        keys: Vec::new(),
         token: Token::new().unwrap(),
         bootstrap: std::sync::Mutex::new(None),
         address: "127.0.0.1:1".parse().unwrap(),
         work: Arc::new(tokio::sync::Semaphore::new(1)),
+        warned: Default::default(),
     };
     let started = std::time::Instant::now();
     let error = tokio::time::timeout(
@@ -499,6 +511,7 @@ async fn hostile_checksum_valid_snapshot_fails_inspect_and_export() {
                     max_bytes: 1 << 20,
                     tmpdir: None,
                     require_owner_match: false,
+                    opener: None,
                 },
             ),
         )
@@ -562,4 +575,77 @@ fn launch_file_has_the_url_and_is_removed_on_drop() {
         assert!(!path.exists());
         assert!(!directory.exists());
     }
+}
+
+#[path = "../../tests/support/sealed_app.rs"]
+mod sealed_app;
+
+/// An app that is encrypted in the bucket (ADR 0051): a query takes its key,
+/// the lists do not.
+#[tokio::test]
+async fn a_sealed_app_is_queried_with_its_key_alone() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_server::state_keys::Use;
+    let dir = tempfile::tempdir().unwrap();
+    let place = wasmkeep_storage::StateDir {
+        dir: "actors".into(),
+        scratch: "scratch".into(),
+        tenant: "t".into(),
+    };
+    let storage =
+        wasmkeep_storage::Storage::new(wasmkeep_storage::StorageConfig::new(dir.path()), place);
+    let mut db = storage.open("room", "a").unwrap();
+    db.exec("CREATE TABLE items AS SELECT 'the-patients-name' AS v", &[])
+        .unwrap();
+    db.start_capture().unwrap();
+    let ltx = db.snapshot().unwrap().to_ltx(1, 1, 100).unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let root = StateRoot::new("", "t", "a");
+    let object =
+        wasmkeep_cluster::replication::snapshot_key(wasmkeep_cluster::replication::SegmentId {
+            generation: 1,
+            txid: 1,
+        });
+    let at = Key::from(root.bucket_key(Family::History, &format!("room/a/{object}")));
+    store.put(&at, ltx.into()).await.unwrap();
+    let (key, _) = sealed_app::secrets_key(dir.path(), "key");
+    let (other, _) = sealed_app::secrets_key(dir.path(), "other");
+    sealed_app::seal_app(&store, &root, &key, Use::SealedOnly).await;
+
+    let mut state = State {
+        store,
+        prefix: String::new(),
+        bucket: "memory".into(),
+        app: ("t".into(), "a".into()),
+        keys: Vec::new(),
+        token: Token::new().unwrap(),
+        bootstrap: std::sync::Mutex::new(None),
+        address: "127.0.0.1:1".parse().unwrap(),
+        work: Arc::new(tokio::sync::Semaphore::new(1)),
+        warned: Default::default(),
+    };
+    let ask = async |state: &State, op: &str| {
+        let asked = json!({"op":op, "class":"room", "actor":"a", "sql":"SELECT v FROM items"});
+        let permit = state.work.clone().acquire_owned().await.unwrap();
+        api(state, asked, permit).await
+    };
+    for given in [vec![], vec![other]] {
+        state.keys = given;
+        let e = ask(&state, "sql").await.unwrap_err().to_string();
+        assert!(e.contains(key.id()) && e.contains("--secrets-key"), "{e}");
+        assert!(!e.contains("the-patients-name"), "{e}");
+        assert_eq!(ask(&state, "actors").await.unwrap()["items"][0], "a");
+        assert_eq!(ask(&state, "history").await.unwrap()["head"]["txid"], 1);
+    }
+    state.keys = vec![key];
+    let read = ask(&state, "sql").await.unwrap();
+    assert_eq!(read["rows"][0][0], "the-patients-name");
+
+    // One byte of it altered.
+    let body = state.store.get(&at).await.unwrap().bytes().await.unwrap();
+    let mut body = body.to_vec();
+    body[100] ^= 1;
+    state.store.put(&at, body.into()).await.unwrap();
+    let e = ask(&state, "sql").await.unwrap_err().to_string();
+    assert!(e.contains("corrupt history") && e.contains(&object), "{e}");
 }

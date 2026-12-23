@@ -51,7 +51,7 @@ use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use zeroize::Zeroizing;
 
 use crate::sealed::{DataKey, DataKeyId, KEY_LEN};
-use crate::secret_store::bucket_description;
+use crate::secret_store::{bucket_description, is_denied_delete};
 use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, push_field, unhex};
 
 mod history;
@@ -106,12 +106,45 @@ const GRACE: Duration = Duration::from_secs(10);
 /// 2026-12-01: no data key is older than their form.
 const FIRST_MS: u64 = 1_796_083_200_000;
 
+/// Why the bucket did not say what it holds.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NoAnswer {
+    /// The credentials do not allow the request (a 403, not a 401). S3 answers
+    /// so for an object that is not there too, to whoever may not list the
+    /// bucket.
+    #[error(
+        "permission denied: the credentials may not {doing} {at}{}",
+        if *doing == "read" {
+            " (give them GET and LIST there: without LIST, S3 refuses to say that an object is \
+             not there)"
+        } else {
+            ""
+        }
+    )]
+    Denied {
+        /// What was asked: "read", "list", "write" or "delete".
+        doing: &'static str,
+        /// The folder it was asked in.
+        at: String,
+    },
+    /// Any other error, or no answer.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl<T: Into<String>> From<T> for NoAnswer {
+    fn from(why: T) -> Self {
+        Self::Failed(why.into())
+    }
+}
+
 /// Why a data key could not be drawn, wrapped or read. Never holds a key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StateKeyError {
-    /// The bucket refused or did not answer.
+    /// The bucket refused or did not answer: nothing is known of what it
+    /// holds. Never to be taken for "not there": see [`answered`].
     #[error("bucket: {0}")]
-    Bucket(String),
+    Bucket(NoAnswer),
     /// The bucket ignores the conditions of a write: a key could be
     /// overwritten there.
     #[error("the bucket is not safe for data keys: {0}")]
@@ -178,6 +211,21 @@ pub enum StateKeyError {
     /// The secrets key to keep is one that another run gives up, or gave up.
     #[error("secrets key {0} was given up by another `secrets rotate-key --finish`")]
     Retired(String),
+    /// The end of a change of secrets key stopped after it wrote that the
+    /// other secrets keys are given up, which stays.
+    #[error(
+        "bucket: {why}. {deleted} copy(ies) of data keys were deleted before that, and secrets key \
+         {} is marked as given up",
+        .given_up.join(", ")
+    )]
+    Stopped {
+        /// What stopped it.
+        why: NoAnswer,
+        /// The ids of the secrets keys that are marked, or may be.
+        given_up: Vec<String>,
+        /// Copies it had deleted.
+        deleted: usize,
+    },
     /// The bucket lists what it said it deleted.
     #[error(
         "state-keys/{0} is listed again after it was deleted: the bucket's listings are not \
@@ -202,8 +250,67 @@ fn shown(number: &Option<u64>) -> String {
     number.map_or_else(|| "none".into(), |n| n.to_string())
 }
 
-fn bucket(e: object_store::Error) -> StateKeyError {
-    StateKeyError::Bucket(bucket_description(&e))
+/// The error of a request that asked for `doing` in the folder `at`.
+fn bucket(
+    doing: &'static str,
+    at: impl Into<String>,
+) -> impl Fn(object_store::Error) -> StateKeyError {
+    let at = at.into();
+    move |e| {
+        let denied = matches!(e, object_store::Error::PermissionDenied { .. })
+            || (doing == "delete" && is_denied_delete(&e));
+        StateKeyError::Bucket(match e {
+            _ if denied => NoAnswer::Denied {
+                doing,
+                at: format!("{}/", at.trim_end_matches('/')),
+            },
+            e => bucket_description(&e).into(),
+        })
+    }
+}
+
+impl StateKeyError {
+    /// Whether the bucket did not answer, or cannot be trusted to: whoever
+    /// meets it stops. The others are about what is stored, or about this
+    /// command itself (no randomness, no secrets key, too many others at
+    /// work); of those too, nothing says that an object is absent. Every
+    /// variant is named, so that a new one does not compile before somebody has
+    /// said which it is.
+    const fn is_no_answer(&self) -> bool {
+        match self {
+            Self::Bucket(_) | Self::Unsafe(_) | Self::Stopped { .. } => true,
+            Self::Corrupt(_)
+            | Self::LaterForm(_)
+            | Self::Tampered(_)
+            | Self::CurrentGone
+            | Self::Forged
+            | Self::Backward
+            | Self::Missing(_)
+            | Self::Unwrapped(_)
+            | Self::OtherSecretsKeys { .. }
+            | Self::Differ(_)
+            | Self::Moved(_)
+            | Self::Uncovered { .. }
+            | Self::LastNumber(_)
+            | Self::Retired(_)
+            | Self::StillThere(_)
+            | Self::NoSecretsKey
+            | Self::Busy
+            | Self::Random
+            | Self::Cipher => false,
+        }
+    }
+}
+
+/// What a read found, good or bad, with `?` for a bucket that did not say.
+/// Whoever goes on after an error takes it through here first:
+/// `answered(read)?` leaves only errors of what is there, so that no arm for
+/// "any other error" can take a denied `current` for an absent one.
+fn answered<T>(read: Result<T, StateKeyError>) -> Result<Result<T, StateKeyError>, StateKeyError> {
+    match read {
+        Err(e) if e.is_no_answer() => Err(e),
+        found => Ok(found),
+    }
 }
 
 /// A data key, its id and its time, wiped when dropped.
@@ -599,6 +706,11 @@ impl StateKeys {
         )
     }
 
+    /// The error of a request that asked for `doing` in the app's folder.
+    fn failed(&self, doing: &'static str) -> impl Fn(object_store::Error) -> StateKeyError {
+        bucket(doing, self.base())
+    }
+
     fn path(&self, name: &str) -> StorePath {
         StorePath::from(format!("{}/{name}", self.base()))
     }
@@ -637,7 +749,7 @@ impl StateKeys {
         if found.is_none() {
             let folder = StorePath::from(self.base());
             let beside = self.store.list(Some(&folder)).try_next().await;
-            if beside.map_err(bucket)?.is_none() {
+            if beside.map_err(self.failed("list"))?.is_none() {
                 return Ok((None, None));
             }
             // It is written before anything else there: read again, in case a
@@ -660,7 +772,7 @@ impl StateKeys {
             .list(Some(&StorePath::from(self.base())))
             .try_collect()
             .await
-            .map_err(bucket)?;
+            .map_err(self.failed("list"))?;
         let mut numbers: BTreeMap<u64, Listed> = BTreeMap::new();
         for meta in &metas {
             let Some((number, suffix)) = meta
@@ -925,11 +1037,8 @@ impl StateKeys {
         self.check_bucket().await?;
         // Without a `current` that can be read too: the keys are what must not
         // be lost.
-        let current = match self.current().await {
-            Ok(current) => current.map(|current| current.number),
-            Err(e @ StateKeyError::Bucket(_)) => return Err(e),
-            Err(_) => None,
-        };
+        let current = answered(self.current().await)?.ok().flatten();
+        let current = current.map(|current| current.number);
         let mut numbers: BTreeSet<u64> = self.list().await?.into_keys().chain(current).collect();
         let mut seen = BTreeSet::new();
         let mut done = WrappedAgain::default();
@@ -946,10 +1055,9 @@ impl StateKeys {
                 self.add_copy(with, number, &plain).await?;
                 Ok(already)
             };
-            match one.await {
+            match answered(one.await)? {
                 Ok(true) => done.already.push(number),
                 Ok(false) => done.wrapped.push(number),
-                Err(e @ StateKeyError::Bucket(_)) => return Err(e),
                 Err(e) => done.lacking.push((number, e)),
             }
             if numbers.is_empty() {
@@ -1076,7 +1184,7 @@ impl StateKeys {
             .put_opts(&self.path(name), PutPayload::from(body.to_vec()), options)
             .await
             .map(drop)
-            .map_err(bucket)
+            .map_err(self.failed("write"))
     }
 
     async fn fetch(&self, name: &str) -> Result<Option<(Vec<u8>, UpdateVersion)>, StateKeyError> {
@@ -1088,12 +1196,12 @@ impl StateKeys {
                 };
                 let body = crate::apps::bounded_bytes(found, MAX_OBJECT)
                     .await
-                    .map_err(bucket)?
+                    .map_err(self.failed("read"))?
                     .ok_or_else(|| StateKeyError::Corrupt(name.to_owned()))?;
                 Ok(Some((body, version)))
             }
             Err(object_store::Error::NotFound { .. }) => Ok(None),
-            Err(e) => Err(bucket(e)),
+            Err(e) => Err(self.failed("read")(e)),
         }
     }
 
@@ -1106,14 +1214,21 @@ impl StateKeys {
         let key = probe_key();
         let checked = check_conditional_writes(&bucket, &key).await;
         let _ = self.store.delete(&self.under_prefix(&key)).await;
-        checked.map_err(|e| match e {
-            CheckError::Unsafe(why) => StateKeyError::Unsafe(why),
-            // Its text may be the provider's own.
-            CheckError::Unavailable(_) => {
-                StateKeyError::Bucket("the check of its conditional writes did not pass".into())
+        match checked {
+            Ok(()) => self.probe().await.map(drop),
+            Err(CheckError::Unsafe(why)) => Err(StateKeyError::Unsafe(why)),
+            Err(CheckError::Unavailable(why)) => {
+                // Its error does not say whether the request was denied. The
+                // probe reads and writes in the same folder, and does.
+                self.probe().await?;
+                // The step is this crate's own words; what follows may be the
+                // provider's.
+                let step = why.split(": ").next().unwrap_or_default();
+                Err(StateKeyError::Bucket(
+                    format!("the check of its conditional writes did not pass ({step})").into(),
+                ))
             }
-        })?;
-        self.probe().await.map(drop)
+        }
     }
 
     fn under_prefix(&self, key: &str) -> StorePath {
@@ -1150,9 +1265,11 @@ impl StateKeys {
     }
 
     async fn probe_at(&self, at: &StorePath) -> Result<ObjectMeta, StateKeyError> {
+        let folder = self.under_prefix(PROBES);
+        let failed = |doing| bucket(doing, folder.as_ref());
         match self.store.head(at).await {
             Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(bucket(e)),
+            Err(e) => return Err(failed("read")(e)),
         }
         let options = PutOptions {
             mode: PutMode::Create,
@@ -1163,13 +1280,13 @@ impl StateKeys {
         match (self.store.head(at).await, put) {
             // Landed, whatever its answer was.
             (Ok(meta), _) => Ok(meta),
-            (_, Err(e)) => Err(bucket(e)),
+            (_, Err(e)) => Err(failed("write")(e)),
             (Err(object_store::Error::NotFound { .. }), Ok(_)) => Err(StateKeyError::Unsafe(
                 "a HEAD does not see an object that was just written, after one that found it \
                  absent (a cache in front of the bucket keeps that answer?)"
                     .into(),
             )),
-            (Err(e), Ok(_)) => Err(bucket(e)),
+            (Err(e), Ok(_)) => Err(failed("read")(e)),
         }
     }
 
@@ -1178,11 +1295,12 @@ impl StateKeys {
         crate::apps::announce_change(self.store.as_ref(), &self.prefix, &self.tenant, &self.app)
             .await
             .map_err(|e| {
-                StateKeyError::Bucket(format!(
+                let why = format!(
                     "state-keys/current is written; only the write of the app's change marker \
                      failed ({}), so its nodes may take up to a minute to read it",
                     bucket_description(&e)
-                ))
+                );
+                StateKeyError::Bucket(why.into())
             })
     }
 }

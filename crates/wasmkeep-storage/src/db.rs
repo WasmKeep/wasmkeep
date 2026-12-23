@@ -32,9 +32,9 @@ pub struct StorageConfig {
     /// Size cap per database, in bytes (default: 1 GiB).
     pub max_db_bytes: u64,
     /// Longest a guest statement may run before it is interrupted (the
-    /// event's wall-clock limit is the natural value). A statement on a
-    /// blocking thread does not stop when its event is cut, so this is what
-    /// bounds it.
+    /// event's wall-clock limit is the natural value), counted from the
+    /// statement's own start. A statement on a blocking thread does not stop
+    /// when its event is cut, so this and the CPU budget are what bound it.
     pub max_statement_time: Duration,
     /// Largest text or blob value (SQLite's `SQLITE_LIMIT_LENGTH`).
     pub max_value_bytes: usize,
@@ -529,11 +529,11 @@ fn prepare_guest<'c>(
 ) -> Result<rusqlite::Statement<'c>, SqlError> {
     ddl_seen.store(false, Ordering::Relaxed);
     let stmt = conn.prepare(sql)?;
-    if ddl_seen.load(Ordering::Relaxed) && names_reserved(sql) {
+    if ddl_seen.load(Ordering::Relaxed) && (names_reserved(sql) || renames_onto_bare(sql)) {
         return Err(SqlError::new(
             crate::SqlErrorKind::NotAllowed,
-            "names starting with _wasmkeep_ are reserved for the host; a schema change \
-             may not name one",
+            "_wasmkeep and names starting with _wasmkeep_ are reserved for the host; a \
+             schema change may not name one",
         ));
     }
     Ok(stmt)
@@ -542,17 +542,41 @@ fn prepare_guest<'c>(
 /// Whether an identifier in `sql` starts with the reserved prefix (in any
 /// case; quoted or not). A name that only contains it is the guest's.
 fn names_reserved(sql: &str) -> bool {
+    identifiers_starting(sql, RESERVED_PREFIX).next().is_some()
+}
+
+/// Whether `sql` may rename something onto [`RESERVED_BARE`] itself. Only a
+/// rename is read from the text: the authorizer sees the name an object is
+/// created under, and text such as a column's default may hold the word.
+fn renames_onto_bare(sql: &str) -> bool {
     let bytes = sql.as_bytes();
-    let prefix = RESERVED_PREFIX.as_bytes();
+    bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"rename"))
+        && identifiers_starting(sql, RESERVED_BARE).any(|end| {
+            // As below, a byte that is not ASCII ends it: fails closed.
+            bytes.get(end).is_none_or(|&b| !ascii_identifier(b))
+        })
+}
+
+fn ascii_identifier(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Where `prefix` ends in each identifier of `sql` that starts with it (in
+/// any case; quoted or not).
+fn identifiers_starting<'a>(sql: &'a str, prefix: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let bytes = sql.as_bytes();
+    let prefix = prefix.as_bytes();
     // ASCII identifier characters only. SQLite also counts every byte of a
     // non-ASCII character as one, but reads a byte-order mark as white
     // space: any non-ASCII byte is a boundary here, which fails closed
     // (`é_wasmkeep_x` is refused too).
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     bytes
         .windows(prefix.len())
         .enumerate()
-        .any(|(i, w)| w.eq_ignore_ascii_case(prefix) && (i == 0 || !ident(bytes[i - 1])))
+        .filter(move |(i, w)| {
+            w.eq_ignore_ascii_case(prefix) && (*i == 0 || !ascii_identifier(bytes[i - 1]))
+        })
+        .map(move |(i, _)| i + prefix.len())
 }
 
 fn is_reserved(name: &str) -> bool {
@@ -828,9 +852,17 @@ impl ActorDb {
         let cap = Arc::clone(&wal_cap);
         let stopped = Arc::clone(&wal_stopped);
         let wal_path = crate::files::with_suffix(path, crate::files::WAL);
+        let mut checked = Instant::now();
         conn.progress_handler(
             PROGRESS_STEPS,
             Some(move || {
+                // Most calls only read the clock: the system calls of a
+                // check are paid once in CHECK_EVERY.
+                let now = Instant::now();
+                if now.duration_since(checked) < CHECK_EVERY {
+                    return false;
+                }
+                checked = now;
                 if budget.spent() {
                     return true;
                 }
@@ -1928,6 +1960,10 @@ fn bind(params: &[SqlValue]) -> rusqlite::ParamsFromIter<Vec<rusqlite::types::Va
 
 /// Tables reserved for the host. Guests can neither read nor write them.
 const RESERVED_PREFIX: &str = "_wasmkeep_";
+/// The prefix without its last underscore: a virtual table of this name
+/// would have the module's own tables under the prefix (`_wasmkeep_data`,
+/// say). Nothing new takes it; one a database already has stays usable.
+const RESERVED_BARE: &str = "_wasmkeep";
 
 /// A guest schema object that uses the reserved prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1949,8 +1985,16 @@ pub enum ReservedUse {
     References,
 }
 
-/// SQLite virtual machine steps between deadline checks.
-const PROGRESS_STEPS: std::ffi::c_int = 10_000;
+/// SQLite virtual machine steps between two looks at the clock. Few,
+/// because one step can take milliseconds (a function over a value of
+/// 16 MiB). SQLite looks only where a loop turns and where a statement
+/// returns a row: the steps that compute one row all run, however few this
+/// says.
+const PROGRESS_STEPS: std::ffi::c_int = 100;
+/// Time between two checks of a statement's budgets and of the WAL's size.
+/// A thread's CPU time runs no faster than the clock, so this adds no more
+/// than itself to what a statement can overrun.
+const CHECK_EVERY: Duration = Duration::from_millis(1);
 
 // SQLite limits on guest connections: each bounds what one statement can
 // make SQLite allocate or compute. SQLite applies the column, argument and
@@ -2074,6 +2118,21 @@ fn authorize(ctx: &AuthContext<'_>) -> Authorization {
     use AuthAction as A;
     if table_name(&ctx.action).is_some_and(is_reserved)
         || object_name(&ctx.action).is_some_and(is_reserved)
+    {
+        return Authorization::Deny;
+    }
+    if let A::CreateTable { table_name: name }
+    | A::CreateVtable {
+        table_name: name, ..
+    }
+    | A::CreateIndex {
+        index_name: name, ..
+    }
+    | A::CreateTrigger {
+        trigger_name: name, ..
+    }
+    | A::CreateView { view_name: name } = ctx.action
+        && name.eq_ignore_ascii_case(RESERVED_BARE)
     {
         return Authorization::Deny;
     }
@@ -2507,6 +2566,28 @@ mod tests {
             "x$_wasmkeep_",
         ] {
             assert!(!names_reserved(sql), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_rename_onto_the_bare_name_is_found_in_statement_text() {
+        for sql in [
+            "ALTER TABLE t RENAME TO _wasmkeep",
+            "alter table t rename to _WasmKeep;",
+            "ALTER TABLE t RENAME TO \"_wasmkeep\"",
+            "ALTER TABLE t RENAME TO [_wasmkeep]",
+            "ALTER TABLE t RENAME TO `_wasmkeep`",
+            "ALTER TABLE t RENAME TO/**/_wasmkeep/**/",
+            "ALTER TABLE t RENAME TO \u{FEFF}_wasmkeep",
+        ] {
+            assert!(renames_onto_bare(sql), "{sql}");
+        }
+        for sql in [
+            "ALTER TABLE t RENAME TO _wasmkeeper",
+            "ALTER TABLE t RENAME TO my_wasmkeep",
+            "ALTER TABLE t ADD COLUMN url DEFAULT '/_wasmkeep/x'",
+        ] {
+            assert!(!renames_onto_bare(sql), "{sql}");
         }
     }
 }
