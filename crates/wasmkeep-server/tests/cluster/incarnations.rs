@@ -49,7 +49,8 @@ async fn node_as(
 
 /// What `t/<to>` sees in header `name` on a call from `t/<from>`. Just after
 /// a restore the callee's node can still be ending its hold: it says to
-/// retry, and no event ran.
+/// retry, and no event ran. Nor did one where the callee is still read as
+/// held by a node that has stopped: nothing connects to it.
 async fn header_seen(addr: SocketAddr, from: &str, to: &str, name: &str) -> String {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -60,13 +61,21 @@ async fn header_seen(addr: SocketAddr, from: &str, to: &str, name: &str) -> Stri
             "",
         )
         .await;
-        assert_eq!(r.status, 200, "{}", r.body);
         let body = r.body.trim();
         if let Some(seen) = body.strip_prefix("200:") {
             return seen.to_owned();
         }
-        let again = body.starts_with("failed:") && body.ends_with("retry");
-        assert!(again && tokio::time::Instant::now() < deadline, "{body}");
+        // The caller's own node may have stopped too: `503`, "retry". A
+        // read, so it may be sent again whatever became of it.
+        let again = (r.status == 503 || body.starts_with("failed:"))
+            && ["retry", "client error (Connect)", " is not reachable"]
+                .iter()
+                .any(|end| body.ends_with(end));
+        assert!(
+            again && tokio::time::Instant::now() < deadline,
+            "{} {body}",
+            r.status
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
