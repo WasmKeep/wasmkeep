@@ -707,11 +707,7 @@ async fn a_kept_try_ends_with_the_node(upgrade: bool) {
     d.kill_a().await;
     d.a_left_the_view("/actor/t/x/durable").await;
 
-    // Two reads find that a still holds it: the route's, the acquisition's.
-    let (release, held) = oneshot::channel();
-    *d.fb.lease_get_release.lock().unwrap() = Some(held);
-    let try_at = d.fb.lease_gets.load(Ordering::SeqCst) + 3;
-    d.fb.hold_lease_get_at.store(try_at, Ordering::SeqCst);
+    let before = d.fb.lease_gets.load(Ordering::SeqCst);
     let head = if upgrade {
         "GET /actor/t/x HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\n\
          Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
@@ -722,6 +718,19 @@ async fn a_kept_try_ends_with_the_node(upgrade: bool) {
     let b = d.b.addr;
     let kept = tokio::spawn(async move { exchange(b, head).await });
     let started = std::time::Instant::now();
+    // It found that a still holds the actor, by one read or two, and waits:
+    // the next read begins its next try.
+    let (mut seen, mut quiet) = (before, 0);
+    while seen == before || quiet < 10 {
+        assert!(started.elapsed() < Duration::from_secs(20), "never kept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let now = d.fb.lease_gets.load(Ordering::SeqCst);
+        quiet = if now == seen { quiet + 1 } else { 0 };
+        seen = now;
+    }
+    let (release, held) = oneshot::channel();
+    *d.fb.lease_get_release.lock().unwrap() = Some(held);
+    d.fb.hold_lease_get_at.store(seen + 1, Ordering::SeqCst);
     while !d.fb.lease_held.load(Ordering::SeqCst) {
         assert!(
             started.elapsed() < Duration::from_secs(20),

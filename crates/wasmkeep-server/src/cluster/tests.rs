@@ -4651,7 +4651,8 @@ async fn a_try_whose_read_outlasts_the_wait_is_given_up() {
 #[tokio::test]
 async fn a_kept_request_handed_back_after_its_wait_is_sent_nowhere() {
     let x = ActorAddress::new("t", "c", "x").unwrap();
-    let ends: [(&str, fn(&Cluster)); 2] = [
+    type End = fn(&Cluster);
+    let ends: [(&str, End); 2] = [
         ("shutdown", |b| b.failover.close()),
         ("lease_lost", |b| b.validity.invalidate()),
     ];
