@@ -385,8 +385,8 @@ Two kinds, with different rules:
 - **Your app**: `wasmkeep deploy`, step 6. It rolls from node to node
   with no stop.
 - **WasmKeep itself** (the `wasmkeep` binary): read the release's notes
-  first. Its "Upgrading" section, in the [changelog](../../CHANGELOG.md)
-  (which ends with links to the older versions) and the GitHub release,
+  first. Its "Upgrading" section, in its full notes (the
+  [changelog](../../CHANGELOG.md) links to each version's) and the GitHub release,
   says whether its upgrade is rolling (one node at a time) or stops the
   cluster. From 0.8.1 to 0.9.0 rolling is
   supported and safe for data, and stopping every node is recommended

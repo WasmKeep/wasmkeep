@@ -11,14 +11,17 @@ SCRIPTS = Path(__file__).resolve().parent
 
 
 class Runner(unittest.TestCase):
+    NOTES = '# WasmKeep\n\n[All versions](../../CHANGELOG.md)\n\n---\n\nNotes.\n'
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         (self.root / 'scripts').mkdir()
-        for name in ('check.sh', 'doctor.sh', 'release-notes.sh', 'connect-suites.sh'):
+        for name in ('check.sh', 'doctor.sh', 'release-notes.sh', 'release_bump.py', 'connect-suites.sh'):
             shutil.copy2(SCRIPTS / name, self.root / 'scripts' / name)
-        self.write('CHANGELOG.md', '# Changelog\n\n## 1.2.3\n\nNotes.\n')
+        self.write('CHANGELOG.md', '# Changelog\n')
+        self.write('docs/changelog/1.2.3.md', self.NOTES)
         for name in ('docs-site.sh', 'cli-reference.sh', 'licenses.sh', 's3-suites.sh', 'languages.sh',
                      'package-rust-sdk.sh', 'next-release-suites.sh'):
             self.write('scripts/' + name, '#!/bin/sh\necho "' + name + '" >> "$CALLS"\n', executable=True)
@@ -140,20 +143,25 @@ esac
         self.assertEqual(result.returncode, 9, result.stderr)
         self.assertNotIn('cargo ', calls)
 
-    def test_a_long_unreleased_section_warns_and_passes(self):
-        entry = '- One change.\n' * 700
-        self.write('CHANGELOG.md', f'# Changelog\n\n## 1.2.4 (unreleased)\n\n{entry}\n## 1.2.3\n\n{entry}')
-        result, _ = self.run_check()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('warning: CHANGELOG.md: the section of 1.2.4 is ', result.stdout)
-        self.assertNotIn('the section of 1.2.3', result.stdout)
+    def test_a_long_changelog_page_warns_and_passes(self):
+        for page, limit in (('CHANGELOG.md', 14000), ('docs/changelog/unreleased.md', 8000),
+                            ('docs/changelog/1.2.3.md', 14000)):
+            with self.subTest(page=page):
+                self.write(page, self.NOTES + '.' * (limit - len(self.NOTES)))
+                result, _ = self.run_check()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('warning: ' + page, result.stdout)
+                self.write(page, self.NOTES + '.' * (limit - len(self.NOTES) + 1))
+                result, _ = self.run_check()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'warning: {page} is {limit + 1} bytes, over {limit}: ', result.stdout)
 
-    def test_a_version_without_a_changelog_section_fails(self):
+    def test_a_version_without_notes_fails(self):
         self.write('Cargo.toml', '[workspace.package]\nversion = "1.3.0"\nrust-version = "1.97"\n')
         result, _ = self.run_check()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('CHANGELOG.md has no section for 1.3.0', result.stderr)
-        self.write('CHANGELOG.md', '# Changelog\n\n## 1.3.0\n\nNew.\n\n## 1.2.3\n\nNotes.\n')
+        self.assertIn('docs/changelog/1.3.0.md has no notes', result.stderr)
+        self.write('docs/changelog/1.3.0.md', self.NOTES)
         result, _ = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
 

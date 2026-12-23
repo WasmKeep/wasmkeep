@@ -39,10 +39,10 @@ for a second full suite. `scripts/release_bump.py release-only` decides,
 by path and by content: the commit has one parent, and its diff from it
 holds only text files, each exactly as the bump from the parent's
 version writes it (the manifests, the SDK versions, the release-pinned
-links in the docs, and at a new minor version the previous one's
-`docs/changelog/X.Y.md` with the links to it: the one kind of file it may
-add), `Cargo.lock` files in which only WasmKeep's own
-package versions moved, and `CHANGELOG.md`; every copy of the version
+links in the docs, the docs site's list), `Cargo.lock` files in which only
+WasmKeep's own package versions moved, and the release's changelog, whose
+text may change (`CHANGELOG.md`, `docs/changelog/unreleased.md`, and the
+version's own pages, the only files it may add); every copy of the version
 says the release's. The bump must be one the parent's CI already ran its
 code as: the next patch (formats are gated on the minor version), or the
 next minor version when that is the one `scripts/next-release-suites.sh`
@@ -51,7 +51,7 @@ gets the rule above. Such a commit passes when its parent has a run whose
 `full suite` passed (the same code, but for the versions) and one run of
 the commit itself has each of these jobs concluded success, not skipped:
 `rustfmt`, `clippy`, `script tests`, `benchmark publication paths` (the
-CHANGELOG section and the versions), `docs site`, `dependency licenses`,
+version's notes and the versions), `docs site`, `dependency licenses`,
 `cargo-deny (advisories, licenses, sources)`, `MSRV` and `examples` (the
 lockfiles, the packaged Rust SDK). Pull request and merge queue runs never
 count, a job name two jobs share counts as not passed, and a run of the
@@ -87,21 +87,23 @@ changes, polls GitHub once a minute at most, and stops at the first thing that i
 printing the error. Run again, each command looks at what is already done
 and goes on from there.
 
-1. **Write the release's section** in `CHANGELOG.md`, headed
-   `## X.Y.Z (unreleased)`: it becomes the release text
-   ([what to write](#what-to-write-in-the-changelog)). `publish = true`
-   stays set in `crates/wasmkeep-sdk/Cargo.toml`.
+1. **Write the release's texts** and merge them: the introduction of
+   `docs/changelog/unreleased.md`, which becomes the release text, and the
+   points under `## Unreleased` in `CHANGELOG.md`
+   ([what to write](#the-changelog)). `publish = true` stays set in
+   `crates/wasmkeep-sdk/Cargo.toml`.
 2. **Prepare.** `scripts/release.sh prepare X.Y.Z` cuts a branch from
    `origin/main` and bumps the version in `Cargo.toml`, in every
    `Cargo.lock` (`cargo update --workspace` in each workspace: no build),
    in the SDK manifests `scripts/check-versions.py` checks and the other
    copies of the TypeScript and Python SDK versions, in the docs' links and
    commands pinned to the release (links to files at the tag, `go get`,
-   the download and image names), and dates the `CHANGELOG.md` section.
-   For a new minor version (`X.Y.0`) it also moves the previous minor's
-   sections to `docs/changelog/`, adds that file to the lists at the end of
-   `CHANGELOG.md` and in `docs/SUMMARY.md`, and points the links to those
-   sections at it; it refuses while one of them is still unreleased. It
+   the download and image names). It moves the notes of `unreleased.md` to
+   `docs/changelog/X.Y.Z.md`, leaves an empty `unreleased.md`, gives the
+   version its entry in `CHANGELOG.md` and adds its page to
+   `docs/SUMMARY.md`. It refuses, with nothing changed, a release that has
+   no notes or no points, and a minor release that `upgrade.rs` names for
+   something not built (`STATE_SEALING_RELEASE`, `CONNECTIONS_RELEASE`). It
    fails if a lockfile changed anywhere but in WasmKeep's own package
    versions (a dependency that drifted is fixed on `main` first), runs
    `scripts/check-versions.py`, commits `release: X.Y.Z` and opens the pull
@@ -210,27 +212,52 @@ of the same branch.
   npm refuses the version while crates.io and PyPI take it.
 - `docs.yml` publishes the patch's docs as the site, since the site shows
   the latest release.
-- Afterwards, forward-port the release's `CHANGELOG.md` section and the
-  pin it adds to `scripts/mixed-version.sh` to `main`. Once `main` has
-  released the next minor version, the section goes at the top of
-  `docs/changelog/X.Y.md` instead, its links relative to that folder.
+- Afterwards, forward-port to `main` the pin it adds to
+  `scripts/mixed-version.sh`, its page `docs/changelog/X.Y.Z.md`, its line in
+  `docs/SUMMARY.md` and its entry in `CHANGELOG.md`, below the versions with a
+  higher number. A branch cut from 0.17.6 or earlier has the earlier layout,
+  one section in its `CHANGELOG.md`: copy the text to a page of that form.
 
-## What to write in the changelog
+## The changelog
 
-`CHANGELOG.md` holds the current minor version, and the next one while it
-is being written; each older minor has its file in `docs/changelog/`.
-People read it to decide whether to upgrade, on GitHub and on a phone:
+[`CHANGELOG.md`](../CHANGELOG.md) is an index: for each version its date, two
+to four short points and a link to its full notes. The full notes are in
+`docs/changelog/`, a page for each version, and the same text is the version's
+GitHub release. People read them to decide whether to upgrade, on GitHub and on
+a phone.
 
-- **A release opens with three to five lines in plain words**: what is
-  new, what could break, what to do.
-- **Then one to three lines per change**, with a link to its pull request,
-  which holds the detail: the cause, the measurements, the tests.
-- **A security or data-loss fix may be longer.** Its readers must be able
-  to tell whether they are affected: which versions, which configuration,
-  what was exposed or lost, and what to do after the upgrade.
+**A pull request writes its entry in `docs/changelog/unreleased.md`,** and
+nowhere else, under `Breaking changes`, `Added`, `Changed` or `Fixed`. Two pull
+requests that add an entry at the same place conflict: put yours beside a
+related one, not always last. Links are relative to that folder.
 
-`scripts/check.sh` prints a warning when an unreleased section passes
-8,000 bytes. It never fails for it. Released entries stay as they are.
+- **One to three lines per change**, with a link to its pull request, which
+  holds the detail: the cause, the measurements, the tests.
+- **A security or data-loss fix may be longer.** Its readers must be able to
+  tell whether they are affected: which versions, which configuration, what was
+  exposed or lost, and what to do after the upgrade.
+
+**Whoever prepares the release writes two texts,** in a pull request before it:
+
+- at the top of `unreleased.md`, three to five lines in plain words: what is
+  new, what could break, what to do;
+- in `CHANGELOG.md`, under `## Unreleased`, the points: what a user gains, in
+  plain words and one short sentence each. What breaks comes first and starts
+  with `**Breaking:**`. One point is enough for a small patch, and more than
+  four are refused. They hold no link, and say nothing that the notes do not
+  say. With `## Unreleased (X.Y.Z)`, only that version can be prepared.
+
+`prepare` does the rest. It cuts notes over 14,000 bytes into several pages
+(`PAGE_LIMIT` in `scripts/release_bump.py`), before a `### ` heading if it can;
+the first page lists the others and repeats the points on what breaks. The 20
+latest versions keep their points; an older one keeps one line, made of its
+first breaking change and its first other point.
+
+`scripts/check.sh` prints a warning, never a failure, when a page passes
+14,000 bytes, or `unreleased.md` 8,000: a longer page may not open in the GitHub
+mobile app. Released notes stay as they are. The pages
+`X.Y.md`, from 0.1 to 0.17, only keep older links working: a new version adds
+none.
 
 ## The mixed-version check
 

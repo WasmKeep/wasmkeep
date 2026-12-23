@@ -198,7 +198,7 @@ Several nodes on one S3-compatible bucket
 ### M3: First public release
 
 Languages, documentation, hardening, and `0.1.0`
-([changelog](docs/changelog/0.1.md#010)). What is left of it is under [Now](#now) and
+([changelog](docs/changelog/0.1.0.md)). What is left of it is under [Now](#now) and
 [Next](#next).
 
 - Languages ([tiers and numbers](docs/languages.md)). Recommended: Rust.
@@ -397,7 +397,7 @@ Started alongside M3; what is left of it is under [Now](#now) and
   pattern that could stop a node is fixed, reads of other nodes' leases
   never trust an older copy, an idle pass stopped at its deadline
   continues, and the mixed-version check against the previous release is
-  a release gate ([changelog](docs/changelog/0.8.md#081),
+  a release gate ([changelog](docs/changelog/0.8.1.md),
   [upgrading](docs/deploy/upgrading-to-0.8.md)).
 - In `0.9.0`, operating without the author: a cluster upgraded from
   `0.8.1` one node at a time, with no stop of the whole cluster, and
@@ -410,7 +410,7 @@ Started alongside M3; what is left of it is under [Now](#now) and
   ([how](docs/cluster-operations.md#verifying-a-bucket)); optional traces
   over OTLP ([ADR 0044](docs/adr/0044-traces.md)); and `wasmkeep cluster
   migrate` removed, with `0.8.1` the last version that carries it
-  ([changelog](docs/changelog/0.9.md#090)).
+  ([changelog](docs/changelog/0.9.0.md)).
 - In `0.10.0`, a cluster that cleans up after
   itself: released node leases removed by the live nodes a day after
   their release ([ADR 0020](docs/adr/0020-one-lease-per-node.md),
@@ -423,7 +423,7 @@ Started alongside M3; what is left of it is under [Now](#now) and
   that no longer runs a node's lease out, `cluster status` and
   `cluster upgrade status` reading concurrently, and fixes to
   `actor move` and `cluster drain --process`
-  ([changelog](docs/changelog/0.10.md#0100-2026-11-30)).
+  ([changelog](docs/changelog/0.10.0.md)).
 - In `0.11.0`, nothing left behind by a restart: an idle actor's
   history compacted even when its node restarted, by one node per app
   sweeping released ownership records
@@ -523,20 +523,20 @@ Started alongside M3; what is left of it is under [Now](#now) and
   conformance vectors, Go and Python callers, shard hold/check/repair
   tools and boundary moves; cluster-wide connection-pool limits and
   binding-scoped connection destinations
-  ([changelog](docs/changelog/0.16.md#0160-2026-12-18),
+  ([changelog](docs/changelog/0.16.0.md),
   [upgrading](docs/deploy/upgrading-to-0.16.md)). The scaling patterns
   remain preview.
 - In `0.16.1`, aggregation progress under the default CPU budget,
   cheaper alarm-index updates, fairer removal of ended actors, improved
   shard-copy scheduling and status, outbound HTTP in Python/C/Zig, and
   `wasmkeep build` for supported reactor modules
-  ([changelog](docs/changelog/0.16.md#0161-2026-12-19)).
+  ([changelog](docs/changelog/0.16.1.md)).
 - In `0.17.0`, opt-in automatic resharding on a Rust keeper and moves of
   running actors by load; C and Zig scaling-pattern callers; shard
   repair that preserves copies under the documented hold procedure;
   shared heartbeat reads, a change marker per app after finalization,
   single-read snapshots, and connector-error hardening
-  ([changelog](docs/changelog/0.17.md#0170-2026-12-20),
+  ([changelog](docs/changelog/0.17.0.md),
   [upgrading](docs/deploy/upgrading-to-0.17.md)). The remaining restore
   limitations are listed under [Next](#next); neither automatic feature is on
   by default.
@@ -544,7 +544,7 @@ Started alongside M3; what is left of it is under [Now](#now) and
   the inspector's launch token; stricter command checks in the connectors;
   restores straight from an archive in another account or region; and actors
   expired or files seen after a delete
-  ([changelog](docs/changelog/0.17.md#0176-2026-12-22)).
+  ([changelog](docs/changelog/0.17.6.md)).
 
 ## Stretch goal: the benchmark showdown
 

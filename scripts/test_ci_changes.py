@@ -97,7 +97,7 @@ class Changes(Fixture):
     def test_docs_only(self):
         self.assertFalse(self.code(self.writes(
             'README.md', 'ROADMAP.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'CLAUDE.md',
-            'docs/changelog/0.16.md', 'docs/overview.md', 'docs/adr/0001-plain-cargo.md', 'docs/book.toml',
+            'docs/changelog/0.16.0.md', 'docs/changelog/unreleased.md', 'docs/overview.md', 'docs/adr/0001-plain-cargo.md', 'docs/book.toml',
             'deploy/compose/README.md', 'deploy/systemd/units/README.md',
             'sdks/go/README.md', 'examples/jobs/app/README.md')))
 

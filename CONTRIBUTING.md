@@ -195,6 +195,9 @@ repository rules, not elapsed time:
 - Branch from `main`, keep the change small, and expect a squash merge.
 - Use [Conventional Commits](https://www.conventionalcommits.org) for the title,
   e.g. `feat(runtime): pre-compile components to the cache`.
+- A change that users notice has an entry in `docs/changelog/unreleased.md`, one
+  to three lines, and none in `CHANGELOG.md`, which is written at each release
+  ([the changelog](docs/releasing.md#the-changelog)).
 - Checklist: tests added or updated, docs updated, WIT change noted, benchmark
   impact noted.
 - Changes to the WIT world, the bucket layout or the config schema are decided

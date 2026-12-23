@@ -57,20 +57,22 @@ python3 -I scripts/check-metrics-reference.py
 # Packages carry WIT copies; check missing, extra and changed files too.
 step 'WIT copies'
 python3 -I scripts/sync-wit.py --check
-# A tag's release text is its version's section of CHANGELOG.md
-# (release.yml): a version bump adds the section in the same change.
+# A tag's release text is its version's page, docs/changelog/X.Y.Z.md
+# (release.yml): a version bump adds the page in the same change.
 step 'release notes'
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 [ -n "$(./scripts/release-notes.sh "$version")" ] || {
-  echo "CHANGELOG.md has no section for $version, the workspace version" >&2; exit 1;
+  echo "docs/changelog/$version.md has no notes for the workspace version" >&2; exit 1;
 }
-# A reminder, never a failure: docs/releasing.md says how long an entry is.
-LC_ALL=C awk -v max=8000 '
-  function report() { if (size > max) printf "warning: CHANGELOG.md: the section of %s is %d bytes: see \"What to write in the changelog\" in docs/releasing.md\n", name, size }
-  /^## / { report(); size = 0; name = ""; if (/\(unreleased\)/) name = $2 }
-  name != "" { size += length($0) + 1 }
-  END { report() }
-' CHANGELOG.md
+# Reminders, never a failure: a long page may not open in the GitHub mobile
+# app, and docs/releasing.md says how long the notes of a change are.
+page_limit=$(sed -n 's/^PAGE_LIMIT = //p' scripts/release_bump.py)
+for page in CHANGELOG.md docs/changelog/*.md; do
+  max=$page_limit
+  [ "$page" != docs/changelog/unreleased.md ] || max=8000
+  size=$(wc -c < "$page")
+  [ "$size" -le "$max" ] || echo "warning: $page is $size bytes, over $max: see \"The changelog\" in docs/releasing.md"
+done
 # The SDKs carry the server's version: a manifest left behind by a bump
 # would be released under another number than the binary's.
 step 'one version'
