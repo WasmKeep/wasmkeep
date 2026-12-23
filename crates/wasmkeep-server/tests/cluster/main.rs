@@ -1364,6 +1364,8 @@ struct Flaky {
     /// Every listing of `nodes/` waits this many ms first (reads of each
     /// object do not): a slow LIST.
     delay_node_lists_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Listings of a prefix containing this text wait this long first.
+    delay_lists_of: std::sync::Mutex<Option<(String, Duration)>>,
     /// Reads of this key fail while set (`nodes/b`: this node cannot read
     /// b's heartbeat by key, as after a hello).
     fail_gets_of: Arc<std::sync::Mutex<Option<String>>>,
@@ -1454,6 +1456,7 @@ impl Flaky {
             delay_node_gets_ms: Arc::default(),
             hang_control_changed: Arc::default(),
             delay_node_lists_ms: Arc::default(),
+            delay_lists_of: std::sync::Mutex::default(),
             fail_gets_of: Arc::default(),
             fail_node_gets: Arc::default(),
             fail_owner_puts: Arc::default(),
@@ -2116,6 +2119,22 @@ impl ObjectStore for Flaky {
                 let _ = entered.send(());
                 let _ = release.await;
                 inner.list(prefix.as_ref())
+            })
+            .flatten()
+            .boxed();
+        }
+        let slow = self
+            .delay_lists_of
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(of, _)| prefix.is_some_and(|p| p.as_ref().contains(of)))
+            .map(|(_, delay)| *delay);
+        if let Some(delay) = slow {
+            let listing = self.inner.list(prefix);
+            return futures_util::stream::once(async move {
+                tokio::time::sleep(delay).await;
+                listing
             })
             .flatten()
             .boxed();

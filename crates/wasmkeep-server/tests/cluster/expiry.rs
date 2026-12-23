@@ -540,6 +540,58 @@ async fn visits_to_deleted_actors_do_not_spend_the_expiry_budget() {
     }
 }
 
+/// A pass whose listing of `slow` alone takes longer than the pass period
+/// still expires: one round of visits (one actor here), and its cursor
+/// moves on. Before, such a pass visited nothing and listed the same
+/// window again, pass after pass, so nothing expired for as long as the
+/// listings stayed that slow.
+async fn expires_though_listing_outlasts_the_period(slow: &str) {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let dir = tempfile::tempdir().unwrap();
+    let a = expiring_adjusted(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_millis(200),
+        Duration::from_secs(2),
+        |config| {
+            // A round is one actor: the second is reached only if the
+            // cursor moved past the first.
+            config.cluster.as_mut().unwrap().expiry_budget = wasmkeep_cluster::expiry::Budget {
+                expiries: 1,
+                deleted: 50,
+                alarmed: 50,
+            };
+        },
+    )
+    .await;
+    settle().await;
+    *flaky.delay_lists_of.lock().unwrap() = Some((slow.to_owned(), PASS + PASS / 3));
+    for name in ["one", "two"] {
+        // More than the two objects a delete leaves.
+        write(a.addr, name, 3).await;
+        assert!(!deleted(&shared, name).await, "{name}");
+    }
+    for name in ["one", "two"] {
+        super::removal::within("expired", Duration::from_secs(30), async || {
+            deleted(&shared, name).await
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_whose_record_listing_outlasts_its_period_still_expires() {
+    expires_though_listing_outlasts_the_period("/owners/t").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_whose_alarm_listing_outlasts_its_period_still_expires() {
+    expires_though_listing_outlasts_the_period("/alarms").await;
+}
+
 /// #479, #473: a pass reads a bounded part of the alarm index (here one
 /// page of 1,000 entries), from where the previous pass stopped. An actor
 /// whose entry is past that part is still kept: its expiry job finds the

@@ -127,7 +127,8 @@ pub(crate) const PASSES_AT_ONCE: usize = 4;
 const PASS_WAIT: Duration = Duration::from_secs(60);
 
 /// How long a pass deletes, from its acquisition: then it stops, and what
-/// is left is continued by another pass ([`CONTINUE_AFTER`] later).
+/// is left is continued by another pass ([`CONTINUE_AFTER`] later). Its
+/// first batch is sent whatever the listing took, so every pass gets on.
 const PASS_DEADLINE: Duration = Duration::from_secs(5);
 
 /// When a pass stopped at its deadline is continued: the same spacing
@@ -135,8 +136,8 @@ const PASS_DEADLINE: Duration = Duration::from_secs(5);
 /// at most about half the time, behind the entries due before it.
 pub(crate) const CONTINUE_AFTER: Duration = Duration::from_secs(5);
 
-/// Passes of a chain in a row that deleted nothing (a listing that alone
-/// takes the deadline, say) after which it is given up.
+/// Passes of a chain in a row that deleted nothing (the bucket failed each
+/// time) after which it is given up.
 pub(crate) const FRUITLESS_MAX: u32 = 3;
 
 /// Passes of one chain at most (about 100,000 objects at one batch a
@@ -1213,21 +1214,29 @@ async fn compact_under(
     let reason = Arc::new(std::sync::Mutex::new(None::<Stop>));
     let said = Arc::clone(&reason);
     let batches = std::sync::atomic::AtomicUsize::new(0);
-    // Asked before each batch: an event or a drain first (neither is
-    // continued), then the deadline (or the tests' batch budget).
+    // Asked before each batch, and before another attempt (`batch` false):
+    // an event or a drain first (neither is continued), then the deadline
+    // (or the tests' batch budget). The pass's first batch is not held to
+    // the deadline: a listing that alone outlasts it would leave every
+    // pass of the chain without a delete.
     let event_waiting = Arc::clone(&waiting);
-    let stop = move || {
+    let begun = std::sync::atomic::AtomicBool::new(false);
+    let stop = move |batch: bool| {
+        let first = batch && !begun.load(std::sync::atomic::Ordering::SeqCst);
         let why = if event_waiting() {
             Some(Stop::Waiting)
         } else if stopping.draining() {
             Some(Stop::Drain)
-        } else if std::time::Instant::now() >= deadline
+        } else if (!first && std::time::Instant::now() >= deadline)
             || limits
                 .is_some_and(|(_, most)| batches.load(std::sync::atomic::Ordering::SeqCst) >= most)
         {
             Some(Stop::Deadline)
         } else {
             batches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if batch {
+                begun.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             None
         };
         if why.is_some() {
@@ -1246,7 +1255,10 @@ async fn compact_under(
     };
     let mut wait = Duration::from_secs(1);
     for attempt in 1..=PASS_ATTEMPTS {
-        match collector.collect_idle(retention, batch, &stop).await {
+        match collector
+            .collect_idle(retention, batch, &|| stop(true))
+            .await
+        {
             Ok(IdleCollected::NoSnapshot) => return (Compacted::Nothing, None),
             Ok(IdleCollected::Collected {
                 deleted, left: 0, ..
@@ -1273,7 +1285,7 @@ async fn compact_under(
             }
             Err(e) => {
                 crate::metrics::inc(&crate::metrics::METRICS.history_collect_failures);
-                if attempt == PASS_ATTEMPTS || !collector.lease_valid() || stop() {
+                if attempt == PASS_ATTEMPTS || !collector.lease_valid() || stop(false) {
                     return failed_under(cluster, hold, &waiting, e.to_string());
                 }
                 tokio::time::sleep(wait).await;

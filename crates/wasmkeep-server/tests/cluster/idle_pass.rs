@@ -262,6 +262,37 @@ async fn a_pass_stopped_at_its_deadline_is_continued_until_the_history_is_compac
     );
 }
 
+/// A history whose listing alone outlasts the pass's deadline (5 s) is
+/// still compacted: the pass deletes one batch before it stops. Before,
+/// it deleted nothing, and the chain was given up after three such passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_whose_listing_outlasts_its_deadline_still_deletes_a_batch() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    let store: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let dir = tempfile::tempdir().unwrap();
+    let a = compacting("a", dir.path(), &store, WINDOW).await;
+    settle().await;
+    let (before, head) = burst_and_rest(&a, &shared, "slow").await;
+    let gone = before.len() - 2;
+    assert!(gone >= 3, "not two batches: {before:?}");
+    // Batches of two, no bound on their number: the deadline stops it.
+    a.service.limit_idle_passes(Some((2, usize::MAX)));
+    let history = test_key(Family::History, "t/slow");
+    *flaky.delay_lists_of.lock().unwrap() = Some((history, Duration::from_millis(5_500)));
+    assert_eq!(run_one_pass(&a).await, "continued");
+    let left = actor_keys(&shared, "slow").await;
+    assert_eq!(left.len(), before.len() - 2, "not one batch");
+    *flaky.delay_lists_of.lock().unwrap() = None;
+    assert_eq!(run_one_pass(&a).await, "done");
+    assert_eq!(actor_keys(&shared, "slow").await.len(), 2);
+    let (again, n) = export(&shared, "slow", Point::Head).await;
+    assert_eq!(
+        (again.position, again.raw_checksum, n),
+        (head.position, head.raw_checksum, 10)
+    );
+}
+
 /// A write between two passes of a chain: the actor woken on the other
 /// node acquires the record the first pass released, writes and
 /// hibernates. The continuation then finds the record changed, as a first

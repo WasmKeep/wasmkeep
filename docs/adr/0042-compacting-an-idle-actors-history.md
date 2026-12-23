@@ -212,7 +212,7 @@ Historical limits (qualified by the 2026-11-30 amendment below):
 - **A pass takes a resident slot** for its job's empty state while it runs, only while the node has room.
 - **An actor whose name the record key shortened with a hash** (an encoded name over 200 bytes) is not compacted: the key cannot be told back to its address, as for idle expiry.
 - **A pass found `busy`** (the actor in use on the node when due) is dropped; the actor is queued again only by its next release after a write.
-- **A pass stopped** by a waiting event, a drain or its hold's end leaves what it did not delete until the actor next writes and rests (`stopped`). One stopped by its deadline is continued (0.8.1), up to 1,000 passes, and given up after 3 in a row that deleted nothing, a history whose listing alone takes the deadline for one; then it is left the same way. A pass whose release does not land within a second, or lands with its answer lost, is continued too (unreleased, "As built: a release retried in the background"). The chain still ends (`stopped`) when the record read back after a superseded release is not that release's (the actor was acquired since, here or elsewhere), when that read gets no answer, or when this node's lease lapses first. What is left stays until the actor next writes and rests for a window.
+- **A pass stopped** by a waiting event, a drain or its hold's end leaves what it did not delete until the actor next writes and rests (`stopped`). One stopped by its deadline is continued (0.8.1), up to 1,000 passes, and given up after 3 in a row that deleted nothing; then it is left the same way. (Until the amendment of 2026-12-23, a history whose listing alone takes the deadline was given up so.) A pass whose release does not land within a second, or lands with its answer lost, is continued too (unreleased, "As built: a release retried in the background"). The chain still ends (`stopped`) when the record read back after a superseded release is not that release's (the actor was acquired since, here or elsewhere), when that read gets no answer, or when this node's lease lapses first. What is left stays until the actor next writes and rests for a window.
 - **A full queue** refuses new actors; they keep their leftovers until they next write and rest.
 - **A class with an idle limit is not compacted**, in either record format (see "As built: the idle pass").
 
@@ -850,3 +850,15 @@ that armed it is counted `done` once, whatever its release does. What it
 does not cover is the previous amendment's list (idle compaction off, a
 full queue, a restart, a release whose answer is lost, a wake first) and
 an upload that lands after it. No format changes.
+
+## Amendment: a pass's first batch is not held to its deadline (2026-12-23)
+
+The deadline (5 s, `PASS_DEADLINE`) counts the listing, and was asked
+before the first batch too. A history whose listing alone took 5 s lost
+nothing in any pass, and its chain was given up after 3: the largest
+histories, or any on a slow bucket, stayed whole until the actor's next
+write and rest, and then the same again. A pass now sends one batch (100
+objects) whatever its listing took, then stops at the deadline as before
+and is continued. What stops a batch otherwise is unchanged and asked
+first: an event waiting, a drain, the lease. Another attempt after a
+bucket error is still refused past the deadline.
