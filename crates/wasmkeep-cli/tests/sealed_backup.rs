@@ -3,7 +3,7 @@
 //! when they end, fail and are killed. Needs an S3 bucket
 //! (`scripts/s3-suites.sh`).
 #![cfg(unix)]
-#![allow(clippy::unwrap_used)] // test code
+#![allow(clippy::unwrap_used, clippy::panic)] // test code
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
