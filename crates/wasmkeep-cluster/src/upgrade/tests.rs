@@ -161,11 +161,15 @@ fn a_build_without_the_connector_names_a_later_release() {
 }
 
 /// ADR 0051, section 9: a build that does not seal state names a release that
-/// is still to come, the one both forms are gated on.
+/// is still to come, the one both forms are gated on. Held against the
+/// workspace's version, not `this_minor()`: these tests run as the next minor
+/// release too (scripts/next-release-suites.sh), which that name may be until
+/// the release itself is prepared.
 #[test]
 fn a_build_that_does_not_seal_state_names_a_later_release() {
     if !STATE_SEALING_BUILT {
-        assert!(STATE_SEALING_RELEASE > this_minor().unwrap());
+        let workspace = Minor::of_version(env!("CARGO_PKG_VERSION")).unwrap();
+        assert!(STATE_SEALING_RELEASE > workspace);
     }
     for form in ["wasmkeep-sealed 1", "wasmkeep-state-key 1"] {
         assert_eq!(format(form).unwrap().since, STATE_SEALING_RELEASE);

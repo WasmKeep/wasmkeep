@@ -90,6 +90,7 @@
 
 # Changelog of older versions
 
+- [0.17](changelog/0.17.md)
 - [0.16](changelog/0.16.md)
 - [0.15](changelog/0.15.md)
 - [0.14](changelog/0.14.md)
