@@ -843,16 +843,6 @@ impl LeaseHold {
             }
             break acquired;
         };
-        // The write landed: the new hold carries the local evidence now, or
-        // proved it another incarnation's. Told before the hold is
-        // registered, so that one ended at once (a lapse) leaves its own.
-        let acquired = acquired.and_then(|hold| {
-            if cluster.pending.local().transferred(&hold) {
-                return Ok(hold);
-            }
-            tracing::warn!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), generation = hold.generation, "a stale read of an ownership record: the acquisition found the record of this node's ended hold, not a write of its own; to be tried again");
-            Err(AcquireError::Unavailable)
-        });
         // A parked hold of this actor (ADR 0024): dropped if this write may
         // have moved the record.
         if cluster.pending.after_wake(&key, &acquired) && acquired.is_ok() {
@@ -872,6 +862,11 @@ impl LeaseHold {
                 // A name its record's key cannot tell back is kept for the
                 // entry its release may write (#610).
                 cluster.note_acquired_name(&key, generation, address);
+                // The write landed: the new hold carries the local evidence
+                // now, or proved it another incarnation's. Told before the
+                // hold is registered, so that one ended at once (a lapse)
+                // leaves its own.
+                cluster.pending.local().transferred(&key);
                 let cell = Arc::new(Mutex::new(Some(hold)));
                 cluster.pending.register(&key, &cell);
                 Ok(Self {
@@ -935,6 +930,14 @@ impl LeaseHold {
                 "every read of node {node}'s lease returned a body older than one this node \
                  read before (a stale read): not judged, retrying later"
             ))),
+            Err(AcquireError::StaleRecord) => {
+                tracing::warn!(app = %crate::logging::app(address), actor = %crate::logging::actor(address), "a stale read of an ownership record: the bucket returned one older than this node's last hold of the actor, which is not supported (`wasmkeep cluster diagnose` checks for it); nothing taken, to be tried again");
+                Err(OwnershipError::Unavailable(
+                    "the bucket returned an ownership record older than this node's last hold \
+                     of the actor (a stale read): not judged, retry"
+                        .into(),
+                ))
+            }
             // Only an expiry's acquisition gives it (ADR 0028).
             Err(AcquireError::Changed) => Err(OwnershipError::Refused(RECORD_CHANGED.into())),
             // ADR 0054: a removal under way, or one left that this node

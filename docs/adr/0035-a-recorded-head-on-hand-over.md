@@ -1028,11 +1028,31 @@ in the records.
   tried. Such a record cannot come from a stale read. At the entry's own
   generation it is another incarnation's: this process wrote that one.
 
-A hold given at the entry's generation, under the version of the hold that
-froze it, is that ended hold's own record and no landing: it is refused,
-the entry stays, and the actor's next event tries again. The entry is told
-of a landing before the new hold is registered, so a lapse at that instant
-leaves the new hold's entry, not none.
+The entry is told of a landing before the new hold is registered, so a
+lapse at that instant leaves the new hold's entry, not none.
+
+**An ended hold's record is never a later attempt's write.** This does not
+rest on the evidence: a hold that ended unverified leaves none, and its
+record taken for a landing gives two owners all the same (its release lands
+under the live hold, and another node acquires). `Owners` keeps, by key, the
+newest generation at which it gave a hold or sent a release, until the
+record is known to name this process there no more. An acquisition looks at
+it before its first read. If its write conflicts and the record read back
+names this process at the generation tried, and that generation was already
+its own, the read before the write was stale, since generations only rise:
+no hold is given, nothing is left to resolve, and the actor's next event
+acquires again.
+
+What this promises: one stale read before the write gives no hold, however
+the ended hold ended and wherever its release is. What it does not: it
+judges on the read after the conflict. If that one is stale too, and the
+release has landed since, the record it shows is no longer known as this
+process's own, and passes for a landing. Nothing in the record tells the
+two apart: the body is the same, a store may derive the version from the
+body, and the epoch of a hold is not in it. A nonce for each acquisition in
+the record would, whatever is stale. It is a new version of the record
+(`wasmkeep-owner 4`), which older nodes cannot read, behind an upgrade
+floor; not worth it for buckets that are not supported.
 
 An acquisition's reservation of an entry is kept by the generation it
 tried: one that carried an earlier entry of the key ends no reservation of
@@ -1056,9 +1076,11 @@ GETs of ownership records must still be strongly consistent (see
 Decision). These rules make one stale read harmless to the evidence; they
 do not make a store with stale reads supported.
 
-Tested in `local_heads::tests` (each rule alone) and in
+Tested in `local_heads::tests` (each rule alone), in
+`node_lease::tests` (an ended hold's record), on a node over a store with
+one stale read (`cluster::tests`), and in
 `sim/tests/madsim_local_heads.rs`: one stale read of any earlier version of
 the record, or none, and a record removed and written anew up to the
 entry's generation. Caught there: dropping at the read, keeping an entry
-past a landing, using the ended hold's own record, and carrying a
+past a landing, taking the ended hold's record for a write, and carrying a
 superseded entry.

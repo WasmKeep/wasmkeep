@@ -5283,12 +5283,14 @@ impl ObjectStore for StaleOnce {
 /// hold's release is pending. Its write conflicts. It gets no hold, not even
 /// the ended one's own record, which one generation back is byte for byte
 /// what it tried to write; the evidence stays, and the next acquisition
-/// carries it.
+/// carries it. So too for a hold that ended unverified, which leaves no
+/// evidence: its record taken for a landing would be released under a live
+/// hold, and another node would own the actor beside it.
 #[tokio::test]
 async fn a_stale_read_of_the_record_costs_no_local_evidence() {
     use object_store::ObjectStoreExt as _;
     use wasmkeep_cluster::recorded_head::Position;
-    for back in [true, false] {
+    for (back, verified) in [(true, true), (false, true), (true, false), (false, false)] {
         let gate = quiet_gate();
         let stale = Arc::new(StaleOnce {
             inner: Arc::clone(&gate) as Arc<dyn ObjectStore>,
@@ -5316,8 +5318,10 @@ async fn a_stale_read_of_the_record_costs_no_local_evidence() {
             txid: 3,
             checksum: 9,
         };
-        hold.view().verify(Position::Empty).unwrap();
-        hold.view().acknowledge(Some(head)).unwrap();
+        if verified {
+            hold.view().verify(Position::Empty).unwrap();
+            hold.view().acknowledge(Some(head)).unwrap();
+        }
         gate.refuse_owner_releases
             .store(true, std::sync::atomic::Ordering::SeqCst);
         drop(hold);
@@ -5327,12 +5331,16 @@ async fn a_stale_read_of_the_record_costs_no_local_evidence() {
                 LeaseHold::acquire(&a, &x).await,
                 Err(OwnershipError::Unavailable(_))
             ),
-            "one generation back: {back}"
+            "one generation back: {back}, verified: {verified}"
         );
         assert!(stale.earlier.lock().unwrap().is_none(), "read stale");
-        assert!(a.pending.local_head(&key).is_some());
+        assert_eq!(a.pending.local_head(&key).is_some(), verified);
         let hold = LeaseHold::acquire(&a, &x).await.unwrap();
         assert_eq!(hold.generation(), Some(generation + 1));
+        if !verified {
+            assert_eq!(hold.view().inherited(), None);
+            continue;
+        }
         let carried = hold.view().inherited().expect("the evidence is carried");
         assert_eq!((carried.head, carried.set_at), (head, generation));
         assert_eq!(a.pending.local_head(&key), None, "transferred to the hold");

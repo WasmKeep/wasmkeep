@@ -697,8 +697,7 @@ async fn acquire(proc: &Arc<Proc>) -> Result<Hold, AcquireError> {
         )
         .await;
     match (&acquired, tried) {
-        // No read is stale here: what an acquisition gives, landed.
-        (Ok(hold), _) => assert!(proc.local.lock().unwrap().transferred(hold)),
+        (Ok(_), _) => proc.local.lock().unwrap().transferred(KEY),
         (Err(_), Some(attempted)) => proc.local.lock().unwrap().finished(KEY, attempted),
         (Err(_), None) => {}
     }

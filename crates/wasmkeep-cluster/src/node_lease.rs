@@ -2414,6 +2414,13 @@ pub enum AcquireError {
         /// The holder's node.
         node: String,
     },
+    /// The read of the record was stale: the write conflicted, and the
+    /// record read back names this very process at the generation tried,
+    /// where it already held the actor (or released it). That is the ended
+    /// hold's record, whose release is still under way, not this attempt's
+    /// write, though its bytes can be the same (#800). Nothing written, no
+    /// hold: acquired again, from a new read.
+    StaleRecord,
     /// An idle expiry's acquisition ([`Owners::acquire_unchanged`]): the
     /// record is not the one the listing showed, names a holder, or
     /// carries a witness or a tail (acknowledged writes the bucket may
@@ -2619,6 +2626,9 @@ pub enum OwnersFault {
     /// A release that meets a conflict does not look for its hold's own
     /// rewrite.
     ReleaseIgnoresAttempt,
+    /// An acquisition takes the record of a hold that ended here for its
+    /// own write (#800).
+    TakesEndedRecord,
 }
 
 /// What a hold's second write of its record did ([`Owners::rewrite`]).
@@ -2672,6 +2682,12 @@ pub struct Owners<B, C> {
     fault: OwnersFault,
     /// The newest node lease bodies the process has read.
     reads: std::sync::Arc<NewestReads>,
+    /// By key, the newest generation at which this value gave a hold, or
+    /// sent a release: a record that names this process there is that
+    /// hold's, never a later attempt's write ([`Self::read_back`]). An
+    /// entry ends once the record is known to name this process there no
+    /// more, so there is one per actor held, or whose release is pending.
+    own: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     /// Called on every [`OwnersEvent`] (counters, logs).
     report: Option<OwnersReport>,
 }
@@ -2700,6 +2716,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             witness_format_at: std::sync::atomic::AtomicU64::new(0),
             rewrite_floor: std::sync::atomic::AtomicBool::new(false),
             reads: std::sync::Arc::default(),
+            own: std::sync::Mutex::default(),
             report: None,
             #[cfg(madsim)]
             fault: OwnersFault::None,
@@ -3000,6 +3017,24 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         }))
     }
 
+    fn own(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, u64>> {
+        self.own
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// This process's record of `key` at `generation` is a hold's, or is
+    /// being released ([`Self::own`]).
+    fn note_own(&self, key: &str, generation: u64) {
+        let mut own = self.own();
+        match own.get_mut(key) {
+            Some(g) => *g = (*g).max(generation),
+            None => {
+                own.insert(key.to_owned(), generation);
+            }
+        }
+    }
+
     /// The hold an acquisition that wrote `attempted` at `generation` gives.
     /// One that names a witness starts drained: nothing is on it yet, so a
     /// hold that ends before it acknowledges anything there (its restore
@@ -3012,6 +3047,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         inherited: Option<Requirement>,
         attempted: &OwnerRecord,
     ) -> Hold {
+        self.note_own(key, attempted.generation);
         Hold {
             key: key.to_owned(),
             generation: attempted.generation,
@@ -3135,6 +3171,8 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         ) -> Result<Option<(Requirement, u64)>, AcquireError>,
         naming: Naming,
     ) -> Result<Hold, AcquireError> {
+        // Before any read: a release that lands meanwhile ends the entry.
+        let own = self.own().get(key).copied();
         let read = self
             .bucket
             .get(key)
@@ -3217,7 +3255,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         };
         let version = match written {
             Ok(version) => version,
-            Err(_) => self.read_back(key, &attempted, before).await?,
+            Err(_) => self.read_back(key, &attempted, before, own).await?,
         };
         debug_assert_eq!(attempted.generation, generation);
         Ok(self.hold_of(key, version, previous, inherited, &attempted))
@@ -3261,6 +3299,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
             u64,
         ) -> Result<Option<(Requirement, u64)>, AcquireError>,
     ) -> Result<Hold, AcquireError> {
+        let own = self.own().get(key).copied();
         let Some((body, version)) = self
             .bucket
             .get(key)
@@ -3300,7 +3339,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         let version = match written {
             Ok(version) => version,
             Err(_) => {
-                self.read_back(key, &attempted, Some((version, record)))
+                self.read_back(key, &attempted, Some((version, record)), own)
                     .await?
             }
         };
@@ -3314,7 +3353,12 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// acquisition of a key at a time, and the generation is this
     /// attempt's): its version. Replaced since the read before the write
     /// (`before`: its version, `None` for an absent record) by another
-    /// live holder, the race is lost: `Held`. Anything else stays
+    /// live holder, the race is lost: `Held`. Naming this process at
+    /// `generation` though it already held the actor there (`own`,
+    /// [`Self::own`] as the acquisition began), it is that ended hold's
+    /// record: generations only rise, so the read before the write was
+    /// stale ([`AcquireError::StaleRecord`]); an equal body proves nothing,
+    /// and neither does the version (a store may derive it from the body). Anything else stays
     /// unresolved, the record unchanged above all: the write may still be
     /// in flight, and land. The unresolved acquire carries the record the
     /// write was conditioned on, for the resolver.
@@ -3323,6 +3367,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         key: &str,
         attempted: &OwnerRecord,
         before: Option<(Version, OwnerRecord)>,
+        own: Option<u64>,
     ) -> Result<Version, AcquireError> {
         let generation = attempted.generation;
         let (before_version, before) = before.unzip();
@@ -3342,7 +3387,12 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         let exact = decoded.as_ref() == Some(attempted);
         match decoded.and_then(|r| r.holder.map(|h| (h, r.generation))) {
             Some(((node, instance), g)) if node == self.node && instance == self.instance => {
-                if g == generation && exact {
+                let ended = own.is_some_and(|own| own >= g);
+                #[cfg(madsim)]
+                let ended = ended && self.fault != OwnersFault::TakesEndedRecord;
+                if g == generation && ended {
+                    Err(AcquireError::StaleRecord)
+                } else if g == generation && exact {
                     Ok(version)
                 } else {
                     Err(unresolved)
@@ -3438,6 +3488,22 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
     /// landed with its answer lost from a superseded one judges on that
     /// read, and sends none of its own (#724).
     pub async fn release_answer(&self, hold: &Hold) -> ReleaseAnswer {
+        // Before it is sent: a resolver's release is of a record no hold
+        // was given for.
+        self.note_own(&hold.key, hold.generation);
+        let answer = self.send_release(hold).await;
+        // The record names this process there no more, unless that is not
+        // known (no answer, a record not readable).
+        if answer.released != Released::Pending && answer.read_back != Some(ReadBack::Unreadable) {
+            let mut own = self.own();
+            if own.get(&hold.key).is_some_and(|g| *g <= hold.generation) {
+                own.remove(&hold.key);
+            }
+        }
+        answer
+    }
+
+    async fn send_release(&self, hold: &Hold) -> ReleaseAnswer {
         // ADR 0035, section 1: a hold acquired in version 2 releases with
         // what it froze (complete if verified, else what it inherited,
         // stamp unchanged) and its carried idle origin.

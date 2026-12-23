@@ -65,7 +65,7 @@ use wasmkeep_cluster::hold_cell;
 use wasmkeep_cluster::lease::{Bucket, BucketError, Clock, LeaseConfig, Version};
 use wasmkeep_cluster::local_heads::{LocalHeads, Requirement};
 use wasmkeep_cluster::node_lease::{
-    AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, Owners, Released,
+    AcquireError, Hold, NodeLeaseObject, NodeState, OwnerRecord, Owners, OwnersFault, Released,
 };
 use wasmkeep_cluster::recorded_head::Position;
 use wasmkeep_sim::rng::Rng;
@@ -111,7 +111,8 @@ type Stale = Option<(Vec<u8>, u64)>;
 /// Key -> (body, version).
 type Objects = Arc<Mutex<BTreeMap<String, (Vec<u8>, u64)>>>;
 
-/// An in-process bucket: each request takes 0..20 ms.
+/// An in-process bucket: each request takes 0..20 ms, and a read's answer
+/// as long again.
 #[derive(Clone)]
 struct Mem {
     objects: Objects,
@@ -160,12 +161,10 @@ impl Bucket for Mem {
         {
             return Ok(stale.map(|(b, v)| (b, Version(v.to_string()))));
         }
-        Ok(self
-            .objects
-            .lock()
-            .unwrap()
-            .get(key)
-            .map(|(b, v)| (b.clone(), Version(v.to_string()))))
+        let found = self.objects.lock().unwrap().get(key).cloned();
+        // The answer is on its way: a write may land meanwhile.
+        self.pause().await;
+        Ok(found.map(|(b, v)| (b, Version(v.to_string()))))
     }
 
     async fn create(&self, key: &str, body: Vec<u8>) -> Result<Version, BucketError> {
@@ -291,12 +290,13 @@ impl Node {
             {
                 return Ok(hold);
             }
-            if local.transferred(&hold) || self.breaks.use_own_record {
-                return Ok(hold);
-            }
-            count(Counter::OwnRecord, true);
-            Err(AcquireError::Unavailable)
+            local.transferred(KEY);
+            Ok(hold)
         });
+        count(
+            Counter::OwnRecord,
+            matches!(acquired, Err(AcquireError::StaleRecord)),
+        );
         if matches!(acquired, Ok(_) | Err(AcquireError::Held { .. })) {
             *self.parked.lock().unwrap() = None;
         }
@@ -456,7 +456,13 @@ fn simulate(seed: u64, breaks: Breaks, case: Case) -> Outcome {
         let mem = Mem::new(seed);
         let cfg = LeaseConfig::new(1_000, 500, 200, 300).unwrap();
         let node = Rc::new(Node {
-            owners: Owners::new(mem.clone(), SimClock, "a", "i1", "nodes/", cfg),
+            owners: Owners::new(mem.clone(), SimClock, "a", "i1", "nodes/", cfg).with_fault(
+                if breaks.use_own_record {
+                    OwnersFault::TakesEndedRecord
+                } else {
+                    OwnersFault::None
+                },
+            ),
             live: Mutex::new(None),
             local: Mutex::new(LocalHeads::default()),
             pending: Mutex::new(Vec::new()),
@@ -489,11 +495,15 @@ fn simulate(seed: u64, breaks: Breaks, case: Case) -> Outcome {
                 earlier.push(mem.objects.lock().unwrap().get(KEY).cloned());
             }
         }
-        // A first hold, verified, that acknowledges up to H.
+        // A first hold, verified, that acknowledges up to H; or, before a
+        // stale read, one that ends unverified and leaves no evidence.
         let cell = node.acquire().await.unwrap();
-        hold_cell::verify(&cell, || true, Position::Empty).unwrap();
+        let verified = case != Case::StaleRead || rng.chance(50);
         let txid = 1 + rng.below(40);
-        hold_cell::acknowledge(&cell, || true, Some(h_at(txid))).unwrap();
+        if verified {
+            hold_cell::verify(&cell, || true, Position::Empty).unwrap();
+            hold_cell::acknowledge(&cell, || true, Some(h_at(txid))).unwrap();
+        }
         let g1 = cell.lock().unwrap().as_ref().unwrap().generation;
         let want = Requirement {
             head: h_at(txid),
@@ -649,30 +659,49 @@ fn simulate(seed: u64, breaks: Breaks, case: Case) -> Outcome {
                 // H in a pending release, its record still naming this
                 // process; one read of it stale, the last one often.
                 node.end_all().await;
+                *node.landed.lock().unwrap() = false;
                 let back = if rng.chance(50) {
                     earlier.len() - 1
                 } else {
                     usize::try_from(rng.below(earlier.len() as u64)).unwrap()
                 };
                 mem.faults.lock().unwrap().stale_get = Some(earlier[back].clone());
-                if let Ok(c) = node.acquire().await {
-                    let carried = carried_of(&c);
+                // Its release may be sent, and land, at any moment of it.
+                let release = rng.chance(50).then(|| {
+                    let n = Rc::clone(&node);
+                    let wait = rng.below(60);
+                    madsim::task::spawn_local(async move {
+                        sleep(Duration::from_millis(wait)).await;
+                        n.retry_pending().await;
+                    })
+                });
+                let got = node.acquire().await;
+                if let Some(release) = release {
+                    release.await.unwrap();
+                }
+                if let Ok(c) = got {
+                    let generation = c.lock().unwrap().as_ref().map(|h| h.generation);
+                    node.retry_pending().await;
+                    let record = mem.record();
                     fail(
                         &mut out,
-                        format!("a stale read gave a hold that carries {carried:?}"),
+                        format!("a stale read gave a live hold at {generation:?}; the record, its ended hold released: {record:?}"),
                     );
                     return out;
                 }
                 count(Counter::Stale, true);
+                let landed = *node.landed.lock().unwrap();
                 if rng.chance(50) {
                     node.resolve().await;
                 }
                 let c = node.acquire().await.unwrap();
                 let carried = carried_of(&c);
-                if carried != Some(want) {
+                // Released, only a version 2 record carries H.
+                let want = (verified && (!landed || node.owners.recorded_head())).then_some(want);
+                if carried != want {
                     fail(
                         &mut out,
-                        format!("after a stale read: carried {carried:?}, want H"),
+                        format!("after a stale read: carried {carried:?}, want {want:?}"),
                     );
                 }
             }

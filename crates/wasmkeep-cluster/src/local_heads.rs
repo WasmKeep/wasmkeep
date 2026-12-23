@@ -27,7 +27,6 @@
 
 use std::collections::HashMap;
 
-use crate::lease::Version;
 use crate::node_lease::{Hold, OwnerRecord};
 use crate::recorded_head::{Completeness, Position};
 
@@ -232,8 +231,6 @@ pub fn linked_back(
 pub struct LocalHead {
     /// The ownership generation of the hold that froze it.
     pub generation: u64,
-    /// The version of the record that hold wrote, as it ended.
-    version: Version,
     /// What it requires.
     pub requirement: Requirement,
     /// Generations this process tried to acquire the actor at while the
@@ -278,7 +275,6 @@ impl LocalHeads {
                     hold.key.clone(),
                     LocalHead {
                         generation: hold.generation,
-                        version: hold.version.clone(),
                         requirement,
                         attempts: Vec::new(),
                         reserved: Vec::new(),
@@ -363,30 +359,18 @@ impl LocalHeads {
         }
     }
 
-    /// An acquisition gave `hold`, about to be registered. Its write
-    /// landed, so whatever entry the key has ends (`true`): the hold
+    /// The write of an acquisition of `key` landed, and its hold is about
+    /// to be registered: whatever entry the key has ends. Either the hold
     /// inherited it, and registers its own when it ends, or the write
     /// proved it another incarnation's (see [`Self::prepare`]), at whatever
     /// generation. Called before the hold is registered: an entry the new
     /// hold itself leaves must not be the one that goes.
     ///
-    /// `false`: nothing landed, and `hold` must not be used. It is the
-    /// record of the hold that froze the entry (its generation, under its
-    /// version): the acquisition read a stale record one generation back,
-    /// its write conflicted, and the read after it found that ended hold's
-    /// own record, whose bytes can be the very ones it tried to write. It
-    /// carries none of the evidence, and that record's release is under
-    /// way. The entry stays.
-    pub fn transferred(&mut self, hold: &Hold) -> bool {
-        if self
-            .by_key
-            .get(&hold.key)
-            .is_some_and(|e| e.generation == hold.generation && e.version == hold.version)
-        {
-            return false;
-        }
-        self.by_key.remove(&hold.key);
-        true
+    /// Never for the record of a hold that ended here, met after a stale
+    /// read: `Owners` gives no hold on it
+    /// ([`crate::node_lease::AcquireError::StaleRecord`]).
+    pub fn transferred(&mut self, key: &str) {
+        self.by_key.remove(key);
     }
 
     /// The release of the hold at `generation` landed. Its entry ends

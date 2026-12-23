@@ -710,6 +710,77 @@ fn an_acquire_whose_write_landed_unanswered_holds_it() {
     }
 }
 
+/// #800: an acquisition that read the record one generation back while this
+/// process's hold there has ended, its release unanswered. Its write
+/// conflicts, and the record read back is byte for byte what it tried: the
+/// ended hold's, not its own write, whatever that hold froze. The same for a
+/// release the resolver sent, of a write no hold was given for. Once the
+/// record is known to have moved, nothing is kept.
+#[test]
+fn the_record_of_an_ended_hold_is_never_a_later_attempts_write() {
+    use crate::lease::tests::{At, Mem, run};
+    use std::cell::Cell;
+    let mem = Mem::default();
+    let t = Cell::new(1_000);
+    let owners = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg());
+    let acquire = || run(owners.acquire("owners/x", || true, async || Ok(1)));
+    let nobody = |generation| {
+        OwnerRecord {
+            holder: None,
+            generation,
+            recorded: None,
+        }
+        .encode()
+    };
+    let stale = |generation| {
+        *mem.serve_stale.borrow_mut() = Some(("owners/x".into(), nobody(generation), 1));
+    };
+    let first = acquire().unwrap();
+    assert_eq!(run(owners.release(&first)), Released::Released);
+    assert!(owners.own().is_empty(), "released: known to have moved");
+    // Held at 2 and ended, its release not sent yet; then sent, and
+    // unanswered.
+    let ended = acquire().unwrap();
+    for sent in [false, true] {
+        if sent {
+            mem.refuse_next_write.set(true);
+            assert_eq!(run(owners.release(&ended)), Released::Pending);
+        }
+        stale(1);
+        assert_eq!(acquire(), Err(AcquireError::StaleRecord), "sent: {sent}");
+    }
+    // A current read takes it at the next generation, and the ended hold's
+    // release changes nothing.
+    let next = acquire().unwrap();
+    assert_eq!(next.generation, 3);
+    assert_eq!(run(owners.release(&ended)), Released::Superseded);
+    assert_eq!(owners.own().get("owners/x"), Some(&3));
+    assert_eq!(run(owners.release(&next)), Released::Released);
+    // A write that landed unanswered, and no hold given: the resolver's
+    // release of it is unanswered too.
+    mem.lose_next_reply.set(true);
+    mem.fail_get_after.set(Some(1));
+    assert!(matches!(
+        acquire(),
+        Err(AcquireError::Unresolved { generation: 4, .. })
+    ));
+    mem.refuse_next_write.set(true);
+    assert_eq!(
+        run(owners.resolve("owners/x", 4, None, true)),
+        Released::Pending
+    );
+    stale(3);
+    assert_eq!(acquire(), Err(AcquireError::StaleRecord));
+    assert_eq!(
+        run(owners.resolve("owners/x", 4, None, true)),
+        Released::Released
+    );
+    assert!(owners.own().is_empty());
+    // This attempt's own write, its answer lost, is still its own.
+    mem.conflict_after_landing.set(true);
+    assert_eq!(acquire().unwrap().generation, 5);
+}
+
 /// A write that met another live holder's record lost a race: the
 /// acquisition names that holder (to forward to), not an unresolved
 /// write. The record naming this node at another generation, or

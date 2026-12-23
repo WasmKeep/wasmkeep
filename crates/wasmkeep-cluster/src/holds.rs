@@ -265,6 +265,7 @@ impl<T> Parked<T> {
                 AcquireError::Unresolved { .. }
                 | AcquireError::Unavailable
                 | AcquireError::StaleRead { .. }
+                | AcquireError::StaleRecord
                 | AcquireError::LeaseInvalid
                 | AcquireError::Corrupt
                 | AcquireError::FormatMismatch

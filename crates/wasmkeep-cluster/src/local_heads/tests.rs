@@ -14,7 +14,7 @@ fn hold(generation: u64, acknowledged: Option<Position>, inherited: Option<Requi
     Hold {
         key: "owners/x".into(),
         generation,
-        version: Version(format!("v{generation}")),
+        version: Version("v".into()),
         previous: None,
         head: HoldHead {
             acknowledged,
@@ -75,7 +75,7 @@ fn a_re_acquire_carries_the_frozen_head() {
     let carried = heads.prepare("owners/x", Some(&record(None, 5)), 6, "a", "i1");
     assert_eq!(carried.map(|r| r.head), Some(at(5, 12)));
     // Transferred to the hold of generation 6: the entry is its.
-    assert!(heads.transferred(&hold(6, None, carried)));
+    heads.transferred("owners/x");
     assert!(heads.is_empty());
 }
 
@@ -90,7 +90,7 @@ fn an_absent_record_carries_nothing_and_its_acquisition_drops_the_entry() {
     heads.register(&hold(5, Some(at(5, 12)), None));
     assert!(heads.prepare("owners/x", None, 1, "a", "i1").is_none());
     assert_eq!(heads.get("owners/x").map(|e| e.generation), Some(5));
-    assert!(heads.transferred(&hold(1, None, None)));
+    heads.transferred("owners/x");
     assert!(heads.is_empty());
 }
 
@@ -224,12 +224,10 @@ fn a_landed_acquisition_drops_the_entry_of_another_incarnation() {
                 .prepare("owners/x", Some(&record(None, below)), landed, "a", "i1")
                 .is_none()
         );
-        let mut new = hold(landed, Some(at(landed, 4)), None);
-        new.version = Version("another write".into());
-        assert!(heads.transferred(&new));
+        heads.transferred("owners/x");
         assert!(heads.is_empty());
         // The new hold ends: its own entry, carried by the next one.
-        heads.register(&new);
+        heads.register(&hold(landed, Some(at(landed, 4)), None));
         let theirs = record(Some(("a", "i1")), landed);
         let carried = heads.prepare("owners/x", Some(&theirs), landed + 1, "a", "i1");
         assert_eq!(
@@ -247,22 +245,6 @@ fn a_landed_acquisition_drops_the_entry_of_another_incarnation() {
         heads.finished("owners/x", landed + 1);
         assert!(heads.is_empty());
     }
-}
-
-/// A stale read one generation back: the write conflicts, and the read
-/// after it finds the ended hold's own record, with the very bytes tried.
-/// Not a landing (#800): the entry stays, and the hold is not used.
-#[test]
-fn the_ended_holds_own_record_is_no_landing() {
-    let mut heads = LocalHeads::default();
-    heads.register(&hold(7, Some(at(7, 12)), None));
-    assert!(
-        heads
-            .prepare("owners/x", Some(&record(None, 6)), 7, "a", "i1")
-            .is_none()
-    );
-    assert!(!heads.transferred(&hold(7, None, None)));
-    assert_eq!(heads.get("owners/x").map(|e| e.generation), Some(7));
 }
 
 /// A release that lands while an acquisition that read the entry is
