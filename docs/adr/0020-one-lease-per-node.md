@@ -141,10 +141,12 @@
   on a slow bucket, it was followed by an acquisition that read the record
   again from the start, then the owner's lease: three requests and twice
   the wait for a forwarded request, and a wake-up that was never placed
-  (section 3). That read comes before every limit on what waits here, so it
-  has two of its own: whoever routes the same actor shares the read under
-  way, and at most 512 on a node wait past 250 ms; over it, a wait ends
-  there, as before.
+  (section 3). That read comes before every limit on what waits here, so the
+  waits past 250 ms have one of their own: 512 for the process, all its apps
+  together, and 64 for one actor. Over it a wait ends there, as before. It
+  bounds those waits, not the reads of the first 250 ms. And what this node
+  remembers of an owner goes by when it was asked, not answered: a slow read
+  no longer brings back a name that a later one, or a failed relay, replaced.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a hold of a batched actor ends only through a barrier, dropped at once (lapse, lost lease, failure) or flushed first (hibernation, park, drain, move, clean stop); a clean stop flushes within its limit and counts what it drops (this record's sections 3 and 4; that record's sections 6 and 10).
 - Date: 2026-11-07
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)

@@ -220,8 +220,11 @@ A kept request ends in one of these ways:
   wrote its lease again, or restarted);
 - 503 "the actor's node is not reachable; retry" with `Retry-After: 1`
   when the wait runs out, when this node begins to stop, or when its own
-  lease runs out, also while a slow bucket holds the read that says who has
-  the actor now. Never a 504 from the wait itself;
+  lease runs out. Never a 504 from the wait itself. The request then asks for
+  nothing more and is sent to no other node, also when a slow bucket still
+  holds the read that says who has the actor. One already handed to its
+  actor here goes on as any other request and gets the real answer, which can
+  come later than the wait;
 - dropped, and never run, when its client closes the connection first.
 
 `--failover-wait-secs` sets how long a request is kept at most. The

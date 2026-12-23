@@ -452,6 +452,7 @@ impl ActorService {
             // (acquiring the lease if it is free), and relay to the owner if it
             // is another node.
             if let Some(cluster) = &self.inner.cluster {
+                let asked = self.inner.owner_hints.ask();
                 let probe = self
                     .inner
                     .mailboxes
@@ -501,7 +502,7 @@ impl ActorService {
                         if crate::cluster::never_forward(&req) {
                             return crate::cluster::owner_changing(None);
                         }
-                        self.inner.remember_owner(&address, &owner);
+                        self.inner.owner_hints.learn(&address, &owner, asked);
                         match self
                             .hold(cluster, &mut ticket, &owner, &address, deadline, kind)
                             .await
@@ -524,8 +525,11 @@ impl ActorService {
                     }
                     Ok(Err(Some((peer, true)))) => {
                         self.inner.mailboxes.hibernate(&address);
-                        if let Some(ticket) = ticket.take() {
-                            ticket.end("forwarded");
+                        if let Some(mut kept) = ticket.take() {
+                            if kept.over() {
+                                return super::requests::waited_in_vain();
+                            }
+                            kept.end("forwarded");
                         }
                         // A hand-off this node does not send (the peer is
                         // of an older version) says nothing of the peer.

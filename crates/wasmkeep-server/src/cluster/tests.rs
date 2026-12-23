@@ -4632,6 +4632,46 @@ async fn a_try_whose_read_outlasts_the_wait_is_given_up() {
     };
     let tried = tokio::time::timeout(limit, async { tokio::join!(kept.route(never()), stop).0 });
     assert_eq!(tried.await.unwrap(), None);
+    drop(kept);
+
+    // Ended by the very moment the read answers.
+    let b = waiting_node(10, Duration::from_secs(30));
+    let deadline = b.failover.deadline_ms().unwrap();
+    let mut kept = b.keep("a", &x, deadline, Kept::Request).unwrap();
+    let answers_too_late = async {
+        b.failover.close();
+        7
+    };
+    assert_eq!(kept.route(answers_too_late).await, None);
+}
+
+/// A lease that runs out ends the wait with nobody telling it, and one that
+/// ran out and was renewed before anybody looked ends it too.
+#[tokio::test]
+async fn a_lapse_ends_a_wait_whether_or_not_a_renewal_followed() {
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let limit = Duration::from_secs(5);
+
+    let b = waiting_node(10, Duration::from_secs(30));
+    let deadline = b.failover.deadline_ms().unwrap();
+    b.validity.set_until(Some(now_ms() + 300));
+    let mut kept = b.keep("a", &x, deadline, Kept::Request).unwrap();
+    let tried = tokio::time::timeout(limit, kept.route(std::future::pending::<()>())).await;
+    assert_eq!(tried.unwrap(), None, "no change was published");
+    drop(kept);
+
+    let b = waiting_node(10, Duration::from_secs(30));
+    let mut kept = b.keep("a", &x, deadline, Kept::Request).unwrap();
+    // Renewed in time: the same epoch.
+    b.validity.publish(Some(now_ms() + 60_000));
+    assert!(!kept.over());
+    // Its lapse found by the write that renews it.
+    b.validity.set_until(Some(now_ms() - 1));
+    assert!(b.validity.publish(Some(now_ms() + 60_000)), "a lapse");
+    assert!(b.validity.valid());
+    assert!(kept.over());
+    let waited = tokio::time::timeout(limit, kept.wait()).await;
+    assert_eq!(waited.unwrap(), Waited::GiveUp);
 }
 
 #[tokio::test]

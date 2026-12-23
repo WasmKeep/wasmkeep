@@ -293,8 +293,9 @@ impl ActorService {
             }
             let mut reread = false;
             loop {
-                // A kept request's try: over with its wait, however long the
-                // read of the record takes.
+                // A kept request's try begins with a read of its own, and is
+                // given up with the wait however long that takes. Handed over
+                // to the actor here, it goes on as any other request.
                 if let Some(kept) = ticket.as_mut() {
                     let Some(route) = kept.route(self.inner.cold_route(&address)).await else {
                         return waited_in_vain();
@@ -331,7 +332,10 @@ impl ActorService {
                             elsewhere,
                         } = *handback;
                         let held = if elsewhere {
-                            Held::Forward
+                            match ticket.as_mut() {
+                                Some(kept) if kept.over() => Held::Answer(waited_in_vain()),
+                                _ => Held::Forward,
+                            }
                         } else {
                             self.hold(
                                 cluster,
@@ -545,6 +549,7 @@ impl ActorService {
                 }
             };
         let hop = Request::from_parts(parts.clone(), http_body_util::Full::new(body.clone()));
+        let asked = self.inner.owner_hints.ask();
         let sent = cluster.forward_placed(&node, hop, fill).await;
         crate::metrics::placement_sent(app, "request", sent.outcome());
         Ok(match sent {
@@ -556,7 +561,7 @@ impl ActorService {
                     .get(SERVED_BY)
                     .is_some_and(|v| v.as_bytes() == node.as_bytes())
                 {
-                    self.inner.remember_owner(address, &node);
+                    self.inner.owner_hints.learn(address, &node, asked);
                 }
                 response
             }
@@ -598,8 +603,9 @@ impl ActorService {
         let full = |body: &bytes::Bytes| {
             http_body_util::BodyExt::map_err(http_body_util::Full::new(body.clone()), never)
         };
-        // The record read again; kept apart from a companion held here if
-        // nobody holds the actor (ADR 0041, amendment of 2026-11-22).
+        // The record read again, from now; kept apart from a companion held
+        // here if nobody holds the actor (ADR 0041, amendment of 2026-11-22).
+        self.inner.forget_owner(address);
         let mut apart = true;
         let mut req = Request::from_parts(parts.clone(), full(&body));
         loop {
@@ -833,6 +839,7 @@ impl ActorService {
             req.extensions_mut().insert(context);
         }
         let (response_tx, response_rx) = oneshot::channel();
+        let asked = self.inner.owner_hints.ask();
         let event = self.inner.mailboxes.submit_wait_timed(
             &address,
             ADMISSION_WAIT,
@@ -867,7 +874,7 @@ impl ActorService {
             }
             Ok(Outcome::NotOwner(owner, req)) => {
                 self.inner.mailboxes.hibernate(&address);
-                self.inner.remember_owner(&address, &owner);
+                self.inner.owner_hints.learn(&address, &owner, asked);
                 Err(Box::new(Handback {
                     node: owner,
                     req,

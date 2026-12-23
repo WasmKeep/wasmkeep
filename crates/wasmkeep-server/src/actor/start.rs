@@ -431,8 +431,8 @@ impl ActorService {
                 shutting_down: std::sync::atomic::AtomicBool::new(false),
                 disk_low: std::sync::atomic::AtomicBool::new(false),
                 disk_sampled_ms: std::sync::atomic::AtomicU64::new(0),
-                owner_hints: std::sync::Mutex::default(),
-                route_reads: route_reads::RouteReads::default(),
+                owner_hints: Default::default(),
+                slow_routes: Default::default(),
                 handed: std::sync::Mutex::default(),
                 metrics_identity,
                 expiry: std::sync::RwLock::new(config.expire_after_idle.clone()),
@@ -647,6 +647,7 @@ impl ActorService {
             // nobody holds the actor and no node handed this alarm here: a
             // handed alarm is acquired here, never sent on again.
             let apart = route == Cold::Nobody && !inner.handed_lately(&address);
+            let asked = inner.owner_hints.ask();
             let event = inner.mailboxes.submit_wait_timed(
                 &address,
                 ADMISSION_WAIT,
@@ -673,7 +674,7 @@ impl ActorService {
                 Ok((Some(owner), _)) => {
                     // A stub that only learned the owner: no slot for it.
                     inner.mailboxes.hibernate(&address);
-                    inner.remember_owner(&address, &owner);
+                    inner.owner_hints.learn(&address, &owner, asked);
                     inner.recheck_if_handing_over(&address, &owner);
                     inner.alarms.complete(address, delivery);
                 }

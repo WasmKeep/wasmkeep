@@ -229,10 +229,11 @@ impl Cluster {
         kind: Kept,
     ) -> Option<Ticket<'_>> {
         let failover = &self.failover;
-        if !failover.enabled() || *failover.closed.borrow() || !self.validity.valid() {
+        let now = now_ms();
+        let validity = self.validity.get();
+        if !failover.enabled() || *failover.closed.borrow() || !validity.valid(now) {
             return None;
         }
-        let now = now_ms();
         let verdict = failover.watch().verdict(owner, now, None);
         let waiter = Waiter::admit(
             verdict,
@@ -257,6 +258,7 @@ impl Cluster {
             address: address.clone(),
             owner: owner.to_owned(),
             waiter,
+            epoch: validity.epoch,
             kind,
             outcome: "left",
         })
@@ -272,6 +274,9 @@ pub(crate) struct Ticket<'a> {
     address: ActorAddress,
     owner: String,
     waiter: Waiter,
+    /// This node's lease epoch when the wait began: a lapse ends it, also
+    /// one that a renewal followed before anybody looked.
+    epoch: u64,
     kind: Kept,
     outcome: &'static str,
 }
@@ -294,10 +299,13 @@ impl Ticket<'_> {
 
     /// Whether the wait is over whatever a try finds: its deadline passed,
     /// the node is stopping, or its lease ran out. The outcome is then set.
+    /// Asked before a try's result is sent to another node; one handed to
+    /// the actor's mailbox here is any other request from then on, since it
+    /// may have begun to run.
     pub(crate) fn over(&mut self) -> bool {
         let why = if *self.cluster.failover.closed.borrow() {
             "shutdown"
-        } else if !self.cluster.validity.valid() {
+        } else if !self.cluster.validity.valid_in(self.epoch) {
             "lease_lost"
         } else if now_ms() >= self.waiter.deadline_ms() {
             "expired"
@@ -349,7 +357,7 @@ impl Ticket<'_> {
                 return Waited::GiveUp;
             }
             let valid = *validity.borrow_and_update();
-            if !valid.valid(now) {
+            if !valid.valid_in(self.epoch, now) {
                 self.outcome = "lease_lost";
                 return Waited::GiveUp;
             }

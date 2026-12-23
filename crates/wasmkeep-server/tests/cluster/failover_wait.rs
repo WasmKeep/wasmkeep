@@ -36,6 +36,18 @@ async fn duo(wait: Duration, max: usize) -> Duo {
 
 /// `proxied`: b reaches a through a [`PeerProxy`].
 async fn duo_with(wait: Duration, max: usize, class: &str, wasm: &[u8], proxied: bool) -> Duo {
+    let lease = LeaseConfig::new(1_000, 200, 200, 100).unwrap();
+    duo_leased(wait, max, class, wasm, proxied, lease).await
+}
+
+async fn duo_leased(
+    wait: Duration,
+    max: usize,
+    class: &str,
+    wasm: &[u8],
+    proxied: bool,
+    lease: LeaseConfig,
+) -> Duo {
     let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let flaky = || {
         Arc::new(Flaky::new(
@@ -57,6 +69,7 @@ async fn duo_with(wait: Duration, max: usize, class: &str, wasm: &[u8], proxied:
             "",
             |c| {
                 let cluster = c.cluster.as_mut().unwrap();
+                cluster.lease = lease;
                 cluster.failover_wait = Some(wait);
                 cluster.failover_wait_max = max;
             },
@@ -679,4 +692,68 @@ async fn held_upgrade_does_not_reserve_a_socket_session() {
     upgrade.abort();
     let _ = upgrade.await;
     drop(alice);
+}
+
+/// A kept request asks for its actor again by a read of the record, which the
+/// bucket holds here; then the node stops. The wait ends there, with its own
+/// answer, and not once that read is given up.
+async fn a_kept_try_ends_with_the_node(upgrade: bool) {
+    // A read is given up after 1.5 s.
+    let lease = LeaseConfig::new(5_000, 500, 500, 100).unwrap();
+    let wait = Duration::from_secs(25);
+    let mut d = duo_leased(wait, 100, "t", test_actor_wasm(), false, lease).await;
+    let r = send(d.a(), "GET", "/actor/t/x/visit", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "1"));
+    d.kill_a().await;
+    d.a_left_the_view("/actor/t/x/durable").await;
+
+    // Two reads find that a still holds it: the route's, the acquisition's.
+    let (release, held) = oneshot::channel();
+    *d.fb.lease_get_release.lock().unwrap() = Some(held);
+    let try_at = d.fb.lease_gets.load(Ordering::SeqCst) + 3;
+    d.fb.hold_lease_get_at.store(try_at, Ordering::SeqCst);
+    let head = if upgrade {
+        "GET /actor/t/x HTTP/1.1\r\nHost: t\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    } else {
+        "GET /actor/t/x/visit HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n"
+    };
+    let b = d.b.addr;
+    let kept = tokio::spawn(async move { exchange(b, head).await });
+    let started = std::time::Instant::now();
+    while !d.fb.lease_held.load(Ordering::SeqCst) {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "never asked for again"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let stopped = std::time::Instant::now();
+    drop(d.b._stop.stop.take());
+    let r = kept.await.unwrap();
+    assert_eq!(
+        (r.status, r.body.trim(), r.retry_after.as_deref()),
+        (503, NOT_REACHABLE, Some("1")),
+        "after {:?}",
+        stopped.elapsed()
+    );
+    let kind = if upgrade { "websocket" } else { "request" };
+    assert_eq!(d.waits(kind, "shutdown").await, 1);
+    assert_eq!(
+        lease_holder(&d.shared, "x").await.as_deref(),
+        Some("a"),
+        "b took it all the same"
+    );
+    let _ = release.send(());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_requests_try_ends_with_the_node() {
+    a_kept_try_ends_with_the_node(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_upgrades_try_ends_with_the_node() {
+    a_kept_try_ends_with_the_node(true).await;
 }
