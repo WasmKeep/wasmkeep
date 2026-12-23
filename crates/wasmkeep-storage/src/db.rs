@@ -717,6 +717,8 @@ fn watch(
     cap: &AtomicU64,
     stops: &GuestStops,
 ) {
+    #[cfg(feature = "fault-injection")]
+    crate::faults::pause("statement");
     let writes = !stmt.readonly();
     stops.writes.store(writes, Ordering::Relaxed);
     if let Some((_, max)) = limit {
@@ -993,6 +995,11 @@ impl ActorDb {
             crate::faults::pause("commit");
             committing.commits();
             false
+        }))
+        .map_err(open_err)?;
+        let rolled_back = Arc::clone(&guest_stops);
+        conn.rollback_hook(Some(move || {
+            rolled_back.rolled_back.store(true, Ordering::Relaxed);
         }))
         .map_err(open_err)?;
         let mut checked = Instant::now();
@@ -1470,10 +1477,14 @@ impl ActorDb {
         let ddl_seen = Arc::clone(&self.ddl_seen);
         let wal_cap = Arc::clone(&self.wal_cap);
         let stops = Arc::clone(&self.guest_stops);
+        let rollback = Arc::clone(&self.rollback_seen);
         self.guest(|conn| {
             let stmt = prepare_guest(conn, sql, &ddl_seen)?;
             let mut stmt = refuse_writes_if(|| wal_over(wal.as_ref()), why, stmt)?;
             watch(&stmt, wal.as_ref(), &wal_cap, &stops);
+            stops
+                .rollback
+                .store(rollback.load(Ordering::Relaxed), Ordering::Relaxed);
             if !returning(&stmt) {
                 let changed = stmt.execute(bind(params))?;
                 return Ok(u64::try_from(changed).unwrap_or(u64::MAX));
@@ -1566,11 +1577,7 @@ impl ActorDb {
         f: impl FnOnce(&Connection) -> Result<T, SqlError>,
     ) -> Result<T, SqlError> {
         if self.transaction_aborted {
-            return Err(SqlError::new(
-                crate::SqlErrorKind::NotAllowed,
-                "this event's transaction was rolled back when one of its statements failed \
-                 (stopped at its deadline or CPU budget, say); nothing more runs in this event",
-            ));
+            return Err(transaction_lost());
         }
         if self.guest_stops.is_cut() {
             return Err(event_cut());
@@ -1590,16 +1597,35 @@ impl ActorDb {
             .cpu_deadline
             .store(cpu_start.saturating_add(cpu_left).max(1), Ordering::Relaxed);
         self.wal_stopped.store(false, Ordering::Relaxed);
-        let result = f(&self.conn);
+        self.guest_stops.rolled_back.store(false, Ordering::Relaxed);
+        self.guest_stops.rollback.store(false, Ordering::Relaxed);
+        self.rollback_seen.store(false, Ordering::Relaxed);
+        let mut result = f(&self.conn);
         self.guest_stops.cpu_deadline.store(0, Ordering::Relaxed);
         self.deadline.store(0, Ordering::Relaxed);
         self.wal_cap.store(0, Ordering::Relaxed);
         // SQLite rolls an explicit transaction back on some errors (an
-        // interrupt, a full disk): the connection is back in autocommit
-        // with the transaction gone, while the guest believes it open.
-        let ended = self.conn.is_autocommit() || self.guest_stops.stuck.load(Ordering::Relaxed);
-        if result.is_err() && in_transaction && ended {
+        // interrupt, a full disk), while the guest believes it open. Most
+        // leave the connection in autocommit. A failed `RELEASE` of an
+        // outermost savepoint does not: what the guest wrote next would
+        // commit without what came before.
+        let lost = self.guest_stops.rolled_back.load(Ordering::Relaxed)
+            || self.guest_stops.stuck.load(Ordering::Relaxed);
+        if in_transaction && lost && !self.guest_stops.rollback.load(Ordering::Relaxed) {
             self.transaction_aborted = true;
+            // Whatever the statement says of itself.
+            if result.is_ok() {
+                result = Err(transaction_lost());
+            }
+        }
+        // A failed statement leaves open only what was, and still is.
+        if result.is_err()
+            && !self.conn.is_autocommit()
+            && (self.transaction_aborted || !in_transaction)
+        {
+            self.guest_stops.stuck.store(true, Ordering::Relaxed);
+            // If this fails, the next call tries again.
+            let _ = self.ready();
         }
         self.sql_cpu_used += Duration::from_nanos(thread_cpu_ns().saturating_sub(cpu_start));
         let wal_stopped = self.wal_stopped.swap(false, Ordering::Relaxed);
@@ -1807,11 +1833,7 @@ impl ActorDb {
     /// `not-allowed`, saying which.
     pub fn flushable(&self) -> Result<(), SqlError> {
         if self.transaction_aborted {
-            return Err(SqlError::new(
-                crate::SqlErrorKind::NotAllowed,
-                "this event's transaction was rolled back when one of its statements failed \
-                 (stopped at its deadline or CPU budget, say); nothing more runs in this event",
-            ));
+            return Err(transaction_lost());
         }
         if self.in_transaction() {
             return Err(SqlError::new(
@@ -1853,10 +1875,14 @@ impl ActorDb {
         let ddl_seen = Arc::clone(&self.ddl_seen);
         let wal_cap = Arc::clone(&self.wal_cap);
         let stops = Arc::clone(&self.guest_stops);
+        let rollback = Arc::clone(&self.rollback_seen);
         self.guest(|conn| {
             let stmt = prepare_guest(conn, sql, &ddl_seen)?;
             let mut stmt = refuse_writes_if(|| wal_over(wal.as_ref()), why, stmt)?;
             watch(&stmt, wal.as_ref(), &wal_cap, &stops);
+            stops
+                .rollback
+                .store(rollback.load(Ordering::Relaxed), Ordering::Relaxed);
             let mut remaining = max;
             let mut charge = |bytes: usize| {
                 remaining = remaining.checked_sub(bytes).ok_or_else(|| {
@@ -2197,6 +2223,16 @@ impl Drop for StatementCut {
     fn drop(&mut self) {
         self.stops.cut.fetch_max(self.call, Ordering::Relaxed);
     }
+}
+
+/// What a statement answers once SQLite rolled back the transaction the
+/// guest believes open.
+fn transaction_lost() -> SqlError {
+    SqlError::new(
+        crate::SqlErrorKind::NotAllowed,
+        "this event's transaction was rolled back when one of its statements failed \
+         (stopped at its deadline or CPU budget, say); nothing more runs in this event",
+    )
 }
 
 fn event_cut() -> SqlError {
@@ -2881,6 +2917,61 @@ mod tests {
         db.query("SELECT 1", &[]).unwrap_err();
         db.end_event().unwrap();
         db.query(long, &[]).unwrap();
+    }
+
+    /// However SQLite came to roll back what the guest had open, and
+    /// whatever the statement answers: the transaction is over.
+    #[test]
+    fn a_transaction_that_sqlite_rolled_back_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        db.exec("CREATE TABLE t (x UNIQUE)", &[]).unwrap();
+        db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+        for reopened in [false, true] {
+            db.exec("BEGIN", &[]).unwrap();
+            db.exec("INSERT INTO t VALUES (2)", &[]).unwrap();
+            let answer = db.guest(|conn| {
+                conn.execute("INSERT OR ROLLBACK INTO t VALUES (1)", [])
+                    .unwrap_err();
+                if reopened {
+                    conn.execute_batch("SAVEPOINT s")?;
+                }
+                Ok(())
+            });
+            assert!(answer.unwrap_err().message.contains("rolled back"));
+            assert!(!db.in_transaction());
+            db.exec("INSERT INTO t VALUES (3)", &[]).unwrap_err();
+            db.end_event().unwrap();
+        }
+        // After a transaction the guest rolled back itself, in the same event.
+        db.exec("BEGIN", &[]).unwrap();
+        db.exec("ROLLBACK", &[]).unwrap();
+        db.exec("BEGIN", &[]).unwrap();
+        db.exec("INSERT OR ROLLBACK INTO t VALUES (1)", &[])
+            .unwrap_err();
+        db.exec("INSERT INTO t VALUES (3)", &[]).unwrap_err();
+        db.end_event().unwrap();
+        let left = db.query("SELECT x FROM t", &[]).unwrap();
+        assert_eq!(left.values, vec![vec![SqlValue::Integer(1)]]);
+    }
+
+    /// A statement that fails outside a transaction leaves none open, which
+    /// what the guest wrote next would join, and be lost with.
+    #[test]
+    fn a_failed_statement_opens_no_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        db.exec("CREATE TABLE t (x)", &[]).unwrap();
+        db.guest(|conn| {
+            conn.execute_batch("SAVEPOINT s")?;
+            Err::<(), _>(event_cut())
+        })
+        .unwrap_err();
+        assert!(!db.in_transaction());
+        db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+        db.end_event().unwrap();
+        let left = db.query("SELECT x FROM t", &[]).unwrap();
+        assert_eq!(left.values, vec![vec![SqlValue::Integer(1)]]);
     }
 
     /// The host's statements too, after one of them committed.

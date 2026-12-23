@@ -270,7 +270,7 @@ fn a_savepoint_that_cannot_be_closed_ends_the_transaction() {
         (short, false, "undo", "parameter"),
     ] {
         // How many of the host's `ROLLBACK`s fail too.
-        for stuck in 0..3 {
+        for stuck in 0..4 {
             let at = format!("{sql} (exec: {exec}), {step}, {stuck}");
             let dir = tempfile::tempdir().unwrap();
             let mut db = with_a_trigger(&dir, 4096);
@@ -287,12 +287,13 @@ fn a_savepoint_that_cannot_be_closed_ends_the_transaction() {
                 db.query(sql, &[]).unwrap_err()
             };
             assert!(err.message.contains(says), "{at}: {err:?}");
-            assert_eq!(db.in_transaction(), stuck > 0, "{at}");
+            // (The host tries twice at once.)
+            assert_eq!(db.in_transaction(), stuck > 1, "{at}");
             // Neither the guest nor the host adds to it or commits it.
             db.exec("COMMIT", &[]).unwrap_err();
             db.exec("INSERT INTO t VALUES (5, 'after')", &[])
                 .unwrap_err();
-            if stuck == 2 {
+            if stuck == 3 {
                 db.set_meta("k", "v").unwrap_err();
                 assert!(db.in_transaction(), "{at}");
             }
@@ -314,7 +315,7 @@ fn a_transaction_stuck_at_the_end_of_an_event_never_commits() {
     let mut db = with_a_trigger(&dir, 4096);
     let before = rows_and_log(&mut db);
     db.exec("BEGIN", &[]).unwrap();
-    for step in ["undo", "rollback", "rollback"] {
+    for step in ["undo", "rollback", "rollback", "rollback"] {
         wasmkeep_storage::faults::fail_next(&format!("returning:{step}"));
     }
     db.exec("INSERT INTO t VALUES (9, 'y') RETURNING b", &[])
@@ -2850,6 +2851,260 @@ fn trim_with_a_large_set_takes_no_memory_of_its_own() {
     // A list of 8 bytes a character would be 32 MiB or more. A larger set
     // would run into the event's CPU limit in a debug build.
     assert!(grown < 16 << 10, "grew by {grown} KiB");
+}
+
+/// A transaction: how it is opened, its writes and the statement after them.
+struct Ending {
+    name: &'static str,
+    open: &'static str,
+    writes: Vec<String>,
+    last: &'static str,
+}
+
+/// Every way to end a transaction, over tables of each kind. `n` writes to
+/// each: full-text ones are written out by the last statement.
+fn endings(n: i64) -> Vec<Ending> {
+    let mut out = Vec::new();
+    for (open, last) in [
+        ("BEGIN", "COMMIT"),
+        ("SAVEPOINT outer", "RELEASE outer"),
+        ("SAVEPOINT outer", "COMMIT"),
+        // Not the end of it: writes the full-text tables out all the same.
+        ("BEGIN; SAVEPOINT s", "RELEASE s"),
+        ("BEGIN", "SAVEPOINT s"),
+        ("BEGIN; SAVEPOINT s", "ROLLBACK TO s"),
+    ] {
+        for (name, table) in [
+            ("fts5", "INSERT INTO f5 VALUES"),
+            ("fts4", "INSERT INTO f4 VALUES"),
+            ("fts3", "INSERT INTO f3 VALUES"),
+            ("rtree", "INSERT INTO r (x0, x1) VALUES"),
+            ("plain", "INSERT INTO p (b) VALUES"),
+        ] {
+            let values = if name == "rtree" {
+                "(random(), 9e18)"
+            } else {
+                "(hex(randomblob(500)))"
+            };
+            out.push(Ending {
+                name,
+                open,
+                writes: (0..n).map(|_| format!("{table} {values}")).collect(),
+                last,
+            });
+        }
+    }
+    out
+}
+
+/// A database of at most `max_db_bytes` with tables of each kind.
+fn with_every_kind(dir: &tempfile::TempDir, max_db_bytes: u64) -> wasmkeep_storage::ActorDb {
+    let mut db = rooted(StorageConfig {
+        max_db_bytes,
+        ..StorageConfig::new(dir.path())
+    })
+    .open("c", "a")
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (a INTEGER PRIMARY KEY)",
+        "CREATE TABLE p (a INTEGER PRIMARY KEY, b)",
+        "CREATE VIRTUAL TABLE f5 USING fts5(w, content='')",
+        "CREATE VIRTUAL TABLE f4 USING fts4(w)",
+        "CREATE VIRTUAL TABLE f3 USING fts3(w)",
+        "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1)",
+    ] {
+        db.exec(sql, &[]).unwrap();
+    }
+    db.end_event().unwrap();
+    db
+}
+
+/// After `answer` to the guest's last statement, in a transaction that wrote
+/// 1 to `t`: a later write commits with that row, or not at all; and once
+/// the transaction is lost, nothing more runs in the event.
+fn all_or_nothing(
+    db: &mut wasmkeep_storage::ActorDb,
+    at: &str,
+    answer: &Result<u64, wasmkeep_storage::SqlError>,
+) {
+    let mut lost = answer.is_err() && !db.in_transaction();
+    let next = db.exec("INSERT INTO t VALUES (2)", &[]);
+    if db.in_transaction() {
+        lost = db.exec("COMMIT", &[]).is_err();
+    }
+    if lost {
+        db.exec("INSERT INTO t VALUES (3)", &[]).unwrap_err();
+        // The guest's own ROLLBACK, from its error handler, is fine.
+        db.exec("ROLLBACK", &[]).unwrap();
+    }
+    db.end_event().unwrap();
+    let rows = db.query("SELECT a FROM t", &[]).unwrap().values;
+    let mut expected = Vec::new();
+    if !lost {
+        expected.push(vec![V::Integer(1)]);
+        if next.is_ok() {
+            expected.push(vec![V::Integer(2)]);
+        }
+    }
+    assert_eq!(rows, expected, "{at}: {answer:?}, then {next:?}");
+}
+
+/// SQLite rolls back all that is open when it cannot write a transaction
+/// out: at whatever statement it finds the database full, and however the
+/// transaction was opened, no part of it commits.
+#[test]
+fn a_transaction_lost_to_a_full_database_is_over() {
+    let mut lost = std::collections::BTreeSet::new();
+    for n in [1, 10, 60, 100, 200, 400] {
+        for e in endings(n) {
+            let at = format!("{}, {}, {} times {}", e.open, e.last, e.name, n);
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = with_every_kind(&dir, 256 << 10);
+            let mut open = e.open.split("; ");
+            db.exec(open.next().unwrap(), &[]).unwrap();
+            db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+            for sql in open {
+                db.exec(sql, &[]).unwrap();
+            }
+            let mut answer = Ok(0);
+            for sql in e.writes.iter().map(String::as_str).chain([e.last]) {
+                answer = db.exec(sql, &[]);
+                if answer.is_err() {
+                    let at_last = if sql == e.last { sql } else { "a write" };
+                    if !db.in_transaction() {
+                        lost.insert((at_last.to_owned(), e.name));
+                    }
+                    break;
+                }
+            }
+            if e.last == "ROLLBACK TO s" && answer.is_ok() {
+                db.exec("RELEASE s", &[]).unwrap();
+            }
+            all_or_nothing(&mut db, &at, &answer);
+        }
+    }
+    for seen in ["COMMIT", "RELEASE outer", "SAVEPOINT s"] {
+        assert!(
+            lost.iter().any(|(last, _)| last == seen),
+            "none lost at {seen}: {lost:?}"
+        );
+    }
+}
+
+/// A `ROLLBACK` that did not run (a parameter too many) leaves the
+/// transaction open, and does not hide that a durable `COMMIT` then lost it.
+#[test]
+fn a_rollback_that_did_not_run_hides_no_loss() {
+    for how in ["exec", "exec-durable", "exec-commit"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = with_every_kind(&dir, 256 << 10);
+        db.exec("BEGIN", &[]).unwrap();
+        db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+        // Kept in memory until the commit, which finds the database full.
+        db.exec(
+            "INSERT INTO f5 (rowid, w) WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL \
+             SELECT x + 1 FROM c WHERE x < 5000) SELECT x, hex(randomblob(30)) FROM c",
+            &[],
+        )
+        .unwrap();
+        db.exec("ROLLBACK", &[V::Integer(1)]).unwrap_err();
+        assert!(db.in_transaction(), "{how}");
+        let err = match how {
+            "exec" => db.exec("COMMIT", &[]),
+            "exec-durable" => db.exec_durable("COMMIT", &[]),
+            _ => db.exec_commit("COMMIT", &[]),
+        }
+        .unwrap_err();
+        assert!(err.message.contains("full"), "{how}: {err:?}");
+        db.exec("INSERT INTO t VALUES (2)", &[]).unwrap_err();
+        db.end_event().unwrap();
+        let rows = db.query("SELECT a FROM t", &[]).unwrap();
+        assert!(rows.values.is_empty(), "{how}: {rows:?}");
+    }
+}
+
+/// The same when the statement is stopped at its deadline while SQLite
+/// writes the full-text tables out, wherever that falls.
+#[test]
+fn a_transaction_lost_to_a_stop_is_over() {
+    let millis = std::time::Duration::from_millis;
+    let mut lost = std::collections::BTreeSet::new();
+    for n in (1..130).step_by(9) {
+        for e in endings(n) {
+            if e.name == "plain" {
+                continue;
+            }
+            let at = format!("{}, {}, {} times {}", e.open, e.last, e.name, n);
+            let dir = tempfile::tempdir().unwrap();
+            drop(with_every_kind(&dir, 1 << 30));
+            let mut db = rooted(StorageConfig {
+                max_statement_time: millis(5),
+                ..StorageConfig::new(dir.path())
+            })
+            .open("c", "a")
+            .unwrap();
+            let mut open = e.open.split("; ");
+            db.exec(open.next().unwrap(), &[]).unwrap();
+            db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+            for sql in open {
+                db.exec(sql, &[]).unwrap();
+            }
+            let mut answer = Ok(0);
+            for sql in e.writes.iter().map(String::as_str).chain([e.last]) {
+                if sql == e.last {
+                    wasmkeep_storage::faults::delay_next("statement", millis(8));
+                }
+                answer = db.exec(sql, &[]);
+                if answer.is_err() {
+                    if sql == e.last && !db.in_transaction() {
+                        lost.insert((e.last, e.name));
+                    }
+                    break;
+                }
+            }
+            all_or_nothing(&mut db, &at, &answer);
+        }
+    }
+    for seen in [("COMMIT", "fts5"), ("RELEASE outer", "fts5")] {
+        assert!(lost.contains(&seen), "not lost at {seen:?}: {lost:?}");
+    }
+}
+
+/// A foreign key that keeps a transaction from committing loses nothing:
+/// it stays open, and the guest may mend it.
+#[test]
+fn a_deferred_foreign_key_leaves_the_transaction_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = with_every_kind(&dir, 1 << 30);
+    db.exec(
+        "CREATE TABLE c (p REFERENCES p (a) DEFERRABLE INITIALLY DEFERRED)",
+        &[],
+    )
+    .unwrap();
+    for (open, last) in [
+        ("BEGIN", "COMMIT"),
+        ("SAVEPOINT outer", "RELEASE outer"),
+        ("SAVEPOINT outer", "COMMIT"),
+    ] {
+        db.exec("DELETE FROM c", &[]).unwrap();
+        db.exec("DELETE FROM p", &[]).unwrap();
+        db.exec(open, &[]).unwrap();
+        db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+        db.exec("INSERT INTO f5 VALUES ('x')", &[]).unwrap();
+        db.exec("INSERT INTO c VALUES (7)", &[]).unwrap();
+        let err = db.exec(last, &[]).unwrap_err();
+        assert_eq!(err.kind, SqlErrorKind::Constraint, "{open}, {last}");
+        assert!(db.in_transaction(), "{open}, {last}");
+        db.exec("INSERT INTO p (a) VALUES (7)", &[]).unwrap();
+        db.exec(last, &[]).unwrap();
+        assert!(!db.in_transaction(), "{open}, {last}");
+        db.end_event().unwrap();
+        let there = db
+            .query("SELECT a FROM t UNION ALL SELECT p FROM c", &[])
+            .unwrap();
+        assert_eq!(there.values.len(), 2, "{open}, {last}");
+        db.exec("DELETE FROM t", &[]).unwrap();
+    }
 }
 
 /// The full-text tables `ft0` to `ft7`, each of 40 segments: `optimize`

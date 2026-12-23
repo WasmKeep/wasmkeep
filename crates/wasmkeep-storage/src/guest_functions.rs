@@ -48,6 +48,10 @@ pub(crate) struct GuestStops {
     /// The log's length below which it stops no statement; [`WAL_UNREAD`]:
     /// what it is when first looked at.
     pub(crate) wal_from: AtomicU64,
+    /// The running guest statement is a `ROLLBACK` of its transaction.
+    pub(crate) rollback: AtomicBool,
+    /// SQLite rolled back all that was open since the guest's call began.
+    pub(crate) rolled_back: AtomicBool,
     /// The open transaction must not commit: it is still to be rolled back.
     pub(crate) stuck: AtomicBool,
 }
