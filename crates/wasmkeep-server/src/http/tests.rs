@@ -130,6 +130,9 @@ fn actor_paths_are_split_and_decoded() {
     assert!(matches!(target("/actor/counter"), Some(None)));
     assert!(matches!(target("/actor/counter/"), Some(None)));
     assert!(matches!(target("/actor/counter/bad%zz"), Some(None)));
+    // A sign is not a digit.
+    assert!(matches!(target("/actor/counter/bad%+4"), Some(None)));
+    assert!(matches!(target("/actor/counter/bad%-4"), Some(None)));
     assert!(matches!(target("/actor/counter/%FF"), Some(None)));
 }
 

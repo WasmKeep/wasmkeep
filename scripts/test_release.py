@@ -1104,5 +1104,24 @@ exit "$STATUS"
                 self.assertNotEqual(result.returncode, 0)
 
 
+class ReleaseTag(unittest.TestCase):
+    def test_the_workflows_take_a_release_tag_whole(self):
+        # Each workflow's own test of the tag, run by bash as there.
+        for name in ('release.yml', 'publish.yml'):
+            text = (HERE.parent / '.github/workflows' / name).read_text()
+            tests = re.findall(r'\[\[ \$TAG =~ .* \]\](?= \|\|)', text)
+            self.assertEqual(len(tests), 1, name)
+            for tag, good in (('v0.18.0', True), ('v0.18.0-rc.1', True),
+                              ('v0.18.0foo', False), ('v0.18.0.1', False),
+                              ('v0.18', False), ('v0.18.0 x', False),
+                              ('xv0.18.0', False)):
+                with self.subTest(name=name, tag=tag):
+                    run = subprocess.run(
+                        ['bash', '-c', tests[0] + ' && echo "${BASH_REMATCH[1]}"'],
+                        env={'TAG': tag, 'PATH': os.environ['PATH']},
+                        capture_output=True, text=True)
+                    self.assertEqual(run.stdout, '0.18\n' if good else '', run.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

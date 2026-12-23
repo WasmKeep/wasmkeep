@@ -133,7 +133,7 @@ jobs:
         run: |
           draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
           [ "$draft" = false ] || { echo "::error::the release $TAG is still a draft"; exit 1; }
-          [[ $TAG =~ ^v([0-9]+\.[0-9]+)\.[0-9]+ ]] || { echo "::error::$TAG is not vX.Y.Z"; exit 1; }
+          [[ $TAG =~ ^v([0-9]+\.[0-9]+)\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::$TAG is not vX.Y.Z"; exit 1; }
           line=${BASH_REMATCH[1]}
           # The same rule as release.yml's, for releases made by hand too
           # (scripts/ci-gate.sh, docs/releasing.md): among the CI runs for

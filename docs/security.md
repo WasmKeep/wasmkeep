@@ -418,7 +418,8 @@ same rule from 0.18: one that fails it is refused at start, where 0.17 read
 it with a warning. A secret mounted by Kubernetes or Docker Swarm fails it
 unless [its mode is set](deploy/where-to-run.md#secret-files-in-a-container).
 A file of bucket credentials given to `backup --to-env`, `--from-env` or
-`actor restore --from-env` is read with a warning when it fails the rule.
+`actor restore --from-env`, or of secrets given to `secrets set --file` or
+`secrets reset --from`, is read with a warning when it fails the rule.
 Values never reach the data directory, the bucket or the logs; parse errors
 name the file and line, never the value.
 

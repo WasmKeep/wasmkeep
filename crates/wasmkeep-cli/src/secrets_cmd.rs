@@ -94,7 +94,8 @@ pub(crate) struct SetArgs {
     name: Option<String>,
     /// Several secrets at once, in the sealed format
     /// (`<class> <name> <length>\n<value>\n` per secret; `_front` as the
-    /// class for the front's, `_connection` for a connection's URL).
+    /// class for the front's, `_connection` for a connection's URL). A
+    /// file others can open is read, with a warning.
     #[arg(long)]
     file: Option<PathBuf>,
 }
@@ -407,11 +408,20 @@ fn read_input(input: impl std::io::Read) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn read_set(path: &PathBuf) -> anyhow::Result<SecretSet> {
-    let read = || -> anyhow::Result<SecretSet> {
-        let bytes = read_input(std::fs::File::open(path)?)?;
-        Ok(SecretSet::decode(&bytes)?)
-    };
+fn warn(warning: &str) {
+    eprintln!("WARNING: {warning}");
+}
+
+/// The secrets in the file at `path`. One others can open is read all the
+/// same, and `warn` is told.
+fn read_set(path: &Path, warn: impl FnOnce(&str)) -> anyhow::Result<SecretSet> {
+    let file = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    if let Some(warning) =
+        wasmkeep_server::env::check_secrets_file(&file, path).map_err(anyhow::Error::msg)?
+    {
+        warn(&warning);
+    }
+    let read = || -> anyhow::Result<SecretSet> { Ok(SecretSet::decode(&read_input(file)?)?) };
     read().map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
 }
 
@@ -816,7 +826,7 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                     )?;
                     one
                 }
-                (None, None, Some(file), None) => read_set(file)?,
+                (None, None, Some(file), None) => read_set(file, warn)?,
                 _ => anyhow::bail!(
                     "give --class CLASS NAME, --front NAME or --connection NAME (value on \
                      stdin), or --file"
@@ -975,7 +985,7 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
                 );
             }
             let new = SecretsKey::load(&args.new_key)?;
-            let set = read_set(&args.from)?;
+            let set = read_set(&args.from, warn)?;
             set.check_connections()?;
             let (tenant, app) = &args.app;
             // The current set cannot be opened (its key is lost): judged on
