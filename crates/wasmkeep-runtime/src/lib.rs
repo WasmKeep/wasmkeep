@@ -17,6 +17,8 @@ mod p3;
 mod pool;
 mod residency;
 mod runtime;
+#[cfg(unix)]
+pub mod socket;
 
 pub use address::{ActorAddress, AddressError, MAX_IDENT_LEN, MAX_NAME_LEN, is_identifier};
 pub use cache::ComponentCache;

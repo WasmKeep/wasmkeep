@@ -161,6 +161,11 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   not see the header ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
 - **A `%` escape in an actor's name takes two hex digits:** `%+4` is now a bad
   path (400) ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
+- **The 60-second limit on an answer nobody reads counts what the client
+  took,** not what the node's own send buffer accepted. A slow reader is kept as
+  before. Exact on Linux; on other systems the wait is bounded at about ten
+  minutes ([limits](docs/security.md),
+  [#958](https://github.com/WasmKeep/wasmkeep/pull/958)).
 
 ## 0.17.6 (2026-12-22)
 

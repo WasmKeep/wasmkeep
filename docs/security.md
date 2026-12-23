@@ -26,7 +26,7 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
 | --- | --- | --- | --- |
 | Request | Head size, header fields (431 past either) | 64 KiB on the wire, 100 fields; node headers get 24 KiB and 32 fields more | `wasmkeep-server/src/http.rs` (`MAX_REQUEST_HEAD_BYTES`, `MAX_REQUEST_HEADERS`, `HOP_RESERVE_*`) |
 | Request | Body | 16 MiB (413) | `http.rs` (`MAX_BODY_BYTES`) |
-| Connection | Response write with no byte taken, then closed (a WebSocket ends 1006) | 60 s | `http.rs` (`WRITE_IDLE_TIMEOUT`) |
+| Connection | Response write waiting with no byte taken by the client, then closed (a WebSocket ends 1006) | 60 s, up to 120 s after the last byte taken | `http.rs` (`WRITE_IDLE_TIMEOUT`) |
 | Connection | Metrics listener: head, header read, write idle, lifetime | 16 KiB, 10 s, 10 s, 60 s | `http.rs` (`METRICS_*`) |
 | Node | Connections | 10,000 (`--max-connections`) | `wasmkeep-server/src/fds.rs` |
 | Actor | WebSockets | 1,000 | `wasmkeep-server/src/socket_limits.rs` (`per_actor`) |
@@ -69,12 +69,17 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
   included.
 - A response write that waits 60 s with no byte taken by the client (one
   that stopped reading) closes the connection. Only a waiting write counts:
-  kept-alive connections and idle WebSockets are not cut. A TCP socket
-  reports room to write only once about a third of its send buffer is
-  free, so once the 60 s pass the waiting bytes are offered to it: a
-  reader that took anything in that time takes them and is kept. A reader
-  that takes nothing for 60 s (its receive window closed) is cut, however
-  slowly it read before. There is no per-address connection cap: behind a
+  kept-alive connections and idle WebSockets are not cut. What the client
+  took is what its side acknowledged, not what the node's own send buffer
+  had room for. It is looked at when a write begins to wait and then every
+  60 s: a reader that took anything since is kept, however slow; one that
+  took nothing (its receive window closed, or its link down) is cut, 60 to
+  120 s after its last byte. Linux says what was acknowledged. On another
+  system, macOS included, the waiting bytes are offered to the send buffer
+  instead, and it may take them ten times in a row, about ten minutes, with
+  no room reported in between. Behind a proxy it is the proxy that takes the
+  bytes, so the limit is about the proxy. The cluster port has the same
+  limit, and the metrics listener one of 10 s. There is no per-address connection cap: behind a
   proxy or load balancer every client shares its address.
 - The metrics listener (`--metrics-listen`) answers `421` unless the
   request's `Host` is an IP address, `localhost` or a name under it, a name

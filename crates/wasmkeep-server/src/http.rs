@@ -513,7 +513,8 @@ pub struct ServeLimits {
     /// requests on a kept-alive connection (slow clients, idle sockets).
     pub header_read_timeout: Duration,
     /// Time a response write may wait with no byte taken by the client
-    /// (one that stopped reading) before the connection is closed. A
+    /// (one that stopped reading) before the connection is closed; looked
+    /// at once in that time, so up to twice it after the last byte. A
     /// connection with nothing to write, or a slow reader that keeps
     /// reading, is not affected; WebSockets included.
     pub write_idle_timeout: Duration,
