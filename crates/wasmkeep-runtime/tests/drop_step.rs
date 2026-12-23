@@ -295,32 +295,55 @@ async fn one_state_at_a_time_with_concurrent_submitters_and_a_gated_step() {
     let f = Arc::new(fixture(idle(Duration::from_millis(1)), Mode::Gated));
     let a = addr("a");
     let stop = Arc::new(AtomicBool::new(false));
+    // While set, no step is let go.
+    let shut = Arc::new(Mutex::new(false));
     let opener = {
-        let (f, stop) = (Arc::clone(&f), Arc::clone(&stop));
+        let (f, stop, shut) = (Arc::clone(&f), Arc::clone(&stop), Arc::clone(&shut));
         tokio::spawn(async move {
             // A permit only for a step already waiting, so steps do wait
             // (up to a few hundred microseconds) and events meet them.
             while !stop.load(Ordering::SeqCst) {
-                if f.mailboxes.steps_running() > 0 && f.gate.available_permits() == 0 {
-                    f.gate.add_permits(1);
+                {
+                    let shut = shut.lock().unwrap();
+                    if !*shut && f.mailboxes.steps_running() > 0 && f.gate.available_permits() == 0
+                    {
+                        f.gate.add_permits(1);
+                    }
                 }
                 tokio::time::sleep(Duration::from_micros(300)).await;
             }
             f.gate.add_permits(1 << 16);
         })
     };
-    // Every 100 events the submitters pause together until the actor has
-    // hibernated, so it is rebuilt with all four racing again: that it
-    // hibernates does not hang on the timing of the run.
+    // Every 100 events the submitters pause together, twice: until a step
+    // waits that nothing lets go, so their next events all meet it, then
+    // until the actor has hibernated, so it is rebuilt with all four racing
+    // again. That events beat steps and that the actor hibernates does not
+    // hang on the timing of the run.
     let pause = Arc::new(tokio::sync::Barrier::new(4));
     let mut tasks = Vec::new();
     for t in 0..4_u64 {
         let (f, a, pause) = (Arc::clone(&f), a.clone(), Arc::clone(&pause));
+        let shut = Arc::clone(&shut);
         tasks.push(tokio::spawn(async move {
             for i in 0..500_u64 {
                 f.mailboxes.submit(&a, increment).await.unwrap();
                 if i % 100 == 99 {
                     if pause.wait().await.is_leader() {
+                        {
+                            let mut shut = shut.lock().unwrap();
+                            *shut = true;
+                            f.gate.forget_permits(usize::MAX);
+                        }
+                        // Once this event is served, no earlier step is
+                        // left: the next one finds no permit.
+                        f.mailboxes.submit(&a, increment).await.unwrap();
+                        until("a step waiting", || f.mailboxes.steps_running() > 0).await;
+                    }
+                    pause.wait().await;
+                    f.mailboxes.submit(&a, increment).await.unwrap();
+                    if pause.wait().await.is_leader() {
+                        *shut.lock().unwrap() = false;
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                         while f.mailboxes.contains(&a) {
                             assert!(
