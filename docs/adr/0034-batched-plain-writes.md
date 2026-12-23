@@ -289,9 +289,13 @@ flight wait in the WAL, uncaptured, and the next segment takes them all.
   one would have. The landing is recorded before the mark is read, and
   the job clears the mark before it reads the landings, so a landing it
   may miss queues the next. The mark goes with the job: one refused or
-  never run leaves none. Boundaries, flushes and steps before a drop
-  apply landings themselves, as before, so the loss bound (section 3) and
-  a flush's wait (section 4) do not depend on it.
+  never run leaves none. It belongs to the actor's state in memory, which
+  outlives a lease lost and taken again in place, not to one lease.
+  Boundaries, flushes and steps before a drop apply landings themselves,
+  as before, and a flush waits on the upload, not on the job (section 4).
+  For an actor gone idle whose last event left a segment in
+  flight, the completion job is still what captures the rest once it
+  lands, so the loss bound (section 3) rests on it there, as before.
 - **The byte cap**, 1 MiB of encoded segment, estimated at each boundary
   from the distinct pages the capture would carry (the count above,
   times the page size, plus LTX headers: a bound on the LZ4-compressed
