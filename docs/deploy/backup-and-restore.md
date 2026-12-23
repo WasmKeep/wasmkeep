@@ -1001,6 +1001,12 @@ is retained: `wasmkeep actor export` reads an earlier moment.
    run it again, the map still held, if it says a move is still running
    or stops on an error. The hold is lifted on a clean `check` only.
 5. **Deploy without the hold** once `check` is clean.
+6. **Run `check` once more,** after every restore, of the whole app too. Clean
+   under the hold is not the last word: a backup copies one actor after the
+   other, so it can have the directory from just before a split or a merge was
+   committed, and the shards from just after. Such a change ends once the hold is
+   gone, and can leave a range that no shard serves. `check` then says `unnamed`.
+   Nothing is lost: hold the map again, wait 30 s, and run `repair`.
 
 ### What is left to you
 
