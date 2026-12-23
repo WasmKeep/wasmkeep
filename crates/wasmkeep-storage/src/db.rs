@@ -32,9 +32,9 @@ pub struct StorageConfig {
     /// Size cap per database, in bytes (default: 1 GiB).
     pub max_db_bytes: u64,
     /// Longest a guest statement may run before it is interrupted (the
-    /// event's wall-clock limit is the natural value). A statement on a
-    /// blocking thread does not stop when its event is cut, so this is what
-    /// bounds it.
+    /// event's wall-clock limit is the natural value), counted from the
+    /// statement's own start. A statement on a blocking thread does not stop
+    /// when its event is cut, so this and the CPU budget are what bound it.
     pub max_statement_time: Duration,
     /// Largest text or blob value (SQLite's `SQLITE_LIMIT_LENGTH`).
     pub max_value_bytes: usize,
@@ -828,9 +828,17 @@ impl ActorDb {
         let cap = Arc::clone(&wal_cap);
         let stopped = Arc::clone(&wal_stopped);
         let wal_path = crate::files::with_suffix(path, crate::files::WAL);
+        let mut checked = Instant::now();
         conn.progress_handler(
             PROGRESS_STEPS,
             Some(move || {
+                // Most calls only read the clock: the system calls of a
+                // check are paid once in CHECK_EVERY.
+                let now = Instant::now();
+                if now.duration_since(checked) < CHECK_EVERY {
+                    return false;
+                }
+                checked = now;
                 if budget.spent() {
                     return true;
                 }
@@ -1949,8 +1957,16 @@ pub enum ReservedUse {
     References,
 }
 
-/// SQLite virtual machine steps between deadline checks.
-const PROGRESS_STEPS: std::ffi::c_int = 10_000;
+/// SQLite virtual machine steps between two looks at the clock. Few,
+/// because one step can take milliseconds (a function over a value of
+/// 16 MiB). SQLite looks only where a loop turns and where a statement
+/// returns a row: the steps that compute one row all run, however few this
+/// says.
+const PROGRESS_STEPS: std::ffi::c_int = 100;
+/// Time between two checks of a statement's budgets and of the WAL's size.
+/// A thread's CPU time runs no faster than the clock, so this adds no more
+/// than itself to what a statement can overrun.
+const CHECK_EVERY: Duration = Duration::from_millis(1);
 
 // SQLite limits on guest connections: each bounds what one statement can
 // make SQLite allocate or compute. SQLite applies the column, argument and

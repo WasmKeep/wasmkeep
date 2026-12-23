@@ -2168,6 +2168,38 @@ fn slow_string_functions_stop_at_the_sql_cpu_budget() {
     }
 }
 
+/// A statement of few steps, each slow (a function over a large value, once
+/// a row), stops at the event's SQL CPU budget: it takes far fewer steps
+/// than an ordinary statement of the same length.
+#[test]
+fn a_statement_of_few_slow_steps_stops_at_the_sql_cpu_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = rooted(StorageConfig {
+        max_sql_cpu_per_event: std::time::Duration::from_millis(100),
+        ..StorageConfig::new(dir.path())
+    });
+    let mut db = s.open("c", "a").unwrap();
+    db.exec("CREATE TABLE t (v)", &[]).unwrap();
+    db.exec("INSERT INTO t VALUES (printf('%.*c', 16000000, 'a'))", &[])
+        .unwrap();
+    db.end_event().unwrap();
+    let started = std::time::Instant::now();
+    let err = db
+        .query(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 500) \
+             SELECT sum(length(upper(v || x))) FROM c, t",
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(err.kind, SqlErrorKind::QuotaExceeded, "{err:?}");
+    assert!(err.message.contains("CPU"), "{err:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "stopped after {:?}",
+        started.elapsed()
+    );
+}
+
 /// A guest does not read the virtual tables that describe the database
 /// file: they list the host's tables with their sizes.
 #[test]

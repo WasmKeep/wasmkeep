@@ -241,9 +241,12 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   budget counts text/blob payloads after UTF-8 replacement, column names
   once, and conservative result/row/cell, allocation and vector-capacity
   overhead, including empty values ([details](concepts.md#storage)). A statement
-  is stopped at the event's wall clock and SQL CPU budget, checked between
-  steps of SQLite's virtual machine and inside `instr`, `replace`, `trim`,
-  `LIKE` and `GLOB`. These are the host's, with SQLite's answers, and match
+  is stopped once it has run for as long as an event may take (the wall
+  clock's 30 s, counted from the statement's own start) or once the event's
+  SQL CPU budget is used, whichever comes first. Both are checked where a
+  loop of the statement turns and where it returns a row, every 100 steps of
+  SQLite's virtual machine and at most once a millisecond, and inside
+  `instr`, `replace`, `trim`, `LIKE` and `GLOB`. These are the host's, with SQLite's answers, and match
   without recursion, also on the offline connections that verify, read and
   inspect exports (their `integrity_check` recomputes a guest's indexes,
   under the same 5 s deadline). SQLite's own `LIKE` and `GLOB` can narrow
@@ -255,8 +258,12 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   `LIKE` on any other column never used an index. A stop inside one
   of these functions fails the statement only; it does not roll back the
   guest's open transaction (a stop between steps of a statement that writes
-  does). Another single step over a large value is not interrupted, so a
-  statement can still overrun the budgets by as long as such a step takes.
+  does). What computes one row is not interrupted elsewhere: a row of many
+  expressions over large values runs to its end, and can take many times
+  the budgets, before the statement is stopped. The end of an event's wall
+  clock does not stop its running statement either: the event's answer and
+  the actor's next event wait until the statement ends or reaches one of
+  its own limits.
   Host statements have the same wall-clock limit.
 - At most 2,000,000 instructions per compiled statement (past it,
   `quota-exceeded`). SQLite's own limits on columns, function arguments,
