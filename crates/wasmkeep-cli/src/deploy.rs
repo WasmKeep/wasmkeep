@@ -146,6 +146,26 @@ pub(super) struct DeployArgs {
     #[arg(long, conflicts_with = "rollback")]
     recreate: bool,
 
+    /// Deploy over a current version whose manifest, or a configuration, is
+    /// gone from the bucket, which refuses every other deploy and rollback.
+    /// The app keeps its actors and files. Without the manifest, nothing of
+    /// that version is kept: give the whole version, best from its project
+    /// file. With a configuration lost, give that one again. Refused while
+    /// the current version can be read.
+    #[arg(long, conflicts_with_all = ["rollback", "recreate"])]
+    replace_lost_version: bool,
+
+    /// With --replace-lost-version, what was in the app and is left out on
+    /// purpose, as NAME,NAME: classes, or classes whose configuration is
+    /// lost (`_front` for the front).
+    #[arg(
+        long,
+        value_name = "NAMES",
+        value_delimiter = ',',
+        requires = "replace_lost_version"
+    )]
+    without: Vec<String>,
+
     /// Seconds an old version stays in the bucket before this command may
     /// delete it (ADR 0012). The current version and the five before it are
     /// always kept, for rollbacks; 0 deletes older ones at once.
@@ -210,9 +230,10 @@ pub(super) fn rollback_lines(
     let changes = change_lines(deployed, false);
     let mut out = Vec::new();
     if !changes.is_empty() {
+        let to = deployed.copy_of.as_ref();
         out.push(format!(
             "rolling back {tenant}/{name} to {}:",
-            deployed.current.version
+            to.unwrap_or(&deployed.current.version)
         ));
         out.extend(changes);
     }
@@ -248,8 +269,10 @@ pub(super) fn deployed_line(
             current.version, current.seq
         ),
         (Some(from), true, false) => format!(
-            "rolled back {tenant}/{name}: {from} -> {} (deploy {})",
-            current.version, current.seq
+            "rolled back {tenant}/{name}: {from} -> {} (deploy {}), as version {}",
+            deployed.copy_of.as_ref().unwrap_or(&current.version),
+            current.seq,
+            current.version
         ),
         _ => format!(
             "{tenant}/{name}: version {} is current (deploy {})",
@@ -308,6 +331,14 @@ pub(super) fn version_flags(args: &DeployArgs) -> Vec<&'static str> {
     .collect()
 }
 
+/// Before the switch of a deploy that replaces a lost version: what its
+/// changes cannot show.
+fn print_lost(diff: &wasmkeep_server::apps::Diff) {
+    for note in &diff.lost {
+        eprintln!("warning: {note}");
+    }
+}
+
 pub(super) fn asset_plan(
     diff: &wasmkeep_server::apps::Diff,
     scan: Option<&assets::Scan>,
@@ -361,6 +392,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
                     asset_scan = Some(scan);
                 }
                 changes.assets_verify = args.assets_verify;
+                changes.replace_lost = args.replace_lost_version.then(|| args.without.clone());
                 file_changes = Some(changes);
             }
             app
@@ -415,6 +447,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
         })?;
         let shown = p.path.display().to_string();
         rt.block_on(app_ref.deploy_changes_with(&runtime, changes, |diff| {
+            print_lost(diff);
             project::print_plan(&shown, tenant, name, diff);
             asset_plan(diff, asset_scan.as_ref(), args.yes)
         }))
@@ -433,7 +466,8 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
                 && args.writes.is_empty()
                 && args.assets.is_none()
                 && !args.no_assets
-                && !args.assets_verify),
+                && !args.assets_verify
+                && !args.replace_lost_version),
             "nothing to deploy: give --actor, --access, --config, --requires, \
              --expire-after-idle, --writes or a front flag (--front, --no-front, --front-config, \
              --front-requires), or --rollback"
@@ -531,8 +565,10 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             every_rule: false,
             // Kept: only the project file sets them (ADR 0032, section 3).
             connections: None,
+            replace_lost: args.replace_lost_version.then(|| args.without.clone()),
         };
         rt.block_on(app_ref.deploy_changes_with(&runtime, changes, |diff| {
+            print_lost(diff);
             asset_plan(diff, asset_scan.as_ref(), args.yes)
         }))
         .map_err(named)?

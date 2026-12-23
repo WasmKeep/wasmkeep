@@ -530,7 +530,7 @@ fn nodes_start_before_the_first_deploy_and_deploys_say_what_they_did() {
     assert!(ok, "{err}");
     assert!(
         out.contains(&format!(
-            "rolled back acme/shop: {second} -> {first} (deploy 3)"
+            "rolled back acme/shop: {second} -> {first} (deploy 3), as version "
         )),
         "{out}"
     );

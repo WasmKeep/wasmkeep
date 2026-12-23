@@ -458,10 +458,10 @@ wasmkeep deploy --bucket s3://demo --rollback
 rolling back acme/todo to b12d4cbcc397044d:
   front: changed
 note: wasmkeep.toml may now describe another version than the one rolled back to; the next deploy from it deploys the file again
-rolled back acme/todo: 22efbe932f640932 -> b12d4cbcc397044d (deploy 3)
+rolled back acme/todo: 22efbe932f640932 -> b12d4cbcc397044d (deploy 3), as version 5d0c1f7a92e846b3
 ```
 
-The version now current is the first deploy's again, at a new deploy
+The version now current is a copy of the first deploy's, at a new deploy
 number. A
 rollback runs no build: it restores the version the bucket holds, the
 front with its classes, their rules and required names. The page is

@@ -71,11 +71,13 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --rollback
   nothing and says `acme/shop: nothing changed: version V is already
   current (deploy N)`, with `N` as it was; a rollback lists its changes
   under `rolling back acme/shop to TO:` and says
-  `rolled back acme/shop: FROM -> TO (deploy N)`.
+  `rolled back acme/shop: FROM -> TO (deploy N), as version V`.
 - An actor never runs older code than it already ran: a node that has not
   caught up yet refuses it (the client retries) and updates at once.
 - Rollback makes the previous version current again (as a new deploy),
-  with its access rules and configuration.
+  with its access rules and configuration. From 0.19 it makes a copy of
+  it in the bucket, a version `V` with an id of its own, so it takes as
+  long as that copy; no component is uploaded.
 - Old versions are removed by `wasmkeep deploy` itself, after every deploy
   and rollback ([ADR 0012](adr/0012-bucket-garbage-collection.md)): it
   keeps the current version and the five before it (as many rollbacks
@@ -88,6 +90,54 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --rollback
   concurrent deploy is still writing, one a failed deploy left, the
   versions a rollback stepped back from, and a version whose manifest
   this WasmKeep cannot read. Those stay in the bucket (they are small).
+
+### When the current version is lost
+
+A deploy starts from the current version, and a rollback reads it. If its
+`manifest`, or a configuration it names, is gone from the bucket (removed by hand,
+or a bucket restored in part), both are refused:
+
+```text
+acme/shop: the current version, 22efbe932f640932, has lost its manifest: what it was cannot be told. …
+```
+
+The app's actors and files are not concerned. Nodes that run the version go on
+serving it; a node that starts meanwhile cannot load it, so **do not restart one**
+before the next step.
+
+**If the manifest is lost, deploy the app from its [project file](project-file.md):**
+
+```bash
+wasmkeep deploy --bucket s3://wasmkeep-demo --replace-lost-version
+```
+
+The file says everything a version holds. With flags, nothing is kept, so it is
+easy to leave something out:
+
+- **Static assets are dropped without `--assets`.** The command warns of it before
+  it switches, if the bucket holds some.
+- **Rate limits and connections** can only be given by a project file. Idle limits,
+  modes of writes and required names leave no trace either: give each again.
+- **Every class needs its access rule**: `--access CLASS=MODE`, `open` too.
+
+Either way, the deploy is refused if it leaves out a class, the front or a
+configuration the bucket still shows. Add it, or leave it out by name:
+`--without CLASS,_front`. The actors of a class left out stay in the bucket, and
+answer again once a deploy gives the class. There is no version to roll back to
+until the next deploy. Files that an earlier version served as immutable are not
+compared with the new ones.
+
+**If only a configuration is lost**, the message names its class. Everything else is
+kept, as in any deploy; give that configuration again, or go without it with
+`--without CLASS`:
+
+```bash
+wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --replace-lost-version \
+  --config room=room.env
+```
+
+All other checks of a deploy apply. The flag is refused while the current version
+can be read, and for an app that has none in this bucket.
 
 ### Deploying static assets
 

@@ -294,10 +294,10 @@ wasmkeep deploy --app "$APP" --bucket "$BUCKET" --rollback
 ```text
 rolling back demo/shop to 7973128b9d723db8:
   requires counter: ADMIN_TOKEN no longer required
-rolled back demo/shop: 1ce5b445d3fa0b38 -> 7973128b9d723db8 (deploy 3)
+rolled back demo/shop: 1ce5b445d3fa0b38 -> 7973128b9d723db8 (deploy 3), as version c40a6e2b815f97d3
 ```
 
-The version rolled back to is the first deploy's again, at a new `seq`
+The version now current is a copy of the first deploy's, at a new `seq`
 (`cluster status` shows both in its app table). `deploy` keeps the current version
 and the five before it, so you can roll back that many times in a row.
 

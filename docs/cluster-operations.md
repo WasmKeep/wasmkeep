@@ -1225,12 +1225,11 @@ each, but they grow with use, not with what is live, so size them:
   also deletes a version directory outside the current version's chain
   of previous versions once no rollback and no deploy can ever make it
   current again, and every object in it is older than
-  `--version-retention-secs`. A version you rolled back from stays as
-  long as the version before it is in the chain (a rollback to that one
-  and a deploy of the same content would reuse it), so until version
-  collection has removed that one. A directory without a manifest (a
-  deploy that failed while uploading) is never deleted: a retried deploy
-  may reuse it. Nothing outside the chain is deleted while a manifest in
+  `--version-retention-secs`. A version you rolled back from, or to, stays
+  as long as the version before it is in the chain, so until version
+  collection has removed that one; so does what a deploy from 0.19 left
+  when it stopped. A directory without a manifest (a deploy before 0.19
+  that failed while uploading) is never deleted. Nothing outside the chain is deleted while a manifest in
   the chain cannot be read: the versions behind such a manifest stay,
   with their Wasm components. A collection cut short right after a
   version's manifest leaves that directory without one, and it then
@@ -1252,7 +1251,11 @@ each, but they grow with use, not with what is live, so size them:
   #563, #576 and #577, which also name what it does not cover: a
   collecting machine frozen or suspended right as it sends a delete, a
   delete the bucket applies long after the client gave up on it, and
-  six rollbacks in a row while one delete is in flight). With a 0.14.0
+  six rollbacks in a row while one delete is in flight). From 0.19 none
+  of these can take an object of a version directory an app runs, unless
+  the app was restored in place meanwhile: no version id is used twice.
+  Static assets are named by their content, and keep the protection
+  above. With a 0.14.0
   `wasmkeep` on either side, do not: one delete version collection
   already sent can still land.
 - **The leases of nodes that did not stop cleanly**, before 0.15. The

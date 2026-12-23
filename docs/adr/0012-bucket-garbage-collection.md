@@ -395,6 +395,109 @@ own `_assets/collecting` marker is still removed through the usual
 client: no other writer uses its key, so a resent delete of it removes
 nothing else.
 
+Amended (2026-12-23, #578, 0.19.0): **a version's id is never used
+twice.** The windows above that a delete of a version directory could
+reach by landing late had one cause: the same name could come back to
+life. A rollback made `current` name an old version again, a deploy of
+the same content over the same version found or wrote the same
+directory, and an app created again got the ids of the one deleted. Now
+every deploy and every rollback draws a new id ([ADR
+0013](0013-access-rules-and-config-in-deploys.md#version-ids)), and a
+rollback writes a copy of the version it goes back to, components copied
+inside the bucket, before it switches `current` to the copy. So `current`
+only moves to a directory its own command has just written. A pass
+deletes only from versions that were behind `current` when it planned,
+and none of those is named by `current` again: a delete may land at any
+time, sent by a process that was frozen, resent, or applied by the bucket
+hours later, and takes nothing of the version an app runs. A rollback
+that meets a collection of the version it copies has the whole copy
+before the switch, or fails and changes nothing. No marker, no wait and
+no clock is involved, and nothing new is stored: the copy is a version
+like another.
+
+What this gives up. A deploy tried again after it stopped uploads its
+components again, where it used to find them. A rollback takes the time
+of a copy inside the bucket, as a deploy that changes only configuration
+does, and the version it makes current has a new id; the command names
+both.
+
+The rule outside the lineage changes with it. The manifest is now the
+first object of a version written, so a directory a stopped command left
+says what it was made from, and goes once that can no longer be current.
+A directory that names no `previous` (a first version, or a rollback's
+copy of one) goes once the lineage no longer reaches such a version. A
+rollback under way copies the version before `current`, which a pass
+always keeps, so the copy's `previous` is in the lineage until the switch.
+One case needs its own rule: a delete sent long before, when that version
+was far behind `current`, lands late and takes its manifest after the
+rollback read it. The copy's `previous` can then no longer be told, so
+nothing outside the lineage is collected while the version before
+`current` has no manifest, until the next deploy. With that, this rule
+does not rest on the retention window either.
+
+*An answer lost on the switch.* A rollback that failed after its write of
+`current` landed would be run again and go two versions back. After any
+error of that write, a deploy and a rollback read `current`: the id is
+theirs alone, so if it is there, or is the `previous` of the version
+there, the switch took place.
+
+*A current version that lost its manifest.* `current` can still come to
+name a version without its manifest or one of its configurations (the
+case below, an object removed by hand, a bucket restored in part). A
+deploy starts from the current version and a rollback reads it, so both
+are refused, and `app delete` was the only way out. `wasmkeep deploy
+--replace-lost-version` takes its place, and keeps the app's actors and
+files, which do not depend on it. It is the app's next deploy, not a
+first one: the same conditional write over the `current` read, the next
+`seq`, the app's upgrade floor, its live nodes and every gate. If only a
+configuration is lost, the manifest still says the rest: the deploy
+starts from it as any other, asks for that configuration again, and names
+the lost version's `previous` as its own, so a rollback goes past it. If
+the manifest is lost, the new version names no `previous`, and nothing
+says any more what the lost one was, so the command must: an access rule
+for each class (a class
+without one is open to the network), and every class the bucket still
+shows, by the objects left of the version and the ownership records of
+its actors, either given or left out by name (`--without`). What leaves no
+trace (rate limits, connections, assets, idle limits, modes of writes,
+required names) is named in a warning before the switch, and so are static
+assets the bucket holds and the deploy does not give. What is left of the
+lost version is removed after the switch, since without a manifest no
+collection would take it. The flag is refused while the version can be
+read, over a manifest that is there but cannot be (perhaps from a newer
+WasmKeep), and for an app without a current version. Before it replaces
+one, it asks a second time after 2 s, and refuses if a listing shows the
+manifest: a store whose answers lag must not lose a healthy version. A node that runs the lost version goes on serving it and
+follows the replacement; one that starts meanwhile cannot load it, and
+does not start.
+
+An app deleted and created again while its first deploy was held: the
+deploy reads the `recreated` marker before it writes, before the switch
+(refused if it changed) and after it (the version is then written again
+under another id, since a delete of `app delete` may still reach the
+first).
+
+*Considered: a marker in a version's directory, written before its first
+delete and looked for by a rollback.* It closes the rollbacks' window,
+but the marker must outlive the directory (an object written again after
+it is not fenced), so one object stays for each version ever deployed. It
+also refuses a rollback to a whole version when the collection that wrote
+it stopped there, and needs its own rule for an app created again.
+
+*Beside an older `wasmkeep`.* No format changes: a version id was always
+an opaque name to every reader. A rollback by 0.19 beside a collection by
+0.18 is safe from every late delete of the version it copies, but not from
+the case above, which 0.18 does not know: if that version loses its
+manifest while the rollback runs, only the retention window (an hour by
+default) protects the copy from a 0.18 collection. A rollback by 0.18 still names the old version
+itself, and a deploy by 0.18 still hashes its id: those commands keep the
+windows of #577 until the app's upgrade floor, at 0.19, refuses them.
+
+What still rests on time: `backup restore --in-place`, which writes back
+the ids it saved. What is not covered: a first deploy whose process died
+as it sent its write of `current`, when that write lands after the app
+was deleted, waited out and created again.
+
 ## Plan
 
 One PR each, with tests that fail before it:

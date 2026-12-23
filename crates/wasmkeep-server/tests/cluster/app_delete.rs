@@ -939,8 +939,9 @@ async fn a_tombstone_is_seen_within_a_few_periods_while_deploys_fail() {
 /// #563: a collection that runs while `app delete` waits for the app's
 /// nodes (the tombstone written, `current` still there) sends no delete
 /// of a version directory. Once the delete is done, `--recreate` and a
-/// first deploy of the same components make the app's first version id
-/// again, and a delete sent after the tombstone could land on it: a
+/// first deploy of the same components by a `wasmkeep` before 0.19 (#578)
+/// make the app's first version id again, and a delete sent after the
+/// tombstone could land on it: a
 /// bucket client may still deliver a request until its timeout, and
 /// `--recreate` waits that long only from the tombstone. The bucket holds
 /// the collector's first such delete until the recreated version is
@@ -993,19 +994,21 @@ async fn a_collection_beside_a_delete_leaves_the_recreated_version_whole() {
         }
     };
     // The delete finishes, the name is used again, and the components
-    // deployed first make the first version id again.
+    // deployed first are deployed again (they made the first version id
+    // again before #578).
     let done = delete(&store).await.unwrap();
     assert!(done.starts_with("Deleted default/shop"), "{done}");
     assert!(app.recreate(Duration::ZERO).await.unwrap());
     let again = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
-    assert_eq!(again.version, first.version, "the same id again");
+    assert_ne!(again.version, first.version, "an id of its own (#578)");
+    assert!(!sent, "a delete was sent after the tombstone");
     // The held delete lands now, and the pass goes on if it does.
     gate.open.send_replace(true);
     if sent {
         let _ = collector.await.unwrap();
     }
     let current = app.current().await.unwrap().unwrap();
-    assert_eq!(current.version, first.version);
+    assert_eq!(current.version, again.version);
     for key in ["manifest", "c.wasm"] {
         let path = object_store::path::Path::from(format!(
             "apps/{TENANT}/{APP}/{}/{key}",
@@ -1023,9 +1026,9 @@ async fn a_collection_beside_a_delete_leaves_the_recreated_version_whole() {
 /// pass, behind a fresh read of the app, never by its bucket client. The
 /// collector's client (`AppRef::with_collector_store`) holds the answer to
 /// its first version delete while `app delete` runs, `--recreate` reuses
-/// the name and the same components make the first version id again,
-/// then answers 503. A client that resent it would delete an object of
-/// the version `current` names; the pass reads the app again, finds it
+/// the name and the same components are deployed, then answers 503. A
+/// client that resent it would delete an object of the version `current`
+/// names, had a `wasmkeep` before 0.19 deployed it (#578); the pass reads the app again, finds it
 /// recreated, and sends nothing more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_collection_delete_answered_503_is_not_resent_on_the_recreated_app() {
@@ -1065,7 +1068,7 @@ async fn a_collection_delete_answered_503_is_not_resent_on_the_recreated_app() {
     assert!(done.starts_with("Deleted default/shop"), "{done}");
     assert!(recreate_when_quiet(&app, Duration::ZERO).await);
     let again = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
-    assert_eq!(again.version, first.version, "the same id again");
+    assert_ne!(again.version, first.version, "an id of its own (#578)");
     // Answered 503 now.
     gate.open.send_replace(true);
     assert_eq!(collector.await.unwrap().unwrap(), 0);
@@ -1075,7 +1078,7 @@ async fn a_collection_delete_answered_503_is_not_resent_on_the_recreated_app() {
         "a delete was sent again"
     );
     let current = app.current().await.unwrap().unwrap();
-    assert_eq!(current.version, first.version);
+    assert_eq!(current.version, again.version);
     for key in ["manifest", "c.wasm"] {
         let path = object_store::path::Path::from(format!(
             "apps/{TENANT}/{APP}/{}/{key}",
@@ -1095,8 +1098,8 @@ async fn a_collection_delete_answered_503_is_not_resent_on_the_recreated_app() {
 /// clock. A collection sent its first version delete before the tombstone
 /// was written, and the bucket holds it for 1 s, well within `late`.
 /// Judged on the local clock, the tombstone looks a minute old, the
-/// recreate goes ahead at once, the same components make the first
-/// version id again, and the held delete lands on it.
+/// recreate goes ahead at once, and the held delete lands after it: on the
+/// new app's first version, had a `wasmkeep` before 0.19 deployed it (#578).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_recreate_on_a_clock_ahead_waits_for_a_delete_sent_before_the_tombstone() {
     use object_store::ObjectStoreExt as _;
@@ -1167,14 +1170,16 @@ async fn a_recreate_on_a_clock_ahead_waits_for_a_delete_sent_before_the_tombston
             other => panic!("{other:?}"),
         }
     }
+    // The held delete had landed by the time the recreate went ahead.
+    assert!(*gate.open.borrow(), "--recreate did not wait it out");
     // Refused first: the tombstone is seconds old on the bucket's clock.
     assert!(refused > 0, "--recreate went ahead at once");
     let again = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
-    assert_eq!(again.version, first.version, "the same id again");
+    assert_ne!(again.version, first.version, "an id of its own (#578)");
     opener.await.unwrap();
     let _ = collector.await.unwrap();
     let current = app.current().await.unwrap().unwrap();
-    assert_eq!(current.version, first.version);
+    assert_eq!(current.version, again.version);
     for key in ["manifest", "c.wasm"] {
         let path = object_store::path::Path::from(format!(
             "apps/{TENANT}/{APP}/{}/{key}",
@@ -1184,6 +1189,122 @@ async fn a_recreate_on_a_clock_ahead_waits_for_a_delete_sent_before_the_tombston
             store.head(&path).await.is_ok(),
             "{key} of the current version is gone (the recreate was refused {refused} times)"
         );
+    }
+}
+
+/// #578: a delete sent for the deleted app, by a collection or by `app
+/// delete` itself, may land at any time after its name is used again: the
+/// same components get another version id, so none of it is the new app's.
+/// Here nothing is waited out (`late` is zero), and the held delete lands
+/// after the new app's first deploy, or before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_of_the_deleted_app_never_lands_on_the_recreated_one() {
+    let rt = deploy_runtime();
+    let code = |i: usize| {
+        if i.is_multiple_of(2) {
+            counter_wasm().to_vec()
+        } else {
+            test_actor_wasm().to_vec()
+        }
+    };
+    for lands_first in [false, true] {
+        let gate = Arc::new(Gate::default());
+        let store: Arc<dyn ObjectStore> = Arc::new(HeldVersionDelete {
+            inner: Arc::new(InMemory::new()),
+            gate: Arc::clone(&gate),
+        });
+        let app = app_ref(&store);
+        let first = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
+        for i in 1..7 {
+            app.deploy(&rt, vec![("c".into(), code(i))]).await.unwrap();
+        }
+        gate.armed.store(true, Ordering::SeqCst);
+        let collector = tokio::spawn({
+            let app = app_ref(&store);
+            async move {
+                app.collect_versions(wasmkeep_server::apps::KEEP_PREVIOUS, Duration::ZERO)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("the pass sends its first version delete");
+        delete(&store).await.unwrap();
+        assert!(app.recreate(Duration::ZERO).await.unwrap());
+        let mut collector = Some(collector);
+        if lands_first {
+            gate.open.send_replace(true);
+            let _ = collector.take().unwrap().await.unwrap();
+        }
+        let again = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
+        gate.open.send_replace(true);
+        if let Some(collector) = collector {
+            let _ = collector.await.unwrap();
+        }
+        whole(&app, &again.version).await;
+        assert_ne!(again.version, first.version);
+        // The same components again change nothing, as ever.
+        let same = app.deploy(&rt, vec![("c".into(), code(0))]).await.unwrap();
+        assert_eq!(same, again);
+    }
+}
+
+/// That every object the version `id` names is there.
+async fn whole(app: &AppRef, id: &str) {
+    let manifest = app.manifest(id).await.unwrap();
+    let missing = app.missing_objects(id, &manifest).await.unwrap();
+    assert!(missing.is_empty(), "{missing:?}");
+}
+
+/// #578: a first deploy held while the app is deleted and created again.
+/// Held before its switch, it is refused, and leaves nothing current. Held
+/// in its write of `current`, which the bucket then takes, since neither
+/// app has one: the version is written again under another id, so a delete
+/// that `app delete` sent for the first one, landing last, takes nothing of
+/// what `current` names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_deploy_held_across_a_recreate_leaves_no_broken_version() {
+    use object_store::ObjectStoreExt as _;
+    for held_at in ["manifest", "current"] {
+        let gate = Arc::new(Gate::default());
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let store: Arc<dyn ObjectStore> = Arc::new(HeldVersionDelete {
+            inner: Arc::clone(&inner),
+            gate: Arc::clone(&gate),
+        });
+        let app = app_ref(&inner);
+        *gate.hold_put.lock().unwrap() = Some(held_at);
+        let early = tokio::spawn({
+            let app = app_ref(&store);
+            async move {
+                app.deploy(
+                    &deploy_runtime(),
+                    vec![("c".into(), counter_wasm().to_vec())],
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(60), gate.reached.notified())
+            .await
+            .expect("the deploy reaches its write");
+        let written = app.app_keys().await.unwrap();
+        assert!(app.write_tombstone("test").await.unwrap());
+        app.delete_keys(&written).await.unwrap();
+        assert!(app.recreate(Duration::ZERO).await.unwrap());
+        gate.open.send_replace(true);
+        let early = early.await.unwrap();
+        if held_at == "manifest" {
+            assert!(matches!(early, Err(DeployError::Conflict)), "{early:?}");
+            assert_eq!(app.current().await.unwrap(), None);
+            continue;
+        }
+        let current = early.unwrap();
+        assert_eq!(app.current().await.unwrap(), Some(current.clone()));
+        // Sent for the app that went, landing now.
+        for key in written {
+            let _ = inner.delete(&key.into()).await;
+        }
+        whole(&app, &current.version).await;
     }
 }
 
@@ -1284,6 +1405,9 @@ struct Gate {
     unavailable: AtomicBool,
     /// Deletes of objects in version directories sent.
     sent: AtomicUsize,
+    /// Holds the first write of a key that ends in this instead, before
+    /// it is applied.
+    hold_put: std::sync::Mutex<Option<&'static str>>,
 }
 
 /// A bucket that, once `armed`, holds the first delete of an object in a
@@ -1309,6 +1433,18 @@ impl ObjectStore for HeldVersionDelete {
         b: object_store::PutPayload,
         o: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        let hold = {
+            let mut hold = self.gate.hold_put.lock().unwrap();
+            let hit = hold.is_some_and(|end| p.as_ref().ends_with(end));
+            if hit {
+                *hold = None;
+            }
+            hit
+        };
+        if hold {
+            self.gate.reached.notify_one();
+            let _ = self.gate.open.subscribe().wait_for(|o| *o).await;
+        }
         self.inner.put_opts(p, b, o).await
     }
     async fn put_multipart_opts(
@@ -1429,11 +1565,13 @@ async fn a_deploy_writes_again_what_a_late_delete_took_from_its_version() {
     }
 }
 
-/// #563, for a rollback: it holds no copy of the version it goes back
-/// to, so one whose object a late delete took is not left current:
-/// `current` goes back to the version it named, and the rollback fails.
+/// #563, #578, for a rollback: an object of the version it wrote that goes
+/// right after the write of `current` is copied again from the version it
+/// went back to; one that was gone there before fails the rollback, which
+/// changes nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rollback_to_a_version_a_late_delete_broke_puts_current_back() {
+async fn a_rollback_copies_again_what_a_late_delete_took_or_changes_nothing() {
+    use object_store::ObjectStoreExt as _;
     let lands = Arc::new(LandsOnCurrent::default());
     let store: Arc<dyn ObjectStore> = Arc::new(DeleteOnCurrent {
         inner: Arc::new(InMemory::new()),
@@ -1441,22 +1579,31 @@ async fn a_rollback_to_a_version_a_late_delete_broke_puts_current_back() {
     });
     let app = app_ref(&store);
     let rt = deploy_runtime();
-    app.deploy(&rt, vec![("c".into(), counter_wasm().to_vec())])
+    let first = app
+        .deploy(&rt, vec![("c".into(), counter_wasm().to_vec())])
         .await
         .unwrap();
-    let second = app
-        .deploy(&rt, vec![("c".into(), test_actor_wasm().to_vec())])
+    app.deploy(&rt, vec![("c".into(), test_actor_wasm().to_vec())])
         .await
         .unwrap();
     *lands.file.lock().unwrap() = Some("c.wasm".to_owned());
+    let back = app.rollback(false).await.unwrap();
+    assert!(lands.file.lock().unwrap().is_none(), "the delete landed");
+    assert_eq!(back.copy_of.as_ref(), Some(&first.version));
+    whole(&app, &back.current.version).await;
+
+    let next = app
+        .deploy(&rt, vec![("c".into(), test_actor_wasm().to_vec())])
+        .await
+        .unwrap();
+    let key = format!("apps/{TENANT}/{APP}/{}/c.wasm", back.current.version);
+    store.delete(&key.into()).await.unwrap();
     let refused = app.rollback(false).await;
     assert!(
-        matches!(&refused, Err(DeployError::Bucket(m)) if m.contains("c.wasm")
-            && m.contains(&second.version)),
+        matches!(&refused, Err(e) if e.to_string().contains("c.wasm")),
         "{refused:?}"
     );
-    let now = app.current().await.unwrap().unwrap();
-    assert_eq!((now.version, now.seq), (second.version, second.seq + 2));
+    assert_eq!(app.current().await.unwrap(), Some(next));
 }
 
 /// #577 (C): a deploy of what is already current checks that version's

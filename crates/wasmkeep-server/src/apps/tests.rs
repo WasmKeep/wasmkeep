@@ -84,7 +84,7 @@ fn required_names_are_part_of_the_version_and_strict() {
         "{text}"
     );
     assert_eq!(Manifest::parse(&text), Some(m.clone()));
-    assert_ne!(m.version_id(), two_classes().version_id());
+    assert_ne!(m.format(), two_classes().format());
     for bad in ["requires chat 1BAD", "requires nope TOKEN", "requires chat"] {
         let text = format!("wasmkeep-manifest 2\nclass chat 11\n{bad}\n");
         assert_eq!(Manifest::parse(&text), None, "{bad}");
@@ -110,37 +110,6 @@ fn a_manifest_without_rules_or_config_is_written_as_before() {
         m.format(),
         "wasmkeep-manifest 1\nprevious abc\nclass chat 11\nclass counter 22\n"
     );
-    // A first deploy without rules gets the id it had before ADR 0013
-    // (computed independently: `printf ... | sha256sum`); later ones
-    // add the version they replaced.
-    let first = Manifest {
-        assets: None,
-        previous: None,
-        ..m.clone()
-    };
-    assert_eq!(first.version_id(), "a6d0b3dd3883b630");
-    assert_eq!(
-        m.version_id(),
-        hex(&Sha256::digest(
-            b"class chat 11\nclass counter 22\nprevious abc\n"
-        ))[..16]
-    );
-}
-
-#[test]
-fn the_version_it_replaced_is_part_of_the_id() {
-    let after_a = Manifest {
-        assets: None,
-        previous: Some("aaaa".into()),
-        ..two_classes()
-    };
-    let after_b = Manifest {
-        assets: None,
-        previous: Some("bbbb".into()),
-        ..two_classes()
-    };
-    assert_eq!(after_a.identity(), after_b.identity());
-    assert_ne!(after_a.version_id(), after_b.version_id());
 }
 
 #[test]
@@ -223,7 +192,7 @@ fn assets_format_7_round_trip_and_legacy_identity() {
     );
     let m = Manifest::parse(&text).expect("format 7 with assets must parse");
     assert_eq!(m.format(), text);
-    assert_ne!(m.version_id(), old.version_id());
+    assert_ne!(m.format(), old.format());
     assert!(Manifest::parse(&text.replace("manifest 7", "manifest 6")).is_none());
     assert!(Manifest::parse(&(text.clone() + &format!("assets {}\n", "a".repeat(64)))).is_none());
     assert!(Manifest::parse("wasmkeep-manifest 7\nclass chat 11\n").is_none());
@@ -244,11 +213,11 @@ fn rules_and_config_make_format_2_and_a_new_version() {
     );
     assert!(text.contains("\nconfig counter 33\n"), "{text}");
     assert_eq!(Manifest::parse(&text), Some(m.clone()));
-    assert_ne!(m.version_id(), two_classes().version_id());
+    assert_ne!(m.format(), two_classes().format());
     let mut config_only = two_classes();
     config_only.config = m.config.clone();
-    assert_ne!(config_only.version_id(), two_classes().version_id());
-    assert_ne!(config_only.version_id(), m.version_id());
+    assert_ne!(config_only.format(), two_classes().format());
+    assert_ne!(config_only.format(), m.format());
 }
 
 #[test]
@@ -286,13 +255,13 @@ fn a_batched_class_makes_format_5_and_reads_back() {
     // ADR 0034, section 15: without a batched class, the version keeps
     // its format, bytes and id (strict is written as absence).
     let mut m = two_classes();
-    let before = (m.format(), m.version_id());
+    let before = m.format();
     m.batched.insert("chat".into());
     assert_eq!(m.format_number(), 5);
     let text = m.format();
     assert!(text.starts_with("wasmkeep-manifest 5\n"), "{text}");
     assert!(text.ends_with("writes chat batched\n"), "{text}");
-    assert_ne!(m.version_id(), before.1);
+    assert_ne!(m.format(), before);
     assert_eq!(Manifest::parse(&text), Some(m.clone()));
     // With everything formats 2 to 4 carry: all of it reads back.
     m.front = Some("ff".into());
@@ -310,7 +279,7 @@ fn a_batched_class_makes_format_5_and_reads_back() {
     let mut m = two_classes();
     m.batched.insert("chat".into());
     m.batched.clear();
-    assert_eq!((m.format(), m.version_id()), before);
+    assert_eq!(m.format(), before);
 }
 
 #[test]
@@ -351,14 +320,14 @@ fn writes_lines_are_refused_where_they_do_not_belong() {
 fn a_placement_key_makes_format_8_and_reads_back() {
     use wasmkeep_cluster::placement::APART_NONE;
     let mut m = two_classes();
-    let before = (m.format(), m.version_id());
+    let before = m.format();
     assert_eq!(m.format_number(), 1);
     m.placing.apart.insert("chat".into(), "counter".into());
     assert_eq!(m.format_number(), 8);
     let text = m.format();
     assert!(text.starts_with("wasmkeep-manifest 8\n"), "{text}");
     assert!(text.ends_with("apart chat counter\n"), "{text}");
-    assert_ne!(m.version_id(), before.1);
+    assert_ne!(m.format(), before);
     assert_eq!(Manifest::parse(&text), Some(m.clone()));
     // `spread` alone makes it too, on or off.
     for on in [true, false] {
@@ -394,7 +363,7 @@ fn a_placement_key_makes_format_8_and_reads_back() {
     let mut m = two_classes();
     m.placing.spread.insert("chat".into(), true);
     m.placing = Default::default();
-    assert_eq!((m.format(), m.version_id()), before);
+    assert_eq!(m.format(), before);
 }
 
 #[test]
@@ -585,14 +554,14 @@ async fn format_5_needs_flush_and_every_word_below_it() {
 #[test]
 fn rate_limits_manifest_identity_and_legacy_bytes() {
     let mut m = two_classes();
-    let old = (m.format(), m.version_id());
+    let old = m.format();
     m.limits.insert(
         "login".into(),
         limits::Policy::parse("POST /login", "ip", None, "5/s", 10).unwrap(),
     );
     assert_eq!(m.format_number(), 6);
     assert_eq!(Manifest::parse(&m.format()), Some(m.clone()));
-    assert_ne!(m.version_id(), old.1);
+    assert_ne!(m.format(), old);
     for bad in [
         m.format().replace("manifest 6", "manifest 5"),
         format!("{}limit login POST /login ip 5/s 10\n", m.format()),
@@ -601,7 +570,7 @@ fn rate_limits_manifest_identity_and_legacy_bytes() {
         assert!(Manifest::parse(&bad).is_none(), "{bad}");
     }
     m.limits.clear();
-    assert_eq!((m.format(), m.version_id()), old);
+    assert_eq!(m.format(), old);
 }
 
 #[tokio::test]
@@ -644,13 +613,13 @@ fn modes_of_writes_parse_and_print() {
 #[test]
 fn a_peer_held_class_makes_format_9_and_reads_back() {
     let mut m = two_classes();
-    let before = (m.format(), m.version_id());
+    let before = m.format();
     m.peer_held.insert("counter".into());
     assert_eq!(m.format_number(), 9);
     let text = m.format();
     assert!(text.starts_with("wasmkeep-manifest 9\n"), "{text}");
     assert!(text.ends_with("writes counter peer-held\n"), "{text}");
-    assert_ne!(m.version_id(), before.1);
+    assert_ne!(m.format(), before);
     assert_eq!(Manifest::parse(&text), Some(m.clone()));
     // Beside every line formats 2 to 8 carry.
     m.batched.insert("chat".into());
@@ -662,7 +631,7 @@ fn a_peer_held_class_makes_format_9_and_reads_back() {
     let mut m = two_classes();
     m.peer_held.insert("counter".into());
     m.peer_held.clear();
-    assert_eq!((m.format(), m.version_id()), before);
+    assert_eq!(m.format(), before);
     // A version 8 manifest keeps its number and id.
     let mut eight = two_classes();
     eight.placing.spread.insert("chat".into(), true);
@@ -777,16 +746,16 @@ async fn format_9_names_the_node_the_floor_and_the_format() {
 fn an_idle_limit_makes_format_4_and_reads_back() {
     // ADR 0028: without a limit, the version keeps its bytes and id.
     let mut m = two_classes();
-    let before = (m.format(), m.version_id());
+    let before = m.format();
     m.expire.insert("chat".into(), 7 * 86_400);
     assert_eq!(m.format_number(), 4);
     let text = m.format();
     assert!(text.starts_with("wasmkeep-manifest 4\n"), "{text}");
     assert!(text.ends_with("expire chat 604800\n"), "{text}");
-    assert_ne!(m.version_id(), before.1);
+    assert_ne!(m.format(), before);
     assert_eq!(Manifest::parse(&text), Some(m.clone()));
     m.expire.clear();
-    assert_eq!((m.format(), m.version_id()), before);
+    assert_eq!(m.format(), before);
 }
 
 #[test]
@@ -806,7 +775,6 @@ fn a_version_with_rules_but_no_front_is_written_as_before() {
         "wasmkeep-manifest 2\nprevious abc\nclass chat 11\nclass counter 22\n\
          access chat existing:main,room 1\nconfig counter 33\nrequires chat TOKEN\n"
     );
-    assert_eq!(m.version_id(), "f6d159f826d96085");
 }
 
 fn with_front() -> Manifest {
@@ -839,13 +807,13 @@ fn a_front_makes_format_3_and_a_new_version() {
         front: Some("45".into()),
         ..m.clone()
     };
-    assert_ne!(other.version_id(), m.version_id());
+    assert_ne!(other.format(), m.format());
     let mut none = m.clone();
     none.front = None;
     none.config.remove(FRONT);
     none.requires.clear();
     assert_eq!(none.format_number(), 2);
-    assert_ne!(none.version_id(), m.version_id());
+    assert_ne!(none.format(), m.format());
     // A front alone, no class.
     let alone = Manifest {
         assets: None,
@@ -1099,7 +1067,7 @@ fn connection(kind: &str, classes: &[&str]) -> Connection {
 #[test]
 fn a_connection_makes_format_10_and_reads_back() {
     let mut m = two_classes();
-    let before = (m.format(), m.version_id());
+    let before = m.format();
     m.connections
         .insert("main".into(), connection("postgres", &["counter", "chat"]));
     assert_eq!(m.format_number(), 10);
@@ -1109,7 +1077,7 @@ fn a_connection_makes_format_10_and_reads_back() {
         text.ends_with("connection main postgres 5 10000 8388608 chat,counter\n"),
         "{text}"
     );
-    assert_ne!(m.version_id(), before.1);
+    assert_ne!(m.format(), before);
     assert_eq!(Manifest::parse(&text), Some(m.clone()));
     // Beside every line formats 2 to 9 carry, two bindings, the front.
     m.peer_held.insert("counter".into());
@@ -1137,7 +1105,7 @@ fn a_connection_makes_format_10_and_reads_back() {
     m.connections
         .insert("main".into(), connection("postgres", &["chat"]));
     m.connections.clear();
-    assert_eq!((m.format(), m.version_id()), before);
+    assert_eq!(m.format(), before);
     let mut nine = two_classes();
     nine.peer_held.insert("chat".into());
     assert_eq!(nine.format_number(), 9);
@@ -1193,10 +1161,7 @@ fn a_connection_line_with_keys_an_older_reader_does_not_know_is_refused() {
         assert_eq!((c.read_only, c.pooler), (read_only, pooler), "{keys}");
         assert!(c.has_keys());
         assert_eq!(parsed.format(), text, "{keys}");
-        assert_ne!(
-            parsed.version_id(),
-            Manifest::parse(&plain).unwrap().version_id()
-        );
+        assert_ne!(parsed.format(), Manifest::parse(&plain).unwrap().format());
     }
     for keys in [
         " pooler=transaction read-only",

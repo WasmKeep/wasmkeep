@@ -15,52 +15,68 @@
 //! manifest is older than the retention window. Each is deleted manifest
 //! first, so a half-deleted version has no manifest and no node loads it.
 //!
+//! **Ids** (#578). A version's id is drawn for the deploy or the rollback
+//! that writes it, and never used again; a rollback writes a copy of the
+//! version it goes back to. So `current` only ever moves to a directory
+//! that its own command has just written, from the `current` that command
+//! read. A pass that sends a delete in the lineage's version V planned with
+//! V behind `current`: V was written and current before, and no command
+//! makes `current` name V again. However late the delete lands, it takes
+//! nothing of the version `current` names, of a rollback's copy, nor of an
+//! app deleted and created again. A rollback that copies V meanwhile makes
+//! the whole copy before it writes `current`, or fails.
+//!
+//! What rests on time is what writes an id again: `backup restore`, which
+//! puts back the ids it saved, and a `wasmkeep` before 0.19, whose ids are
+//! hashes of the content and whose rollback names V itself. Against them,
+//! see "What a delete rests on" below.
+//!
 //! **Versions outside the lineage** (#483): a version a rollback stepped
-//! back from, a directory a failed deploy left, the versions behind one
-//! whose manifest is gone. A second rule ([`AppRef::collect_orphans_at`])
-//! deletes only a directory that no deploy can ever point `current` at
-//! again, whatever happens while the pass runs: the rule does not rest on
-//! timing.
+//! back from or copied, a directory a deploy or a rollback left when it
+//! stopped, the versions behind one whose manifest is gone. A second rule
+//! ([`AppRef::collect_orphans_at`]) deletes only a directory that no
+//! command from 0.19 on can ever point `current` at again, whatever
+//! happens while the pass runs, whatever the retention and however late a
+//! delete lands. A collection by an older `wasmkeep` does not know this
+//! rule's exception for a version before `current` that lost its manifest:
+//! beside one, only the retention protects a rollback's copy then.
 //!
-//! Why such directories exist and how they are told: a version id hashes
-//! the manifest with its `previous` (`Manifest::version_id`), and a deploy
-//! writes, or finds already written (`put_once`) and adopts, only the
-//! version whose `previous` is the `current` it read. So a directory can
-//! become current again only if its `previous` can. `current` itself
-//! moves only to a child of `current` (a deploy) or to the `previous` of
-//! `current` whose manifest reads (a rollback): what can be current, now
-//! or later, is the lineage (every version the walk from `current`
-//! reaches), and, by the first rule, any directory whose `previous` can.
-//! A pass takes that closure over what the bucket holds:
+//! A directory's `previous` tells. The command that wrote it switches
+//! `current` only from the version it read there. For a deploy that is the
+//! directory's `previous`; for a rollback it is a version whose `previous`
+//! has the directory's `previous`. A deploy before 0.19 may also adopt a
+//! directory whose `previous` is current, and its rollback name the
+//! `previous` of `current`. So a directory can become current only if its
+//! `previous` is in the lineage (every version the walk from `current`
+//! reaches), or can itself. A pass takes that closure over what the bucket
+//! holds:
 //!
-//! - **can be current again** ("adoptable"): every version of the
-//!   lineage; every directory whose `previous` cannot be told (no
-//!   manifest, as a deploy still uploading or one that failed before its
-//!   manifest, one that cannot be read, a `previous` of none, anything
-//!   but objects directly under it); and every directory whose
-//!   `previous` is adoptable, again and again until nothing changes;
+//! - **can be current** ("adoptable"): every version of the lineage; every
+//!   directory whose `previous` cannot be told (no manifest, one that
+//!   cannot be read, anything but objects directly under it); every
+//!   directory that names no `previous`, while the lineage goes back to
+//!   such a version too (a rollback to it may be under way; a first deploy
+//!   needs an app without `current`); and every directory whose `previous`
+//!   is adoptable, again and again until nothing changes;
 //! - **collected**: every other directory named like a generated id (16
 //!   lowercase hex digits; nothing else beside the versions, such as
 //!   `current`, `secrets`, `_assets` or the app's markers, is ever a
 //!   candidate), once every object in it is older than the retention
 //!   window, manifest first.
 //!
-//! A collected directory's `previous` is a version that is neither in
-//! the lineage nor adoptable: gone (the lineage rule or this one removed
-//! it, oldest first, and nothing behind it in the chain can be current),
-//! or itself collected. It cannot become current, by the same argument,
-//! so no deploy can produce the collected id while the pass deletes it,
-//! nor after. Nothing is collected while the lineage is not known to its
-//! end (a manifest present but unreadable, perhaps from a newer WasmKeep,
-//! an id that is not one, or a cycle). `current` is also read again
-//! before each delete, and the pass stops if it changed.
+//! The version before `current` is always in the lineage and kept
+//! ([`KEEP_PREVIOUS`] is at least one), so the version a rollback under way
+//! copies, and the `previous` of its copy, are known. Not if a delete sent
+//! before that version was this close to `current` lands late and takes its
+//! manifest: nothing outside the lineage is collected then, until a deploy
+//! puts another version there. Nor is anything
+//! while the lineage is not known to its end (a manifest present but
+//! unreadable, perhaps from a newer WasmKeep, an id that is not one, or a
+//! cycle). `current` is also read again before each delete, and the pass
+//! stops if it changed.
 //!
-//! That argument covers deploys and rollbacks, the two ways `current`
-//! moves. Two commands replace the app instead: `backup restore` (which
-//! may write back a version this rule or the lineage rule collects) and
-//! `app delete` followed by `deploy --recreate` (whose first version has
-//! the id of the app's first version, which the lineage rule collects).
-//! Against them (#563), both rules read the app again before each object
+//! **What a delete rests on**, against a restore and beside an older
+//! `wasmkeep` (#563): both rules read the app again before each object
 //! they delete, not only `current` ([`Watch`]): a pass sends no delete
 //! once the app has a tombstone or a restore fence, and plans nothing
 //! while it does. `--recreate` waits [`super::LATE_WRITES`] after the
@@ -68,9 +84,8 @@
 //! fence, so a delete sent before either has landed by the time they
 //! write a version. Every writer of `current` (a deploy, a rollback, a
 //! restore) then checks that the objects of the version it names are
-//! there ([`AppRef::missing_objects`]), and writes a missing one again
-//! from its own copy; a rollback, which has none, puts `current` back.
-//! This rests on a bound, as the lineage rule always has: a delete lands
+//! there ([`AppRef::missing_objects`]), and writes a missing one again.
+//! This rests on a bound: a delete lands
 //! within that wait of the sending of the read before it, which is why a
 //! read slower than [`WATCH_BUDGET`] stops the pass ([`AppRef::unchanged`],
 //! #576), and why every delete goes through a client with no retries,
@@ -78,8 +93,7 @@
 //! [`DELETE_BUDGET`] after it, by both clocks, and is sent again only
 //! behind a fresh read ([`AppRef::guarded_delete`], #577). A process
 //! frozen after its last clock check and before its delete leaves is not
-//! covered, nor six rollbacks in a row reaching an ancestor while one
-//! delete of it is in flight (ADR 0012, amendments for #563 and #577).
+//! covered (ADR 0012, amendments for #563, #577 and #578).
 //! A command added later that
 //! moves `current` any other way must revisit this rule. A pass cut
 //! short after a manifest leaves a directory without one, which then
@@ -98,7 +112,9 @@ use object_store::ObjectStoreExt;
 
 use super::{AppRef, DeployError, bucket};
 
-/// Versions kept before the current one, for rollbacks.
+/// Versions kept before the current one, for rollbacks. A pass keeps at
+/// least one: a rollback under way copies it (the module's "Versions
+/// outside the lineage").
 pub const KEEP_PREVIOUS: usize = 5;
 
 /// Longest a read of the app's [`Watch`] may take for a delete to follow
@@ -198,7 +214,7 @@ impl AppRef {
     /// `current`, the tombstone, the restore fence and the restore and
     /// recreate markers are read again before each object deleted: if one
     /// changed (another deploy, a rollback, a delete or a restore), the
-    /// pass stops (#563).
+    /// pass stops (#563). A `keep_previous` of zero keeps one.
     pub async fn collect_versions(
         &self,
         keep_previous: usize,
@@ -214,6 +230,7 @@ impl AppRef {
         now_ms: i64,
         start: Option<Stamp>,
     ) -> Result<usize, DeployError> {
+        let keep_previous = keep_previous.max(1);
         let watch = self.watch().await?;
         let Some(current) = watch.current.clone().filter(|_| watch.quiet()) else {
             return Ok(0);
@@ -301,6 +318,41 @@ impl AppRef {
         Ok(deleted)
     }
 
+    /// Removes what is left of the version `lost`, which had no manifest
+    /// when a deploy replaced it with `now`: its directory says nothing of
+    /// what it was, so no pass would ever take it. No command names it
+    /// again, nor copies it: no manifest names it as `previous`. Behind the
+    /// same reads as a pass's deletes, and only while `now` is current; not
+    /// if its manifest is there after all.
+    pub(super) async fn remove_replaced(
+        &self,
+        lost: &str,
+        now: &super::Current,
+    ) -> Result<(), DeployError> {
+        let watch = self.watch().await?;
+        let left: Vec<_> = self
+            .store
+            .list(Some(&self.path(lost)))
+            .try_collect()
+            .await
+            .map_err(bucket)?;
+        let manifest = self.manifest_path(lost);
+        if !watch.quiet()
+            || watch.current.as_ref() != Some(now)
+            || !is_version_id(lost)
+            || left.iter().any(|object| object.location == manifest)
+        {
+            return Ok(());
+        }
+        for object in left {
+            let guard = Guard::App(&watch);
+            if self.guarded_delete(&object.location, guard, None).await? != Outcome::Deleted {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn manifest_path(&self, version: &str) -> object_store::path::Path {
         self.path(&format!("{version}/manifest"))
     }
@@ -332,11 +384,10 @@ impl AppRef {
             .common_prefixes
             .iter()
             .filter_map(|p| p.filename().map(str::to_owned))
-            .filter(|id| is_generated_id(id) && !lineage.contains(id))
+            .filter(|id| is_generated_id(id) && !lineage.versions.contains(id))
             .collect();
         orphans.sort();
-        // Each directory's objects and its `previous`, if it can be told.
-        let mut dirs: Vec<(String, Vec<object_store::ObjectMeta>, Option<String>)> = Vec::new();
+        let mut dirs: Vec<Directory> = Vec::new();
         for version in orphans {
             if start.is_some_and(expired) {
                 return Ok(0);
@@ -348,13 +399,20 @@ impl AppRef {
                 .await
                 .map_err(bucket)?;
             let parent = self.parent_of(&version, &objects).await?;
-            dirs.push((version, objects, parent));
+            dirs.push(Directory {
+                version,
+                objects,
+                parent,
+            });
         }
         let adoptable = adoptable(&lineage, &dirs);
         let window = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
         let cutoff = now_ms.saturating_sub(window);
         let mut deleted = 0;
-        for (version, objects, _) in dirs {
+        for Directory {
+            version, objects, ..
+        } in dirs
+        {
             if adoptable.contains(&version) {
                 continue;
             }
@@ -390,16 +448,14 @@ impl AppRef {
     }
 
     /// The `previous` of the version directory `version` holding
-    /// `objects`, if it can be told: `None` for a directory with anything
-    /// but objects directly under it, without a manifest, with one that
-    /// cannot be read, or naming no previous version (any of which a
-    /// deploy may still adopt, see the module's "Versions outside the
-    /// lineage").
+    /// `objects`, if it can be told: [`Parent::Untold`] for a directory
+    /// with anything but objects directly under it, without a manifest, or
+    /// with one that cannot be read.
     async fn parent_of(
         &self,
         version: &str,
         objects: &[object_store::ObjectMeta],
-    ) -> Result<Option<String>, DeployError> {
+    ) -> Result<Parent, DeployError> {
         let inside = format!("{}/", self.path(version));
         let flat = !objects.is_empty()
             && objects.iter().all(|o| {
@@ -410,12 +466,16 @@ impl AppRef {
             });
         let manifest = self.manifest_path(version);
         if !flat || !objects.iter().any(|o| o.location == manifest) {
-            return Ok(None);
+            return Ok(Parent::Untold);
         }
         match self.manifest(version).await {
-            Ok(m) => Ok(m.previous.filter(|p| is_version_id(p))),
+            Ok(m) => Ok(match m.previous {
+                None => Parent::First,
+                Some(p) if is_version_id(&p) => Parent::Version(p),
+                Some(_) => Parent::Untold,
+            }),
             // Unreadable (perhaps newer), or gone since the listing.
-            Err(DeployError::Corrupt(_)) => Ok(None),
+            Err(DeployError::Corrupt(_)) => Ok(Parent::Untold),
             Err(e) => Err(e),
         }
     }
@@ -589,7 +649,7 @@ impl AppRef {
     }
 
     /// Whether the app holds `key`.
-    async fn exists(&self, key: &str) -> Result<bool, DeployError> {
+    pub(super) async fn exists(&self, key: &str) -> Result<bool, DeployError> {
         match self.store.head(&self.path(key)).await {
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
@@ -599,20 +659,32 @@ impl AppRef {
 
     /// Every version of `current`'s lineage, if it is known to its end:
     /// `None` if the walk meets a manifest present but unreadable, an id
-    /// that is not one, or a cycle. A missing manifest ends it (a version
-    /// half deleted: nothing behind it is reachable).
-    async fn whole_lineage(&self, current: &str) -> Result<Option<HashSet<String>>, DeployError> {
+    /// that is not one, or a cycle, or if the manifest of `current` or of
+    /// the version before it is missing. Further back a missing manifest
+    /// ends it (a version half deleted: nothing behind it is reachable).
+    async fn whole_lineage(&self, current: &str) -> Result<Option<Lineage>, DeployError> {
         let mut lineage = HashSet::new();
+        let mut to_first = false;
         let mut at = Some(current.to_owned());
         while let Some(version) = at {
             if !is_version_id(&version) || !lineage.insert(version.clone()) {
                 return Ok(None);
             }
             at = match self.manifest(&version).await {
-                Ok(manifest) => manifest.previous,
+                Ok(manifest) => {
+                    to_first = manifest.previous.is_none();
+                    manifest.previous
+                }
                 Err(DeployError::Corrupt(_)) => {
                     match self.store.head(&self.manifest_path(&version)).await {
                         Ok(_) => return Ok(None),
+                        // The version before `current` (or `current` itself)
+                        // lost its manifest: a rollback that read it before
+                        // may be writing its copy, whose `previous` this can
+                        // no longer tell.
+                        Err(object_store::Error::NotFound { .. }) if lineage.len() <= 2 => {
+                            return Ok(None);
+                        }
                         Err(object_store::Error::NotFound { .. }) => None,
                         Err(e) => return Err(bucket(e)),
                     }
@@ -620,7 +692,10 @@ impl AppRef {
                 Err(e) => return Err(e),
             };
         }
-        Ok(Some(lineage))
+        Ok(Some(Lineage {
+            versions: lineage,
+            to_first,
+        }))
     }
 }
 
@@ -651,20 +726,43 @@ impl Watch {
     }
 }
 
-/// The directories of `dirs` (id, objects, `previous` if it can be told)
-/// that may be current again: those whose `previous` cannot be told, and,
-/// until nothing changes, those whose `previous` is in `lineage` or
-/// already among them. With the lineage itself.
-fn adoptable(
-    lineage: &HashSet<String>,
-    dirs: &[(String, Vec<object_store::ObjectMeta>, Option<String>)],
-) -> HashSet<String> {
-    let mut adoptable = lineage.clone();
+/// The versions the walk from `current` reaches.
+struct Lineage {
+    versions: HashSet<String>,
+    /// Whether it goes back to a version that names no `previous`.
+    to_first: bool,
+}
+
+/// A version directory outside the lineage.
+struct Directory {
+    version: String,
+    objects: Vec<object_store::ObjectMeta>,
+    parent: Parent,
+}
+
+/// What a directory's manifest says of the version before it.
+enum Parent {
+    Version(String),
+    /// None: a first version, or a rollback's copy of one.
+    First,
+    /// It cannot be told.
+    Untold,
+}
+
+/// The versions that may be current, now or later: the lineage, and of
+/// `dirs`, until nothing changes, those the module's "Versions outside the
+/// lineage" says.
+fn adoptable(lineage: &Lineage, dirs: &[Directory]) -> HashSet<String> {
+    let mut adoptable = lineage.versions.clone();
     loop {
         let mut grew = false;
-        for (id, _, parent) in dirs {
-            if !adoptable.contains(id) && parent.as_ref().is_none_or(|p| adoptable.contains(p)) {
-                adoptable.insert(id.clone());
+        for dir in dirs {
+            let may = match &dir.parent {
+                Parent::Version(p) => adoptable.contains(p),
+                Parent::First => lineage.to_first,
+                Parent::Untold => true,
+            };
+            if may && adoptable.insert(dir.version.clone()) {
                 grew = true;
             }
         }
@@ -674,8 +772,8 @@ fn adoptable(
     }
 }
 
-/// Whether `id` has the shape of the ids deploys generate
-/// (`Manifest::version_id`: 16 lowercase hex digits): the only directories
+/// Whether `id` has the shape of the ids deploys generate (16 lowercase
+/// hex digits): the only directories
 /// collected outside the lineage.
 fn is_generated_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -699,6 +797,9 @@ fn is_version_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fence_tests;
 
 #[cfg(test)]
 #[path = "collect_assets_tests.rs"]

@@ -38,7 +38,7 @@ fn classes(wasm: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
 }
 
 /// C7: `writes = "strict"`, said or not, writes the manifest of 0.4.2:
-/// the same format, bytes and version id.
+/// the same format and bytes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_strict_class_keeps_the_manifest_bytes() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -66,7 +66,6 @@ async fn a_strict_class_keeps_the_manifest_bytes() {
         )
         .await
         .unwrap();
-    assert_eq!(a.current.version, b.current.version, "the same version id");
     let text = manifest_text(&store, "said", &b.current.version).await;
     assert_eq!(
         text,

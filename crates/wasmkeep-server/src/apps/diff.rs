@@ -60,6 +60,9 @@ pub struct Diff {
     pub placement: Vec<String>,
     /// Policy additions, changes and removals, without client values.
     pub limits: Vec<String>,
+    /// The version before lost its manifest ([`super::Changes::replace_lost`]):
+    /// what this cannot show, to say before the switch.
+    pub lost: Vec<String>,
 }
 
 impl Diff {

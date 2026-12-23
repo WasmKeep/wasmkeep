@@ -480,6 +480,19 @@ async fn assets_are_collected_after_their_last_version_is_collected() {
     )
     .await
     .unwrap();
+    // The version before the current one is kept, even when none is asked
+    // for: a rollback under way copies it.
+    assert_eq!(a.collect(0, Duration::ZERO).await.unwrap(), (0, 0));
+    let (current, read) = a.read_current().await.unwrap().unwrap();
+    let mut next = a.manifest(&current.version).await.unwrap();
+    next.previous = Some(current.version);
+    let id = "00000000000000d1";
+    a.put_once(&format!("{id}/manifest"), next.format().into_bytes())
+        .await
+        .unwrap();
+    a.swap_current(Some(read), id, current.seq + 1)
+        .await
+        .unwrap();
     assert_eq!(a.collect(0, Duration::ZERO).await.unwrap(), (1, 2));
     assert!(
         s.head(&a.manifest_path(&first.current.version))

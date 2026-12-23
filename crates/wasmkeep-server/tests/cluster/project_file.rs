@@ -195,7 +195,7 @@ async fn a_file_deploy_is_the_whole_version_and_writes_every_rule() {
 
     // A rollback restores v4 as written; d comes back internal.
     let back = app.rollback(false).await.unwrap();
-    assert_eq!(back.current.version, v4.current.version);
+    assert_eq!(back.copy_of, Some(v4.current.version));
     status_of(node.addr, "/actor/d/x", 403).await;
 }
 
