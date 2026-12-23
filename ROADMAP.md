@@ -6,58 +6,67 @@ projects and staging, not production use. The latest
 published release is [0.17.6](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.6).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
-the next release. The [upgrade guides](docs/deploy/upgrading-to-0.17.md)
+the next release. The [upgrade guides](docs/deploy/upgrading-to-0.18.md)
 state compatibility requirements; [benchmarks](docs/benchmarks.md) hold
 measured results. This roadmap describes priorities, not release dates or
 a guarantee that every item will ship in the next version.
 
 ## Now
 
-**0.17, patched as fixes land.** 0.17.0 brought opt-in automatic
-resharding and moves by load. The patches since then fix what use and
-review found:
+**0.18.0: restores that check first, and limits that hold.** It has no new
+storage format. The [changelog](CHANGELOG.md) has every change, and
+[upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) what can stop a node or
+an app that worked on 0.17.
 
-- **0.17.6**: an actor is no longer expired shortly after it was used, a
-  new actor no longer sees a file left by a deleted one of its name, and
-  deletes clean up after themselves in a bucket with a prefix
-  ([changelog](CHANGELOG.md#0176-2026-12-22)).
-- **0.17.5**: stricter command and statement checks in the Redis, MySQL,
-  MariaDB and PostgreSQL connectors; restores straight from an archive in
-  another account or region; a large actor restored into a bucket with a
-  prefix ([changelog](CHANGELOG.md#0175-2026-12-22)).
-- **0.17.4**: `Admin::clear_aside` reopens nothing while a shard, the
-  keeper or the map did not answer `check`, and secret-store errors say
-  why a bucket request failed ([changelog](CHANGELOG.md#0174-2026-12-22)).
-- **0.17.3**: a secret set just before a deploy that requires it is open
-  when the deploy is ([changelog](CHANGELOG.md#0173-2026-12-22)).
-- **0.17.2**: `wasmkeep inspect` keeps its launch token out of terminal
-  output, and moves and placement release their bookkeeping when a task
-  is cancelled or a node leaves
-  ([changelog](CHANGELOG.md#0172-2026-12-21)).
-- **0.17.1**: moves and drains recheck their target, shard repair reports
-  plan errors, secret-store errors leave out the provider's text, and
-  tracing flags beside a node file are refused
-  ([changelog](CHANGELOG.md#0171-2026-12-20)).
+- **Backups.** A restore of many small objects is 10 to 30 times faster, measured at
+  200 ms a request. A restore in place reads the backup's files before it removes
+  anything, and aborting one no longer loses the app's files. `backup verify`
+  reads the files' content.
+- **Restoring one actor.** `actor restore` refuses an actor of a sharded map that is
+  not held, and an actor can tell that its caller was restored.
+- **What an app may do.** Outbound HTTP to the node's own addresses needs
+  `--allow-outbound`; SQL that runs past its limits stops sooner, and stops when its
+  event is cut.
+- **Operating.** A connection URL file that others can open is refused, a drain
+  ends however long an actor's queue is unless it stays full, and
+  `wasmkeep_app_up` shows an app that does not run.
 
 The [release gates](docs/releasing.md) apply to each selected release
 commit, including relevant cluster compatibility checks. A new API,
 protocol or storage-format floor belongs in a minor release. The changelog
 and published tag are the release record.
 
-**Restore safety remains open.** Restoring a shard without first holding
-its map, or a source cancelling before the hold, can still lose a target's
-newer copy ([#836](https://github.com/WasmKeep/wasmkeep/issues/836),
-[#835](https://github.com/WasmKeep/wasmkeep/issues/835)). Follow the
+**Restoring a part of a sharded map can still lose acknowledged writes.** 0.18.0
+does not fix that: its shards behave as those of 0.17. Follow the
 [hold, check and repair procedure](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
-No 0.17 release so far includes the remaining fix. Its release
-number depends on the compatibility contract of the completed design.
+[Current limits](docs/limitations.md) lists what else remains.
 
 ## Next
 
+In no fixed order, and with no date:
+
+- **The fixes for restoring a part of a sharded map**
+  ([#835](https://github.com/WasmKeep/wasmkeep/issues/835),
+  [#836](https://github.com/WasmKeep/wasmkeep/issues/836),
+  [#919](https://github.com/WasmKeep/wasmkeep/issues/919),
+  [#920](https://github.com/WasmKeep/wasmkeep/issues/920),
+  [#922](https://github.com/WasmKeep/wasmkeep/issues/922),
+  [#930](https://github.com/WasmKeep/wasmkeep/issues/930),
+  [#932](https://github.com/WasmKeep/wasmkeep/issues/932),
+  [#943](https://github.com/WasmKeep/wasmkeep/issues/943)), in the Rust and
+  TypeScript SDKs.
+- **Actor state encrypted in the bucket**, per app and opt-in
+  ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md), proposed).
+  Its first pieces are in the sources; no release encrypts anything yet.
+- **A limit on the computation of a single SQL row,** which no budget stops today
+  ([security](docs/security.md)).
+- **Alerts:** a node that tells you when something needs you. This needs a design
+  first; today there are [metrics and a file of alert rules](docs/monitoring.md).
+
 **Maintainability.** Reduce duplicated maintenance work and make large
-modules and release tooling easier to change. A first test module was
-split in 0.17.1; the packaged copies of the WIT files and the larger
-source modules are still to do. Preserve existing SDK interfaces, generated artifacts and
+modules and release tooling easier to change. The largest test
+modules are split, and one script keeps the packaged copies of the WIT files
+the same; the larger source modules are still to do. Preserve existing SDK interfaces, generated artifacts and
 compatibility checks. Each change must identify what it removes or
 simplifies and validate the affected behavior; moving files alone is not
 an improvement. This work has no release of its own and
@@ -70,15 +79,14 @@ not all gate the same patch:
 
 | Track | Remaining work | Completion evidence |
 | --- | --- | --- |
-| Shard restore safety | Preserve newer target data in the cases tracked by [#836](https://github.com/WasmKeep/wasmkeep/issues/836) | A reviewed compatibility contract and restore/cancellation coverage in both implementing SDKs |
+| Shard restores | Keep the newest copy of a range in the cases listed above | A reviewed compatibility contract and restore/cancellation coverage in both implementing SDKs |
 | Moves by load | Keep the feature off by default while [#799](https://github.com/WasmKeep/wasmkeep/issues/799) remains open | Cumulative socket-budget coverage across live moves, plus ADR 0057's L1 and L4 cells passing on two releases |
 | Durable formats and upgrades | Complete the outstanding actor-local and SDK compatibility work in [#480](https://github.com/WasmKeep/wasmkeep/issues/480) | Documented migration and rollback behavior, with cross-version and cross-language tests where applicable |
 | Scaling patterns | Keep preview limits visible and validate improvements against the workloads in [ADR 0047](docs/adr/0047-aggregation-trees-on-the-directory.md) and [ADR 0049](docs/adr/0049-sharding-on-the-directory.md) | Published measurements meeting each pattern's acceptance criteria |
 | Storage efficiency | Finish and measure the remaining work in [ADR 0056](docs/adr/0056-storage-efficiency.md) | Request and object counts attributed by family, compared with the stated model and prior release |
 
-Wasmtime remains at 50.0.5 in 0.17. A later engine update needs its own
-validation; the old promise to move to 52 in 0.17 no longer describes the
-released version. WASI 0.3 remains experimental
+Wasmtime remains at 50.0.5 in 0.18. A later engine update needs its own
+validation. WASI 0.3 remains experimental
 ([ADR 0048](docs/adr/0048-wasi-0-3-beside-0-2.md)).
 
 ## After that
@@ -86,9 +94,6 @@ released version. WASI 0.3 remains experimental
 Feature releases are scoped after their designs and dependencies are
 settled. No version number or delivery date is assigned to these items:
 
-- **Actor state encrypted in the bucket**, per app and opt-in
-  ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md),
-  proposed).
 - **Asynchronous variants of `wasmkeep:actor`** for components built for
   WASI 0.3 ([ADR 0052](docs/adr/0052-asynchronous-variants-of-wasmkeep-actor.md),
   proposed).
@@ -530,10 +535,13 @@ Started alongside M3; what is left of it is under [Now](#now) and
   single-read snapshots, and connector-error hardening
   ([changelog](CHANGELOG.md#0170-2026-12-20),
   [upgrading](docs/deploy/upgrading-to-0.17.md)). The remaining restore
-  limitation is tracked by #836 above; neither automatic feature is on
+  limitations are listed under [Next](#next); neither automatic feature is on
   by default.
-- In `0.17.1` to `0.17.6`, fixes to moves, drains, shard repair, secrets
-  and the inspector, listed under [Now](#now).
+- In `0.17.1` to `0.17.6`, fixes: moves, drains and shard repair; secrets and
+  the inspector's launch token; stricter command checks in the connectors;
+  restores straight from an archive in another account or region; and actors
+  expired or files seen after a delete
+  ([changelog](CHANGELOG.md#0176-2026-12-22)).
 
 ## Stretch goal: the benchmark showdown
 

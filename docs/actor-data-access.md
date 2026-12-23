@@ -216,7 +216,12 @@ one object written to the archive. The staged database, the request and its
 outcome are in the live bucket, so `--resume` takes neither `--from` nor
 `--from-env`. `--if-head GEN:TXID` refuses a
 changed head; `--no-wait` returns the request id immediately, and `--wait`
-defaults to 60 seconds (maximum 3000).
+defaults to 120 seconds (maximum 3000).
+
+From 0.18, every node of the app must run 0.18, stopped ones included: the command
+names one that does not. Just after an upgrade, or a start of the actor's node, the
+restore first waits up to about 45 seconds. An actor of a sharded map is refused
+unless [the map is held](deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check).
 
 The replacement is a **new write**, at the owner's current generation and a
 new transaction id. It does not rewind or edit history. A batched owner flushes

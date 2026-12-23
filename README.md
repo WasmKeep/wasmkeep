@@ -61,7 +61,8 @@ own machines.**
   implements them: WasmKeep today.
 - **Sandboxed.** Each actor runs in its own Wasm instance with no
   filesystem, raw sockets or environment access, outbound HTTP to public
-  addresses only by default, and no data but its own database. A CPU
+  addresses only by default (the node's own left out), and no data but its own
+  database. A CPU
   budget per event, memory limits and SQL limits per actor: a guest that
   loops forever is stopped and its caller gets a 500, while other actors
   keep running. Every actor

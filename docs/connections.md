@@ -346,7 +346,7 @@ The setting here is different:
 - There is no built-in query cache. Hot data lives in the actor's own
   [SQLite database](database.md), next to its code; a cache in front of an
   outside database would trade away consistency.
-- The bound is per node today, and planned for the whole cluster in 0.16
+- The bound is per node, or, from 0.16, for the whole cluster with `pool-total`
   (above). Multi-region is on demand, in the [roadmap](../ROADMAP.md).
 
 The two are not exclusive: a pooler in front of PostgreSQL works with

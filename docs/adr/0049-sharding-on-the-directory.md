@@ -9,8 +9,7 @@
   and [2026-12-16](#amendment-of-2026-12-16-repair-is-built)); the copy's
   pace, a cheap status and section 11's bound in 0.16.1
   ([amendment of 2026-12-17](#amendment-of-2026-12-17-the-copy-yields-a-cheap-status-the-bound));
-  a policy by which a map reshards itself by size, accepted and not
-  built
+  a policy by which a map reshards itself by size, built in 0.17
   ([amendment of 2026-12-18](#amendment-of-2026-12-18-a-map-that-reshards-itself-by-size));
   the host's half of what lets a shard see that a peer was restored built
   in 0.18
@@ -1204,7 +1203,7 @@ unchanged.
 
 ## Amendment of 2026-12-18: a map that reshards itself, by size
 
-Accepted with this amendment; not built. It is what the build starts
+Accepted with this amendment; built in 0.17. It is what the build starts
 from, and it is amended again "as built". Until now "nothing reshards by
 itself" (Decision), and section 5 says of who starts a change: "Never
 the system". Both sentences now hold **unless the map's keeper was given
