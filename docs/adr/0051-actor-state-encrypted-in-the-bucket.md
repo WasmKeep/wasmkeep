@@ -3,8 +3,9 @@
 - Status: proposed (2026-12-10), amended before its build (2026-12-22; see
   [Amendment of 2026-12-22](#amendment-of-2026-12-22)). Of it, only the
   sealed object of section 3, the wrapped data keys of section 2 and the
-  first readers (section 4, "Commands that read without a lease") are in the
-  sources, and nothing in the product writes a sealed object.
+  readers without a lease (section 4, "Commands that read without a lease";
+  `cluster verify`, `backup create` and `backup verify`) are in the sources,
+  and nothing in the product writes a sealed object.
 - Milestone: `0.14.0` for this record; the build comes after `0.15.0`.
   The [roadmap](../../ROADMAP.md) says which release builds it; this
   record calls it "the release that builds it".
@@ -513,6 +514,26 @@ any file:
   other is refused, and so is a poll where nothing went back. An app that no
   longer says it is sealed is not accepted.
 
+**`cluster verify`** follows the same rules, and never takes a refused or
+unanswered request for a finding: those give no verdict (exit code 2). A key
+that is missing gives none either, with `--deep`; what the bucket holds that is
+wrong is a problem (exit code 1). It counts sealed and plain objects by their
+first bytes, for an app that is sealed or that a key was given for, so that
+any other app costs one small GET more and no pass over its objects.
+
+**`backup create`** looks at every app before it writes anything, and reads the
+bucket by the same rules. Where the others warn, it fails: an error of the
+whole app ends the run, and no run is completed. An object that an earlier run
+archived is not read again, so its first bytes are looked at in the archive:
+of every such object when a secrets key is given, and of one per app without.
+Once a run says under which number each object is sealed (format 3, section 7),
+that takes no request.
+
+**An archive is not the live app.** What `backup` reads back from one may be
+sealed under a number below the oldest the app takes, or plain in an app that
+no longer takes plain objects (section 7, "Who opens an object below the
+oldest number"). The opener is told which of the two it reads from.
+
 ### 5. Writing: every history writer seals
 
 Every writer of an LTX object for a sealed app seals it before it leaves
@@ -545,7 +566,12 @@ only the sealer builds, sealed for a sealed app and as it is for another.
   account's alone: files 0600, directories 0700.
   One is not an output anybody asked for: `backup --cache` keeps the
   replayed database of every actor. For a sealed app it keeps the sealed
-  objects instead.
+  objects instead, no plain one, and removes the databases that were there.
+- **Replays are plain files while they last.** SQLite opens a database by its
+  name, so `backup create` and `backup verify` write one in a scratch
+  directory (0700). It goes when the command ends, fails or gets SIGINT or
+  SIGTERM. SIGKILL leaves it: the next backup command removes it, which it
+  tells from a live one by a lock that ends with its process.
 
 ### 7. Rotation, a lost key, and other clusters
 
@@ -701,6 +727,12 @@ row: what an older CLI must not drop in silence gets a new number); a run of
 an app that is not sealed stays format 2 or 1. `backup` itself needs the key,
 because it records each actor's head and checksum by replaying. `backup
 verify` checks digests without the key and content with it.
+
+Until runs of format 3 are built, a run does not carry the keys: `backup
+create` says so, `backup verify` takes them from the cluster's bucket
+(`--bucket`, whose prefix must be the one the run recorded), and `backup
+restore` refuses a run that holds a sealed object before it writes to the
+target.
 
 **Restore into another bucket or prefix, or another cluster.** History
 objects restore as they are: their associated data binds the app and the

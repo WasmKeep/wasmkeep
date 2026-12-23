@@ -74,6 +74,7 @@ impl Fixture {
             history_retention_secs: 3600,
             cache: Some(self._dir.path().join("cache")),
             to_env: None,
+            secrets: Default::default(),
         }
     }
     pub(super) async fn create(&self) -> String {
@@ -401,6 +402,11 @@ impl ObjectStore for FailMutation {
     }
 }
 
+/// Reads the fixtures' app, which is not encrypted.
+pub(super) fn reading() -> Reading {
+    Reading::of_plain_app("acme/shop")
+}
+
 /// `backup verify` of an opened archive.
 pub(super) async fn verify_now(
     store: &Store,
@@ -409,7 +415,16 @@ pub(super) async fn verify_now(
     sample: Option<u64>,
 ) -> anyhow::Result<()> {
     let lanes = Lanes::many(wasmkeep_server::settle::Settle::new());
-    verify(store, prefix, id, sample, false, &lanes).await
+    verify(
+        store,
+        prefix,
+        id,
+        sample,
+        false,
+        &Default::default(),
+        &lanes,
+    )
+    .await
 }
 
 /// An opened archive, as `actor restore --from` reads it.

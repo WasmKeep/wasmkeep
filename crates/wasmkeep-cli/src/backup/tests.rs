@@ -10,6 +10,7 @@ mod late;
 mod moved;
 mod parallel;
 mod s3;
+mod sealed;
 mod state_keys;
 mod support;
 use support::{FailMutation, Fixture, ReadOnly, Unreadable, actor_archive, verify_now};
@@ -230,6 +231,7 @@ async fn a_listed_key_that_keeps_missing_is_retried_then_a_gap() {
     });
     let source: Store = unreadable.clone();
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &f.dest,
         dp: "",
@@ -266,6 +268,7 @@ async fn source_is_list_get_only_and_idle_actor_costs_no_gets() {
     let source: Store = readonly.clone();
     let dest = f.dest.clone();
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &dest,
         dp: "",
@@ -358,12 +361,17 @@ async fn corrupt_raw_cache_falls_back_and_deleted_boundary_replays_empty() {
             .contains(&json!(segment_key(&reset)))
     );
     assert!(
-        replay(&f.dest, "", &disk_actor(&run.actors[0]).unwrap())
-            .await
-            .unwrap()
-            .verification
-            .tables
-            .is_empty()
+        replay(
+            &Reading::refusing(),
+            &f.dest,
+            "",
+            &disk_actor(&run.actors[0]).unwrap()
+        )
+        .await
+        .unwrap()
+        .verification
+        .tables
+        .is_empty()
     );
     verify_now(&f.dest, "", &first, None).await.unwrap();
     verify_now(&f.dest, "", &deleted, None).await.unwrap();
@@ -397,6 +405,7 @@ async fn collector_between_listing_and_get_forces_a_fresh_plan() {
         fail_collect: false,
     });
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &f.dest,
         dp: "",
@@ -420,7 +429,9 @@ async fn collector_between_listing_and_get_forces_a_fresh_plan() {
             txid: 2
         })
     );
-    replay(&f.dest, "", &actor).await.unwrap();
+    replay(&Reading::refusing(), &f.dest, "", &actor)
+        .await
+        .unwrap();
 }
 #[tokio::test]
 async fn corrupt_ltx_records_partial_and_never_verifies() {
@@ -467,6 +478,7 @@ async fn snapshot_must_match_its_boundary_even_when_both_ltx_files_are_valid() {
     .unwrap();
     for cache in [None, f.args().cache] {
         let copier = Copier {
+            reading: &support::reading(),
             source: &f.source,
             dest: &f.dest,
             dp: "",
@@ -563,6 +575,7 @@ async fn history_all_reports_listed_get_miss() {
         fail_collect: false,
     });
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &f.dest,
         dp: "",
@@ -1021,6 +1034,7 @@ async fn newer_snapshot_cannot_hide_a_broken_historical_chain() {
     .await
     .unwrap();
     let copier = Copier {
+        reading: &support::reading(),
         source: &f.source,
         dest: &f.dest,
         dp: "",
@@ -1229,6 +1243,7 @@ async fn rereview_retry_observations_include_vanished_non_head() {
         },
     )]);
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &f.dest,
         dp: "",
@@ -1415,6 +1430,7 @@ async fn fix4_retry_preserves_copied_reference_after_expiry() {
         ))),
     });
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &f.dest,
         dp: "",
@@ -1467,7 +1483,9 @@ async fn fix4_range_reads_are_linear() {
         fail_collect: false,
     });
     let store: Store = counted.clone();
-    verify_ranges(&store, "", &actor).await.unwrap();
+    verify_ranges(&Reading::refusing(), &store, "", &actor)
+        .await
+        .unwrap();
     let reads = counted.gets.load(std::sync::atomic::Ordering::SeqCst);
     assert!(reads <= 50, "24 positions needed {reads} reads");
 }
@@ -1512,6 +1530,7 @@ async fn fix4_retry_references_require_current_size_etag_and_version() {
         });
         let source: Store = counted.clone();
         let copier = Copier {
+            reading: &support::reading(),
             source: &source,
             dest: &f.dest,
             dp: "",
@@ -1573,7 +1592,9 @@ async fn fix4_range_verification_follows_generation_branches() {
         actor["ranges"],
         json!([{"generation":1,"start":1,"end":2},{"generation":2,"start":2,"end":2}])
     );
-    verify_ranges(&f.dest, "", &actor).await.unwrap();
+    verify_ranges(&Reading::refusing(), &f.dest, "", &actor)
+        .await
+        .unwrap();
 }
 
 fn restore_args(id: &str, in_place: bool) -> Restore {

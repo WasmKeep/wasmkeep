@@ -15,6 +15,10 @@
 //! rest. The store is wrapped so that a write is refused before it is
 //! sent (`store::ReadOnly`).
 //!
+//! An app that is encrypted in the bucket (ADR 0051) is opened with the
+//! secrets key given, by the opener every reader without a lease uses. The
+//! names, the records and the first bytes of its objects are checked without.
+//!
 //! Bounds: an app's history is listed as one stream and held one actor at
 //! a time (16 actors at once, each group at most 32 MiB of names and
 //! ETags; an actor over that is not checked; one listed again alone has
@@ -48,6 +52,8 @@ use wasmkeep_cluster::replication::{
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_cluster::{alarm_index, app_format, blob_sweep};
 use wasmkeep_server::history;
+use wasmkeep_server::secrets::SecretsKey;
+use wasmkeep_server::state_keys::{StateKeys, Use};
 
 use crate::actor_groups::group_listing;
 
@@ -119,6 +125,10 @@ pub struct VerifyArgs {
     /// Print JSON instead of text, for scripts.
     #[arg(long)]
     json: bool,
+
+    // Only `--deep` reads what an object holds.
+    #[command(flatten)]
+    secrets: crate::SecretsKeyArgs,
 }
 
 /// What to check.
@@ -132,6 +142,9 @@ pub struct Options {
     pub sample: Option<u64>,
     /// Read history bodies, previous versions and assets.
     pub deep: bool,
+    /// The secrets keys that open the history of an app that is encrypted in
+    /// the bucket.
+    pub secrets: Vec<SecretsKey>,
 }
 
 /// Something that is not whole, with the key it is about.
@@ -140,7 +153,7 @@ pub struct Problem {
     /// The object's key in the bucket. For an object that is missing, the
     /// key it would have; `*` stands for a part its neighbours do not tell.
     pub key: String,
-    /// The check that found it: `deploy`, `format`, `history`,
+    /// The check that found it: `deploy`, `format`, `encryption`, `history`,
     /// `ownership`, `recorded-head`, `alarm`, `files`, `node`.
     pub check: &'static str,
     /// What is wrong.
@@ -150,6 +163,29 @@ pub struct Problem {
     /// the run incomplete (exit code 2); it does not say the bucket is
     /// not whole.
     pub unread: bool,
+}
+
+/// How an app's history is encrypted in the bucket (ADR 0051).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Encryption {
+    /// `encrypted` (plain history is still read), `encrypted only`,
+    /// `encrypted, not opened` (no key given opens it), `not encrypted` (said
+    /// when a secrets key was given) or `not known`.
+    pub state: &'static str,
+    /// Its history objects by their first bytes, which needs no key and
+    /// proves nothing of what follows them. `None`: not counted.
+    pub objects: Option<Forms>,
+}
+
+/// An app's history objects, by their first bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Forms {
+    /// Encrypted ones.
+    pub sealed: u64,
+    /// Plain ones.
+    pub plain: u64,
+    /// Neither, or of a later form.
+    pub unreadable: u64,
 }
 
 /// One app's result.
@@ -167,6 +203,9 @@ pub struct AppReport {
     pub recorded_head: bool,
     /// The upgrade floor, if the app has one.
     pub floor: Option<String>,
+    /// How its history is encrypted. `None`: nothing says that it is, and no
+    /// secrets key was given.
+    pub encryption: Option<Encryption>,
     /// Actors with history.
     pub actors: u64,
     /// Those with a restore plan and no problem.
@@ -312,6 +351,12 @@ impl Report {
                     "versions_checked": a.versions_checked,
                     "recorded_head": a.recorded_head,
                     "floor": a.floor,
+                    "encryption": a.encryption.as_ref().map(|e| json!({
+                        "state": e.state,
+                        "encrypted_objects": e.objects.map(|n| n.sealed),
+                        "plain_objects": e.objects.map(|n| n.plain),
+                        "unreadable_objects": e.objects.map(|n| n.unreadable),
+                    })),
                     "actors": a.actors,
                     "restorable": a.restorable,
                     "records_read": a.records_read,
@@ -450,6 +495,26 @@ impl Report {
                     String::new()
                 }
             );
+            if let Some(e) = &a.encryption {
+                let _ = writeln!(
+                    out,
+                    "  in the bucket: {}; {}",
+                    e.state,
+                    match e.objects {
+                        Some(n) => format!(
+                            "by their first bytes, {} history objects encrypted, {} plain{}",
+                            n.sealed,
+                            n.plain,
+                            if n.unreadable > 0 {
+                                format!(", {} neither", n.unreadable)
+                            } else {
+                                String::new()
+                            }
+                        ),
+                        None => "encrypted and plain objects not counted".to_owned(),
+                    }
+                );
+            }
             if a.without_record > 0 || a.past_recorded_head > 0 {
                 let _ = writeln!(
                     out,
@@ -616,6 +681,7 @@ pub fn command(args: &VerifyArgs) -> i32 {
             actor,
             sample: args.sample,
             deep: args.deep,
+            secrets: args.secrets.load()?,
         };
         let (store, prefix) = crate::open_bucket_unchecked(&args.bucket)?;
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -661,6 +727,7 @@ pub async fn verify(store: Store, prefix: &str, options: &Options) -> Report {
         prefix,
         deep: options.deep,
         sample: options.sample,
+        secrets: options.secrets.clone(),
         budget: Arc::new(tokio::sync::Semaphore::new(BODY_BUDGET as usize)),
         found: Mutex::default(),
     };
@@ -713,6 +780,7 @@ struct Run {
     prefix: String,
     deep: bool,
     sample: Option<u64>,
+    secrets: Vec<SecretsKey>,
     /// MiB of history bodies in memory.
     budget: Arc<tokio::sync::Semaphore>,
     found: Mutex<Found>,
@@ -734,6 +802,8 @@ struct Fault {
     unread: bool,
     /// It is not the object that was listed any more: list again.
     changed: bool,
+    /// Nothing of the app opens; the finding is added, once.
+    app: bool,
 }
 
 /// One actor's result.
@@ -749,6 +819,8 @@ struct Actor {
     record_read: bool,
     record_absent: bool,
     deep: bool,
+    /// `--deep`, and nothing opens its app's history.
+    unopened: bool,
     past_recorded_head: bool,
     objects: u64,
     bytes: u64,
@@ -763,6 +835,40 @@ struct AppView {
     /// The setting, read again, says the app records heads now (`wasmkeep
     /// app format --enable` ran meanwhile).
     enabled_since: std::sync::atomic::AtomicBool,
+    /// Opens its history.
+    opener: history::Opener,
+    /// Nothing does: what says how it is encrypted, or its data keys, are
+    /// missing or unread, or no key was given. No more of it is read.
+    unopened: std::sync::atomic::AtomicBool,
+}
+
+/// Where the app's data keys and what says how it stands are.
+fn state_keys_folder(root: &StateRoot) -> String {
+    format!(
+        "{}formats/{}/{}/state-keys/",
+        root.prefix(),
+        root.tenant(),
+        root.app()
+    )
+}
+
+/// The finding for an error of the whole app: a problem when what the bucket
+/// holds is wrong, and something unread when nobody could tell. `None` for an
+/// error of one object.
+fn of_the_app(root: &StateRoot, e: &history::Error) -> Option<Problem> {
+    use history::Error;
+    let found = |detail: String, unread: bool| {
+        failed(state_keys_folder(root), "encryption", detail, unread)
+    };
+    match e {
+        Error::Refused(why) => Some(found(why.clone(), false)),
+        Error::NeedsKey { .. } => Some(found(
+            format!("{e}; give that key's file with --secrets-key: the history was not opened"),
+            true,
+        )),
+        Error::Denied(why) => Some(found(why.clone(), true)),
+        _ => None,
+    }
 }
 
 /// The note of a removal's mark (ADR 0054) older than a removal takes
@@ -1114,6 +1220,8 @@ impl Run {
             }
         }
         let root = StateRoot::new(&self.prefix, tenant, app);
+        let opener = history::Opener::new(&self.store, &root, self.secrets.clone());
+        let opens = self.encryption(&root, &opener, report).await;
         let (recorded_head, found) = self.format_setting(&root).await;
         self.add(found);
         report.recorded_head = recorded_head == Some(true);
@@ -1130,7 +1238,131 @@ impl Run {
             root,
             recorded_head,
             enabled_since: std::sync::atomic::AtomicBool::new(false),
+            opener,
+            unopened: std::sync::atomic::AtomicBool::new(!opens),
         })
+    }
+
+    /// How the app's history is encrypted, in `report`, and whether what was
+    /// given opens it. Nothing is concluded from a read that was refused or
+    /// not answered: it is something unread, never "not encrypted".
+    async fn encryption(
+        &self,
+        root: &StateRoot,
+        opener: &history::Opener,
+        report: &mut AppReport,
+    ) -> bool {
+        let mut attempt = 1;
+        let looked = loop {
+            match opener.look().await {
+                Err(history::Error::Bucket(_)) if attempt < ATTEMPTS => {
+                    attempt += 1;
+                    tokio::time::sleep(AGAIN_AFTER).await;
+                }
+                looked => break looked,
+            }
+        };
+        let given = !self.secrets.is_empty();
+        let state = match &looked {
+            Ok(true) => match opener.stands().await.map(|current| current.used) {
+                Some(Use::SealedOnly) => Some("encrypted only"),
+                _ => Some("encrypted"),
+            },
+            Ok(false) if opener.denied().await.is_some() => {
+                // As the other readers do: these may be credentials of before
+                // there was anything there to read.
+                let warning = opener.warning().await;
+                let mut found = self.found.lock().unwrap_or_else(|p| p.into_inner());
+                found.notes.extend(warning);
+                Some("not known")
+            }
+            Ok(false) => given.then_some("not encrypted"),
+            Err(history::Error::NeedsKey { .. }) => Some("encrypted, not opened"),
+            Err(_) => Some("not known"),
+        };
+        report.encryption = state.map(|state| Encryption {
+            state,
+            objects: None,
+        });
+        let Err(e) = looked else {
+            return true;
+        };
+        // Without a key and without --deep, nothing was to be opened.
+        if self.deep || given || !matches!(e, history::Error::NeedsKey { .. }) {
+            let found = of_the_app(root, &e)
+                .unwrap_or_else(|| unread(state_keys_folder(root), "encryption", e.to_string()));
+            self.add([found]);
+        }
+        false
+    }
+
+    /// Counts the encrypted and the plain objects of an app that is
+    /// encrypted, or that a secrets key was given for: a small ranged GET per
+    /// object, which the other apps are spared.
+    async fn forms(&self, view: &AppView, report: &mut AppReport) {
+        let Some(encryption) = &mut report.encryption else {
+            return;
+        };
+        if encryption.state == "not known" {
+            return;
+        }
+        let root = &view.root;
+        let keys = StateKeys::new(
+            Arc::clone(&self.store),
+            root.prefix(),
+            root.tenant(),
+            root.app(),
+        );
+        let folder = format!("{}/", spelled(&root.bucket_base(Family::History)));
+        let history = match keys.history(None).await {
+            Ok(history) => history,
+            Err(e) => {
+                let why = format!("its encrypted and plain objects were not counted: {e}");
+                self.add([unread(folder, "encryption", why)]);
+                return;
+            }
+        };
+        let sealed: u64 = history.sealed.values().map(|under| under.count()).sum();
+        encryption.objects = Some(Forms {
+            sealed,
+            plain: history.plain,
+            unreadable: history.unreadable,
+        });
+        for named in &history.unreadable_named {
+            let why = format!("neither a plain nor an encrypted history object: {named}");
+            self.add([problem(folder.as_str(), "encryption", why)]);
+        }
+        // What the line says is only known once a key checked it.
+        let stands = view.opener.stands().await;
+        let example = |under: Option<&wasmkeep_server::state_keys::Under>| {
+            under.map_or_else(String::new, |under| format!(" ({})", under.example))
+        };
+        if encryption.state == "not encrypted" && sealed > 0 {
+            let why = format!(
+                "{sealed} history objects are encrypted{}, and nothing says that the app is: its \
+                 data keys, or its state-keys/current, are missing",
+                example(history.sealed.values().next())
+            );
+            self.add([problem(state_keys_folder(root), "encryption", why)]);
+        }
+        let Some(current) = stands else { return };
+        if current.used == Use::SealedOnly && history.plain > 0 {
+            let why = format!(
+                "{} history objects are plain, and the app takes only encrypted ones",
+                history.plain
+            );
+            self.add([problem(folder.as_str(), "encryption", why)]);
+        }
+        let below = history.below(current.oldest);
+        if below > 0 {
+            let why = format!(
+                "{below} history objects are encrypted under a data key below {}, the oldest the \
+                 app takes{}",
+                current.oldest,
+                example(history.sealed.values().next())
+            );
+            self.add([problem(folder.as_str(), "encryption", why)]);
+        }
     }
 
     /// `current`, its version and, with `--deep`, the versions kept before
@@ -1373,6 +1605,9 @@ impl Run {
         }
         drop(listing);
         self.generation_floor(&view, report).await;
+        if self.sample.is_none() {
+            self.forms(&view, report).await;
+        }
         self.files(tenant, app, &view, report).await
     }
 
@@ -1746,14 +1981,18 @@ impl Run {
         };
         // With --deep: each body, and the database checksum after it.
         let mut sums: BTreeMap<SegmentId, u64> = BTreeMap::new();
-        if self.deep && history_whole {
+        let unopened = || view.unopened.load(std::sync::atomic::Ordering::Relaxed);
+        if self.deep && history_whole && unopened() {
+            actor.unopened = true;
+        } else if self.deep && history_whole {
             actor.deep = true;
             let mut before = None;
             for (rel, id, snapshot) in chain {
                 let Some(meta) = objects.get(rel) else {
                     continue;
                 };
-                match self.body(meta, *id, *snapshot).await {
+                let of = (class, encoded, rel.as_str());
+                match self.body(view, of, meta, *id, *snapshot).await {
                     Ok((pre, post)) => {
                         if before.is_some_and(|b| b != pre) {
                             actor.problems.push(problem(
@@ -1766,6 +2005,10 @@ impl Run {
                         }
                         before = Some(post);
                         sums.insert(*id, post);
+                    }
+                    Err(fault) if fault.app => {
+                        (actor.deep, actor.unopened) = (false, true);
+                        break;
                     }
                     Err(fault) => {
                         actor.again |= fault.changed;
@@ -1871,10 +2114,12 @@ impl Run {
         actor
     }
 
-    /// Reads one history object as listed and checks it: the checksums
-    /// before and after it, or why it did not pass.
+    /// Reads one history object as listed, opens it if it is encrypted, and
+    /// checks it: the checksums before and after it, or why it did not pass.
     async fn body(
         &self,
+        view: &AppView,
+        of: (&str, &str, &str),
         meta: &ObjectMeta,
         id: SegmentId,
         snapshot: bool,
@@ -1883,6 +2128,7 @@ impl Run {
             why,
             unread,
             changed,
+            app: false,
         };
         let mib = u32::try_from(meta.size.div_ceil(1 << 20))
             .unwrap_or(BODY_BUDGET)
@@ -1892,10 +2138,29 @@ impl Run {
             .acquire_many(mib)
             .await
             .map_err(|e| fault(e.to_string(), true, false))?;
-        let bytes = self
-            .get(&meta.location, Some(meta), MAX_OBJECT)
-            .await
-            .map_err(|e| match &e {
+        let mut attempt = 1;
+        let read = loop {
+            match history::read_object(&self.store, &view.opener, of, meta, MAX_OBJECT).await {
+                Err(history::Error::Bucket(_)) if attempt < ATTEMPTS => {
+                    attempt += 1;
+                    tokio::time::sleep(AGAIN_AFTER).await;
+                }
+                read => break read,
+            }
+        };
+        let bytes = read.map_err(|e| {
+            if let Some(found) = of_the_app(&view.root, &e) {
+                // The first says it for the app: every other object would.
+                let ordering = std::sync::atomic::Ordering::Relaxed;
+                if !view.unopened.swap(true, ordering) {
+                    self.add([found]);
+                }
+                return Fault {
+                    app: true,
+                    ..fault(e.to_string(), true, false)
+                };
+            }
+            match &e {
                 history::Error::Missing(_) => fault(
                     "listed, but the bucket has no such object".into(),
                     false,
@@ -1907,7 +2172,8 @@ impl Run {
                     true,
                 ),
                 _ => fault(e.to_string(), lost(&e), false),
-            })?;
+            }
+        })?;
         tokio::task::spawn_blocking(move || history::check_object(&bytes, id, snapshot))
             .await
             .map_err(|e| fault(e.to_string(), true, false))?
@@ -2233,6 +2499,7 @@ fn tally(report: &mut AppReport, actor: &Actor) {
     // With nothing found, or with only its record unread, it restores.
     report.restorable += u64::from(
         actor.planned
+            && !actor.unopened
             && actor
                 .problems
                 .iter()

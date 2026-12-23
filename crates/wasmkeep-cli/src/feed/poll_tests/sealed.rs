@@ -3,9 +3,7 @@ use super::*;
 use wasmkeep_cluster::state_root::StateRoot;
 use wasmkeep_server::state_keys::Use;
 
-#[path = "../../../tests/support/sealed_app.rs"]
-mod sealed_app;
-pub(in crate::feed) use sealed_app::{seal_app, secrets_key};
+pub(in crate::feed) use crate::sealed_app::{seal_app, secrets_key};
 
 fn app() -> StateRoot {
     StateRoot::new("", "t", "a")

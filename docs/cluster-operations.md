@@ -197,6 +197,17 @@ What it checks:
   `markers none` are counted as redundant, not as a problem: a node that
   read the floor just before the finalize may still have written one,
   and nodes ignore them.
+- **An app that is encrypted in the bucket**
+  ([ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md); no release
+  encrypts one yet). Its encrypted and its plain objects are counted, by the
+  first bytes of each, which takes no key and one small read per object (not
+  with `--sample` or `--actor`). `--deep` opens them with `--secrets-key FILE`,
+  the file `serve` takes. Without the key, or with another, `--deep` reads no
+  history of that app and gives no verdict (exit code 2), naming the key it
+  needs. Data keys that are missing, an altered `state-keys/current`, a plain
+  object in an app that takes none, or one under a data key that was retired
+  are problems. Read access to `formats/<tenant>/<app>/state-keys/`
+  (GET and LIST) is needed: without it a note says that this was not checked.
 
 What it does not check:
 

@@ -7,6 +7,8 @@ use wasmkeep_cluster::node_lease::{NodeState, OwnerRecord};
 use wasmkeep_cluster::recorded_head::{Completeness, RecordedHead};
 use wasmkeep_storage::ltx;
 
+mod sealed;
+
 const PAGE: usize = 512;
 
 /// The bucket prefix every test's cluster is under.
@@ -218,14 +220,20 @@ async fn a_whole_bucket_under_a_prefix_passes_and_is_counted() {
     assert!(other.to_text().contains("stopped: nothing of a cluster"));
 }
 
-/// An app's data keys (ADR 0051) are neither a
-/// problem nor another app to a `cluster verify` that knows nothing of them.
+/// The data keys of an app that is not encrypted yet (ADR 0051) are neither a
+/// problem nor another app.
 #[tokio::test]
 async fn data_keys_change_nothing_in_a_report() {
     let store = whole_bucket().await;
     let before = check(&store, true).await;
+    let line = "0000000000000000 0000000000000000 unused 00\n";
+    put(
+        &store,
+        "p/q/formats/acme/shop/state-keys/current",
+        line.as_bytes().to_vec(),
+    )
+    .await;
     for name in [
-        "state-keys/current",
         "state-keys/0000000000000000.id",
         "state-keys/0000000000000000.0123456789abcdef",
         "state-keys-retired/0123456789abcdef",
@@ -652,6 +660,7 @@ async fn the_store_refuses_and_counts_every_write() {
 async fn problems_are_kept_once_and_up_to_the_cap() {
     let (store, _) = store::ReadOnly::wrap(Arc::new(InMemory::new()));
     let run = Run {
+        secrets: Vec::new(),
         store,
         prefix: String::new(),
         deep: false,

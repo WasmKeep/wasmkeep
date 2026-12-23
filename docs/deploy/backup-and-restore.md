@@ -273,6 +273,59 @@ version imports `blobs` but the run has no file manifest, `backup restore`
 prints a warning to stderr and continues. An empty file manifest is valid
 and does not warn.
 
+### An app that is encrypted in the bucket
+
+No release encrypts actor state in the bucket yet, and `backup restore` does
+not take a run of such an app yet
+([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). `backup
+create` and `backup verify` read one already. `create` needs the app's secrets
+key, the file `serve --secrets-key` takes, since it replays each actor:
+
+```bash
+wasmkeep backup create --bucket s3://live/prod --app acme/shop \
+  --to s3://archive/prod --to-env backup.env --secrets-key secrets.key
+# What it holds, without the key; then with it:
+wasmkeep backup verify --from s3://archive/prod
+wasmkeep backup verify --from s3://archive/prod \
+  --bucket s3://live/prod --secrets-key secrets.key
+```
+
+- **The archive holds the objects as the bucket does**, encrypted, and **not
+  the app's data keys**: they stay in the live bucket, under
+  `formats/<tenant>/<app>/state-keys/`. Nothing opens the run without them and
+  the secrets key, so `create` says so. `verify` reads them from `--bucket`,
+  with the same `AWS_*` environment as the archive.
+- **Without the key**, or with another, `create` refuses before it writes
+  anything, and names the key it needs. With `--all`, one such app stops the
+  run: give every app's key (`--secrets-key` is repeatable), or back the apps
+  up one by one.
+- **`verify` without the key** checks that every object is the one that was
+  archived, by its digest, and says on its last line how many actors it did
+  not open. It exits 0. They do not count as verified: `checked` in
+  `runs/<id>/verified` leaves them out, and `digests_only` counts them.
+- **An encrypted object that nothing accounts for ends the run**: its data key
+  is gone, or what says that the app is encrypted is. No run is completed, and
+  `latest` stays. This holds for objects that an earlier run archived and this
+  one does not read again: with `--secrets-key` the first bytes of each are
+  looked at in the archive, one small read per object. Without a key, one
+  object of each app is. An object that is damaged fails its actor, as in any
+  app.
+- **The credentials for the live bucket** need GET and LIST on
+  `formats/<tenant>/<app>/state-keys/` too. Without them an app that is not
+  encrypted is backed up as before, with a warning, and an encrypted object
+  ends the run. Any other failure to read there is an error.
+- **This machine** holds no database of the app once the command ends. `--cache`
+  keeps the encrypted objects only, and drops the databases it held from
+  before. While a run replays an actor, its database is in the clear in the
+  system's directory for temporary files (`TMPDIR`), for this account alone. It
+  goes when the command ends, fails or is stopped with Ctrl-C or SIGTERM. After
+  SIGKILL or a power cut it stays until the next `backup create` or `backup
+  verify` with the same `TMPDIR`: put that on a disk that is encrypted, or in
+  memory.
+- **What was copied before the app was encrypted stays plain**: older runs, and
+  the plain objects in an older `--cache`. Delete both once you no longer need
+  them.
+
 ## Prune an online archive
 
 ```bash

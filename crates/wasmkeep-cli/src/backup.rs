@@ -91,12 +91,14 @@ pub struct Create {
     /// The cluster's history retention window: with --history all, a key gone during the run from below a kept snapshot and its segment, and last modified at least this long before, was collected and is not a gap.
     #[arg(long, value_name = "SECS", default_value_t = 3600)]
     history_retention_secs: u64,
-    /// Local verified content cache; contains plaintext actor data.
+    /// Local verified content cache; contains plaintext actor data, unless the app is encrypted in the bucket.
     #[arg(long)]
     cache: Option<PathBuf>,
     /// Destination AWS_* settings, without changing the source environment.
     #[arg(long)]
     to_env: Option<PathBuf>,
+    #[command(flatten)]
+    secrets: crate::SecretsKeyArgs,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum History {
@@ -128,12 +130,23 @@ pub struct Verify {
     /// Do not download the files' content: only check that each is there, with its size. The report says so.
     #[arg(long)]
     skip_file_bodies: bool,
+    /// The cluster's bucket, s3://BUCKET[/PREFIX], with the credentials of the
+    /// environment: an app that is encrypted has its data keys there, and a
+    /// run does not carry them yet. Needed with --secrets-key for such an app.
+    #[arg(long, requires = "files")]
+    bucket: Option<String>,
+    // Without it, the encrypted history of a run is checked by its digests.
+    #[command(flatten)]
+    secrets: crate::SecretsKeyArgs,
 }
 mod files;
 mod lanes;
 mod prune;
+mod reading;
 mod restore;
+mod scratch;
 use lanes::Lanes;
+use reading::{Address, Reading};
 pub(crate) use restore::object_segment;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -779,6 +792,14 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                     Some(id) => id.clone(),
                     None => latest(&store, &prefix).await?.context("no latest run")?,
                 };
+                let keys = reading::Keys {
+                    secrets: args.secrets.load()?,
+                    cluster: args
+                        .bucket
+                        .as_deref()
+                        .map(crate::open_bucket_unchecked)
+                        .transpose()?,
+                };
                 let lanes = Lanes::many(settle);
                 lanes
                     .watched(verify(
@@ -787,6 +808,7 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                         id.trim(),
                         args.sample,
                         args.skip_file_bodies,
+                        &keys,
                         &lanes,
                     ))
                     .await
@@ -1103,8 +1125,10 @@ async fn blob(store: &Store, prefix: &str, object: &Value) -> anyhow::Result<Vec
     Ok(bytes)
 }
 async fn check_boundary(
+    reading: &Reading,
     dest: &Store,
     dp: &str,
+    actor: &str,
     keys: &[String],
     objects: &serde_json::Map<String, Value>,
 ) -> anyhow::Result<()> {
@@ -1117,12 +1141,8 @@ async fn check_boundary(
         let segment = wasmkeep_cluster::replication::segment_key(segment);
         let mut checksums = Vec::new();
         for name in [snapshot, segment] {
-            let bytes = blob(
-                dest,
-                dp,
-                objects.get(&name).context("snapshot boundary omitted")?,
-            )
-            .await?;
+            let object = objects.get(&name).context("snapshot boundary omitted")?;
+            let bytes = reading.ltx(dest, dp, actor, &name, object).await?;
             let (_, trailer) =
                 wasmkeep_storage::ltx::visit(&bytes, |_| Ok::<_, ()>(()), |_, _| Ok(()))
                     .map_err(|e| anyhow::anyhow!("invalid boundary LTX: {e:?}"))?;
@@ -1135,8 +1155,14 @@ async fn check_boundary(
     }
     Ok(())
 }
-async fn replay(dest: &Store, dp: &str, actor: &Value) -> anyhow::Result<history::Export> {
-    let tmp = crate::private_tempdir()?;
+async fn replay(
+    reading: &Reading,
+    dest: &Store,
+    dp: &str,
+    actor: &Value,
+) -> anyhow::Result<history::Export> {
+    let tmp = reading.tempdir()?;
+    let prefix = text(actor, "prefix")?;
     let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
         tmp.path(),
     )?);
@@ -1147,7 +1173,7 @@ async fn replay(dest: &Store, dp: &str, actor: &Value) -> anyhow::Result<history
         .iter()
         .map(|v| v.as_str().map(str::to_owned).context("invalid plan key"))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    check_boundary(dest, dp, &keys, objects).await?;
+    check_boundary(reading, dest, dp, prefix, &keys, objects).await?;
     let mut seen = BTreeSet::new();
     for value in plan {
         let path = value.as_str().context("invalid plan key")?;
@@ -1157,7 +1183,8 @@ async fn replay(dest: &Store, dp: &str, actor: &Value) -> anyhow::Result<history
             listing.segments.len() + listing.snapshots.len() == 1,
             "invalid history key"
         );
-        let bytes = blob(dest, dp, objects.get(path).context("plan object omitted")?).await?;
+        let object = objects.get(path).context("plan object omitted")?;
+        let bytes = reading.ltx(dest, dp, prefix, path, object).await?;
         put(&local, path, bytes, false).await?;
     }
     let result = history::replay(&local, "", &tmp.path().join("verified.db"), MAX).await?;
@@ -1214,10 +1241,16 @@ fn recoverable_ranges(actor: &Value) -> anyhow::Result<Vec<Value>> {
     Ok(ranges)
 }
 
-async fn verify_ranges(store: &Store, prefix: &str, actor: &Value) -> anyhow::Result<()> {
+async fn verify_ranges(
+    reading: &Reading,
+    store: &Store,
+    prefix: &str,
+    actor: &Value,
+) -> anyhow::Result<()> {
     use wasmkeep_cluster::replication::{EMPTY, segment_key, snapshot_key};
     use wasmkeep_storage::{ltx, readonly, wal};
     let ranges = recoverable_ranges(actor)?;
+    let of = text(actor, "prefix")?;
     ensure!(
         actor["ranges"] == json!(ranges),
         "recoverable range mismatch"
@@ -1247,7 +1280,7 @@ async fn verify_ranges(store: &Store, prefix: &str, actor: &Value) -> anyhow::Re
             pending.push((*id, None));
         }
     }
-    let tmp = crate::private_tempdir()?;
+    let tmp = reading.tempdir()?;
     let mut sequence = 0u64;
     let mut checked = 0;
     while let Some((id, parent)) = pending.pop() {
@@ -1262,12 +1295,8 @@ async fn verify_ranges(store: &Store, prefix: &str, actor: &Value) -> anyhow::Re
                 wal::Restorer::create(&path, MAX)?
             };
             let name = segment_key(segments.get(&id).context("range link missing")?);
-            let bytes = blob(
-                store,
-                prefix,
-                objects.get(&name).context("range object missing")?,
-            )
-            .await?;
+            let object = objects.get(&name).context("range object missing")?;
+            let bytes = reading.ltx(store, prefix, of, &name, object).await?;
             check_range_header(&bytes, id, false)?;
             restorer.apply(&bytes)?;
             let checksum = restorer.finish()?.value();
@@ -1277,12 +1306,8 @@ async fn verify_ranges(store: &Store, prefix: &str, actor: &Value) -> anyhow::Re
         }
         if snapshots.contains(&id) {
             let name = snapshot_key(id);
-            let bytes = blob(
-                store,
-                prefix,
-                objects.get(&name).context("snapshot missing")?,
-            )
-            .await?;
+            let object = objects.get(&name).context("snapshot missing")?;
+            let bytes = reading.ltx(store, prefix, of, &name, object).await?;
             check_range_header(&bytes, id, true)?;
             let snapshot_path = tmp.path().join("snapshot.db");
             let mut restorer = wal::Restorer::create(&snapshot_path, MAX)?;
@@ -1300,12 +1325,8 @@ async fn verify_ranges(store: &Store, prefix: &str, actor: &Value) -> anyhow::Re
                 // Even an unrecoverable boundary segment must agree with the snapshot.
                 if let Some(segment) = segments.get(&id) {
                     let name = segment_key(segment);
-                    let bytes = blob(
-                        store,
-                        prefix,
-                        objects.get(&name).context("boundary missing")?,
-                    )
-                    .await?;
+                    let object = objects.get(&name).context("boundary missing")?;
+                    let bytes = reading.ltx(store, prefix, of, &name, object).await?;
                     check_range_header(&bytes, id, false)?;
                     let (_, trailer) = ltx::visit(&bytes, |_| Ok::<_, ()>(()), |_, _| Ok(()))
                         .map_err(|e| anyhow::anyhow!("invalid boundary LTX: {e:?}"))?;
@@ -1365,6 +1386,7 @@ async fn verify(
     id: &str,
     sample: Option<u64>,
     skip_file_bodies: bool,
+    keys: &reading::Keys,
     lanes: &Lanes,
 ) -> anyhow::Result<()> {
     let bodies = match sample {
@@ -1374,7 +1396,13 @@ async fn verify(
     };
     let verified = async {
         let run = load_in(store, prefix, id, lanes).await?;
-        verify_mode(store, prefix, id, run, sample, bodies, false, true, lanes).await
+        let (_, source_prefix) = crate::parse_bucket(text(&run.complete, "source")?)?;
+        let apps = run.apps.iter().filter_map(|app| app["app"].as_str());
+        let reading = Reading::of_run(keys, source_prefix, apps)?;
+        verify_read(
+            &reading, store, prefix, id, run, sample, bodies, false, true, lanes,
+        )
+        .await
     }
     .await;
     if let Err(refused) = &verified
@@ -1424,28 +1452,33 @@ async fn report_refusal(
     json_put(store, &report, &report_body, true).await.map(drop)
 }
 /// Replays one actor of a run, and checks every object the run holds of it.
-async fn verify_actor(store: &Store, prefix: &str, actor: &Value) -> anyhow::Result<()> {
-    replay(store, prefix, actor).await?;
-    verify_ranges(store, prefix, actor).await?;
+async fn verify_actor(
+    reading: &Reading,
+    store: &Store,
+    prefix: &str,
+    actor: &Value,
+) -> anyhow::Result<()> {
+    replay(reading, store, prefix, actor).await?;
+    verify_ranges(reading, store, prefix, actor).await?;
+    let of = text(actor, "prefix")?;
     // `all` also promises retained history, not only the head's plan.
-    for object in actor["objects"]
-        .as_object()
-        .context("missing objects")?
-        .values()
-    {
-        let bytes = blob(store, prefix, object).await?;
+    for (tail, object) in actor["objects"].as_object().context("missing objects")? {
+        let bytes = reading.ltx(store, prefix, of, tail, object).await?;
         wasmkeep_storage::ltx::visit(&bytes, |_| Ok::<_, ()>(()), |_, _| Ok(()))
             .map_err(|e| anyhow::anyhow!("invalid archived LTX: {e:?}"))?;
     }
     Ok(())
 }
-/// [`verify_actor`] beside others, its objects read ahead.
+/// [`verify_actor`] beside others, its objects read ahead. Returns how many
+/// of them are sealed. Those are opened, unless `reading` has no key for
+/// them: then only the digests of the actor are checked.
 async fn verify_actor_in(
+    reading: &Reading,
     lanes: &Lanes,
     store: &Store,
     prefix: &str,
     actor: &Value,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let objects = actor["objects"].as_object().context("missing objects")?;
     let _room = lanes
         .room(lanes::archived_bytes(
@@ -1453,7 +1486,23 @@ async fn verify_actor_in(
             objects.keys().map(String::as_str),
         ))
         .await?;
-    let (near, database) = lanes::Near::of(lanes, store, prefix, objects.values()).await?;
+    let (near, mut database) = lanes::Near::of(lanes, store, prefix, objects.values()).await?;
+    let sealed = reading.sealed(&near, prefix, objects).await?;
+    if sealed > 0 && reading.digests_alone() {
+        return reading::verify_digests(&near, prefix, actor).await;
+    }
+    if sealed > 0 && database < u64::MAX {
+        // What a sealed object replays to is in its header, once opened.
+        let of = text(actor, "prefix")?;
+        for (tail, object) in objects {
+            let ltx = reading.ltx(&near, prefix, of, tail, object).await?;
+            let header = ltx.get(..wasmkeep_storage::ltx::HEADER_SIZE);
+            if let Some(Ok(header)) = header.map(wasmkeep_storage::ltx::Header::decode) {
+                let size = u64::from(header.commit) * u64::from(header.page_size);
+                database = database.max(size);
+            }
+        }
+    }
     // A replay copies the plan beside its database; the ranges keep a second
     // database where a snapshot meets the segments below it.
     let plan = array(actor, "plan")?.iter().filter_map(Value::as_str);
@@ -1461,7 +1510,23 @@ async fn verify_actor_in(
     let _databases = lanes
         .databases(database.saturating_mul(2).saturating_add(copies))
         .await?;
-    verify_actor(&near, prefix, actor).await
+    verify_actor(reading, &near, prefix, actor).await?;
+    Ok(sealed)
+}
+
+/// What the last line says of the encrypted history of a run, if it has any.
+fn sealed_note(sealed: u64, unopened: u64) -> String {
+    if unopened > 0 {
+        format!(
+            "; {unopened} more actors are encrypted ({sealed} encrypted objects): their objects \
+             are the ones archived, by their digests; NOT checked: that they open, and what they \
+             replay to (give --secrets-key, and --bucket for the data keys)"
+        )
+    } else if sealed > 0 {
+        format!("; {sealed} encrypted objects opened")
+    } else {
+        String::new()
+    }
 }
 
 /// What the last line says of a run's files, if it has any.
@@ -1480,9 +1545,31 @@ fn file_note(files: files::Checked, verifying: bool) -> String {
     }
 }
 
-/// Verifies a loaded run, and gives it back.
+/// [`verify_read`] for a restore, which reads no encrypted history yet: a
+/// run that holds some is refused.
 #[allow(clippy::too_many_arguments)]
 async fn verify_mode(
+    store: &Store,
+    prefix: &str,
+    id: &str,
+    run: Run,
+    sample: Option<u64>,
+    bodies: files::Bodies,
+    partial: bool,
+    record: bool,
+    lanes: &Lanes,
+) -> anyhow::Result<Run> {
+    let reading = Reading::refusing();
+    verify_read(
+        &reading, store, prefix, id, run, sample, bodies, partial, record, lanes,
+    )
+    .await
+}
+
+/// Verifies a loaded run, and gives it back.
+#[allow(clippy::too_many_arguments)]
+async fn verify_read(
+    reading: &Reading,
     store: &Store,
     prefix: &str,
     id: &str,
@@ -1545,17 +1632,27 @@ async fn verify_mode(
     let objects = if sample.is_none() { objects } else { 0 };
     lanes.step("verifying the backup's actors", selected as u64, objects);
     let count = std::sync::atomic::AtomicUsize::new(0);
+    // Encrypted objects, and actors of which nothing was opened.
+    let (sealed, unopened) = (
+        std::sync::atomic::AtomicU64::new(0),
+        std::sync::atomic::AtomicU64::new(0),
+    );
     lanes
         .each(actors.into_iter().take(selected), |actor| {
-            let count = &count;
+            let (count, sealed, unopened) = (&count, &sealed, &unopened);
             async move {
                 let (actor, _held) = lanes.actor(actor).await?;
                 if partial && actor["status"] == "failed" {
                     lanes.did(1, 0);
                     return Ok(());
                 }
-                verify_actor_in(lanes, store, prefix, &actor).await?;
-                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let of_it = verify_actor_in(reading, lanes, store, prefix, &actor).await?;
+                sealed.fetch_add(of_it, std::sync::atomic::Ordering::Relaxed);
+                if of_it > 0 && reading.digests_alone() {
+                    unopened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 lanes.did(
                     1,
                     actor["objects"].as_object().map_or(0, |o| o.len() as u64),
@@ -1565,24 +1662,26 @@ async fn verify_mode(
         })
         .await?;
     let count = count.into_inner();
+    let (sealed, unopened) = (sealed.into_inner(), unopened.into_inner());
     if record {
         json_put(
             store,
             &key(prefix, &format!("runs/{id}/verified")),
-            &json!({"checked":count,"total":run.actors.len(),"sample":sample,"at_ms":now_ms()?,
+            &json!({"checked":count,"digests_only":unopened,"total":run.actors.len(),"sample":sample,"at_ms":now_ms()?,
                 "files":files.files,"file_bodies":files.read}),
             true,
         )
         .await?;
     }
     println!(
-        "Verified {count}/{} actors in {id}{}{}",
+        "Verified {count}/{} actors in {id}{}{}{}",
         run.actors.len(),
         if sample.is_some() {
             " (sample only)"
         } else {
             ""
         },
+        sealed_note(sealed, unopened),
         file_note(files, record)
     );
     Ok(run)
@@ -1669,6 +1768,8 @@ struct Copier<'a> {
     dest: &'a Store,
     dp: &'a str,
     cache: Option<&'a std::path::Path>,
+    /// Opens the history of the apps copied.
+    reading: &'a Reading,
     all: bool,
     /// The cluster's history retention window (`--history-retention-secs`).
     retention: std::time::Duration,
@@ -1855,7 +1956,7 @@ impl Copier<'_> {
                 return Ok(None);
             }
         }
-        let cached = cache.join(format!("{}.db", digest(prefix.as_bytes())));
+        let cached = reading::replayed(cache, prefix);
         if !cached.is_file() || std::fs::metadata(&cached)?.len() > MAX {
             return Ok(None);
         }
@@ -1919,6 +2020,17 @@ impl Copier<'_> {
         let listing = Listing::from_keys(listed.keys().map(String::as_str));
         let plan = plan_restore(&listing)?;
         ensure!(plan.head().txid > 0, "actor has no retained history");
+        let at = Address::of(prefix)?;
+        let opener = self.reading.opener(&at)?;
+        // An app that is encrypted leaves nothing plain in the cache: no
+        // database, and none of the plain objects it may still have.
+        let sealed_app = opener.look().await?;
+        if let Some(cache) = self.cache.filter(|_| sealed_app) {
+            match std::fs::remove_file(reading::replayed(cache, prefix)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
         let keys = history::copy_keys(&listing, &plan)?;
         let old = previous.and_then(|p| p["objects"].as_object());
         let unchanged = previous.is_some_and(|p| {
@@ -1939,6 +2051,13 @@ impl Copier<'_> {
                     .iter()
                     .all(|(k, m)| old.and_then(|o| o.get(k)).is_some_and(|o| same(m, o))))
         {
+            let reused = old.into_iter().flatten().map(|(k, o)| {
+                let live = listed.get(k).is_some_and(|m| same(m, o));
+                (k, o, live)
+            });
+            self.reading
+                .account(self.dest, self.dp, &at, reused.collect())
+                .await?;
             return Ok(previous.context("previous entry")?.clone());
         }
         let mut copied = if self.all {
@@ -1968,45 +2087,53 @@ impl Copier<'_> {
                 copied.insert(k.clone(), entry.clone());
                 continue;
             }
-            let bytes = match history::get(
-                self.source,
-                &meta.location,
-                Some(meta),
-                MAX + MAX / 16 + (1 << 20),
-            )
-            .await
-            {
-                Ok(bytes) => bytes,
-                Err(history::Error::Missing(_)) if !keys.contains(k) => continue,
-                Err(e) => return Err(e.into()),
-            };
+            let stored =
+                match history::read_stored(self.source, opener, at.object(k), meta, OBJECT_MAX)
+                    .await
+                {
+                    Ok(stored) => stored,
+                    Err(history::Error::Missing(_)) if !keys.contains(k) => continue,
+                    Err(e) => return Err(e.into()),
+                };
             let header = wasmkeep_storage::ltx::Header::decode(
-                bytes
+                stored
+                    .ltx
                     .get(..wasmkeep_storage::ltx::HEADER_SIZE)
                     .context("short LTX")?,
             )?;
-            wasmkeep_storage::ltx::visit(&bytes, |_| Ok::<_, ()>(()), |_, _| Ok(()))
+            wasmkeep_storage::ltx::visit(&stored.ltx, |_| Ok::<_, ()>(()), |_, _| Ok(()))
                 .map_err(|e| anyhow::anyhow!("invalid LTX: {e:?}"))?;
+            // Asked again: the app may have been encrypted since.
+            let plain_too = !opener.look().await?;
+            let cache = self.cache.filter(|_| plain_too || stored.is_sealed());
             let mut entry = save_blob(
                 self.dest,
                 self.dp,
                 &format!("{prefix}{k}"),
-                bytes.to_vec(),
+                stored.into_object().to_vec(),
                 Some(meta),
-                self.cache,
+                cache,
             )
             .await?;
             entry["timestamp_ms"] = json!(header.timestamp_ms);
             validated.insert(k.clone(), entry.clone());
             copied.insert(k.clone(), entry);
         }
-        check_boundary(self.dest, self.dp, &keys, &copied).await?;
-        let tmp = crate::private_tempdir()?;
+        let reused = copied.iter().filter(|(k, _)| !validated.contains_key(*k));
+        let reused = reused.map(|(k, o)| (k, o, listed.get(k).is_some_and(|m| same(m, o))));
+        self.reading
+            .account(self.dest, self.dp, &at, reused.collect())
+            .await?;
+        check_boundary(self.reading, self.dest, self.dp, prefix, &keys, &copied).await?;
+        let tmp = self.reading.tempdir()?;
         let output = tmp.path().join("actor.db");
-        let result = if let Some(result) = self
-            .cached_replay(prefix, previous, &plan, &listing, &copied, &output)
-            .await?
-        {
+        let replayed = if sealed_app {
+            None
+        } else {
+            self.cached_replay(prefix, previous, &plan, &listing, &copied, &output)
+                .await?
+        };
+        let result = if let Some(result) = replayed {
             result
         } else {
             let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
@@ -2023,15 +2150,20 @@ impl Copier<'_> {
                     Some(bytes) => bytes,
                     None => blob(self.dest, self.dp, entry).await?,
                 };
-                put(&local, k, bytes, false).await?;
+                let ltx = self.reading.open(prefix, k, bytes).await?;
+                put(&local, k, ltx, false).await?;
             }
             history::replay(&local, "", &output, MAX).await?
         };
         ensure!(result.position == plan.head(), "copied plan changed head");
         let (alarm, alarm_indexed) =
             wasmkeep_storage::readonly::backup_alarm(&tmp.path().join("actor.db"))?;
-        if let Some(cache) = self.cache {
-            let target = cache.join(format!("{}.db", digest(prefix.as_bytes())));
+        let cache = match self.cache {
+            Some(cache) if !opener.look().await? => Some(cache),
+            _ => None,
+        };
+        if let Some(cache) = cache {
+            let target = reading::replayed(cache, prefix);
             let mut staged = tempfile::NamedTempFile::new_in(cache)?;
             std::io::copy(
                 &mut std::fs::File::open(tmp.path().join("actor.db"))?,
@@ -2049,9 +2181,9 @@ impl Copier<'_> {
         actor["ranges"] = json!(recoverable_ranges(&actor)?);
         actor["gaps"] = json!([]);
         if self.all {
-            verify_ranges(self.dest, self.dp, &actor).await?;
+            verify_ranges(self.reading, self.dest, self.dp, &actor).await?;
         }
-        if let Some(cache) = self.cache {
+        if let Some(cache) = cache {
             let mut sidecar = tempfile::NamedTempFile::new_in(cache)?;
             serde_json::to_writer(&mut sidecar, &actor)?;
             sidecar.as_file().sync_all()?;
@@ -2378,6 +2510,7 @@ async fn create_undo(
         "{stamp}-{}",
         &digest(nonce.path().as_os_str().as_encoded_bytes())[..8]
     );
+    drop(nonce);
     let base = key(dp, &format!("runs/{id}"));
     let mut apps = BTreeSet::new();
     if let Some((t, a)) = &args.app {
@@ -2394,6 +2527,8 @@ async fn create_undo(
         }
     }
     ensure!(!apps.is_empty(), "no apps found");
+    // Before anything is written: a key that is missing is told now.
+    let reading = Reading::of_source(source, sp, &apps, &args.secrets.load()?).await?;
     let mut starts = BTreeMap::new();
     let mut starts_bytes = 0;
     for (t, a) in &apps {
@@ -2453,6 +2588,7 @@ async fn create_undo(
         dest,
         dp,
         cache: args.cache.as_deref(),
+        reading: &reading,
         all: args.history == History::All,
         retention: std::time::Duration::from_secs(args.history_retention_secs),
     };
@@ -2475,6 +2611,9 @@ async fn create_undo(
         let app_start = actor_count;
         let mut members = BTreeMap::new();
         let prefix = format!("{}/", key(sp, &format!("state/{t}/{a}/actors")));
+        reading
+            .forget_replayed(&format!("{t}/{a}"), args.cache.as_deref(), &prefix)
+            .await?;
         let mut copying = actor_groups(source, &prefix)
             .map_ok(|(actor_prefix, group)| {
                 let copier = &copier;
@@ -2527,6 +2666,13 @@ async fn create_undo(
                         actor["failure"] = failure;
                     }
                     actor
+                }
+                // Every other actor of the app would say the same: no run is
+                // completed, and `latest` stays at the last one.
+                Err(e) if reading::of_the_app(&e) => {
+                    return Err(e.context(format!(
+                        "the backup stopped at {actor_prefix}, and completed no run"
+                    )));
                 }
                 Err(e) => {
                     let failure = json!({"actor":actor_prefix,"error":e.to_string()});
@@ -2701,6 +2847,14 @@ async fn create_undo(
         actor_count,
         failures.len()
     );
+    for app in reading.encrypted().await {
+        println!(
+            "{app} is encrypted in the bucket: this run holds its objects as they are there, and \
+             NOT its data keys. Keep the bucket's {}/ and the secrets key: nothing opens this run \
+             without both, and `backup restore` does not take it yet.",
+            key(sp, &format!("formats/{app}/state-keys"))
+        );
+    }
     if floors && previous_format == Some(json!(RUN_FORMAT)) {
         println!("{}", needs_newer_note());
     }

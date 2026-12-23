@@ -1,0 +1,351 @@
+//! `cluster verify` of an app that is encrypted in the bucket (ADR 0051).
+use super::*;
+use wasmkeep_server::state_keys::Current;
+
+use crate::sealed_app::seal_app;
+
+const KEYS: &str = "p/q/formats/acme/shop/state-keys/";
+
+fn object(rel: &str) -> Key {
+    let folder = root().bucket_key(Family::History, "c/a");
+    Key::from(format!("{folder}/{rel}"))
+}
+
+/// The bucket of the other tests, every object of its actor encrypted.
+async fn sealed(used: Use) -> (Store, SecretsKey, StateKeys) {
+    let store = whole_bucket().await;
+    let key = SecretsKey::generate().unwrap();
+    let keys = seal_app(&store, &root(), &key, used).await;
+    (store, key, keys)
+}
+
+async fn check_with(store: &Store, deep: bool, keys: &[&SecretsKey]) -> Report {
+    let options = Options {
+        deep,
+        secrets: keys.iter().map(|key| (*key).clone()).collect(),
+        ..Options::default()
+    };
+    let report = verify(Arc::clone(store), PREFIX, &options).await;
+    assert_eq!(report.writes_refused, 0, "verify tried to write");
+    println!("{}", report.to_text());
+    report
+}
+
+fn state(report: &Report) -> (&'static str, Option<(u64, u64, u64)>) {
+    let encryption = report.apps[0].encryption.as_ref().unwrap();
+    let objects = encryption.objects;
+    (
+        encryption.state,
+        objects.map(|n| (n.sealed, n.plain, n.unreadable)),
+    )
+}
+
+/// The one finding under `unread`, or among the problems, says `words`.
+#[track_caller]
+fn finding(report: &Report, unread: bool, key: &str, words: &[&str]) {
+    let (found, others) = if unread {
+        (&report.unread, &report.problems)
+    } else {
+        (&report.problems, &report.unread)
+    };
+    assert_eq!((found.len(), others.len()), (1, 0), "{}", report.to_text());
+    assert_eq!(found[0].check, "encryption");
+    assert_eq!(found[0].key, key);
+    for word in words {
+        assert!(
+            found[0].detail.contains(word),
+            "{word}: {}",
+            found[0].detail
+        );
+    }
+    assert_eq!(report.exit_code(), if unread { 2 } else { 1 });
+}
+
+#[tokio::test]
+async fn an_encrypted_app_is_read_with_its_key_and_not_judged_without() {
+    for (used, said) in [
+        (Use::Sealed, "encrypted"),
+        (Use::SealedOnly, "encrypted only"),
+    ] {
+        let (store, key, _) = sealed(used).await;
+        let other = SecretsKey::generate().unwrap();
+        for deep in [false, true] {
+            let report = check_with(&store, deep, &[&key]).await;
+            assert!(report.whole(), "{}", report.to_text());
+            assert_eq!(state(&report), (said, Some((4, 0, 0))));
+            assert_eq!(report.apps[0].deep_checked, u64::from(deep));
+        }
+        // Without --deep nothing was to be opened.
+        let report = check_with(&store, false, &[]).await;
+        assert!(report.whole(), "{}", report.to_text());
+        assert_eq!(state(&report), ("encrypted, not opened", Some((4, 0, 0))));
+
+        // With it, or with a key for nothing, there is no verdict.
+        for (deep, keys) in [(true, &[][..]), (true, &[&other]), (false, &[&other])] {
+            let report = check_with(&store, deep, keys).await;
+            finding(
+                &report,
+                true,
+                KEYS,
+                &[key.id(), "--secrets-key", "not opened"],
+            );
+            assert_eq!(state(&report), ("encrypted, not opened", Some((4, 0, 0))));
+            assert_eq!(report.apps[0].deep_checked, 0);
+            assert_eq!(report.apps[0].restorable, u64::from(!deep));
+        }
+    }
+}
+
+/// The bytes that only the key can tell are wrong, and those that show
+/// without it.
+#[tokio::test]
+async fn a_flipped_byte_is_named() {
+    let (store, key, _) = sealed(Use::Sealed).await;
+    let at = object(&wal(3));
+    let sound = store.get(&at).await.unwrap().bytes().await.unwrap();
+    for byte in [40, 70, sound.len() - 1] {
+        let mut bytes = sound.to_vec();
+        bytes[byte] ^= 1;
+        store.put(&at, bytes.into()).await.unwrap();
+        let report = check_with(&store, true, &[&key]).await;
+        assert_eq!(only(&report), (at.as_ref(), "history"));
+        assert!(report.problems[0].detail.contains("does not open"));
+        assert_eq!(state(&report).1, Some((4, 0, 0)));
+    }
+    // Its magic.
+    let mut bytes = sound.to_vec();
+    bytes[0] ^= 1;
+    store.put(&at, bytes.into()).await.unwrap();
+    for keys in [&[][..], &[&key]] {
+        let report = check_with(&store, false, keys).await;
+        assert_eq!(state(&report).1, Some((3, 0, 1)));
+        assert!(report.problems[0].detail.contains(at.as_ref()));
+        assert_eq!(report.exit_code(), 1);
+    }
+}
+
+/// Plain objects while the app is converted, and after.
+#[tokio::test]
+async fn plain_objects_are_counted_and_refused_once_the_app_takes_none() {
+    for (used, whole) in [(Use::Sealed, true), (Use::SealedOnly, false)] {
+        let (store, key, _) = sealed(used).await;
+        let (at, plain) = (object(&wal(3)), segment(3, 2, 3));
+        store.put(&at, plain.into()).await.unwrap();
+        for deep in [false, true] {
+            let report = check_with(&store, deep, &[&key]).await;
+            assert_eq!(report.whole(), whole, "{}", report.to_text());
+            assert_eq!(state(&report).1, Some((3, 1, 0)));
+            let named = |p: &Problem| p.key == object(&wal(3)).as_ref();
+            assert_eq!(report.problems.iter().any(named), deep && !whole);
+        }
+    }
+}
+
+/// Objects under a number that the app no longer takes.
+#[tokio::test]
+async fn objects_below_the_oldest_number_are_a_problem() {
+    let (store, key, keys) = sealed(Use::Sealed).await;
+    let own = std::slice::from_ref(&key);
+    keys.rotate(own, 0).await.unwrap();
+    assert!(check_with(&store, true, &[&key]).await.whole());
+    let from = keys.current().await.unwrap().unwrap();
+    let to = Current { oldest: 1, ..from };
+    keys.advance(own, from, to).await.unwrap();
+    let report = check_with(&store, false, &[&key]).await;
+    assert_eq!(report.exit_code(), 1);
+    assert!(report.problems[0].detail.contains("4 history objects"));
+}
+
+/// What says that the app is encrypted, or its keys, are gone: a problem of
+/// the app, said once.
+#[tokio::test]
+async fn an_app_whose_keys_or_line_are_gone_is_a_problem() {
+    let (store, key, _) = sealed(Use::Sealed).await;
+    let current = Key::from(format!("{KEYS}current"));
+    store.delete(&current).await.unwrap();
+    for deep in [false, true] {
+        let report = check_with(&store, deep, &[&key]).await;
+        finding(&report, false, KEYS, &["current is missing"]);
+    }
+    let report = check_with(&store, true, &[]).await;
+    finding(&report, false, KEYS, &["is sealed", "current is missing"]);
+    assert_eq!(report.apps[0].restorable, 0);
+
+    let listed: Vec<_> = store
+        .list(Some(&Key::from(KEYS)))
+        .try_collect()
+        .await
+        .unwrap();
+    for meta in listed {
+        store.delete(&meta.location).await.unwrap();
+    }
+    let report = check_with(&store, false, &[&key]).await;
+    finding(&report, false, KEYS, &["4 history objects are encrypted"]);
+    let report = check_with(&store, true, &[]).await;
+    finding(&report, false, KEYS, &["nothing says that the app is"]);
+}
+
+/// Answers every request under `state-keys/` with an error.
+#[derive(Debug)]
+struct NoKeys {
+    inner: Store,
+    error: fn() -> object_store::Error,
+}
+impl NoKeys {
+    fn of(inner: &Store, error: fn() -> object_store::Error) -> Store {
+        Arc::new(Self {
+            inner: Arc::clone(inner),
+            error,
+        })
+    }
+}
+impl std::fmt::Display for NoKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NoKeys")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for NoKeys {
+    async fn put_opts(
+        &self,
+        _: &Key,
+        _: PutPayload,
+        _: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        panic!("verify wrote")
+    }
+    async fn put_multipart_opts(
+        &self,
+        _: &Key,
+        _: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        panic!("verify wrote")
+    }
+    async fn get_opts(
+        &self,
+        path: &Key,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if path.as_ref().contains("/state-keys/") {
+            return Err((self.error)());
+        }
+        self.inner.get_opts(path, options).await
+    }
+    fn delete_stream(
+        &self,
+        _: futures_util::stream::BoxStream<'static, object_store::Result<Key>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Key>> {
+        panic!("verify deleted")
+    }
+    fn list(
+        &self,
+        prefix: Option<&Key>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if prefix.is_some_and(|p| p.as_ref().contains("/state-keys")) {
+            return futures_util::stream::iter([Err((self.error)())]).boxed();
+        }
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Key>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        _: &Key,
+        _: &Key,
+        _: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        panic!("verify copied")
+    }
+}
+
+/// A request that was refused, or not answered, is something unread: never an
+/// app that is not encrypted, and never a problem with the bucket.
+#[tokio::test(start_paused = true)]
+async fn no_answer_is_no_verdict() {
+    let denied = || object_store::Error::PermissionDenied {
+        path: "x".into(),
+        source: "403".into(),
+    };
+    let failed = || object_store::Error::Generic {
+        store: "S3",
+        source: "503".into(),
+    };
+    let plain = whole_bucket().await;
+    let (sealed, key, _) = sealed(Use::Sealed).await;
+
+    // Credentials of before there was anything there to read: noted.
+    for deep in [false, true] {
+        let report = check_with(&NoKeys::of(&plain, denied), deep, &[]).await;
+        assert!(report.whole(), "{}", report.to_text());
+        assert_eq!(state(&report), ("not known", None));
+        assert_eq!(report.notes.len(), 1);
+        assert!(report.notes[0].contains("was not checked"));
+    }
+    // An encrypted object says that they are not enough.
+    let report = check_with(&NoKeys::of(&sealed, denied), true, &[]).await;
+    finding(&report, true, KEYS, &["is sealed", "may not read"]);
+
+    for store in [&plain, &sealed] {
+        for deep in [false, true] {
+            let report = check_with(&NoKeys::of(store, denied), deep, &[&key]).await;
+            finding(&report, true, KEYS, &["may not read"]);
+            for keys in [&[][..], &[&key]] {
+                let report = check_with(&NoKeys::of(store, failed), deep, keys).await;
+                finding(
+                    &report,
+                    true,
+                    KEYS,
+                    &["state-keys", "provider request failed"],
+                );
+                assert_eq!(state(&report), ("not known", None));
+            }
+        }
+    }
+}
+
+/// An app that is not encrypted costs one small request more, and its report
+/// says nothing new, unless a key was given for it.
+#[tokio::test]
+async fn an_app_that_is_not_encrypted_is_verified_as_before() {
+    let store = whole_bucket().await;
+    let report = check_with(&store, true, &[]).await;
+    assert!(report.whole());
+    assert_eq!(report.apps[0].encryption, None);
+    assert!(!report.to_text().contains("encrypted"));
+    let key = SecretsKey::generate().unwrap();
+    let report = check_with(&store, true, &[&key]).await;
+    assert!(report.whole());
+    assert_eq!(state(&report), ("not encrypted", Some((0, 4, 0))));
+    let json = report.to_json();
+    assert_eq!(json["apps"][0]["encryption"]["plain_objects"], 4);
+    // The count reads the start of each object, and is told as that.
+    let [without, with] = [
+        check_with(&store, false, &[]).await,
+        check_with(&store, false, &[&key]).await,
+    ];
+    assert_eq!(with.objects_read - without.objects_read, 4);
+    assert_eq!(with.bytes_read - without.bytes_read, 4 * 32);
+}
+
+/// One actor, and a sample, are opened too; nothing is counted then.
+#[tokio::test]
+async fn one_actor_and_a_sample_are_opened() {
+    let (store, key, _) = sealed(Use::SealedOnly).await;
+    let of = |actor, sample| Options {
+        app: Some(("acme".into(), "shop".into())),
+        actor,
+        sample,
+        deep: true,
+        secrets: vec![key.clone()],
+    };
+    for options in [of(Some(("c".into(), "a".into())), None), of(None, Some(1))] {
+        let report = verify(Arc::clone(&store), PREFIX, &options).await;
+        assert!(report.whole(), "{}", report.to_text());
+        assert_eq!(report.apps[0].deep_checked, 1);
+        assert_eq!(state(&report), ("encrypted only", None));
+    }
+}

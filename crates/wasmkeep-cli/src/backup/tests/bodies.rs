@@ -24,7 +24,16 @@ async fn verify_with(
     sample: Option<u64>,
     skip: bool,
 ) -> anyhow::Result<()> {
-    verify(store, "", id, sample, skip, &Lanes::many(Settle::new())).await
+    verify(
+        store,
+        "",
+        id,
+        sample,
+        skip,
+        &Default::default(),
+        &Lanes::many(Settle::new()),
+    )
+    .await
 }
 
 async fn report(store: &Store, id: &str) -> (Value, Value) {

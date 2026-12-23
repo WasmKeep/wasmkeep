@@ -682,7 +682,11 @@ async fn went_back(
 fn of_the_app(e: &anyhow::Error) -> bool {
     matches!(
         e.downcast_ref(),
-        Some(history::Error::NeedsKey { .. } | history::Error::Refused(_))
+        Some(
+            history::Error::NeedsKey { .. }
+                | history::Error::Refused(_)
+                | history::Error::Denied(_)
+        )
     )
 }
 
