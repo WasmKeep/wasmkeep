@@ -52,6 +52,10 @@
   hibernation; a count left over from an earlier round is not taken into
   a scale window
   ([section 7](#7-joining-and-how-edges-are-created-found-and-drained)).
+- Amended 2026-12-23 (0.18.0): a live home whose load line is old is still
+  asked to take a cold edge, and a node that refuses a relayed upgrade
+  because the record names another owner is no longer suspected for it
+  ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
 - Date: 2026-11-17
 - Milestone: [Next](../../ROADMAP.md#next), `0.6.0`, "One directory for
   the scaling patterns"
@@ -1479,7 +1483,9 @@ an upgrade kept for a dead or stopping owner (`--failover-wait-secs`),
 and the same with that wait turned off. A client or a front whose
 connect timeout is shorter gives up first and reconnects; its next
 socket joins the same take, so the edge still ends at its home or, if
-the take fails, where a socket lands. A home without room (ADR 0041, section 4), or backed off after a
+the take fails, where a socket lands. A home whose last load line shows no
+room (ADR 0041, section 4; however old that line is while the home is live,
+amendment of 2026-12-23), or backed off after a
 failed take, is not asked; a take that fails suspects and backs it off. ADR 0041's reasons against a take
 at wake-up do not hold here: an edge exists before any socket reaches it
 (the room's `init` creates it before the directory names it), and a
@@ -1683,6 +1689,23 @@ bound:
   record finds the move still recorded, unless it ended meanwhile (the
   target holds the actor, or the take failed and the actor is anybody's
   again, as before).
+- *A home was left out on weak grounds* (amendment of 2026-12-23, seen once
+  on a loaded runner: one edge taken twice in the gaps of its moves home).
+  First, a third node knew the home live, but by a heartbeat older than the
+  three periods its load counts as fresh; that read as "no room", so the
+  node did not ask the home and woke the edge itself. A cold take now goes
+  by the last load line, whatever its age, while the home is live: a home
+  that cannot take the actor answers so. The pass still needs a fresh load
+  to start a move. Second, a node that gets a relayed upgrade for an actor
+  whose record names another owner answered an unmarked `503`, so the
+  sender suspected it, and woke the next edge homed there. It now reads the
+  record once more (its hint may be stale), and a refusal carries
+  `x-wasmkeep-owner-seen`, as for a request since the amendment of
+  2026-11-22; the relaying node removes it from the client's answer. A
+  node of an older version reads the mark already. What is left: a third
+  node that suspects the home for a real failure, or in whose view the
+  home's heartbeat has expired, still wakes the edge in such a gap; the
+  next pass moves it home.
 
 A wake-up is still never refused: a socket waits for its home's answer
 (at most the take's 10 s, its retries after a `503` or a refused handshake at most 2 s), then
@@ -1737,7 +1760,12 @@ second socket woke the edge there and the move ended `taken_elsewhere`);
 a node that doubts the home (suspected, backed off) wakes the edge
 itself in such a gap while the home runs the same instance, and asks the
 home once it restarted, the edge ending there (before, the doubt
-outlived the restart). Unit tests check that a cold take whose upgrade
+outlived the restart); a third node that has not read the home's heartbeat
+for longer than its load counts as fresh, but still knows it live, asks it
+in such a gap; a home that refuses a relayed upgrade since the record names
+another owner is still asked for the next edge, and one whose hint is stale
+opens the socket (each failed before the amendment of 2026-12-23). Unit
+tests check that a cold take whose upgrade
 went away still answers the sockets waiting for it and leaves nothing
 behind. `cluster status` shows the pause.
 

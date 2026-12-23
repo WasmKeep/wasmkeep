@@ -7,9 +7,12 @@ use super::sockets::Refused;
 use super::*;
 
 /// An owner's answer to a relayed upgrade, as the client gets it: without
-/// the node-to-node [`crate::cluster::ACTOR_BUSY`] mark, read already.
+/// the node-to-node marks ([`crate::cluster::ACTOR_BUSY`],
+/// [`crate::cluster::OWNER_SEEN`]), read already.
 fn relayed(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingBody> {
-    response.headers_mut().remove(crate::cluster::ACTOR_BUSY);
+    for mark in [crate::cluster::ACTOR_BUSY, crate::cluster::OWNER_SEEN] {
+        response.headers_mut().remove(mark);
+    }
     response
 }
 
@@ -165,12 +168,15 @@ impl ActorService {
         let home = cluster.spread_home(address)?;
         // A home that cannot take it now: not answering take calls, a take
         // that failed a moment ago (backed off, doubling), or no room by
-        // ADR 0041's candidate conditions.
+        // ADR 0041's candidate conditions, but for the load's age: a live
+        // home whose last heartbeat is old is asked (amendment of
+        // 2026-12-23). Waking the actor here is no safer than asking, and
+        // in the gap of a move home it takes the actor from that move.
         let peer = cluster
             .rebalance_peers()
             .into_iter()
             .find(|p| p.node == home);
-        let room = peer.as_ref().and_then(|p| p.load);
+        let room = peer.as_ref().and_then(|p| p.last_load);
         let instance = peer.as_ref().and_then(|p| p.instance.clone());
         let backed_off = self
             .inner
@@ -319,6 +325,12 @@ impl ActorService {
         let mut ticket = None;
         // A spread actor's home is asked to take it once per upgrade.
         let mut home_asked = false;
+        // Relayed here, and another owner seen: maybe from this node's own
+        // hint, stale now, so the record is read once more, as for a
+        // request (`ActorService::handle`). Still another owner: answered
+        // marked, so the sender does not suspect this node (ADR 0040,
+        // section 14, amendment of 2026-12-23).
+        let mut reread = false;
         // Once, unless the upgrade is kept: then again from here each time
         // it asks for the actor.
         loop {
@@ -330,6 +342,13 @@ impl ActorService {
             if let Some(owner) = remote
                 && let Some(cluster) = &self.inner.cluster
             {
+                if crate::cluster::never_forward(&req) {
+                    self.inner.forget_owner(&address);
+                    if !std::mem::replace(&mut reread, true) {
+                        continue;
+                    }
+                    return crate::cluster::owner_changing(&owner);
+                }
                 match self
                     .hold(cluster, &mut ticket, &owner, &address, deadline, kind)
                     .await
@@ -445,6 +464,13 @@ impl ActorService {
                     }
                     Ok(Err(Some((owner, false)))) => {
                         self.inner.mailboxes.hibernate(&address);
+                        if crate::cluster::never_forward(&req) {
+                            self.inner.forget_owner(&address);
+                            if !std::mem::replace(&mut reread, true) {
+                                continue;
+                            }
+                            return crate::cluster::owner_changing(&owner);
+                        }
                         self.inner.remember_owner(&address, &owner);
                         match self
                             .hold(cluster, &mut ticket, &owner, &address, deadline, kind)

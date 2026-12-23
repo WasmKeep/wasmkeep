@@ -2811,6 +2811,212 @@ async fn a_socket_through_a_third_node_in_a_moves_gap_waits_for_the_take_under_w
     drop(nodes);
 }
 
+/// Three nodes that no rebalance pass of theirs moves anything on, whose
+/// heartbeats stay live for 2.3 s: longer than their load counts as fresh
+/// (three periods, 300 ms). c's bucket is the one returned.
+async fn three_live_past_their_load(
+    store: &Arc<dyn ObjectStore>,
+    dirs: &[tempfile::TempDir],
+) -> (Vec<Node>, Arc<Flaky>) {
+    let watched = Arc::new(Flaky::new(
+        Arc::clone(store),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    ));
+    let seen_by_c: Arc<dyn ObjectStore> = Arc::clone(&watched) as Arc<dyn ObjectStore>;
+    let mut nodes = Vec::new();
+    for (id, dir) in ["a", "b", "c"].into_iter().zip(dirs) {
+        let seen = if id == "c" { &seen_by_c } else { store };
+        nodes.push(
+            room_node(id, dir.path(), seen, |config| {
+                let cluster = config.cluster.as_mut().unwrap();
+                cluster.rebalance_settings = Some(nothing_moves(cluster.heartbeat));
+                cluster.lease = LeaseConfig::new(1_000, 4_000, 200, 2_000).unwrap();
+            })
+            .await,
+        );
+    }
+    for id in ["a", "b", "c"] {
+        wait_drain_line(store, id, "serving").await;
+    }
+    settle().await;
+    (nodes, watched)
+}
+
+/// Asks `node` for `edge` by a plain request, which node `id` answers (it
+/// wakes the edge if nobody holds it).
+async fn asked_on(node: &Node, id: &str, edge: &str) {
+    let path = format!("/actor/edge/{edge}/durable");
+    let r = send_reachable(node.addr, "POST", &path, "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some(id)), "{}", r.body);
+}
+
+/// Moves `edge` to a, whose take calls are held, and returns once its
+/// owner released it and its take waits on a: the gap of the move.
+async fn open_a_moves_gap(store: &Arc<dyn ObjectStore>, a: &Node, edge: &str) {
+    let held = a.service.takes_held_for_tests();
+    a.service.hold_takes_for_tests(true);
+    request_move_of(store, "edge", edge, "a").await;
+    assert!(
+        wait_until(
+            || a.service.takes_held_for_tests() > held,
+            Duration::from_secs(15)
+        )
+        .await,
+        "the move's take never reached a"
+    );
+    assert_eq!(holder(store, "edge", edge).await, None, "not released");
+}
+
+/// A socket opened to `edge` through `node`, in a task of its own.
+fn socket_through(
+    node: &Node,
+    edge: &str,
+) -> tokio::task::JoinHandle<Result<(), tokio_tungstenite::tungstenite::Error>> {
+    let url = format!("ws://{}/actor/edge/{edge}", node.addr);
+    tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio_tungstenite::connect_async(url),
+        )
+        .await
+        .expect("a socket neither opened nor refused")
+        .map(drop)
+    })
+}
+
+/// Waits until c asked a to take `edge`, `asked` take calls having
+/// reached a before; fails if c wakes it instead.
+async fn c_asks_a(store: &Arc<dyn ObjectStore>, a: &Node, edge: &str, asked: u64, why: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while a.service.takes_held_for_tests() == asked {
+        assert_ne!(
+            holder(store, "edge", edge).await.as_deref(),
+            Some("c"),
+            "woken on c: {why}"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "c's take never reached a"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A home whose last heartbeat, still live, is older than its load counts
+/// as fresh is asked all the same to take an edge nobody holds (ADR 0040,
+/// section 14, amendment of 2026-12-23). b moves the edge home to a, whose
+/// takes are held; c, which cannot read a's heartbeat for a while, gets a
+/// socket for it in that gap. It asks a: the edge ends there and c writes
+/// no ownership record. Before, a's old load read as no room: c woke the
+/// edge, and b's move ended `taken_elsewhere`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_whose_load_is_old_is_still_asked_in_a_moves_gap() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, watched) = three_live_past_their_load(&store, &dirs).await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let edge = edge_on("a", &[]);
+    asked_on(b, "b", &edge).await;
+    open_a_moves_gap(&store, a, &edge).await;
+
+    *watched.fail_gets_of.lock().unwrap() = Some("nodes/a".to_owned());
+    let old = || {
+        c.service
+            .peer_seen_for_tests("a")
+            .is_some_and(|(_, serving, fresh)| serving && !fresh)
+    };
+    assert!(
+        wait_until(old, Duration::from_secs(2)).await,
+        "c never read a serving with an old load"
+    );
+    let c_wrote = watched.owner_puts.load(Ordering::SeqCst);
+    let asked = a.service.takes_held_for_tests();
+    let socket = socket_through(c, &edge);
+    c_asks_a(&store, a, &edge, asked, "a's load is old, a is live").await;
+    *watched.fail_gets_of.lock().unwrap() = None;
+    a.service.hold_takes_for_tests(false);
+    socket.await.unwrap().unwrap();
+    assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("a"));
+    assert_eq!(
+        watched.owner_puts.load(Ordering::SeqCst),
+        c_wrote,
+        "c wrote an ownership record"
+    );
+    drop(nodes);
+}
+
+/// A node that refuses a relayed upgrade because the record names another
+/// owner is not suspected for it (ADR 0040, section 14, amendment of
+/// 2026-12-23), as it is not for a request. c moves an edge home to a, and
+/// b takes it in the gap; a socket through c follows the move to a, which
+/// answers `503`. Then a socket for another edge, in the gap of its move
+/// from b to a, reaches c, which still asks a to take it. Before, c
+/// suspected a and woke that edge itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_that_saw_another_owner_is_not_suspected_by_a_relayed_upgrade() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, watched) = three_live_past_their_load(&store, &dirs).await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let next = edge_on("a", &[]);
+    let edge = edge_on("a", &[&next]);
+    asked_on(b, "b", &next).await;
+    asked_on(c, "c", &edge).await;
+    open_a_moves_gap(&store, a, &next).await;
+    open_a_moves_gap(&store, a, &edge).await;
+    // The move's request still stands, and b, the edge's holder now, acts
+    // on it: held before it releases the edge.
+    b.service.hold_move_jobs_for_tests(true);
+    asked_on(b, "b", &edge).await;
+
+    let refused = socket_through(c, &edge).await.unwrap();
+    let Err(tokio_tungstenite::tungstenite::Error::Http(answer)) = refused else {
+        panic!("not refused by a, which reads b as the owner: {refused:?}");
+    };
+    assert_eq!(answer.status().as_u16(), 503);
+    assert!(
+        !answer.headers().contains_key("x-wasmkeep-owner-seen"),
+        "the nodes' mark reached the client: {answer:?}"
+    );
+
+    let c_wrote = watched.owner_puts.load(Ordering::SeqCst);
+    let asked = a.service.takes_held_for_tests();
+    let socket = socket_through(c, &next);
+    c_asks_a(&store, a, &next, asked, "it suspects a, which answered").await;
+    a.service.hold_takes_for_tests(false);
+    socket.await.unwrap().unwrap();
+    assert_eq!(holder(&store, "edge", &next).await.as_deref(), Some("a"));
+    assert_eq!(
+        watched.owner_puts.load(Ordering::SeqCst),
+        c_wrote,
+        "c wrote an ownership record"
+    );
+    b.service.hold_move_jobs_for_tests(false);
+    drop(nodes);
+}
+
+/// The same refusal from a stale hint: a relayed a request to the edge on
+/// c less than a second before c moves it to a. A socket that follows the
+/// move there finds the record read again, naming nobody, and opens on a
+/// (ADR 0040, section 14, amendment of 2026-12-23). Before, a answered
+/// `503` from its hint, and c suspected it. (Past the hint's second, on a
+/// slow machine, a reads the record either way.)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_that_follows_a_move_is_not_refused_from_a_stale_hint() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _) = three_live_past_their_load(&store, &dirs).await;
+    let (a, c) = (&nodes[0], &nodes[2]);
+    let edge = edge_on("a", &[]);
+    asked_on(c, "c", &edge).await;
+    asked_on(a, "c", &edge).await; // relayed: a's hint names c
+    open_a_moves_gap(&store, a, &edge).await;
+    socket_through(c, &edge).await.unwrap().unwrap();
+    assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("a"));
+    a.service.hold_takes_for_tests(false);
+    drop(nodes);
+}
+
 /// A doubt about a node (a suspicion, a target backed off after a failed
 /// take) concerns the instance that failed (ADR 0040, section 14,
 /// amendment of 2026-12-05). c doubts a, the home of two edges held on b.
