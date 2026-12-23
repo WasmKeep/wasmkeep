@@ -973,7 +973,8 @@ bucket, at most 16 tenures every ten minutes. Its bytes go in two cases:
 
 - **The actor's ownership record shows the tenure over** (since 0.18.1):
   the tenure ended, and the record names no witness for it any more; or the
-  record was removed with the actor. Its writes reached the bucket, or their
+  record was removed with the actor, in the bucket this node has used since
+  the tenure began. Its writes reached the bucket, or their
   loss was accepted, and no takeover will ask for them.
 - **The bucket shows every segment the tenure holds**: the last one with
   the same bytes, each earlier one listed.

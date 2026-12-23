@@ -63,7 +63,7 @@ mod load;
 mod memory;
 mod moving;
 mod rebalancing;
-mod reclaim;
+pub(crate) mod reclaim;
 mod removal;
 mod requests;
 mod restores;

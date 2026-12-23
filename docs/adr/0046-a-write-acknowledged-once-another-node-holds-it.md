@@ -551,8 +551,9 @@ tail w 0123456789abcdef0123456789abcdef 42
   - an idle expiry and the idle sweep leave the actor alone;
   - `verify` does not judge its recorded head against the history;
   - an export with `--require-owner-match` refuses it.
-- A whole-app restore replaces the records with the backup's state. It
-  discards the pointer on purpose and says so for each actor.
+- A whole-app restore removes the ownership records with the state it
+  replaces, and writes none: each actor's first one after it is new (ADR
+  0033). It discards the pointers on purpose and says so for each actor.
 
 ## The owner's side, as built
 
@@ -1804,8 +1805,8 @@ generation N is **over** (`takeover::tenure_over`) if:
    tail of generation N or below.
 
 A tenure of an actor that has **no record** is over once the app's
-generation floor (ADR 0045), read once a pass, is at N or above
-(`takeover::removed_over`).
+generation floor (ADR 0045) is at N or above (`takeover::removed_over`), on
+the ground given under "An absent record" below.
 
 Then what the store holds of it, up to the segment judged, goes as a
 landing told there would have dropped it: the mark first, in steps, each
@@ -1875,6 +1876,22 @@ wrong do not:
 - an actor back since: its record is there, of a generation above the
   floor of its removal.
 
+**Of this bucket, and twice.** A store is on the node's disk, and outlives
+the bucket it was filled from. Every other ground reads something that names
+the tenure; an absence is also what any other bucket shows, one with the
+same app and a high enough floor included. So this ground takes the guard of
+the local reclaim (ADR 0054, amendment 25), its marker included: the bucket
+root is the one the marker names, by its place and its own id, its
+generation floor never went down, and the tenure began (its `base` file)
+after the marker's time; the node's lease is valid; and the app is not
+deleted, restoring, or of another epoch. A change of root dates the marker
+again, after every tenure on the disk. Those stay, whatever the new root
+shows, and so do the ones from before the marker was first written. A bucket
+cloned outside WasmKeep carries the same id, as for the reclaim.
+
+One absence is not enough either: the record must be absent again at the
+next judgment, an hour later at least.
+
 **Names held by a digest.** A witness holds an actor whose key has an escape
 (a capital, `:`, `@`, a space, an accent) or was shortened under a digest of
 its name, and the owner's call carries nothing else. Its record cannot be
@@ -1885,8 +1902,8 @@ ownership records of the class for the digests due, once for all of them:
 all are found. A name found is kept in memory while the store holds bytes of
 the actor, and its tenures are judged like any other. A digest that a whole
 listing did not show is looked for again a day later. Two such listings,
-both begun with the tenure on the store, stand for the absent record, if
-they met no key this version cannot read. Nothing of this is new on the wire
+both begun with the tenure on the store, stand for the two absences, if
+they met no key this version cannot read; the same guard applies. Nothing of this is new on the wire
 or on disk, so it also covers what an older owner or store left. A store
 with no such tenure due lists nothing.
 
@@ -1895,7 +1912,7 @@ pass's 16 places.
 
 **What keeps the bytes**: a tenure still held, whatever its owner has told;
 a tail not resolved, in whatever later record carries it; a record that
-cannot be read, or a removal's mark; no record under a floor below N; a
+cannot be read, or a removal's mark; no record without the ground above; a
 record below the tenure's generation (another incarnation's); a bucket that
 does not answer; an app this node no longer serves.
 
@@ -1924,7 +1941,10 @@ the takeover is told "behind" until the loss is accepted.
 - `cluster::witness::tests`, on digests: names of each kind found in one
   listing, a page at a time, under each prefix; no listing at rest; one that
   fails goes on; two that missed an earlier tenure say nothing of a later
-  one; tenures not found leave the 16 places to the others.
+  one; tenures not found leave the 16 places to the others. On an absent
+  record: another bucket with the same app and a floor takes nothing that
+  began before; nor does this one without a valid lease, under a restore's
+  fence, below the removal's upgrade floor, or with a floor gone down.
 - `tests/witness_sweep.rs`: only up to the segment judged; a tenure of the
   same name known again is left; cut at each disk step.
 - `tests/cluster/witness_sweep.rs`, on three nodes: a landing lost, the

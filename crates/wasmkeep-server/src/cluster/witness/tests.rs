@@ -1166,7 +1166,7 @@ async fn a_sweep_lists_and_reads_the_history_where_its_uploaders_wrote_it() {
                 .unwrap();
         }
         let read = c
-            .witness_sweep_read(Some(tail), &held, &PassFloor::new())
+            .witness_sweep_read(Some(tail), &held, &Removed::default())
             .await
             .unwrap();
         assert_eq!(
@@ -1188,7 +1188,7 @@ async fn a_sweep_lists_and_reads_the_history_where_its_uploaders_wrote_it() {
             .await
             .unwrap();
         assert_eq!(
-            c.witness_sweep_read(Some(tail), &held, &PassFloor::new())
+            c.witness_sweep_read(Some(tail), &held, &Removed::default())
                 .await
                 .unwrap()
                 .last,
@@ -1763,7 +1763,17 @@ struct Rig {
 const RIG_AGE: Duration = Duration::from_secs(3600);
 
 impl Rig {
-    fn new(prefix: &str) -> Self {
+    /// A node that serves the app at the removal's upgrade floor, its lease
+    /// valid, the reclaim's marker of this bucket root written.
+    async fn new(prefix: &str) -> Self {
+        let rig = Self::over(prefix, tempfile::tempdir().unwrap());
+        rig.starts().await;
+        rig
+    }
+
+    /// [`Self::new`] over the data directory `dir`, before the first pass
+    /// of the reclaim.
+    fn over(prefix: &str, dir: tempfile::TempDir) -> Self {
         let bucket = Listed::new();
         let mut config = super::super::ClusterConfig::new(
             "n1",
@@ -1776,14 +1786,34 @@ impl Rig {
             &wasmkeep_cluster::state_root::StateRoot::new("ignored/", "acme", "blog"),
         )
         .unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        c.validity.set_until(Some(u64::MAX));
+        c.set_removal_epoch(&crate::blobs::epoch(None, None));
         let w = Witness::open(dir.path(), "acme/blog").unwrap();
+        w.set_marker_dir(dir.path().join("local"));
         Self {
             bucket,
             c,
             w,
             _dir: dir,
         }
+    }
+
+    /// What the reclaim's first pass does: the marker of this root, written
+    /// or found.
+    async fn starts(&self) {
+        let floor = wasmkeep_cluster::app_format::floor::encode(wasmkeep_cluster::removal::SINCE);
+        let key = wasmkeep_cluster::app_format::floor::key_of(self.c.state_root());
+        use object_store::ObjectStoreExt as _;
+        self.bucket
+            .put(&super::super::StorePath::from(key), floor.into())
+            .await
+            .unwrap();
+        let (dir, app) = (self._dir.path(), "acme/blog");
+        removed_ground(&self.c, &dir.join("local"), &folder_of(dir, app))
+            .await
+            .unwrap();
+        // The marker's time is a wall clock's, and its test is strict.
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     fn address(class: &str, name: &str) -> wasmkeep_runtime::ActorAddress {
@@ -1853,7 +1883,7 @@ impl Rig {
 #[tokio::test(start_paused = true)]
 async fn digest_names_are_found_in_one_listing_and_swept() {
     for prefix in ["", "p", "p/"] {
-        let rig = Rig::new(prefix);
+        let rig = Rig::new(prefix).await;
         let long = "x".repeat(250);
         let long_escaped = "É".repeat(100);
         let names = ["Room", "a:b", "a@b", "a b", "é", &long, &long_escaped];
@@ -1906,7 +1936,7 @@ async fn digest_names_are_found_in_one_listing_and_swept() {
 /// digest, and once such a name is known, whatever the record says.
 #[tokio::test(start_paused = true)]
 async fn a_node_without_a_digest_to_find_lists_nothing() {
-    let rig = Rig::new("p");
+    let rig = Rig::new("p").await;
     assert!(!rig.holds("chat", "plain"));
     rig.record("chat", "plain", 1).await;
     for _ in 0..3 {
@@ -1941,7 +1971,7 @@ async fn a_node_without_a_digest_to_find_lists_nothing() {
 /// is done, another class's starts over.
 #[tokio::test(start_paused = true)]
 async fn a_listing_of_names_that_fails_goes_on_where_it_stopped() {
-    let rig = Rig::new("");
+    let rig = Rig::new("").await;
     for name in ["Aa", "Bb", "Cc", "Zz"] {
         rig.record("chat", name, 4).await;
     }
@@ -1980,7 +2010,7 @@ async fn a_listing_of_names_that_fails_goes_on_where_it_stopped() {
 /// read, two whole listings a day apart stand for the absent record.
 #[tokio::test(start_paused = true)]
 async fn a_removed_actors_tenure_is_swept_under_the_floor() {
-    let rig = Rig::new("p");
+    let rig = Rig::new("p").await;
     assert!(!rig.holds("chat", "plain"));
     assert!(rig.holds("chat", "Room"));
     tokio::time::advance(RIG_AGE).await;
@@ -1988,8 +2018,16 @@ async fn a_removed_actors_tenure_is_swept_under_the_floor() {
     assert_eq!(rig.bucket.lists().len(), 2, "the class, and a history");
     rig.floor(1).await;
     tokio::time::advance(RIG_AGE).await;
-    assert_eq!(rig.sweep().await, (1, 0), "the plain one, by its key");
-    assert!(rig.bucket.lists().is_empty(), "looked for a day later");
+    assert_eq!(rig.sweep().await, (0, 1), "absent once");
+    tokio::time::advance(RIG_AGE).await;
+    assert_eq!(rig.sweep().await, (1, 0), "the plain one, absent again");
+    assert!(
+        rig.bucket
+            .lists()
+            .iter()
+            .all(|(of, _)| of.contains("/actors/")),
+        "looked for a day later"
+    );
     tokio::time::advance(SWEEP_NAMES_AGAIN).await;
     // A key it cannot read may be the actor's: this listing proves nothing.
     let odd = rig.c.record_key("chat", "%zz");
@@ -2010,7 +2048,7 @@ async fn a_removed_actors_tenure_is_swept_under_the_floor() {
 /// the floor has risen above it since (another actor was removed).
 #[tokio::test(start_paused = true)]
 async fn a_listing_that_missed_an_earlier_tenure_says_nothing_of_a_later_one() {
-    let rig = Rig::new("");
+    let rig = Rig::new("").await;
     assert!(rig.holds("chat", "Room"));
     tokio::time::advance(RIG_AGE).await;
     assert_eq!(rig.sweep().await, (0, 0));
@@ -2034,7 +2072,7 @@ async fn a_listing_that_missed_an_earlier_tenure_says_nothing_of_a_later_one() {
     for i in 0..9 {
         rig.record("chat", &format!("A{i}"), 7).await;
     }
-    for _ in 0..30 {
+    for _ in 0..80 {
         tokio::time::advance(RIG_AGE).await;
         rig.sweep().await;
     }
@@ -2052,7 +2090,7 @@ async fn a_listing_that_missed_an_earlier_tenure_says_nothing_of_a_later_one() {
 /// B2: tenures that cannot be judged take none of a pass's places.
 #[tokio::test(start_paused = true)]
 async fn digests_not_found_leave_the_sweeps_places_to_the_others() {
-    let rig = Rig::new("");
+    let rig = Rig::new("").await;
     for i in 0..SWEEP_TENURES + 4 {
         assert!(rig.holds("chat", &format!("Gone{i}")));
     }
@@ -2069,7 +2107,7 @@ async fn digests_not_found_leave_the_sweeps_places_to_the_others() {
 #[tokio::test(start_paused = true)]
 async fn a_drop_says_what_showed_it() {
     use wasmkeep_cluster::node_lease::OwnerRecord;
-    let rig = Rig::new("");
+    let rig = Rig::new("").await;
     for name in ["over", "lost", "gone"] {
         assert!(!rig.holds("chat", name));
     }
@@ -2097,12 +2135,128 @@ async fn a_drop_says_what_showed_it() {
         .put(&super::super::StorePath::from(segment), vec![5; 32].into())
         .await
         .unwrap();
-    tokio::time::advance(RIG_AGE).await;
-    // The digest's name is on the class's second page.
-    let first = rig.sweep().await;
-    let second = rig.sweep().await;
-    assert_eq!((first.0 + second.0, first.1 + second.1), (4, 0));
+    let mut dropped = 0;
+    for _ in 0..3 {
+        // The digest's name is on the class's second page, and an absent
+        // record is asked for twice.
+        tokio::time::advance(RIG_AGE).await;
+        dropped += rig.sweep().await.0;
+    }
+    assert_eq!(dropped, 4);
     for outcome in ["over", "loss_accepted", "removed", "dropped"] {
         assert_eq!(Rig::outcome(outcome), 1, "{outcome}");
+    }
+}
+
+/// A store outlives its bucket on the node's disk. Judged against another
+/// one that has the same app, a floor above its tenures and none of their
+/// records, it keeps them, for good: they are not known to be of that root.
+/// What began since goes as any removed actor's.
+#[tokio::test(start_paused = true)]
+async fn another_bucket_with_a_floor_takes_no_tenure_for_removed() {
+    let here = Rig::new("p").await;
+    assert!(!here.holds("chat", "plain"));
+    assert!(here.holds("chat", "Room"));
+    here.record("chat", "plain", 1).await;
+    here.record("chat", "Room", 1).await;
+    tokio::time::advance(RIG_AGE).await;
+    assert_eq!(here.sweep().await, (0, 2), "held by their owners");
+    let Rig {
+        bucket, w, _dir, ..
+    } = here;
+    drop(w);
+    // The node is given another bucket: other actors, a floor.
+    let elsewhere = Rig::over("p", _dir);
+    elsewhere.starts().await;
+    elsewhere.record("chat", "other", 9).await;
+    elsewhere.floor(9).await;
+    assert!(!elsewhere.holds("chat", "since"));
+    let mut dropped = 0;
+    for _ in 0..80 {
+        tokio::time::advance(RIG_AGE).await;
+        dropped += elsewhere.sweep().await.0;
+    }
+    assert_eq!(
+        (dropped, elsewhere.held()),
+        (1, 2),
+        "what began there alone"
+    );
+    drop(bucket);
+}
+
+/// The ground of a removal: with the node's lease not valid, the app under a
+/// restore's fence, below the removal's upgrade floor, or a generation floor
+/// that went down, no absent record is taken for one.
+#[tokio::test(start_paused = true)]
+async fn an_absent_record_is_no_removal_without_its_ground() {
+    let floors = wasmkeep_cluster::app_format::floor::key_of(
+        &wasmkeep_cluster::state_root::StateRoot::new("", "acme", "blog"),
+    );
+    for case in ["lease", "restoring", "upgrade floor", "rolled back", "none"] {
+        let rig = Rig::new("").await;
+        rig.floor(9).await;
+        assert!(!rig.holds("chat", "plain"));
+        match case {
+            "lease" => {
+                // Asked at once: the node renews it on its own.
+                let dirs = (
+                    rig._dir.path().join("local"),
+                    folder_of(rig._dir.path(), "acme/blog"),
+                );
+                assert!(
+                    removed_ground(&rig.c, &dirs.0, &dirs.1)
+                        .await
+                        .unwrap()
+                        .is_some()
+                );
+                rig.c.validity.set_until(None);
+                assert_eq!(removed_ground(&rig.c, &dirs.0, &dirs.1).await, Ok(None));
+                continue;
+            }
+            "restoring" => rig.put("apps/acme/blog/restoring", b"x".to_vec()).await,
+            "upgrade floor" => {
+                let old = wasmkeep_cluster::app_format::floor::Minor {
+                    major: 0,
+                    minor: 14,
+                };
+                rig.put(&floors, wasmkeep_cluster::app_format::floor::encode(old))
+                    .await;
+                // Read again: a node keeps what it read once.
+                let (dir, bucket) = (rig._dir, rig.bucket);
+                drop((rig.w, rig.c));
+                let mut again = Rig::over("", dir);
+                let mut config = super::super::ClusterConfig::new(
+                    "n1",
+                    "http://n1",
+                    Arc::clone(&bucket) as Arc<dyn object_store::ObjectStore>,
+                );
+                config.prefix = String::new();
+                again.c = Cluster::new(
+                    &config,
+                    &wasmkeep_cluster::state_root::StateRoot::new("ignored/", "acme", "blog"),
+                )
+                .unwrap();
+                again.bucket = bucket;
+                again.c.validity.set_until(Some(u64::MAX));
+                again.c.set_removal_epoch(&crate::blobs::epoch(None, None));
+                for _ in 0..4 {
+                    tokio::time::advance(RIG_AGE).await;
+                    assert_eq!(again.sweep().await, (0, 1), "{case}");
+                }
+                continue;
+            }
+            "rolled back" => {
+                tokio::time::advance(RIG_AGE).await;
+                assert_eq!(rig.sweep().await, (0, 1), "the floor is seen at 9");
+                rig.floor(4).await;
+            }
+            _ => {}
+        }
+        let mut dropped = 0;
+        for _ in 0..4 {
+            tokio::time::advance(RIG_AGE).await;
+            dropped += rig.sweep().await.0;
+        }
+        assert_eq!(dropped, usize::from(case == "none"), "{case}");
     }
 }

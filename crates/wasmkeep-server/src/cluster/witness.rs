@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
+use crate::actor::reclaim::{Ground, removed_ground};
 use http_body_util::BodyExt;
 use hyper::{Request, Response, StatusCode};
 use wasmkeep_cluster::takeover::Over;
@@ -110,9 +111,20 @@ pub(crate) struct SweepRead {
     pub(crate) over: Option<Over>,
 }
 
-/// The app's generation floor, read once a pass, by the first tenure whose
-/// actor has no record.
-pub(crate) type PassFloor = tokio::sync::OnceCell<u64>;
+/// What an absent record rests on this pass, read once, by the first tenure
+/// whose actor has none: [`removed_ground`].
+#[derive(Debug, Default)]
+pub(crate) struct Removed {
+    /// The folder of the reclaim's marker, and the app's in the store:
+    /// `None` takes no actor for removed.
+    dirs: Option<(PathBuf, PathBuf)>,
+    ground: tokio::sync::OnceCell<Option<Ground>>,
+}
+
+/// The folder of `app`'s tenures in the witness store over `data`.
+pub(crate) fn folder_of(data: &Path, app: &str) -> PathBuf {
+    data.join("witness").join("tenures").join(app)
+}
 
 /// What a sweep knows of the actors this store holds by a digest of their
 /// name (`witness_client::witness_actor`): their keys, once a listing of
@@ -128,6 +140,9 @@ struct Names {
     missed: BTreeMap<Looked, (tokio::time::Instant, u32)>,
     /// The listing under way.
     at: Option<Search>,
+    /// The tenures whose actor had no record, on the ground of a removal,
+    /// at the judgment before this one.
+    absent: std::collections::BTreeSet<Looked>,
 }
 
 /// A listing of a class's ownership records for the names of digests, over
@@ -214,6 +229,8 @@ static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
 pub(crate) struct NodeStore {
     /// The store's id: drawn once, never replaced.
     id: StoreId,
+    /// The data directory it is in.
+    data: PathBuf,
     /// The store and what its calls need. Held across a call's fsyncs, so
     /// nothing that only reads a count takes it ([`Shares`]).
     state: Mutex<State>,
@@ -343,6 +360,9 @@ pub(crate) struct Witness {
     drain_waits: Mutex<Option<(tokio::time::Instant, bool)>>,
     /// The names behind the digests its sweep judges.
     names: Mutex<Names>,
+    /// The folder of the reclaim's marker of this bucket root
+    /// ([`crate::actor::reclaim::MARKER`]), once the node serves.
+    marker_dir: std::sync::OnceLock<PathBuf>,
     /// What a test runs between two steps of a sweep.
     #[cfg(test)]
     between_steps: Mutex<StepHook>,
@@ -450,6 +470,7 @@ impl Witness {
                 let closed = Arc::new(Closed::default());
                 let node = Arc::new(NodeStore {
                     id: store.id(),
+                    data: data.clone(),
                     shares: Mutex::new(Shares {
                         apps: BTreeMap::new(),
                         used,
@@ -489,6 +510,7 @@ impl Witness {
             node_draining: std::sync::atomic::AtomicBool::new(false),
             drain_waits: Mutex::new(None),
             names: Mutex::default(),
+            marker_dir: std::sync::OnceLock::new(),
             #[cfg(test)]
             between_steps: Mutex::new(StepHook::default()),
         })
@@ -986,14 +1008,52 @@ impl Witness {
         self.find_names(cluster, age).await;
         // Read after the tenures of this pass are judged, like all it
         // reads: a floor of before a tenure began would be of nothing.
-        let floor = PassFloor::new();
-        let floor = &floor;
+        let removed = Removed {
+            dirs: self
+                .marker_dir
+                .get()
+                .map(|dir| (dir.clone(), folder_of(&self.node.data, &self.app))),
+            ..Removed::default()
+        };
+        let removed = &removed;
         self.sweep_with(age, |tail, held| async move {
-            cluster
-                .witness_sweep_read(tail.as_deref(), &held, floor)
-                .await
+            let read = cluster
+                .witness_sweep_read(tail.as_deref(), &held, removed)
+                .await?;
+            Ok(self.absent_twice(tail.is_some(), &held, read))
         })
         .await
+    }
+
+    /// `read`, but an absent record by its key takes the tenure's actor for
+    /// removed only if the judgment before this one did too, an age ago at
+    /// least; as for a digest, that two listings stand for.
+    fn absent_twice(&self, by_key: bool, held: &Held, mut read: SweepRead) -> SweepRead {
+        let looked = (held.actor.clone(), held.generation, held.serial());
+        let mut names = self.names();
+        if read.over != Some(Over::Removed) {
+            names.absent.remove(&looked);
+        } else if by_key && names.absent.insert(looked) {
+            read.over = None;
+        }
+        // Two listings missed this one, and it is not known to be of this
+        // root: it takes a place again only after two more.
+        if !by_key
+            && read.over.is_none()
+            && let Some((_, times)) =
+                names
+                    .missed
+                    .get_mut(&(held.actor.clone(), held.generation, held.serial()))
+        {
+            *times = 0;
+        }
+        read
+    }
+
+    /// Where the reclaim keeps the marker of the bucket root this node is at
+    /// (once, before the sweep starts).
+    pub(crate) fn set_marker_dir(&self, dir: PathBuf) {
+        let _ = self.marker_dir.set(dir);
     }
 
     fn names(&self) -> std::sync::MutexGuard<'_, Names> {
@@ -1100,6 +1160,7 @@ impl Witness {
         };
         for meta in page.objects {
             let Some(segment) = meta.key.strip_prefix(&folder) else {
+                search.unread = true;
                 continue;
             };
             match key_name(segment) {
@@ -1207,7 +1268,10 @@ impl Witness {
                 .collect();
             s.quiet
                 .retain(|(actor, generation), _| holding.contains(&(actor.as_str(), *generation)));
-            let names = self.names();
+            let mut names = self.names();
+            names
+                .absent
+                .retain(|(actor, generation, _)| holding.contains(&(actor.as_str(), *generation)));
             let mut due: Vec<Due> = held
                 .iter()
                 .filter(|h| h.actor.starts_with(&prefix))
@@ -1429,6 +1493,45 @@ pub(crate) async fn sweep_loop(witness: std::sync::Weak<Witness>, cluster: Weak<
 /// of that name the store knows ([`Held::serial`]).
 type Looked = (String, u64, u64);
 
+impl Removed {
+    /// `held`'s actor has no record: whether its tenure is over by that,
+    /// under this pass's ground ([`Ground`]).
+    async fn over(&self, cluster: &Cluster, held: &Held) -> Result<Option<Over>, String> {
+        let Some((marker, tenures)) = &self.dirs else {
+            return Ok(None);
+        };
+        let ground = self
+            .ground
+            .get_or_try_init(|| removed_ground(cluster, marker, tenures))
+            .await?;
+        let Some(ground) = ground else {
+            return Ok(None);
+        };
+        if !wasmkeep_cluster::takeover::removed_over(ground.floor, held.generation) {
+            return Ok(None);
+        }
+        // When the tenure began, by the file that is written once then.
+        let base = tenures
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join(format!("{}@{:016x}/base", held.actor, held.generation)));
+        let began = tokio::task::spawn_blocking(move || {
+            fs::symlink_metadata(base?)
+                .ok()?
+                .modified()
+                .ok()?
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .ok()
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(began
+            .is_some_and(|at| at > ground.since_ms)
+            .then_some(Over::Removed))
+    }
+}
+
 impl Names {
     /// Two whole listings, a day apart, each begun with `held`'s tenure on
     /// the store, showed no record of its actor: it had one when the tenure
@@ -1556,7 +1659,7 @@ impl Cluster {
     /// What the bucket shows of `held`'s tenure, for the actor whose keys
     /// end in `tail` (`None`: its record is known gone). First whether its
     /// ownership record, or its absence under the app's generation floor
-    /// (`floor`, read once a pass), shows the tenure over (#622): then
+    /// (`removed`), shows the tenure over (#622): then
     /// nothing more is read. Otherwise, in its history, its segment keys
     /// from the tenure's first held segment to its last held one (#621),
     /// and, if the last held segment's key is listed, what the bucket holds
@@ -1566,12 +1669,12 @@ impl Cluster {
         &self,
         tail: Option<&str>,
         held: &Held,
-        floor: &PassFloor,
+        removed: &Removed,
     ) -> Result<SweepRead, String> {
         // Read after the judgment, so never an earlier incarnation's record
         // for a tenure of a later one; and the drop checks that the tenure
         // is still the one judged.
-        let over = self.witness_sweep_over(tail, held, floor).await?;
+        let over = self.witness_sweep_over(tail, held, removed).await?;
         let Some(tail) = tail.filter(|_| over.is_none()) else {
             return Ok(SweepRead {
                 over,
@@ -1600,28 +1703,10 @@ impl Cluster {
         &self,
         tail: Option<&str>,
         held: &Held,
-        floor: &PassFloor,
+        removed: &Removed,
     ) -> Result<Option<Over>, String> {
-        let removed = async || {
-            let read = async {
-                let key = wasmkeep_cluster::generation_floor::key(&self.root);
-                let (floor, _) = wasmkeep_cluster::generation_floor::read(&self.control_keys, &key)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok::<_, String>(floor.generation)
-            };
-            let floor = floor
-                .get_or_try_init(async || {
-                    tokio::time::timeout(SWEEP_READ, read)
-                        .await
-                        .map_err(|_| "no answer".to_owned())?
-                })
-                .await?;
-            let over = wasmkeep_cluster::takeover::removed_over(*floor, held.generation);
-            Ok(over.then_some(Over::Removed))
-        };
         let Some(tail) = tail else {
-            return removed().await;
+            return removed.over(self, held).await;
         };
         let key = self.location(&self.root.key(super::Family::Owners, tail));
         let read = async {
@@ -1632,7 +1717,7 @@ impl Cluster {
         };
         let body = match tokio::time::timeout(SWEEP_READ, read).await {
             Err(_) => return Err("no answer".into()),
-            Ok(Err(object_store::Error::NotFound { .. })) => return removed().await,
+            Ok(Err(object_store::Error::NotFound { .. })) => return removed.over(self, held).await,
             Ok(Err(e)) => return Err(e.to_string()),
             Ok(Ok(body)) => body,
         };
