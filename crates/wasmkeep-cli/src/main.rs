@@ -147,6 +147,9 @@ fn assets_collect_in(
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    // It deletes from the app: refused as a deploy is (ADR 0043, sections 3
+    // and 5).
+    rt.block_on(app.check_writer())?;
     let (versions, assets) = rt.block_on(app.collect(
         wasmkeep_server::apps::KEEP_PREVIOUS,
         std::time::Duration::from_secs(args.version_retention_secs),
