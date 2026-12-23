@@ -276,6 +276,10 @@ actor speaks again, everything it said before is over.
   before it runs again; retry`, with the seconds left in `Retry-After`.
 - **In the first moment** it can be `503` with `Retry-After: 1` and another text,
   while the node ends its previous hold of the actor. Clients retry it alike.
+- **Clients with an open WebSocket** were disconnected before the rows were
+  replaced: code 1012, `actor restored`. When they connect again they get that
+  `503` in place of the 101. A browser shows it as a connection that failed, with no
+  status: let the page try again with a growing pause, for a minute at least.
 - **Its alarms** wait, and then fire.
 - **If its node stops or the actor moves meanwhile,** the next node waits from the
   start, by its own clock.

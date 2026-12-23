@@ -7,7 +7,7 @@ use super::*;
 use futures_util::SinkExt as _;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path as Key;
-use wasmkeep_cluster::restore_wait::{KEY, UNMARKED_FOR_MS, over, waiting};
+use wasmkeep_cluster::restore_wait::{KEY, over, waiting};
 
 use super::incarnations::{
     Stage, Store, count, edited, incarnation, node_as, node_t, replace_history, restore,
@@ -378,11 +378,11 @@ async fn a_failed_restore_changes_nothing() {
     assert_eq!(incarnation(b.addr, "x").await, old);
 }
 
-/// What an `actor restore` to `stage` by a node of 0.18, asked at `at`,
-/// leaves: counted, and no mark of its own.
-fn restored_by_0_18(stage: &Stage, at: u64) -> Stage {
+/// What an `actor restore` to `stage` by a node of 0.18 leaves: counted, and
+/// no mark of its own.
+fn restored_by_0_18(stage: &Stage) -> Stage {
     edited("x", stage, |db| {
-        let marker = format!("{at} 00000000000000e8");
+        let marker = format!("{} 00000000000000e8", now_ms());
         db.set_meta("operator_restore", &marker).unwrap();
         db.set_meta("restore_counted", &marker).unwrap();
         db.set_meta("restores", "1").unwrap();
@@ -392,8 +392,8 @@ fn restored_by_0_18(stage: &Stage, at: u64) -> Stage {
 }
 
 /// A restore that an older node carried out left no mark. One of 0.17 is
-/// known by its missing count, and begins another life at `.1`; one of 0.18
-/// by its time, if it was lately: long ago, it waits for nothing.
+/// known by its missing count: the actor waits, and begins another life at
+/// `.1`. One of 0.18 is counted, and reads as any restore that is over.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restore_by_an_older_node_is_waited_for() {
     let store: Store = Arc::new(InMemory::new());
@@ -407,12 +407,10 @@ async fn a_restore_by_an_older_node_is_waited_for() {
     let stale = edited("x", &stage, |db| {
         db.set_meta(KEY, &over("900 00000000000000e0")).unwrap();
     });
-    let now = now_ms();
-    let marker = format!("{now} 00000000000000e7");
+    let marker = format!("{} 00000000000000e7", now_ms());
     for (i, (left, waited)) in [
         (restored_by_0_17("x", &stale, &marker), true),
-        (restored_by_0_18(&stale, now), true),
-        (restored_by_0_18(&stage, now - UNMARKED_FOR_MS - 1), false),
+        (restored_by_0_18(&stale), false),
     ]
     .into_iter()
     .enumerate()
@@ -466,6 +464,108 @@ async fn an_actor_deleted_while_it_waits_begins_at_once() {
     assert_eq!(r.body.trim(), format!("{own} wasi=unset"));
 }
 
+/// Deleted while it waits by another node than the first that had it wait:
+/// once that node has the actor back, a new life, it remembers no wait of it.
+/// Whether the new life began on the other node, or begins here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_forgets_the_wait_of_an_actor_deleted_elsewhere() {
+    for begun_elsewhere in [true, false] {
+        let store: Store = Arc::new(InMemory::new());
+        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let long = |config: &mut ActorConfig| {
+            config.cluster.as_mut().unwrap().restore_wait = Some(Duration::from_secs(60));
+        };
+        let a = waits_with("a", dirs.0.path(), &store, long).await;
+        let b = waits_with("b", dirs.1.path(), &store, long).await;
+        settle().await;
+        write(a.addr).await;
+        let old = incarnation(a.addr, "x").await;
+        let stage = actor_restore_stage(&store, "x").await;
+        restore(&store, "x", 1, &stage).await;
+        refused(a.addr, ASK).await;
+        request_move(&store, "x", "b").await;
+        eventually("moved", async || {
+            holder(&store, "t", "x").await.as_deref() == Some("b")
+        })
+        .await;
+        refused(b.addr, ASK).await;
+        request_delete_of(&store, "t", "x").await;
+        eventually("the delete", async || {
+            let replaced = actor_restore_meta(&store, "x", "replaced").await;
+            replaced.is_some_and(|r| r.starts_with("delete "))
+        })
+        .await;
+        if begun_elsewhere {
+            first_answer(b.addr, &old).await;
+            write(b.addr).await;
+        }
+        assert_eq!(b.service.gauges().restored_waiting, 0);
+        assert_eq!(a.service.gauges().restored_waiting, 1, "not a's to know");
+        stop_listening(b).await;
+        let (new, _) = first_answer(a.addr, &old).await;
+        assert_ne!(scope(&new), scope(&old));
+        assert_eq!(a.service.gauges().restored_waiting, 0, "{begun_elsewhere}");
+    }
+}
+
+/// A node that forwards to an actor that waits was right about its owner:
+/// it does not read the actor's record again for each refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_while_the_actor_waits_forgets_no_owner() {
+    let store: Store = Arc::new(InMemory::new());
+    let seen_by_b = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let long = |config: &mut ActorConfig| {
+        config.cluster.as_mut().unwrap().restore_wait = Some(Duration::from_secs(60));
+    };
+    let a = waits_with("a", dirs.0.path(), &store, long).await;
+    let b_store: Store = seen_by_b.clone();
+    let b = waits_with("b", dirs.1.path(), &b_store, long).await;
+    settle().await;
+    write(a.addr).await;
+    let stage = actor_restore_stage(&store, "x").await;
+    restore(&store, "x", 1, &stage).await;
+    refused(a.addr, ASK).await;
+    refused(b.addr, ASK).await;
+    let before = seen_by_b.lease_gets.load(Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        assert!(is_waiting(&send(b.addr, "GET", ASK, "").await));
+    }
+    // One read a second, as for an owner that answers.
+    let allowed = 2 + u32::try_from(started.elapsed().as_secs()).unwrap();
+    let reads = seen_by_b.lease_gets.load(Ordering::SeqCst) - before;
+    assert!(reads <= allowed, "{reads} record reads for 20 refusals");
+}
+
+/// A batched class: what the first event after the wait keeps is in its
+/// first segment, with no job of the node's to write it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batched_class_uploads_that_the_wait_is_over_with_its_first_segment() {
+    let store: Store = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_as("a", dir.path(), &store, test_actor_wasm(), |config| {
+        config.batched.insert("t".into());
+    })
+    .await;
+    write(a.addr).await;
+    let stage = actor_restore_stage(&store, "x").await;
+    restore(&store, "x", 1, &stage).await;
+    let restored = actor_restore_meta(&store, "x", "operator_restore").await;
+    let restored = restored.unwrap();
+    assert_eq!(
+        actor_restore_meta(&store, "x", KEY).await,
+        Some(waiting(&restored))
+    );
+    let r = send_runnable(a.addr, "POST", "/actor/t/x/flush?n=1", "").await;
+    assert!(r.body.starts_with("ok:"), "{} {}", r.status, r.body);
+    // Flushed: in the bucket when the event answered.
+    assert_eq!(
+        actor_restore_meta(&store, "x", KEY).await,
+        Some(over(&restored))
+    );
+}
+
 /// The value in every kind of event, and that a new life has none before its
 /// first `on-init` is recorded, nor the event that deleted itself.
 #[tokio::test(flavor = "multi_thread")]
@@ -506,6 +606,32 @@ async fn every_kind_of_event_is_told_the_same() {
     // Other names of the prefix are the host's too.
     let r = send(a.addr, "GET", "/actor/t/echo/env?name=WASMKEEP_HOST_X", "").await;
     assert_eq!(r.body.trim(), "(none) wasi=unset");
+}
+
+/// A client that leaves while the actor is still being made ready: `on-init`
+/// ran, and is kept, but not its request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_whose_client_left_during_on_init_is_not_run() {
+    let store: Store = Arc::new(InMemory::new());
+    let dir = tempfile::tempdir().unwrap();
+    let a = node_t("a", dir.path(), &store).await;
+    super::deletes::write(a.addr, "echo", 1).await;
+    let busy = tokio::spawn(send(a.addr, "POST", "/actor/t/echo/sleep?ms=2000", ""));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut stream = TcpStream::connect(a.addr).await.unwrap();
+    stream
+        .write_all(
+            b"POST /actor/t/call-on-init/durable HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(stream);
+    assert_eq!(busy.await.unwrap().status, 200);
+    for (what, count) in [("durable", "0"), ("inits", "1"), ("init-called", "1")] {
+        let r = send(a.addr, "GET", &format!("/actor/t/call-on-init/{what}"), "").await;
+        assert_eq!(r.body.trim(), count, "{what}");
+    }
 }
 
 /// A call from node `b` to `/actor/t/<name>/durable`, signed at `ts` as a node

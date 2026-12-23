@@ -148,12 +148,16 @@ carries the time at which it was sent, in its signature (`StartBy`).
 - **The limit** is `FORWARD_TIMEOUT` (30 s) after that time, when the sender gave up: nobody
   waits for that answer any more. It is never more than 30 s after the call *arrived*, so a
   sender whose clock is ahead gains nothing. The node keeps it on its steady clock and
-  compares its wall clock too, which counts a machine's sleep.
+  compares its wall clock too, which counts a machine's sleep. A machine frozen by its
+  hypervisor and gone on with neither clock moved forward is not covered, by this rule or by
+  the wait, as it is not for a lease.
 - **Asked three times**: when the call leaves the actor's queue; once the actor is held,
   since a takeover's restore can be long; and just before the guest runs, since an
   activation can be.
 - **What the caller is told**: `503`, `Retry-After: 1`, as for any call that a node could not
-  run. Nothing ran, so it may be sent again. A placed call's sender runs it itself.
+  run. The call's handler did not run, so it may be sent again. The actor's `on-init` may
+  have, on the third question, and is kept. A placed call's sender runs the call itself.
+  Whether the sender has left is asked again at the same three places.
 
 This is needed. The host also leaves out a queued event when it *sees* that the sender has
 left (`ActorState::abandoned`), and it does not always see it: not when the sender's machine
@@ -216,38 +220,30 @@ What it sends out of the platform is not covered.
    the actor too, and may: what must pass is time since the restore, whoever holds the actor.
    A call from before it was sent before the node first loaded the restored actor. In between no
    node runs the actor before its own wait is over, and what the actor sends then is not of the
-   past. Another restore of the actor is another wait, and a delete drops it.
+   past. Another restore of the actor is another wait, and a delete drops it; so does the next load
+   that finds nothing to wait for, after a delete on another node.
 4. If `over` is lost with its node, the next one waits once more. Nothing needs to be in the
    bucket before the first event.
 5. **The wait ends by itself.** The node that waits leaves itself a job for its end, which
    arms the actor's alarm and uploads the mark. So the first request to an actor restored an
    hour ago does not wait. Without the job, or with its node lost, it does, once.
 6. **A restore by a node of 0.18** (an older command and an older holder, during an upgrade) is
-   counted and leaves no mark. Neither the count nor anything else in the database tells it
-   from one of last year, but for the time of its request, which is in the restore's marker. A
-   node of 0.19 waits for one whose request is at most an hour old by its clock: a request
-   lives 50 minutes, so an older one was carried out ten minutes ago or more, and its calls
-   are over. This is the one place where a wall clock is asked, against the bucket's, which
-   dates the request. If they differ:
-
-   | This node's clock | What it does |
-   |---|---|
-   | behind, or the bucket's ahead | One wait of 31 s for nothing, once, for a restore up to an hour and the difference old |
-   | ahead by less than 9 minutes | Nothing: no restore whose calls can be on their way is missed |
-   | ahead by 9 minutes to an hour | The wait is lost for a request that was carried out late: with 20 minutes ahead, one that had waited more than 40 minutes. Most are carried out within seconds |
-   | ahead by an hour or more | The wait is always lost, as if the rule were not there |
-
-   A node whose clock is off by more than the tolerated second has worse trouble: its lease
-   is not safe. And the rule is for restores by a node of 0.18 only. The mark asks no clock.
-   **Not covered:** the 0.18 node runs the restored actor itself, at once, and a callee on
-   0.18 has no rule (a).
+   counted and leaves no mark, so a node of 0.19 does not wait for it. The 0.18 node runs the
+   restored actor itself, at once, and a callee on 0.18 has no rule (a): a wait later would
+   protect only an actor that ran nothing and moved within 31 s. The upgrade page asks for no
+   single restore until every node runs 0.19.
+7. **A node that goes back to 0.18** after a restore by 0.19 does not know the mark. It keeps it
+   with the rest, runs the actor at once, waiting or not, and its own restores leave another
+   marker, which the mark then does not name. If the actor had not waited, the next node of
+   0.19 has it wait, once, for nothing.
 
 **An actor deleted while it waits** begins its next life at once, as after any delete: `replaced`
 names the delete.
 
 **During the wait the actor answers nothing:** requests, calls and WebSocket upgrades get `503`
-with the seconds left in `Retry-After`, and are not queued, so that no call from before the
-restore is found in the queue after it. Its alarms wait, and count no failure. `wasmkeep actor
+with the seconds left in `Retry-After`. They are refused at their turn in the actor's queue,
+which is short since nothing runs, so that none waits there for the actor to run again. Its
+sockets were closed before the rows were replaced (1012, `actor restored`). Its alarms wait, and count no failure. `wasmkeep actor
 restore` says it: done, and answering again in about 31 s. The metrics are
 `wasmkeep_restored_actors_waiting` and
 `wasmkeep_admission_unavailable_total{cause="restored"}`; the log has one line at the start and
@@ -288,8 +284,8 @@ the unit tests of `StartBy`, `restore_wait` and `Cluster::call`:
 - A failover right after the replacement, and one during the wait: the restored actor never
   runs under the old value, and never before W on the new holder.
 - A failed restore: no wait, and the same value.
-- What a restore by a node of 0.17 and of 0.18 leaves: the wait, and for 0.17 a new scope,
-  `.1`. The databases are made by hand; no older binary runs in them.
+- What a restore by a node of 0.17 leaves: the wait, and a new scope, `.1`. What one of 0.18
+  leaves: no wait. The databases are made by hand; no older binary runs in them.
 - A call that waits in a busy actor's queue past its time with its connection held open, and
   one whose body arrives slowly: neither is run.
 - A request, a call, a socket and an alarm during the wait.

@@ -143,22 +143,31 @@ impl ActorState {
             }
             db.set_meta(KEY, &over(&restore))
                 .map_err(|e| format!("recording that a restore's wait is over: {e}"))?;
+        } else {
+            // Over, by another node's word.
+            self.forget_wait();
         }
         self.restore_waited();
         Ok(None)
     }
 
+    /// What this node remembers of the actor's wait is not true of the
+    /// database at hand: deleted elsewhere, say, or waited for there.
+    pub(super) fn forget_wait(&self) {
+        if let Some(inner) = self.service.get().and_then(std::sync::Weak::upgrade) {
+            inner.restore_waits.forget(&self.address);
+        }
+    }
+
     fn must_wait(&self, db: &mut ActorDb, restore: &str, uncounted: bool) -> Result<bool, String> {
         let failed = |e| format!("reading a restore's mark: {e}");
         let mark = db.meta(KEY).map_err(failed)?;
-        let replaced = db.meta("replaced").map_err(failed)?;
         let said = Said {
             restore,
             uncounted,
             mark: mark.as_deref(),
-            replaced: replaced.as_deref(),
         };
-        Ok(must_wait(said, now_ms()))
+        Ok(must_wait(said))
     }
 
     /// Until when the actor waits on this node after `restore`, which its
@@ -223,6 +232,8 @@ impl ActorState {
             .is_some_and(|(r, uncounted)| self.must_wait(&mut db, r, *uncounted) == Ok(true));
         self.db = Some(db);
         let Some((restore, _)) = restore.filter(|_| waits) else {
+            // Deleted elsewhere, or waited for: not this node's to keep.
+            self.forget_wait();
             return;
         };
         // Restored again elsewhere meanwhile: begun now, and not over.

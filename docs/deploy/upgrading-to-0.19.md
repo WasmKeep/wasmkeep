@@ -53,6 +53,10 @@ not with a 0.18 command either.
 - **The 0.19 command refuses,** names the nodes that are too old, and writes nothing.
 - **A 0.18 command, for an actor that a 0.18 node holds, is carried out,** and the
   actor runs at once. A call it sent before the restore can still arrive.
+- **A request of a 0.18 command that waits is not taken back when the command ends.**
+  Its `--wait` is only how long it looks. For an actor that a 0.19 node holds, the
+  request stays in the bucket for up to 50 minutes, and is carried out as soon as the
+  last node is upgraded. So ask for none in the 50 minutes before you finish.
 
 **Once every node runs 0.19, a restored actor waits about 31 seconds** before it runs
 again. Until then it answers `503`, with the seconds left in `Retry-After`, and the
@@ -60,8 +64,8 @@ command says so. [Why, and what an operator sees](../actor-data-access.md#while-
 Change a script that asks the actor right after a restore: it must try again for
 longer than that.
 
-An actor restored by 0.18 in the last hour before its node was upgraded can wait like
-this too, once.
+A node that goes back to 0.18 runs such an actor at once, even in the middle of its
+wait.
 
 ## Names that start with `WASMKEEP_HOST_`
 

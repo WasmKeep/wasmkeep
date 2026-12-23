@@ -78,6 +78,13 @@ pub(super) fn never_ran(e: &MailboxError) -> bool {
     )
 }
 
+/// Whether a peer's refusal says that it does hold the actor, busy or waiting
+/// after a restore ([`crate::cluster::ACTOR_BUSY`]): what this node remembers
+/// of the owner is right, and the next request reads no record for it.
+fn owner_is_right<B>(response: &Response<B>) -> bool {
+    response.headers().contains_key(crate::cluster::ACTOR_BUSY)
+}
+
 /// Whether an outside request may be placed (ADR 0041, section 1): it
 /// did not come from another node, and its body is absent or declared at
 /// [`crate::cluster::MAX_PLACED_BODY`] or less, so it can be read into
@@ -420,7 +427,7 @@ impl ActorService {
                                 // Down, unreachable, or draining itself: not
                                 // chosen again for a while (ADR 0014).
                                 cluster.suspect(&node);
-                            } else if !elsewhere {
+                            } else if !elsewhere && !owner_is_right(&response) {
                                 self.inner.forget_owner(&address);
                             }
                         } else if !elsewhere {
@@ -721,7 +728,7 @@ impl ActorService {
                 routed = Some(self.inner.reread_route(address).await);
                 req = Request::from_parts(parts.clone(), full(&body));
                 continue;
-            } else if response.status().is_server_error() {
+            } else if response.status().is_server_error() && !owner_is_right(&response) {
                 self.inner.forget_owner(address);
             }
             return super::upgrade::relayed(response);

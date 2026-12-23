@@ -6,7 +6,7 @@
 //! the restore being its own marker (`operator_restore`). The node that has
 //! waited writes `over <restore>`. A value that names another restore came
 //! with the staged snapshot: a node that writes no mark carried out the
-//! last one, and [`must_wait`] goes by what else the database holds.
+//! last one, and [`must_wait`] goes by whether anything counted it.
 
 /// The capability word of a node that starts no event for a call sent too
 /// long ago, and that has a restored actor wait before it runs.
@@ -25,14 +25,6 @@ pub fn over(restore: &str) -> String {
     format!("over {restore}")
 }
 
-/// How long after its request was written a restore that a node before 0.19
-/// carried out may still have calls from before it on their way (ms). Such
-/// a restore is counted and leaves no mark, so only its request's time tells
-/// it from one of last year: it was carried out within
-/// [`RESTORE_TTL_MS`](crate::control::RESTORE_TTL_MS) of it, and the ten
-/// minutes more are far above the wait and any clock difference tolerated.
-pub const UNMARKED_FOR_MS: u64 = crate::control::RESTORE_TTL_MS + 10 * 60 * 1000;
-
 /// What a database's host metadata says of its last restore.
 #[derive(Debug, Clone, Copy)]
 pub struct Said<'a> {
@@ -43,34 +35,19 @@ pub struct Said<'a> {
     pub uncounted: bool,
     /// [`KEY`].
     pub mark: Option<&'a str>,
-    /// `replaced`: what replaced the whole database last.
-    pub replaced: Option<&'a str>,
 }
 
-/// Whether the actor must wait before it runs, by its database. A delete
-/// carries the marker of a restore over to the next life, which waits for
-/// nothing: `replaced` then names the delete.
-pub fn must_wait(said: Said<'_>, now_ms: u64) -> bool {
+/// Whether the actor must wait before it runs, by its database. Not after a
+/// restore that was counted and left no mark: a node of 0.18 carried it out,
+/// long ago as often as not, and ran the actor at once. Nor does a life after
+/// a delete, which carries the restore's marker over and no mark.
+pub fn must_wait(said: Said<'_>) -> bool {
     let named = said.mark.and_then(|m| m.split_once(' '));
-    if let Some((state, restore)) = named
-        && restore == said.restore
-    {
+    match named {
         // Anything but `over` waits: a wait too many is only slow.
-        return state != "over";
+        Some((state, restore)) if restore == said.restore => state != "over",
+        _ => said.uncounted,
     }
-    if said.uncounted {
-        return true;
-    }
-    let replaced_it = said
-        .replaced
-        .and_then(|r| r.strip_prefix("restore "))
-        .and_then(|r| r.split_once(' '))
-        .is_some_and(|(_, restore)| restore == said.restore);
-    let asked = said
-        .restore
-        .split_once(' ')
-        .and_then(|(at, _)| at.parse::<u64>().ok());
-    replaced_it && asked.is_some_and(|at| now_ms <= at.saturating_add(UNMARKED_FOR_MS))
 }
 
 #[cfg(test)]
@@ -79,47 +56,28 @@ mod tests {
 
     const RESTORE: &str = "1000 b";
 
-    fn said<'a>(uncounted: bool, mark: Option<&'a str>, replaced: Option<&'a str>) -> Said<'a> {
-        Said {
+    fn must(uncounted: bool, mark: Option<&str>) -> bool {
+        must_wait(Said {
             restore: RESTORE,
             uncounted,
             mark,
-            replaced,
-        }
+        })
     }
 
     #[test]
     fn a_marked_restore_waits_until_the_mark_says_it_is_over() {
-        let (wait, over) = (waiting(RESTORE), over(RESTORE));
-        let replaced = Some("restore 9 1000 b");
-        for now in [0, 1000, u64::MAX] {
-            for uncounted in [false, true] {
-                // No clock is asked, nor who counted it.
-                assert!(must_wait(said(uncounted, Some(&wait), replaced), now));
-                assert!(!must_wait(said(uncounted, Some(&over), replaced), now));
-            }
+        for uncounted in [false, true] {
+            assert!(must(uncounted, Some(&waiting(RESTORE))));
+            assert!(!must(uncounted, Some(&over(RESTORE))));
         }
     }
 
     /// The mark of another restore is the staged snapshot's.
     #[test]
-    fn a_restore_without_its_own_mark_is_an_older_nodes() {
-        let replaced = Some("restore 9 1000 b");
+    fn a_restore_without_its_own_mark_waits_only_if_nothing_counted_it() {
         for other in [None, Some("over 900 a"), Some("wait 900 a"), Some("")] {
-            // Not counted either: before 0.18. However long ago.
-            assert!(must_wait(said(true, other, replaced), u64::MAX));
-            // Counted: 0.18, during an upgrade, or long before it.
-            let last = 1000 + UNMARKED_FOR_MS;
-            assert!(must_wait(said(false, other, replaced), 0));
-            assert!(must_wait(said(false, other, replaced), last));
-            assert!(!must_wait(said(false, other, replaced), last + 1));
-        }
-    }
-
-    #[test]
-    fn a_life_after_a_delete_waits_for_nothing() {
-        for replaced in [None, Some("delete 12 1500 3"), Some("restore 9 900 a")] {
-            assert!(!must_wait(said(false, None, replaced), 1000));
+            assert!(must(true, other), "{other:?}: before 0.18");
+            assert!(!must(false, other), "{other:?}: 0.18, or a life after");
         }
     }
 }

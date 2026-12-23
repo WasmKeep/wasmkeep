@@ -597,7 +597,9 @@ impl ActorState {
         }
         let head = replica.head();
         // It is another past's from here on: whoever holds it next waits,
-        // this node too, from now.
+        // this node too, from now. What this hold knew of its incarnation is
+        // the replaced database's.
+        self.incarnation = None;
         self.begin_wait(&mark_of(&intent));
         // ADR 0054, amendment 16: the database replaced under this hold,
         // an entry an earlier release left in the ended index is no longer

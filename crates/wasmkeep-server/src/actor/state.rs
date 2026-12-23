@@ -1249,7 +1249,7 @@ impl ActorState {
         let mut req = req;
         crate::traces::inject_current(&mut req);
         self.chain = chain;
-        // Again: the acquisition before this can be long.
+        // Again, as `abandoned` was just now: the acquisition can be long.
         if let Some(refused) = too_late(&req) {
             let _ = response_tx.send(Outcome::Refused(refused));
             return None;
@@ -1272,11 +1272,14 @@ impl ActorState {
         self.install_call_context().await;
         self.stamp_incarnation(&mut req);
         // And last, just before the guest: so can an activation be.
-        if let Some(refused) = too_late(&req) {
+        let late = too_late(&req);
+        if late.is_some() || self.abandoned(&response_tx) {
             // `ensure_ready` may have run `on-init`: finished like any
             // event, so that its writes are replicated. Boxed: rarely taken.
             Box::pin(self.finish_event(false)).await;
-            let _ = response_tx.send(Outcome::Refused(refused));
+            if let Some(refused) = late {
+                let _ = response_tx.send(Outcome::Refused(refused));
+            }
             return None;
         }
         let Some(live) = self.live.as_mut() else {

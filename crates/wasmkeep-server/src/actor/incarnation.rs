@@ -139,6 +139,10 @@ impl ActorState {
             Found::Value(value) => (Some(value), None),
             Found::Uncounted(marker) => (None, Some(marker)),
         };
+        if restore.is_none() {
+            // Once per hold: a life that no restore made.
+            self.forget_wait();
+        }
         self.incarnation = Some(Known {
             hold,
             value,
@@ -222,9 +226,7 @@ impl ActorState {
     /// one's, and it waits for no restore.
     pub(super) fn end_incarnation(&mut self) {
         self.incarnation = None;
-        if let Some(inner) = self.service.get().and_then(std::sync::Weak::upgrade) {
-            inner.restore_waits.forget(&self.address);
-        }
+        self.forget_wait();
     }
 
     /// The incarnation the running event has, if any.

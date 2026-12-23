@@ -433,8 +433,10 @@ restored or recreated. A failover, a move, a restart, an upgrade or a
 deploy changes neither. (Two more things change the scope, once: the first
 restore of an actor created before 0.18, and the first event on 0.18 of an
 actor an older node restored.) Compare `n` only between two values of the same
-scope; two scopes have no order. `.0` was never restored in this life; from
-0.19, a life that began because of a restore starts at `.1`.
+scope; two scopes have no order. **`.0` does not prove that the actor was never
+restored:** a life that began because of a restore starts at `.1` from 0.19 only,
+and a node of 0.18 can have given it `.0`. A restore always changes the value,
+so compare it with the one you stored.
 
 **A rewind that the host did not make is not seen.** Objects of the bucket put back
 by hand or by the bucket's own versioning, a bucket copied object by object, a
