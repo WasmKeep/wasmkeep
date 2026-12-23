@@ -2059,7 +2059,8 @@ pub(crate) struct RebalancePeer {
     pub(crate) serving_for: Option<Duration>,
     pub(crate) can_take: bool,
     pub(crate) load: Option<wasmkeep_cluster::placement::RoomLoad>,
-    /// Its load as its last heartbeat gave it, fresh or not.
+    /// Its load as its last heartbeat gave it, fresh or not: it outlives
+    /// that heartbeat's horizon while the view is not refreshed.
     pub(crate) last_load: Option<wasmkeep_cluster::placement::RoomLoad>,
     pub(crate) suspected: bool,
     /// The process its heartbeat names.

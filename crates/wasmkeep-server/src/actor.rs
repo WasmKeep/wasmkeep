@@ -1212,6 +1212,45 @@ impl ActorService {
         }
     }
 
+    /// Tests: this node remembers `owner` as the holder of `class/name` for
+    /// ten minutes, whatever its record says: beside the mailboxes, or, with
+    /// `in_state`, in the actor's own state, whose mailbox the pin returned
+    /// then keeps.
+    #[cfg(feature = "test-hooks")]
+    pub async fn hint_owner_for_tests(
+        &self,
+        class: &str,
+        name: &str,
+        owner: &str,
+        in_state: bool,
+    ) -> Option<wasmkeep_runtime::ResidentPin> {
+        let address = ActorAddress::new(&self.inner.tenant, class, name).ok()?;
+        let hint = (owner.to_owned(), now_ms().saturating_add(600_000));
+        if !in_state {
+            self.inner.owner_hints().insert(address, hint);
+            return None;
+        }
+        self.inner.forget_owner(&address);
+        self.inner
+            .mailboxes
+            .submit_wait(&address, ADMISSION_WAIT, move |state: &mut ActorState| {
+                state.owner_hint = Some(hint);
+                Box::pin(async {})
+            })
+            .await
+            .ok()?;
+        self.inner.mailboxes.pin(&address)
+    }
+
+    /// Tests: whether node `node`'s last load, as this node read it, has room
+    /// for an actor, however old it is.
+    #[cfg(feature = "test-hooks")]
+    pub fn last_load_has_room_for_tests(&self, node: &str) -> Option<bool> {
+        let peers = self.inner.cluster.as_ref()?.rebalance_peers();
+        let peer = peers.into_iter().find(|p| p.node == node)?;
+        Some(wasmkeep_cluster::rebalance::has_room(peer.last_load))
+    }
+
     /// Tests: this node doubts node `node` for ten minutes, as after a take
     /// it did not answer: it suspects it, and backs it off as a target of
     /// moves and cold takes (ADR 0040, section 14), both for the instance

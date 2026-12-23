@@ -346,7 +346,7 @@ impl ActorService {
                         // once more (ADR 0040, amendment of 2026-11-22).
                         if !sent && !elsewhere && !reread {
                             reread = true;
-                            self.inner.forget_owner(&address);
+                            routed = Some(self.inner.reread_route(&address).await);
                             req = back;
                             continue;
                         }
@@ -358,7 +358,7 @@ impl ActorService {
                         // the sender suspects nobody. A draining node's
                         // answer stays unmarked.
                         let response = if !sent && !elsewhere {
-                            crate::cluster::owner_changing(&node)
+                            crate::cluster::owner_changing(Some(&node))
                         } else {
                             cluster.forward(&node, req).await
                         };
@@ -447,14 +447,14 @@ impl ActorService {
         // the record once more. Still another owner: marked, so the sender
         // takes the ordinary path to it and suspects nobody (ADR 0040,
         // amendment of 2026-11-22).
-        self.inner.forget_owner(&address);
+        let routed = Some(self.inner.reread_route(&address).await);
         match self
-            .dispatch(address.clone(), handback.req, chain, outside)
+            .dispatch_routed(address.clone(), handback.req, chain, outside, routed, false)
             .await
         {
             Ok(response) => response,
             Err(handback) if handback.elsewhere => changing(),
-            Err(handback) => crate::cluster::owner_changing(&handback.node),
+            Err(handback) => crate::cluster::owner_changing(Some(&handback.node)),
         }
     }
 
@@ -803,6 +803,7 @@ impl ActorService {
             None => self.inner.cold_route(&address).await,
         };
         let apart = own && route == Cold::Nobody;
+        let reread = route == Cold::Reread;
         if let Cold::Owner(owner) = route {
             return Err(Box::new(Handback {
                 node: owner,
@@ -822,6 +823,9 @@ impl ActorService {
             ADMISSION_WAIT,
             move |state: &mut ActorState, waited| {
                 state.record_mailbox_wait(waited);
+                if reread {
+                    state.owner_hint = None;
+                }
                 Box::pin(async move {
                     state
                         .owned_request(req, response_tx, chain, outside, apart)

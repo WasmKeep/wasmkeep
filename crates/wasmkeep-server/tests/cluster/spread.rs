@@ -2813,21 +2813,22 @@ async fn a_socket_through_a_third_node_in_a_moves_gap_waits_for_the_take_under_w
 
 /// Three nodes that no rebalance pass of theirs moves anything on, whose
 /// heartbeats stay live for 2.3 s: longer than their load counts as fresh
-/// (three periods, 300 ms). c's bucket is the one returned.
+/// (three periods, 300 ms). With a's and c's buckets.
 async fn three_live_past_their_load(
     store: &Arc<dyn ObjectStore>,
     dirs: &[tempfile::TempDir],
-) -> (Vec<Node>, Arc<Flaky>) {
-    let watched = Arc::new(Flaky::new(
-        Arc::clone(store),
-        Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    ));
-    let seen_by_c: Arc<dyn ObjectStore> = Arc::clone(&watched) as Arc<dyn ObjectStore>;
+) -> (Vec<Node>, Arc<Flaky>, Arc<Flaky>) {
+    let flaky = || Arc::new(Flaky::new(Arc::clone(store), Arc::default()));
+    let (of_a, of_c) = (flaky(), flaky());
     let mut nodes = Vec::new();
     for (id, dir) in ["a", "b", "c"].into_iter().zip(dirs) {
-        let seen = if id == "c" { &seen_by_c } else { store };
+        let seen: Arc<dyn ObjectStore> = match id {
+            "a" => of_a.clone(),
+            "c" => of_c.clone(),
+            _ => Arc::clone(store),
+        };
         nodes.push(
-            room_node(id, dir.path(), seen, |config| {
+            room_node(id, dir.path(), &seen, |config| {
                 let cluster = config.cluster.as_mut().unwrap();
                 cluster.rebalance_settings = Some(nothing_moves(cluster.heartbeat));
                 cluster.lease = LeaseConfig::new(1_000, 4_000, 200, 2_000).unwrap();
@@ -2839,7 +2840,7 @@ async fn three_live_past_their_load(
         wait_drain_line(store, id, "serving").await;
     }
     settle().await;
-    (nodes, watched)
+    (nodes, of_a, of_c)
 }
 
 /// Asks `node` for `edge` by a plain request, which node `id` answers (it
@@ -2902,6 +2903,33 @@ async fn c_asks_a(store: &Arc<dyn ObjectStore>, a: &Node, edge: &str, asked: u64
     }
 }
 
+/// Waits until a's load, as c last read it, is too old to count as fresh,
+/// a still in c's view, serving.
+async fn as_load_grows_old(c: &Node) {
+    let old = || {
+        c.service
+            .peer_seen_for_tests("a")
+            .is_some_and(|(_, serving, fresh)| serving && !fresh)
+    };
+    assert!(
+        wait_until(old, Duration::from_secs(2)).await,
+        "c never saw a serving with an old load"
+    );
+}
+
+/// Opens a socket to `edge` through c, which wakes the edge itself: a gets
+/// no take call from it, not even one that fails.
+async fn c_wakes_it_unasked(store: &Arc<dyn ObjectStore>, a: &Node, c: &Node, edge: &str) {
+    let (asked, failed) = (a.service.takes_held_for_tests(), metric(HOME_FAILED));
+    socket_through(c, edge).await.unwrap().unwrap();
+    assert_eq!(holder(store, "edge", edge).await.as_deref(), Some("c"));
+    assert_eq!(
+        (a.service.takes_held_for_tests(), metric(HOME_FAILED)),
+        (asked, failed),
+        "c asked a"
+    );
+}
+
 /// A home whose last heartbeat, still live, is older than its load counts
 /// as fresh is asked all the same to take an edge nobody holds (ADR 0040,
 /// section 14, amendment of 2026-12-23). b moves the edge home to a, whose
@@ -2913,22 +2941,14 @@ async fn c_asks_a(store: &Arc<dyn ObjectStore>, a: &Node, edge: &str, asked: u64
 async fn a_home_whose_load_is_old_is_still_asked_in_a_moves_gap() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (nodes, watched) = three_live_past_their_load(&store, &dirs).await;
+    let (nodes, _, watched) = three_live_past_their_load(&store, &dirs).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let edge = edge_on("a", &[]);
     asked_on(b, "b", &edge).await;
     open_a_moves_gap(&store, a, &edge).await;
 
     *watched.fail_gets_of.lock().unwrap() = Some("nodes/a".to_owned());
-    let old = || {
-        c.service
-            .peer_seen_for_tests("a")
-            .is_some_and(|(_, serving, fresh)| serving && !fresh)
-    };
-    assert!(
-        wait_until(old, Duration::from_secs(2)).await,
-        "c never read a serving with an old load"
-    );
+    as_load_grows_old(c).await;
     let c_wrote = watched.owner_puts.load(Ordering::SeqCst);
     let asked = a.service.takes_held_for_tests();
     let socket = socket_through(c, &edge);
@@ -2956,7 +2976,7 @@ async fn a_home_whose_load_is_old_is_still_asked_in_a_moves_gap() {
 async fn a_home_that_saw_another_owner_is_not_suspected_by_a_relayed_upgrade() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (nodes, watched) = three_live_past_their_load(&store, &dirs).await;
+    let (nodes, _, watched) = three_live_past_their_load(&store, &dirs).await;
     let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let next = edge_on("a", &[]);
     let edge = edge_on("a", &[&next]);
@@ -2995,25 +3015,114 @@ async fn a_home_that_saw_another_owner_is_not_suspected_by_a_relayed_upgrade() {
     drop(nodes);
 }
 
-/// The same refusal from a stale hint: a relayed a request to the edge on
-/// c less than a second before c moves it to a. A socket that follows the
-/// move there finds the record read again, naming nobody, and opens on a
-/// (ADR 0040, section 14, amendment of 2026-12-23). Before, a answered
-/// `503` from its hint, and c suspected it. (Past the hint's second, on a
-/// slow machine, a reads the record either way.)
+/// An old load line that shows no room is no reason to ask: the home was
+/// full when it was last read (ADR 0040, section 14, amendment of
+/// 2026-12-23). c wakes the edge itself, as from a fresh one.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_upgrade_that_follows_a_move_is_not_refused_from_a_stale_hint() {
+async fn a_full_home_is_not_asked_from_an_old_load() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
-    let (nodes, _) = three_live_past_their_load(&store, &dirs).await;
-    let (a, c) = (&nodes[0], &nodes[2]);
+    let (nodes, of_a, of_c) = three_live_past_their_load(&store, &dirs).await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
     let edge = edge_on("a", &[]);
-    asked_on(c, "c", &edge).await;
-    asked_on(a, "c", &edge).await; // relayed: a's hint names c
+    asked_on(b, "b", &edge).await;
+    *of_a.frozen_node_load.lock().unwrap() = Some(
+        "load actors=128 sockets=0 events_per_min=- front_per_min=- actor_room=0 \
+         socket_room=50000"
+            .to_owned(),
+    );
+    let full = || c.service.last_load_has_room_for_tests("a") == Some(false);
+    assert!(
+        wait_until(full, Duration::from_secs(10)).await,
+        "c never read a full"
+    );
     open_a_moves_gap(&store, a, &edge).await;
-    socket_through(c, &edge).await.unwrap().unwrap();
-    assert_eq!(holder(&store, "edge", &edge).await.as_deref(), Some("a"));
+    *of_c.fail_gets_of.lock().unwrap() = Some("nodes/a".to_owned());
+    as_load_grows_old(c).await;
+    c_wakes_it_unasked(&store, a, c, &edge).await;
     a.service.hold_takes_for_tests(false);
+    drop(nodes);
+}
+
+/// A home past its heartbeat's horizon, which may be dead, is not asked,
+/// though c still shows it with a load that had room: no read of any
+/// heartbeat and no listing lands on c, so its view is not refreshed (ADR
+/// 0040, section 14, amendment of 2026-12-23). c wakes the edge itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_past_its_horizon_in_a_view_not_refreshed_is_not_asked() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, _, of_c) = three_live_past_their_load(&store, &dirs).await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let edge = edge_on("a", &[]);
+    asked_on(b, "b", &edge).await;
+    of_c.fail_node_list.store(true, Ordering::SeqCst);
+    of_c.fail_node_gets.store(true, Ordering::SeqCst);
+    assert!(
+        wait_until(|| !c.service.reaches_node("a"), Duration::from_secs(10)).await,
+        "a's heartbeat never expired on c"
+    );
+    open_a_moves_gap(&store, a, &edge).await;
+    assert_eq!(
+        (
+            c.service
+                .peer_seen_for_tests("a")
+                .map(|(_, serving, fresh)| (serving, fresh)),
+            c.service.last_load_has_room_for_tests("a")
+        ),
+        (Some((true, false)), Some(true)),
+        "c's view of a: serving, its load fresh; with room"
+    );
+    c_wakes_it_unasked(&store, a, c, &edge).await;
+    a.service.hold_takes_for_tests(false);
+    drop(nodes);
+}
+
+/// A node that got an event from another node never refuses it on the word
+/// of a hint (ADR 0040, amendments of 2026-11-22 and 2026-12-23). c moves
+/// an edge home to a, which still remembers c as its owner: beside the
+/// mailboxes, or in the edge's own state, whose mailbox is kept from going.
+/// A socket, or a request, that follows the move to a finds the record read
+/// again, naming nobody, and runs there. Before, the socket was refused
+/// from either hint, and the request from the state's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_that_follows_a_move_is_not_refused_from_a_stale_hint() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (nodes, of_a, _) = three_live_past_their_load(&store, &dirs).await;
+    let (a, c) = (&nodes[0], &nodes[2]);
+    let mut edges: Vec<String> = Vec::new();
+    for (socket, in_state) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("socket: {socket}, hint in the state: {in_state}");
+        let skip: Vec<&str> = edges.iter().map(String::as_str).collect();
+        let edge = edge_on("a", &skip);
+        asked_on(c, "c", &edge).await;
+        open_a_moves_gap(&store, a, &edge).await;
+        let kept = a
+            .service
+            .hint_owner_for_tests("edge", &edge, "c", in_state)
+            .await;
+        assert_eq!(kept.is_some(), in_state, "{case}: no mailbox to keep");
+        let reads = of_a.lease_gets.load(Ordering::SeqCst);
+        if socket {
+            let opened = socket_through(c, &edge).await.unwrap();
+            assert!(opened.is_ok(), "{case}: {opened:?}");
+        } else {
+            asked_on(c, "a", &edge).await;
+        }
+        assert!(
+            of_a.lease_gets.load(Ordering::SeqCst) > reads,
+            "{case}: a did not read the record"
+        );
+        assert_eq!(
+            holder(&store, "edge", &edge).await.as_deref(),
+            Some("a"),
+            "{case}"
+        );
+        drop(kept);
+        a.service.hold_takes_for_tests(false);
+        edges.push(edge);
+    }
     drop(nodes);
 }
 

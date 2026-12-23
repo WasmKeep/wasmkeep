@@ -146,6 +146,9 @@ pub(super) enum Cold {
     Nobody,
     /// Try here.
     Here,
+    /// Try here, past the owner the actor's state remembers: its record was
+    /// just read again ([`ServiceInner::reread_route`]).
+    Reread,
 }
 
 impl ServiceInner {
@@ -188,6 +191,24 @@ impl ServiceInner {
             }
             Ok(Ok(Route::Nobody)) => Cold::Nobody,
             _ => Cold::Here,
+        }
+    }
+
+    /// Where an event another node sent for `address` goes once this node saw
+    /// another owner, maybe from a hint, learned under a second ago and stale
+    /// now (ADR 0040, amendments of 2026-11-22 and 2026-12-23): one read of
+    /// the record itself, whatever is remembered meanwhile. [`Cold::Owner`]
+    /// is then the record's word; else [`Cold::Reread`], whose job drops the
+    /// state's own hint, so an owner it finds is the record's too.
+    pub(super) async fn reread_route(&self, address: &ActorAddress) -> Cold {
+        use wasmkeep_cluster::node_lease::Route;
+        self.forget_owner(address);
+        let Some(cluster) = self.cluster.as_ref() else {
+            return Cold::Here;
+        };
+        match tokio::time::timeout(ADMISSION_WAIT, cluster.route(address)).await {
+            Ok(Ok(Route::Owner(owner))) => Cold::Owner(owner),
+            _ => Cold::Reread,
         }
     }
 
@@ -422,7 +443,7 @@ impl ServiceInner {
             let mut req = req;
             let mut owner = match &route {
                 Cold::Owner(owner) => Some(owner.clone()),
-                Cold::Nobody | Cold::Here => None,
+                Cold::Nobody | Cold::Here | Cold::Reread => None,
             };
             // Nobody holds it, by the last route read: only then is an
             // actor kept apart from a companion held here sent to a peer
@@ -448,7 +469,7 @@ impl ServiceInner {
                             nobody = again == Cold::Nobody;
                             owner = match again {
                                 Cold::Owner(owner) => Some(owner),
-                                Cold::Nobody | Cold::Here => None,
+                                Cold::Nobody | Cold::Here | Cold::Reread => None,
                             };
                         }
                     }
@@ -1032,6 +1053,11 @@ mod peer_answer_tests {
             &[("retry-after", "1"), ("x-wasmkeep-owner-seen", "c")],
         );
         assert!(not_run_by_peer(&seen) && !peer_failed(&seen));
+        // The one for an upgrade names nobody: a relay of 0.18.0 or earlier
+        // passes the mark on to the client.
+        let unnamed = crate::cluster::owner_changing(None);
+        assert_eq!(unnamed.headers()[crate::cluster::OWNER_SEEN], "1");
+        assert!(!peer_failed(&unnamed));
         // An upgrade's actor whose mailbox was full (ADR 0040, amendment
         // of 2026-12-09): the node is alive.
         let busy = answer(

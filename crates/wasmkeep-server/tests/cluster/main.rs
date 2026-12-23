@@ -1367,6 +1367,8 @@ struct Flaky {
     /// Reads of this key fail while set (`nodes/b`: this node cannot read
     /// b's heartbeat by key, as after a hello).
     fail_gets_of: Arc<std::sync::Mutex<Option<String>>>,
+    /// Every read of a heartbeat (`nodes/...`) by key fails while set.
+    fail_node_gets: Arc<AtomicBool>,
     /// Writes of ownership records (`owners/...`) fail while set.
     fail_owner_puts: Arc<AtomicBool>,
     /// Writes of ownership records (`owners/...`) sent, landed or not.
@@ -1453,6 +1455,7 @@ impl Flaky {
             hang_control_changed: Arc::default(),
             delay_node_lists_ms: Arc::default(),
             fail_gets_of: Arc::default(),
+            fail_node_gets: Arc::default(),
             fail_owner_puts: Arc::default(),
             owner_puts: Arc::default(),
             fail_owner_releases: Arc::default(),
@@ -1873,7 +1876,9 @@ impl ObjectStore for Flaky {
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         self.check()?;
-        let failed = self.fail_gets_of.lock().unwrap().as_deref() == Some(location.as_ref());
+        let failed = self.fail_gets_of.lock().unwrap().as_deref() == Some(location.as_ref())
+            || (location.as_ref().starts_with("nodes/")
+                && self.fail_node_gets.load(Ordering::SeqCst));
         if failed {
             return Err(object_store::Error::Generic {
                 store: "flaky",
