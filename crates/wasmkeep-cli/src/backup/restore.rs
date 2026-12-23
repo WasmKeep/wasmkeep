@@ -1556,9 +1556,9 @@ async fn execute_in(
         // generation floor, including a resumed restore begun by 0.11.
         gated.readers().await?.gate(&wasmkeep_cluster::upgrade::GENERATION_FLOOR)
             .map_err(|blocked| anyhow::anyhow!("{name}: {blocked}; run `wasmkeep cluster upgrade finalize`, then `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14 (this version has none: it was removed in 0.15); nothing of the app's state was cleared or written"))?;
-        // The data keys of a run that is encrypted, before the state they are
-        // not needed by goes and the one they are comes: on every run, a resume
-        // included.
+        // The data keys of a run that is encrypted: before the state it
+        // replaces is removed, so that a bucket that refuses them has lost
+        // nothing, and before its history. On every run, a resume included.
         plan.gate(&gated, None).await?;
         let settled = plan.settle().await?;
         if journal["phase"] == "clear" {
