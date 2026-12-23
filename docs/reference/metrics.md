@@ -127,6 +127,7 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_websocket_owner_closes_total` | counter | `reason` (`event`, `sweep`, `lease_lapse`, `drain`, `move`) | WebSockets closed with 1012 because this node no longer owned their actor. |
 | `wasmkeep_websocket_sweep_reads_total` | counter | none | Ownership records the WebSocket owner sweep read. |
 | `wasmkeep_websocket_sweep_unreadable_total` | counter | `read` (`owner`, `parked`) | Ownership records the sweep could not decode and passed over. |
+| `wasmkeep_write_idle_cuts_total` | counter | none | Connections closed because the client took nothing of a waiting answer for the write-idle limit. |
 | `wasmkeep_parked_records` | gauge | none | Ownership records kept for actors that hibernated with sockets open on this node. |
 | `wasmkeep_parked_wakes_total` | counter | none | Wakes of an actor whose record was parked on this node. |
 | `wasmkeep_parked_releases_total` | counter | `reason` (`last_socket`, `drain`, `move`, `lapse`, `stop`) | Parked ownership records released. |

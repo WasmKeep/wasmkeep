@@ -22,10 +22,15 @@ async fn start(limits: ServeLimits) -> std::net::SocketAddr {
 /// Sends `head` in one write (tolerating a server that closes early) and
 /// returns the status it answers, 0 if none.
 async fn status_of(addr: std::net::SocketAddr, head: &str) -> u16 {
+    status_within(addr, head, Duration::from_secs(10)).await
+}
+
+/// [`status_of`], waiting `wait` for the whole answer.
+async fn status_within(addr: std::net::SocketAddr, head: &str, wait: Duration) -> u16 {
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
     let _ = s.write_all(head.as_bytes()).await;
     let mut raw = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut raw)).await;
+    let _ = tokio::time::timeout(wait, s.read_to_end(&mut raw)).await;
     String::from_utf8_lossy(&raw)
         .split_whitespace()
         .nth(1)
@@ -132,28 +137,65 @@ async fn a_client_that_stops_reading_is_cut_after_the_write_idle_limit() {
         .unwrap();
 }
 
+/// The one slot of a public port goes to a client that pipelines requests,
+/// takes some of the answers and then none: at the limit it is cut, and the
+/// next client is served. The answers are small and the send buffer is not
+/// full, so the kernel would go on taking them, one at each limit. The
+/// buffers are of a set size: they do not grow to what this machine allows.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_port_client_that_stops_reading_gives_its_slot_back() {
-    let addr = start(ServeLimits {
-        max_connections: 1,
-        write_idle_timeout: Duration::from_millis(500),
-        ..ServeLimits::default()
-    })
-    .await;
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    socket.set_recv_buffer_size(4096).unwrap();
-    let stalled = socket.connect(addr).await.unwrap();
-    // Pipelines requests and never reads an answer: once the socket
-    // buffers fill, the server's writes wait.
-    let (_unread, mut writer) = stalled.into_split();
+    socket.set_send_buffer_size(1 << 20).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(16).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let limits = ServeLimits {
+        max_connections: 1,
+        // Long enough for the client to see, before it is cut, that the
+        // server's answers wait.
+        write_idle_timeout: Duration::from_secs(2),
+        ..ServeLimits::default()
+    };
+    tokio::spawn(serve_with(
+        listener,
+        App::default(),
+        std::future::pending(),
+        limits,
+    ));
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(64 * 1024).unwrap();
+    socket.set_send_buffer_size(64 * 1024).unwrap();
+    let (mut unread, mut writer) = socket.connect(addr).await.unwrap().into_split();
+    let (full, waits) = tokio::sync::oneshot::channel();
     let _pipelining = tokio::spawn(async move {
-        let request = format!("GET {HEALTH_PATH} HTTP/1.1\r\nHost: t\r\n\r\n").repeat(256);
-        while writer.write_all(request.as_bytes()).await.is_ok() {}
+        let request = format!("GET {HEALTH_PATH} HTTP/1.1\r\nHost: t\r\n\r\n").repeat(64);
+        let mut full = Some(full);
+        loop {
+            let write = writer.write_all(request.as_bytes());
+            tokio::pin!(write);
+            let wrote = match tokio::time::timeout(Duration::from_millis(200), &mut write).await {
+                Ok(wrote) => wrote,
+                Err(_) => {
+                    // The server reads no more: its answers wait.
+                    if let Some(full) = full.take() {
+                        let _ = full.send(());
+                    }
+                    write.await
+                }
+            };
+            if wrote.is_err() {
+                return;
+            }
+        }
     });
+    waits.await.unwrap();
+    // Frees room, less than what would wake the server's write.
+    let mut taken = vec![0u8; 300 * 1024];
+    unread.read_exact(&mut taken).await.unwrap();
     // The only slot is the stalled connection's until the limit cuts it.
-    let served =
-        tokio::time::timeout(Duration::from_secs(20), status_of(addr, &health_with(""))).await;
-    assert_eq!(served, Ok(200), "the stalled connection kept its slot");
+    // Where the peer cannot be asked, that takes ten more limits.
+    let served = status_within(addr, &health_with(""), Duration::from_secs(40)).await;
+    assert_eq!(served, 200, "the stalled connection kept its slot");
 }
 
 /// A public port serving one static asset of `size` bytes at `/big.bin`
