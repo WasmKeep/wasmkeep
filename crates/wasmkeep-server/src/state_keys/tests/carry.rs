@@ -97,7 +97,8 @@ async fn a_line_is_merged_field_by_field_and_never_goes_back() {
         needed,
         copy,
     };
-    let needed = needs(&[0, 2]);
+    // Its latest number counts, whether an object restored is under it or not.
+    let [both, first] = [needs(&[0, 2]), needs(&[0])];
     for (before, after) in [
         (current(0, 0, Use::Unused), current(2, 0, Use::Sealed)),
         (current(1, 1, Use::Sealed), current(2, 1, Use::Sealed)),
@@ -106,17 +107,19 @@ async fn a_line_is_merged_field_by_field_and_never_goes_back() {
             current(2, 2, Use::SealedOnly),
         ),
     ] {
-        let target = same(before).await;
-        let plan = target.plan_adoption(&keys, bring(&needed, false)).await;
-        assert_eq!(target.current().await.unwrap(), Some(before));
-        let done = target.adopt(&keys, bring(&needed, false)).await;
-        let (adoption, now, key) = done.unwrap();
-        assert_eq!(plan, Ok(adoption.clone()));
-        assert_eq!((adoption.before, adoption.draws), (Some(before), false));
-        assert_eq!((adoption.after, now), (after, after));
-        assert_eq!(adoption.run, current(2, 0, Use::SealedOnly));
-        assert_eq!(key.id(), source.read(&keys, 2).await.unwrap().id());
-        assert_eq!(target.current().await.unwrap(), Some(after));
+        for needed in [&both, &first] {
+            let target = same(before).await;
+            let plan = target.plan_adoption(&keys, bring(needed, false)).await;
+            assert_eq!(target.current().await.unwrap(), Some(before));
+            let done = target.adopt(&keys, bring(needed, false)).await;
+            let (adoption, now, key) = done.unwrap();
+            assert_eq!(plan, Ok(adoption.clone()));
+            assert_eq!((adoption.before, adoption.draws), (Some(before), false));
+            assert_eq!((adoption.after, now), (after, after));
+            assert_eq!(adoption.run, current(2, 0, Use::SealedOnly));
+            assert_eq!(key.id(), source.read(&keys, 2).await.unwrap().id());
+            assert_eq!(target.current().await.unwrap(), Some(after));
+        }
     }
 }
 
@@ -374,6 +377,64 @@ async fn a_copy_takes_what_it_lacks_and_keeps_its_own() {
         assert!(adoption.seals_again(0) && !adoption.draws);
         assert_eq!(numbers(&copy).await, [0]);
     }
+}
+
+/// What tells that a target's keys are not the run's, one sign at a time: it
+/// then goes on under a number of its own, whatever the run says of the place.
+#[tokio::test]
+async fn every_sign_of_another_app_is_seen() {
+    let keys = two_keys();
+    let source = app_of("prod", &keys, 2, Use::Sealed).await;
+    let from = current(1, 0, Use::Sealed);
+    let raised = current(1, 1, Use::Sealed);
+    source.advance(&keys, from, raised).await.unwrap();
+    let run = run_of(&source, &keys).await;
+    let theirs = [0, 1].map(|number| source.read(&keys, number));
+    let theirs = futures_util::future::join_all(theirs).await;
+    let bring = async |app: &StateKeys, needed: &[u64], copy| {
+        let needed = needs(needed);
+        let bring = Bring {
+            run: &run,
+            opens: &keys,
+            needed: &needed,
+            copy,
+        };
+        let (adoption, now, key) = app.adopt(&keys, bring).await.unwrap();
+        let own = |key: &DataKey| theirs.iter().flatten().all(|their| their.id() != key.id());
+        assert!(own(&key), "{now:?}");
+        let again: Vec<_> = (0..2).filter(|n| adoption.seals_again(*n)).collect();
+        (now, adoption.draws, again)
+    };
+
+    // Another key 0, by its reservation or by the key alone. The run's oldest
+    // number is not the target's, nor is the later key that is brought.
+    for reserved in [true, false] {
+        let (_, app) = new_app();
+        app.first(&keys).await.unwrap();
+        if !reserved {
+            let id = app.path(&copy_name(0, RESERVATION));
+            app.store.delete(&id).await.unwrap();
+        }
+        let done = bring(&app, &[0, 1], false).await;
+        assert_eq!(done, (current(2, 0, Use::Sealed), true, vec![0]));
+    }
+    // A number that a command which died had taken, and never wrapped.
+    let (_, app) = new_app();
+    put_raw(&app, CURRENT, NONE).await;
+    let id = format!("{}\n", DataKeyId::new([7; 16]));
+    put_raw(&app, &copy_name(1, RESERVATION), id.as_bytes()).await;
+    let done = bring(&app, &[1], false).await;
+    assert_eq!(done, (current(2, 1, Use::Sealed), true, vec![0, 1]));
+
+    // The keys of the app and its line, that another tool copied: the copy goes
+    // on under the app's key until it is given one of its own.
+    let (_, app) = new_app();
+    let (_, carried) = source.carry(&keys).await.unwrap();
+    for (name, body) in &carried {
+        put_raw(&app, name, body.as_bytes()).await;
+    }
+    let done = bring(&app, &[1], true).await;
+    assert_eq!(done, (current(2, 1, Use::Sealed), true, vec![0]));
 }
 
 /// A number that the target takes no more does not come back with an old run:
