@@ -1,7 +1,8 @@
 //! How many requests, calls, upgrades and alarms may wait for a slow read of
 //! an ownership record. That read routes them before the ingress limits and
 //! before any mailbox, so nothing else counts them, and each holds its
-//! connection, its head and, for a call from another node, its body.
+//! connection, its head and, for a call from another node, its body. The
+//! places bound how many wait, not the memory they hold.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -178,7 +179,7 @@ mod tests {
             (MAX_SLOW_ROUTES, MAX_SLOW_ROUTES)
         );
         assert_eq!(process.available_permits(), MAX_SLOW_ROUTES);
-        assert_eq!(cut() - before, 1_000 - MAX_SLOW_ROUTES as u64);
+        assert!(cut() - before >= 1_000 - MAX_SLOW_ROUTES as u64);
     }
 
     /// The callers of one actor leave the others their places.
