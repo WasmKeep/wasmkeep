@@ -4645,6 +4645,59 @@ async fn a_try_whose_read_outlasts_the_wait_is_given_up() {
     assert_eq!(kept.route(answers_too_late).await, None);
 }
 
+/// Whether a try's request may be sent to the node it was handed back for,
+/// the same for a request and an upgrade: never once its wait is over,
+/// whether that node owns the actor or is one this node hands it to.
+#[tokio::test]
+async fn a_kept_request_handed_back_after_its_wait_is_sent_nowhere() {
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let ends: [(&str, fn(&Cluster)); 2] = [
+        ("shutdown", |b| b.failover.close()),
+        ("lease_lost", |b| b.validity.invalidate()),
+    ];
+    for kind in [Kept::Request, Kept::WebSocket] {
+        // Another owner; a node it is handed to; the owner it waited for,
+        // as the node it is handed to.
+        for (node, elsewhere) in [("c", false), ("c", true), ("a", true)] {
+            let case = format!("{kind:?} {node} {elsewhere}");
+            for (why, end) in ends {
+                let b = waiting_node(10, Duration::from_secs(30));
+                let deadline = b.failover.deadline_ms().unwrap();
+                let mut ticket = b.keep("a", &x, deadline, kind);
+                assert!(ticket.is_some());
+                end(&b);
+                let next = handed_back(&mut ticket, node, elsewhere);
+                assert_eq!(next, HandedBack::TooLate, "{case} {why}");
+                assert!(ticket.is_none());
+            }
+            // Its deadline.
+            let b = waiting_node(10, Duration::from_secs(30));
+            let mut ticket = b.keep("a", &x, now_ms() + 900, kind);
+            assert!(ticket.is_some());
+            tokio::time::sleep(Duration::from_millis(950)).await;
+            let next = handed_back(&mut ticket, node, elsewhere);
+            assert_eq!(next, HandedBack::TooLate, "{case} expired");
+
+            // In time.
+            let deadline = b.failover.deadline_ms().unwrap();
+            let mut ticket = b.keep("a", &x, deadline, kind);
+            assert!(ticket.is_some());
+            let next = handed_back(&mut ticket, node, elsewhere);
+            assert_eq!(next, HandedBack::Send, "{case} in time");
+            assert!(ticket.is_none());
+        }
+        // The owner it waits for: it waits on, with its place.
+        let b = waiting_node(10, Duration::from_secs(30));
+        let deadline = b.failover.deadline_ms().unwrap();
+        let mut ticket = b.keep("a", &x, deadline, kind);
+        assert_eq!(handed_back(&mut ticket, "a", false), HandedBack::Wait);
+        assert!(ticket.is_some());
+    }
+    // Never kept: an owner may be waited for, a hand-over is sent.
+    assert_eq!(handed_back(&mut None, "a", false), HandedBack::Wait);
+    assert_eq!(handed_back(&mut None, "a", true), HandedBack::Send);
+}
+
 /// A lease that runs out ends the wait with nobody telling it, and one that
 /// ran out and was renewed before anybody looked ends it too.
 #[tokio::test]

@@ -25,14 +25,26 @@ struct Known {
 }
 
 #[derive(Debug, Default)]
+struct Table {
+    known: HashMap<ActorAddress, Known>,
+    /// When the table was last emptied: an answer to something asked before
+    /// is not remembered, since what it might contradict is gone.
+    emptied: Option<Asked>,
+}
+
+/// At most [`MAX_OWNER_HINTS`] addresses. Any name can be asked for, so the
+/// table can be filled from outside: at the bound, what is past its time
+/// goes, and if half is still in use, everything. Relays then read their
+/// actors' records once more, and nothing older than that moment comes back.
+#[derive(Debug, Default)]
 pub(super) struct OwnerHints {
-    known: Mutex<HashMap<ActorAddress, Known>>,
+    table: Mutex<Table>,
     asked: AtomicU64,
 }
 
 impl OwnerHints {
-    fn known(&self) -> MutexGuard<'_, HashMap<ActorAddress, Known>> {
-        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    fn table(&self) -> MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A question asked now.
@@ -43,8 +55,8 @@ impl OwnerHints {
     /// The other node remembered as `address`'s owner.
     pub(super) fn owner(&self, address: &ActorAddress) -> Option<String> {
         let now = now_ms();
-        let known = self.known();
-        let hint = known.get(address).filter(|hint| now < hint.until)?;
+        let table = self.table();
+        let hint = table.known.get(address).filter(|hint| now < hint.until)?;
         hint.owner.clone()
     }
 
@@ -65,18 +77,21 @@ impl OwnerHints {
     }
 
     fn put(&self, address: &ActorAddress, owner: Option<String>, until: u64, asked: Asked) {
-        let mut known = self.known();
-        if known.get(address).is_some_and(|hint| asked < hint.asked) {
+        let mut table = self.table();
+        let newer = table.known.get(address).map(|hint| hint.asked);
+        if newer.max(table.emptied).is_some_and(|newer| asked < newer) {
             return;
         }
-        if known.len() >= MAX_OWNER_HINTS {
+        if table.known.len() >= MAX_OWNER_HINTS {
             let now = now_ms();
-            known.retain(|_, hint| now < hint.until);
-            if known.len() >= MAX_OWNER_HINTS {
-                known.clear();
+            table.known.retain(|_, hint| now < hint.until);
+            // Half, not all: else each new name could look through it whole.
+            if table.known.len() >= MAX_OWNER_HINTS / 2 {
+                table.known.clear();
+                table.emptied = Some(self.ask());
             }
         }
-        known.insert(
+        table.known.insert(
             address.clone(),
             Known {
                 owner,
@@ -128,6 +143,27 @@ mod tests {
         assert_eq!(hints.owner(&y), None);
     }
 
+    /// Names nobody has, forgotten one after the other: the table stays
+    /// within its bound, and a read begun before it was emptied still does
+    /// not bring back a name forgotten since.
+    #[test]
+    fn a_table_filled_with_forgotten_names_stays_bounded_and_in_order() {
+        let hints = OwnerHints::default();
+        let x = ActorAddress::new("default", "t", "x").unwrap();
+        let under_way = hints.ask();
+        hints.forget(&x);
+        for n in 0..=MAX_OWNER_HINTS {
+            let address = ActorAddress::new("default", "t", format!("no{n}")).unwrap();
+            hints.forget(&address);
+            assert!(hints.table().known.len() <= MAX_OWNER_HINTS);
+        }
+        assert!(!hints.table().known.contains_key(&x), "never emptied");
+        hints.learn(&x, "a", under_way);
+        assert_eq!(hints.owner(&x), None);
+        hints.learn(&x, "b", hints.ask());
+        assert_eq!(hints.owner(&x), Some("b".to_owned()));
+    }
+
     #[test]
     fn a_full_table_makes_room() {
         let hints = OwnerHints::default();
@@ -136,6 +172,6 @@ mod tests {
             hints.learn(&address, "a", hints.ask());
             assert_eq!(hints.owner(&address), Some("a".to_owned()));
         }
-        assert!(hints.known().len() <= MAX_OWNER_HINTS);
+        assert!(hints.table().known.len() <= MAX_OWNER_HINTS);
     }
 }

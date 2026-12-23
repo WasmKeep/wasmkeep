@@ -331,22 +331,16 @@ impl ActorService {
                             req: back,
                             elsewhere,
                         } = *handback;
-                        let held = if elsewhere {
-                            match ticket.as_mut() {
-                                Some(kept) if kept.over() => Held::Answer(waited_in_vain()),
-                                _ => Held::Forward,
-                            }
-                        } else {
-                            self.hold(
+                        let held = self
+                            .hold(
                                 cluster,
                                 &mut ticket,
-                                &node,
+                                (&node, elsewhere),
                                 &address,
                                 deadline,
                                 crate::cluster::Kept::Request,
                             )
-                            .await
-                        };
+                            .await;
                         match held {
                             Held::Retry => {
                                 req = back;
@@ -723,34 +717,31 @@ impl ActorService {
     /// another node. Keeps it if waiting for a takeover can serve it
     /// (`Cluster::keep`), and says what to do once the wait ends. `ticket`
     /// is the request's place while it is kept: `None` at first, and set
-    /// on [`Held::Retry`]. `deadline`: `None` for a request that is never
-    /// kept.
+    /// on [`Held::Retry`]. `elsewhere`: the node is one this node hands the
+    /// request to, not an owner to wait for. `deadline`: `None` for a
+    /// request that is never kept.
     pub(super) async fn hold<'a>(
         &self,
         cluster: &'a crate::cluster::Cluster,
         ticket: &mut Option<crate::cluster::Ticket<'a>>,
-        owner: &str,
+        (owner, elsewhere): (&str, bool),
         address: &ActorAddress,
         deadline: Option<u64>,
         kind: crate::cluster::Kept,
     ) -> Held {
-        use crate::cluster::Waited;
+        use crate::cluster::{HandedBack, Waited};
         let Some(deadline) = deadline else {
             return Held::Forward;
         };
+        match crate::cluster::handed_back(ticket, owner, elsewhere) {
+            HandedBack::Wait => {}
+            HandedBack::Send => return Held::Forward,
+            HandedBack::TooLate => return Held::Answer(waited_in_vain()),
+        }
         let mut kept = match ticket.take() {
-            Some(mut kept) if kept.owner() == owner => {
+            Some(mut kept) => {
                 kept.refused();
                 kept
-            }
-            // Another node took the actor: sent there, once, unless the try
-            // outlasted the wait.
-            Some(mut kept) => {
-                if kept.over() {
-                    return Held::Answer(waited_in_vain());
-                }
-                kept.end("forwarded");
-                return Held::Forward;
             }
             None => match cluster.keep(owner, address, deadline, kind) {
                 Some(kept) => kept,

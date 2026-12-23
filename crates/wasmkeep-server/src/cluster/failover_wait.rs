@@ -265,6 +265,41 @@ impl Cluster {
     }
 }
 
+/// What follows a try that handed its request back ([`handed_back`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandedBack {
+    /// The owner it waits for, or would, is still named: wait for it.
+    Wait,
+    /// Sent to the node named.
+    Send,
+    /// Its wait ended first: sent nowhere.
+    TooLate,
+}
+
+/// A try of a request found that `node` is to run it: the owner its actor
+/// has, or (`elsewhere`) the node this one hands it to, which stops or
+/// moves the actor. The one place that decides whether a kept request may
+/// still be sent; its ticket is spent unless it waits on.
+pub(crate) fn handed_back(
+    ticket: &mut Option<Ticket<'_>>,
+    node: &str,
+    elsewhere: bool,
+) -> HandedBack {
+    if !elsewhere && ticket.as_ref().is_none_or(|kept| kept.owner() == node) {
+        return HandedBack::Wait;
+    }
+    match ticket.take() {
+        Some(mut kept) => {
+            if kept.over() {
+                return HandedBack::TooLate;
+            }
+            kept.end("forwarded");
+            HandedBack::Send
+        }
+        None => HandedBack::Send,
+    }
+}
+
 /// One kept request. Dropping it frees its place and counts how the wait
 /// ended; dropped while it waits, the client has left, and the request is
 /// never run.

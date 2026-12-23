@@ -372,7 +372,14 @@ impl ActorService {
                     continue;
                 }
                 match self
-                    .hold(cluster, &mut ticket, &owner, &address, deadline, kind)
+                    .hold(
+                        cluster,
+                        &mut ticket,
+                        (&owner, false),
+                        &address,
+                        deadline,
+                        kind,
+                    )
                     .await
                 {
                     Held::Retry => continue,
@@ -504,7 +511,14 @@ impl ActorService {
                         }
                         self.inner.owner_hints.learn(&address, &owner, asked);
                         match self
-                            .hold(cluster, &mut ticket, &owner, &address, deadline, kind)
+                            .hold(
+                                cluster,
+                                &mut ticket,
+                                (&owner, false),
+                                &address,
+                                deadline,
+                                kind,
+                            )
                             .await
                         {
                             Held::Retry => continue,
@@ -525,11 +539,20 @@ impl ActorService {
                     }
                     Ok(Err(Some((peer, true)))) => {
                         self.inner.mailboxes.hibernate(&address);
-                        if let Some(mut kept) = ticket.take() {
-                            if kept.over() {
-                                return super::requests::waited_in_vain();
-                            }
-                            kept.end("forwarded");
+                        match self
+                            .hold(
+                                cluster,
+                                &mut ticket,
+                                (&peer, true),
+                                &address,
+                                deadline,
+                                kind,
+                            )
+                            .await
+                        {
+                            Held::Retry => continue,
+                            Held::Answer(response) => return response,
+                            Held::Forward => {}
                         }
                         // A hand-off this node does not send (the peer is
                         // of an older version) says nothing of the peer.
