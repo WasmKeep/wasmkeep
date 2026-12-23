@@ -472,3 +472,51 @@ async fn a_wake_up_is_placed_though_its_record_is_slow_to_read() {
     assert_eq!(reads, 1, "one read of the record on a");
     drop((a, b));
 }
+
+/// Requests that reach a node for actors another holds, twenty for each
+/// of ten names at once, on a bucket that takes 400 ms for a record: one read
+/// for each name, and every request is answered by the owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_for_one_actor_share_the_slow_read_of_its_record() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky_b = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    let seen_by_b: Arc<dyn ObjectStore> = Arc::clone(&flaky_b) as Arc<dyn ObjectStore>;
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (idle, wall) = (Duration::from_secs(600), Duration::from_secs(30));
+    let slow = |config: &mut ActorConfig| {
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.lease = LeaseConfig::new(6_000, 500, 1_000, 100).unwrap();
+        cluster.placement = false;
+    };
+    let wasm = test_actor_wasm();
+    let start = async |id: &'static str, data: &Path, store: &Arc<dyn ObjectStore>| {
+        node_configured(id, data, store, idle, &["t"], wasm, wall, "", slow).await
+    };
+    let (a, b) = tokio::join!(
+        start("a", dirs.0.path(), &shared),
+        start("b", dirs.1.path(), &seen_by_b)
+    );
+    settle().await;
+    let path = |n: usize| format!("/actor/t/n{n}/plain");
+    for n in 0..10 {
+        let r = send(a.addr, "GET", &path(n), "").await;
+        assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    }
+    flaky_b.delay_lease_get_ms.store(400, Ordering::SeqCst);
+    let before = flaky_b.lease_gets.load(Ordering::SeqCst);
+    let requests = (0..200).map(|i| {
+        let (addr, path) = (b.addr, path(i % 10));
+        async move { send(addr, "GET", &path, "").await }
+    });
+    for r in futures_util::future::join_all(requests).await {
+        assert_eq!(
+            (r.status, r.node.as_deref()),
+            (200, Some("a")),
+            "{}",
+            r.body
+        );
+    }
+    let reads = flaky_b.lease_gets.load(Ordering::SeqCst) - before;
+    assert_eq!(reads, 10, "one read for each name");
+    drop((a, b));
+}

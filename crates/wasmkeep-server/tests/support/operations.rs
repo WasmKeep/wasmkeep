@@ -48,8 +48,7 @@ use wasmkeep_server::{
 mod guests;
 
 /// How long no request of the operation's own must have arrived before the
-/// ones held go: far longer than it takes to send the requests of one turn,
-/// and well under the 250 ms a cold address waits for its record.
+/// ones held go: far longer than it takes to send the requests of one turn.
 const QUIET: Duration = Duration::from_millis(60);
 
 /// How long the operation must have sent nothing for it to be over, what
@@ -105,8 +104,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Log {
     /// Records a request sent now, until what this returns is dropped: its
-    /// answer, or whoever sent it no longer waiting (a cold address waits
-    /// 250 ms at most for its record).
+    /// answer, or whoever sent it no longer waiting (the read
+    /// of a cold address's record is given up after a while).
     fn start(self: &Arc<Self>, node: &'static str, operation: &'static str, key: &str) -> InFlight {
         let traced = TRACED.take();
         let own = lock(&self.current)
@@ -776,11 +775,12 @@ pub(crate) async fn awake(bed: &Bed, name: &str) -> Vec<Observed> {
 }
 
 /// The operation [`slow`] runs.
-pub(crate) const SLOW: &str = "read, forwarded, over 1 s after the last, each request 400 ms";
+pub(crate) const SLOW: &str = "read, forwarded, the first, bucket 400 ms away";
 
-/// A read forwarded as [`AWAKE`]'s, of an actor of its own, while the bucket
-/// takes 400 ms for each request: what a node gives up waiting for and asks
-/// again shows as one more. By turns only: with a delay it is `awake`'s read.
+/// The first read of an actor that b forwards to a, which it never asked for
+/// before, while the bucket takes 400 ms for each request: what a node gives
+/// up waiting for and asks again shows as one more. By turns only: with a
+/// delay, `awake`'s forwarded read shows it.
 pub(crate) async fn slow(bed: &Bed, name: &str) -> Observed {
     let actor = (STRICT, name);
     send(&bed.a, actor, READ.0, READ.1, None).await;

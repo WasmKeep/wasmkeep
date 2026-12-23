@@ -67,6 +67,7 @@ pub(crate) mod reclaim;
 mod removal;
 mod requests;
 mod restores;
+mod route_reads;
 mod routing;
 mod socket_owners;
 mod sockets;
@@ -104,7 +105,9 @@ pub(crate) const MAX_UNSENT_AGE: Duration = Duration::from_secs(5);
 /// bucket again.
 pub(crate) const HINT_MS: u64 = 1_000;
 
-/// Let ordinary hibernation finish before refusing a cold activation.
+/// Let ordinary hibernation finish before refusing a cold activation. Also
+/// how long a routing read is waited for once too many wait for longer
+/// ones ([`route_reads`]).
 const ADMISSION_WAIT: Duration = Duration::from_millis(250);
 
 /// Meta key holding the component version `on-init` last succeeded for.
@@ -576,6 +579,8 @@ struct ServiceInner {
     /// learned from the bucket or from an event that found it was not the
     /// owner, so relaying does not read the bucket for every request.
     owner_hints: std::sync::Mutex<HashMap<ActorAddress, (String, u64)>>,
+    /// The reads of ownership records under way to route something.
+    route_reads: route_reads::RouteReads<wasmkeep_cluster::node_lease::Route>,
     /// Actors a draining node handed this node an alarm for, until when
     /// (ms): their record may still name that node, its release pending.
     handed: std::sync::Mutex<HashMap<ActorAddress, u64>>,

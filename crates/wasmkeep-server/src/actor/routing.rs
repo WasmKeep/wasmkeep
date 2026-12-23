@@ -179,12 +179,12 @@ impl ServiceInner {
 
     /// [`Self::cold_route`] past its local checks: the owner learned, or
     /// one bounded read of the record. `Here` when the read fails.
-    async fn read_route(&self, cluster: &Cluster, address: &ActorAddress) -> Cold {
+    async fn read_route(&self, cluster: &Arc<Cluster>, address: &ActorAddress) -> Cold {
         if let Some(owner) = self.cached_owner(address) {
             return Cold::Owner(owner);
         }
         use wasmkeep_cluster::node_lease::Route;
-        match Self::read_record(cluster, address).await {
+        match self.read_record(cluster, address, false).await {
             Some(Route::Owner(owner)) => {
                 self.remember_owner(address, &owner);
                 Cold::Owner(owner)
@@ -194,20 +194,30 @@ impl ServiceInner {
         }
     }
 
-    /// One read of `address`'s record for its route, `None` if it failed or
-    /// had no answer within a lease attempt (2.67 s with the defaults): a
-    /// bucket slower than that keeps no lease valid either. Not sooner: what
-    /// follows a read given up is an acquisition, which asks for the record
-    /// again from the start, so on a slow bucket giving up early costs the
-    /// wait twice, and places no wake-up. No slot is held meanwhile.
+    /// `address`'s record as one read of it shows it, for its route; `None`
+    /// if that failed or had no answer within a lease attempt (2.67 s with
+    /// the defaults). Not less: what follows a read given up is an
+    /// acquisition, which asks for the record again from the start, so on a
+    /// slow bucket giving up early costs the wait twice, and places no
+    /// wake-up. No slot is held meanwhile. Callers share the read under way,
+    /// and long waits are bounded ([`route_reads`]). `fresh`: one that
+    /// begins now.
     async fn read_record(
-        cluster: &Cluster,
+        &self,
+        cluster: &Arc<Cluster>,
         address: &ActorAddress,
+        fresh: bool,
     ) -> Option<wasmkeep_cluster::node_lease::Route> {
-        tokio::time::timeout(cluster.lease_attempt, cluster.route(address))
-            .await
-            .ok()?
-            .ok()
+        let read = || -> futures_util::future::BoxFuture<'static, _> {
+            let (cluster, address) = (Arc::clone(cluster), address.clone());
+            Box::pin(async move {
+                tokio::time::timeout(cluster.lease_attempt, cluster.route(&address))
+                    .await
+                    .ok()?
+                    .ok()
+            })
+        };
+        self.route_reads.read(address, fresh, read).await
     }
 
     /// Where an event another node sent for `address` goes once this node saw
@@ -222,7 +232,7 @@ impl ServiceInner {
         let Some(cluster) = self.cluster.as_ref() else {
             return Cold::Here;
         };
-        match Self::read_record(cluster, address).await {
+        match self.read_record(cluster, address, true).await {
             Some(Route::Owner(owner)) => Cold::Owner(owner),
             _ => Cold::Reread,
         }

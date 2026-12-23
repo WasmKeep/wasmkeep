@@ -4592,6 +4592,48 @@ async fn a_kept_request_gives_up_at_its_deadline_at_shutdown_and_when_the_lease_
     );
 }
 
+/// A kept request's try begins with a read of the record, which a slow
+/// bucket can hold past all that ends the wait: the try is then over at that
+/// moment, and what the read finds is not used.
+#[tokio::test]
+async fn a_try_whose_read_outlasts_the_wait_is_given_up() {
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let limit = Duration::from_secs(5);
+    let never = std::future::pending::<()>;
+
+    // Its deadline.
+    let b = waiting_node(10, Duration::from_secs(30));
+    let mut kept = b.keep("a", &x, now_ms() + 900, Kept::Request).unwrap();
+    assert_eq!(kept.route(async { 7 }).await, Some(7), "in time");
+    let tried = tokio::time::timeout(limit, kept.route(never())).await;
+    assert_eq!(tried.unwrap(), None);
+    assert!(kept.over());
+    assert_eq!(kept.route(async { 7 }).await, None, "an answer too late");
+    drop(kept);
+
+    // This node's lease.
+    let deadline = b.failover.deadline_ms().unwrap();
+    let mut kept = b.keep("a", &x, deadline, Kept::Request).unwrap();
+    let lapse = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        b.validity.set_until(None);
+    };
+    let tried = tokio::time::timeout(limit, async { tokio::join!(kept.route(never()), lapse).0 });
+    assert_eq!(tried.await.unwrap(), None);
+    drop(kept);
+
+    // Its stop.
+    let b = waiting_node(10, Duration::from_secs(30));
+    let deadline = b.failover.deadline_ms().unwrap();
+    let mut kept = b.keep("a", &x, deadline, Kept::WebSocket).unwrap();
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        b.failover.close();
+    };
+    let tried = tokio::time::timeout(limit, async { tokio::join!(kept.route(never()), stop).0 });
+    assert_eq!(tried.await.unwrap(), None);
+}
+
 #[tokio::test]
 async fn a_fence_or_a_listing_wakes_a_kept_request_and_a_renewal_releases_it() {
     use wasmkeep_cluster::node_lease::NodeState;

@@ -292,6 +292,46 @@ impl Ticket<'_> {
         self.outcome = outcome;
     }
 
+    /// Whether the wait is over whatever a try finds: its deadline passed,
+    /// the node is stopping, or its lease ran out. The outcome is then set.
+    pub(crate) fn over(&mut self) -> bool {
+        let why = if *self.cluster.failover.closed.borrow() {
+            "shutdown"
+        } else if !self.cluster.validity.valid() {
+            "lease_lost"
+        } else if now_ms() >= self.waiter.deadline_ms() {
+            "expired"
+        } else {
+            return false;
+        };
+        self.outcome = why;
+        true
+    }
+
+    /// What `route` finds: the read of the record a try begins with. `None`
+    /// once the wait is [`Self::over`], which that read does not outlast.
+    pub(crate) async fn route<T>(&mut self, route: impl Future<Output = T>) -> Option<T> {
+        let mut closed = self.cluster.failover.closed.subscribe();
+        let mut validity = self.cluster.validity.subscribe();
+        let mut route = std::pin::pin!(route);
+        loop {
+            closed.borrow_and_update();
+            let valid = *validity.borrow_and_update();
+            if self.over() {
+                return None;
+            }
+            let until_ms = self.waiter.deadline_ms();
+            let until_ms = valid.until_ms.map_or(until_ms, |v| v.min(until_ms));
+            let left = Duration::from_millis(until_ms.saturating_sub(now_ms()).max(1));
+            tokio::select! {
+                found = &mut route => return (!self.over()).then_some(found),
+                () = tokio::time::sleep(left) => {}
+                _ = closed.changed() => {}
+                _ = validity.changed() => {}
+            }
+        }
+    }
+
     /// Waits until the request should ask for its actor again, or stop
     /// waiting. After [`Waited::Try`] the caller asks through the ordinary
     /// path, and comes back here (after [`Ticket::refused`]) if the same
