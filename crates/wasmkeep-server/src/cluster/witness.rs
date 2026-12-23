@@ -111,11 +111,13 @@ fn odd(path: &Path) -> Error {
     Error::Disk(format!("{} is not a path of the store", path.display()))
 }
 
-/// Closings a test holds, by the store's directory: each waits for the
-/// sender to go, before the store's lock file is closed.
+/// Closings a test holds, by the store's directory: each says that it has
+/// begun, then waits for the other sender to go, before the store's lock
+/// file is closed.
 #[cfg(test)]
-static HELD_CLOSINGS: Mutex<BTreeMap<PathBuf, std::sync::mpsc::Receiver<()>>> =
-    Mutex::new(BTreeMap::new());
+static HELD_CLOSINGS: Mutex<BTreeMap<PathBuf, HeldClosing>> = Mutex::new(BTreeMap::new());
+#[cfg(test)]
+type HeldClosing = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 /// Set once a store of this process is closed, its lock file included.
 #[derive(Debug, Default)]
@@ -1504,7 +1506,8 @@ impl Drop for RealDisk {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(&self.root);
-        if let Some(held) = held {
+        if let Some((begun, held)) = held {
+            let _ = begun.send(());
             let _ = held.recv();
         }
     }
