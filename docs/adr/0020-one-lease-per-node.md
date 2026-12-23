@@ -144,9 +144,10 @@
   (section 3). That read comes before every limit on what waits here, so the
   waits past 250 ms have one of their own: 512 for the process, all its apps
   together, and 64 for one actor. Over it a wait ends there, as before. It
-  bounds those waits, not the reads of the first 250 ms. An answer that took
-  longer than that routes the request that asked and is not remembered for
-  others: they may have learned a newer one meanwhile.
+  bounds those waits, not the reads of the first 250 ms. The owner a
+  read names is remembered for a second from when the read began, not from
+  its answer: a slow bucket makes no name be used longer after it was true,
+  and what a read of over a second finds is not remembered.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a hold of a batched actor ends only through a barrier, dropped at once (lapse, lost lease, failure) or flushed first (hibernation, park, drain, move, clean stop); a clean stop flushes within its limit and counts what it drops (this record's sections 3 and 4; that record's sections 6 and 10).
 - Date: 2026-11-07
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)

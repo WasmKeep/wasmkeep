@@ -184,14 +184,10 @@ impl ServiceInner {
             return Cold::Owner(owner);
         }
         use wasmkeep_cluster::node_lease::Route;
-        let started = tokio::time::Instant::now();
+        let asked_ms = now_ms();
         match self.read_record(cluster, address).await {
             Some(Route::Owner(owner)) => {
-                // A slower one is this request's alone: those that follow may
-                // have learned a newer name meanwhile.
-                if started.elapsed() <= ADMISSION_WAIT {
-                    self.remember_owner(address, &owner);
-                }
+                self.remember_owner_asked_at(address, &owner, asked_ms);
                 Cold::Owner(owner)
             }
             Some(Route::Nobody) => Cold::Nobody,
@@ -346,7 +342,19 @@ impl ServiceInner {
 
     /// Records that `owner` (another node) holds `address`'s lease.
     pub(super) fn remember_owner(&self, address: &ActorAddress, owner: &str) {
+        self.remember_owner_asked_at(address, owner, now_ms());
+    }
+
+    /// [`Self::remember_owner`], by an answer to what was asked at
+    /// `asked_ms`: for [`HINT_MS`] from then, not from the answer, so that a
+    /// name is never used longer after it was true because the bucket is
+    /// slow. One that took all of that time is not remembered.
+    fn remember_owner_asked_at(&self, address: &ActorAddress, owner: &str, asked_ms: u64) {
         let now = now_ms();
+        let until = asked_ms.saturating_add(HINT_MS);
+        if until <= now {
+            return;
+        }
         let mut hints = self.owner_hints();
         if hints.len() >= MAX_OWNER_HINTS {
             hints.retain(|_, (_, until)| now < *until);
@@ -354,10 +362,7 @@ impl ServiceInner {
                 hints.clear();
             }
         }
-        hints.insert(
-            address.clone(),
-            (owner.to_owned(), now.saturating_add(HINT_MS)),
-        );
+        hints.insert(address.clone(), (owner.to_owned(), until));
     }
 
     /// Drops the hint for `address` (a relay to it failed).

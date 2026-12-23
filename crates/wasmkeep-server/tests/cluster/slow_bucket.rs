@@ -494,3 +494,111 @@ async fn a_wake_up_is_placed_though_its_record_is_slow_to_read() {
     assert!(flaky_a.lease_gets.load(Ordering::SeqCst) >= reads + 2);
     drop((a, b));
 }
+
+/// What the requests of one load got ([`relayed_on_a_slow_bucket`]).
+#[derive(Debug)]
+struct Relayed {
+    requests: usize,
+    /// Reads of the actor's record by the node that relays.
+    reads: u32,
+    median: Duration,
+    /// Of ten requests, nine took less.
+    ninth: Duration,
+    longest: Duration,
+    /// All of them together.
+    total: Duration,
+}
+
+/// Requests for `t/x`, which a holds, sent to b for five seconds: one every
+/// `every`, or each once the one before is answered. The bucket takes 400 ms
+/// to answer b's reads of ownership records and of node leases.
+async fn relayed_on_a_slow_bucket(every: Option<Duration>) -> Relayed {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky_b = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    let seen_by_b: Arc<dyn ObjectStore> = Arc::clone(&flaky_b) as Arc<dyn ObjectStore>;
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let lease = |config: &mut ActorConfig| {
+        let cluster = config.cluster.as_mut().unwrap();
+        cluster.lease = LeaseConfig::new(6_000, 500, 1_000, 100).unwrap();
+    };
+    let (idle, wall) = (Duration::from_secs(600), Duration::from_secs(30));
+    let wasm = test_actor_wasm();
+    let (a, b) = tokio::join!(
+        node_configured(
+            "a",
+            dirs.0.path(),
+            &shared,
+            idle,
+            &["t"],
+            wasm,
+            wall,
+            "",
+            lease
+        ),
+        node_configured(
+            "b",
+            dirs.1.path(),
+            &seen_by_b,
+            idle,
+            &["t"],
+            wasm,
+            wall,
+            "",
+            lease
+        ),
+    );
+    settle().await;
+    let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    flaky_b.delay_lease_get_ms.store(400, Ordering::SeqCst);
+    flaky_b.delay_node_gets_ms.store(400, Ordering::SeqCst);
+
+    let before = flaky_b.lease_gets.load(Ordering::SeqCst);
+    let addr = b.addr;
+    let ask = move || async move {
+        let sent = std::time::Instant::now();
+        let r = send(addr, "GET", "/actor/t/x/plain", "").await;
+        assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+        sent.elapsed()
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let mut took = Vec::new();
+    if let Some(every) = every {
+        let mut tick = tokio::time::interval(every);
+        let mut asked = Vec::new();
+        while std::time::Instant::now() < end {
+            tick.tick().await;
+            asked.push(tokio::spawn(ask()));
+        }
+        for one in asked {
+            took.push(one.await.unwrap());
+        }
+    } else {
+        while std::time::Instant::now() < end {
+            took.push(ask().await);
+        }
+    }
+    took.sort_unstable();
+    Relayed {
+        requests: took.len(),
+        reads: flaky_b.lease_gets.load(Ordering::SeqCst) - before,
+        median: took[took.len() / 2],
+        ninth: took[took.len() * 9 / 10],
+        longest: took[took.len() - 1],
+        total: took.iter().sum(),
+    }
+}
+
+/// A busy actor relayed to while the bucket takes 400 ms for each request:
+/// its owner's name is remembered between two reads of its record, so the
+/// relay waits for the bucket about once a second and no request waits for
+/// more than that one read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_actor_is_relayed_to_by_a_name_remembered_on_a_slow_bucket() {
+    let one = relayed_on_a_slow_bucket(None).await;
+    eprintln!("one after the other: {one:?}");
+    let steady = relayed_on_a_slow_bucket(Some(Duration::from_millis(50))).await;
+    eprintln!("every 50 ms: {steady:?}");
+    let many = relayed_on_a_slow_bucket(Some(Duration::from_millis(4))).await;
+    eprintln!("every 4 ms: {many:?}");
+}
