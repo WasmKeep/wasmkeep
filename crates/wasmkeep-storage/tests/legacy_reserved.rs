@@ -135,6 +135,14 @@ fn a_table_of_the_bare_name_is_kept() {
         assert_eq!(count(&raw), before + 1, "{module:?}");
         if module.is_none() {
             db.exec("INSERT INTO _wasmkeep VALUES (8)", &[]).unwrap();
+            for sql in [
+                "CREATE TABLE IF NOT EXISTS _wasmkeep (a)",
+                "ALTER TABLE _wasmkeep RENAME TO other",
+                "ALTER TABLE _wasmkeep RENAME COLUMN a TO b",
+            ] {
+                let err = db.exec(sql, &[]).unwrap_err();
+                assert_eq!(err.kind, SqlErrorKind::NotAllowed, "{sql}: {err:?}");
+            }
             db.exec("CREATE TABLE moved AS SELECT * FROM _wasmkeep", &[])
                 .unwrap();
             db.exec("DROP TABLE _wasmkeep", &[]).unwrap();

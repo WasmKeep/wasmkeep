@@ -13,7 +13,7 @@ limits below are enforced by the code (each has a test), not aspirations.
 | Party | Can | Cannot |
 | --- | --- | --- |
 | Anyone who reaches the HTTP port | Send requests and open WebSockets to actors of `open` classes (creating actors by naming them), and to existing actors of `existing` classes | Reach `internal` classes; pass for another actor or node; create actors of `existing` classes; hold connections, bodies or sockets past the limits below |
-| An actor (tenant code) | Use its own database, alarm, sockets, configuration; call actors of its tenant; make outbound HTTP to public addresses | Read files, open sockets, see the node's environment, reach private networks or cloud metadata, touch another actor's data, crash the host, run past its CPU, wall-clock, memory and SQL limits |
+| An actor (tenant code) | Use its own database, alarm, sockets, configuration; call actors of its tenant; make outbound HTTP to public addresses | Read files, open sockets, see the node's environment, reach private networks or cloud metadata, touch another actor's data, crash the host, run past its CPU, wall-clock, memory and SQL limits (**except in SQL:** no time limit stops the computation of a single row, see the SQLite sandbox below) |
 | A node of the cluster | Sign calls to other nodes; take leases; write the bucket | (Trusted: nodes and the bucket's owner control the cluster) |
 | Whoever can write the bucket | Everything: data, deploys, the cluster secret | (Trusted) |
 
@@ -40,7 +40,7 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
 | Guest | Host resources (handles) held at once | 4,096 | `wasmkeep-server/src/guest_tables.rs` (`MAX_GUEST_RESOURCES`) |
 | Guest | A `wasi:http` `fields`, and an outbound response's head or trailers | 64 KiB | `guest_tables.rs` (`MAX_GUEST_FIELDS_BYTES`) |
 | Guest | `actors.call` headers, path and headers, chain | 96, 62 KiB, 16 callers | `wasmkeep-server/src/actor/routing.rs` (`MAX_CALL_*`) |
-| Guest | Event CPU, SQL CPU, wall clock | 50 ms, 2 s, 30 s | `wasmkeep-server/src/actor.rs` (`wall_per_event`), `wasmkeep-storage/src/db.rs` (`max_sql_cpu_per_event`); the front's CPU is `front.rs` (`DEFAULT_CPU_BUDGET`) |
+| Guest | Event CPU, SQL CPU, wall clock | 50 ms, 2 s, 30 s; the last two do not bound the computation of a single row of SQL | `wasmkeep-server/src/actor.rs` (`wall_per_event`), `wasmkeep-storage/src/db.rs` (`max_sql_cpu_per_event`); the front's CPU is `front.rs` (`DEFAULT_CPU_BUDGET`) |
 | Guest | Log lines: per instance, per app, per process | 50, 1,000, 5,000 a second; 4,096 bytes a line | `wasmkeep-server/src/guest_log.rs` |
 | Actor | Outbound HTTP in flight, name lookups | 16 (256 per node), 4 (32 per node); half of each node budget per app with several apps; none past the event | [concepts](concepts.md) |
 | Actor | Database size, value, query result | 1 GiB, 16 MiB, 16 MiB | `wasmkeep-storage/src/db.rs` (`max_db_bytes`, `max_value_bytes`, `max_result_bytes`) |
@@ -261,9 +261,11 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   `LIKE` on any other column never used an index. A stop inside one
   of these functions fails the statement only; it does not roll back the
   guest's open transaction (a stop between steps of a statement that writes
-  does). What computes one row is not interrupted elsewhere: a row of many
-  expressions over large values runs to its end, and can take many times
-  the budgets, before the statement is stopped. The end of an event's wall
+  does). **The computation of a single row is bounded by neither budget.** It is
+  not interrupted, and only the cap on instructions below ends it: that
+  allows hours, not seconds. Until then it holds a thread of the node and
+  its actor, and a drain of the node waits for it. So the SQL limits do not
+  protect a node from code you do not trust. The end of an event's wall
   clock does not stop its running statement either: the event's answer and
   the actor's next event wait until the statement ends or reaches one of
   its own limits.

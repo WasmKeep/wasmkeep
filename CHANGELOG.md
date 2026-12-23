@@ -72,7 +72,9 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 - **The name `_wasmkeep` is reserved,** as names starting with `_wasmkeep_`
   are: an actor cannot give it to a table, view, index, trigger or virtual
   table, nor rename one onto it. A database that has such a table opens as
-  before, but a `CREATE TABLE IF NOT EXISTS _wasmkeep` is now refused
+  before, but `CREATE TABLE IF NOT EXISTS _wasmkeep`, `RENAME TO` and
+  `RENAME COLUMN` on it are now refused: create a new table from it and drop
+  the old one ([how](docs/deploy/upgrading-to-0.18.md#a-table-named-_wasmkeep))
   ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
 - **`secrets set --file` and `secrets reset --from`** warn about a file
   others can open, and still read it
@@ -109,8 +111,9 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 - **SQL stops closer to its CPU and time budgets.** They were looked at every
   10,000 steps of SQLite, so a statement of few slow steps, such as a function
   over a large value in each row, ran far past them. They are now checked
-  every millisecond. What computes a single row is still not interrupted
-  ([limits](docs/security.md))
+  where a loop turns or a row is returned, at most once a millisecond.
+  **Neither budget bounds the computation of a single row,** in this version
+  as in earlier ones ([security](docs/security.md))
   ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
 - **A client's `x-wasmkeep-forwarded` header changes nothing** on a node's
   public port, unless the node takes plain HTTP from other nodes: the request

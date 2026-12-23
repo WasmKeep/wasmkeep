@@ -788,13 +788,18 @@ async fn forward_marks_on_the_public_port_are_a_clients_text() {
 
     // One request an hour, spent here: every marked one is counted.
     place(a.addr, "on-a").await;
+    // Honoured, the mark would cost two reads of the owner a request; the
+    // hint of a request without one lasts a second.
     let before = owner_reads();
+    let mut answers = Vec::new();
     for _ in 0..30 {
-        let r = marked(b.addr, "/actor/t/on-a/fired").await;
-        assert_eq!(r.0, 429, "{}", r.1);
+        answers.push(marked(b.addr, "/actor/t/on-a/fired").await);
     }
     let reads = owner_reads() - before;
-    assert!(reads < 15, "{reads} reads of the owner for 30 requests");
+    assert!(reads < 30, "{reads} reads of the owner for 30 requests");
+    for r in answers {
+        assert_eq!(r.0, 429, "{}", r.1);
+    }
 }
 
 /// The same without a cluster: the actor does not see the client's mark.
