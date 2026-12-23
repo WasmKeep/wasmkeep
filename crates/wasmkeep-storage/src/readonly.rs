@@ -115,7 +115,7 @@ fn limits(conn: &mut Connection) -> Result<(), SqlError> {
         deadline: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
             crate::db::clock_ms().saturating_add(DEADLINE_SECS * 1000),
         )),
-        cpu_deadline: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        ..Default::default()
     };
     let max_len = usize::try_from(conn.limit(Limit::SQLITE_LIMIT_LENGTH)?).unwrap_or(0);
     let max_pattern =

@@ -24,22 +24,46 @@ use rusqlite::{Connection, Error, Result};
 /// a few milliseconds of work.
 const WORK_PER_CHECK: u64 = 1 << 22;
 
+/// What stops a guest statement and never a host one.
+#[derive(Debug, Default)]
+pub(crate) struct GuestStops {
+    /// Thread CPU deadline (`thread_cpu_ns`), set while a guest statement
+    /// runs; 0: none runs.
+    pub(crate) cpu_deadline: AtomicU64,
+    /// Guest calls counted so far ([`crate::StatementCut`]).
+    pub(crate) calls: AtomicU64,
+    /// The call whose statements run; 0: one that nothing cuts.
+    pub(crate) call: AtomicU64,
+    /// The last call that was cut.
+    pub(crate) cut: AtomicU64,
+}
+
+impl GuestStops {
+    /// Whether the guest call whose statements run was cut.
+    pub(crate) fn is_cut(&self) -> bool {
+        let call = self.call.load(Ordering::Relaxed);
+        call != 0 && self.cut.load(Ordering::Relaxed) == call
+    }
+}
+
 /// When the running statement must stop, as the progress handler reads it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Budget {
     /// Wall-clock deadline (`clock_ms`); 0: none.
     pub(crate) deadline: Arc<AtomicU64>,
-    /// Thread CPU deadline (`thread_cpu_ns`); 0: none.
-    pub(crate) cpu_deadline: Arc<AtomicU64>,
+    /// What stops guest statements alone.
+    pub(crate) guest: Arc<GuestStops>,
 }
 
 impl Budget {
     /// Whether the running statement is past one of its deadlines.
     pub(crate) fn spent(&self) -> bool {
         let at = self.deadline.load(Ordering::Relaxed);
-        let cpu_at = self.cpu_deadline.load(Ordering::Relaxed);
+        let cpu_at = self.guest.cpu_deadline.load(Ordering::Relaxed);
+        // A cut is for guest statements: the host's, which capture what the
+        // event committed, run on after it.
         (at != 0 && crate::db::clock_ms() > at)
-            || (cpu_at != 0 && crate::db::thread_cpu_ns() > cpu_at)
+            || (cpu_at != 0 && (self.guest.is_cut() || crate::db::thread_cpu_ns() > cpu_at))
     }
 }
 

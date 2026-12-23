@@ -265,10 +265,10 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   not interrupted, and only the cap on instructions below ends it: that
   allows hours, not seconds. Until then it holds a thread of the node and
   its actor, and a drain of the node waits for it. So the SQL limits do not
-  protect a node from code you do not trust. The end of an event's wall
-  clock does not stop its running statement either: the event's answer and
-  the actor's next event wait until the statement ends or reaches one of
-  its own limits.
+  protect a node from code you do not trust. When an event is cut (its
+  wall clock ends, the node loses the actor's lease), its running statement
+  is stopped at the next of those checks, so all but the computation of a
+  single row ends with the event.
   Host statements have the same wall-clock limit.
 - At most 2,000,000 instructions per compiled statement (past it,
   `quota-exceeded`). SQLite's own limits on columns, function arguments,
