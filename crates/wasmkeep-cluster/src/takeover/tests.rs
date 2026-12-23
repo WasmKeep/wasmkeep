@@ -603,7 +603,29 @@ fn a_tenure_is_over_once_the_record_moved_on_and_points_at_none_of_it() {
     // A record below the tenure is of another incarnation: nothing shown.
     assert!(!tenure_over(&record(None, false, None), 7));
     assert!(!tenure_over(&record(held, true, None), 7));
-    // An accepted loss: over from the operator's write on.
+    // An accepted loss: over from the operator's write on, and told apart
+    // while the record has no head of a later hold.
     let owed = record(None, false, Some(6));
-    assert!(tenure_over(&loss_accepted(&owed).unwrap(), 6));
+    let mut lost = loss_accepted(&owed).unwrap();
+    assert_eq!(over(&lost, 6), Some(Over::LossAccepted));
+    lost.holder = Some(("b".into(), "j".into()));
+    lost.generation += 1;
+    assert_eq!(over(&lost, 6), Some(Over::LossAccepted));
+    assert_eq!(over(&record(None, false, None), 5), Some(Over::Record));
+    assert_eq!(over(&owed, 6), None);
+    // A hold that never verified anything releases an unknown head at its
+    // own generation: no loss.
+    let mut own = record(None, false, None);
+    own.recorded = Some(RecordedHead::UNKNOWN);
+    assert_eq!(over(&own, 6), Some(Over::Record));
+}
+
+/// #622: an actor whose record is gone: over once the app's floor is at
+/// the tenure's generation or above.
+#[test]
+fn a_removed_actors_tenure_is_over_under_the_floor() {
+    assert!(removed_over(6, 6));
+    assert!(removed_over(7, 6));
+    assert!(!removed_over(5, 6));
+    assert!(!removed_over(0, 1), "no floor");
 }

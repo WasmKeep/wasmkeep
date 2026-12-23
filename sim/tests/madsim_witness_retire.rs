@@ -30,8 +30,11 @@
 //!
 //! And in every run the actor's ownership record (the amendment of
 //! 2026-12-23): acquired, released, carrying a tail, written by an accepted
-//! loss, gone with a deleted app. A sweep reads it with the history, at the
-//! judgment or at the drop, and the real `takeover::tenure_over` judges it.
+//! loss, removed with an ended actor (ADR 0054, the app's generation floor
+//! raised first; other actors' removals raise it too), read as garbage at
+//! times, gone with a deleted app. A sweep reads it with the history, at the
+//! judgment or at the drop, and the real `takeover::tenure_over` and `removed_over`
+//! judge it.
 //!
 //! - Every restore covers every acknowledged write, whatever was retired
 //!   or swept.
@@ -62,7 +65,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use support::*;
 use wasmkeep_cluster::node_lease::OwnerRecord;
 use wasmkeep_cluster::recorded_head::{self as rh, NodeName, RecordedHead};
-use wasmkeep_cluster::takeover::tenure_over;
+use wasmkeep_cluster::takeover::{removed_over, tenure_over};
 use wasmkeep_sim::rng::Rng;
 use witness::*;
 
@@ -94,6 +97,7 @@ struct Outcome {
     unordered: usize,
     collected: usize,
     losses: usize,
+    removed: usize,
 }
 
 /// What a sweep read of the bucket: the bytes under the last segment's
@@ -111,6 +115,8 @@ enum ByRecord {
     AnyTail,
     /// Mutant: the tenure's own record counts while it is held.
     StillHeld,
+    /// Mutant: a record that cannot be read is taken for a removed one.
+    UnreadIsRemoved,
 }
 
 struct World {
@@ -131,6 +137,8 @@ struct World {
     /// The actor's ownership record.
     record: Option<OwnerRecord>,
     by_record: ByRecord,
+    /// The app's generation floor.
+    floor: u64,
     /// The segments an accepted loss gave up: held on the store alone, by
     /// generation and transaction.
     given_up: BTreeSet<(u64, u64)>,
@@ -225,12 +233,19 @@ impl World {
 
     /// Whether the record shows tenure `generation` over, as this run's
     /// sweeps judge it.
-    fn over(&self, generation: u64) -> bool {
-        let Some(record) = &self.record else {
+    fn over(&mut self, generation: u64) -> bool {
+        if self.by_record == ByRecord::Unread {
             return false;
+        }
+        let unreadable = self.extra.chance(10);
+        if unreadable && self.by_record != ByRecord::UnreadIsRemoved {
+            return false;
+        }
+        let Some(record) = self.record.as_ref().filter(|_| !unreadable) else {
+            return removed_over(self.floor, generation);
         };
         match self.by_record {
-            ByRecord::Real => tenure_over(record, generation),
+            ByRecord::Real | ByRecord::UnreadIsRemoved => tenure_over(record, generation),
             ByRecord::Unread => false,
             ByRecord::AnyTail => record.generation > generation,
             ByRecord::StillHeld => record.generation >= generation && record.tail().is_none(),
@@ -321,7 +336,7 @@ impl World {
 
     /// What the bucket shows of `held`'s history: the bytes under its last
     /// segment's key, and every key listed.
-    fn read(&self, held: &Held) -> Read {
+    fn read(&mut self, held: &Held) -> Read {
         let last = self
             .bucket
             .get(&(held.segment.txid, held.generation))
@@ -351,8 +366,9 @@ impl World {
         if self.rng.chance(30) {
             let held: Vec<Held> = self.store.held().collect();
             if let Some(h) = held.get(self.rng.below(held.len().max(1) as u64) as usize) {
-                let read = self.rng.chance(50).then(|| self.read(h));
-                self.pending.push((h.clone(), read));
+                let h = h.clone();
+                let read = self.rng.chance(50).then(|| self.read(&h));
+                self.pending.push((h, read));
             }
         }
         if self.rng.chance(40) && !self.pending.is_empty() {
@@ -430,6 +446,7 @@ fn simulate_judging(seed: u64, mutation: Mutation, by_record: ByRecord) -> Outco
         ever: BTreeSet::new(),
         record: None,
         by_record,
+        floor: 0,
         given_up: BTreeSet::new(),
         acknowledged: BTreeSet::new(),
         last: BTreeMap::new(),
@@ -461,14 +478,16 @@ fn simulate_judging(seed: u64, mutation: Mutation, by_record: ByRecord) -> Outco
             if let Some(h) = held.last()
                 && w.extra.chance(50)
             {
-                let read = w.read(h);
-                w.pending.push((h.clone(), Some(read)));
+                let h = h.clone();
+                let read = w.read(&h);
+                w.pending.push((h, Some(read)));
             }
             while w.store.forget("tenant/app/").unwrap().is_some() {}
             w.bucket.clear();
             w.snapshots.clear();
             w.ever.clear();
             w.record = None;
+            w.floor = 0;
             w.given_up.clear();
             w.acknowledged.clear();
             w.last.clear();
@@ -477,6 +496,24 @@ fn simulate_judging(seed: u64, mutation: Mutation, by_record: ByRecord) -> Outco
             w.txid = 0;
             generation = 1;
             w.out.recreated += 1;
+        }
+        if tail.is_none() && generation > 1 && w.extra.chance(15) {
+            // The actor ended and was removed: the floor raised to its
+            // record's generation, its record and its history gone. Back
+            // later, it starts above the floor, from nothing.
+            w.floor = w.floor.max(generation - 1);
+            w.record = None;
+            w.bucket.clear();
+            w.snapshots.clear();
+            w.acknowledged.clear();
+            w.txid = 0;
+            stale = None;
+            w.out.removed += 1;
+            w.between();
+        }
+        if w.extra.chance(20) {
+            // Another actor of the app was removed.
+            w.floor = w.floor.max(generation + w.extra.below(4));
         }
         if let Some(of) = tail
             && w.losing
@@ -673,7 +710,9 @@ fn simulate_judging(seed: u64, mutation: Mutation, by_record: ByRecord) -> Outco
     w.write_record(generation + 1, false, None);
     if w.out.violation.is_none() && w.extra.chance(50) {
         for h in w.store.held().collect::<Vec<_>>() {
-            let read = w.read(&h);
+            let mut read = w.read(&h);
+            // At last, a record that reads.
+            read.2 |= w.by_record != ByRecord::Unread;
             let shown = Shown {
                 last: read.0.as_deref(),
                 keys: &read.1,
@@ -718,6 +757,7 @@ fn a_store_forgets_only_tenures_that_are_over() {
         total.unordered += out.unordered;
         total.collected += out.collected;
         total.losses += out.losses;
+        total.removed += out.removed;
     }
     let t = &total;
     assert!(
@@ -734,11 +774,12 @@ fn a_store_forgets_only_tenures_that_are_over() {
             && t.overtaken > 0
             && t.unordered > 0
             && t.collected > 0
-            && t.losses > 0,
+            && t.losses > 0
+            && t.removed > 0,
         "{t:?}"
     );
     eprintln!(
-        "safe: {} seeds; {} tenures retired, {} seals behind, {} late appends refused, {} takeovers interrupted, {} restarts, {} apps created again, {} unclean tenures that wrote nothing, {} sweeps dropped bytes ({} steps left more), {} kept them, {} were overtaken; {} segments landed early, {} collections, {} losses accepted",
+        "safe: {} seeds; {} tenures retired, {} seals behind, {} late appends refused, {} takeovers interrupted, {} restarts, {} apps created again, {} unclean tenures that wrote nothing, {} sweeps dropped bytes ({} steps left more), {} kept them, {} were overtaken; {} segments landed early, {} collections, {} losses accepted, {} actors removed",
         seeds(),
         t.retired,
         t.behind,
@@ -753,7 +794,8 @@ fn a_store_forgets_only_tenures_that_are_over() {
         t.overtaken,
         t.unordered,
         t.collected,
-        t.losses
+        t.losses,
+        t.removed
     );
 }
 
@@ -862,6 +904,17 @@ fn a_sweep_that_reads_no_record_leaves_what_was_collected() {
 #[test]
 fn a_record_judged_without_its_tail_is_caught() {
     caught_judging(Mutation::None, ByRecord::AnyTail, &[NEVER_HELD, NO_SEAL]);
+}
+
+/// A record that cannot be read is not an absent one: its tail may be owed,
+/// and the floor above it another actor's.
+#[test]
+fn an_unreadable_record_taken_as_removed_is_caught() {
+    caught_judging(
+        Mutation::None,
+        ByRecord::UnreadIsRemoved,
+        &[NEVER_HELD, NO_SEAL],
+    );
 }
 
 /// A tenure's own record, held, says nothing of what it has yet to land.

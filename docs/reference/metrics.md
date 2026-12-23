@@ -196,8 +196,9 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | `wasmkeep_witness_tails_total` | counter | `outcome` (`covered`, `uploaded`) | Tails resolved before a restore. |
 | `wasmkeep_witness_tail_segments_total` | counter | none | Segments a takeover uploaded from a witness's store. |
 | `wasmkeep_witness_tails_started_total` | counter | none | Takeovers that sealed a tail's store and start uploading what it returned, each with a log line. |
-| `wasmkeep_witness_sweeps_total` | counter | `outcome` (`dropped`, `not_in_bucket`, `unnamed`, `failed`) | Tenures held on this node's witness store, quiet for an hour, that its sweep judged: dropped once the actor's ownership record shows the tenure over or the bucket returned its segments held; kept otherwise. |
+| `wasmkeep_witness_sweeps_total` | counter | `outcome` (`dropped`, `over`, `loss_accepted`, `removed`, `not_in_bucket`, `unnamed`, `failed`) | Tenures held on this node's witness store, quiet for an hour, that its sweep judged: dropped because the bucket returned its segments held (`dropped`), the actor's ownership record shows it over (`over`, or `loss_accepted` after an accepted loss) or was removed (`removed`); kept otherwise. |
 | `wasmkeep_witness_swept_bytes_total` | counter | none | Bytes the witness store's sweep dropped. |
+| `wasmkeep_witness_name_list_pages_total` | counter | none | List requests (1,000 keys each) of ownership records by the witness store's sweep, for the actors it holds by a digest of their name. |
 | `wasmkeep_witness_tenures` | gauge | app, `class`, `level` (`peer`, `strict`), `reason` on strict (`unnamed`, `tail`, `refused`, `ended`, `spent`) | Resident tenures of `peer-held` classes held here, at the level or strict. Strict classes are not counted. |
 | `wasmkeep_witness_calls_total` | counter | `call` (`append`, `landed`, `seal`), `answer` (`held`, `ok`, `no_room`, `behind`, `failed`, `refused`) | Witness calls this node's store answered. |
 | `wasmkeep_witness_call_seconds` | histogram | `call` | The round trip of a witness call this node made; calls not answered are not observed. Buckets of 0.5 ms to 5 s, fine around 32 ms. |

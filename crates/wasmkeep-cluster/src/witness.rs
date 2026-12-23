@@ -247,6 +247,13 @@ impl Held {
         )
     }
 
+    /// Which tenure of its name this is, among those the store has known
+    /// since it was opened: one known again after it was forgotten (an app
+    /// created again) has another.
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
     /// Where a sweep's listing of the history's segments starts: the
     /// first held segment's transaction, as its key begins (every key of
     /// that transaction or a later one sorts after it).
@@ -269,9 +276,10 @@ pub struct Shown<'a> {
     /// none.
     pub keys: &'a std::collections::BTreeSet<String>,
     /// The actor's ownership record, read after the judgment, showed the
-    /// tenure over (`takeover::tenure_over`): no takeover asks for what it
-    /// holds any more, whatever the bucket still lists. `false` for a
-    /// record not read, absent or unreadable.
+    /// tenure over (`takeover::over`), or was gone with the app's
+    /// generation floor above it (`takeover::removed_over`): no takeover
+    /// asks for what it holds any more, whatever the bucket still lists.
+    /// `false` for a record not read, or unreadable.
     pub over: bool,
 }
 

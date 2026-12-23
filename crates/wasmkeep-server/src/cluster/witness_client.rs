@@ -41,18 +41,54 @@ pub(crate) fn witness_actor(address: &ActorAddress) -> Option<String> {
     if wasmkeep_cluster::witness::actor_valid(&plain) {
         return Some(plain);
     }
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(address.name().as_bytes());
-    let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-    let hashed = format!("{}/H{hex}", address.class());
+    let hashed = format!("{}/H{}", address.class(), name_digest(address.name()));
     wasmkeep_cluster::witness::actor_valid(&hashed).then_some(hashed)
+}
+
+/// The digest [`witness_actor`] names an actor by, after its `H`.
+fn name_digest(name: &str) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(name.as_bytes());
+    digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a record's key says of the name a witness holds its actor by.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum KeyName {
+    /// As the key encodes it.
+    Plain,
+    /// By this digest ([`name_digest`]).
+    Digest(String),
+    /// Not a key this version writes.
+    Unread,
+}
+
+/// The name a witness holds the actor by whose keys end in `segment` (its
+/// name, as `encode_segment` writes it): a `%XX` one decodes to the name,
+/// and a shortened one ends in the name's own digest.
+pub(crate) fn key_name(segment: &str) -> KeyName {
+    if let Some((_, digest)) = segment.rsplit_once('~') {
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        return if digest.len() == 32 && digest.bytes().all(hex) {
+            KeyName::Digest(digest.to_owned())
+        } else {
+            KeyName::Unread
+        };
+    }
+    if !segment.contains('%') {
+        return KeyName::Plain;
+    }
+    match wasmkeep_storage::decode_segment(segment) {
+        Some(name) => KeyName::Digest(name_digest(&name)),
+        None => KeyName::Unread,
+    }
 }
 
 /// The tail of the actor's history key (relative to the app, as
 /// `Cluster::history_key` writes it after the family) for the actor named
 /// `witness` on a store: the same text, for a name [`witness_actor`] kept
-/// as its keys encode it. `None` for one named by a digest: the history
-/// cannot be found from it, and a sweep keeps its bytes.
+/// as its keys encode it. `None` for one named by a digest: a sweep finds
+/// its keys in a listing ([`key_name`]).
 pub(crate) fn history_tail(witness: &str) -> Option<&str> {
     let (_, name) = witness.rsplit_once('/')?;
     (!name.starts_with('H')).then_some(witness)

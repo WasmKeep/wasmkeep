@@ -496,6 +496,9 @@ pub(crate) struct Metrics {
     /// ([`WITNESS_SWEEP_OUTCOMES`]), and the bytes it dropped (ADR 0046).
     pub(crate) witness_sweeps: Family<AtomicU64>,
     pub(crate) witness_swept_bytes: AtomicU64,
+    /// Pages of ownership record keys its sweep listed for the names behind
+    /// digests.
+    pub(crate) witness_name_pages: AtomicU64,
     /// Witness calls this node's store answered, by call and answer kind
     /// ([`WITNESS_CALLS`], [`WITNESS_ANSWERS`]): plain atomics, so the
     /// store's answer takes no lock of the metrics.
@@ -2038,8 +2041,15 @@ pub(crate) fn witness_tail(outcome: &str, segments: usize) {
 /// named by a digest, which no history key can be read from: kept) and
 /// `failed` (the bucket did not answer: kept, and asked again an age
 /// later).
-pub(crate) const WITNESS_SWEEP_OUTCOMES: [&str; 4] =
-    ["dropped", "not_in_bucket", "unnamed", "failed"];
+pub(crate) const WITNESS_SWEEP_OUTCOMES: [&str; 7] = [
+    "dropped",
+    "over",
+    "loss_accepted",
+    "removed",
+    "not_in_bucket",
+    "unnamed",
+    "failed",
+];
 
 /// A witness store's sweep judged a tenure: its outcome, and the bytes it
 /// dropped.

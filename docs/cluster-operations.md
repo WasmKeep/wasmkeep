@@ -972,17 +972,20 @@ clock, from its last call or from the process's start) is looked up in the
 bucket, at most 16 tenures every ten minutes. Its bytes go in two cases:
 
 - **The actor's ownership record shows the tenure over** (since 0.18.1):
-  the tenure ended, and the record names no witness for it any more. Its
-  writes reached the bucket, or their loss was accepted, and no takeover
-  will ask for them.
+  the tenure ended, and the record names no witness for it any more; or the
+  record was removed with the actor. Its writes reached the bucket, or their
+  loss was accepted, and no takeover will ask for them.
 - **The bucket shows every segment the tenure holds**: the last one with
   the same bytes, each earlier one listed.
 
 They stay, and are judged again an hour later, while the tenure is still
 held or its record still points at this store and the bucket does not show
-them (an owner cut off before its upload), when the actor has no ownership
-record (removed with it), when the store names the actor by a digest, and
-when the bucket does not answer (`wasmkeep_witness_sweeps_total`). The
+them (an owner cut off before its upload), and when the bucket does not
+answer (`wasmkeep_witness_sweeps_total` says which, and what each drop
+rested on). The store holds an actor whose name has a capital, `:`, `@`, a
+space, an accent or more than about 200 characters under a digest: its sweep
+first lists the ownership records of the class to find the name, at most 100
+list requests every ten minutes, and only while such a tenure is due. The
 drain stops listing a tenure the sweep emptied. Bytes of apps the node no
 longer serves are not swept. After a sweep the store is no longer a second
 copy: if you put the bucket back to an earlier state by hand, a takeover of

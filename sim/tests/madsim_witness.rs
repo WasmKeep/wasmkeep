@@ -1826,8 +1826,17 @@ enum Mutant {
     NoTenureCap,
     /// A hold acquired naming a witness starts undrained.
     NamedUndrained,
+    /// A sweep takes a tenure as over once a later one is in the record,
+    /// whatever tail it carries.
+    OverByGeneration,
 }
 impl Mutant {
+    fn over(self, record: &OwnerRecord, generation: u64) -> bool {
+        match self {
+            Self::OverByGeneration => record.generation > generation,
+            _ => takeover::tenure_over(record, generation),
+        }
+    }
     fn takeover(self) -> TakeoverFault {
         match self {
             Self::Takeover(f) => f,
@@ -1860,6 +1869,7 @@ struct TakeOutcome {
     late_landed: usize,
     concurrent: usize,
     losses_accepted: usize,
+    judged_owed: usize,
     drained_wakes: usize,
     complete_heads: usize,
     lagged_listings: usize,
@@ -1872,6 +1882,28 @@ struct TakeOutcome {
 }
 
 const POINTER_DROPPED: &str = "a record lost its pointer to acknowledged writes";
+const OVER_TOO_EARLY: &str = "a tenure with acknowledged writes above the bucket is judged over";
+
+/// The invariant of a store's sweep (the amendment of 2026-12-23), on the
+/// record the real `Owners` wrote: for every acknowledged write that no
+/// restore of the bucket would reach, the tenure that acknowledged it is
+/// not over, so no store drops it. How many it judged, `None` if one was.
+fn none_over(
+    record: Option<&OwnerRecord>,
+    history: &History,
+    acknowledged: &BTreeSet<(u64, u64)>,
+    over: impl Fn(&OwnerRecord, u64) -> bool,
+) -> Option<usize> {
+    let chain = History::chain(&history.listing_at(u64::MAX)).unwrap_or_default();
+    let mut judged = 0;
+    for (generation, _) in acknowledged.iter().filter(|k| !chain.contains(k)) {
+        if record.is_some_and(|r| over(r, *generation)) {
+            return None;
+        }
+        judged += 1;
+    }
+    Some(judged)
+}
 const STUCK: &str = "a takeover cannot resolve a tail its store answers for";
 const ANSWER_TOO_LARGE: &str = "a seal's answer is larger than an answer is read";
 const UNUSED_POINTER: &str = "a hold that acknowledged nothing on its witness released a pointer";
@@ -2251,12 +2283,19 @@ impl Take {
         if self.loss_accepted.load(Ordering::SeqCst) {
             return;
         }
-        let holds = self
-            .state
-            .lock()
-            .unwrap()
-            .history
-            .holds_all(&self.acknowledged);
+        let state = self.state.lock().unwrap();
+        let record = self.mem.record();
+        match none_over(
+            record.as_ref(),
+            &state.history,
+            &self.acknowledged,
+            |r, g| state.mutant.over(r, g),
+        ) {
+            Some(judged) => self.out.lock().unwrap().judged_owed += judged,
+            None => self.violation(OVER_TOO_EARLY),
+        }
+        let holds = state.history.holds_all(&self.acknowledged);
+        drop(state);
         if !holds && !self.mem.record().is_some_and(|r| r.carries()) {
             self.violation(POINTER_DROPPED);
         }
@@ -3017,6 +3056,7 @@ fn every_takeover_keeps_what_was_acknowledged_or_waits() {
         total.late_landed += out.late_landed;
         total.concurrent += out.concurrent;
         total.losses_accepted += out.losses_accepted;
+        total.judged_owed += out.judged_owed;
         total.drained_wakes += out.drained_wakes;
         total.complete_heads += out.complete_heads;
         total.lagged_listings += out.lagged_listings;
@@ -3035,6 +3075,7 @@ fn every_takeover_keeps_what_was_acknowledged_or_waits() {
             && total.late_landed > 0
             && total.concurrent > 0
             && total.losses_accepted > 0
+            && total.judged_owed > 0
             && total.drained_wakes > 0
             && total.complete_heads > 0
             && total.lagged_listings > 0
@@ -3064,6 +3105,13 @@ fn take_caught(mutant: Mutant, expected: &'static str) {
         seeds(),
         first.unwrap()
     );
+}
+
+/// #622: a sweep that takes a later tenure in the record as enough drops
+/// what that record's tail still owes.
+#[test]
+fn a_tenure_over_whatever_the_tail_is_caught() {
+    take_caught(Mutant::OverByGeneration, OVER_TOO_EARLY);
 }
 
 #[test]
@@ -3453,6 +3501,23 @@ impl Rw {
     fn violation(&self, v: &'static str) {
         self.out.lock().unwrap().violation.get_or_insert(v);
     }
+    /// No tenure with acknowledged writes above the bucket is over
+    /// ([`none_over`]).
+    fn check_over(&self) {
+        let state = self.state.lock().unwrap();
+        let acknowledged = self.acknowledged.lock().unwrap();
+        let record = self.mem.record();
+        if none_over(
+            record.as_ref(),
+            &state.history,
+            &acknowledged,
+            takeover::tenure_over,
+        )
+        .is_none()
+        {
+            self.violation(OVER_TOO_EARLY);
+        }
+    }
     fn count(&self, f: impl FnOnce(&mut RwOut)) {
         f(&mut self.out.lock().unwrap());
     }
@@ -3474,6 +3539,7 @@ impl Rw {
     /// The record is still the one the holder wrote last: no late copy of
     /// an earlier write of its tenure landed on it.
     async fn record_is_the_holders(&self, h: &Holder) {
+        self.check_over();
         let version = h
             .cell
             .lock()
@@ -3491,7 +3557,10 @@ impl Rw {
     async fn acquire(&self, t: &Owners<Mem, SimClock>) -> Option<Hold> {
         for _ in 0..ATTEMPTS {
             match fresh(t).acquire(KEY, || true, async || Ok(1)).await {
-                Ok(hold) => return Some(hold),
+                Ok(hold) => {
+                    self.check_over();
+                    return Some(hold);
+                }
                 Err(AcquireError::Unresolved { generation, before }) => {
                     self.count(|o| o.raced += 1);
                     let _ = fresh(t)
@@ -3590,6 +3659,7 @@ impl Rw {
                     self.count(|o| o.behind_waits += 1);
                     let held = hold_cell::end(&cell).unwrap();
                     assert_eq!(fresh(&t).release(&held).await, Released::Released);
+                    self.check_over();
                     let ms = {
                         let mut s = self.state.lock().unwrap();
                         let most = s.lag + 10;

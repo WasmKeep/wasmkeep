@@ -939,7 +939,7 @@ fn shows(held: &Held, last: Option<Vec<u8>>) -> SweepRead {
                 )
             })
             .collect(),
-        over: false,
+        over: None,
     }
 }
 
@@ -969,8 +969,12 @@ async fn a_quiet_tenure_the_bucket_holds_is_swept_and_a_drain_reports_at_once() 
         .unwrap();
     let age = Duration::from_secs(60);
     let bucket = Bucket::default();
-    let read = |tail: String, held: Held| {
-        bucket.asked.lock().unwrap().push((tail, held.key()));
+    let read = |tail: Option<String>, held: Held| {
+        bucket
+            .asked
+            .lock()
+            .unwrap()
+            .push((tail.unwrap(), held.key()));
         let read = shows(&held, Some(vec![6; 32]));
         async move { Ok(read) }
     };
@@ -1027,14 +1031,14 @@ async fn a_tenure_the_bucket_does_not_show_covered_is_kept_and_judged_an_age_lat
     }
     let age = Duration::from_secs(60);
     let bucket = Bucket::default();
-    let read = |tail: String, held: Held| {
+    let read = |tail: Option<String>, held: Held| {
         bucket
             .asked
             .lock()
             .unwrap()
-            .push((tail.clone(), held.key()));
+            .push((tail.clone().unwrap(), held.key()));
         async move {
-            match tail.as_str() {
+            match tail.as_deref().unwrap() {
                 "counter/a" => Ok(SweepRead::default()),
                 "counter/b" => Ok(shows(&held, Some(vec![9; 32]))),
                 _ => Err("no answer".to_owned()),
@@ -1046,21 +1050,21 @@ async fn a_tenure_the_bucket_does_not_show_covered_is_kept_and_judged_an_age_lat
         w.sweep_with(age, read).await,
         SweepPass {
             dropped: 0,
-            kept: 4
+            kept: 3
         }
     );
     let tails: Vec<String> = bucket.asked().into_iter().map(|(t, _)| t).collect();
     assert_eq!(
         tails,
         ["counter/a", "counter/b", "counter/c"],
-        "never the digest"
+        "not the digest, whose name is not known"
     );
     assert_eq!(w.node.state().store.bytes(), 4 * 32);
     tokio::time::advance(age / 2).await;
     assert_eq!(w.sweep_with(age, read).await, SweepPass::default());
     assert_eq!(bucket.asked().len(), 3, "not asked again before an age");
     tokio::time::advance(age / 2).await;
-    assert_eq!(w.sweep_with(age, read).await.kept, 4);
+    assert_eq!(w.sweep_with(age, read).await.kept, 3);
     assert_eq!(bucket.asked().len(), 6);
     assert_eq!(w.node.state().store.bytes(), 4 * 32);
 }
@@ -1077,7 +1081,7 @@ async fn a_call_while_the_bucket_is_read_leaves_the_tenure_for_later() {
     let age = Duration::from_secs(60);
     tokio::time::advance(age).await;
     let owner = Arc::clone(&w);
-    let read = |_tail: String, held: Held| {
+    let read = |_tail: Option<String>, held: Held| {
         let owner = Arc::clone(&owner);
         async move {
             owner
@@ -1089,7 +1093,7 @@ async fn a_call_while_the_bucket_is_read_leaves_the_tenure_for_later() {
     assert_eq!(w.sweep_with(age, read).await, SweepPass::default());
     assert_eq!(w.node.state().store.bytes(), 64);
     tokio::time::advance(age / 2).await;
-    let none = |_: String, _: Held| async { Ok(SweepRead::default()) };
+    let none = |_: Option<String>, _: Held| async { Ok(SweepRead::default()) };
     assert_eq!(w.sweep_with(age, none).await, SweepPass::default());
 }
 
@@ -1105,7 +1109,7 @@ async fn an_apps_sweep_judges_only_its_own_tenures() {
         .unwrap();
     let age = Duration::from_secs(60);
     tokio::time::advance(age).await;
-    let all = |_: String, held: Held| async move { Ok(shows(&held, Some(vec![5; 32]))) };
+    let all = |_: Option<String>, held: Held| async move { Ok(shows(&held, Some(vec![5; 32]))) };
     assert_eq!(w.sweep_with(age, all).await, SweepPass::default());
     assert!(!other.empty());
     assert_eq!(other.sweep_with(age, all).await.dropped, 1);
@@ -1161,7 +1165,10 @@ async fn a_sweep_lists_and_reads_the_history_where_its_uploaders_wrote_it() {
                 .await
                 .unwrap();
         }
-        let read = c.witness_sweep_read(tail, &held).await.unwrap();
+        let read = c
+            .witness_sweep_read(Some(tail), &held, &PassFloor::new())
+            .await
+            .unwrap();
         assert_eq!(
             read.last.as_deref(),
             Some(&[5; 32][..]),
@@ -1180,7 +1187,13 @@ async fn a_sweep_lists_and_reads_the_history_where_its_uploaders_wrote_it() {
             )
             .await
             .unwrap();
-        assert_eq!(c.witness_sweep_read(tail, &held).await.unwrap().last, None);
+        assert_eq!(
+            c.witness_sweep_read(Some(tail), &held, &PassFloor::new())
+                .await
+                .unwrap()
+                .last,
+            None
+        );
     }
 }
 
@@ -1217,7 +1230,7 @@ async fn a_tenure_whose_segments_were_collected_is_swept_by_its_record() {
     }
     .encode();
     let cases = [
-        ("no record", None, false),
+        ("no record, and no floor", None, false),
         ("unreadable", Some(b"?".to_vec()), false),
         ("a removal's mark", Some(mark), false),
         ("the tenure's own", Some(record(1, true, None)), false),
@@ -1306,7 +1319,7 @@ async fn a_large_tenure_is_swept_in_steps_with_the_lock_free_between_them() {
             (n as usize - step as usize * SWEEP_STEP) * 32 + step as usize * 32
         );
     }));
-    let read = |_: String, held: Held| async move { Ok(shows(&held, Some(vec![5; 32]))) };
+    let read = |_: Option<String>, held: Held| async move { Ok(shows(&held, Some(vec![5; 32]))) };
     assert_eq!(
         w.sweep_with(age, read).await,
         SweepPass {
@@ -1334,7 +1347,7 @@ async fn a_call_between_two_steps_stops_the_sweep() {
         w.apply(held_segment(w.id(), "counter/a", n + 1, 5), None)
             .unwrap();
     }));
-    let read = |_: String, held: Held| async move { Ok(shows(&held, Some(vec![5; 32]))) };
+    let read = |_: Option<String>, held: Held| async move { Ok(shows(&held, Some(vec![5; 32]))) };
     assert_eq!(w.sweep_with(age, read).await.dropped, 1, "in part");
     let left = (n as usize + 1 - SWEEP_STEP) * 32;
     assert_eq!(w.node.state().store.bytes(), left);
@@ -1602,4 +1615,494 @@ fn a_call_the_disk_fails_is_logged() {
         "{said}"
     );
     assert!(lines[1].contains("until it is reopened"), "{said}");
+}
+
+/// A bucket that keeps each listing asked of it (its prefix and where it
+/// starts), and can fail one after a number of keys.
+#[derive(Debug)]
+struct Listed {
+    inner: object_store::memory::InMemory,
+    lists: Mutex<Vec<(String, Option<String>)>>,
+    fail_after: Arc<Mutex<Option<usize>>>,
+}
+
+impl std::fmt::Display for Listed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Listed")
+    }
+}
+
+type Metas =
+    futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>;
+
+impl Listed {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: object_store::memory::InMemory::new(),
+            lists: Mutex::default(),
+            fail_after: Arc::default(),
+        })
+    }
+
+    /// The listings of records and histories asked since the last call (a
+    /// node's start lists more, on its own time).
+    fn lists(&self) -> Vec<(String, Option<String>)> {
+        let mut lists = std::mem::take(&mut *self.lists.lock().unwrap());
+        lists.retain(|(of, _)| of.contains("/owners/") || of.contains("/actors/"));
+        lists
+    }
+
+    fn cut(&self, listing: Metas) -> Metas {
+        use futures_util::StreamExt as _;
+        let fail_after = Arc::clone(&self.fail_after);
+        listing
+            .map(move |meta| {
+                let mut after = fail_after.lock().unwrap();
+                match after.as_mut() {
+                    Some(0) => {
+                        *after = None;
+                        Err(object_store::Error::Generic {
+                            store: "test",
+                            source: "the listing failed".into(),
+                        })
+                    }
+                    Some(n) => {
+                        *n -= 1;
+                        meta
+                    }
+                    None => meta,
+                }
+            })
+            .boxed()
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for Listed {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+    {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&object_store::path::Path>) -> Metas {
+        let of = prefix.map(ToString::to_string).unwrap_or_default();
+        self.lists.lock().unwrap().push((of, None));
+        self.cut(self.inner.list(prefix))
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+        offset: &object_store::path::Path,
+    ) -> Metas {
+        let of = prefix.map(ToString::to_string).unwrap_or_default();
+        self.lists
+            .lock()
+            .unwrap()
+            .push((of, Some(offset.to_string())));
+        self.cut(self.inner.list_with_offset(prefix, offset))
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A node over a [`Listed`] bucket, and its witness store.
+struct Rig {
+    bucket: Arc<Listed>,
+    c: Arc<Cluster>,
+    w: Witness,
+    _dir: tempfile::TempDir,
+}
+
+/// The sweep's age in the tests on [`Rig`].
+const RIG_AGE: Duration = Duration::from_secs(3600);
+
+impl Rig {
+    fn new(prefix: &str) -> Self {
+        let bucket = Listed::new();
+        let mut config = super::super::ClusterConfig::new(
+            "n1",
+            "http://n1",
+            Arc::clone(&bucket) as Arc<dyn object_store::ObjectStore>,
+        );
+        config.prefix = prefix.into();
+        let c = Cluster::new(
+            &config,
+            &wasmkeep_cluster::state_root::StateRoot::new("ignored/", "acme", "blog"),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let w = Witness::open(dir.path(), "acme/blog").unwrap();
+        Self {
+            bucket,
+            c,
+            w,
+            _dir: dir,
+        }
+    }
+
+    fn address(class: &str, name: &str) -> wasmkeep_runtime::ActorAddress {
+        wasmkeep_runtime::ActorAddress::new("acme", class, name).unwrap()
+    }
+
+    /// The store holds one segment of the actor's tenure 1. Whether a
+    /// digest names it there.
+    fn holds(&self, class: &str, name: &str) -> bool {
+        let wire = super::super::witness_actor(&Self::address(class, name)).unwrap();
+        self.w
+            .apply(held_segment(self.w.id(), &wire, 1, 5), None)
+            .unwrap();
+        super::super::witness_client::history_tail(&wire).is_none()
+    }
+
+    async fn put(&self, key: &str, body: Vec<u8>) {
+        use object_store::ObjectStoreExt as _;
+        self.bucket
+            .put(&self.c.location(key), body.into())
+            .await
+            .unwrap();
+    }
+
+    /// The actor's record: held at `generation`, no pointer.
+    async fn record(&self, class: &str, name: &str, generation: u64) {
+        let record = wasmkeep_cluster::node_lease::OwnerRecord {
+            holder: Some(("n2".into(), "i".into())),
+            generation,
+            recorded: None,
+        };
+        let key = self.c.owner_key(&Self::address(class, name));
+        self.put(&key, record.encode()).await;
+    }
+
+    async fn floor(&self, generation: u64) {
+        let floor = wasmkeep_cluster::generation_floor::GenerationFloor {
+            generation,
+            markers: wasmkeep_cluster::generation_floor::Markers::None,
+        };
+        let key = wasmkeep_cluster::generation_floor::key(self.c.state_root());
+        self.put(&key, floor.encode()).await;
+    }
+
+    async fn sweep(&self) -> (usize, usize) {
+        let pass = self.w.sweep_pass(&self.c, RIG_AGE).await;
+        (pass.dropped, pass.kept)
+    }
+
+    fn held(&self) -> usize {
+        self.w.node.state().store.held().count()
+    }
+
+    fn outcome(outcome: &str) -> u64 {
+        crate::metrics::METRICS
+            .witness_sweeps
+            .get(&[("outcome", outcome)])
+            .load(Ordering::Relaxed)
+    }
+}
+
+/// #622, for the names a witness holds by a digest (a capital, `:`, `@`, a
+/// space, an accent, a long one): one listing of their class's records
+/// finds them all, a few keys a pass and from where it stopped; each is
+/// judged as any other tenure. Names whose keys tell them, and keys this
+/// version does not write, are passed over.
+#[tokio::test(start_paused = true)]
+async fn digest_names_are_found_in_one_listing_and_swept() {
+    for prefix in ["", "p", "p/"] {
+        let rig = Rig::new(prefix);
+        let long = "x".repeat(250);
+        let long_escaped = "É".repeat(100);
+        let names = ["Room", "a:b", "a@b", "a b", "é", &long, &long_escaped];
+        for name in names {
+            assert!(rig.holds("chat", name), "{name}");
+            rig.record("chat", name, 4).await;
+        }
+        for name in ["plain", "other", "zz"] {
+            rig.record("chat", name, 4).await;
+        }
+        for odd in ["%zz", "%41~", "x~12"] {
+            rig.put(&rig.c.record_key("chat", odd), b"?".to_vec()).await;
+        }
+        assert_eq!(rig.sweep().await, (0, 0));
+        assert!(rig.bucket.lists().is_empty(), "nothing is due");
+        tokio::time::advance(RIG_AGE).await;
+        let mut dropped = 0;
+        let mut lists = Vec::new();
+        for _ in 0..12 {
+            let (d, kept) = rig.sweep().await;
+            assert_eq!(kept, 0);
+            dropped += d;
+            lists.extend(rig.bucket.lists());
+        }
+        assert_eq!((dropped, rig.held()), (names.len(), 0), "prefix {prefix:?}");
+        let folder = rig.c.location("state/acme/blog/owners/chat").to_string();
+        assert!(lists.iter().all(|(of, _)| *of == folder), "{lists:?}");
+        assert_eq!(
+            lists.iter().filter(|(_, from)| from.is_none()).count(),
+            1,
+            "one listing, gone on from where it stopped: {lists:?}"
+        );
+        assert!(lists.len() > 1, "a page each: {lists:?}");
+        assert_eq!(
+            crate::metrics::METRICS
+                .witness_name_pages
+                .swap(0, Ordering::Relaxed),
+            lists.len() as u64
+        );
+        // Nothing is held: nothing is remembered, nor asked.
+        tokio::time::advance(RIG_AGE).await;
+        assert_eq!(rig.sweep().await, (0, 0));
+        assert!(rig.bucket.lists().is_empty());
+        let names = rig.w.names();
+        assert!(names.found.is_empty() && names.missed.is_empty() && names.at.is_none());
+    }
+}
+
+/// At rest, a node lists no ownership record: with no tenure named by a
+/// digest, and once such a name is known, whatever the record says.
+#[tokio::test(start_paused = true)]
+async fn a_node_without_a_digest_to_find_lists_nothing() {
+    let rig = Rig::new("p");
+    assert!(!rig.holds("chat", "plain"));
+    rig.record("chat", "plain", 1).await;
+    for _ in 0..3 {
+        tokio::time::advance(RIG_AGE).await;
+        assert_eq!(rig.sweep().await, (0, 1));
+        // Its own history, as before; no class.
+        let lists = rig.bucket.lists();
+        assert!(
+            lists.iter().all(|(of, _)| !of.contains("/owners/")),
+            "{lists:?}"
+        );
+    }
+    // Still held by its owner: its name is found once, and it is kept.
+    assert!(rig.holds("chat", "Room"));
+    rig.record("chat", "Room", 1).await;
+    let mut asked = 0;
+    for _ in 0..3 {
+        tokio::time::advance(RIG_AGE).await;
+        assert_eq!(rig.sweep().await, (0, 2));
+        asked += rig
+            .bucket
+            .lists()
+            .iter()
+            .filter(|(of, _)| of.contains("/owners/"))
+            .count();
+    }
+    assert_eq!(asked, 1, "remembered");
+    assert_eq!(rig.held(), 2);
+}
+
+/// A listing that fails goes on from its last page at the next pass; once it
+/// is done, another class's starts over.
+#[tokio::test(start_paused = true)]
+async fn a_listing_of_names_that_fails_goes_on_where_it_stopped() {
+    let rig = Rig::new("");
+    for name in ["Aa", "Bb", "Cc", "Zz"] {
+        rig.record("chat", name, 4).await;
+    }
+    assert!(rig.holds("chat", "Zz"));
+    tokio::time::advance(RIG_AGE).await;
+    // The first page is read, the second fails.
+    *rig.bucket.fail_after.lock().unwrap() = Some(3);
+    assert_eq!(rig.sweep().await, (0, 0));
+    let second = rig
+        .c
+        .location("state/acme/blog/owners/chat/%42b")
+        .to_string();
+    let from = |lists: Vec<(String, Option<String>)>| -> Vec<Option<String>> {
+        lists.into_iter().map(|(_, from)| from).collect()
+    };
+    assert_eq!(from(rig.bucket.lists()), [None, Some(second.clone())]);
+    // Another class's tenure comes due meanwhile: this listing ends first.
+    assert!(rig.holds("board", "Q"));
+    rig.record("board", "Q", 4).await;
+    tokio::time::advance(RIG_AGE).await;
+    let (mut dropped, mut lists) = (0, Vec::new());
+    for _ in 0..3 {
+        dropped += rig.sweep().await.0;
+        lists.extend(rig.bucket.lists());
+    }
+    assert_eq!(dropped, 2);
+    let of = |i: usize| (lists[i].0.rsplit('/').next().unwrap(), lists[i].1.clone());
+    assert_eq!(of(0), ("chat", Some(second)), "{lists:?}");
+    assert_eq!(of(1), ("board", None), "{lists:?}");
+    assert_eq!(lists.len(), 2, "{lists:?}");
+}
+
+/// #622, the last case: the actor's record was removed with it. Its tenure
+/// goes once the app's generation floor, which a removal raises first, is
+/// at it or above; without that it stays. For a digest, whose key cannot be
+/// read, two whole listings a day apart stand for the absent record.
+#[tokio::test(start_paused = true)]
+async fn a_removed_actors_tenure_is_swept_under_the_floor() {
+    let rig = Rig::new("p");
+    assert!(!rig.holds("chat", "plain"));
+    assert!(rig.holds("chat", "Room"));
+    tokio::time::advance(RIG_AGE).await;
+    assert_eq!(rig.sweep().await, (0, 1), "no floor");
+    assert_eq!(rig.bucket.lists().len(), 2, "the class, and a history");
+    rig.floor(1).await;
+    tokio::time::advance(RIG_AGE).await;
+    assert_eq!(rig.sweep().await, (1, 0), "the plain one, by its key");
+    assert!(rig.bucket.lists().is_empty(), "looked for a day later");
+    tokio::time::advance(SWEEP_NAMES_AGAIN).await;
+    // A key it cannot read may be the actor's: this listing proves nothing.
+    let odd = rig.c.record_key("chat", "%zz");
+    rig.put(&odd, b"?".to_vec()).await;
+    assert_eq!(rig.sweep().await, (0, 0));
+    assert_eq!(rig.bucket.lists().len(), 1);
+    use object_store::ObjectStoreExt as _;
+    rig.bucket.delete(&rig.c.location(&odd)).await.unwrap();
+    tokio::time::advance(SWEEP_NAMES_AGAIN).await;
+    assert_eq!(rig.sweep().await, (1, 0), "missed twice");
+    assert_eq!(rig.held(), 0);
+    assert_eq!(Rig::outcome("removed"), 2);
+    assert_eq!(Rig::outcome("unnamed"), 3);
+}
+
+/// An actor removed, then back: what two listings missed was the tenure
+/// before. The new tenure of the same name is not taken for removed, though
+/// the floor has risen above it since (another actor was removed).
+#[tokio::test(start_paused = true)]
+async fn a_listing_that_missed_an_earlier_tenure_says_nothing_of_a_later_one() {
+    let rig = Rig::new("");
+    assert!(rig.holds("chat", "Room"));
+    tokio::time::advance(RIG_AGE).await;
+    assert_eq!(rig.sweep().await, (0, 0));
+    tokio::time::advance(SWEEP_NAMES_AGAIN).await;
+    assert_eq!(rig.sweep().await, (0, 1), "missed twice, no floor: kept");
+    // Back at generation 7, its tail owed by its record.
+    let wire = super::super::witness_actor(&Rig::address("chat", "Room")).unwrap();
+    let mut append = held_segment(rig.w.id(), &wire, 1, 6);
+    if let Message::Append { append, .. } = &mut append {
+        append.generation = 7;
+        append.segment.generation = 7;
+    }
+    assert_eq!(
+        rig.w.apply(append, None),
+        Ok(Message::Held { store: rig.w.id() })
+    );
+    rig.record("chat", "Room", 7).await;
+    rig.floor(9).await;
+    // Its name is some passes away: judged before it is found, it would go
+    // as the earlier one does.
+    for i in 0..9 {
+        rig.record("chat", &format!("A{i}"), 7).await;
+    }
+    for _ in 0..30 {
+        tokio::time::advance(RIG_AGE).await;
+        rig.sweep().await;
+    }
+    let held: Vec<u64> = rig
+        .w
+        .node
+        .state()
+        .store
+        .held()
+        .map(|h| h.generation)
+        .collect();
+    assert_eq!(held, [7], "the earlier one is over, the later one held");
+}
+
+/// B2: tenures that cannot be judged take none of a pass's places.
+#[tokio::test(start_paused = true)]
+async fn digests_not_found_leave_the_sweeps_places_to_the_others() {
+    let rig = Rig::new("");
+    for i in 0..SWEEP_TENURES + 4 {
+        assert!(rig.holds("chat", &format!("Gone{i}")));
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    // The newest, so the last by age.
+    assert!(!rig.holds("chat", "plain"));
+    rig.record("chat", "plain", 4).await;
+    tokio::time::advance(RIG_AGE).await;
+    assert_eq!(rig.sweep().await, (1, 0));
+    assert_eq!(rig.held(), SWEEP_TENURES + 4);
+}
+
+/// B3: what a tenure was dropped by is told apart.
+#[tokio::test(start_paused = true)]
+async fn a_drop_says_what_showed_it() {
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    let rig = Rig::new("");
+    for name in ["over", "lost", "gone"] {
+        assert!(!rig.holds("chat", name));
+    }
+    assert!(rig.holds("chat", "Cov"));
+    rig.record("chat", "over", 4).await;
+    let lost = OwnerRecord {
+        holder: None,
+        generation: 2,
+        recorded: Some(wasmkeep_cluster::recorded_head::RecordedHead::UNKNOWN),
+    };
+    let key = rig.c.owner_key(&Rig::address("chat", "lost"));
+    rig.put(&key, lost.encode()).await;
+    rig.floor(1).await;
+    // Still held by its owner, its segment in the bucket.
+    rig.record("chat", "Cov", 1).await;
+    let segment = format!(
+        "{}/wal/{:016x}-{:016x}-{:016x}.ltx",
+        rig.c.history_key(&Rig::address("chat", "Cov")),
+        1,
+        1,
+        0
+    );
+    use object_store::ObjectStoreExt as _;
+    rig.bucket
+        .put(&super::super::StorePath::from(segment), vec![5; 32].into())
+        .await
+        .unwrap();
+    tokio::time::advance(RIG_AGE).await;
+    // The digest's name is on the class's second page.
+    let first = rig.sweep().await;
+    let second = rig.sweep().await;
+    assert_eq!((first.0 + second.0, first.1 + second.1), (4, 0));
+    for outcome in ["over", "loss_accepted", "removed", "dropped"] {
+        assert_eq!(Rig::outcome(outcome), 1, "{outcome}");
+    }
 }
