@@ -3035,6 +3035,24 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         }
     }
 
+    /// The record of `key` names this process at `generation` no more, or
+    /// no release of it will be sent again: what this value kept of its
+    /// holds up to there goes ([`Self::own`]). A release that gets an
+    /// answer does it itself; this is for a hold that ends without one (a
+    /// removal's mark replaced its record, a release was given up).
+    pub fn ended(&self, key: &str, generation: u64) {
+        let mut own = self.own();
+        if own.get(key).is_some_and(|g| *g <= generation) {
+            own.remove(key);
+        }
+    }
+
+    /// How many actors this value keeps a generation of its own for
+    /// ([`Self::own`]): those held, or whose release is under way.
+    pub fn own_kept(&self) -> usize {
+        self.own().len()
+    }
+
     /// The hold an acquisition that wrote `attempted` at `generation` gives.
     /// One that names a witness starts drained: nothing is on it yet, so a
     /// hold that ends before it acknowledges anything there (its restore
@@ -3495,10 +3513,7 @@ impl<B: Bucket, C: Clock> Owners<B, C> {
         // The record names this process there no more, unless that is not
         // known (no answer, a record not readable).
         if answer.released != Released::Pending && answer.read_back != Some(ReadBack::Unreadable) {
-            let mut own = self.own();
-            if own.get(&hold.key).is_some_and(|g| *g <= hold.generation) {
-                own.remove(&hold.key);
-            }
+            self.ended(&hold.key, hold.generation);
         }
         answer
     }

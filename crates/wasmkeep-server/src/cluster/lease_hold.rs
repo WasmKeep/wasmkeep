@@ -2052,6 +2052,7 @@ impl Cluster {
     /// local evidence ends, as after a release that landed. The record is
     /// the mark, then absent: nothing is acknowledged for that history.
     pub(crate) fn removal_ended(&self, hold: &Hold) {
+        self.owners.ended(&hold.key, hold.generation);
         self.pending.release_landed(hold);
         self.forget_acquired_name(&hold.key, hold.generation);
     }
@@ -2364,6 +2365,7 @@ impl Cluster {
                                     ReadBack::Unread => {
                                         self.read_back_done(&hold.key);
                                         tracing::info!(key = %crate::logging::text(&hold.key), generation = hold.generation, tries = READ_BACK_TRIES, "a release came back superseded and the record read back was unreadable: given up as superseded; its ended entry, if any, is written by idle expiry or the backfill");
+                                        self.owners.ended(&hold.key, hold.generation);
                                         self.release_superseded(&hold);
                                         Retried::Ended
                                     }

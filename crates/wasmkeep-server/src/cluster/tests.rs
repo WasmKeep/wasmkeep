@@ -5350,6 +5350,91 @@ async fn a_stale_read_of_the_record_costs_no_local_evidence() {
     }
 }
 
+/// #800: a hold that ended unverified leaves no evidence, and its record is
+/// refused all the same: taken for a landing, it would be released under a
+/// live hold, and node `b` would own the actor beside `a`. Here `b` gets the
+/// actor once that release lands, and `a` holds nothing.
+#[tokio::test]
+async fn a_stale_read_after_an_unverified_hold_never_gives_two_owners() {
+    use object_store::ObjectStoreExt as _;
+    let gate = quiet_gate();
+    let stale = Arc::new(StaleOnce {
+        inner: Arc::clone(&gate) as Arc<dyn ObjectStore>,
+        earlier: Mutex::new(None),
+    });
+    let store: Arc<dyn ObjectStore> = Arc::clone(&stale) as Arc<dyn ObjectStore>;
+    let (a, b) = (
+        stall_tolerant_node("a", &store),
+        stall_tolerant_node("b", &store),
+    );
+    for node in [&a, &b] {
+        node.identity().await.unwrap();
+        wait_lease_valid(node).await;
+    }
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let at = a.location(&a.owner_key(&x));
+    drop(LeaseHold::acquire(&a, &x).await.unwrap());
+    assert!(a.releases_done(Duration::from_secs(5)).await);
+    let earlier: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let body = gate.inner.get(&at).await.unwrap().bytes().await.unwrap();
+    earlier.put(&at, body.into()).await.unwrap();
+    let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+    let generation = hold.generation().unwrap();
+    let seq = std::sync::atomic::Ordering::SeqCst;
+    gate.refuse_owner_releases.store(true, seq);
+    drop(hold);
+    *stale.earlier.lock().unwrap() = Some(earlier);
+    let again = LeaseHold::acquire(&a, &x).await;
+    gate.refuse_owner_releases.store(false, seq);
+    assert!(a.releases_done(Duration::from_secs(10)).await);
+    let other = LeaseHold::acquire(&b, &x).await.unwrap();
+    assert_eq!(other.generation(), Some(generation + 1));
+    assert!(other.is_valid());
+    assert!(
+        !again.is_ok_and(|hold| hold.is_valid()),
+        "two owners: a at {generation}, b above it"
+    );
+    assert_eq!(a.owners.own_kept(), 0, "released: nothing kept");
+}
+
+/// What a node keeps of the generations it held (#800) goes with the hold,
+/// also when no release is answered: a removal's mark replaced the record,
+/// or the release was given up over a record it cannot read.
+#[tokio::test]
+async fn the_generations_a_node_keeps_go_with_its_holds() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let a = stall_tolerant_node("a", &store);
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    for i in 0..5 {
+        let x = ActorAddress::new("t", "c", format!("removed-{i}")).unwrap();
+        let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+        assert_eq!(a.owners.own_kept(), 1, "held");
+        let (hold, epoch) = hold.take_for_removal().unwrap();
+        a.run_removal(&x, &hold, epoch, &[], None).await.unwrap();
+        a.removal_ended(&hold);
+        assert_eq!(a.owners.own_kept(), 0, "removed");
+    }
+    let x = ActorAddress::new("t", "c", "unreadable").unwrap();
+    let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+    store
+        .put(&a.location(&a.owner_key(&x)), b"?".to_vec().into())
+        .await
+        .unwrap();
+    drop(hold);
+    let started = std::time::Instant::now();
+    while a.owners.own_kept() > 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "kept for a release given up"
+        );
+        a.retry_pending().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(a.nothing_pending());
+}
+
 /// The app's upgrade floor, read before the first lease write: above this
 /// binary's minor version, the start stops with both versions named and
 /// no lease written; unreadable, it refuses to start; at or below this
