@@ -5393,6 +5393,130 @@ async fn the_app_format_setting_decides_the_record_version() {
     drop(hold);
 }
 
+/// A bucket that holds the answer of the next read of an app's format
+/// setting, once armed, as it was when asked, until let go.
+#[derive(Debug)]
+struct SlowSetting {
+    inner: Arc<dyn ObjectStore>,
+    armed: std::sync::atomic::AtomicBool,
+    asked: tokio::sync::Notify,
+    let_go: tokio::sync::Notify,
+}
+
+impl std::fmt::Display for SlowSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SlowSetting")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for SlowSetting {
+    async fn put_opts(
+        &self,
+        location: &StorePath,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &StorePath,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &StorePath,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let answer = self.inner.get_opts(location, options).await;
+        if location.as_ref().ends_with("/recorded-head")
+            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.asked.notify_one();
+            self.let_go.notified().await;
+        }
+        answer
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<StorePath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<StorePath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+    {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&StorePath>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &StorePath,
+        to: &StorePath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// A read of the format setting that a lapse of the lease overtook, and
+/// that answers after a read of the new epoch: it replaces neither the
+/// newer answer nor the format this node writes, and gives none itself.
+#[tokio::test]
+async fn an_answer_of_an_earlier_epoch_does_not_replace_the_format_read_since() {
+    use wasmkeep_cluster::app_format;
+    let slow = Arc::new(SlowSetting {
+        inner: Arc::new(object_store::memory::InMemory::new()),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        asked: tokio::sync::Notify::new(),
+        let_go: tokio::sync::Notify::new(),
+    });
+    let store: Arc<dyn ObjectStore> = slow.clone();
+    let a = stall_tolerant_node("a", &store);
+    a.identity().await.unwrap();
+    wait_lease_valid(&a).await;
+    slow.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let early = tokio::spawn({
+        let a = Arc::clone(&a);
+        async move { a.records_heads().await }
+    });
+    // Its answer, held: no setting.
+    slow.asked.notified().await;
+    store
+        .put(
+            &StorePath::from(app_format::key("", "t", "default")),
+            app_format::ENABLED_BODY.to_vec().into(),
+        )
+        .await
+        .unwrap();
+    a.validity.bump_epoch();
+    assert!(a.records_heads().await.unwrap());
+    slow.let_go.notify_one();
+    let early = early.await.unwrap();
+    assert!(
+        matches!(&early, Err(OwnershipError::Unavailable(why)) if why.contains("lapsed")),
+        "{early:?}"
+    );
+    assert!(a.owners.recorded_head(), "the older answer's format");
+    assert!(a.records_heads().await.unwrap());
+}
+
 /// A bucket whose listings leave out history keys written while `lag` is
 /// on (a LIST that lags its PUTs), until `reveal`.
 #[derive(Debug)]

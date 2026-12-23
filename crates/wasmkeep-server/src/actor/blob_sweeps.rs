@@ -156,12 +156,39 @@ pub(super) struct Kept {
 
 type Bodies = std::collections::HashMap<String, Kept>;
 
+/// Why the app's record format was last not known, as the log was told: a
+/// refusal that lasts is warned of once in a lease epoch, not every minute.
+#[derive(Debug, Default)]
+pub(super) struct Told(Option<(u64, String)>);
+
+impl Told {
+    /// Whether `e`, met in lease epoch `epoch`, is news. What the bucket
+    /// says when it does not answer may differ each time (a request id):
+    /// one of those is like another. The others name what to fix.
+    fn news(&mut self, epoch: u64, e: &OwnershipError) -> bool {
+        let why = match e {
+            OwnershipError::Unavailable(_) => String::new(),
+            e => format!("{e:?}"),
+        };
+        let now = Some((epoch, why));
+        let news = self.0 != now;
+        self.0 = now;
+        news
+    }
+
+    /// The format is known: a refusal after this is news.
+    fn known(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// Every pass period, while this node collects. Runs until the service is
 /// dropped or stops.
 pub(super) async fn sweep_loop(service: std::sync::Weak<ServiceInner>, cluster: Arc<Cluster>) {
     let every = cluster.blob_sweep_every;
     let mut epochs_due = tokio::time::Instant::now() + cluster.blob_epochs_every;
     let mut bodies = Bodies::new();
+    let mut told = Told::default();
     loop {
         tokio::time::sleep(every).await;
         let Some(inner) = service.upgrade() else {
@@ -182,7 +209,7 @@ pub(super) async fn sweep_loop(service: std::sync::Weak<ServiceInner>, cluster: 
         if !cluster.collects_blob_sweeps() {
             continue;
         }
-        pass(&inner, &cluster, &mut bodies).await;
+        pass(&inner, &cluster, &mut bodies, &mut told).await;
         if tokio::time::Instant::now() >= epochs_due {
             epochs_due = tokio::time::Instant::now() + cluster.blob_epochs_every;
             epochs_pass(&inner, &cluster).await;
@@ -194,7 +221,12 @@ pub(super) async fn sweep_loop(service: std::sync::Weak<ServiceInner>, cluster: 
 /// One pass over the sweep records: one listing; a body read only for a
 /// record old enough to act on whose version changed; then at most
 /// [`PER_PASS`] records acted on, every removal judged first.
-pub(super) async fn pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, bodies: &mut Bodies) {
+pub(super) async fn pass(
+    inner: &Arc<ServiceInner>,
+    cluster: &Arc<Cluster>,
+    bodies: &mut Bodies,
+    told: &mut Told,
+) {
     let blobs = Arc::clone(&inner.blobs);
     let Some(epoch) = blobs.epoch().map(str::to_owned) else {
         return;
@@ -262,9 +294,14 @@ pub(super) async fn pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, bodi
     // since it started (#913). Once for the pass, since a gate that refuses
     // reads again each time. Without an answer no idle actor is judged.
     let heads = match cluster.records_heads().await {
-        Ok(heads) => heads,
+        Ok(heads) => {
+            told.known();
+            heads
+        }
         Err(e) => {
-            tracing::warn!(error = ?e, "blob sweep: the app's record format is not known; no idle actor is judged in this pass");
+            if told.news(cluster.lease_epoch(), &e) {
+                tracing::warn!(error = ?e, "blob sweep: the app's record format is not known; no idle actor is judged until it is");
+            }
             false
         }
     };
@@ -431,5 +468,25 @@ pub(super) async fn epochs_pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster
                 tracing::warn!(epoch = %other, error = %e, "removing an earlier epoch's files failed")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_that_lasts_is_told_once_an_epoch() {
+        let mut told = Told::default();
+        let silent = |id: &str| OwnershipError::Unavailable(format!("500, request {id}"));
+        let older = |node: &str| OwnershipError::Refused(format!("live nodes ({node})"));
+        assert!(told.news(1, &silent("a")));
+        assert!(!told.news(1, &silent("b")), "the same, told");
+        assert!(told.news(2, &silent("c")), "another epoch");
+        assert!(told.news(2, &older("x")), "another answer");
+        assert!(!told.news(2, &older("x")));
+        assert!(told.news(2, &older("x, y")), "another node");
+        told.known();
+        assert!(told.news(2, &older("x, y")), "known in between");
     }
 }

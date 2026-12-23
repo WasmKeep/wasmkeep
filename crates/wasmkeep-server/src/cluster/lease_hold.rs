@@ -1257,46 +1257,54 @@ impl Cluster {
             .format
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let format = match cached {
-            Some((e, format)) if e == epoch => format,
-            _ => {
-                let key = StorePath::from(app_format::key_of(&self.root));
-                let read = tokio::time::timeout(self.lease_attempt, async {
-                    match self.store.get(&key).await {
-                        Ok(got) => got.bytes().await.map(Some),
-                        Err(object_store::Error::NotFound { .. }) => Ok(None),
-                        Err(e) => Err(e),
-                    }
-                })
-                .await;
-                let body = match read {
-                    Ok(Ok(body)) => body,
-                    Ok(Err(e)) => {
-                        return Err(OwnershipError::Unavailable(format!(
-                            "reading the app's ownership-format setting: {e}"
-                        )));
-                    }
-                    Err(_) => {
-                        return Err(OwnershipError::Unavailable(
-                            "reading the app's ownership-format setting: no answer".into(),
-                        ));
-                    }
-                };
-                let format = app_format::decode(body.as_deref())
-                    .map_err(|e| OwnershipError::Broken(e.to_string()))?;
-                if format == AppFormat::RecordedHead {
-                    self.recorded_head_peers().await?;
-                }
-                *self
-                    .pending
-                    .format
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = Some((epoch, format));
-                format
+        if let Some((_, format)) = cached.filter(|(e, _)| *e == epoch) {
+            return Ok(format);
+        }
+        let key = StorePath::from(app_format::key_of(&self.root));
+        let read = tokio::time::timeout(self.lease_attempt, async {
+            match self.store.get(&key).await {
+                Ok(got) => got.bytes().await.map(Some),
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(e) => Err(e),
+            }
+        })
+        .await;
+        let body = match read {
+            Ok(Ok(body)) => body,
+            Ok(Err(e)) => {
+                return Err(OwnershipError::Unavailable(format!(
+                    "reading the app's ownership-format setting: {e}"
+                )));
+            }
+            Err(_) => {
+                return Err(OwnershipError::Unavailable(
+                    "reading the app's ownership-format setting: no answer".into(),
+                ));
             }
         };
+        let format = app_format::decode(body.as_deref())
+            .map_err(|e| OwnershipError::Broken(e.to_string()))?;
+        if format == AppFormat::RecordedHead {
+            self.recorded_head_peers().await?;
+        }
+        let mut kept = self
+            .pending
+            .format
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Reads are not made one at a time: one that a lapse overtook may
+        // answer after a read of the new epoch did, and would put its older
+        // answer over that one. Asked under the lock: an answer of a later
+        // epoch is kept after this one, never before.
+        if self.validity.epoch() != epoch {
+            return Err(OwnershipError::Unavailable(
+                "this node's lease lapsed while it read the app's ownership-format setting".into(),
+            ));
+        }
+        *kept = Some((epoch, format));
         // Enabled: acquisitions and releases write version 2, and every
         // activation proves the recorded floor (ADR 0035, sections 1-3).
+        // Set with the answer it follows, under the same lock.
         self.owners
             .set_recorded_head(format == AppFormat::RecordedHead);
         Ok(format)

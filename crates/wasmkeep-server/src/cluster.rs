@@ -2698,6 +2698,11 @@ impl Cluster {
         self.validity.valid()
     }
 
+    /// The current epoch of this node's lease: a lapse begins another.
+    pub(crate) fn lease_epoch(&self) -> u64 {
+        self.validity.epoch()
+    }
+
     /// The delete requests this node last read (ADR 0028), but those it
     /// ended itself since: the intents are listed only when they change
     /// (ADR 0014, amendment of 2026-11-14), and a listing in flight while

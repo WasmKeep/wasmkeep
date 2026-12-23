@@ -2284,6 +2284,12 @@ async fn older_node(store: &Arc<dyn ObjectStore>) -> tokio::task::JoinHandle<()>
 /// recorded-head format, it takes no idle actor to judge it, and asks once
 /// a pass, however many records are due. It judges once it can tell.
 async fn nothing_is_judged_while(why: Unknown) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let to = log.reopen().unwrap();
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || to.try_clone().unwrap())
+        .init();
     let faulty = Arc::new(Faulty::default());
     let store: Arc<dyn ObjectStore> = faulty.clone();
     let d = tempfile::tempdir().unwrap();
@@ -2325,6 +2331,12 @@ async fn nothing_is_judged_while(why: Unknown) {
     let reads = faulty.setting_reads.load(Ordering::SeqCst) - reads;
     let passes = faulty.passes.load(Ordering::SeqCst) - passes;
     assert!(reads <= passes + 1, "{reads} reads in {passes} passes");
+    // Told once, or again after a lapse (a loaded machine may have one).
+    let told = std::fs::read_to_string(log.path())
+        .unwrap()
+        .matches("the app's record format is not known")
+        .count();
+    assert!((1..=reads / 3).contains(&told), "{told} warnings");
     assert_eq!(owners_left(&store).await, before, "{why:?}: an actor taken");
     let (files, records) = file_keys(&store).await;
     assert_eq!((files.len(), records.len()), (3, 3), "{why:?}");
