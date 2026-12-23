@@ -27,7 +27,9 @@ pub fn held(point: &str) -> bool {
 /// one), `delete_meta:<key>` (removing one), `delete` (removing an actor's database files),
 /// `capture` (a capture with commits to return fails reading the WAL), `open_busy`
 /// (opening an actor's database answers "busy"; arm it several times for
-/// several attempts).
+/// several attempts), `returning:<step>` (the host's `savepoint`, `undo`,
+/// `release` or `rollback` around a guest's `RETURNING` write is out of
+/// memory).
 pub fn fail_next(point: &str) {
     ARMED
         .lock()
@@ -38,7 +40,9 @@ pub fn fail_next(point: &str) {
 /// Makes the next operation at `point` wait `delay` first (on its blocking
 /// thread), once: to hold an event at a known step while a test changes
 /// something around it. Points: `open` (opening an actor's database),
-/// `alarm_scan` (the startup scan for pending alarms, with a database open).
+/// `alarm_scan` (the startup scan for pending alarms, with a database open),
+/// `returning:<step>` (as for [`fail_next`]), `commit` (a statement, right
+/// before SQLite commits it).
 pub fn delay_next(point: &str, delay: std::time::Duration) {
     DELAYS
         .lock()

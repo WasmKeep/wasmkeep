@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
@@ -36,9 +36,30 @@ pub(crate) struct GuestStops {
     pub(crate) call: AtomicU64,
     /// The last call that was cut.
     pub(crate) cut: AtomicU64,
+    /// The host runs a statement of its own inside a guest's call: nothing
+    /// stops it.
+    pub(crate) host: AtomicBool,
+    /// The running statement has reached its commit: nothing stops it, for
+    /// it would answer an error for what is committed.
+    pub(crate) committing: AtomicBool,
+    /// The open transaction must not commit: it is still to be rolled back.
+    pub(crate) stuck: AtomicBool,
 }
 
 impl GuestStops {
+    /// Whether no limit applies to what runs now.
+    pub(crate) fn off(&self) -> bool {
+        self.host.load(Ordering::Relaxed) || self.committing.load(Ordering::Relaxed)
+    }
+
+    /// Runs `f`, statements of the host's, past the guest's limits.
+    pub(crate) fn unstopped<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.host.store(true, Ordering::Relaxed);
+        let out = f();
+        self.host.store(false, Ordering::Relaxed);
+        out
+    }
+
     /// Whether the guest call whose statements run was cut.
     pub(crate) fn is_cut(&self) -> bool {
         let call = self.call.load(Ordering::Relaxed);
@@ -636,35 +657,26 @@ fn like(
     let matched = pattern_compare(c_str(&p), c_str(&s), w, escape, &mut meter)?;
     Ok(Some(i64::from(matched)))
 }
-/// A set of characters to skip this long or shorter is read for each one.
-const SHORT_SET: usize = 64;
-
 /// The characters of `unhex`'s second argument.
 struct SkipSet<'a> {
     text: &'a [u8],
-    /// A bit for each character of Unicode that is in `text`, made when one
-    /// is first looked for in a long set.
-    bits: Vec<u64>,
+    /// A bit for each ASCII character in `text`, once one was looked for.
+    ascii: Option<u128>,
 }
 
 impl SkipSet<'_> {
-    const LAST: u32 = 0x0010_FFFF;
-
     fn contains(&mut self, c: u32, meter: &mut Meter<'_>) -> Result<bool> {
-        // SQLite also reads characters past the last of Unicode from
-        // malformed text: they have no bit.
-        if self.text.len() > SHORT_SET && c <= Self::LAST {
-            if self.bits.is_empty() {
-                self.bits = vec![0; (Self::LAST as usize + 1).div_ceil(64)];
-                let mut i = 0;
-                while i < self.text.len() {
-                    let c = utf8_read(self.text, &mut i, meter)?;
-                    if c <= Self::LAST {
-                        self.bits[c as usize / 64] |= 1 << (c % 64);
-                    }
+        if c < 128 {
+            let bits = match self.ascii {
+                Some(bits) => bits,
+                None => {
+                    // An ASCII byte is never part of a longer character.
+                    meter.charge(self.text.len())?;
+                    let ascii = self.text.iter().filter(|b| b.is_ascii());
+                    *self.ascii.insert(ascii.fold(0, |bits, b| bits | 1 << b))
                 }
-            }
-            return Ok(self.bits[c as usize / 64] >> (c % 64) & 1 == 1);
+            };
+            return Ok(bits >> c & 1 == 1);
         }
         let mut i = 0;
         while i < self.text.len() {
@@ -676,8 +688,9 @@ impl SkipSet<'_> {
     }
 }
 
-/// `unhex(x, skip)`: SQLite's `unhexFunc` with two arguments, which looks
-/// for each character that is not a digit in all of `skip`.
+/// `unhex(x, skip)`: SQLite's `unhexFunc` with two arguments. Each character
+/// that is not a digit is looked for in all of `skip`, as SQLite does, but
+/// for ASCII ones, and under the statement's budgets.
 fn unhex(ctx: &Context<'_>, budget: &Budget) -> Result<Option<Vec<u8>>> {
     let (Some((hex, _)), Some((skip, _))) = (text_arg(ctx, 0)?, text_arg(ctx, 1)?) else {
         return Ok(None);
@@ -685,7 +698,7 @@ fn unhex(ctx: &Context<'_>, budget: &Budget) -> Result<Option<Vec<u8>>> {
     let hex = c_str(&hex);
     let mut skip = SkipSet {
         text: &skip,
-        bits: Vec::new(),
+        ascii: None,
     };
     let digit = |b: u8| {
         char::from(b)
@@ -746,4 +759,33 @@ pub(crate) fn register(
         conn.create_scalar_function(name, args, flags, move |ctx| like(ctx, &b, w, max_pattern))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reading a long set of characters to skip, for one of ASCII or not,
+    /// counts against the budgets.
+    #[test]
+    fn a_long_skip_set_stops_at_the_budget() {
+        let budget = Budget::default();
+        let text = vec![b' '; usize::try_from(WORK_PER_CHECK).unwrap()];
+        let read = |c| {
+            let mut skip = SkipSet {
+                text: &text,
+                ascii: None,
+            };
+            let mut meter = Meter {
+                budget: &budget,
+                work: 0,
+            };
+            skip.contains(c, &mut meter)
+        };
+        assert!(read(32).unwrap());
+        assert!(!read(0xE9).unwrap());
+        budget.guest.cpu_deadline.store(1, Ordering::Relaxed);
+        read(32).unwrap_err();
+        read(0xE9).unwrap_err();
+    }
 }
