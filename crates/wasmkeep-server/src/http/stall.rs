@@ -76,7 +76,9 @@ impl Peer for tokio::io::DuplexStream {
 /// that count as the peer reading, where it cannot be asked what it took.
 /// They may only have found room in the send buffer. A slow reader has this
 /// many limits (ten minutes by default) to free enough for the transport to
-/// report room, which starts the count again.
+/// report room: only a write it was ready for starts the count again. A
+/// flush does not: a socket's is always ready, and one follows each small
+/// answer.
 const OFFERS_IN_A_ROW: u32 = 10;
 
 /// `io`, whose writes fail with `TimedOut` once one has waited for `limit`
@@ -95,6 +97,8 @@ pub(crate) struct WriteIdle<I> {
     taken: u64,
     /// See [`OFFERS_IN_A_ROW`].
     offers: u32,
+    /// It gave up on the peer: counted once.
+    cut: bool,
 }
 
 impl<I: Peer> WriteIdle<I> {
@@ -106,6 +110,7 @@ impl<I: Peer> WriteIdle<I> {
             written: 0,
             taken: 0,
             offers: 0,
+            cut: false,
         }
     }
 
@@ -144,7 +149,6 @@ impl<I: Peer> WriteIdle<I> {
     ) -> Poll<io::Result<T>> {
         if polled.is_ready() {
             self.stalled = None;
-            self.offers = 0;
             return polled;
         }
         while self.timed_out(cx) {
@@ -152,7 +156,7 @@ impl<I: Peer> WriteIdle<I> {
             match self.peer_took() {
                 // Armed again, for a whole limit from now.
                 Some(true) => {}
-                Some(false) => return Poll::Ready(Err(took_nothing())),
+                Some(false) => return Poll::Ready(Err(self.give_up())),
                 None => {
                     if self.offers < OFFERS_IN_A_ROW
                         && let Some(taken) = offered(&self.io)
@@ -160,15 +164,25 @@ impl<I: Peer> WriteIdle<I> {
                         self.offers += 1;
                         return Poll::Ready(taken);
                     }
-                    return Poll::Ready(Err(took_nothing()));
+                    return Poll::Ready(Err(self.give_up()));
                 }
             }
         }
         Poll::Pending
     }
 
-    /// Counts what a write put in `io`.
-    fn count(&mut self, wrote: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+    /// [`Self::after`] a write: one `io` was ready for ends a row of offers,
+    /// and the bytes it took, offered ones too, are counted.
+    fn after_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        polled: Poll<io::Result<usize>>,
+        offered: impl FnOnce(&I) -> Option<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
+        if polled.is_ready() {
+            self.offers = 0;
+        }
+        let wrote = self.after(cx, polled, offered);
         if let Poll::Ready(Ok(n)) = &wrote {
             self.written = self
                 .written
@@ -176,13 +190,17 @@ impl<I: Peer> WriteIdle<I> {
         }
         wrote
     }
-}
 
-fn took_nothing() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "the peer read nothing for the write-idle limit",
-    )
+    /// The peer took nothing: the write's error, and the connection counted.
+    fn give_up(&mut self) -> io::Error {
+        if !std::mem::replace(&mut self.cut, true) {
+            crate::metrics::inc(&crate::metrics::METRICS.write_idle_cuts);
+        }
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the peer read nothing for the write-idle limit",
+        )
+    }
 }
 
 impl<I: AsyncRead + Unpin> AsyncRead for WriteIdle<I> {
@@ -202,8 +220,7 @@ impl<I: AsyncWrite + Peer + Unpin> AsyncWrite for WriteIdle<I> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let polled = Pin::new(&mut self.io).poll_write(cx, buf);
-        let wrote = self.after(cx, polled, |io| io.offer(buf));
-        self.count(wrote)
+        self.after_write(cx, polled, |io| io.offer(buf))
     }
 
     fn poll_write_vectored(
@@ -212,12 +229,11 @@ impl<I: AsyncWrite + Peer + Unpin> AsyncWrite for WriteIdle<I> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let polled = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
-        let wrote = self.after(cx, polled, |io| {
+        self.after_write(cx, polled, |io| {
             bufs.iter()
                 .find(|b| !b.is_empty())
                 .and_then(|b| io.offer(b))
-        });
-        self.count(wrote)
+        })
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -321,9 +337,40 @@ mod tests {
         }
     }
 
+    /// A real socket of a system that does not say what the peer took.
+    #[cfg(target_os = "linux")]
+    struct Unasked(tokio::net::TcpStream);
+
+    #[cfg(target_os = "linux")]
+    impl Peer for Unasked {
+        fn not_taken(&self) -> Option<u64> {
+            None
+        }
+        fn offer(&self, buf: &[u8]) -> Option<io::Result<usize>> {
+            self.0.offer(buf)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl AsyncWrite for Unasked {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
     /// Where the system does not say what the peer took, offers taken keep
     /// a connection a set number of times in a row; a write the transport
-    /// was ready for starts the count again.
+    /// was ready for starts the count again, a flush does not.
     #[tokio::test(start_paused = true)]
     async fn offers_taken_in_a_row_are_counted_where_the_peer_cannot_be_asked() {
         let ready = Arc::new(AtomicBool::new(false));
@@ -334,14 +381,25 @@ mod tests {
         let mut io = WriteIdle::new(takes, Duration::from_secs(1));
         for _ in 0..OFFERS_IN_A_ROW {
             io.write_all(b"x").await.unwrap();
+            io.flush().await.unwrap();
         }
         ready.store(true, Ordering::SeqCst);
         io.write_all(b"x").await.unwrap();
         for _ in 0..OFFERS_IN_A_ROW {
             io.write_all(b"x").await.unwrap();
+            io.flush().await.unwrap();
         }
-        let err = io.write_all(b"x").await.unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let cuts = || {
+            crate::metrics::METRICS
+                .write_idle_cuts
+                .load(Ordering::Relaxed)
+        };
+        let before = cuts();
+        for _ in 0..2 {
+            let err = io.write_all(b"x").await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        }
+        assert_eq!(cuts() - before, 1, "a connection cut is counted once");
     }
 
     /// What the peer took before a write began to wait does not count, and
@@ -411,11 +469,12 @@ mod tests {
         (client.unwrap(), server)
     }
 
-    /// Writes answers of 119 bytes until one fails; `waits` is told when one
-    /// has waited 50 ms (the buffers are full).
+    /// Writes answers of 119 bytes until one fails, each flushed, as the
+    /// HTTP server does; `waits` is told when one has waited 50 ms (the
+    /// buffers are full).
     #[cfg(target_os = "linux")]
-    async fn small_answers(
-        mut io: WriteIdle<tokio::net::TcpStream>,
+    async fn small_answers<I: AsyncWrite + Peer + Unpin>(
+        mut io: WriteIdle<I>,
         waits: tokio::sync::oneshot::Sender<()>,
     ) -> io::Error {
         let mut waits = Some(waits);
@@ -434,6 +493,7 @@ mod tests {
             if let Err(e) = wrote {
                 return e;
             }
+            io.flush().await.unwrap();
         }
     }
 
@@ -443,8 +503,35 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     async fn small_answers_that_fit_the_send_buffer_are_not_progress() {
-        let (mut client, server) = fixed_pair().await;
+        let (client, server) = fixed_pair().await;
         let limit = Duration::from_millis(400);
+        // One look may still see what it took before it stopped.
+        takes_some_then_none(client, server, limit, limit * 6).await;
+    }
+
+    /// The same where the system does not say what the client took: the
+    /// answers that fit are taken ten times, and no more.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn small_answers_that_fit_are_bounded_where_the_peer_cannot_be_asked() {
+        let (client, server) = fixed_pair().await;
+        let limit = Duration::from_millis(200);
+        takes_some_then_none(
+            client,
+            Unasked(server),
+            limit,
+            limit * (OFFERS_IN_A_ROW + 5),
+        )
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn takes_some_then_none<I: AsyncWrite + Peer + Unpin + Send + 'static>(
+        mut client: tokio::net::TcpStream,
+        server: I,
+        limit: Duration,
+        within: Duration,
+    ) {
         let (waits, full) = tokio::sync::oneshot::channel();
         let writer = tokio::spawn(small_answers(WriteIdle::new(server, limit), waits));
         full.await.unwrap();
@@ -457,8 +544,7 @@ mod tests {
             .expect("a client that takes nothing keeps the connection")
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        // One look may still see what it took before it stopped.
-        assert!(stopped.elapsed() < limit * 6, "{:?}", stopped.elapsed());
+        assert!(stopped.elapsed() < within, "{:?}", stopped.elapsed());
     }
 
     /// The same small answers, to a client that stops for less than the

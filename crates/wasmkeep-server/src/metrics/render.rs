@@ -869,6 +869,12 @@ pub(super) fn render_page(
         "Ownership records the WebSocket owner sweep could not decode and passed over, by read.",
         &m.websocket_sweep_unreadable,
     );
+    counter(
+        &mut out,
+        "wasmkeep_write_idle_cuts_total",
+        "Connections closed because the client took nothing of a waiting answer for the write-idle limit.",
+        m.write_idle_cuts.load(Ordering::Relaxed),
+    );
     head(
         &mut out,
         "wasmkeep_parked_records",

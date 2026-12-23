@@ -6,7 +6,11 @@ use std::os::fd::BorrowedFd;
 /// The bytes written to the TCP socket `fd` that its peer has not
 /// acknowledged: waiting to be sent, or sent and unanswered. `None` where
 /// it cannot be read: not Linux on x86-64, 64-bit Arm or RISC-V, or an
-/// error (not a TCP socket, say).
+/// error.
+///
+/// Only for a connected TCP socket. A socket of another kind may answer too,
+/// with a number that means something else (a Unix socket: the memory its
+/// unread bytes hold).
 pub fn unacknowledged(fd: BorrowedFd<'_>) -> Option<u64> {
     #[cfg(all(
         target_os = "linux",
@@ -22,8 +26,8 @@ pub fn unacknowledged(fd: BorrowedFd<'_>) -> Option<u64> {
         /// these architectures use.
         const SIOCOUTQ: Opcode = 0x5411;
         // SAFETY: `SIOCOUTQ` takes a pointer to an `int` and writes one there,
-        // the output type given. On a descriptor of another kind the number is
-        // `TIOCOUTQ`, which writes an `int` too, or the call fails.
+        // the output type given. On a descriptor of another kind the call
+        // writes an `int` too (as `TIOCOUTQ`, the same number), or fails.
         let queued = unsafe { ioctl(fd, Getter::<SIOCOUTQ, std::ffi::c_int>::new()) };
         queued.ok().and_then(|n| u64::try_from(n).ok())
     }

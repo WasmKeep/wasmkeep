@@ -756,6 +756,9 @@ pub(crate) struct Metrics {
     /// Ownership records the WebSocket owner sweep could not decode and
     /// passed over, by `read` (`owner`, `parked`).
     pub(crate) websocket_sweep_unreadable: Family<AtomicU64>,
+    /// Connections closed because the peer took nothing of a waiting write
+    /// for the write-idle limit, on any port.
+    pub(crate) write_idle_cuts: AtomicU64,
     /// Records kept for actors that hibernated with sockets open (a gauge,
     /// ADR 0024).
     pub(crate) parked_records: AtomicU64,
