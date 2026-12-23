@@ -672,8 +672,24 @@ async fn a_completion_dropped_by_a_full_mailbox_is_applied_at_the_next_boundary(
     let r = queued.await.unwrap();
     assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
     p.flaky.delay_wal_ms.store(0, Ordering::SeqCst);
-    let r = send(p.a.addr, "POST", "/actor/t/x/plain", "").await;
-    assert_eq!((r.status, r.body.trim()), (200, "3"), "{}", r.body);
+    // The one slot may be a completion job's just now: the sleep's segment
+    // lands at once if its upload starts only after the delay went. A 429
+    // did not run, and is sent again; nothing else is.
+    let started = std::time::Instant::now();
+    let r = loop {
+        let r = send(p.a.addr, "POST", "/actor/t/x/plain", "").await;
+        if r.status != 429 || started.elapsed() > Duration::from_secs(5) {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        (r.status, r.body.trim()),
+        (200, "3"),
+        "after {:?}: {}",
+        started.elapsed(),
+        r.body
+    );
     // Three transactions follow `before`: the second write, the sleep's own
     // write and the third write. The sleep's goes up in a segment captured
     // where the busy event ended (the 400 ms delay still set), and the
