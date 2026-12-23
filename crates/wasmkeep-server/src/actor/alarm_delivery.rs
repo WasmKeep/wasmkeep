@@ -184,7 +184,19 @@ impl ActorState {
             self.retry_alarm().await;
             return;
         }
-        if let Err(e) = self.ensure_ready().await {
+        // Boxed: this future is at clippy's bound for a large one.
+        if let Err(e) = Box::pin(self.ensure_ready()).await {
+            // Restored, and it must wait: then, and no failure to back off
+            // from.
+            if let Some(left) = self.waiting.take() {
+                self.timing.delivered(Delivered::Deferred);
+                let left = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+                self.alarms.set(
+                    self.address.clone(),
+                    now_ms().saturating_add(left).saturating_add(1),
+                );
+                return;
+            }
             crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "alarm: actor not ready");
             self.timing.delivered(Delivered::Deferred);
             self.retry_alarm().await;
@@ -897,10 +909,35 @@ impl ActorState {
             }
             replica.generation()
         };
-        let value = generation.to_string();
-        // A batched hold fences through its uploader, in both paths (ADR
+        let why = "fencing before clearing alarm entries";
+        if !self
+            .write_host_meta(OWNER_FENCE_KEY, generation.to_string(), why)
+            .await
+        {
+            return false;
+        }
+        let Some(slot) = self.replica().cloned() else {
+            return false;
+        };
+        let replica = slot.lock().await;
+        replica.failed().is_none() && replica.head_generation() == replica.generation()
+    }
+
+    /// Writes host metadata `key` in the actor's open database, and has it
+    /// uploaded, outside any event. `false`: not known to be in the bucket,
+    /// the actor given up if its replication failed (`why`: what for).
+    pub(super) async fn write_host_meta(
+        &mut self,
+        key: &'static str,
+        value: String,
+        why: &str,
+    ) -> bool {
+        let Some(slot) = self.replica().cloned() else {
+            return false;
+        };
+        // A batched hold writes through its uploader, in both paths (ADR
         // 0034, section 9): the row written, then flushed to its barrier,
-        // judged on the acknowledged head below.
+        // acknowledged when this returns.
         if self.batched_replica().is_some() {
             // Capturing before the row is written, so its segment has it.
             if self.ensure_batched_capture().await.is_err() {
@@ -908,12 +945,10 @@ impl ActorState {
             }
             let wrote = match (self.live.as_mut(), self.db.as_mut()) {
                 (Some(live), _) => matches!(
-                    with_db(&mut live.store, move |db| db
-                        .set_meta(OWNER_FENCE_KEY, &value))
-                    .await,
+                    with_db(&mut live.store, move |db| db.set_meta(key, &value)).await,
                     Ok(Ok(()))
                 ),
-                (None, Some(db)) => db.set_meta(OWNER_FENCE_KEY, &value).is_ok(),
+                (None, Some(db)) => db.set_meta(key, &value).is_ok(),
                 (None, None) => false,
             };
             if !wrote {
@@ -923,16 +958,13 @@ impl ActorState {
             match self.flush_to_acknowledged_head(Some(deadline)).await {
                 Some(Barrier::Flushed) => {}
                 Some(Barrier::GaveUp(_)) => {
-                    self.abandon("fencing before clearing alarm entries: replication stopped");
+                    self.abandon(&format!("{why}: replication stopped"));
                     return false;
                 }
                 None => return false,
             }
         } else if let Some(live) = self.live.as_mut() {
-            let wrote = with_db(&mut live.store, move |db| {
-                db.set_meta(OWNER_FENCE_KEY, &value)
-            })
-            .await;
+            let wrote = with_db(&mut live.store, move |db| db.set_meta(key, &value)).await;
             if !matches!(wrote, Ok(Ok(()))) {
                 return false;
             }
@@ -946,8 +978,7 @@ impl ActorState {
                     if db.captured_checksum().is_none() {
                         db.start_capture().map_err(|e| e.to_string())?;
                     }
-                    db.set_meta(OWNER_FENCE_KEY, &value)
-                        .map_err(|e| e.to_string())?;
+                    db.set_meta(key, &value).map_err(|e| e.to_string())?;
                     db.take_changes().map_err(|e| e.to_string())
                 })();
                 (db, changes)
@@ -968,17 +999,13 @@ impl ActorState {
                 Err(e) => Err(e),
             };
             if let Err(e) = shipped {
-                self.abandon(&format!("fencing before clearing alarm entries: {e}"));
+                self.abandon(&format!("{why}: {e}"));
                 return false;
             }
         } else {
             return false;
         }
-        let Some(slot) = self.replica().cloned() else {
-            return false;
-        };
-        let replica = slot.lock().await;
-        replica.failed().is_none() && replica.head_generation() == replica.generation()
+        true
     }
 
     /// Schedules the alarm again on this node with exponential backoff,

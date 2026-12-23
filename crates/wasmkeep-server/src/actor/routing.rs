@@ -526,7 +526,7 @@ impl ServiceInner {
         budget: &BodyBudget,
     ) -> Result<CallResponse, CallError> {
         let me = match caller {
-            Caller::Actor(me, _) => Some(me),
+            Caller::Actor(me, ..) => Some(me),
             Caller::Front => None,
         };
         if me == Some(&target) || chain.contains(&target) {
@@ -572,11 +572,16 @@ impl ServiceInner {
         budget: &BodyBudget,
     ) -> Result<CallResponse, CallError> {
         let me = match caller {
-            Caller::Actor(me, _) => Some(me),
+            Caller::Actor(me, ..) => Some(me),
             Caller::Front => None,
         };
         let head = request.method.eq_ignore_ascii_case("HEAD");
         let mut req = build_request(caller, &target, request)?;
+        // Checked where the call starts, here or once it is signed for
+        // another node: not sent, nor run, once this node lost its caller.
+        if let Caller::Actor(_, _, Some(hold)) = caller {
+            req.extensions_mut().insert(hold.clone());
+        }
         // The host's `traceparent`, before the call runs here or leaves the
         // node: never the guest's (ADR 0044, section 2).
         crate::traces::set_call_header(&mut req);
@@ -672,6 +677,11 @@ impl ServiceInner {
                     Ok(Outcome::Failed(e)) => Err(CallError::Failed(e)),
                     Ok(Outcome::Refused(refused)) => {
                         self.not_now(&target, &refused, "call");
+                        // The answer the call would get over a hop.
+                        if let Some(left) = refused.after {
+                            let waiting = super::restore_wait::waiting_response(left, false);
+                            return collect_response(waiting, budget, head).await;
+                        }
                         Err(CallError::Failed(refused.why))
                     }
                     Ok(Outcome::Missing) => {
@@ -842,6 +852,9 @@ fn copy_request(
     // The call's trace context: the event it runs as here is the call's.
     if let Some(context) = req.extensions().get::<crate::traces::Trace>() {
         copy.extensions_mut().insert(*context);
+    }
+    if let Some(hold) = req.extensions().get::<crate::cluster::CallerHold>() {
+        copy.extensions_mut().insert(hold.clone());
     }
     copy
 }

@@ -468,6 +468,19 @@ impl SecretSet {
         Ok(())
     }
 
+    /// Refuses a name the host answers itself
+    /// ([`crate::env::refuse_host_names`]): what a write of the set runs on
+    /// what it was given, not a node opening one.
+    ///
+    /// # Errors
+    /// A class or the front has one.
+    pub fn refuse_host_names(&self) -> Result<(), SecretsError> {
+        // A connection's name is lowercase: never one.
+        self.classes
+            .values()
+            .try_for_each(|vars| crate::env::refuse_host_names(vars).map_err(SecretsError::BadSet))
+    }
+
     /// Checks each `_connection` entry's URL against the closed grammar
     /// ([`check_connection_url`]): what a write of the set runs on what it
     /// was given. A node opening the set does not: a URL it cannot use

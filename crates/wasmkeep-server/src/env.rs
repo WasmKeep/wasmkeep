@@ -319,6 +319,7 @@ fn read(path: &Path, check: Check) -> Result<(Vars, Option<String>), String> {
         return Err(format!("{shown}: larger than {MAX_FILE} bytes"));
     }
     let vars = parse(&text).map_err(|e| format!("{shown}:{e}"))?;
+    refuse_host_names(&vars).map_err(|e| format!("{shown}: {e}"))?;
     Ok((vars, warning))
 }
 
@@ -372,6 +373,29 @@ pub fn parse(text: &str) -> Result<Vars, String> {
         vars.insert(name.to_owned(), value.to_owned());
     }
     Ok(vars)
+}
+
+/// The names the host answers itself in `env.get` (ADR 0058, section 1.1):
+/// all that start with this. Nothing given to an app may have one; one an
+/// app has from before is never read.
+pub const HOST_PREFIX: &str = "WASMKEEP_HOST_";
+
+/// The running actor's incarnation.
+pub const HOST_INCARNATION: &str = "WASMKEEP_HOST_INCARNATION";
+
+/// Refuses values given to an app under a name of the host's
+/// ([`HOST_PREFIX`]). Not part of [`parse`], which also reads back what was
+/// stored before the prefix was reserved.
+///
+/// # Errors
+/// What is wrong, without the name (a misplaced `=` can make a secret one).
+pub fn refuse_host_names(vars: &Vars) -> Result<(), String> {
+    if vars.keys().any(|n| n.starts_with(HOST_PREFIX)) {
+        return Err(format!(
+            "a name starts with {HOST_PREFIX}: those are the host's own, set by nobody"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `name` may name a value: letters, digits and `_`, not
@@ -432,6 +456,21 @@ mod tests {
         }
         assert!(parse(&format!("{}=1", "A".repeat(MAX_NAME + 1))).is_err());
         assert!(parse(&format!("{}=1", "A".repeat(MAX_NAME))).is_ok());
+    }
+
+    /// The host's names are refused in what is given now, and still read
+    /// where they were stored before (the host's own answer wins there).
+    #[test]
+    fn the_hosts_names_are_not_given_to_anyone() {
+        let vars = parse("A=1\nWASMKEEP_HOST_INCARNATION=x.1\n").unwrap();
+        let e = refuse_host_names(&vars).unwrap_err();
+        assert!(e.contains(HOST_PREFIX) && !e.contains("INCARNATION"), "{e}");
+        assert!(refuse_host_names(&parse("WASMKEEP_SHARD_HOLD=m\nHOST_X=1").unwrap()).is_ok());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("values");
+        std::fs::write(&path, "WASMKEEP_HOST_ANY=1\n").unwrap();
+        let e = read_config_file(&path).unwrap_err();
+        assert!(e.contains(HOST_PREFIX), "{e}");
     }
 
     #[test]

@@ -18,7 +18,7 @@ async fn a_call_past_the_chain_cap_is_refused() {
     let chain: Chain = (0..MAX_CALL_CHAIN - 1).map(address).collect();
     let refused = Arc::clone(&service.inner)
         .call(
-            &Caller::Actor(address(MAX_CALL_CHAIN), None),
+            &Caller::Actor(address(MAX_CALL_CHAIN), None, None),
             &chain,
             address(MAX_CALL_CHAIN + 1),
             request(),
@@ -33,7 +33,7 @@ async fn a_call_past_the_chain_cap_is_refused() {
     let chain: Chain = (0..MAX_CALL_CHAIN).map(address).collect();
     let refused = Arc::clone(&service.inner)
         .call(
-            &Caller::Actor(address(MAX_CALL_CHAIN), None),
+            &Caller::Actor(address(MAX_CALL_CHAIN), None, None),
             &chain,
             address(MAX_CALL_CHAIN + 1),
             request(),
@@ -53,7 +53,7 @@ fn a_call_keeps_the_guests_headers_but_not_framing_or_upgrades() {
     let to = ActorAddress::new("default", "b", "y").unwrap();
     let header = |n: &str, v: &str| (n.to_owned(), v.to_owned());
     let req = build_request(
-        &Caller::Actor(from, None),
+        &Caller::Actor(from, None, None),
         &to,
         CallRequest {
             method: "POST".into(),
@@ -92,7 +92,7 @@ fn a_call_drops_every_wasmkeep_header_the_guest_set() {
     let to = ActorAddress::new("default", "b", "y").unwrap();
     let header = |n: &str, v: &str| (n.to_owned(), v.to_owned());
     let req = build_request(
-        &Caller::Actor(from, Some("0123456789abcdef.7".into())),
+        &Caller::Actor(from, Some("0123456789abcdef.7".into()), None),
         &to,
         CallRequest {
             method: "GET".into(),
@@ -159,7 +159,7 @@ fn a_call_with_too_many_or_too_large_headers_is_refused() {
     let to = ActorAddress::new("default", "b", "y").unwrap();
     let call = |headers: Vec<(String, String)>| {
         build_request(
-            &Caller::Actor(from.clone(), None),
+            &Caller::Actor(from.clone(), None, None),
             &to,
             CallRequest {
                 method: "GET".into(),

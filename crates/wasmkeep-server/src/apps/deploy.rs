@@ -551,6 +551,9 @@ impl AppRef {
                     "configuration for a class this version does not have".into(),
                 ));
             }
+            if let Some(Err(e)) = vars.as_ref().map(crate::env::refuse_host_names) {
+                return Err(DeployError::Invalid(class, e));
+            }
             match vars {
                 Some(vars) if !vars.is_empty() => {
                     set.config.insert(class, vars);
@@ -582,7 +585,9 @@ impl AppRef {
                     "required names for a class this version does not have".into(),
                 ));
             }
-            if let Some(bad) = names.iter().find(|n| !crate::env::valid_name(n)) {
+            let bad =
+                |n: &&String| !crate::env::valid_name(n) || n.starts_with(crate::env::HOST_PREFIX);
+            if let Some(bad) = names.iter().find(bad) {
                 return Err(DeployError::Invalid(class, format!("invalid name {bad:?}")));
             }
             if names.is_empty() {

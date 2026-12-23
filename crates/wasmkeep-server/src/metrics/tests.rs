@@ -81,6 +81,7 @@ fn a_process_of_several_apps_has_an_info_line_per_app() {
 #[test]
 fn a_process_of_several_apps_sums_their_gauges() {
     let g = |resident, websockets, not_ready| Gauges {
+        restored_waiting: 0,
         socket_sessions: 7,
         socket_requested: 100,
         socket_effective: 90,

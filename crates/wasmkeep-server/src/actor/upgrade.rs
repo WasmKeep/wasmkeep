@@ -6,10 +6,10 @@ use super::requests::Held;
 use super::sockets::Refused;
 use super::*;
 
-/// An owner's answer to a relayed upgrade, as the client gets it: without
+/// An owner's answer to a relayed upgrade or request, as the client gets it: without
 /// the node-to-node marks ([`crate::cluster::ACTOR_BUSY`],
 /// [`crate::cluster::OWNER_SEEN`]), read already.
-fn relayed(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingBody> {
+pub(super) fn relayed(mut response: Response<HyperOutgoingBody>) -> Response<HyperOutgoingBody> {
     for mark in [crate::cluster::ACTOR_BUSY, crate::cluster::OWNER_SEEN] {
         response.headers_mut().remove(mark);
     }
@@ -859,6 +859,10 @@ pub(super) fn open_error_response(
         crate::websocket::OpenError::Unavailable => {
             crate::metrics::refused(crate::metrics::Refusal::Unavailable);
             return crate::cluster::unavailable("actor unavailable\n");
+        }
+        crate::websocket::OpenError::Restored(left) => {
+            crate::metrics::unavailable(crate::metrics::Unavailable::Restored);
+            return super::restore_wait::waiting_response(left, relayed);
         }
         crate::websocket::OpenError::ActorFull | crate::websocket::OpenError::NodeFull => {}
     }

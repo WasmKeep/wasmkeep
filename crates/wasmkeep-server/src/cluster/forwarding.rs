@@ -89,7 +89,8 @@ pub(crate) fn owner_changing(owner: Option<&str>) -> Response<HyperOutgoingBody>
 /// [`OWNER_SEEN`], and drops the header before the client sees the answer
 /// (ADR 0040, amendment of 2026-12-09). A request gets a `429` for the
 /// same refusal, which no sender suspects; an upgrade keeps the `503` with
-/// `Retry-After` of ADR 0027.
+/// `Retry-After` of ADR 0027. Also on the `503` of a restored actor that
+/// waits before it runs again (ADR 0058, section 1.2), to a request too.
 pub(crate) const ACTOR_BUSY: &str = "x-wasmkeep-actor-busy";
 
 /// `503` "actor unavailable" marked [`ACTOR_BUSY`].

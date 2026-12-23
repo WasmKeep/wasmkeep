@@ -67,7 +67,7 @@ pub use actor::{ActorConfig, ActorService, Starting};
 pub use cluster::{
     ClusterConfig, ClusterPlaintext, ClusterTlsConfig, DEFAULT_HEARTBEAT, IMPLICIT_APP_NAME,
     NodeProcess, actor_restore_settle, failover_wait_default, heartbeat_horizon_ms,
-    older_nodes_advice,
+    older_nodes_advice, restored_actor_waits,
 };
 pub use egress::{EgressPolicy, IpRange};
 pub use env::ActorEnv;

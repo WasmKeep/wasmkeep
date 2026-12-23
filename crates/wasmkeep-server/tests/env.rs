@@ -122,6 +122,33 @@ async fn each_class_reads_its_own_values_and_nothing_reaches_wasi() {
     );
 }
 
+/// The host answers its own names itself: a value an app has under one from
+/// before the prefix was reserved is never read (ADR 0058, section 1.1). A
+/// node alone tells an actor its incarnation too, the same after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hosts_names_win_over_a_value_from_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = vars(&[
+        ("WASMKEEP_HOST_INCARNATION", "forged.9"),
+        ("WASMKEEP_HOST_OTHER", "forged"),
+    ]);
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let mut actor_env = ActorEnv::default();
+        actor_env.extend("t", old.clone());
+        let svc = service(dir.path(), actor_env);
+        let (addr, stop) = serve(svc.clone()).await;
+        let own = get(addr, "/actor/t/a/env?name=WASMKEEP_HOST_INCARNATION").await;
+        assert!(own.ends_with(".0 wasi=unset") && own.len() == 29, "{own}");
+        seen.push(own);
+        let other = get(addr, "/actor/t/a/env?name=WASMKEEP_HOST_OTHER").await;
+        assert_eq!(other, "(none) wasi=unset");
+        svc.shutdown(std::time::Duration::from_secs(5)).await;
+        drop(stop);
+    }
+    assert_eq!(seen[0], seen[1]);
+}
+
 /// The status line's code of a GET.
 async fn status(addr: SocketAddr, path: &str) -> u16 {
     let mut stream = TcpStream::connect(addr).await.unwrap();

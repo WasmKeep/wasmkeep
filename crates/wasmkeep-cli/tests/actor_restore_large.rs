@@ -190,8 +190,8 @@ async fn an_actor_of_9_mib_is_restored_under_a_prefix() {
     let (_node, addr) = serve(&live, dir.path(), &log);
     let logged = || std::fs::read_to_string(&log).unwrap_or_default();
     let send = async |method: &str| {
-        // 503 while the node starts, and for a moment after a restore.
-        for _ in 0..300 {
+        // 503 while the node starts, and for 31 s after a restore.
+        for _ in 0..900 {
             match support::request(addr, method, ACTOR, "", "") {
                 Some((200, body)) => return body.trim().to_owned(),
                 Some((503, _)) | None => {}
@@ -206,13 +206,17 @@ async fn an_actor_of_9_mib_is_restored_under_a_prefix() {
         assert_eq!(send("GET").await, SAVED);
         assert_eq!(send("POST").await, "6");
         let output = restore(&live, source);
+        let restored = std::time::Instant::now();
         let text = text(&output);
         assert_eq!(outside(live.keys().await), [""; 0], "{source:?}: {text}");
         assert!(text.contains("Restored to txid 1 of"), "{source:?}: {text}");
         assert!(output.status.success(), "{text}");
         let explained = text.contains("Waiting. Just after an upgrade");
         assert!(explained || source.len() > 2, "{source:?}: {text}");
+        assert!(text.contains("answers again in about 31 seconds"), "{text}");
         assert_eq!(send("GET").await, SAVED, "{source:?}");
+        // As the command says, less the moment it took to see the outcome.
+        assert!(restored.elapsed() > Duration::from_secs(25), "{source:?}");
     }
     let sent = live.taken();
     let parts = sent

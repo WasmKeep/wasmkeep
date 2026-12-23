@@ -66,6 +66,9 @@ pub(super) enum Outcome<B> {
 pub(super) struct NotNow {
     pub(super) cause: crate::metrics::Unavailable,
     pub(super) why: String,
+    /// When to come back, if it is known: how long the actor still waits
+    /// after a restore.
+    pub(super) after: Option<Duration>,
 }
 
 impl NotNow {
@@ -73,6 +76,18 @@ impl NotNow {
         Self {
             cause,
             why: why.into(),
+            after: None,
+        }
+    }
+
+    /// The actor was restored, and waits `left` more (ADR 0058).
+    fn restored(left: Duration) -> Self {
+        Self {
+            after: Some(left),
+            ..Self::new(
+                crate::metrics::Unavailable::Restored,
+                super::restore_wait::why(left),
+            )
         }
     }
 }
@@ -170,6 +185,9 @@ pub(super) struct ActorState {
     pub(super) behind_deploy: bool,
     /// Instantiation was interrupted; callers may retry in a fresh mailbox.
     pub(super) activation_interrupted: bool,
+    /// The last `ensure_ready` failed because the actor was restored and
+    /// must still wait this long before it runs (`restore_wait.rs`).
+    pub(super) waiting: Option<Duration>,
     /// What the actor's outbound HTTP may reach.
     pub(super) egress: Arc<crate::egress::EgressPolicy>,
     /// Where the instance's stdout and stderr go.
@@ -311,6 +329,29 @@ impl Drop for ActorState {
             hold.release(barrier);
         }
     }
+}
+
+/// Why the event `req` asks for must not start any more, if so (ADR 0058,
+/// section 1.2): it is a node's call, sent too long ago for an answer to be
+/// waited for, or a call by an actor this node lost since. Neither depends
+/// on seeing the caller leave, which [`ActorState::abandoned`] does: a
+/// machine that vanished closes nothing.
+fn too_late<B>(req: &Request<B>) -> Option<NotNow> {
+    let late = |why: &str| Some(NotNow::new(crate::metrics::Unavailable::Late, why));
+    let extensions = req.extensions();
+    if extensions
+        .get::<crate::cluster::StartBy>()
+        .is_some_and(crate::cluster::StartBy::passed)
+    {
+        return late("the call was sent too long ago; not run");
+    }
+    if extensions
+        .get::<crate::cluster::CallerHold>()
+        .is_some_and(|hold| !hold.is_valid())
+    {
+        return late("this node no longer holds the calling actor; not run");
+    }
+    None
 }
 
 /// Draws the incarnation of an actor the bucket has nothing of, if it is a
@@ -702,6 +743,10 @@ impl ActorState {
         trace
             .run(async {
                 if self.abandoned(&response_tx) {
+                    return None;
+                }
+                if let Some(refused) = too_late(&req) {
+                    let _ = response_tx.send(Outcome::Refused(refused));
                     return None;
                 }
                 let admission = self.admit(outside).await;
@@ -1204,11 +1249,18 @@ impl ActorState {
         let mut req = req;
         crate::traces::inject_current(&mut req);
         self.chain = chain;
+        // Again: the acquisition before this can be long.
+        if let Some(refused) = too_late(&req) {
+            let _ = response_tx.send(Outcome::Refused(refused));
+            return None;
+        }
         if let Err(e) = self.ensure_ready().await {
             // A newer deploy or an interrupted activation is temporary:
             // retry (503), rather than reporting an actor error.
             let outcome = if std::mem::take(&mut self.behind_deploy) {
                 Outcome::Refused(NotNow::new(crate::metrics::Unavailable::Deploy, e))
+            } else if let Some(left) = self.waiting.take() {
+                Outcome::Refused(NotNow::restored(left))
             } else if self.activation_interrupted {
                 Outcome::Refused(NotNow::new(crate::metrics::Unavailable::Activation, e))
             } else {
@@ -1219,6 +1271,14 @@ impl ActorState {
         }
         self.install_call_context().await;
         self.stamp_incarnation(&mut req);
+        // And last, just before the guest: so can an activation be.
+        if let Some(refused) = too_late(&req) {
+            // `ensure_ready` may have run `on-init`: finished like any
+            // event, so that its writes are replicated. Boxed: rarely taken.
+            Box::pin(self.finish_event(false)).await;
+            let _ = response_tx.send(Outcome::Refused(refused));
+            return None;
+        }
         let Some(live) = self.live.as_mut() else {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
@@ -1351,6 +1411,11 @@ impl ActorState {
             service: self.service.get().cloned(),
             me: self.address.clone(),
             incarnation: self.incarnation(),
+            hold: self
+                .held
+                .as_ref()
+                .filter(|_| self.cluster.is_some())
+                .map(|h| crate::cluster::CallerHold(h.lease().view())),
             chain: Arc::clone(&self.chain),
             deadline: tokio::time::Instant::now() + (wall - super::call_margin(wall)),
         };
@@ -1863,8 +1928,7 @@ impl ActorState {
             Err(e) => return Err(format!("reading the blob incarnation: {e}")),
         };
         let new_incarnation = crate::blobs::random_id().map_err(|e| format!("{e:?}"))?;
-        // The next life's is not this one's.
-        self.incarnation = None;
+        self.end_incarnation();
         if let Some(mut live) = self.live.take() {
             let _ = live.store.data_mut().drain_db().await;
         }
@@ -2158,6 +2222,7 @@ impl ActorState {
     pub(super) async fn ensure_ready(&mut self) -> Result<(), String> {
         self.behind_deploy = false;
         self.activation_interrupted = false;
+        self.waiting = None;
         match self.prepare().await {
             // `on-init`'s own outcome: its event is already finished.
             Ok(outcome) => outcome,
@@ -2249,6 +2314,18 @@ impl ActorState {
             if let Err(e) = self.learn_incarnation(&mut db) {
                 self.db = Some(db);
                 return Err(e);
+            }
+            match self.wait_after_restore(&mut db) {
+                Ok(None) => {}
+                Ok(Some(left)) => {
+                    self.db = Some(db);
+                    self.waiting = Some(left);
+                    return Err(super::restore_wait::why(left));
+                }
+                Err(e) => {
+                    self.db = Some(db);
+                    return Err(e);
+                }
             }
             let mut host = ActorHost::new(
                 db,
@@ -2589,6 +2666,7 @@ impl ActorState {
             named = None;
         }
         if delete {
+            self.end_incarnation();
             // The reset is uploaded at the acknowledged head: a durable
             // delete flushed in its call; `delete_recorded` flushes first.
             // Past that, the database goes: so does the capture token.

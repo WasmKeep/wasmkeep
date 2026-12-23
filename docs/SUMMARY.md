@@ -226,4 +226,5 @@ are designs, not available capabilities. -->
 - [0055 Pool limits for a whole cluster (shipped in 0.16)](adr/0055-pool-limits-for-a-whole-cluster.md)
 - [0056 Storage efficiency: objects and bucket requests (partly shipped; later work planned)](adr/0056-storage-efficiency.md)
 - [0057 Moving running actors by load (shipped in 0.17; off by default)](adr/0057-moving-running-actors-by-load.md)
+- [0058 A restore brings back rows, not the right to act (the host's part built in 0.19; the rest proposed)](adr/0058-a-restore-brings-back-rows-not-rights.md)
 

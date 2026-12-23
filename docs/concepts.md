@@ -408,6 +408,23 @@ whether either actor was restored or deleted since they last spoke:
 | `x-wasmkeep-caller-incarnation` | the calling actor's incarnation |
 | `x-wasmkeep-incarnation` | the called actor's own |
 
+From 0.19 an actor also reads its own in its environment, **in every event**: a
+request, a call, an alarm, a WebSocket event, `on-init`.
+
+| Language | |
+| --- | --- |
+| Rust | `env::get("WASMKEEP_HOST_INCARNATION")` |
+| TypeScript, Python | `env.get("WASMKEEP_HOST_INCARNATION")` |
+| Go, C, Zig, MoonBit | the `env` interface's `get`, or the SDK's wrapper of it |
+
+It is one value for the whole event. **Nothing** (`null`, `None`) means "not known": the
+actor's first `on-init` is not recorded yet, it deleted itself in this event, the
+code runs in the front, or the node is older than 0.19. An actor on such a node can have been restored, so do not
+read "never restored" into it. To act on a restore, store the value in your
+database with what it covers, and compare it at the start of an event: if it
+differs, the rows are from before. Names that start with `WASMKEEP_HOST_` are
+the host's: `deploy --config`, `--env`, `dev` and `secrets set` refuse them.
+
 An incarnation is `<scope>.<n>`: 16 lowercase hex digits, a dot, and a
 decimal number without leading zeros, such as `3f9a1c0e5b7d2a44.2`. `n`
 grows by one with each `wasmkeep actor restore` of the actor. `scope`
@@ -416,7 +433,17 @@ restored or recreated. A failover, a move, a restart, an upgrade or a
 deploy changes neither. (Two more things change the scope, once: the first
 restore of an actor created before 0.18, and the first event on 0.18 of an
 actor an older node restored.) Compare `n` only between two values of the same
-scope; two scopes have no order.
+scope; two scopes have no order. `.0` was never restored in this life; from
+0.19, a life that began because of a restore starts at `.1`.
+
+**A rewind that the host did not make is not seen.** Objects of the bucket put back
+by hand or by the bucket's own versioning, a bucket copied object by object, a
+data directory copied or put back: the actor reads the value it had, and two
+copies of one app read the same. Use `actor restore` and `backup restore`.
+
+After an `actor restore`, the actor runs again only once no call that it sent
+before can still start somewhere
+([about 31 s](actor-data-access.md#while-a-restored-actor-waits)).
 
 The host sets both, and removes them from what a guest or a client sends.
 Either can be missing: on a call from outside or from the front, while a

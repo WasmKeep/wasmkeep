@@ -1148,6 +1148,12 @@ pub(crate) enum Unavailable {
     /// The actor's activation was cut (its wall clock, a lease lapse, a
     /// stop) before it was ready.
     Activation,
+    /// The actor was restored, and waits until no call sent before that can
+    /// still start (ADR 0058, section 1.2).
+    Restored,
+    /// A node's call sent longer ago than one may start (ADR 0058, section
+    /// 1.2), or by an actor its node lost meanwhile: not run.
+    Late,
     /// An `actors.call` whose callee's event was cut (its wall clock, a
     /// lease lapse, a failed batched upload, a stop's deadline) before it
     /// answered: its instance was dropped mid call (#814).
@@ -1173,13 +1179,15 @@ pub(crate) enum Unavailable {
 }
 
 impl Unavailable {
-    pub(crate) const ALL: [Self; 13] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::Unconfigured,
         Self::Existence,
         Self::Ownership,
         Self::Refused,
         Self::Deploy,
         Self::Activation,
+        Self::Restored,
+        Self::Late,
         Self::Cut,
         Self::Trapped,
         Self::NoResponse,
@@ -1197,6 +1205,8 @@ impl Unavailable {
             Self::Refused => "refused",
             Self::Deploy => "deploy",
             Self::Activation => "activation",
+            Self::Restored => "restored",
+            Self::Late => "late",
             Self::Cut => "cut",
             Self::Trapped => "trapped",
             Self::NoResponse => "no_response",
@@ -2137,6 +2147,8 @@ pub struct Gauges {
     pub socket_queued_bytes_limit: usize,
     /// Actors resident in memory.
     pub resident: usize,
+    /// Restored actors that wait before they run again (ADR 0058).
+    pub restored_waiting: usize,
     /// Open WebSockets.
     pub websockets: usize,
     /// Actor classes served.
@@ -2156,6 +2168,7 @@ impl Gauges {
         };
         Gauges {
             resident: apps.iter().map(|g| g.resident).sum(),
+            restored_waiting: apps.iter().map(|g| g.restored_waiting).sum(),
             websockets: apps.iter().map(|g| g.websockets).sum(),
             classes: apps.iter().map(|g| g.classes).sum(),
             not_ready: apps.iter().find_map(|g| g.not_ready),

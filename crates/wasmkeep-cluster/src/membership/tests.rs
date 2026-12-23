@@ -200,6 +200,7 @@ fn a_heartbeat_under_another_key_cannot_pose_as_a_node() {
         can_pool_total: false,
         can_load_moves: false,
         can_incarnations: false,
+        can_restore_wait: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -273,6 +274,7 @@ fn tls_node() -> NodeInfo {
         can_pool_total: false,
         can_load_moves: false,
         can_incarnations: false,
+        can_restore_wait: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -563,6 +565,7 @@ fn decode_before_load(body: &[u8]) -> Option<NodeInfo> {
         can_pool_total: false,
         can_load_moves: false,
         can_incarnations: false,
+        can_restore_wait: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -682,7 +685,7 @@ fn line_11_says_the_node_runs_fronts_and_older_readers_ignore_it() {
     assert_eq!(
         payload.lines().nth(8),
         Some(
-            "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql connect-nats connect-postgres-transactions records-removed pool-total incarnations"
+            "take front handoff ends flush rate_limits restore actor-restore recorded-head multi-app assets blobs apart genfloor connect connect-redis connect-mysql connect-nats connect-postgres-transactions records-removed pool-total incarnations restore-wait"
         ),
         "{payload}"
     );
@@ -1174,6 +1177,7 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         can_pool_total: false,
         can_load_moves: false,
         can_incarnations: false,
+        can_restore_wait: false,
         pool_claims: Default::default(),
         witness_store: None,
         can_trace: false,
@@ -1223,6 +1227,7 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         can_pool_total: false,
         can_load_moves: false,
         can_incarnations: false,
+        can_restore_wait: false,
         pool_claims: Default::default(),
         ..loaded_node()
     };
@@ -1265,6 +1270,7 @@ fn the_load_line_carries_the_rooms_and_older_readers_skip_them() {
         can_pool_total: false,
         can_load_moves: false,
         can_incarnations: false,
+        can_restore_wait: false,
         pool_claims: Default::default(),
         can_trace: true,
         ..loaded_node()

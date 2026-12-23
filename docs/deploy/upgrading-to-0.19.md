@@ -45,6 +45,34 @@ are refused where the credentials may not. If yours are limited by prefix, allow
 GET and LIST there. No release encrypts an app yet, so nothing else changes for a
 restore, and backups are written as by 0.18.
 
+## `actor restore`
+
+**Restore no single actor until every node runs 0.19,** stopped nodes included, and
+not with a 0.18 command either.
+
+- **The 0.19 command refuses,** names the nodes that are too old, and writes nothing.
+- **A 0.18 command, for an actor that a 0.18 node holds, is carried out,** and the
+  actor runs at once. A call it sent before the restore can still arrive.
+
+**Once every node runs 0.19, a restored actor waits about 31 seconds** before it runs
+again. Until then it answers `503`, with the seconds left in `Retry-After`, and the
+command says so. [Why, and what an operator sees](../actor-data-access.md#while-a-restored-actor-waits).
+Change a script that asks the actor right after a restore: it must try again for
+longer than that.
+
+An actor restored by 0.18 in the last hour before its node was upgraded can wait like
+this too, once.
+
+## Names that start with `WASMKEEP_HOST_`
+
+These names are the host's now: an actor reads what the host says of it there, first
+its own [incarnation](../concepts.md#incarnations).
+
+- **Look for one in the `--env` and `--front-env` files of your nodes before you
+  upgrade.** A node of 0.19 does not start with one.
+- `deploy --config`, `--requires`, `[dev] env` and `secrets set` refuse one too.
+- A value that a running app already has under such a name is no longer read: rename it.
+
 ## While both versions run
 
 Nodes and commands of 0.18 read these versions as any other. While commands of

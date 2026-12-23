@@ -427,7 +427,7 @@ impl ActorService {
                             self.inner
                                 .owner_answered(&address, &node, sent_ms, &response);
                         }
-                        response
+                        super::upgrade::relayed(response)
                     }
                     None => text_response(StatusCode::INTERNAL_SERVER_ERROR, "actor error\n"),
                 };
@@ -477,7 +477,10 @@ impl ActorService {
             http_body_util::Full::new(body),
             |never: std::convert::Infallible| -> wasmtime_wasi_http::Error { match never {} },
         );
-        let req = Request::from_parts(parts, body);
+        let mut req = Request::from_parts(parts, body);
+        if let Some(cluster) = &self.inner.cluster {
+            req.extensions_mut().insert(cluster.start_by(&signed));
+        }
         if let (Some(mark), Some(cluster)) = (&placed, &self.inner.cluster) {
             return self
                 .run_placed(cluster, address, req, chain, outside, mark)
@@ -600,7 +603,7 @@ impl ActorService {
                 {
                     self.inner.remember_owner(address, &node);
                 }
-                response
+                super::upgrade::relayed(response)
             }
             Hop::Refused | Hop::Unsent | Hop::Apart => {
                 // The receiver holds the actor's companion: no backoff.
@@ -721,7 +724,7 @@ impl ActorService {
             } else if response.status().is_server_error() {
                 self.inner.forget_owner(address);
             }
-            return response;
+            return super::upgrade::relayed(response);
         }
     }
 
@@ -922,6 +925,7 @@ impl ActorService {
         if let Some(context) = crate::traces::current() {
             req.extensions_mut().insert(context);
         }
+        let hop = crate::cluster::never_forward(&req);
         let (response_tx, response_rx) = oneshot::channel();
         let event = self.inner.mailboxes.submit_wait_timed(
             &address,
@@ -981,6 +985,9 @@ impl ActorService {
             }
             Ok(Outcome::Refused(refused)) => {
                 self.inner.not_now(&address, &refused, "request");
+                if let Some(left) = refused.after {
+                    return Ok(super::restore_wait::waiting_response(left, hop));
+                }
                 Ok(not_run(crate::cluster::unavailable(
                     "this node cannot run the actor now; retry\n",
                 )))
@@ -1046,6 +1053,43 @@ mod tests {
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// A call by an actor of this node is not run once the node lost that
+    /// actor, whoever still waits for the answer (ADR 0058, section 1.2).
+    #[tokio::test]
+    async fn a_call_whose_caller_this_node_lost_is_not_run() {
+        let data = tempfile::tempdir().unwrap();
+        let wasm = super::super::admission_tests::guests::build_guest(
+            "tests/guests/test-actor",
+            "test_actor",
+        );
+        let runtime = crate::test_runtime();
+        let component = runtime.compile(&wasm).unwrap();
+        let config = ActorConfig::new(data.path());
+        let service =
+            ActorService::new(runtime, config, vec![("test".into(), component, wasm)]).unwrap();
+        let address = ActorAddress::new("default", "test", "callee").unwrap();
+        let (view, validity) = crate::cluster::LeaseView::lapsable(1);
+        for (held, status) in [(true, 200), (false, 503)] {
+            if !held {
+                validity.invalidate();
+            }
+            let mut req = Request::post("/durable")
+                .header(hyper::header::HOST, "t")
+                .body(http_body_util::Empty::<bytes::Bytes>::new())
+                .unwrap();
+            req.extensions_mut()
+                .insert(crate::cluster::CallerHold(view.clone()));
+            let Ok(response) = service
+                .dispatch(address.clone(), req, Arc::from(Vec::new()), false)
+                .await
+            else {
+                panic!("handed back");
+            };
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(response.extensions().get::<NotRun>().is_some(), !held);
         }
     }
 

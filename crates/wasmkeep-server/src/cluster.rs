@@ -147,9 +147,9 @@ pub const IMPLICIT_APP_NAME: &str = "default";
 const SECRET_KEY: &str = "cluster/secret";
 /// Longest wait for the owner's response headers when forwarding. It also
 /// bounds how long after it was sent a call may still start at its callee,
-/// its wait in the callee's queue included: past it the sender closes the
-/// connection, and a queued event whose sender left is not run
-/// ([`Cluster::incarnations_settle`] rests on it).
+/// its wait in the callee's queue included ([`StartBy`]; the sender has given
+/// up by then). [`Cluster::incarnations_settle`] and
+/// [`Cluster::restore_wait`] rest on it.
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How this node joins a cluster.
@@ -327,6 +327,13 @@ pub struct ClusterConfig {
     /// of 2026-12-22): `None` for the time a call from before can last, 41 s
     /// with the default timings. No flag sets it; tests shorten it.
     pub incarnations_settle: Option<Duration>,
+    /// How long a restored actor waits before it runs again (ADR 0058,
+    /// section 1.2): `None` for the time a call from before can last, 31 s
+    /// with the default timings. No flag sets it; tests shorten it.
+    pub restore_wait: Option<Duration>,
+    /// How long after it was sent a node's call may start; `None` for how
+    /// long its sender waits, 30 s. No flag sets it; tests shorten it.
+    pub call_start_limit: Option<Duration>,
     /// Withhold the capability word `witness` (ADR 0046): `serve
     /// --no-witness` and `[process] witness = false`. A node with a cluster
     /// listener announces it otherwise, opens its witness store and answers
@@ -425,6 +432,8 @@ impl ClusterConfig {
             rebalance_by_load: false,
             load_move_settings: None,
             incarnations_settle: None,
+            restore_wait: None,
+            call_start_limit: None,
             withhold_witness: false,
         }
     }
@@ -482,6 +491,19 @@ impl AnnouncedSince {
 fn settle_after(heartbeat_horizon_ms: u64, lease: &LeaseConfig) -> Duration {
     Duration::from_millis(heartbeat_horizon_ms.saturating_add(lease.max_skew_ms()))
         .saturating_add(FORWARD_TIMEOUT)
+}
+
+/// How long after a restore a call sent before it may still start (ADR 0058,
+/// section 1.2). A node starts none that is older than [`FORWARD_TIMEOUT`]
+/// by its own clock, which may be behind the sender's by the tolerated skew.
+fn wait_after_restore(lease: &LeaseConfig) -> Duration {
+    FORWARD_TIMEOUT + Duration::from_millis(lease.max_skew_ms())
+}
+
+/// How long an actor waits before it runs again after an `actor restore`,
+/// with the default timings: for the command to say.
+pub fn restored_actor_waits() -> Duration {
+    wait_after_restore(&LeaseConfig::default_safe())
 }
 
 /// How long an `actor restore` may wait before it starts, with the default
@@ -817,6 +839,10 @@ pub(crate) struct Cluster {
     incarnations_since: Mutex<AnnouncedSince>,
     /// [`ClusterConfig::incarnations_settle`].
     incarnations_settle: Option<Duration>,
+    /// [`ClusterConfig::restore_wait`].
+    restore_wait: Duration,
+    /// [`ClusterConfig::call_start_limit`].
+    call_start_limit: Duration,
     /// The nodes whose heartbeat, as last read, is `released` or `fenced`:
     /// their instance never writes again, so rounds do not read them (the
     /// listings do).
@@ -1350,6 +1376,10 @@ impl Cluster {
             trust_ends: Mutex::new(HashMap::new()),
             incarnations_since: Mutex::new(AnnouncedSince::default()),
             incarnations_settle: config.incarnations_settle,
+            restore_wait: config
+                .restore_wait
+                .unwrap_or_else(|| wait_after_restore(&config.lease)),
+            call_start_limit: config.call_start_limit.unwrap_or(FORWARD_TIMEOUT),
             stopped_nodes: Mutex::default(),
             away_nodes: Mutex::default(),
             #[cfg(feature = "test-hooks")]
@@ -2323,6 +2353,18 @@ impl Cluster {
         }
         crate::metrics::inc(&crate::metrics::METRICS.forwards.get(&[("kind", "call")]));
         self.sign_call(headers, &secret, owner, &method, &signed_path, &body_hash)?;
+        // After the signature, not before: it is of a moment when this node
+        // still held the caller, however long the process stopped anywhere
+        // here, and its age is then the callee's to judge ([`StartBy`]).
+        if req
+            .extensions()
+            .get::<CallerHold>()
+            .is_some_and(|hold| !hold.is_valid())
+        {
+            return Err(CallFailure::Other(
+                "this node no longer holds the calling actor; not sent".to_owned(),
+            ));
+        }
         self.check_tls_target(&base)
             .map_err(|e| format!("node {owner}: {e}"))?;
         let call = self.clients().call.clone();
@@ -2876,10 +2918,11 @@ impl Cluster {
         };
         let app = format!("{}/{}", self.root.tenant(), self.root.app());
         nodes.retain(|node| node.app == app);
-        if !nodes
-            .iter()
-            .all(|node| node.can_actor_restore && node.can_blobs && node.can_incarnations)
-            || !self.incarnations_settled(&nodes)
+        if !nodes.iter().all(|node| {
+            wasmkeep_cluster::actor_restore::NEEDS
+                .iter()
+                .all(|word| node.announces(word))
+        }) || !self.incarnations_settled(&nodes)
         {
             return false;
         }
@@ -3080,6 +3123,16 @@ impl Cluster {
     pub(crate) fn incarnations_settle(&self) -> Duration {
         self.incarnations_settle
             .unwrap_or_else(|| settle_after(self.heartbeat_horizon_ms, &self.lease_config))
+    }
+
+    /// How long a restored actor waits on this node before it runs again.
+    pub(crate) fn restore_wait(&self) -> Duration {
+        self.restore_wait
+    }
+
+    /// Until when an event may start for the call `signed` checked.
+    pub(crate) fn start_by(&self, signed: &Signed) -> StartBy {
+        StartBy::new(signed, self.call_start_limit)
     }
 
     /// Notes which nodes of this app announce `incarnations`, from every

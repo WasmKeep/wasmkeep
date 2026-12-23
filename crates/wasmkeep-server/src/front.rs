@@ -259,7 +259,11 @@ impl calls::Host for FrontHost {
 
 impl env::Host for FrontHost {
     async fn get(&mut self, name: String) -> wasmtime::Result<Option<String>> {
-        Ok(self.env.get(&name).cloned())
+        // The front is no actor: the host has nothing to say of it
+        // (ADR 0058, section 1.1).
+        Ok((!name.starts_with(crate::env::HOST_PREFIX))
+            .then(|| self.env.get(&name).cloned())
+            .flatten())
     }
 }
 

@@ -854,6 +854,7 @@ pub(crate) fn run(command: SecretsCommand) -> anyhow::Result<()> {
             // Each URL against the closed grammar (ADR 0032, section 9),
             // before anything is read from the bucket.
             changes.check_connections()?;
+            changes.refuse_host_names()?;
             check_nodes(&args.app)?;
             let keys = load_keys(&args.app.common.keys)?;
             let (tenant, app) = &args.app.common.app;

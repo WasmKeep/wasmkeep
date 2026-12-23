@@ -419,6 +419,7 @@ async fn call_path(
 ) -> Result<super::CallResponse, super::CallError> {
     let ctx = super::CallContext {
         incarnation: None,
+        hold: None,
         service: None,
         me: ActorAddress::new(tenant, "test", "caller").unwrap(),
         chain: Arc::from(Vec::new()),
@@ -437,7 +438,7 @@ async fn call_path(
     // its wall is answered before the call times out.
     let limit = service.inner.wall.max(Duration::from_secs(4));
     within(Arc::clone(&service.inner).call(
-        &super::Caller::Actor(ctx.me.clone(), None),
+        &super::Caller::Actor(ctx.me.clone(), None, None),
         &ctx.chain,
         target,
         request,
@@ -870,13 +871,12 @@ async fn activation_deadline(lease_lapse: bool) {
                 ),
             );
             entered.send(()).unwrap();
-            state
-                .request(
-                    hyper::Request::new(http_body_util::Empty::<bytes::Bytes>::new()),
-                    tx,
-                    Arc::from(Vec::new()),
-                )
-                .await;
+            Box::pin(state.request(
+                hyper::Request::new(http_body_util::Empty::<bytes::Bytes>::new()),
+                tx,
+                Arc::from(Vec::new()),
+            ))
+            .await;
             assert!(state.live.is_none());
             assert!(state.db.is_none());
             assert!(state.held.is_none());
@@ -1670,6 +1670,8 @@ async fn every_unanswered_call_has_a_cause() {
                 | Unavailable::Refused
                 | Unavailable::Deploy
                 | Unavailable::Activation
+                | Unavailable::Restored
+                | Unavailable::Late
                 | Unavailable::Stopping
                 | Unavailable::Init
         );

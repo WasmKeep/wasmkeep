@@ -64,11 +64,10 @@ def http(addr, path, method="GET", body=None):
 
 
 def http_served(addr, path, method="GET", body=None):
-    """Like a client: retry a 503 (Retry-After) for up to 30 s. An actor
-    restore or delete publishes its outcome while the node is still ending
-    its old hold of the actor (shipping the replacement's snapshot), and
-    the actor answers 503 until then."""
-    deadline = time.monotonic() + 30
+    """Like a client: retry a 503 (Retry-After) for up to 60 s. A restored
+    actor answers 503 for about 31 s (ADR 0058), and after a delete the node
+    may still be ending its old hold of the actor."""
+    deadline = time.monotonic() + 60
     while True:
         try:
             return http(addr, path, method, body)
