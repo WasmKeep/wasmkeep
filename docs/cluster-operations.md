@@ -212,7 +212,7 @@ What it checks:
   object in an app that takes none, or one under a data key that was retired
   are problems. Read access to `formats/<tenant>/<app>/state-keys/`
   (GET and LIST) is needed: without it a note says that this was not checked.
-  From 0.18, `cluster verify` needs GET on `state/<tenant>/<app>/actors/`
+  From 0.19, `cluster verify` needs GET on `state/<tenant>/<app>/actors/`
   without `--deep` too: where that is denied, it ends with 2.
 
 What it does not check:
