@@ -3,7 +3,7 @@
 What is released, what is being worked on, and what still needs a design
 or evidence. WasmKeep is **pre-alpha**: releases are for trying it, side
 projects and staging, not production use. The latest
-published release is [0.17.6](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.17.6).
+published release is [0.18.0](https://github.com/WasmKeep/wasmkeep/releases/tag/v0.18.0).
 
 The [changelog](CHANGELOG.md) records shipped changes and merged work for
 the next release. The [upgrade guides](docs/deploy/upgrading-to-0.18.md)
@@ -536,7 +536,7 @@ Started alongside M3; what is left of it is under [Now](#now) and
   repair that preserves copies under the documented hold procedure;
   shared heartbeat reads, a change marker per app after finalization,
   single-read snapshots, and connector-error hardening
-  ([changelog](CHANGELOG.md#0170-2026-12-20),
+  ([changelog](docs/changelog/0.17.md#0170-2026-12-20),
   [upgrading](docs/deploy/upgrading-to-0.17.md)). The remaining restore
   limitations are listed under [Next](#next); neither automatic feature is on
   by default.
@@ -544,7 +544,7 @@ Started alongside M3; what is left of it is under [Now](#now) and
   the inspector's launch token; stricter command checks in the connectors;
   restores straight from an archive in another account or region; and actors
   expired or files seen after a delete
-  ([changelog](CHANGELOG.md#0176-2026-12-22)).
+  ([changelog](docs/changelog/0.17.md#0176-2026-12-22)).
 
 ## Stretch goal: the benchmark showdown
 

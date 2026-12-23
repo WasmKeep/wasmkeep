@@ -51,7 +51,7 @@ numerical target in this record has been met.
 - **0.17.0:** shared heartbeat reads (option 2) and the per-app change
   marker (option 3). The marker takes effect after the app's upgrade
   floor is finalized to 0.17
-  ([release notes](../../CHANGELOG.md#0170-2026-12-20),
+  ([release notes](../changelog/0.17.md#0170-2026-12-20),
   [upgrade guide](../deploy/upgrading-to-0.17.md)).
 - The measurement rows, later options and conclusions marked unverified
   below remain requirements or proposals, not shipped guarantees.
