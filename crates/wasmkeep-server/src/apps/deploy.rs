@@ -14,6 +14,34 @@ use crate::access::AccessRules;
 use crate::actor::FRONT_CLASS as FRONT;
 use crate::env::Vars;
 
+/// The command that publishes a version ([`AppRef::publish`]), as its
+/// errors speak of it.
+#[derive(Debug, Clone, Copy)]
+struct Doing {
+    /// `deployed` or `rolled back`.
+    done: &'static str,
+    /// What to do about a command that switched `current` and failed after.
+    after: &'static str,
+}
+
+const DEPLOY: Doing = Doing {
+    done: "deployed",
+    after: "a deploy run again checks the version's objects",
+};
+const ROLLBACK: Doing = Doing {
+    done: "rolled back",
+    after: "do not run the rollback again (it would go one more version back)",
+};
+
+/// What a new version's directory gets: its manifest, objects given as
+/// bytes (file and content), and objects copied inside the bucket (the
+/// version they come from, and the file).
+struct Contents<'a> {
+    manifest: &'a Manifest,
+    uploads: &'a [(String, Vec<u8>)],
+    copies: &'a [(String, String)],
+}
+
 impl AppRef {
     /// Points `current` at `version`, conditionally on what was read.
     pub(super) async fn swap_current(
@@ -72,7 +100,8 @@ impl AppRef {
     /// 0030).
     ///
     /// Every writer of `current` calls it once `current` names `version`
-    /// (#563): a collector's delete sent before can land after the write.
+    /// (#563). No collection deletes from a version written under a new id
+    /// (#578); a restore writes back the ids it saved.
     ///
     /// # Errors
     /// The bucket did not answer the listing.
@@ -240,8 +269,10 @@ impl AppRef {
         }
 
         let read = self.read_current().await?;
+        let mut recreated = None;
         if read.is_none() {
             self.check_new().await?;
+            recreated = self.recreated().await?;
         }
         let base = match &read {
             Some((current, _)) => {
@@ -751,6 +782,7 @@ impl AppRef {
                 self.repair_current(&current, held, &uploads).await?;
                 return Ok(Deployed {
                     previous: Some(current.version.clone()),
+                    copy_of: None,
                     current,
                     unchanged: true,
                     diff,
@@ -758,51 +790,105 @@ impl AppRef {
                     repaired,
                 });
             }
-            let version = manifest.version_id();
             // News only for an app deployed before rules came with deploys (a
             // `current` without the marker): a new app has had them from its
-            // first deploy.
-            let from_before = read.as_ref().is_some_and(|(c, _)| !c.marked);
-            // Every deploy of this version writes token 3 (ADR 0022), which
-            // marks the app (ADR 0013): its nodes take their rules from
-            // deploys, and refuse `--access`.
-            let marked = true;
-            for (key, bytes) in &uploads {
-                self.put_once(&format!("{version}/{key}"), bytes.clone())
-                    .await?;
-            }
-            // Server-side copies: unconditional, but the destination key is
-            // content-addressed, so an overwrite writes the same bytes. Nodes
-            // check every digest when they load the version.
-            for (from, key) in &copies {
-                self.store
-                    .copy(
-                        &self.path(&format!("{from}/{key}")),
-                        &self.path(&format!("{version}/{key}")),
-                    )
-                    .await
-                    .map_err(bucket)?;
-            }
-            if let Some(marker) = &marker {
+            // first deploy. Every deploy marks it (ADR 0013, ADR 0022).
+            let newly_marked = read.as_ref().is_some_and(|(c, _)| !c.marked);
+            let previous = read.as_ref().map(|(c, _)| c.version.clone());
+            let contents = Contents {
+                manifest: &manifest,
+                uploads: &uploads,
+                copies: &copies,
+            };
+            let current = self
+                .publish(DEPLOY, &contents, read, recreated, marker.as_ref())
+                .await?;
+            Ok(Deployed {
+                repaired,
+                current,
+                previous,
+                copy_of: None,
+                unchanged: false,
+                diff,
+                newly_marked,
+            })
+        };
+        if has_assets {
+            self.with_assets_marker(|marker| publish(Some(marker)))
+                .await
+        } else {
+            publish(None).await
+        }
+    }
+
+    /// Writes `contents` as a new version and makes it current: what a
+    /// deploy and a rollback end with. `read` is `current` as the command
+    /// read it; the version is current only if it did not change since.
+    ///
+    /// The version gets an id of its own, drawn here and never used again
+    /// (#578): what is deleted under an id stays deleted, and no delete
+    /// sent before, for whatever version, whenever it lands, is of this
+    /// one (`apps::collect`, "Ids"). The manifest is written first: a
+    /// directory left by a command that stopped names the version it was
+    /// made from, which is how a collection tells that it can go.
+    ///
+    /// `recreated` is the app's marker as read before a first deploy
+    /// (`read` is `None`). An app deleted and created again meanwhile has
+    /// no `current` either, and a delete of `app delete` may still be on
+    /// its way to what was written: the version is then written once more
+    /// under another id.
+    async fn publish(
+        &self,
+        doing: Doing,
+        contents: &Contents<'_>,
+        mut read: Option<(Current, UpdateVersion)>,
+        mut recreated: Option<Vec<u8>>,
+        marker: Option<&assets_deploy::Marker>,
+    ) -> Result<Current, DeployError> {
+        let Contents {
+            manifest,
+            uploads,
+            copies,
+        } = contents;
+        let first = read.is_none();
+        let text = manifest.format();
+        loop {
+            let version = wasmkeep_cluster::control::new_request_id();
+            if let Some(marker) = marker {
                 marker.check()?;
             }
-            let text = manifest.format();
             self.put_once(&format!("{version}/manifest"), text.clone().into_bytes())
                 .await?;
-            // A directory of this id may be half deleted by garbage collection
-            // (ADR 0012) while this wrote it: never point `current` at one
-            // whose manifest is not there, as written.
-            match self.get(&format!("{version}/manifest")).await? {
-                Some((bytes, _)) if bytes == text.as_bytes() => {}
-                _ => {
-                    return Err(DeployError::Bucket(format!(
-                        "{version}/manifest changed while deploying; retry"
-                    )));
+            for (file, bytes) in *uploads {
+                self.put_once(&format!("{version}/{file}"), bytes.clone())
+                    .await?;
+            }
+            for (from, file) in *copies {
+                match self
+                    .store
+                    .copy(
+                        &self.path(&format!("{from}/{file}")),
+                        &self.path(&format!("{version}/{file}")),
+                    )
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(object_store::Error::NotFound { .. }) => {
+                        return Err(DeployError::Bucket(format!(
+                            "{}: {from}/{file} is gone from the bucket: `current` was not \
+                             changed; deploy again, giving every component",
+                            self.name()
+                        )));
+                    }
+                    Err(e) => return Err(bucket(e)),
                 }
             }
+            // Deleted and created again since this began: not for this app.
+            if first && self.recreated().await? != recreated {
+                return Err(DeployError::Conflict);
+            }
             let seq = read.as_ref().map_or(1, |(c, _)| c.seq + 1);
-            let previous = read.as_ref().map(|(c, _)| c.version.clone());
-            if let Some(marker) = &marker {
+            if let Some(marker) = marker {
                 marker.check()?;
                 marker.switching(&version, seq);
             }
@@ -811,48 +897,67 @@ impl AppRef {
             // Then the change marker; a failure is reported after the
             // checks below, which run either way.
             let announced = self.announce_switch().await;
-            // Deleted while this deployed (ADR 0028): what it wrote is left to
-            // `app delete`, which removes everything but the tombstone.
-            if self.tombstone().await?.is_some() {
+            let switched = |what: &str, e: &dyn std::fmt::Display| {
+                DeployError::Bucket(format!(
+                    "{}: `current` was switched to {version} (seq {seq}); only {what} failed \
+                     ({e}): {}",
+                    self.name(),
+                    doing.after
+                ))
+            };
+            // Deleted meanwhile (ADR 0028): what this wrote is left to `app
+            // delete`, which removes everything but the tombstone.
+            let deleted = retried(|| self.tombstone())
+                .await
+                .map_err(|e| switched("the check for a delete made meanwhile", &e))?;
+            if deleted.is_some() {
                 return Err(DeployError::Refused(format!(
-                    "{} was deleted while this deployed: what the deploy wrote stays in the \
-                 bucket until `wasmkeep app delete` is run again",
-                    self.name()
+                    "{} was deleted while this {}: what it wrote stays in the bucket until \
+                     `wasmkeep app delete` is run again",
+                    self.name(),
+                    doing.done
                 )));
             }
-            // Then every object `current` now names (#563): one a
-            // collector's delete, sent before, removed since it was written
-            // is written again from what this deploy holds.
-            self.complete_version(&version, &manifest, Some(&text), &uploads, &copies)
-                .await?;
+            if first {
+                let now = retried(|| self.recreated())
+                    .await
+                    .map_err(|e| switched("the check for an app created again meanwhile", &e))?;
+                if now != recreated {
+                    if manifest.assets.is_some() {
+                        return Err(switched(
+                            "the check of its assets",
+                            &"the app was deleted and created again meanwhile: deploy again with \
+                              a change, giving the assets",
+                        ));
+                    }
+                    recreated = now;
+                    read = self.read_current().await?;
+                    match &read {
+                        Some((c, _)) if c.version == version => continue,
+                        _ => return Err(DeployError::Conflict),
+                    }
+                }
+            }
+            // Then every object `current` now names (#563).
+            self.complete_version(&version, manifest, Some(&text), uploads, copies)
+                .await
+                .map_err(|e| switched("the check of its objects", &e))?;
             if let Err(e) = announced {
                 return Err(DeployError::Bucket(format!(
                     "{}: `current` was switched to {version} (seq {seq}) and its objects \
                      checked; only the write of the app's change marker failed ({e}), so its \
-                     nodes may take up to a minute to run it. A deploy run again checks the \
-                     version's objects again; it does not write the marker",
-                    self.name()
+                     nodes may take up to a minute to run it: {}",
+                    self.name(),
+                    doing.after
                 )));
             }
-            Ok(Deployed {
-                repaired,
-                current: Current {
-                    version,
-                    seq,
-                    marked,
-                    rooted: true,
-                },
-                previous,
-                unchanged: false,
-                diff,
-                newly_marked: marked && from_before,
-            })
-        };
-        if has_assets {
-            self.with_assets_marker(|marker| publish(Some(marker)))
-                .await
-        } else {
-            publish(None).await
+            return Ok(Current {
+                version,
+                seq,
+                // Rooted (ADR 0022), so marked.
+                marked: true,
+                rooted: true,
+            });
         }
     }
 
@@ -908,9 +1013,9 @@ impl AppRef {
         done
     }
 
-    /// After a deploy pointed `current` at `version`: writes again each
+    /// Once `current` names `version`: writes again each
     /// object of it that [`Self::missing_objects`] finds gone, from the
-    /// deploy's `uploads` and `copies` (`manifest` written as `text`, when
+    /// command's `uploads` and `copies` (`manifest` written as `text`, when
     /// given), then checks once more.
     async fn complete_version(
         &self,
@@ -920,7 +1025,7 @@ impl AppRef {
         uploads: &[(String, Vec<u8>)],
         copies: &[(String, String)],
     ) -> Result<(), DeployError> {
-        let missing = self.missing_objects(version, manifest).await?;
+        let missing = retried(|| self.missing_objects(version, manifest)).await?;
         if missing.is_empty() {
             return Ok(());
         }
@@ -963,9 +1068,15 @@ impl AppRef {
         )))
     }
 
-    /// Makes the version deployed before the current one current again, with
-    /// a new, higher `seq`, and its rules and configuration. Refused if that
+    /// Goes back to the version deployed before the current one, with its
+    /// rules and configuration, under a new, higher `seq`. Refused if that
     /// makes a class more open, unless `allow_reopen` (ADR 0013).
+    ///
+    /// `current` then names a copy of that version, under an id of its own
+    /// (#578), whose `previous` is that version's: the next rollback goes
+    /// one further back. A collection may have begun to remove the version
+    /// gone back to, and its deletes may land at any later time: the copy
+    /// is either made whole before `current` changes, or not at all.
     pub async fn rollback(&self, allow_reopen: bool) -> Result<Deployed, DeployError> {
         self.check_not_deleted().await?;
         self.check_layout().await?;
@@ -1002,125 +1113,46 @@ impl AppRef {
             kept.push((previous.clone(), FRONT.to_owned()));
         }
         self.check_imports(None, &[], &kept).await?;
-        // Rooted, so marked (ADR 0022).
-        let marked = true;
-        let seq = current.seq + 1;
-        self.swap_current(Some(read), &previous, seq).await?;
-        // Then the change marker; a failure is reported after the checks
-        // below, which run either way.
-        let announced = self.announce_switch().await;
-        // Deleted while this rolled back (ADR 0028), as a deploy checks. A
-        // rollback is not idempotent: run again after a failed check, it
-        // would go one more version back, so the check is retried, and a
-        // failure says the switch happened.
-        let mut deleted = self.tombstone().await;
-        for wait in [250, 500] {
-            if deleted.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(wait)).await;
-            deleted = self.tombstone().await;
-        }
-        match deleted {
-            Ok(None) => {}
-            Ok(Some(_)) => {
-                return Err(DeployError::Refused(format!(
-                    "{} was deleted while this rolled back: the `current` it wrote stays in the \
-                     bucket until `wasmkeep app delete` is run again",
-                    self.name()
-                )));
-            }
-            Err(e) => {
-                return Err(DeployError::Bucket(format!(
-                    "{}: `current` was switched to {previous} (seq {seq}); only the check for a \
-                     delete made meanwhile failed ({e}): do not run the rollback again (it would \
-                     go one more version back): check whether the app was deleted",
-                    self.name()
-                )));
-            }
-        }
-        // Then every object `current` now names (#563). A rollback holds no
-        // copy of them: if one is gone, `current` goes back to the version
-        // it named, while no one else moved it.
-        // Retried, and a failure says the switch happened, as for the
-        // tombstone above.
-        let mut listed = self.missing_objects(&previous, &back).await;
-        for wait in [250, 500] {
-            if listed.is_ok() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(wait)).await;
-            listed = self.missing_objects(&previous, &back).await;
-        }
-        let missing = listed.map_err(|e| {
-            DeployError::Bucket(format!(
-                "{}: `current` was switched to {previous} (seq {seq}); only the check of its \
-                 objects failed ({e}): do not run the rollback again (it would go one more \
-                 version back): check that {previous}'s objects are there",
-                self.name()
-            ))
-        })?;
-        if !missing.is_empty() {
-            let outcome = match self.read_current().await {
-                Ok(Some((now, at))) if now.version == previous && now.seq == seq => {
-                    match self.swap_current(Some(at), &current.version, seq + 1).await {
-                        Ok(()) => match self.announce_switch().await {
-                            Ok(()) => format!(
-                                "`current` names {} again (seq {})",
-                                current.version,
-                                seq + 1
-                            ),
-                            Err(e) => format!(
-                                "`current` names {} again (seq {}); the write of the app's \
-                                 change marker failed ({e}), so its nodes may take up to a \
-                                 minute to see it",
-                                current.version,
-                                seq + 1
-                            ),
-                        },
-                        Err(DeployError::Conflict) => {
-                            "`current` was moved meanwhile and was left as it is".to_owned()
-                        }
-                        Err(e) => format!(
-                            "putting `current` back to {} failed ({e}): it may still name \
-                             {previous} (seq {seq}); check it, then deploy again or roll back",
-                            current.version
-                        ),
-                    }
-                }
-                Ok(_) => "`current` was moved meanwhile and was left as it is".to_owned(),
-                Err(e) => format!(
-                    "reading `current` again failed ({e}): it may still name {previous} (seq \
-                     {seq}); check it, then deploy again or roll back"
-                ),
-            };
-            return Err(DeployError::Bucket(format!(
-                "{}: {previous} lost {} while this rolled back to it; {outcome}",
-                self.name(),
-                missing.join(", "),
-            )));
-        }
-        if let Err(e) = announced {
-            return Err(DeployError::Bucket(format!(
-                "{}: `current` was switched to {previous} (seq {seq}) and its objects checked; \
-                 only the write of the app's change marker failed ({e}), so its nodes may take \
-                 up to a minute to run it. Do not run the rollback again (it would go one more \
-                 version back)",
-                self.name()
-            )));
-        }
+        let mut copies: Vec<(String, String)> = kept
+            .into_iter()
+            .map(|(from, class)| (from, format!("{class}.wasm")))
+            .collect();
+        copies.extend(
+            back.config
+                .keys()
+                .map(|class| (previous.clone(), format!("{class}.config"))),
+        );
+        let contents = Contents {
+            manifest: &back,
+            uploads: &[],
+            copies: &copies,
+        };
+        let was = current.clone();
+        let current = self
+            .publish(ROLLBACK, &contents, Some((current, read)), None, None)
+            .await?;
         Ok(Deployed {
             repaired: 0,
-            current: Current {
-                version: previous,
-                seq,
-                marked,
-                rooted: true,
-            },
-            previous: Some(current.version),
+            current,
+            previous: Some(was.version),
+            copy_of: Some(previous),
             unchanged: false,
             diff,
-            newly_marked: marked && !current.marked,
+            newly_marked: !was.marked,
         })
     }
+}
+
+/// `read`, tried again twice: what a command reads after it switched
+/// `current`, where a failure would hide that it did.
+async fn retried<T, F: Future<Output = Result<T, DeployError>>>(
+    read: impl Fn() -> F,
+) -> Result<T, DeployError> {
+    for wait in [250, 500] {
+        if let Ok(value) = read().await {
+            return Ok(value);
+        }
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+    read().await
 }

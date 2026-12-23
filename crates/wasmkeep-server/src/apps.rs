@@ -12,7 +12,9 @@
 //!
 //! A version is its classes with their access rules and plain
 //! configuration (ADR 0013): they change together, and every version's
-//! directory holds all of it.
+//! directory holds all of it. Its id is drawn for it and never used again
+//! (#578): a deploy writes a new directory, and so does a rollback, which
+//! copies the version it goes back to.
 //!
 //! `seq` increases with every change of `current`, rollbacks included. Each
 //! actor's database records the highest `seq` that ran an event on it, and a
@@ -950,6 +952,12 @@ impl AppRef {
         floor::decode(Some(&body)).ok()
     }
 
+    /// The app's [`RECREATED`] marker: `None` for an app that was never
+    /// deleted and created again.
+    async fn recreated(&self) -> Result<Option<Vec<u8>>, DeployError> {
+        Ok(self.get(RECREATED).await?.map(|(body, _)| body))
+    }
+
     async fn get(&self, key: &str) -> Result<Option<(Vec<u8>, UpdateVersion)>, DeployError> {
         match self.store.get(&self.path(key)).await {
             Ok(r) => {
@@ -980,7 +988,7 @@ impl AppRef {
     }
 
     /// Creates an immutable object; one that already exists is the same
-    /// content (keys are content-addressed).
+    /// content (its key belongs to one writer, or to its digest).
     async fn put_once(&self, key: &str, bytes: Vec<u8>) -> Result<(), DeployError> {
         let opts = PutOptions {
             mode: PutMode::Create,
@@ -1207,6 +1215,9 @@ pub struct Deployed {
     /// The version `current` pointed at before (rolled back from, for a
     /// rollback); `None` for an app's first deploy.
     pub previous: Option<String>,
+    /// For a rollback: the version it went back to, which `current` names
+    /// a copy of ([`AppRef::rollback`]).
+    pub copy_of: Option<String>,
     /// Nothing changed: the version asked for is the current one, so no
     /// version was written and `current` (its `seq` too) was left as it
     /// was.

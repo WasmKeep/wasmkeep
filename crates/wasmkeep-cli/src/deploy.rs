@@ -210,9 +210,10 @@ pub(super) fn rollback_lines(
     let changes = change_lines(deployed, false);
     let mut out = Vec::new();
     if !changes.is_empty() {
+        let to = deployed.copy_of.as_ref();
         out.push(format!(
             "rolling back {tenant}/{name} to {}:",
-            deployed.current.version
+            to.unwrap_or(&deployed.current.version)
         ));
         out.extend(changes);
     }
@@ -248,8 +249,10 @@ pub(super) fn deployed_line(
             current.version, current.seq
         ),
         (Some(from), true, false) => format!(
-            "rolled back {tenant}/{name}: {from} -> {} (deploy {})",
-            current.version, current.seq
+            "rolled back {tenant}/{name}: {from} -> {} (deploy {}), as version {}",
+            deployed.copy_of.as_ref().unwrap_or(&current.version),
+            current.seq,
+            current.version
         ),
         _ => format!(
             "{tenant}/{name}: version {} is current (deploy {})",

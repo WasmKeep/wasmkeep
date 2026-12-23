@@ -319,10 +319,10 @@ const GONE: &str = "00000000000000ff";
 /// The lineage `v0` to `v7` (current), and beside it:
 /// - may be current again: the version just rolled back from (a child
 ///   of `current`), one a rollback stepped back from long ago (a child
-///   of `v5`), a deploy still uploading (no manifest), a first deploy
-///   that failed (no `previous`), and a child of that upload;
-/// - can never be: a child of a version long gone and its own child,
-///   and a child of `v0` once the lineage rule has removed `v0`.
+///   of `v5`), a directory without a manifest, and a child of it;
+/// - can never be: a child of a version long gone and its own child, and,
+///   once the lineage rule has removed `v0`, a child of `v0` and a version
+///   with no `previous` (a first one, or a rollback's copy of one).
 async fn with_orphans() -> (Arc<dyn ObjectStore>, AppRef) {
     let (store, app) = lineage(8).await;
     version_dir(&store, ROLLED_BACK, Some(Some("v7"))).await;
@@ -336,7 +336,7 @@ async fn with_orphans() -> (Arc<dyn ObjectStore>, AppRef) {
     (store, app)
 }
 
-const MAY_BE_CURRENT: [&str; 5] = [ROLLED_BACK, OLD_BRANCH, UPLOADING, FIRST, ON_UPLOADING];
+const MAY_BE_CURRENT: [&str; 4] = [ROLLED_BACK, OLD_BRANCH, UPLOADING, ON_UPLOADING];
 
 /// #483: a directory goes only if it can never be current again: its
 /// `previous` is neither in the lineage nor a directory that may be
@@ -346,10 +346,10 @@ const MAY_BE_CURRENT: [&str; 5] = [ROLLED_BACK, OLD_BRANCH, UPLOADING, FIRST, ON
 async fn only_versions_that_can_never_be_current_again_go() {
     let (store, app) = with_orphans().await;
     // v0 and v1 by the lineage rule; then ON_V0 (its parent gone with
-    // them), STRANDED and ON_STRANDED.
-    assert_eq!(app.collect_versions(5, Duration::ZERO).await.unwrap(), 5);
+    // them), FIRST, STRANDED and ON_STRANDED.
+    assert_eq!(app.collect_versions(5, Duration::ZERO).await.unwrap(), 6);
     let keys = versions(&store).await;
-    for gone in ["v0", "v1", ON_V0, STRANDED, ON_STRANDED] {
+    for gone in ["v0", "v1", ON_V0, FIRST, STRANDED, ON_STRANDED] {
         assert!(!present(&keys, gone), "{gone}: {keys:?}");
     }
     for kept in ["v2", "v5", "v7", "orphan"]
@@ -382,7 +382,8 @@ async fn versions_outside_the_lineage_younger_than_the_window_stay() {
         0
     );
     assert_eq!(versions(&store).await, before);
-    // Just past it: the two stranded ones (`v0` is still there).
+    // Just past it: the two stranded ones. `v0` is still there, so a
+    // rollback to it may be under way: FIRST stays.
     assert_eq!(
         app.collect_orphans_at(Duration::from_secs(3600), now + 3_600_000 + 60_000, None)
             .await

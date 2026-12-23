@@ -295,7 +295,7 @@ async fn deploys_carry_the_front_and_rollbacks_restore_it() {
 
     // A rollback restores the front before, with its values.
     let back = app.rollback(false).await.unwrap();
-    assert_eq!(back.current.version, v3.current.version);
+    assert_eq!(back.copy_of.as_ref(), Some(&v3.current.version));
     assert_eq!(back.diff.front, Some("changed"));
     let f = front_of(&back.current.version).await.unwrap();
     assert_eq!(f.wasm, front_wasm());
@@ -352,15 +352,25 @@ async fn deploys_carry_the_front_and_rollbacks_restore_it() {
         .unwrap_err();
     assert!(matches!(e, DeployError::Front(_)), "{e}");
 
-    // Collection removes a version's front with it. v4 left the lineage
-    // with the rollback: collection never touches it (ADR 0012).
+    // Collection removes a version's front with it: here every version
+    // but the current one and the one before, neither with a front, and
+    // with them v3 and v4, which left the lineage with the rollback.
     let fronts = |keys: Vec<String>| {
         keys.into_iter()
-            .filter(|k| k.contains("/_front.") && !k.contains(&v4.current.version))
+            .filter(|k| k.contains("/_front."))
             .collect::<Vec<_>>()
     };
     assert!(!fronts(bucket_keys(&store).await).is_empty());
-    app.collect_versions(0, Duration::ZERO).await.unwrap();
+    app.deploy_changes(
+        &rt,
+        Changes {
+            access: vec![("c".into(), "internal".into())],
+            ..Changes::default()
+        },
+    )
+    .await
+    .unwrap();
+    app.collect_versions(1, Duration::ZERO).await.unwrap();
     assert_eq!(fronts(bucket_keys(&store).await), Vec::<String>::new());
 }
 
@@ -418,8 +428,9 @@ async fn every_node_switches_fronts_with_the_version() {
     }
 
     // Rolled back: the first front again, on both.
-    let back = app.rollback(false).await.unwrap().current;
-    assert_eq!(back.version, v1.current.version);
+    let back = app.rollback(false).await.unwrap();
+    assert_eq!(back.copy_of, Some(v1.current.version));
+    let back = back.current;
     for node in [&a, &b] {
         runs_deploy(&node.service, back.seq).await;
         serves(node.addr, "/self", 200, "default/_front/main").await;

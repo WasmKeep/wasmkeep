@@ -163,7 +163,7 @@ expect_status 0
 expect "^rolling back acme/todo to $v1:$"
 expect '^  front: changed$'
 expect '^note: wasmkeep.toml may now describe another version than the one rolled back to'
-expect "^rolled back acme/todo: [0-9a-f]{16} -> $v1 \(deploy 3\)$"
+expect "^rolled back acme/todo: [0-9a-f]{16} -> $v1 \(deploy 3\), as version [0-9a-f]{16}$"
 run after-rollback
 expect '^<h1>Todos</h1>$'
 grep -q '<h1>Our todos</h1>' front/src/page.html || fail "the page says the file keeps the change"

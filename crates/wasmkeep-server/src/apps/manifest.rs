@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 
-use sha2::{Digest, Sha256};
-
-use super::{ROOTED_TOKEN, Writes, hex, limits};
+use super::{ROOTED_TOKEN, Writes, limits};
 use crate::access::AccessRules;
 use crate::actor::FRONT_CLASS as FRONT;
 use crate::env::Vars;
@@ -1012,17 +1010,6 @@ impl Manifest {
             out.push_str(&connection.line(binding));
         }
         out
-    }
-
-    /// The version id: the identity and the version it replaced, so a
-    /// directory is never reused under another lineage (ADR 0013).
-    #[must_use]
-    pub fn version_id(&self) -> String {
-        let mut text = self.identity();
-        if let Some(p) = &self.previous {
-            text.push_str(&format!("previous {p}\n"));
-        }
-        hex(&Sha256::digest(text.as_bytes()))[..16].to_owned()
     }
 
     /// 10 with a connection (ADR 0032, section 3); 9 with a `peer-held`

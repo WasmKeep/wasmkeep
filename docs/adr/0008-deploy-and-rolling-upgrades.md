@@ -151,3 +151,10 @@ and plain configuration to the version (manifest format 2), puts
 `previous` into the version id (the class table alone made a directory
 reused under a stale `previous`), and adds a sticky third field to
 `current` that tools and nodes from before refuse.
+
+## Revision (2026-12-23): a version id is never used twice
+
+From 0.19 a version's id is drawn for its deploy, and a rollback makes a
+copy of the previous version current instead of re-pointing `current` to
+it ([ADR 0013](0013-access-rules-and-config-in-deploys.md#version-ids),
+#578).

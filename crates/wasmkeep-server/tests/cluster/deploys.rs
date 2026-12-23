@@ -202,8 +202,11 @@ async fn deploys_roll_out_and_roll_back() {
         "v2 is the test actor, same actor"
     );
 
-    let back = app.rollback(false).await.unwrap().current;
-    assert_eq!((back.version.as_str(), back.seq), (v1.version.as_str(), 3));
+    // A copy of v1, under an id of its own (#578).
+    let back = app.rollback(false).await.unwrap();
+    assert_eq!(back.copy_of.as_ref(), Some(&v1.version));
+    assert_eq!(back.current.seq, 3);
+    assert_ne!(back.current.version, v1.version);
     runs_deploy(&service, 3).await;
     let r = send(a.addr, "POST", "/actor/d/y", "").await;
     assert_eq!(r.status, 404, "a class the current version lacks is gone");
@@ -285,9 +288,9 @@ async fn old_deploy_versions_are_collected_while_a_node_follows() {
     assert_eq!((r.status, r.body.trim()), (200, "1"));
     let ninth = app.deploy(&rt, vec![("c".into(), code(8))]).await.unwrap();
     runs_deploy(&service, 9).await;
-    let back = app.rollback(false).await.unwrap().current;
-    assert_eq!(back.version, lineage[7]);
-    assert_ne!(back.version, ninth.version);
+    let back = app.rollback(false).await.unwrap();
+    assert_eq!(back.copy_of.as_ref(), Some(&lineage[7]));
+    assert_eq!(back.previous, Some(ninth.version));
     runs_deploy(&service, 10).await;
     let r = send(a.addr, "POST", "/actor/c/x/durable", "").await;
     assert_eq!(
@@ -896,7 +899,7 @@ async fn a_rollback_that_reopens_a_class_needs_allow_reopen() {
     .unwrap();
     // existing:a,b -> internal is stricter.
     let back = app.rollback(false).await.unwrap();
-    assert_eq!(back.current.version, hard.current.version);
+    assert_eq!(back.copy_of, Some(hard.current.version));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -965,12 +968,12 @@ async fn a_version_deployed_again_later_records_what_it_replaced() {
         "current: a no-op"
     );
     assert_eq!(
-        app.rollback(false).await.unwrap().current.version,
-        mid.version
+        app.rollback(false).await.unwrap().copy_of,
+        Some(mid.version)
     );
     assert_eq!(
-        app.rollback(false).await.unwrap().current.version,
-        first.version
+        app.rollback(false).await.unwrap().copy_of,
+        Some(first.version)
     );
 }
 
@@ -1228,10 +1231,7 @@ async fn a_deploy_says_what_it_replaced_and_an_unchanged_one_writes_nothing() {
         Some(second.current.version.as_str()),
         "a rollback says what it rolled back from"
     );
-    assert_eq!(
-        (back.current.version.as_str(), back.current.seq),
-        (v1.version.as_str(), 3)
-    );
+    assert_eq!((back.copy_of, back.current.seq), (Some(v1.version), 3));
 }
 
 /// A deploy whose components take seconds to compile (a JavaScript engine
@@ -1471,14 +1471,14 @@ async fn a_rollback_that_cannot_check_for_a_delete_says_it_switched() {
         "retried: {}",
         bucket.tombstone_gets.load(Ordering::SeqCst)
     );
-    assert!(
-        e.contains(&format!("switched to {} (seq 3)", first.version)),
-        "{e}"
-    );
+    let content = app.manifest(&first.version).await.unwrap();
+    assert!(e.contains("(seq 3)"), "{e}");
     assert!(e.contains("do not run the rollback again"), "{e}");
     bucket.failing.store(false, Ordering::SeqCst);
     let now = app.current().await.unwrap().unwrap();
-    assert_eq!((now.version, now.seq), (first.version, 3));
+    assert!(e.contains(&format!("switched to {}", now.version)), "{e}");
+    assert_eq!(now.seq, 3);
+    assert_eq!(app.manifest(&now.version).await.unwrap(), content);
 }
 
 /// A local marker this node cannot read while it follows deploys: the app

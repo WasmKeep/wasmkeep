@@ -846,6 +846,7 @@ fn a_deploy_says_whether_it_switched_rolled_back_or_changed_nothing() {
             repaired: 0,
             current: current(version, seq),
             previous: previous.map(Into::into),
+            copy_of: None,
             unchanged,
             diff: wasmkeep_server::apps::Diff::default(),
             newly_marked: false,
@@ -859,9 +860,14 @@ fn a_deploy_says_whether_it_switched_rolled_back_or_changed_nothing() {
         super::deployed_line("acme", "shop", &deployed(new, 1, None, false), false),
         "acme/shop: version 8447609efdefe311 is current (deploy 1)"
     );
+    let back = wasmkeep_server::apps::Deployed {
+        copy_of: Some("b12d4cbcc397044d".into()),
+        ..deployed(new, 3, Some(old), false)
+    };
     assert_eq!(
-        super::deployed_line("acme", "shop", &deployed(new, 3, Some(old), false), true),
-        "rolled back acme/shop: 3313a78daa7324b0 -> 8447609efdefe311 (deploy 3)"
+        super::deployed_line("acme", "shop", &back, true),
+        "rolled back acme/shop: 3313a78daa7324b0 -> b12d4cbcc397044d (deploy 3), as version \
+         8447609efdefe311"
     );
     assert_eq!(
         super::deployed_line("acme", "shop", &deployed(new, 2, Some(new), true), false),
@@ -883,6 +889,7 @@ fn a_rollback_names_its_version_above_its_changes() {
             rooted: true,
         },
         previous: Some("3313a78daa7324b0".into()),
+        copy_of: Some("b12d4cbcc397044d".into()),
         unchanged,
         diff: wasmkeep_server::apps::Diff {
             front: Some("changed"),
@@ -895,7 +902,7 @@ fn a_rollback_names_its_version_above_its_changes() {
     assert_eq!(
         super::rollback_lines("acme", "shop", &deployed(false), Some("wasmkeep.toml")),
         [
-            "rolling back acme/shop to 8447609efdefe311:",
+            "rolling back acme/shop to b12d4cbcc397044d:",
             "  front: changed",
             note,
         ]
@@ -903,7 +910,7 @@ fn a_rollback_names_its_version_above_its_changes() {
     assert_eq!(
         super::rollback_lines("acme", "shop", &deployed(false), None),
         [
-            "rolling back acme/shop to 8447609efdefe311:",
+            "rolling back acme/shop to b12d4cbcc397044d:",
             "  front: changed"
         ]
     );
@@ -1035,6 +1042,7 @@ fn a_no_op_deploy_prints_no_changes() {
             rooted: true,
         },
         previous: Some("8447609efdefe311".into()),
+        copy_of: None,
         unchanged,
         diff: diff.clone(),
         newly_marked: false,
@@ -1819,6 +1827,7 @@ fn assets_unchanged_report_counts_the_index_as_a_repair() {
             rooted: true,
         },
         previous: Some("0123456789abcdef".into()),
+        copy_of: None,
         unchanged: true,
         repaired: 0,
         newly_marked: false,

@@ -71,11 +71,13 @@ wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --rollback
   nothing and says `acme/shop: nothing changed: version V is already
   current (deploy N)`, with `N` as it was; a rollback lists its changes
   under `rolling back acme/shop to TO:` and says
-  `rolled back acme/shop: FROM -> TO (deploy N)`.
+  `rolled back acme/shop: FROM -> TO (deploy N), as version V`.
 - An actor never runs older code than it already ran: a node that has not
   caught up yet refuses it (the client retries) and updates at once.
 - Rollback makes the previous version current again (as a new deploy),
-  with its access rules and configuration.
+  with its access rules and configuration. From 0.19 it makes a copy of
+  it in the bucket, a version `V` with an id of its own, so it takes as
+  long as that copy; no component is uploaded.
 - Old versions are removed by `wasmkeep deploy` itself, after every deploy
   and rollback ([ADR 0012](adr/0012-bucket-garbage-collection.md)): it
   keeps the current version and the five before it (as many rollbacks

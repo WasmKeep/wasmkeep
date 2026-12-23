@@ -103,6 +103,13 @@ node needs to run that version, and nothing another version refers to.
 
 ### Version ids
 
+Amended (2026-12-23, #578, 0.19.0): the id is 16 hex digits drawn for
+each deploy and each rollback, and never used twice
+([ADR 0012](0012-bucket-garbage-collection.md), amendment of 2026-12-23,
+says why). A rollback writes a copy of the version it goes back to, with
+that version's `previous`. A deploy is still a no-op when the identity
+below equals the current manifest's. Before 0.19:
+
 The id is the first 16 hex digits of the SHA-256 of the manifest's
 **identity**, followed by its `previous` line:
 

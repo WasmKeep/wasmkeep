@@ -404,11 +404,11 @@ async fn a_deploy_whose_marker_fails_still_checks_for_a_delete() {
     );
 }
 
-/// A rollback whose marker write fails still checks the objects of the
-/// version it went back to, and puts `current` back if one is gone
-/// (#563).
+/// A rollback whose marker write fails has switched `current` to a copy:
+/// an object of the version it went back to that goes right after the
+/// switch is not one of the version now current (#578).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rollback_whose_marker_fails_still_puts_current_back_over_a_lost_object() {
+async fn a_rollback_whose_marker_fails_leaves_a_whole_copy_current() {
     let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (store, refuse, lose) = Watched::losing(&bucket);
     deploy(&store).await.unwrap();
@@ -434,9 +434,13 @@ async fn a_rollback_whose_marker_fails_still_puts_current_back_over_a_lost_objec
     *lose.lock().unwrap() = Some(lost.location.clone());
     refuse.store(true, std::sync::atomic::Ordering::SeqCst);
     let e = app.rollback(false).await.unwrap_err();
-    assert!(e.to_string().contains("lost"), "{e}");
+    assert!(e.to_string().contains("change marker"), "{e}");
+    assert!(lose.lock().unwrap().is_none(), "the object went");
     let now = app.current().await.unwrap().unwrap();
-    assert_eq!(now.version, second.version, "`current` was put back");
+    assert!(now.version != second.version && now.version != first.version);
+    let manifest = app.manifest(&now.version).await.unwrap();
+    let missing = app.missing_objects(&now.version, &manifest).await.unwrap();
+    assert!(missing.is_empty(), "{missing:?}");
 }
 
 /// While the tombstone stands the marker stays: an `app delete` removes
