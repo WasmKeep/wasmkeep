@@ -85,6 +85,13 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 
 ### Fixed
 
+- **`wasmkeep backup restore --abort` of an in-place restore no longer loses the
+  app's files.** The app came back without a single one, and its nodes deleted
+  them within about an hour, as files of before a restore. If you aborted an
+  in-place restore of an app that uses files, on any version up to 0.17.6,
+  check them, and
+  [take them from a backup](docs/deploy/backup-and-restore.md#recovery-by-phase)
+  ([#955](https://github.com/WasmKeep/wasmkeep/pull/955)).
 - **`wasmkeep backup verify` reads the files too.** It passed a file damaged at
   the same size, or two files of one size put in each other's place: until
   now it checked only that each was there. **Run it again on an archive you count

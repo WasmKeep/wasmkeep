@@ -557,6 +557,45 @@ async fn verify_undo(
     .await
 }
 
+fn state_root(tp: &str, name: &str) -> String {
+    format!("{}/", key(tp, &format!("state/{name}")))
+}
+
+/// Gives the app the `restored` marker it had before the restore an abort
+/// cancels. Its files are kept under an epoch that comes from this marker:
+/// with the cancelled restore's own, the app would start without a single
+/// one, and its hourly pass would delete them all as another epoch's.
+async fn put_marker_back(
+    target: &Store,
+    base: &str,
+    name: &str,
+    state: &str,
+    journal: &Value,
+) -> anyhow::Result<()> {
+    let path = key(base, "restored");
+    let recreated = optional(target, &key(base, "recreated")).await?;
+    let none = wasmkeep_server::blobs::epoch(recreated.as_deref(), None);
+    let before = match journal.get("restored_before") {
+        Some(before) => before.as_str(),
+        // A journal of before 0.18 has the epoch alone, which says if there
+        // was no marker, and else not which.
+        None if journal["files_epoch"] == none => None,
+        None => {
+            let files = list_bounded(target, &format!("{state}blobs/")).await?;
+            ensure!(
+                files.is_empty(),
+                "this restore was begun by a wasmkeep older than 0.18, which did not record what an abort must put back: aborted, {name} would lose its {} files. Finish the restore, then undo it with its before_restore run; nothing changed",
+                files.len()
+            );
+            return Ok(());
+        }
+    };
+    match before {
+        Some(before) => replace_conditional(target, &path, before.as_bytes().to_vec()).await,
+        None => Ok(target.delete(&Key::from(path)).await?),
+    }
+}
+
 /// Waits until no write of this command that got no answer can still land.
 async fn wait_settled(settle: &wasmkeep_server::settle::Settle, late_ms: u64, why: &str) {
     let now = settle.now_ms();
@@ -940,6 +979,9 @@ async fn execute_in(
                 }
                 nodes(args, target, tp).await?;
             }
+            if !empty_root {
+                put_marker_back(target, &base, &name, &state_root(tp, &name), &journal).await?;
+            }
             // Once the fence is gone a node may start in the emptied root: no
             // deletion of this command may land after it, on a key written
             // again since.
@@ -1219,7 +1261,10 @@ async fn execute_in(
         if existing.is_none() {
             // The epoch before this operation's `restored`: the undo run
             // copies the files there.
-            journal = json!({"run":id,"binding":binding,"phase":"prepare",
+            // Its marker too, which an abort puts back.
+            let before = optional(target, &key(&base, "restored")).await?;
+            let before = before.map(String::from_utf8).transpose().context("invalid restored marker")?;
+            journal = json!({"run":id,"binding":binding,"phase":"prepare","restored_before":before,
                 "nonce":wasmkeep_cluster::control::new_request_id(),"started_ms":now_ms()?,
                 "files_epoch":files::epoch_of(target, &base).await?});
             json_put(target, &fence, &journal, false).await?;

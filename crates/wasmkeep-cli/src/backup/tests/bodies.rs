@@ -169,3 +169,86 @@ async fn an_abort_without_a_restore_says_there_is_none() {
         assert_eq!(keys_of(&target).await, before);
     }
 }
+
+/// An in-place restore cancelled while nothing is removed leaves the app its
+/// files: they are kept under an epoch that the restore's marker moves.
+#[tokio::test]
+async fn an_aborted_restore_in_place_leaves_the_app_its_files() {
+    let late = std::time::Duration::ZERO;
+    // Never restored before, then once: no marker to put back, then one.
+    for restored_before in [false, true] {
+        let (f, id, bodies) = three_files().await;
+        let args = restore_args(&id, true);
+        if restored_before {
+            restore::execute(&args, &f.dest, "", &f.source, "", late)
+                .await
+                .unwrap();
+        }
+        let marker = optional(&f.source, "apps/acme/shop/restored")
+            .await
+            .unwrap();
+        assert_eq!(marker.is_some(), restored_before);
+        let epoch = restored_epoch(&f.source).await;
+        let before = keys_of(&f.source).await;
+        // Refused in prepare: a per-actor lease no version reads any more.
+        let bad = "state/acme/shop/leases/counter/absent";
+        put(
+            &f.source,
+            bad,
+            b"wasmkeep-lease 1\na\n42\n0\n".to_vec(),
+            false,
+        )
+        .await
+        .unwrap();
+        restore::execute(&args, &f.dest, "", &f.source, "", late)
+            .await
+            .unwrap_err();
+        f.source.delete(&Key::from(bad)).await.unwrap();
+        let journal = read(&f.source, "apps/acme/shop/restoring", MAX)
+            .await
+            .unwrap();
+        let journal: Value = serde_json::from_slice(&journal).unwrap();
+        let mut abort = restore_args(&id, true);
+        abort.run = None;
+        abort.abort = true;
+        // A journal of 0.17: put back if there was no marker, else refused.
+        let mut old = journal.clone();
+        old.as_object_mut()
+            .unwrap()
+            .remove("restored_before")
+            .unwrap();
+        json_put(&f.source, "apps/acme/shop/restoring", &old, true)
+            .await
+            .unwrap();
+        let aborted = restore::execute(&abort, &f.dest, "", &f.source, "", late).await;
+        if restored_before {
+            let why = format!("{:#}", aborted.unwrap_err());
+            assert!(why.contains("would lose its 3 files"), "{why}");
+            json_put(&f.source, "apps/acme/shop/restoring", &journal, true)
+                .await
+                .unwrap();
+            restore::execute(&abort, &f.dest, "", &f.source, "", late)
+                .await
+                .unwrap();
+        } else {
+            aborted.unwrap();
+        }
+        assert_eq!(
+            optional(&f.source, "apps/acme/shop/restored")
+                .await
+                .unwrap(),
+            marker
+        );
+        assert_eq!(restored_epoch(&f.source).await, epoch);
+        for (name, body) in ["a", "m", "z"].into_iter().zip(&bodies) {
+            let path = format!("state/acme/shop/blobs/{epoch}/_front/main/0/{name}");
+            assert_eq!(&read(&f.source, &path, MAX).await.unwrap(), body);
+        }
+        let own = |keys: Vec<String>| -> Vec<String> {
+            keys.into_iter()
+                .filter(|k| !k.ends_with("/restore-lock") && !k.ends_with("/changed"))
+                .collect()
+        };
+        assert_eq!(own(keys_of(&f.source).await), own(before));
+    }
+}
