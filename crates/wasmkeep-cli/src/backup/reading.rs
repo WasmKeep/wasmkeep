@@ -15,6 +15,8 @@ pub(super) struct Keys {
     /// The cluster's bucket and its prefix: a run does not carry its app's
     /// data keys.
     pub(super) cluster: Option<(Store, String)>,
+    /// Without a key: the digests are what was asked for.
+    pub(super) digests_only: bool,
 }
 
 /// What becomes of a sealed object of an app that has no opener.
@@ -38,10 +40,9 @@ pub(super) struct Reading {
     /// By `TENANT/APP`.
     openers: BTreeMap<String, history::Opener>,
     otherwise: Otherwise,
-    /// Whether a secrets key was given.
-    keyed: bool,
+    digests_asked: bool,
     /// Where databases are replayed; the system's directory without one.
-    scratch: Option<Scratch>,
+    scratch: Option<Arc<Scratch>>,
     /// Apps of which one object that an earlier run read was looked at.
     looked: std::sync::Mutex<BTreeSet<String>>,
 }
@@ -97,7 +98,7 @@ impl Reading {
         Self {
             openers: BTreeMap::new(),
             otherwise,
-            keyed: false,
+            digests_asked: false,
             scratch: None,
             looked: std::sync::Mutex::default(),
         }
@@ -128,9 +129,10 @@ impl Reading {
         sp: &str,
         apps: &BTreeSet<(String, String)>,
         secrets: &[SecretsKey],
+        scratch: Option<Arc<Scratch>>,
     ) -> anyhow::Result<Self> {
         let mut reading = Self::new(Otherwise::Refuse);
-        reading.keyed = !secrets.is_empty();
+        reading.scratch = scratch;
         let mut unsealed = Vec::new();
         for (tenant, app) in apps {
             let root = StateRoot::new(sp, tenant, app);
@@ -148,7 +150,6 @@ impl Reading {
                 eprintln!("Warning: {why}");
             }
         }
-        reading.scratch = Some(Scratch::new()?);
         Ok(reading)
     }
 
@@ -157,18 +158,26 @@ impl Reading {
         keys: &Keys,
         source_prefix: &str,
         apps: impl Iterator<Item = &'a str>,
+        scratch: Option<Arc<Scratch>>,
     ) -> anyhow::Result<Self> {
-        let mut reading = Self::new(match (&keys.cluster, keys.secrets.is_empty()) {
-            (_, true) => Otherwise::Digest,
-            _ => Otherwise::NoBucket,
+        let keyed = !keys.secrets.is_empty();
+        let mut reading = Self::new(if keyed {
+            Otherwise::NoBucket
+        } else {
+            Otherwise::Digest
         });
-        reading.keyed = !keys.secrets.is_empty();
-        if let Some((cluster, prefix)) = keys.cluster.as_ref().filter(|_| reading.keyed) {
-            ensure!(
-                prefix.trim_matches('/') == source_prefix.trim_matches('/'),
-                "--bucket names the prefix {prefix:?}, and this run is of a cluster under \
+        reading.digests_asked = keys.digests_only;
+        reading.scratch = scratch;
+        if let Some((cluster, prefix)) = keys.cluster.as_ref().filter(|_| keyed) {
+            let named = || {
+                format!(
+                    "--bucket names the prefix {prefix:?}, and this run is of a cluster under \
                  {source_prefix:?}: an app's data keys open under their own prefix alone"
-            );
+                )
+            };
+            if prefix.trim_matches('/') != source_prefix.trim_matches('/') {
+                return Err(NoVerdict(named()).into());
+            }
             for app in apps {
                 let (tenant, name) = crate::parse_app(app).map_err(anyhow::Error::msg)?;
                 let root = StateRoot::new(source_prefix, &tenant, &name);
@@ -176,16 +185,12 @@ impl Reading {
                 reading.openers.insert(app.to_owned(), opener);
             }
         }
-        reading.scratch = Some(Scratch::new()?);
         Ok(reading)
     }
 
     /// A directory for this account alone, for databases in the clear.
     pub(super) fn tempdir(&self) -> std::io::Result<tempfile::TempDir> {
-        match &self.scratch {
-            Some(scratch) => crate::private_tempdir_in(scratch.path()),
-            None => crate::private_tempdir(),
-        }
+        super::scratch::tempdir(self.scratch.as_deref())
     }
 
     pub(super) fn opener(&self, at: &Address) -> anyhow::Result<&history::Opener> {
@@ -197,6 +202,11 @@ impl Reading {
     /// Whether a sealed object is not opened, and its digest is all there is.
     pub(super) fn digests_alone(&self) -> bool {
         self.otherwise == Otherwise::Digest
+    }
+
+    /// Whether that was asked for, and so is all the command had to do.
+    pub(super) fn digests_asked(&self) -> bool {
+        self.digests_asked
     }
 
     /// The LTX file of the archived `object`, `tail` of the actor under
@@ -230,13 +240,14 @@ impl Reading {
         }
         let app = &at.app;
         match self.otherwise {
-            Otherwise::NoBucket => bail!(
+            Otherwise::NoBucket => Err(NoVerdict(format!(
                 "{app} is encrypted in the bucket, and a run does not carry its data keys: name \
                  the cluster's bucket with --bucket ({actor}{tail})"
-            ),
+            ))
+            .into()),
             Otherwise::Refuse | Otherwise::Digest => bail!(
-                "{app} is encrypted in the bucket, and this command does not read encrypted \
-                 history ({actor}{tail})"
+                "{app} is encrypted in this backup, and this version of wasmkeep does not restore \
+                 encrypted history from a backup ({actor}{tail})"
             ),
         }
     }
@@ -261,10 +272,11 @@ impl Reading {
     /// `live` says whether the bucket still has the object.
     ///
     /// A run does not say which of its objects are sealed, so their first
-    /// bytes do, from the archive: all of them when a secrets key was given.
-    /// Without one, one object of each app is looked at. That finds an app
-    /// that is encrypted throughout and whose data keys are gone; a change to
-    /// any actor finds it too, since the new object is read.
+    /// bytes do, from the archive: all of them for an app that says that it is
+    /// encrypted. Of any other, one object is looked at. That finds an app that
+    /// was encrypted throughout and whose data keys are gone; a change to any
+    /// actor finds it too, since the new object is read. If that one cannot be
+    /// read, nothing is concluded, and the next actor's is tried.
     pub(super) async fn account(
         &self,
         dest: &Store,
@@ -273,20 +285,34 @@ impl Reading {
         reused: Vec<(&String, &Value, bool)>,
     ) -> anyhow::Result<()> {
         let opener = self.opener(at)?;
-        let mut most = reused.len();
-        if !self.keyed && most > 0 {
-            let mut looked = self.looked.lock().unwrap_or_else(|p| p.into_inner());
-            most = usize::from(looked.insert(at.app.clone()));
+        let place = |live| {
+            if live {
+                history::Place::Live
+            } else {
+                history::Place::Archive
+            }
+        };
+        if opener.stands().await.is_none() {
+            let looked = || self.looked.lock().unwrap_or_else(|p| p.into_inner());
+            let Some((tail, object, live)) = reused.into_iter().next() else {
+                return Ok(());
+            };
+            if !looked().insert(at.app.clone()) {
+                return Ok(());
+            }
+            let Ok(first) = first_bytes(dest, dp, object).await else {
+                looked().remove(&at.app);
+                return Ok(());
+            };
+            if is_sealed(&first) {
+                opener.account(at.object(tail), &first, place(live)).await?;
+            }
+            return Ok(());
         }
-        futures_util::stream::iter(reused.into_iter().take(most))
+        futures_util::stream::iter(reused)
             .map(|(tail, object, live)| async move {
                 let first = first_bytes(dest, dp, object).await?;
-                let place = if live {
-                    history::Place::Live
-                } else {
-                    history::Place::Archive
-                };
-                opener.account(at.object(tail), &first, place).await?;
+                opener.account(at.object(tail), &first, place(live)).await?;
                 Ok::<_, anyhow::Error>(())
             })
             .buffer_unordered(8)
@@ -341,6 +367,49 @@ impl Reading {
             }
         }
         Ok(())
+    }
+}
+
+/// Refuses a restore in place over an app that is encrypted: it backs up the
+/// state it replaces first, and gives no key for it. Reads only, and comes
+/// before anything is written, so that the app goes on as it was.
+pub(super) async fn refuse_encrypted_target(
+    target: &Store,
+    tp: &str,
+    (tenant, app): &(String, String),
+) -> anyhow::Result<()> {
+    use wasmkeep_server::state_keys::StateKeys;
+    let refused = |why: String| {
+        anyhow::anyhow!(
+            "{tenant}/{app} is encrypted in the target bucket{why}. A restore in place first \
+             backs up the state it replaces, and this version of wasmkeep cannot do that for an \
+             encrypted app. Nothing was changed"
+        )
+    };
+    let unread = |e: String| {
+        anyhow::anyhow!(
+            "whether {tenant}/{app} is encrypted is not known: {e}. Nothing was changed"
+        )
+    };
+    let opener = history::Opener::new(target, &StateRoot::new(tp, tenant, app), Vec::new());
+    match opener.look().await {
+        Ok(_) => crate::print_warning(&opener).await,
+        Err(history::Error::NeedsKey { .. }) => return Err(refused(String::new())),
+        Err(history::Error::Refused(why)) => {
+            return Err(refused(format!(", or was: {why}")));
+        }
+        Err(e) => return Err(unread(e.to_string())),
+    }
+    // Nothing says that it is. One object of its history may.
+    let keys = StateKeys::new(Arc::clone(target), tp, tenant, app);
+    let sample = keys.history(Some(1)).await;
+    let sample = sample.map_err(|e| unread(e.to_string()))?;
+    match sample.sealed.values().next() {
+        None => Ok(()),
+        Some(under) => Err(refused(format!(
+            ", by {}, and nothing says so: its data keys, or its state-keys/current, are missing",
+            under.example
+        ))),
     }
 }
 

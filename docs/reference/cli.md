@@ -129,6 +129,7 @@ Usage: `wasmkeep backup verify [OPTIONS] --from <FROM>`
 | `--sample <N>` |  | Verify only N actors, and the content of N objects of each app's files, at random. |
 | `--skip-file-bodies` |  | Do not download the files' content: only check that each is there, with its size. |
 | `--bucket <BUCKET>` |  | The cluster's bucket, s3://BUCKET[/PREFIX], with the credentials of the environment: an app that is encrypted has its data keys there, and a run does not carry them yet. |
+| `--digests-only` |  | Accept that the encrypted history of a run is not opened: check that its objects are the ones archived, and exit 0. |
 | `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 
 #### `wasmkeep backup restore`

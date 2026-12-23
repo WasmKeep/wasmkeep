@@ -518,14 +518,17 @@ any file:
 unanswered request for a finding: those give no verdict (exit code 2). A key
 that is missing gives none either, with `--deep`; what the bucket holds that is
 wrong is a problem (exit code 1). It counts sealed and plain objects by their
-first bytes, for an app that is sealed or that a key was given for, so that
-any other app costs one small GET more and no pass over its objects.
+first bytes, for an app that says it is sealed. Of any other, it looks at one
+object: a sealed one shows that the app's data keys are gone, with no key given
+and without `--deep`. That costs such an app two small GETs and a listing more,
+and no pass over its objects.
 
 **`backup create`** looks at every app before it writes anything, and reads the
 bucket by the same rules. Where the others warn, it fails: an error of the
 whole app ends the run, and no run is completed. An object that an earlier run
 archived is not read again, so its first bytes are looked at in the archive:
-of every such object when a secrets key is given, and of one per app without.
+of every such object for an app that says it is sealed, and of one for any other
+app. If that one cannot be read, nothing is concluded from it.
 Once a run says under which number each object is sealed (format 3, section 7),
 that takes no request.
 
@@ -726,13 +729,15 @@ whose number it has no wrapped copy of has failed. A run that carries them is
 row: what an older CLI must not drop in silence gets a new number); a run of
 an app that is not sealed stays format 2 or 1. `backup` itself needs the key,
 because it records each actor's head and checksum by replaying. `backup
-verify` checks digests without the key and content with it.
+verify` checks content with the key. Without it, it checks digests, and gives no
+verdict (exit code 2) unless `--digests-only` says that this is enough.
 
 Until runs of format 3 are built, a run does not carry the keys: `backup
 create` says so, `backup verify` takes them from the cluster's bucket
 (`--bucket`, whose prefix must be the one the run recorded), and `backup
-restore` refuses a run that holds a sealed object before it writes to the
-target.
+restore` and `actor restore --from` refuse a run that holds a sealed object
+before they write to the target. A restore in place over a sealed app is
+refused too, before its fence: it could not make its undo backup.
 
 **Restore into another bucket or prefix, or another cluster.** History
 objects restore as they are: their associated data binds the app and the

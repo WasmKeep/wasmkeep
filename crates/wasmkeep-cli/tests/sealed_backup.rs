@@ -170,38 +170,41 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
 
     // Killed outright while a database is replayed: that one stays, until the
     // next command. By a signal it hears: nothing does.
-    for outright in [true, false] {
-        let mut child = command(&tmp, &create)
-            .args(["--secrets-key", file])
+    let killed = |args: &[&str], outright: bool| {
+        use rustix::process::{Pid, Signal, kill_process};
+        let mut child = command(&tmp, args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let pid = rustix::process::Pid::from_child(&child);
-        while shown_under(&tmp).is_empty() {
+        let pid = Pid::from_child(&child);
+        loop {
+            // Stopped first, so that what is there stays there.
+            kill_process(pid, Signal::STOP).unwrap();
+            if !shown_under(&tmp).is_empty() {
+                break;
+            }
+            kill_process(pid, Signal::CONT).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
             assert!(child.try_wait().unwrap().is_none(), "ended before the kill");
         }
         if outright {
-            // Stopped first, so that what is there stays there.
-            rustix::process::kill_process(pid, rustix::process::Signal::STOP).unwrap();
-            while shown_under(&tmp).is_empty() {
-                rustix::process::kill_process(pid, rustix::process::Signal::CONT).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                rustix::process::kill_process(pid, rustix::process::Signal::STOP).unwrap();
-                assert!(child.try_wait().unwrap().is_none(), "ended before the kill");
-            }
             child.kill().unwrap();
-            child.wait().unwrap();
-            assert_eq!(left(), 1);
-            assert!(!shown_under(&tmp).is_empty());
-            let (code, text) = given(&create, &[]);
-            assert_eq!(code, Some(1), "{text}");
-            // Refused for want of the key, before it had a scratch.
-            let (_, text) = given(&create, &["--secrets-key", file]);
-            assert!(text.contains("a backup command that was killed"), "{text}");
         } else {
-            rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
-            assert!(!child.wait().unwrap().success());
+            kill_process(pid, Signal::TERM).unwrap();
+            kill_process(pid, Signal::CONT).unwrap();
+        }
+        assert!(!child.wait().unwrap().success());
+        // All that a command keeps is in one place, which the next one finds.
+        assert_eq!(left(), usize::from(outright));
+    };
+    let with_key = [&create[..], &["--secrets-key", file]].concat();
+    for outright in [true, false] {
+        killed(&with_key, outright);
+        if outright {
+            assert!(!shown_under(&tmp).is_empty());
+            let (_, text) = given(&with_key, &[]);
+            assert!(text.contains("a backup command that was killed"), "{text}");
         }
         assert_eq!(left(), 0);
         nothing_plain("after a kill").await;
@@ -222,10 +225,44 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("60/60 actors"), "{text}");
     assert!(text.contains("60 encrypted objects opened"), "{text}");
-    let (code, text) = given(&verify, &[]);
+    for (more, wanted, said) in [
+        (&[][..], 2, "Error: no verdict: 60 actors"),
+        (&["--digests-only"][..], 0, "by digest only"),
+    ] {
+        let (code, text) = given(&verify, more);
+        assert_eq!(code, Some(wanted), "{text}");
+        assert!(text.contains("0/60 actors"), "{text}");
+        assert!(text.contains("NOT opened"), "{text}");
+        assert!(text.contains(said), "{text}");
+    }
+    killed(&[&verify[..], opened].concat(), true);
+    let (code, text) = given(&verify, opened);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("0/60 actors"), "{text}");
-    assert!(text.contains("NOT checked"), "{text}");
+    assert!(text.contains("a backup command that was killed"), "{text}");
+    // An actor of the live app from the run: not yet, and for that reason.
+    let one = [
+        "actor",
+        "restore",
+        "cart/a0",
+        "--app",
+        "acme/shop",
+        "--bucket",
+        &live,
+        "--from",
+        &to,
+        "--txid",
+        "1",
+        "--no-wait",
+    ];
+    let (code, text) = given(&one, &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("acme/shop is encrypted in this backup"),
+        "{text}"
+    );
+    assert!(!text.contains("missing"), "{text}");
+    let asked = objects(&store, &format!("{prefix}/state/acme/shop/restores")).await;
+    assert!(asked.is_empty());
     let (code, text) = given(&deep, &["--secrets-key", file]);
     assert_eq!(code, Some(0), "{text}");
     assert!(
@@ -240,7 +277,7 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
     for (args, more, code) in [
         (&create[..], &["--secrets-key", other][..], 1),
         (&create[..], &[][..], 1),
-        (&verify[..], otherwise, 1),
+        (&verify[..], otherwise, 2),
         (&deep[..], &["--secrets-key", other][..], 2),
         (&deep[..], &[][..], 2),
     ] {

@@ -19,7 +19,8 @@ const LOCK: &str = "in-use";
 pub(super) struct Scratch {
     // Removed before the lock is let go.
     dir: tempfile::TempDir,
-    _lock: std::fs::File,
+    /// `None` where files cannot be locked: nothing sweeps it then.
+    _lock: Option<std::fs::File>,
 }
 
 impl Scratch {
@@ -29,6 +30,13 @@ impl Scratch {
     }
 
     pub(super) fn new_in(parent: &Path) -> anyhow::Result<Self> {
+        Self::locked_with(parent, |file| Ok(file.try_lock()?))
+    }
+
+    fn locked_with(
+        parent: &Path,
+        lock: impl Fn(&std::fs::File) -> std::io::Result<()>,
+    ) -> anyhow::Result<Self> {
         sweep(parent);
         let dir = crate::private_builder()
             .prefix(PREFIX)
@@ -36,15 +44,36 @@ impl Scratch {
             .with_context(|| format!("creating a scratch directory in {}", parent.display()))?;
         // Locked before it has the name a sweep looks for.
         let unnamed = dir.path().join("new");
-        let lock = std::fs::File::create_new(&unnamed)?;
-        lock.try_lock()
-            .context("locking the scratch directory's file")?;
-        std::fs::rename(unnamed, dir.path().join(LOCK))?;
-        Ok(Self { dir, _lock: lock })
+        let locked = std::fs::File::create_new(&unnamed).and_then(|file| {
+            lock(&file)?;
+            std::fs::rename(&unnamed, dir.path().join(LOCK))?;
+            Ok(file)
+        });
+        if let Err(e) = &locked {
+            // The work does not need it, only the sweep after a kill does.
+            eprintln!(
+                "WARNING: files in {} cannot be locked ({e}): if this command is killed, what it \
+                 leaves in {} is not removed by the next one. Use a TMPDIR on a local disk.",
+                parent.display(),
+                dir.path().display()
+            );
+        }
+        Ok(Self {
+            dir,
+            _lock: locked.ok(),
+        })
     }
 
     pub(super) fn path(&self) -> &Path {
         self.dir.path()
+    }
+}
+
+/// A directory for this account alone, in `scratch` if the command has one.
+pub(super) fn tempdir(scratch: Option<&Scratch>) -> std::io::Result<tempfile::TempDir> {
+    match scratch {
+        Some(scratch) => crate::private_tempdir_in(scratch.path()),
+        None => crate::private_tempdir(),
     }
 }
 
@@ -100,6 +129,20 @@ fn is_own_directory(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file system without locks: the command goes on, its directory goes
+    /// with it, and nobody takes it for one that was left.
+    #[test]
+    fn a_directory_without_locks_does_not_fail_the_command() {
+        let parent = tempfile::tempdir().unwrap();
+        let none = |_: &std::fs::File| Err(std::io::ErrorKind::Unsupported.into());
+        let live = Scratch::locked_with(parent.path(), none).unwrap();
+        std::fs::write(live.path().join("a.db"), b"live").unwrap();
+        let next = Scratch::new_in(parent.path()).unwrap();
+        assert!(live.path().join("a.db").exists());
+        drop((live, next));
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn what_a_killed_command_left_goes_and_a_live_ones_stays() {

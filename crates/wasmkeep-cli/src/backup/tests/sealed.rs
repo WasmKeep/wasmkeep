@@ -94,6 +94,7 @@ impl App {
             reading::Keys {
                 secrets: keys.iter().map(load).collect(),
                 cluster: Some((self.f.source.clone(), String::new())),
+                digests_only: false,
             },
         )
         .await
@@ -103,8 +104,12 @@ impl App {
     async fn verify_with(&self, id: &str, keys: reading::Keys) -> anyhow::Result<Value> {
         let lanes = Lanes::many(Settle::new());
         verify(&self.f.dest, "", id, None, false, &keys, &lanes).await?;
-        let report = read(&self.f.dest, &format!("runs/{id}/verified"), MAX).await?;
-        Ok(serde_json::from_slice(&report)?)
+        Ok(self.report(id).await)
+    }
+
+    async fn report(&self, id: &str) -> Value {
+        let report = read(&self.f.dest, &format!("runs/{id}/verified"), MAX).await;
+        serde_json::from_slice(&report.unwrap()).unwrap()
     }
 
     /// The archived object `tail` of the actor.
@@ -316,24 +321,49 @@ async fn a_backup_takes_the_key_and_its_verification_says_what_it_did_without() 
             (&report["checked"], &report["digests_only"]),
             (&json!(1), &json!(0))
         );
-        let report = app.verify(&run, &[]).await.unwrap();
+        assert!(report.get("verdict").is_none());
+        let full = report;
+        // Without: no verdict, unless the digests are all that was asked for.
+        let refused = app.verify(&run, &[]).await.unwrap_err();
+        assert_eq!(exit_code(&refused), 2);
+        why::<()>(
+            Err(refused),
+            &["no verdict", "--secrets-key", "--digests-only"],
+        );
+        // The full one of before is still true.
+        assert_eq!(app.report(&run).await, full);
+        let keys = || reading::Keys {
+            digests_only: true,
+            ..Default::default()
+        };
+        let report = app.verify_with(&run, keys()).await.unwrap();
         assert_eq!(
             (&report["checked"], &report["digests_only"]),
             (&json!(0), &json!(1))
         );
-        why(
-            app.verify(&run, &[&app.other]).await,
-            &[&id, "--secrets-key"],
-        );
+        assert_eq!(report["verdict"], "digests only");
+        let refused = app.verify(&run, &[&app.other]).await.unwrap_err();
+        assert_eq!(exit_code(&refused), 2);
+        why::<()>(Err(refused), &[&id, "--secrets-key"]);
+        app.verify(&run, &[&app.file]).await.unwrap();
+        let full = app.report(&run).await;
 
         // A key, and not where the data keys are, or another place.
         let secrets = vec![app.key.clone()];
         let cluster = None;
-        let keys = reading::Keys { secrets, cluster };
+        let keys = reading::Keys {
+            secrets,
+            cluster,
+            digests_only: false,
+        };
         why(app.verify_with(&run, keys).await, &["--bucket"]);
         let secrets = vec![app.key.clone()];
         let cluster = Some((app.f.source.clone(), "elsewhere".to_owned()));
-        let keys = reading::Keys { secrets, cluster };
+        let keys = reading::Keys {
+            secrets,
+            cluster,
+            digests_only: false,
+        };
         why(app.verify_with(&run, keys).await, &["elsewhere"]);
         // The same place, by a client that may not read it, or gets no answer.
         for (error, words) in [
@@ -345,9 +375,34 @@ async fn a_backup_takes_the_key_and_its_verification_says_what_it_did_without() 
                 Failing::of(&app.f.source, "state-keys", error),
                 String::new(),
             ));
-            let keys = reading::Keys { secrets, cluster };
+            let keys = reading::Keys {
+                secrets,
+                cluster,
+                digests_only: false,
+            };
             why(app.verify_with(&run, keys).await, &[words]);
         }
+        // The app's data keys are gone from there.
+        let empty: Store = Arc::new(object_store::memory::InMemory::new());
+        let keys = reading::Keys {
+            secrets: vec![app.key.clone()],
+            cluster: Some((empty, String::new())),
+            digests_only: false,
+        };
+        let refused = app.verify_with(&run, keys).await.unwrap_err();
+        assert_eq!(exit_code(&refused), 2);
+        why::<()>(Err(refused), &["missing"]);
+        // None of these says anything of the run. A damaged object does.
+        assert_eq!(app.report(&run).await, full);
+        flip(
+            &app.f.dest,
+            &app.archived(&run, &tail(2)).await,
+            usize::from(used == Use::Sealed) * 70,
+        )
+        .await;
+        let refused = app.verify(&run, &[]).await.unwrap_err();
+        assert_eq!(exit_code(&refused), 1);
+        assert!(app.report(&run).await.get("refused").is_some());
     }
 }
 
@@ -355,15 +410,94 @@ async fn a_backup_takes_the_key_and_its_verification_says_what_it_did_without() 
 fn the_last_line_says_what_was_not_checked() {
     let said = sealed_note(7, 2);
     for words in [
-        "2 more actors are encrypted",
-        "7 encrypted",
-        "NOT checked",
-        "--secrets-key",
+        "2 encrypted actors",
+        "by digest only",
+        "7 encrypted objects",
+        "NOT opened",
     ] {
         assert!(said.contains(words), "{said}");
     }
     assert!(!sealed_note(7, 0).contains("NOT"));
     assert_eq!(sealed_note(0, 0), "");
+}
+
+/// A run of an app that is not encrypted is verified in full, and says the same
+/// with `--digests-only` as without it.
+#[tokio::test]
+async fn an_app_that_is_not_encrypted_is_verified_in_full_either_way() {
+    let app = App::plain().await;
+    let run = app.create(&[]).await.unwrap();
+    for digests_only in [false, true] {
+        let keys = reading::Keys {
+            digests_only,
+            ..Default::default()
+        };
+        let report = app.verify_with(&run, keys).await.unwrap();
+        assert_eq!(
+            (&report["checked"], &report["digests_only"]),
+            (&json!(1), &json!(0))
+        );
+        assert!(report.get("verdict").is_none(), "{report}");
+    }
+    // In full: what no digest tells. The manifest names another checksum.
+    let loaded = load(&app.f.dest, "", &run).await.unwrap();
+    let mut actor = disk_actor(&loaded.actors[0]).unwrap();
+    actor["checksum"] = json!(1);
+    let plain = reading::Reading::of_run(
+        &reading::Keys {
+            digests_only: true,
+            ..Default::default()
+        },
+        "",
+        ["acme/shop"].into_iter(),
+        None,
+    )
+    .unwrap();
+    let lanes = Lanes::one();
+    let read = verify_actor_in(&plain, &lanes, &app.f.dest, "", &actor).await;
+    why(read, &["replay differs"]);
+}
+
+/// One small read of the archive that fails is no reason to fail an actor of an
+/// app that is not encrypted, with a key given or not.
+#[tokio::test]
+async fn an_archive_that_does_not_answer_the_first_look_fails_no_plain_actor() {
+    let mut app = App::plain().await;
+    app.create(&[]).await.unwrap();
+    app.f.dest = Failing::of(&app.f.dest, "data/", unavailable);
+    for keys in [&[][..], &[app.file.as_path()]] {
+        let mut args = app.f.args();
+        args.secrets.files = keys.iter().map(|file| file.to_path_buf()).collect();
+        let lanes = Lanes::one();
+        let apps = BTreeSet::from([("acme".to_owned(), "shop".to_owned())]);
+        let secrets = args.secrets.load().unwrap();
+        let source = &app.f.source;
+        let reading = Reading::of_source(source, "", &apps, &secrets, lanes.scratch());
+        let reading = reading.await.unwrap();
+        let copier = Copier {
+            source,
+            dest: &app.f.dest,
+            dp: "",
+            cache: None,
+            reading: &reading,
+            all: true,
+            retention: std::time::Duration::ZERO,
+        };
+        // The run before, by a client that reads the archive.
+        let listed = list_bounded(source, ACTOR).await.unwrap();
+        let objects: serde_json::Map<_, _> = listed
+            .iter()
+            .map(|(k, m)| {
+                (
+                    k.clone(),
+                    json!({"size":m.size,"etag":m.e_tag,"sha256":"00"}),
+                )
+            })
+            .collect();
+        let previous = json!({"objects":objects,"generation":1,"txid":2,"blob_namespace":null});
+        let read = copier.actor(ACTOR, listed, Some(&previous)).await;
+        assert_eq!(read.unwrap()["objects"], previous["objects"]);
+    }
 }
 
 /// In the bucket a backup is made of, and in the archive: named, whatever
@@ -412,8 +546,10 @@ async fn an_object_archived_altered_is_found_with_the_key_alone() {
     let keys = reading::Keys {
         secrets: keys.to_vec(),
         cluster: Some((app.f.source.clone(), String::new())),
+        digests_only: false,
     };
-    let reading = reading::Reading::of_run(&keys, "", ["acme/shop"].into_iter()).unwrap();
+    let apps = ["acme/shop"].into_iter();
+    let reading = reading::Reading::of_run(&keys, "", apps, None).unwrap();
     let object = &actor["objects"][tail(1)];
     let read = |name: String| {
         let (reading, dest) = (&reading, &app.f.dest);
@@ -800,24 +936,42 @@ async fn a_restore_refuses_the_run_before_it_writes() {
     assert_eq!(before, after);
 }
 
-/// Nor does it replace the state of an app that is encrypted: it cannot back
-/// it up first, forced or not.
+/// Every object of a bucket, and its version.
+async fn everything(store: &Store) -> Vec<(String, Option<String>)> {
+    let all = list_bounded(store, "").await.unwrap();
+    all.into_iter().map(|(k, m)| (k, m.e_tag)).collect()
+}
+
+/// Nor does it replace the state of an app that is encrypted, or was: it cannot
+/// back it up first, forced or not. It says so before it writes anything, the
+/// fence that stops the app's nodes included.
 #[tokio::test]
 async fn a_restore_over_an_encrypted_app_is_refused_and_leaves_it() {
     let app = App::plain().await;
     let run = app.create(&[]).await.unwrap();
     app.seal(Use::Sealed).await;
-    let before = history::list_objects(&app.f.source, "state/")
-        .await
-        .unwrap();
-    for force in [false, true] {
-        let mut args = restore_args(&run, true);
-        args.force = force;
-        let late = std::time::Duration::ZERO;
-        let source = &app.f.source;
-        let refused = restore::execute(&args, &app.f.dest, "", source, "", late).await;
-        why(refused, &["encrypted in the bucket", app.key.id()]);
-        let after = history::list_objects(source, "state/").await.unwrap();
-        assert_eq!(before, after);
-    }
+    let source = &app.f.source;
+    let refused = async |target: &Store, words: &[&str]| {
+        let before = everything(source).await;
+        let archive = everything(&app.f.dest).await;
+        for force in [false, true] {
+            let mut args = restore_args(&run, true);
+            args.force = force;
+            let late = std::time::Duration::ZERO;
+            let refused = restore::execute(&args, &app.f.dest, "", target, "", late).await;
+            let said = why(refused, words);
+            assert!(said.contains("Nothing was changed"), "{said}");
+            assert!(!said.contains("--secrets-key"), "no such flag: {said}");
+            assert_eq!(before, everything(source).await);
+            assert_eq!(archive, everything(&app.f.dest).await);
+        }
+    };
+    refused(source, &["acme/shop is encrypted in the target bucket"]).await;
+    let silent = Failing::of(source, "state-keys", unavailable);
+    refused(&silent, &["not known", "provider request failed"]).await;
+    // Nothing says that it is, or nobody may read it, and an object is.
+    let hidden = Failing::of(source, "state-keys", denied);
+    refused(&hidden, &["encrypted in the target bucket", ACTOR]).await;
+    delete_under(source, KEYS).await;
+    refused(source, &["encrypted in the target bucket", ACTOR]).await;
 }

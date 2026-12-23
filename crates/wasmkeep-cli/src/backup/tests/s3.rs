@@ -279,7 +279,19 @@ impl S3 {
                             got.meta.e_tag.clone().unwrap(),
                             got.meta.last_modified.format("%a, %d %b %Y %H:%M:%S GMT")
                         );
-                        ("200 OK", extra, got.bytes().await.unwrap().to_vec())
+                        let body = got.bytes().await.unwrap().to_vec();
+                        // `bytes=FIRST-LAST`, the one form a client here sends.
+                        let range = headers.get("range").and_then(|range| {
+                            let (from, to) = range.strip_prefix("bytes=")?.split_once('-')?;
+                            Some((from.parse::<usize>().ok()?, to.parse::<usize>().ok()?))
+                        });
+                        let Some((from, to)) = range else {
+                            return ("200 OK", extra, body);
+                        };
+                        let to = to.min(body.len() - 1);
+                        let extra =
+                            format!("{extra}Content-Range: bytes {from}-{to}/{}\r\n", body.len());
+                        ("206 Partial Content", extra, body[from..=to].to_vec())
                     }
                     Err(object_store::Error::Precondition { .. }) => {
                         error("412 Precondition Failed", "PreconditionFailed")

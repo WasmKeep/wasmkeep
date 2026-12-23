@@ -135,7 +135,12 @@ pub struct Verify {
     /// run does not carry them yet. Needed with --secrets-key for such an app.
     #[arg(long, requires = "files")]
     bucket: Option<String>,
-    // Without it, the encrypted history of a run is checked by its digests.
+    /// Accept that the encrypted history of a run is not opened: check that its
+    /// objects are the ones archived, and exit 0. Without this and without the
+    /// key there is no verdict on such a run (exit code 2). A run of apps that
+    /// are not encrypted is verified in full either way.
+    #[arg(long, conflicts_with_all = ["files", "bucket"])]
+    digests_only: bool,
     #[command(flatten)]
     secrets: crate::SecretsKeyArgs,
 }
@@ -794,13 +799,14 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                 };
                 let keys = reading::Keys {
                     secrets: args.secrets.load()?,
+                    digests_only: args.digests_only,
                     cluster: args
                         .bucket
                         .as_deref()
                         .map(crate::open_bucket_unchecked)
                         .transpose()?,
                 };
-                let lanes = Lanes::many(settle);
+                let lanes = Lanes::many(settle).with_scratch()?;
                 lanes
                     .watched(verify(
                         &store,
@@ -912,7 +918,7 @@ async fn load_with_budget(
         encode_bounded(&complete, INDEX_MAX)?.len() as u64 <= index_limit,
         "backup resident index budget exceeded"
     );
-    let spool = crate::private_tempdir()?;
+    let spool = lanes.tempdir()?;
     let mut actors = Vec::new();
     let mut pending: Option<std::fs::File> = None;
     let mut actor_bytes = 0;
@@ -1398,14 +1404,25 @@ async fn verify(
         let run = load_in(store, prefix, id, lanes).await?;
         let (_, source_prefix) = crate::parse_bucket(text(&run.complete, "source")?)?;
         let apps = run.apps.iter().filter_map(|app| app["app"].as_str());
-        let reading = Reading::of_run(keys, source_prefix, apps)?;
+        let reading = Reading::of_run(keys, source_prefix, apps, lanes.scratch())?;
         verify_read(
             &reading, store, prefix, id, run, sample, bodies, false, true, lanes,
         )
         .await
     }
-    .await;
+    .await
+    // Nothing is known of the run then, good or bad.
+    .map_err(|e| match e.downcast_ref() {
+        Some(history::Error::NeedsKey { .. }) => {
+            NoVerdict(format!("{e}; give that key's file with --secrets-key")).into()
+        }
+        Some(history::Error::Denied(_) | history::Error::Refused(_)) => {
+            NoVerdict(e.to_string()).into()
+        }
+        _ => e,
+    });
     if let Err(refused) = &verified
+        && !refused.is::<NoVerdict>()
         && !bucket_failed(refused)
         && let Err(e) = report_refusal(store, prefix, id, sample, refused).await
     {
@@ -1451,6 +1468,24 @@ async fn report_refusal(
     let report_body = json!({"refused":format!("{refused:#}"),"sample":sample,"at_ms":now_ms()?});
     json_put(store, &report, &report_body, true).await.map(drop)
 }
+/// A verification that found nothing wrong with the run, and could not look at
+/// all of it: the report of an earlier one stands.
+#[derive(Debug)]
+struct NoVerdict(String);
+impl std::fmt::Display for NoVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no verdict: {}", self.0)
+    }
+}
+impl std::error::Error for NoVerdict {}
+
+/// The exit code for the error of a [`run`]: 2 for a verification without a
+/// verdict, as `cluster verify` has it, and 1 for any other.
+#[must_use]
+pub fn exit_code(error: &anyhow::Error) -> i32 {
+    if error.is::<NoVerdict>() { 2 } else { 1 }
+}
+
 /// Replays one actor of a run, and checks every object the run holds of it.
 async fn verify_actor(
     reading: &Reading,
@@ -1518,9 +1553,8 @@ async fn verify_actor_in(
 fn sealed_note(sealed: u64, unopened: u64) -> String {
     if unopened > 0 {
         format!(
-            "; {unopened} more actors are encrypted ({sealed} encrypted objects): their objects \
-             are the ones archived, by their digests; NOT checked: that they open, and what they \
-             replay to (give --secrets-key, and --bucket for the data keys)"
+            "; {unopened} encrypted actors checked by digest only: their {sealed} encrypted \
+             objects are the ones that were archived, and were NOT opened or replayed"
         )
     } else if sealed > 0 {
         format!("; {sealed} encrypted objects opened")
@@ -1622,7 +1656,7 @@ async fn verify_read(
         "manifest actors lack app records"
     );
     // Random sample by fresh entropy, independent of manifest ordering.
-    let nonce = crate::private_tempdir()?;
+    let nonce = lanes.tempdir()?;
     let mut actors: Vec<_> = run.actors.iter().collect();
     actors.sort_by_key(|a| digest(format!("{}{}", nonce.path().display(), a.display()).as_bytes()));
     let selected = sample.map_or(actors.len(), |n| {
@@ -1663,12 +1697,17 @@ async fn verify_read(
         .await?;
     let count = count.into_inner();
     let (sealed, unopened) = (sealed.into_inner(), unopened.into_inner());
-    if record {
+    let no_verdict = unopened > 0 && !reading.digests_asked();
+    if record && !no_verdict {
+        let mut report = json!({"checked":count,"digests_only":unopened,"total":run.actors.len(),"sample":sample,"at_ms":now_ms()?,
+            "files":files.files,"file_bodies":files.read});
+        if unopened > 0 {
+            report["verdict"] = json!("digests only");
+        }
         json_put(
             store,
             &key(prefix, &format!("runs/{id}/verified")),
-            &json!({"checked":count,"digests_only":unopened,"total":run.actors.len(),"sample":sample,"at_ms":now_ms()?,
-                "files":files.files,"file_bodies":files.read}),
+            &report,
             true,
         )
         .await?;
@@ -1684,6 +1723,14 @@ async fn verify_read(
         sealed_note(sealed, unopened),
         file_note(files, record)
     );
+    if no_verdict {
+        return Err(NoVerdict(format!(
+            "{unopened} actors are encrypted in the bucket, and no secrets key was given. Give it \
+             with --secrets-key, and the cluster's bucket with --bucket; or accept a check of the \
+             digests with --digests-only"
+        ))
+        .into());
+    }
     Ok(run)
 }
 fn now_ms() -> anyhow::Result<u128> {
@@ -2407,7 +2454,7 @@ impl LateChunks {
         if lanes.width() == 1 {
             return Ok(None);
         }
-        let (dir, chunks) = (crate::private_tempdir()?, Vec::new());
+        let (dir, chunks) = (lanes.tempdir()?, Vec::new());
         Ok(Some(Self { dir, chunks }))
     }
 
@@ -2485,7 +2532,8 @@ async fn create(
     dest: &Store,
     dp: &str,
 ) -> anyhow::Result<String> {
-    create_undo(args, source, sp, dest, dp, None, None, &Lanes::one()).await
+    let lanes = Lanes::one().with_scratch()?;
+    create_undo(args, source, sp, dest, dp, None, None, &lanes).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2528,7 +2576,8 @@ async fn create_undo(
     }
     ensure!(!apps.is_empty(), "no apps found");
     // Before anything is written: a key that is missing is told now.
-    let reading = Reading::of_source(source, sp, &apps, &args.secrets.load()?).await?;
+    let secrets = args.secrets.load()?;
+    let reading = Reading::of_source(source, sp, &apps, &secrets, lanes.scratch()).await?;
     let mut starts = BTreeMap::new();
     let mut starts_bytes = 0;
     for (t, a) in &apps {
@@ -3105,6 +3154,8 @@ async fn export_actor_in(
     let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
         tmp.path(),
     )?);
+    // An archive's encrypted history is not opened here yet: refused as such.
+    let reading = &Reading::refusing();
     let root = wasmkeep_cluster::state_root::StateRoot::new("", tenant, app);
     let address = wasmkeep_runtime::ActorAddress::new(tenant, class, name)?;
     for path in &run.actors {
@@ -3126,11 +3177,11 @@ async fn export_actor_in(
         lanes.step("reading the actor's history", 0, objects.len() as u64);
         lanes
             .each(objects, |(tail, object)| {
-                let (local, suffix) = (&local, &suffix);
+                let (local, suffix, of) = (&local, &suffix, &expected_prefix);
                 async move {
                     let bytes = lanes
                         .carry(number(object, "size")?, async || {
-                            blob(store, prefix, object).await
+                            reading.ltx(store, prefix, of, tail, object).await
                         })
                         .await?;
                     put(local, &format!("{suffix}{tail}"), bytes, false).await?;

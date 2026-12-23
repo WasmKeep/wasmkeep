@@ -1296,14 +1296,62 @@ impl Run {
         false
     }
 
-    /// Counts the encrypted and the plain objects of an app that is
-    /// encrypted, or that a secrets key was given for: a small ranged GET per
-    /// object, which the other apps are spared.
+    /// Looks at the first bytes of one history object of an app that nothing
+    /// says is encrypted: one that is sealed shows that its data keys are gone,
+    /// with no key given and no body read. One already found says it for the
+    /// app.
+    async fn sample_form(&self, view: &AppView) {
+        if view.unopened.load(std::sync::atomic::Ordering::Relaxed)
+            || view.opener.stands().await.is_some()
+        {
+            return;
+        }
+        let root = &view.root;
+        let keys = StateKeys::new(
+            Arc::clone(&self.store),
+            root.prefix(),
+            root.tenant(),
+            root.app(),
+        );
+        let folder = state_keys_folder(root);
+        let found = match keys.history(Some(1)).await {
+            Ok(history) => {
+                let Some(under) = history.sealed.into_values().next() else {
+                    return;
+                };
+                let example = under.example;
+                match view.opener.denied().await {
+                    Some(denied) => unread(
+                        folder,
+                        "encryption",
+                        format!("{example} is sealed, and {denied}"),
+                    ),
+                    None => problem(
+                        folder,
+                        "encryption",
+                        format!(
+                            "{example} is sealed, and nothing says that the app is: its data \
+                             keys, or its state-keys/current, are missing"
+                        ),
+                    ),
+                }
+            }
+            Err(e) => unread(
+                folder,
+                "encryption",
+                format!("whether its history is encrypted was not checked: {e}"),
+            ),
+        };
+        self.add([found]);
+    }
+
+    /// Counts the encrypted and the plain objects of an app that is encrypted:
+    /// a small ranged GET per object, which the other apps are spared.
     async fn forms(&self, view: &AppView, report: &mut AppReport) {
         let Some(encryption) = &mut report.encryption else {
             return;
         };
-        if encryption.state == "not known" {
+        if matches!(encryption.state, "not known" | "not encrypted") {
             return;
         }
         let root = &view.root;
@@ -1337,14 +1385,6 @@ impl Run {
         let example = |under: Option<&wasmkeep_server::state_keys::Under>| {
             under.map_or_else(String::new, |under| format!(" ({})", under.example))
         };
-        if encryption.state == "not encrypted" && sealed > 0 {
-            let why = format!(
-                "{sealed} history objects are encrypted{}, and nothing says that the app is: its \
-                 data keys, or its state-keys/current, are missing",
-                example(history.sealed.values().next())
-            );
-            self.add([problem(state_keys_folder(root), "encryption", why)]);
-        }
         let Some(current) = stands else { return };
         if current.used == Use::SealedOnly && history.plain > 0 {
             let why = format!(
@@ -1605,6 +1645,7 @@ impl Run {
         }
         drop(listing);
         self.generation_floor(&view, report).await;
+        self.sample_form(&view).await;
         if self.sample.is_none() {
             self.forms(&view, report).await;
         }
@@ -1657,6 +1698,7 @@ impl Run {
                 "no such actor: no history and no ownership record",
             )]);
         }
+        self.sample_form(&view).await;
         report.actors = u64::from(actor.planned);
         report.records = u64::from(actor.record_read);
         tally(report, &actor);

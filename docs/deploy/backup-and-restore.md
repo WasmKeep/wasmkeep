@@ -275,19 +275,20 @@ and does not warn.
 
 ### An app that is encrypted in the bucket
 
-No release encrypts actor state in the bucket yet, and `backup restore` does
-not take a run of such an app yet
-([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). `backup
-create` and `backup verify` read one already. `create` needs the app's secrets
+No release encrypts actor state in the bucket yet
+([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)), and restores
+do not take such an app yet: `backup restore` and `actor restore --from` refuse
+a run of it, and a restore in place over it is refused, each before anything is
+written to the target. `backup create` and `backup verify` read one already. `create` needs the app's secrets
 key, the file `serve --secrets-key` takes, since it replays each actor:
 
 ```bash
 wasmkeep backup create --bucket s3://live/prod --app acme/shop \
   --to s3://archive/prod --to-env backup.env --secrets-key secrets.key
-# What it holds, without the key; then with it:
-wasmkeep backup verify --from s3://archive/prod
 wasmkeep backup verify --from s3://archive/prod \
   --bucket s3://live/prod --secrets-key secrets.key
+# Where the key is not at hand: the digests alone.
+wasmkeep backup verify --from s3://archive/prod --digests-only
 ```
 
 - **The archive holds the objects as the bucket does**, encrypted, and **not
@@ -299,17 +300,22 @@ wasmkeep backup verify --from s3://archive/prod \
   anything, and names the key it needs. With `--all`, one such app stops the
   run: give every app's key (`--secrets-key` is repeatable), or back the apps
   up one by one.
-- **`verify` without the key** checks that every object is the one that was
-  archived, by its digest, and says on its last line how many actors it did
-  not open. It exits 0. They do not count as verified: `checked` in
-  `runs/<id>/verified` leaves them out, and `digests_only` counts them.
+- **`verify` without the key, or with another, gives no verdict** and exits 2,
+  as `cluster verify --deep` does. Without one it still checks that every object
+  is the one that was archived, by its digest; one that is not is an error (1).
+  With `--digests-only` that is all that was asked for: it exits 0, and its
+  last line says that nothing was opened or replayed. So does the report
+  (`runs/<id>/verified`): `verdict` is `digests only`, `digests_only` counts
+  the actors not opened, and `checked` leaves them out. Without a verdict, the
+  report of an earlier verification stands. A run of an app that is not
+  encrypted is verified in full, with that flag too.
 - **An encrypted object that nothing accounts for ends the run**: its data key
   is gone, or what says that the app is encrypted is. No run is completed, and
   `latest` stays. This holds for objects that an earlier run archived and this
-  one does not read again: with `--secrets-key` the first bytes of each are
-  looked at in the archive, one small read per object. Without a key, one
-  object of each app is. An object that is damaged fails its actor, as in any
-  app.
+  one does not read again: for an app that says it is encrypted, the first
+  bytes of each are looked at in the archive, one small read per object. For any
+  other app, those of one object are. An object that is damaged fails its
+  actor, as in any app.
 - **The credentials for the live bucket** need GET and LIST on
   `formats/<tenant>/<app>/state-keys/` too. Without them an app that is not
   encrypted is backed up as before, with a warning, and an encrypted object
@@ -321,7 +327,10 @@ wasmkeep backup verify --from s3://archive/prod \
   goes when the command ends, fails or is stopped with Ctrl-C or SIGTERM. After
   SIGKILL or a power cut it stays until the next `backup create` or `backup
   verify` with the same `TMPDIR`: put that on a disk that is encrypted, or in
-  memory.
+  memory. **`TMPDIR` must be local to this machine.** File locks tell a command
+  that runs from one that was killed: where there are none, a warning says that
+  nothing is swept, and machines that share a directory whose locks do not reach
+  between them could remove each other's files.
 - **What was copied before the app was encrypted stays plain**: older runs, and
   the plain objects in an older `--cache`. Delete both once you no longer need
   them.

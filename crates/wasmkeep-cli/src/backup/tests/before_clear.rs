@@ -38,6 +38,7 @@ impl Live {
             history_retention_secs: 3600,
             cache: None,
             to_env: None,
+            secrets: Default::default(),
         };
         create(&args, &store, "", &dynamic(&app.archive), "")
             .await

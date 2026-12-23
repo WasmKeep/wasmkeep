@@ -201,7 +201,8 @@ What it checks:
   ([ADR 0051](adr/0051-actor-state-encrypted-in-the-bucket.md); no release
   encrypts one yet). Its encrypted and its plain objects are counted, by the
   first bytes of each, which takes no key and one small read per object (not
-  with `--sample` or `--actor`). `--deep` opens them with `--secrets-key FILE`,
+  with `--sample` or `--actor`). Of any other app one object is looked at: an
+  encrypted one means that the app's data keys are gone. `--deep` opens them with `--secrets-key FILE`,
   the file `serve` takes. Without the key, or with another, `--deep` reads no
   history of that app and gives no verdict (exit code 2), naming the key it
   needs. Data keys that are missing, an altered `state-keys/current`, a plain

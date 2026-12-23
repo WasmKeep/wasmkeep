@@ -179,10 +179,25 @@ async fn an_app_whose_keys_or_line_are_gone_is_a_problem() {
     for meta in listed {
         store.delete(&meta.location).await.unwrap();
     }
-    let report = check_with(&store, false, &[&key]).await;
-    finding(&report, false, KEYS, &["4 history objects are encrypted"]);
-    let report = check_with(&store, true, &[]).await;
-    finding(&report, false, KEYS, &["nothing says that the app is"]);
+    // Without --deep and without a key too, as a cron job runs it.
+    for (deep, keys) in [
+        (false, &[&key][..]),
+        (false, &[]),
+        (true, &[]),
+        (true, &[&key]),
+    ] {
+        let report = check_with(&store, deep, keys).await;
+        finding(&report, false, KEYS, &["nothing says that the app is"]);
+    }
+    for actor in [None, Some(("c".to_owned(), "a".to_owned()))] {
+        let options = Options {
+            app: Some(("acme".into(), "shop".into())),
+            actor,
+            ..Options::default()
+        };
+        let report = verify(Arc::clone(&store), PREFIX, &options).await;
+        finding(&report, false, KEYS, &["nothing says that the app is"]);
+    }
 }
 
 /// Answers every request under `state-keys/` with an error.
@@ -286,8 +301,10 @@ async fn no_answer_is_no_verdict() {
         assert!(report.notes[0].contains("was not checked"));
     }
     // An encrypted object says that they are not enough.
-    let report = check_with(&NoKeys::of(&sealed, denied), true, &[]).await;
-    finding(&report, true, KEYS, &["is sealed", "may not read"]);
+    for deep in [false, true] {
+        let report = check_with(&NoKeys::of(&sealed, denied), deep, &[]).await;
+        finding(&report, true, KEYS, &["is sealed", "may not read"]);
+    }
 
     for store in [&plain, &sealed] {
         for deep in [false, true] {
@@ -307,7 +324,7 @@ async fn no_answer_is_no_verdict() {
     }
 }
 
-/// An app that is not encrypted costs one small request more, and its report
+/// An app that is not encrypted costs three small requests more, and its report
 /// says nothing new, unless a key was given for it.
 #[tokio::test]
 async fn an_app_that_is_not_encrypted_is_verified_as_before() {
@@ -319,16 +336,25 @@ async fn an_app_that_is_not_encrypted_is_verified_as_before() {
     let key = SecretsKey::generate().unwrap();
     let report = check_with(&store, true, &[&key]).await;
     assert!(report.whole());
-    assert_eq!(state(&report), ("not encrypted", Some((0, 4, 0))));
-    let json = report.to_json();
-    assert_eq!(json["apps"][0]["encryption"]["plain_objects"], 4);
-    // The count reads the start of each object, and is told as that.
-    let [without, with] = [
-        check_with(&store, false, &[]).await,
-        check_with(&store, false, &[&key]).await,
-    ];
-    assert_eq!(with.objects_read - without.objects_read, 4);
-    assert_eq!(with.bytes_read - without.bytes_read, 4 * 32);
+    assert_eq!(state(&report), ("not encrypted", None));
+    assert_eq!(
+        report.to_json()["apps"][0]["encryption"]["state"],
+        "not encrypted"
+    );
+    // An encrypted one is counted, by the start of each object, and told as that.
+    let shallow = check_with(&store, false, &[]).await;
+    let (sealed, _, _) = sealed(Use::Sealed).await;
+    let counted = check_with(&sealed, false, &[]).await;
+    let line = sealed
+        .get(&Key::from(format!("{KEYS}current")))
+        .await
+        .unwrap();
+    // The line and four objects, for the one object of the sample.
+    assert_eq!(counted.objects_read - shallow.objects_read, 4);
+    assert_eq!(
+        counted.bytes_read - shallow.bytes_read,
+        3 * 32 + line.meta.size
+    );
 }
 
 /// One actor, and a sample, are opened too; nothing is counted then.

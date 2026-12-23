@@ -818,7 +818,18 @@ fn main() -> anyhow::Result<()> {
             let _ = std::io::stdout().flush();
             std::process::exit(code);
         }
-        Command::Backup(args) => backup::run(&args),
+        Command::Backup(args) => {
+            let result = backup::run(&args);
+            if let Err(error) = &result
+                && backup::exit_code(error) != 1
+            {
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                eprintln!("Error: {error}");
+                std::process::exit(backup::exit_code(error));
+            }
+            result
+        }
         Command::Feed(args) => wasmkeep_cli::feed::run(&args),
         Command::Actor(ActorCommand::History(args)) => actor_read::history(&args),
         Command::Actor(ActorCommand::Export(args)) => actor_read::finish(actor_read::export(&args)),

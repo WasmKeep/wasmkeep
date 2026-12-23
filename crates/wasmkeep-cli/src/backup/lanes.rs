@@ -2,6 +2,7 @@
 //! says while it works. Everything a restore must do in an order stays in
 //! that order in `restore.rs`: only the items of one step, none of which
 //! waits on another, go through [`Lanes::each`].
+use super::scratch::Scratch;
 use super::*;
 use object_store::client::{HttpError, HttpErrorKind};
 use std::sync::{
@@ -64,6 +65,8 @@ pub(super) struct Lanes {
     pace: Mutex<Pace>,
     stopped: AtomicBool,
     progress: Mutex<Progress>,
+    /// Where the command keeps its files; the system's directory without one.
+    scratch: Option<Arc<Scratch>>,
 }
 
 /// The requests allowed at once, to the archive and the target together:
@@ -161,7 +164,24 @@ impl Lanes {
             settle,
             stopped: AtomicBool::new(false),
             progress: Mutex::default(),
+            scratch: None,
         }
+    }
+
+    /// With a directory for every file of the command, which goes with it, or
+    /// with the next command if this one is killed.
+    pub(super) fn with_scratch(mut self) -> anyhow::Result<Self> {
+        self.scratch = Some(Arc::new(Scratch::new()?));
+        Ok(self)
+    }
+
+    pub(super) fn scratch(&self) -> Option<Arc<Scratch>> {
+        self.scratch.clone()
+    }
+
+    /// A directory for this account alone.
+    pub(super) fn tempdir(&self) -> std::io::Result<tempfile::TempDir> {
+        super::scratch::tempdir(self.scratch.as_deref())
     }
 
     pub(super) fn width(&self) -> usize {
@@ -483,7 +503,7 @@ impl Near {
             used <= ROOM
         });
         let all = used <= ROOM;
-        let dir = crate::private_tempdir()?;
+        let dir = lanes.tempdir()?;
         let near: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
             dir.path(),
         )?);

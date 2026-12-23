@@ -195,12 +195,13 @@ async fn a_whole_bucket_under_a_prefix_passes_and_is_counted() {
     assert_eq!((a.files, a.file_bytes, a.sweep_records), (1, 5, 1));
     assert_eq!(a.usage.as_ref().map(|u| (u.1, u.2)), Some((5, 1)));
     assert_eq!(shallow.nodes, 1);
-    // The record, the node lease, the count and the sweep record.
-    assert_eq!(shallow.objects_read, 4, "{}", shallow.to_text());
+    // The record, the node lease, the count, the sweep record, and the start
+    // of one history object.
+    assert_eq!(shallow.objects_read, 5, "{}", shallow.to_text());
     let deep = check(&store, true).await;
     assert!(deep.whole(), "{}", deep.to_text());
     // And the chain: the snapshot and the two segments after it.
-    assert_eq!(deep.objects_read, 7, "{}", deep.to_text());
+    assert_eq!(deep.objects_read, 8, "{}", deep.to_text());
     assert_eq!(deep.apps[0].deep_checked, 1);
     assert!(deep.requests > deep.objects_read && deep.keys_listed >= 10);
     assert!(deep.to_text().ends_with("The bucket is whole.\n"));

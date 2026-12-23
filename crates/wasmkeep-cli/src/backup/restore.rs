@@ -1044,6 +1044,20 @@ async fn execute_in(
         journal["phase"] != "abort",
         "cleanup in progress; rerun --abort"
     );
+    // While an undo backup is still to be made, and before a lock, a fence or a
+    // marker is written.
+    if args.in_place
+        && (existing.is_none()
+            || (journal["phase"] == "prepare" && journal["before_restore"].is_null()))
+    {
+        let refused = reading::refuse_encrypted_target(target, tp, &args.app).await;
+        refused.map_err(|e| match &existing {
+            None => e,
+            Some(_) => anyhow::anyhow!(
+                "{e}. An earlier run of this restore still holds the app: --abort lets it go"
+            ),
+        })?;
+    }
     // Before the archive is asked or given anything, its pin included.
     if existing.is_some() {
         same_archive(&journal, archive_endpoint)?;
