@@ -135,13 +135,13 @@ async fn a_tenure_whose_landing_was_lost_is_swept_though_its_segments_were_colle
     let held = value(&metrics_page().await, "wasmkeep_witness_bytes");
     assert!(held > 0, "the store came back holding the tenure");
     assert_eq!(
-        sweeps(&metrics_page().await, "dropped"),
+        sweeps(&metrics_page().await, "over"),
         0,
         "not before the age"
     );
     // Once quiet for the age, the record shows the tenure over: dropped.
     let page = page_until(AGE * 4, "the tenure was never swept", |page| {
-        sweeps(page, "dropped") == 1
+        sweeps(page, "over") == 1
     })
     .await;
     assert_eq!(value(&page, "wasmkeep_witness_bytes"), 0);
@@ -168,7 +168,7 @@ async fn a_tenure_the_bucket_does_not_hold_is_kept_for_its_takeover() {
         sweeps(page, "not_in_bucket") >= 1
     })
     .await;
-    assert_eq!(sweeps(&page, "dropped"), 0);
+    assert_eq!((sweeps(&page, "dropped"), sweeps(&page, "over")), (0, 0));
     assert_eq!(value(&page, "wasmkeep_witness_bytes"), held);
     // The takeover seals them on the witness and serves every one.
     let r = served_by(&t, other, Duration::from_secs(30)).await;
