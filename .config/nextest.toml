@@ -163,13 +163,14 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 
 # The shard model's kill sweeps (crates/wasmkeep-sdk/src/shard/model.rs)
 # replay one split or merge with a kill at every step, all on one seed:
-# deterministic and CPU-bound. The longest, merge_kills_of_the_source,
-# takes 30 s in a debug build on a quiet workstation and went past two
-# minutes on the Linux runner while the rest of the workspace ran beside
-# it. A sweep that stops stepping still ends after five minutes.
+# deterministic and CPU-bound, so their time follows the runner: on one
+# commit, merge_kills_of_the_target took 95 and 194 s on two hosted runners,
+# and restores_of_each_actor_to_each_earlier_step 96 to 275 s over a dozen
+# runs, before both went past five minutes on a slower one. A sweep that
+# stops stepping still ends after ten minutes.
 [[profile.default.overrides]]
 filter = 'package(wasmkeep-sdk) & test(/^shard::model::/)'
-slow-timeout = { period = "60s", terminate-after = 5 }
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.default.overrides]]
 # `wasmkeep new`: each test builds a generated project from cold (a fresh
