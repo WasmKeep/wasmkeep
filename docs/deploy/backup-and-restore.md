@@ -693,6 +693,41 @@ known ways, and `check` does not see all of them
 - **Only then lift the hold.** While `check` says `lost`, a shard may delete the
   last copy as soon as the hold is gone. If `check` does not get clean, stay held:
   export the shards it names, and restore again to another such moment.
+- **Run `check` once more after the lift.** After a restore of the directory, a
+  change that had one step left can end then, and leave a range that no shard
+  serves though `check` was clean: it now says `unnamed`. Nothing is lost. Hold
+  the map again and run `repair`.
+
+**To restore several actors of one map, do it one at a time,** under the same
+hold: put one back, run `check` and `repair` until clean, then the next. With
+several put back before one `repair`, an old copy on one shard can hide that
+another holds the only new one: `repair` deletes the new copy, and `check` is
+clean ([#943](https://github.com/WasmKeep/wasmkeep/issues/943)). **Do not go on to
+the next actor while `check` is not clean:** that loses the rows too. Put the same
+one back to another moment, or stay held.
+
+**If you already put several back before one `repair`,** compare before you trust
+the map, even with a clean `check`:
+
+1. Hold the map again. It keeps the rest from changing while you compare.
+2. Export each shard that you did not put back, as it was just before the
+   `repair` (`wasmkeep actor export --at`). Its history has the rows that
+   `repair` deleted, as long as it is retained.
+3. Export the shard that the directory names for those keys twice: as it was just
+   after the `repair`, and as it is now.
+4. Lift the hold. Write a key again, through the map, only if both are true:
+   - its row is the same in both exports of step 3, or in neither: one that
+     changed was written by a client since;
+   - its `version` in the export of step 2 is higher, or the map has no such key.
+     **Do not skip this one:** a shard can also hold old rows, and they would
+     replace newer ones.
+
+   Make each write conditional on the version that you saw in the export of now
+   (or on the key being absent), so that a client's newer write wins. Leave out
+   what your restore was meant to undo.
+
+Do not put the shard back to before the `repair` instead: the next `repair`
+deletes the same rows again.
 
 From 0.18, `wasmkeep actor restore` refuses a shard, the keeper or the directory
 of a map in three cases, says why, and writes nothing:
