@@ -27,7 +27,8 @@ status`, `cluster verify`, draining, moving and deleting) and
 ## How it works
 
 - Each node writes a **heartbeat** to `nodes/<id>` with its address, every
-  heartbeat period (at most a third of the lease ttl). It is the node's
+  2 s with the defaults (a quarter of the lease ttl less its safety margin,
+  and at most a heartbeat period). It is the node's
   **lease** ([ADR 0020](adr/0020-one-lease-per-node.md)): written only if
   the object is still this process's last write, so a node finds out at
   its next write when another writer replaced it, and stops. A node runs
@@ -306,23 +307,19 @@ wait ended ([monitoring](monitoring.md)).
 ### What an idle cluster asks of the bucket
 
 With nothing to do, each process of a three-process cluster with one deployed
-app sends the following requests. This is the current code's model at the
+app sends the following requests. This is 0.18.0's model at the
 default heartbeat and deploy/secrets check periods (3 s), with no actors,
 alarms, operator intents, secrets, restore/recreate markers or optional idle
-expiry. Startup, retries, changed deploys and lease lapses are excluded.
+expiry, for an app [finalized](deploy/upgrading-to-0.17.md) at 0.17 or later. Startup, retries, changed deploys and lease lapses are excluded.
 
 | What | Requests | Per process, one app |
 | --- | --- | --- |
-| Its node lease | 1 PUT a heartbeat period; no steady-state GET on a successful renewal | 0.333 PUT/s |
-| All node heartbeats, including its own | 1 GET per logical node a heartbeat period, and 1 more at the scheduled LIST of `nodes/` every ten periods (30 s), which reads every body it lists | 1.000 GET/s, 0.033 LIST/s, before the listing's reads |
+| Its node lease | 1 PUT every 2 s; no steady-state GET on a successful renewal | 0.500 PUT/s |
+| All node heartbeats, including its own | 1 GET per logical node a heartbeat period, once for the process, and 1 more at each app's own LIST of `nodes/` every ten periods (30 s), which reads every body it lists | 1.100 GET/s, 0.033 LIST/s |
 | The operator's intents (drains, moves, actor deletes and restores) | 1 GET of `control/changed` a heartbeat period; four intent LISTs when it changes, or every minute | 0.333 GET/s, 0.067 LIST/s |
 | The alarm index | 1 LIST when an entry is due for the sweep, at most every 10 s and at least every minute; no GET with an empty index | 0.017 LIST/s with no alarms |
-| Deployed version pointer (`apps/<tenant>/<app>/current`) | 1 GET every deploy check; no manifest/component GET when unchanged | 0.333 GET/s |
-| App deletion tombstone (`deleted`) | 1 GET every deploy check | 0.333 GET/s |
-| App restore fence (`restoring`) | 1 GET every deploy check | 0.333 GET/s |
-| App recreation marker (`recreated`) | 1 GET every deploy check | 0.333 GET/s |
-| App restoration marker (`restored`) | 1 GET every deploy check | 0.333 GET/s |
-| Secrets pointer (`secrets/current`, unless `--no-secrets`) | 1 GET every secrets check | 0.333 GET/s |
+| The app's change marker (`apps/<tenant>/<app>/changed`) | 1 GET every deploy check | 0.333 GET/s |
+| What the marker stands for: the deployed version (`current`), the deletion tombstone (`deleted`), the restore fence (`restoring`), the recreation and restoration markers (`recreated`, `restored`) and the secrets pointer (`secrets/current`, unless `--no-secrets`) | 1 GET each when the marker changes, or every minute. Below the app's floor 0.17 there is no marker, and each is read every check: 2.000 GET/s | 0.100 GET/s |
 | File usage (`state/<tenant>/<app>/blob-usage`) | 1 GET per minute on every node, even without files | 0.017 GET/s |
 | Released node lease removal, on the remover only (the lowest-id live node of each app) | 1 LIST of `nodes/` a round, every ttl plus grace (15 s), keys and dates only; no GET while no lease is old enough to judge | +0.067 LIST/s on that node, per app it removes for |
 | File sweep records (`blob-sweeps/`), on the collecting node only | 1 LIST per minute, even with no records. With a record due, the app's record format is also read, once per lease epoch (1 GET, and the nodes' heartbeats if it is enabled) | +0.017 LIST/s on that node |
@@ -330,47 +327,50 @@ expiry. Startup, retries, changed deploys and lease lapses are excluded.
 | Readiness and the node file | Readiness uses local state; the node file is read locally at start | 0 bucket GET/s |
 | Idle expiry, on one node, for an app whose classes expire | 2 LISTs (`owners/<class>/`, `alarms/`) every 10 minutes for a small app; at most 10 pages of `alarms/` and 10 pages of `owners/<class>/` per class per pass | 0.003 LIST/s on that node |
 
-**Between hourly passes: 3.350 GET/s, 0.333 PUT/s and 0.117 LIST/s
+**Between hourly passes: 1.883 GET/s, 0.500 PUT/s and 0.117 LIST/s
 per process, plus 0.017 LIST/s on the collecting node and 0.067 LIST/s on
 the lease remover.** Both are the lowest-id node, so in a two-minute window
 that node lists `nodes/` 12 times (4 scheduled listings, 8 remover rounds)
 and the others 4 times.
-The earlier 2.333 GET/s model omitted `restoring`, `recreated` and
-`restored`: together 1 GET/s. The intent table also omitted the fourth
-LIST, for actor restores, and file maintenance. The deletion, restore and
-recreation reads are safety checks (`AppRef::still_ours`), not redundant probes: they stop an
-old runtime from serving a deleted or replaced app. `app_check` repeats
-them at startup and after a lease lapse; that is outside steady state.
+The deletion, restore and recreation reads are safety checks
+(`AppRef::still_ours`), not redundant probes: they stop an old runtime from
+serving a deleted or replaced app. `app_check` repeats them at startup and
+after a lease lapse; that is outside steady state.
 The node's own heartbeat GET detects twins and supplies the live set;
 it must not be subtracted from the membership reads.
 
-With **A apps per process and N processes**, every app's membership loop
-reads all **N × A logical node objects**, including other apps, each
-heartbeat period. Thus at default periods the GET rate per process is
-**A × (N × A + 7) / 3 + A / 60**: heartbeats plus control, five deploy/safety reads,
-and secrets, plus the minute file-usage reads. For three processes and
-two apps this is **8.700 GET/s**, about a 2.6× increase, with 0.667 PUT/s
-and about 0.233 LIST/s, plus 0.017 LIST/s per app collected there and
-0.067 LIST/s per app whose leases it removes. Hourly
-passes add the small collector-only costs above. This is the build that
-was measured: each app's runtime reads its peers itself, over a shared
-transport. A build whose process reads each body once a period for all
-its runtimes ([ADR 0056](adr/0056-storage-efficiency.md), option 2) reads
-**N × A** bodies a period instead of **N × A²**; the
-[harness](benchmarks.md#bucket-requests-at-rest) accepts either and says
-which it measured.
+With **A apps per process and N processes**, the process reads all
+**N × A logical node objects** once a period for all its apps
+([ADR 0056](adr/0056-storage-efficiency.md), option 2), but each app still
+lists `nodes/` on its own every ten periods and reads every object again.
+Thus at default periods the GET rate per process is
+**A × (N + 2) / 3 + N × A² / 30 + 7 × A / 60**: the heartbeats once a period
+with the two change markers, the listings' reads, then what is read once a
+minute. PUTs are A / 2, LISTs 0.117 × A, plus 0.083 × A on the lowest-id
+node. For three processes, requests a second of each (the lowest-id node's
+0.083 LIST/s an app left out), the last column what each app more adds:
+
+| Apps | GET, once a period or a minute | GET, at the listings | PUT | LIST | All | Each app more |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 1.78 | 0.10 | 0.50 | 0.12 | 2.50 | |
+| 2 | 3.57 | 0.40 | 1.00 | 0.23 | 5.20 | +2.70 |
+| 5 | 8.92 | 2.50 | 2.50 | 0.58 | 14.50 | +3.10 |
+| 10 | 17.83 | 10.00 | 5.00 | 1.17 | 34.00 | +3.90 |
+
+Hourly passes add the small collector-only costs above.
 Old node objects left under `nodes/` also cost reads until forgotten.
 
 GET totals sum **all** `status` labels of
 `wasmkeep_bucket_requests_total{operation="get"}`, and all its `family`
-labels: `family="nodes"` is the heartbeats, `control` the change marker,
-`apps` the deploy, safety and secrets pointers, `blobs` the file usage. `status="not_found"`
+labels: `family="nodes"` is the heartbeats, `control` the cluster's change
+marker, `apps` the app's, with the deploy, safety and secrets pointers,
+`blobs` the file usage. `status="not_found"`
 is a subset, not an additional operation. In this fixture it accounts for
-2.017 GET/s per app: control, four safety markers, the secrets pointer,
-and the minute file-usage read (until the hourly pass publishes usage).
-These are bucket-client calls; retries and paginated LISTs can produce more
+0.433 GET/s per app: `control/changed`, four safety markers, the secrets
+pointer, and the minute file-usage read (until the hourly pass publishes
+usage). These are bucket-client calls; retries and paginated LISTs can produce more
 wire requests. The [loopback measurement](benchmarks.md#bucket-requests-at-rest)
-counts both and checks every GET key against this model.
+counts both and checks every request, key by key, against this model.
 
 About 0.117 LIST/s per process, down from 1.43 (1.1 in 0.4.1, before the
 app's delete requests were listed too), so about 907,000 LISTs a month

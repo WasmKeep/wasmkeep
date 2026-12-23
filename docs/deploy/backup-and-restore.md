@@ -985,7 +985,7 @@ app's actor state is under its own root, `state/<tenant>/<app>/` (written
 | `R actors/<class>/<name>/wal/` | One object for every write an actor committed (a segment) | Created once, never changed |
 | `R actors/<class>/<name>/snapshot/` | The whole database, every 64 writes | Created once, never changed |
 | `R owners/<class>/<name>` | Which node holds the actor, with a generation that grows by one at every hold | Replaced when the actor changes hands |
-| `nodes/<id>` | Each node's heartbeat, which is its lease | Replaced every 3 s |
+| `nodes/<id>` | Each node's heartbeat, which is its lease | Replaced every 2 s |
 | `R alarms/...` | The index of pending alarms, by due time | Created and deleted as alarms change |
 | `R moves/...` | Requests to move one actor (`actor move`) | By the operator; deleted when done or 5 minutes old |
 | `R deletes/...` | Requests to delete one actor (`actor delete`) | By the operator; deleted once the delete is recorded, or an hour old |

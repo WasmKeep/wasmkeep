@@ -1,0 +1,822 @@
+//! The single operations of an actor on a small cluster, and what each asks
+//! of the bucket. Shared via `#[path]` by the request ledger
+//! (`tests/request_ledger.rs`), which counts, and by the bench of the same
+//! operations behind a delay (`benches/operations.rs`), which times.
+//!
+//! Two nodes in this process share an in-memory bucket, each through a
+//! [`Watched`] store that records every request it sends. A request is the
+//! operation's own if the node sent it inside the operation's trace (the
+//! client marks its request with a `traceparent`, which follows it from node
+//! to node, ADR 0044), or if its key is the actor's (what runs after the
+//! answer, or for no request: an upload, a release). Everything else is the
+//! background: heartbeats, listings, node leases.
+//!
+//! Requests that wait for each other are told from requests sent together
+//! by turns ([`Pace::Turns`]): each of the operation's own requests is held
+//! until none has arrived for [`QUIET`], then all those held go at once. One
+//! more turn is one more request the operation waited for after the others.
+
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::StreamExt as _;
+use futures_util::stream::BoxStream;
+use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    ObjectStoreExt as _, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
+    Result,
+};
+use opentelemetry::trace::TraceId;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::trace::{SdkTracerProvider, Span, SpanData, SpanProcessor};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, watch};
+use wasmkeep_cluster::node_lease::OwnerRecord;
+use wasmkeep_cluster::state_root::{Family, StateRoot};
+use wasmkeep_runtime::{Runtime, RuntimeConfig};
+use wasmkeep_server::{
+    ActorConfig, ActorService, ClusterConfig, LeaseConfig, bucket_family_for_tests,
+};
+
+#[path = "guests.rs"]
+mod guests;
+
+/// How long no request of the operation's own must have arrived before the
+/// ones held go: far longer than it takes to send the requests of one turn,
+/// and well under the 250 ms a cold address waits for its record.
+const QUIET: Duration = Duration::from_millis(60);
+
+/// How long the operation must have sent nothing for it to be over, what
+/// follows its answer included.
+const OVER: Duration = Duration::from_millis(600);
+
+/// When the bucket answers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Pace {
+    /// The operation's own requests by turns, the others at once.
+    Turns,
+    /// Every request after a fixed delay.
+    Delay(Duration),
+}
+
+/// One request a node sent.
+#[derive(Debug, Clone)]
+struct Sent {
+    node: &'static str,
+    operation: &'static str,
+    key: String,
+    own: bool,
+    /// The turn it went in ([`Pace::Turns`]), 0 for the background.
+    turn: u32,
+    started: Instant,
+    ended: Option<Instant>,
+}
+
+/// The operation being observed.
+#[derive(Debug)]
+struct Current {
+    trace: TraceId,
+    /// `/<class>/<name>`, as every key of an actor holds it.
+    actor: String,
+}
+
+#[derive(Debug)]
+struct Log {
+    pace: Pace,
+    sent: Mutex<Vec<Sent>>,
+    current: Mutex<Option<Current>>,
+    /// When the last of the operation's own requests arrived.
+    arrived: Mutex<Instant>,
+    /// The last turn let go.
+    turn: watch::Sender<u32>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Log {
+    /// Records a request sent now.
+    fn start(&self, node: &'static str, operation: &'static str, key: &str) -> Sent {
+        let traced = TRACED.take();
+        let own = lock(&self.current)
+            .as_ref()
+            .is_some_and(|c| traced == Some(c.trace) || of_actor(key, &c.actor));
+        let turn = if own && matches!(self.pace, Pace::Turns) {
+            let mut arrived = lock(&self.arrived);
+            *arrived = Instant::now();
+            *self.turn.borrow() + 1
+        } else {
+            0
+        };
+        let sent = Sent {
+            node,
+            operation,
+            key: key.to_owned(),
+            own,
+            turn,
+            started: Instant::now(),
+            ended: None,
+        };
+        lock(&self.sent).push(sent.clone());
+        sent
+    }
+
+    /// Holds the request as the pace says.
+    async fn hold(&self, sent: &Sent) {
+        match self.pace {
+            Pace::Delay(delay) if delay.is_zero() => {}
+            Pace::Delay(delay) => tokio::time::sleep(delay).await,
+            Pace::Turns if sent.own => {
+                let mut gone = self.turn.subscribe();
+                loop {
+                    let due = *lock(&self.arrived) + QUIET;
+                    tokio::select! {
+                        _ = gone.wait_for(|turn| *turn >= sent.turn) => return,
+                        () = tokio::time::sleep_until(due.into()) => {
+                            // Under the lock: a request arriving now joins
+                            // this turn before it goes, or the next one.
+                            let arrived = lock(&self.arrived);
+                            if *arrived + QUIET <= Instant::now() {
+                                self.turn.send_if_modified(|turn| {
+                                    let goes = *turn < sent.turn;
+                                    *turn = (*turn).max(sent.turn);
+                                    goes
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Pace::Turns => {}
+        }
+    }
+
+    fn end(&self, ended: &Sent) {
+        if let Some(sent) = lock(&self.sent)
+            .iter_mut()
+            .find(|s| s.started == ended.started && s.key == ended.key && s.ended.is_none())
+        {
+            sent.ended = Some(Instant::now());
+        }
+    }
+
+    /// Waits until the operation, answered at `answered`, sends nothing more.
+    async fn over(&self, answered: Instant) {
+        loop {
+            let last = lock(&self.sent)
+                .iter()
+                .filter(|s| s.own)
+                .map(|s| s.ended.unwrap_or_else(Instant::now))
+                .fold(answered, Instant::max);
+            let left = OVER.saturating_sub(last.elapsed());
+            if left.is_zero() {
+                return;
+            }
+            tokio::time::sleep(left).await;
+        }
+    }
+}
+
+/// Whether `key` is one of the actor's: its record, its history, its ended
+/// index entry.
+fn of_actor(key: &str, actor: &str) -> bool {
+    key.match_indices(actor).any(|(at, _)| {
+        let rest = &key[at + actor.len()..];
+        rest.is_empty() || rest.starts_with('/')
+    })
+}
+
+thread_local! {
+    /// The trace of the `bucket` span the server just started on this
+    /// thread: inside a sampled trace it starts one, then calls the store
+    /// below in the same poll, which takes it.
+    static TRACED: std::cell::Cell<Option<TraceId>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the store below which trace a request belongs to; exports nothing.
+#[derive(Debug)]
+struct Marks;
+
+impl SpanProcessor for Marks {
+    fn on_start(&self, span: &mut Span, _: &opentelemetry::Context) {
+        if let Some(data) = span.exported_data()
+            && data.name == "bucket"
+        {
+            TRACED.set(Some(data.span_context.trace_id()));
+        }
+    }
+    fn on_end(&self, _: SpanData) {}
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+    fn shutdown_with_timeout(&self, _: Duration) -> OTelSdkResult {
+        Ok(())
+    }
+}
+
+/// The bucket as one node sees it: every request recorded, and held as the
+/// pace says. `down`: the node died, and nothing of it arrives any more.
+#[derive(Debug, Clone)]
+struct Watched {
+    inner: Arc<dyn ObjectStore>,
+    node: &'static str,
+    log: Arc<Log>,
+    down: Arc<AtomicBool>,
+}
+
+impl std::fmt::Display for Watched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Watched({})", self.inner)
+    }
+}
+
+impl Watched {
+    async fn pass<T>(
+        &self,
+        operation: &'static str,
+        key: &Path,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.alive()?;
+        let sent = self.log.start(self.node, operation, key.as_ref());
+        self.log.hold(&sent).await;
+        let result = match self.alive() {
+            Ok(()) => request.await,
+            Err(e) => Err(e),
+        };
+        self.log.end(&sent);
+        result
+    }
+
+    fn alive(&self) -> Result<()> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "the node is dead".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn listing(
+        &self,
+        prefix: Option<&Path>,
+        offset: Option<&Path>,
+    ) -> BoxStream<'static, Result<ObjectMeta>> {
+        let this = self.clone();
+        let (prefix, offset) = (prefix.cloned(), offset.cloned());
+        let key = prefix.as_ref().map_or("", AsRef::as_ref);
+        let sent = self.log.start(self.node, "LIST", key);
+        futures_util::stream::once(async move {
+            this.log.hold(&sent).await;
+            this.log.end(&sent);
+            match (this.alive(), offset) {
+                (Err(e), _) => futures_util::stream::iter([Err(e)]).boxed(),
+                (Ok(()), None) => this.inner.list(prefix.as_ref()),
+                (Ok(()), Some(after)) => this.inner.list_with_offset(prefix.as_ref(), &after),
+            }
+        })
+        .flatten()
+        .boxed()
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for Watched {
+    async fn put_opts(&self, to: &Path, body: PutPayload, opts: PutOptions) -> Result<PutResult> {
+        self.pass("PUT", to, self.inner.put_opts(to, body, opts))
+            .await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        to: &Path,
+        opts: PutMultipartOptions,
+    ) -> Result<Box<dyn MultipartUpload>> {
+        self.pass("MULTIPART", to, self.inner.put_multipart_opts(to, opts))
+            .await
+    }
+
+    async fn get_opts(&self, from: &Path, opts: GetOptions) -> Result<GetResult> {
+        let operation = if opts.head { "HEAD" } else { "GET" };
+        self.pass(operation, from, self.inner.get_opts(from, opts))
+            .await
+    }
+
+    async fn get_ranges(&self, from: &Path, ranges: &[Range<u64>]) -> Result<Vec<Bytes>> {
+        self.pass("GET", from, self.inner.get_ranges(from, ranges))
+            .await
+    }
+
+    /// Each object is counted, as the server's own metric counts them; a
+    /// batch is held once, as it is one request.
+    fn delete_stream(
+        &self,
+        keys: BoxStream<'static, Result<Path>>,
+    ) -> BoxStream<'static, Result<Path>> {
+        let this = self.clone();
+        futures_util::stream::once(async move {
+            let keys: Vec<Result<Path>> = keys.collect().await;
+            let sent: Vec<Sent> = keys
+                .iter()
+                .flatten()
+                .map(|key| this.log.start(this.node, "DELETE", key.as_ref()))
+                .collect();
+            futures_util::future::join_all(sent.iter().map(|s| this.log.hold(s))).await;
+            for s in &sent {
+                this.log.end(s);
+            }
+            match this.alive() {
+                Ok(()) => this
+                    .inner
+                    .delete_stream(futures_util::stream::iter(keys).boxed()),
+                Err(e) => futures_util::stream::iter([Err(e)]).boxed(),
+            }
+        })
+        .flatten()
+        .boxed()
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.listing(prefix, None)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.listing(prefix, Some(offset))
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        let key = prefix.cloned().unwrap_or_default();
+        self.pass("LIST", &key, self.inner.list_with_delimiter(prefix))
+            .await
+    }
+
+    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
+        self.pass("COPY", from, self.inner.copy_opts(from, to, options))
+            .await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, options: RenameOptions) -> Result<()> {
+        self.pass("RENAME", from, self.inner.rename_opts(from, to, options))
+            .await
+    }
+}
+
+/// How often each request was sent (`GET owners`: a read of an ownership
+/// record), sorted.
+pub(crate) type Counts = std::collections::BTreeMap<String, usize>;
+
+/// What one operation asked of the bucket, and how long it took.
+#[derive(Debug, Clone)]
+pub(crate) struct Observed {
+    pub(crate) operation: &'static str,
+    /// How many of its requests it waited for one after the other
+    /// ([`Pace::Turns`] only).
+    pub(crate) in_sequence: u32,
+    /// Its own requests, answered before it was.
+    pub(crate) waited: Counts,
+    /// Its own requests after its answer: its caller waits for none.
+    pub(crate) after: Counts,
+    /// Everything else the nodes sent meanwhile.
+    pub(crate) background: Counts,
+    /// From the request to its whole answer; for an operation nobody asked
+    /// for (an actor going to sleep), from its first request to the end of
+    /// its last.
+    pub(crate) took: Duration,
+}
+
+fn counts<'a>(sent: impl Iterator<Item = &'a Sent>) -> Counts {
+    let mut counts = Counts::new();
+    for s in sent {
+        let request = format!("{} {}", s.operation, bucket_family_for_tests(&s.key));
+        *counts.entry(request).or_default() += 1;
+    }
+    counts
+}
+
+/// How the nodes of a [`Bed`] run.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Settings {
+    pub(crate) pace: Pace,
+    pub(crate) idle: Duration,
+    pub(crate) lease: LeaseConfig,
+    pub(crate) heartbeat: Duration,
+}
+
+struct Node {
+    id: &'static str,
+    addr: std::net::SocketAddr,
+    service: ActorService,
+    /// Dropped to stop it.
+    stop: Mutex<Option<oneshot::Sender<()>>>,
+    down: Arc<AtomicBool>,
+}
+
+/// Two nodes, `a` and `b`, on one bucket.
+pub(crate) struct Bed {
+    a: Node,
+    b: Node,
+    store: Arc<dyn ObjectStore>,
+    log: Arc<Log>,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+/// Classes of the test actor: `t` acknowledges as `strict` does, `m` is
+/// `batched` (ADR 0034). `chat` is the example room.
+const STRICT: &str = "t";
+const BATCHED: &str = "m";
+const ROOM: &str = "chat";
+
+impl Bed {
+    /// Starts both nodes and waits until each has seen the other.
+    pub(crate) async fn start(settings: Settings) -> Self {
+        static TRACING: std::sync::Once = std::sync::Once::new();
+        // Only what carries this client's `traceparent` is sampled.
+        TRACING.call_once(|| {
+            let provider = SdkTracerProvider::builder()
+                .with_span_processor(Marks)
+                .build();
+            // Dropping its guard would end the tracing.
+            std::mem::forget(wasmkeep_server::traces::install(provider, 0.0, true).unwrap());
+        });
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let log = Arc::new(Log {
+            pace: settings.pace,
+            sent: Mutex::default(),
+            current: Mutex::default(),
+            arrived: Mutex::new(Instant::now()),
+            turn: watch::Sender::new(0),
+        });
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let (a, b) = tokio::join!(
+            node("a", dirs[0].path(), &store, &log, settings),
+            node("b", dirs[1].path(), &store, &log, settings),
+        );
+        until("each node sees the other", async || {
+            a.service.peer_seen_for_tests("b").is_some()
+                && b.service.peer_seen_for_tests("a").is_some()
+        })
+        .await;
+        Self {
+            a,
+            b,
+            store,
+            log,
+            _dirs: dirs,
+        }
+    }
+
+    /// Runs `operation` of `class/name` and observes it to its end.
+    async fn observe<T>(
+        &self,
+        operation: &'static str,
+        (class, name): (&str, &str),
+        run: impl AsyncFnOnce(TraceId) -> T,
+    ) -> (Observed, T) {
+        static TRACES: AtomicUsize = AtomicUsize::new(1);
+        let n = TRACES.fetch_add(1, Ordering::Relaxed) as u128;
+        let trace = TraceId::from(0x1ed9_e700_0000_0000_u128 + n);
+        lock(&self.log.sent).clear();
+        self.log.turn.send_replace(0);
+        *lock(&self.log.current) = Some(Current {
+            trace,
+            actor: format!("/{class}/{name}"),
+        });
+        let started = Instant::now();
+        let answer = run(trace).await;
+        let answered = Instant::now();
+        let turns = *self.log.turn.borrow();
+        self.log.over(answered).await;
+        *lock(&self.log.current) = None;
+        let sent = std::mem::take(&mut *lock(&self.log.sent));
+        let waited = |s: &Sent| match self.log.pace {
+            Pace::Turns => s.turn <= turns,
+            Pace::Delay(_) => s.ended.is_some_and(|ended| ended <= answered),
+        };
+        let own = || sent.iter().filter(|s| s.own);
+        // Which request is which, for whoever reads a failure.
+        for s in own() {
+            let when = if waited(s) { "" } else { ", after the answer" };
+            eprintln!(
+                "{operation}: {} {} {} (turn {}{when})",
+                s.node, s.operation, s.key, s.turn
+            );
+        }
+        let observed = Observed {
+            operation,
+            in_sequence: turns,
+            waited: counts(own().filter(|s| waited(s))),
+            after: counts(own().filter(|s| !waited(s))),
+            background: counts(sent.iter().filter(|s| !s.own)),
+            took: answered - started,
+        };
+        (observed, answer)
+    }
+
+    /// `method path` of an actor, sent to `node`, which `by` answers.
+    async fn request(
+        &self,
+        operation: &'static str,
+        (node, by): (&Node, &Node),
+        actor: (&str, &str),
+        (method, path): (&str, &str),
+    ) -> Observed {
+        let run = async |trace| send(node, actor, method, path, Some(trace)).await;
+        let (observed, by_whom) = self.observe(operation, actor, run).await;
+        assert_eq!(by_whom, by.id, "{operation}: answered by another node");
+        observed
+    }
+
+    /// The node the actor's record names, `None` once released.
+    async fn holder(&self, (class, name): (&str, &str)) -> Option<String> {
+        let key = StateRoot::new("", "default", "default")
+            .bucket_key(Family::Owners, &format!("{class}/{name}"));
+        let body = self.store.get(&Path::from(key)).await.unwrap();
+        let body = body.bytes().await.unwrap();
+        let record = OwnerRecord::decode(&body).expect("an ownership record");
+        record.holder.map(|(node, _)| node)
+    }
+
+    /// Waits until every actor sleeps, and what they sent for it is over.
+    async fn all_asleep(&self) {
+        until("every actor sleeps", async || {
+            self.a.service.resident() + self.b.service.resident() == 0
+        })
+        .await;
+        tokio::time::sleep(OVER).await;
+    }
+
+    /// Observes an actor going to sleep, its idle timeout running and no
+    /// other awake: until its record names nobody (`released`), or its node
+    /// still.
+    async fn sleeps(
+        &self,
+        operation: &'static str,
+        actor: (&str, &str),
+        released: bool,
+    ) -> Observed {
+        let run = async |_| {
+            until("the actor sleeps", async || {
+                self.a.service.resident() + self.b.service.resident() == 0
+                    && self.holder(actor).await.is_none() == released
+            })
+            .await;
+            // Nobody waits for an answer: its end is its last request's.
+            self.log.over(Instant::now()).await;
+            let sent = lock(&self.log.sent);
+            let own = || sent.iter().filter(|s| s.own);
+            let first = own().map(|s| s.started).min();
+            first.zip(own().filter_map(|s| s.ended).max())
+        };
+        let (mut observed, span) = self.observe(operation, actor, run).await;
+        observed.took = span.map_or(Duration::ZERO, |(from, to)| to - from);
+        observed
+    }
+
+    /// Node a dies: nothing more of it reaches the bucket and nothing
+    /// answers in its place, so its lease runs out as a killed process's
+    /// does. Returns once b has fenced it.
+    async fn kill_a(&self) {
+        self.a.down.store(true, Ordering::SeqCst);
+        lock(&self.a.stop).take();
+        until("a stopped listening", async || {
+            TcpStream::connect(self.a.addr).await.is_err()
+        })
+        .await;
+        until("b fenced a", async || {
+            let body = self.store.get(&Path::from("nodes/a")).await.unwrap();
+            let body = body.bytes().await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            let state = body.lines().nth(1);
+            state.is_some_and(|state| state.starts_with("fenced"))
+        })
+        .await;
+    }
+}
+
+async fn node(
+    id: &'static str,
+    data: &std::path::Path,
+    store: &Arc<dyn ObjectStore>,
+    log: &Arc<Log>,
+    settings: Settings,
+) -> Node {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let runtime = Runtime::new(&RuntimeConfig {
+        // Room enough that placement (ADR 0041), on as by default, keeps
+        // every actor where it was asked for.
+        max_instances: 128,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let test_actor = guests::build_guest("tests/guests/test-actor", "test_actor");
+    let chat = guests::build_guest("../../examples/chat-room", "chat_room");
+    let compiled = guests::compile(&runtime, &test_actor);
+    let room = guests::compile(&runtime, &chat);
+    let classes = vec![
+        (STRICT.to_owned(), compiled.clone(), test_actor.clone()),
+        (BATCHED.to_owned(), compiled, test_actor),
+        (ROOM.to_owned(), room, chat),
+    ];
+    let down = Arc::new(AtomicBool::new(false));
+    let watched = Watched {
+        inner: Arc::clone(store),
+        node: id,
+        log: Arc::clone(log),
+        down: Arc::clone(&down),
+    };
+    let mut config = ActorConfig::new(data);
+    config.mailbox.idle_timeout = settings.idle;
+    config.batched.insert(BATCHED.to_owned());
+    let mut cluster = ClusterConfig::new(id, format!("http://{addr}"), Arc::new(watched));
+    cluster.lease = settings.lease;
+    cluster.heartbeat = settings.heartbeat;
+    config.cluster = Some(cluster);
+    let service = ActorService::new(runtime, config, classes).unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(wasmkeep_server::serve(listener, service.clone(), async {
+        let _ = stopped.await;
+    }));
+    service.node_id_checked().await.unwrap();
+    Node {
+        id,
+        addr,
+        service,
+        stop: Mutex::new(Some(stop)),
+        down,
+    }
+}
+
+/// Waits (a minute at most) until `cond` holds.
+async fn until(what: &str, mut cond: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !cond().await {
+        assert!(Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Sends one request of an actor to `node`, in trace `trace`, and reads its
+/// whole answer, a 200: the node that answered.
+async fn send(
+    node: &Node,
+    (class, name): (&str, &str),
+    method: &str,
+    path: &str,
+    trace: Option<TraceId>,
+) -> String {
+    let trace = trace.map_or_else(String::new, |id| {
+        format!("traceparent: 00-{id}-00000000000000c1-01\r\n")
+    });
+    let request = format!(
+        "{method} /actor/{class}/{name}{path} HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n{trace}Connection: close\r\n\r\n"
+    );
+    let mut stream = TcpStream::connect(node.addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    tokio::time::timeout(Duration::from_secs(60), stream.read_to_string(&mut reply))
+        .await
+        .unwrap_or_else(|_| panic!("{method} {path}: no whole answer in a minute"))
+        .unwrap();
+    assert!(
+        reply.starts_with("HTTP/1.1 200"),
+        "{method} {path}: {reply}"
+    );
+    let by = reply.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case("x-wasmkeep-node")
+            .then(|| value.trim().to_owned())
+    });
+    by.unwrap_or_else(|| panic!("{method} {path}: no node named: {reply}"))
+}
+
+const READ: (&str, &str) = ("GET", "/plain");
+const WRITE: (&str, &str) = ("POST", "/plain");
+const WRITE_DURABLY: (&str, &str) = ("POST", "/durable");
+
+/// The operation [`first`] runs.
+pub(crate) const FIRST: &str = "create, the first actor of an app";
+
+/// The first actor of the app, on node a, then one on b: what a node reads
+/// once, or the app once, is in the first and in no other operation. To be
+/// run on a new bed before anything else.
+pub(crate) async fn first(bed: &Bed) -> Observed {
+    let (a, b) = (&bed.a, &bed.b);
+    let seen = bed.request(FIRST, (a, a), (STRICT, "first"), READ).await;
+    send(b, (STRICT, "second"), READ.0, READ.1, None).await;
+    tokio::time::sleep(OVER).await;
+    seen
+}
+
+/// The operations [`awake`] runs.
+pub(crate) const AWAKE: [&str; 7] = [
+    "create",
+    "read, resident",
+    "read, forwarded, over 1 s after the last",
+    "read, forwarded, under 1 s after the last",
+    "write, strict, plain",
+    "write, strict, durable",
+    "write, batched, plain",
+];
+
+/// An actor in use: `name`, new, on node a of a bed whose actors stay
+/// awake. A plain write answers once it is committed on the node; a durable
+/// one once the bucket has it.
+pub(crate) async fn awake(bed: &Bed, name: &str) -> Vec<Observed> {
+    let (a, b) = (&bed.a, &bed.b);
+    let actor = (STRICT, name);
+    let mut seen = vec![
+        bed.request(AWAKE[0], (a, a), actor, READ).await,
+        bed.request(AWAKE[1], (a, a), actor, READ).await,
+    ];
+    // How long before the observed read another went the same way.
+    let forwarded = async |operation, gap: Duration| {
+        send(b, actor, READ.0, READ.1, None).await;
+        tokio::time::sleep(gap).await;
+        bed.request(operation, (b, a), actor, READ).await
+    };
+    seen.push(forwarded(AWAKE[2], Duration::from_millis(1_200)).await);
+    // Past what the read before it left b knowing.
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    seen.push(forwarded(AWAKE[3], Duration::ZERO).await);
+    seen.push(bed.request(AWAKE[4], (a, a), actor, WRITE).await);
+    seen.push(bed.request(AWAKE[5], (a, a), actor, WRITE_DURABLY).await);
+    let batched = (BATCHED, name);
+    send(a, batched, READ.0, READ.1, None).await;
+    tokio::time::sleep(OVER).await;
+    seen.push(bed.request(AWAKE[6], (a, a), batched, WRITE).await);
+    seen
+}
+
+/// The operations [`asleep`] runs.
+pub(crate) const ASLEEP: [&str; 6] = [
+    "sleep, after a write",
+    "wake, released, same node",
+    "sleep, nothing written",
+    "wake, released, other node",
+    "sleep, a socket open (parked)",
+    "wake, parked",
+];
+
+/// An actor that sleeps and wakes: `name`, new, on node a of a bed whose
+/// actors go to sleep after a few seconds; then the room `name` there, with
+/// a client connected to it.
+pub(crate) async fn asleep(bed: &Bed, name: &str) -> Vec<Observed> {
+    let (a, b) = (&bed.a, &bed.b);
+    let actor = (STRICT, name);
+    bed.all_asleep().await;
+    send(a, actor, WRITE_DURABLY.0, WRITE_DURABLY.1, None).await;
+    let mut seen = vec![
+        bed.sleeps(ASLEEP[0], actor, true).await,
+        bed.request(ASLEEP[1], (a, a), actor, READ).await,
+        bed.sleeps(ASLEEP[2], actor, true).await,
+        bed.request(ASLEEP[3], (b, b), actor, READ).await,
+    ];
+    bed.all_asleep().await;
+    let room = (ROOM, name);
+    let url = format!("ws://{}/actor/{ROOM}/{name}", a.addr);
+    let (client, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    tokio::time::sleep(OVER).await;
+    seen.push(bed.sleeps(ASLEEP[4], room, false).await);
+    seen.push(bed.request(ASLEEP[5], (a, a), room, ("GET", "/")).await);
+    drop(client);
+    seen
+}
+
+/// The operation [`takeovers`] runs.
+pub(crate) const TAKEOVER: &str = "takeover, its node fenced";
+
+/// The first read of each of `names`, written on node a, sent to b once a
+/// is dead and fenced: the time a's lease takes to run out is not in it.
+pub(crate) async fn takeovers(bed: &Bed, names: &[String]) -> Vec<Observed> {
+    for name in names {
+        send(
+            &bed.a,
+            (STRICT, name),
+            WRITE_DURABLY.0,
+            WRITE_DURABLY.1,
+            None,
+        )
+        .await;
+    }
+    tokio::time::sleep(OVER).await;
+    bed.kill_a().await;
+    let mut seen = Vec::new();
+    for name in names {
+        let to_b = (&bed.b, &bed.b);
+        seen.push(bed.request(TAKEOVER, to_b, (STRICT, name), READ).await);
+    }
+    seen
+}

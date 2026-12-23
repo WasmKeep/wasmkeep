@@ -56,6 +56,13 @@ pub use supervisor::{
 pub use access::{Access, AccessRules};
 #[doc(hidden)]
 pub use actor::hold_node_upload_budget;
+/// The `family` label of a bucket key, for tests that watch the bucket
+/// themselves.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub fn bucket_family_for_tests(key: &str) -> &'static str {
+    counted_store::key_family(key)
+}
 pub use actor::{ActorConfig, ActorService, Starting};
 pub use cluster::{
     ClusterConfig, ClusterPlaintext, ClusterTlsConfig, DEFAULT_HEARTBEAT, IMPLICIT_APP_NAME,
