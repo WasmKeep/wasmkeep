@@ -6,6 +6,10 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+- Upgrade soon if your actors write with `RETURNING`: since 0.1.0, such a write could answer an error and be there all the same, so trying again could write twice.
+- Upgrade soon if they group writes with `SAVEPOINT`: after an error at the end of the group, its first part could be lost while a later part was kept.
+- A big room's clients are disconnected less often after a node restarts, and idle actors expire on a very slow bucket too.
+
 [Full notes](docs/changelog/unreleased.md)
 
 ## 0.18.0 (2026-12-23)
