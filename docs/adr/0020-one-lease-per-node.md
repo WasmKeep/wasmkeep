@@ -136,6 +136,19 @@
   every read as it lands and keeps its own verdicts; a runtime that
   stops does not stop the reads. See "Amendment of 2026-12-18: peer
   bodies read once per process" at the end.
+- Amended 2026-12-23: the read that routes a request waits a lease attempt
+  (2.67 s with the defaults) for its answer, not 250 ms. Given up at 250 ms
+  on a slow bucket, it was followed by an acquisition that read the record
+  again from the start, then the owner's lease: three requests and twice
+  the wait for a forwarded request, and a wake-up that was never placed
+  (section 3). That read comes before every limit on what waits here, so the
+  waits past 250 ms have one of their own: 512 for the process, all its apps
+  together, and 64 for one actor. Over it a wait ends there, as before. It
+  bounds those waits, not the reads of the first 250 ms, and their number,
+  not their memory. The owner this read names is remembered for a second from
+  when the read began, not from its answer: a slow read makes no name be used
+  longer after it was true, and what one of over a second finds is not
+  remembered. An owner an acquisition finds counts from its end, as before.
 - Amended by [ADR 0034](0034-batched-plain-writes.md) (proposed 2026-11-15, accepted and shipped in 0.5.0): a hold of a batched actor ends only through a barrier, dropped at once (lapse, lost lease, failure) or flushed first (hibernation, park, drain, move, clean stop); a clean stop flushes within its limit and counts what it drops (this record's sections 3 and 4; that record's sections 6 and 10).
 - Date: 2026-11-07
 - Milestone: [M3](../../ROADMAP.md#m3-first-public-release)
@@ -518,8 +531,8 @@ names nobody (released), keeping the generation.
   reading a record that a second, in-flight acquisition of the same actor
   just wrote at the same generation would release that new hold: two
   owners with no clock skew involved.
-- **Who is the owner** (for routing): one GET of the record, within the
-  250 ms the routing path allows today (`ADMISSION_WAIT`), and the named
+- **Who is the owner** (for routing): one GET of the record, within a
+  lease attempt (250 ms until the amendment of 2026-12-23), and the named
   node's liveness from the membership view the node already keeps (a
   `fenced` or `released` object, or a node missing from the view, is not
   live). Routing never reads `nodes/<id>` per request; only an acquisition

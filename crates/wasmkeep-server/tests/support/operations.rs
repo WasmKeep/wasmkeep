@@ -48,8 +48,7 @@ use wasmkeep_server::{
 mod guests;
 
 /// How long no request of the operation's own must have arrived before the
-/// ones held go: far longer than it takes to send the requests of one turn,
-/// and well under the 250 ms a cold address waits for its record.
+/// ones held go: far longer than it takes to send the requests of one turn.
 const QUIET: Duration = Duration::from_millis(60);
 
 /// How long the operation must have sent nothing for it to be over, what
@@ -95,6 +94,8 @@ struct Log {
     arrived: Mutex<Instant>,
     /// The last turn let go.
     turn: watch::Sender<u32>,
+    /// [`QUIET`], or longer for a bucket slow to answer ([`slow`]).
+    quiet: Mutex<Duration>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -103,8 +104,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Log {
     /// Records a request sent now, until what this returns is dropped: its
-    /// answer, or whoever sent it no longer waiting (a cold address waits
-    /// 250 ms at most for its record).
+    /// answer, or whoever sent it no longer waiting (the read
+    /// of a cold address's record is given up after a while).
     fn start(self: &Arc<Self>, node: &'static str, operation: &'static str, key: &str) -> InFlight {
         let traced = TRACED.take();
         let own = lock(&self.current)
@@ -141,14 +142,15 @@ impl Log {
             Pace::Turns if sent.own => {
                 let mut gone = self.turn.subscribe();
                 loop {
-                    let due = *lock(&self.arrived) + QUIET;
+                    let quiet = *lock(&self.quiet);
+                    let due = *lock(&self.arrived) + quiet;
                     tokio::select! {
                         _ = gone.wait_for(|turn| *turn >= sent.turn) => return,
                         () = tokio::time::sleep_until(due.into()) => {
                             // Under the lock: a request arriving now joins
                             // this turn before it goes, or the next one.
                             let arrived = lock(&self.arrived);
-                            if *arrived + QUIET <= Instant::now() {
+                            if *arrived + quiet <= Instant::now() {
                                 self.turn.send_if_modified(|turn| {
                                     let goes = *turn < sent.turn;
                                     *turn = (*turn).max(sent.turn);
@@ -468,6 +470,7 @@ impl Bed {
             current: Mutex::default(),
             arrived: Mutex::new(Instant::now()),
             turn: watch::Sender::new(0),
+            quiet: Mutex::new(QUIET),
         });
         let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
         let (a, b) = tokio::join!(
@@ -768,6 +771,23 @@ pub(crate) async fn awake(bed: &Bed, name: &str) -> Vec<Observed> {
     send(a, batched, READ.0, READ.1, None).await;
     tokio::time::sleep(OVER).await;
     seen.push(bed.request(AWAKE[6], (a, a), batched, WRITE).await);
+    seen
+}
+
+/// The operation [`slow`] runs.
+pub(crate) const SLOW: &str = "read, forwarded, the first, bucket 400 ms away";
+
+/// The first read of an actor that b forwards to a, which it never asked for
+/// before, while the bucket takes 400 ms for each request: what a node gives
+/// up waiting for and asks again shows as one more. By turns only: with a
+/// delay, `awake`'s forwarded read shows it.
+pub(crate) async fn slow(bed: &Bed, name: &str) -> Observed {
+    let actor = (STRICT, name);
+    send(&bed.a, actor, READ.0, READ.1, None).await;
+    tokio::time::sleep(OVER).await;
+    *lock(&bed.log.quiet) = Duration::from_millis(400);
+    let seen = bed.request(SLOW, (&bed.b, &bed.a), actor, READ).await;
+    *lock(&bed.log.quiet) = QUIET;
     seen
 }
 
