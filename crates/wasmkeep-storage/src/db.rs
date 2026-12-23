@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::guest_functions::GuestStops;
+use crate::guest_functions::{GuestStops, WAL_UNREAD};
 use crate::wal::{BoundaryChanges, BoundaryPlan, CaptureError, Changes, WalBoundary, WalCapture};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -585,12 +585,143 @@ fn is_reserved(name: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case(RESERVED_PREFIX))
 }
 
-/// Has the progress handler watch the WAL while `stmt` runs, if it may
-/// write and the WAL is capped; [`ActorDb::guest`] clears it afterwards.
-fn watch_wal(stmt: &rusqlite::Statement<'_>, limit: Option<&(Arc<Path>, u64)>, cap: &AtomicU64) {
-    if let Some((_, max)) = limit
-        && !stmt.readonly()
+/// Whether `stmt` writes and returns rows (`RETURNING`). SQLite makes all
+/// of its changes before it gives the first row, and keeps them if the
+/// statement is then dropped.
+fn returning(stmt: &rusqlite::Statement<'_>) -> bool {
+    stmt.column_count() != 0 && !stmt.readonly() && stmt.is_explain() == 0
+}
+
+/// Undoes a [`returning`] statement whose rows the host gives up on.
+///
+/// By itself it needs nothing before it: interrupted between two rows,
+/// SQLite rolls it back. Inside the guest's transaction a savepoint is
+/// around it, closed however the call ends. All that closing it can take is
+/// prepared before the statement runs, and runs past the guest's limits: a
+/// call that is out of memory or of time still undoes its write.
+struct Undo<'c> {
+    conn: &'c Connection,
+    stops: &'c GuestStops,
+    open: Option<Points<'c>>,
+}
+
+struct Points<'c> {
+    undo: rusqlite::CachedStatement<'c>,
+    release: rusqlite::CachedStatement<'c>,
+    rollback: rusqlite::CachedStatement<'c>,
+}
+
+impl<'c> Undo<'c> {
+    /// To call before `stmt` runs.
+    fn before(
+        stmt: &rusqlite::Statement<'_>,
+        conn: &'c Connection,
+        stops: &'c GuestStops,
+    ) -> Result<Self, SqlError> {
+        let mut this = Self {
+            conn,
+            stops,
+            open: None,
+        };
+        if returning(stmt) && !conn.is_autocommit() {
+            let mut savepoint = conn.prepare_cached("SAVEPOINT _wasmkeep_returning")?;
+            let points = Points {
+                undo: conn.prepare_cached("ROLLBACK TO _wasmkeep_returning")?,
+                release: conn.prepare_cached("RELEASE _wasmkeep_returning")?,
+                rollback: conn.prepare_cached("ROLLBACK")?,
+            };
+            stops.unstopped(|| host_step("savepoint", &mut savepoint))?;
+            this.open = Some(points);
+        }
+        Ok(this)
+    }
+
+    /// Closes the savepoint, with what the statement wrote or without. If
+    /// that fails, no part of the transaction may commit: it is rolled back
+    /// whole, or marked ([`ActorDb::ready`]) when that fails too.
+    fn close(&mut self, keep: bool) -> Result<(), SqlError> {
+        // SQLite may have ended the transaction, and the savepoint with it.
+        let Some(mut points) = self.open.take().filter(|_| !self.conn.is_autocommit()) else {
+            return Ok(());
+        };
+        self.stops.unstopped(|| {
+            let mut closed = Ok(());
+            if !keep {
+                closed = host_step("undo", &mut points.undo);
+            }
+            let closed = closed.and_then(|()| host_step("release", &mut points.release));
+            if closed.is_err()
+                && !self.conn.is_autocommit()
+                && host_step("rollback", &mut points.rollback).is_err()
+                && !self.conn.is_autocommit()
+            {
+                self.stops.stuck.store(true, Ordering::Relaxed);
+            }
+            closed.map_err(SqlError::from)
+        })
+    }
+
+    /// `rows` gave a row, and is not read further: the statement is undone.
+    fn give_up(mut self, mut rows: rusqlite::Rows<'_>) -> Result<(), SqlError> {
+        if self.open.is_some() {
+            drop(rows);
+            return self.close(false);
+        }
+        // The flag is for statements that run: it stops this one's next
+        // step, and SQLite clears it before the next statement.
+        self.conn.get_interrupt_handle().interrupt();
+        if rows.next().is_err() {
+            return Ok(());
+        }
+        Err(SqlError::new(
+            crate::SqlErrorKind::Internal,
+            "a statement that was given up on could not be undone",
+        ))
+    }
+}
+
+impl Drop for Undo<'_> {
+    /// An exit that said nothing: an error before the statement's first
+    /// step, or a panic.
+    fn drop(&mut self) {
+        let _ = self.close(false);
+    }
+}
+
+/// Runs a prepared statement of the host's; `point` names it to a test that
+/// makes it fail.
+fn host_step(point: &str, stmt: &mut rusqlite::Statement<'_>) -> rusqlite::Result<()> {
+    #[cfg(feature = "fault-injection")]
     {
+        let point = format!("returning:{point}");
+        crate::faults::pause(&point);
+        if crate::faults::take(&point) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOMEM),
+                None,
+            ));
+        }
+    }
+    let _ = point;
+    stmt.execute([]).map(drop)
+}
+
+/// Tells the progress handler and the commit hook about `stmt`, which is
+/// about to run. If the WAL is capped the handler watches it;
+/// [`ActorDb::guest`] clears that afterwards. A read may write too (the
+/// `optimize` function of fts3 and fts4): it is stopped for what it adds to
+/// the WAL, not for what was there.
+fn watch(
+    stmt: &rusqlite::Statement<'_>,
+    limit: Option<&(Arc<Path>, u64)>,
+    cap: &AtomicU64,
+    stops: &GuestStops,
+) {
+    let writes = !stmt.readonly();
+    stops.writes.store(writes, Ordering::Relaxed);
+    if let Some((_, max)) = limit {
+        let from = if writes { 0 } else { WAL_UNREAD };
+        stops.wal_from.store(from, Ordering::Relaxed);
         cap.store((*max).max(1), Ordering::Relaxed);
     }
 }
@@ -846,17 +977,31 @@ impl ActorDb {
             GUEST_MAX_LIKE_PATTERN as usize,
         )
         .map_err(open_err)?;
-        // While a writing guest statement runs during capture, the WAL is
-        // checked too: one statement must not grow it far past its cap.
+        // While a guest statement runs during capture, the WAL is checked
+        // too: one statement must not grow it far past its cap.
         let wal_cap = Arc::new(AtomicU64::new(0));
         let wal_stopped = Arc::new(AtomicBool::new(false));
         let cap = Arc::clone(&wal_cap);
         let stopped = Arc::clone(&wal_stopped);
         let wal_path = crate::files::with_suffix(path, crate::files::WAL);
+        // SQLite looks again whether to stop a statement after it has
+        // committed. It calls this right before the commit itself, once all
+        // that can still be stopped is done.
+        let committing = Arc::clone(&guest_stops);
+        conn.commit_hook(Some(move || {
+            #[cfg(feature = "fault-injection")]
+            crate::faults::pause("commit");
+            committing.commits();
+            false
+        }))
+        .map_err(open_err)?;
         let mut checked = Instant::now();
         conn.progress_handler(
             PROGRESS_STEPS,
             Some(move || {
+                if budget.guest.off() {
+                    return false;
+                }
                 // Most calls only read the clock: the system calls of a
                 // check are paid once in CHECK_EVERY.
                 let now = Instant::now();
@@ -868,11 +1013,17 @@ impl ActorDb {
                     return true;
                 }
                 let max = cap.load(Ordering::Relaxed);
-                if max != 0 && std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > max) {
-                    stopped.store(true, Ordering::Relaxed);
-                    return true;
+                if max == 0 {
+                    return false;
                 }
-                false
+                let len = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+                let from = &budget.guest.wal_from;
+                if from.load(Ordering::Relaxed) == WAL_UNREAD {
+                    from.store(len, Ordering::Relaxed);
+                }
+                let full = len > max.max(from.load(Ordering::Relaxed));
+                stopped.store(full, Ordering::Relaxed);
+                full
             }),
         )
         .map_err(open_err)?;
@@ -1304,7 +1455,8 @@ impl ActorDb {
         &self.path
     }
 
-    /// Runs one statement that returns no rows; returns rows changed.
+    /// Runs one statement that returns no rows; returns rows changed. A write
+    /// that does return one (`RETURNING`) is refused, and writes nothing.
     pub fn exec(&mut self, sql: &str, params: &[SqlValue]) -> Result<u64, SqlError> {
         self.check_call(sql, params)?;
         // After a transaction an error rolled back, the guest's own
@@ -1317,12 +1469,37 @@ impl ActorDb {
         let why = self.wal_full_why();
         let ddl_seen = Arc::clone(&self.ddl_seen);
         let wal_cap = Arc::clone(&self.wal_cap);
+        let stops = Arc::clone(&self.guest_stops);
         self.guest(|conn| {
             let stmt = prepare_guest(conn, sql, &ddl_seen)?;
             let mut stmt = refuse_writes_if(|| wal_over(wal.as_ref()), why, stmt)?;
-            watch_wal(&stmt, wal.as_ref(), &wal_cap);
-            let changed = stmt.execute(bind(params))?;
-            Ok(u64::try_from(changed).unwrap_or(u64::MAX))
+            watch(&stmt, wal.as_ref(), &wal_cap, &stops);
+            if !returning(&stmt) {
+                let changed = stmt.execute(bind(params))?;
+                return Ok(u64::try_from(changed).unwrap_or(u64::MAX));
+            }
+            // It may return no row (`ON CONFLICT DO NOTHING`). By the time
+            // it returns one, it has made every change.
+            let mut undo = Undo::before(&stmt, conn, &stops)?;
+            let mut rows = stmt.query(bind(params))?;
+            match rows.next() {
+                Ok(None) => {
+                    let changed = conn.changes();
+                    drop(rows);
+                    undo.close(true)?;
+                    Ok(changed)
+                }
+                Ok(Some(_)) => {
+                    undo.give_up(rows)?;
+                    Err(rusqlite::Error::ExecuteReturnedResults.into())
+                }
+                // SQLite undid the statement, or the transaction.
+                Err(e) => {
+                    drop(rows);
+                    let _ = undo.close(true);
+                    Err(e.into())
+                }
+            }
         })
     }
 
@@ -1398,6 +1575,7 @@ impl ActorDb {
         if self.guest_stops.is_cut() {
             return Err(event_cut());
         }
+        self.ready()?;
         let in_transaction = !self.conn.is_autocommit();
         let cpu_left = self.max_sql_cpu.saturating_sub(self.sql_cpu_used);
         if cpu_left.is_zero() {
@@ -1419,7 +1597,8 @@ impl ActorDb {
         // SQLite rolls an explicit transaction back on some errors (an
         // interrupt, a full disk): the connection is back in autocommit
         // with the transaction gone, while the guest believes it open.
-        if result.is_err() && in_transaction && self.conn.is_autocommit() {
+        let ended = self.conn.is_autocommit() || self.guest_stops.stuck.load(Ordering::Relaxed);
+        if result.is_err() && in_transaction && ended {
             self.transaction_aborted = true;
         }
         self.sql_cpu_used += Duration::from_nanos(thread_cpu_ns().saturating_sub(cpu_start));
@@ -1451,6 +1630,34 @@ impl ActorDb {
                 e
             }
         })
+    }
+
+    /// To call before a statement of any kind: the limits apply again
+    /// ([`GuestStops::committing`]), and nothing is stuck.
+    ///
+    /// Rolls back a transaction marked as one that must not commit. Until it
+    /// is, no statement runs, the guest's or the host's: one would join it.
+    fn ready(&mut self) -> Result<(), SqlError> {
+        self.guest_stops.writes.store(false, Ordering::Relaxed);
+        self.guest_stops.committing.store(false, Ordering::Relaxed);
+        if !self.guest_stops.stuck.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if !self.conn.is_autocommit() {
+            let rolled_back = self
+                .conn
+                .prepare("ROLLBACK")
+                .and_then(|mut rollback| host_step("rollback", &mut rollback));
+            if !self.conn.is_autocommit() {
+                let why = rolled_back.map_or_else(|e| e.to_string(), |()| "still open".into());
+                return Err(SqlError::new(
+                    crate::SqlErrorKind::Internal,
+                    format!("a transaction could not be rolled back: {why}"),
+                ));
+            }
+        }
+        self.guest_stops.stuck.store(false, Ordering::Relaxed);
+        Ok(())
     }
 
     fn sql_cpu_spent(&self) -> SqlError {
@@ -1635,7 +1842,9 @@ impl ActorDb {
         }
     }
 
-    /// Runs one statement and returns its rows.
+    /// Runs one statement and returns its rows. A write (`RETURNING`) whose
+    /// rows are more than the result may hold writes nothing: inside the
+    /// guest's transaction, that statement alone is undone.
     pub fn query(&mut self, sql: &str, params: &[SqlValue]) -> Result<Rows, SqlError> {
         self.check_call(sql, params)?;
         let max = self.max_result_bytes;
@@ -1643,10 +1852,11 @@ impl ActorDb {
         let why = self.wal_full_why();
         let ddl_seen = Arc::clone(&self.ddl_seen);
         let wal_cap = Arc::clone(&self.wal_cap);
+        let stops = Arc::clone(&self.guest_stops);
         self.guest(|conn| {
             let stmt = prepare_guest(conn, sql, &ddl_seen)?;
             let mut stmt = refuse_writes_if(|| wal_over(wal.as_ref()), why, stmt)?;
-            watch_wal(&stmt, wal.as_ref(), &wal_cap);
+            watch(&stmt, wal.as_ref(), &wal_cap, &stops);
             let mut remaining = max;
             let mut charge = |bytes: usize| {
                 remaining = remaining.checked_sub(bytes).ok_or_else(|| {
@@ -1667,9 +1877,11 @@ impl ActorDb {
             let width = stmt.column_count();
             let mut columns = Vec::with_capacity(width);
             columns.extend(stmt.column_names().map(String::from));
+            let writes = returning(&stmt);
+            let mut undo = Undo::before(&stmt, conn, &stops)?;
             let mut rows = stmt.query(bind(params))?;
             let mut values = Vec::new();
-            while let Some(row) = rows.next()? {
+            let mut read = |row: &rusqlite::Row<'_>| {
                 charge(RESULT_ROW_OVERHEAD)?;
                 for _ in 0..width {
                     charge(RESULT_CELL_OVERHEAD)?;
@@ -1707,6 +1919,28 @@ impl ActorDb {
                     };
                     out.push(value);
                 }
+                Ok::<_, SqlError>(out)
+            };
+            loop {
+                let out = match rows.next() {
+                    Ok(None) => break,
+                    Ok(Some(row)) => read(row),
+                    // SQLite undid the statement, or the transaction.
+                    Err(e) => {
+                        drop(rows);
+                        let _ = undo.close(true);
+                        return Err(e.into());
+                    }
+                };
+                let out = match out {
+                    Ok(out) => out,
+                    Err(e) => {
+                        if writes {
+                            undo.give_up(rows)?;
+                        }
+                        return Err(e);
+                    }
+                };
                 // Avoid Vec's minimum initial capacity of four; explicit
                 // doubling keeps spare row slots within RESULT_ROW_OVERHEAD.
                 if values.len() == values.capacity() {
@@ -1714,6 +1948,8 @@ impl ActorDb {
                 }
                 values.push(out);
             }
+            drop(rows);
+            undo.close(true)?;
             Ok(Rows { columns, values })
         })
     }
@@ -1725,12 +1961,11 @@ impl ActorDb {
         self.sql_cpu_used = Duration::ZERO;
         self.transaction_aborted = false;
         self.guest_stops.call.store(0, Ordering::Relaxed);
-        let rolled_back = if self.conn.is_autocommit() {
-            false
-        } else {
-            self.internal(|conn| conn.execute_batch("ROLLBACK"))?;
-            true
-        };
+        let rolled_back = !self.conn.is_autocommit();
+        if rolled_back {
+            self.guest_stops.stuck.store(true, Ordering::Relaxed);
+        }
+        self.ready()?;
         // A safety net: never leave an event's FULL behind.
         if self.sync_full {
             self.internal_pragma("synchronous", "NORMAL")?;
@@ -1896,6 +2131,7 @@ impl ActorDb {
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
     ) -> Result<T, SqlError> {
         use rusqlite::config::DbConfig;
+        self.ready()?;
         // `PRAGMA foreign_keys` cannot change inside a transaction (host
         // statements run in the guest's); the connection setting can.
         let fkeys = self.conn.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY)?;
@@ -2645,6 +2881,28 @@ mod tests {
         db.query("SELECT 1", &[]).unwrap_err();
         db.end_event().unwrap();
         db.query(long, &[]).unwrap();
+    }
+
+    /// The host's statements too, after one of them committed.
+    #[test]
+    fn a_commit_among_the_hosts_statements_leaves_their_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig {
+            max_statement_time: Duration::from_millis(200),
+            ..crate::StorageConfig::new(dir.path())
+        });
+        // A guest's write, the last one before.
+        db.exec("CREATE TABLE t (x)", &[]).unwrap();
+        let answer = db.internal(|conn| {
+            conn.execute("INSERT INTO t VALUES (1)", [])?;
+            conn.query_row(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                 WHERE x < 30000000) SELECT count(*) FROM c",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        });
+        assert!(answer.unwrap_err().message.contains("interrupted"));
     }
 
     #[test]

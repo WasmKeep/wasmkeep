@@ -261,7 +261,8 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   SQL CPU budget is used, whichever comes first. Both are checked where a
   loop of the statement turns and where it returns a row, every 100 steps of
   SQLite's virtual machine and at most once a millisecond, and inside
-  `instr`, `replace`, `trim`, `LIKE` and `GLOB`. These are the host's, with SQLite's answers, and match
+  `instr`, `replace`, `trim`, `unhex` with two arguments, `LIKE` and
+  `GLOB`. These are the host's, with SQLite's answers, and match
   without recursion, also on the offline connections that verify, read and
   inspect exports (their `integrity_check` recomputes a guest's indexes,
   under the same 5 s deadline). SQLite's own `LIKE` and `GLOB` can narrow

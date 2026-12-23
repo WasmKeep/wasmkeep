@@ -1,5 +1,5 @@
-//! The host's `instr`, `replace`, two-argument `trim`, `ltrim` and
-//! `rtrim`, and `like` and `glob` (the `LIKE` and `GLOB` operators), in
+//! The host's `instr`, `replace`, two-argument `trim`, `ltrim`, `rtrim` and
+//! `unhex`, and `like` and `glob` (the `LIKE` and `GLOB` operators), in
 //! place of SQLite's own, on every connection that runs a guest's SQL or
 //! schema: guest connections, and the offline ones of [`crate::readonly`]
 //! (whose `integrity_check` recomputes a guest's indexes).
@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
@@ -36,9 +36,51 @@ pub(crate) struct GuestStops {
     pub(crate) call: AtomicU64,
     /// The last call that was cut.
     pub(crate) cut: AtomicU64,
+    /// The host runs a statement of its own inside a guest's call: nothing
+    /// stops it.
+    pub(crate) host: AtomicBool,
+    /// The running guest statement writes, as SQLite sees it
+    /// (`sqlite3_stmt_readonly`).
+    pub(crate) writes: AtomicBool,
+    /// The running statement has reached its own commit, its last act:
+    /// nothing stops it, for it would answer an error for what is committed.
+    pub(crate) committing: AtomicBool,
+    /// The log's length below which it stops no statement; [`WAL_UNREAD`]:
+    /// what it is when first looked at.
+    pub(crate) wal_from: AtomicU64,
+    /// The open transaction must not commit: it is still to be rolled back.
+    pub(crate) stuck: AtomicBool,
 }
 
+/// For [`GuestStops::wal_from`].
+pub(crate) const WAL_UNREAD: u64 = u64::MAX;
+
 impl GuestStops {
+    /// SQLite is about to commit. It is the running statement's own commit
+    /// only if that statement writes: while one does, SQLite commits nothing
+    /// else on the connection (`COMMIT` and `RELEASE` answer "SQL statements
+    /// in progress", and a statement run inside it leaves its writes to it).
+    /// A read may have a commit inside it and go on, as with the `optimize`
+    /// function of fts3 and fts4.
+    pub(crate) fn commits(&self) {
+        if self.writes.load(Ordering::Relaxed) {
+            self.committing.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether no limit applies to what runs now.
+    pub(crate) fn off(&self) -> bool {
+        self.host.load(Ordering::Relaxed) || self.committing.load(Ordering::Relaxed)
+    }
+
+    /// Runs `f`, statements of the host's, past the guest's limits.
+    pub(crate) fn unstopped<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.host.store(true, Ordering::Relaxed);
+        let out = f();
+        self.host.store(false, Ordering::Relaxed);
+        out
+    }
+
     /// Whether the guest call whose statements run was cut.
     pub(crate) fn is_cut(&self) -> bool {
         let call = self.call.load(Ordering::Relaxed);
@@ -636,6 +678,75 @@ fn like(
     let matched = pattern_compare(c_str(&p), c_str(&s), w, escape, &mut meter)?;
     Ok(Some(i64::from(matched)))
 }
+/// The characters of `unhex`'s second argument.
+struct SkipSet<'a> {
+    text: &'a [u8],
+    /// A bit for each ASCII character in `text`, once one was looked for.
+    ascii: Option<u128>,
+}
+
+impl SkipSet<'_> {
+    fn contains(&mut self, c: u32, meter: &mut Meter<'_>) -> Result<bool> {
+        if c < 128 {
+            let bits = match self.ascii {
+                Some(bits) => bits,
+                None => {
+                    // An ASCII byte is never part of a longer character.
+                    meter.charge(self.text.len())?;
+                    let ascii = self.text.iter().filter(|b| b.is_ascii());
+                    *self.ascii.insert(ascii.fold(0, |bits, b| bits | 1 << b))
+                }
+            };
+            return Ok(bits >> c & 1 == 1);
+        }
+        let mut i = 0;
+        while i < self.text.len() {
+            if utf8_read(self.text, &mut i, meter)? == c {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// `unhex(x, skip)`: SQLite's `unhexFunc` with two arguments. Each character
+/// that is not a digit is looked for in all of `skip`, as SQLite does, but
+/// for ASCII ones, and under the statement's budgets.
+fn unhex(ctx: &Context<'_>, budget: &Budget) -> Result<Option<Vec<u8>>> {
+    let (Some((hex, _)), Some((skip, _))) = (text_arg(ctx, 0)?, text_arg(ctx, 1)?) else {
+        return Ok(None);
+    };
+    let hex = c_str(&hex);
+    let mut skip = SkipSet {
+        text: &skip,
+        ascii: None,
+    };
+    let digit = |b: u8| {
+        char::from(b)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut meter = Meter { budget, work: 0 };
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let mut i = 0;
+    while let Some(&b) = hex.get(i) {
+        let Some(high) = digit(b) else {
+            let c = utf8_read(hex, &mut i, &mut meter)?;
+            if !skip.contains(c, &mut meter)? {
+                return Ok(None);
+            }
+            continue;
+        };
+        // The pair's second digit follows at once.
+        let Some(low) = hex.get(i + 1).and_then(|&b| digit(b)) else {
+            return Ok(None);
+        };
+        out.push(high << 4 | low);
+        i += 2;
+    }
+    Ok(Some(out))
+}
+
 /// Installs the functions on a guest connection. `max_len` and
 /// `max_pattern` are its `SQLITE_LIMIT_LENGTH` and
 /// `SQLITE_LIMIT_LIKE_PATTERN_LENGTH`.
@@ -658,6 +769,8 @@ pub(crate) fn register(
         let b = budget.clone();
         conn.create_scalar_function(name, 2, flags, move |ctx| trim(ctx, &b, Sides(sides)))?;
     }
+    let b = budget.clone();
+    conn.create_scalar_function("unhex", 2, flags, move |ctx| unhex(ctx, &b))?;
     // The `LIKE` and `GLOB` operators call these. `PRAGMA
     // case_sensitive_like` would put SQLite's own back: the guest
     // connection's authorizer refuses it, and the offline connections run
@@ -667,4 +780,33 @@ pub(crate) fn register(
         conn.create_scalar_function(name, args, flags, move |ctx| like(ctx, &b, w, max_pattern))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reading a long set of characters to skip, for one of ASCII or not,
+    /// counts against the budgets.
+    #[test]
+    fn a_long_skip_set_stops_at_the_budget() {
+        let budget = Budget::default();
+        let text = vec![b' '; usize::try_from(WORK_PER_CHECK).unwrap()];
+        let read = |c| {
+            let mut skip = SkipSet {
+                text: &text,
+                ascii: None,
+            };
+            let mut meter = Meter {
+                budget: &budget,
+                work: 0,
+            };
+            skip.contains(c, &mut meter)
+        };
+        assert!(read(32).unwrap());
+        assert!(!read(0xE9).unwrap());
+        budget.guest.cpu_deadline.store(1, Ordering::Relaxed);
+        read(32).unwrap_err();
+        read(0xE9).unwrap_err();
+    }
 }

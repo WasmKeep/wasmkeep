@@ -294,6 +294,14 @@ Each actor owns one SQLite database. Nothing else can read or write it.
   Empty values still cost space. This bounds retained result memory; it
   is not an exact allocator/RSS measurement or a limit on SQLite's working
   memory. Past the budget, `quota-exceeded`. Page through big results.
+- A write that returns rows (`INSERT ... RETURNING`) runs with `query`.
+  `exec` of one that returns a row answers an error, and so does `query`
+  if its rows pass the result budget: it then writes nothing, its triggers'
+  writes included. Inside your transaction, that statement alone is undone
+  and the transaction stays open; SQL's `changes()` and
+  `last_insert_rowid()` may still tell of the undone rows. If the node is
+  too short of memory to undo it alone, the whole transaction is rolled back,
+  and nothing more runs in that event.
 - One `exec`, `exec-durable` or `query` call carries at most 32 MiB: its
   SQL, 32 bytes per parameter, and each text or blob parameter's bytes.
   Past that it is refused with `quota-exceeded` before it runs (two

@@ -108,6 +108,461 @@ fn statement_errors_have_the_right_kind() {
     assert_eq!(rows.values, vec![vec![V::Integer(1)]]);
 }
 
+/// The rows of `t`, and how many rows its trigger logged.
+fn rows_and_log(db: &mut wasmkeep_storage::ActorDb) -> (Vec<Vec<V>>, i64) {
+    let rows = db.query("SELECT a, b FROM t ORDER BY a", &[]).unwrap();
+    let log = db.query("SELECT count(*) FROM log", &[]).unwrap();
+    let [V::Integer(n)] = log.values[0][..] else {
+        panic!("{log:?}")
+    };
+    (rows.values, n)
+}
+
+/// `t` with three rows, a trigger that logs each write of it to `log` and
+/// to a full-text table, and results of at most `max_result_bytes`.
+fn with_a_trigger(dir: &tempfile::TempDir, max_result_bytes: usize) -> wasmkeep_storage::ActorDb {
+    let mut db = rooted(StorageConfig {
+        max_result_bytes,
+        ..StorageConfig::new(dir.path())
+    })
+    .open("c", "a")
+    .unwrap();
+    for sql in [
+        "CREATE TABLE t (a INTEGER PRIMARY KEY, b)",
+        "CREATE TABLE log (x)",
+        "CREATE VIRTUAL TABLE words USING fts5(w)",
+        "CREATE TRIGGER i AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); \
+         INSERT INTO words VALUES ('row ' || new.a); END",
+        "CREATE TRIGGER u AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (new.a); END",
+        "CREATE TRIGGER d AFTER DELETE ON t BEGIN INSERT INTO log VALUES (old.a); END",
+        "INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'x')",
+    ] {
+        db.exec(sql, &[]).unwrap();
+    }
+    db
+}
+
+/// `exec` of a write that returns a row is refused and writes nothing, by
+/// itself, inside a transaction and through `exec-durable`; one that
+/// returns none runs.
+#[test]
+fn exec_of_a_write_that_returns_a_row_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = with_a_trigger(&dir, 16 << 20);
+    db.start_capture().unwrap();
+    db.take_changes().unwrap();
+    let before = rows_and_log(&mut db);
+    let refused = [
+        "INSERT INTO t VALUES (9, 'y') RETURNING a",
+        "INSERT INTO t VALUES (1, 'y') ON CONFLICT DO UPDATE SET b = 'z' RETURNING b",
+        "REPLACE INTO t VALUES (1, 'y') RETURNING *",
+        "UPDATE t SET b = 'y' RETURNING a",
+        "DELETE FROM t RETURNING a",
+    ];
+    let run = [
+        "INSERT INTO t VALUES (1, 'y') ON CONFLICT DO NOTHING RETURNING b",
+        "UPDATE t SET b = 'y' WHERE a > 5 RETURNING a",
+        "DELETE FROM t WHERE a > 5 RETURNING a",
+    ];
+    let refused = refused.map(|sql| (sql, false));
+    for (sql, runs) in refused.into_iter().chain(run.map(|sql| (sql, true))) {
+        for how in ["exec", "exec-durable", "exec-commit", "in a transaction"] {
+            let answer = match how {
+                "exec" => db.exec(sql, &[]),
+                "exec-durable" => db.exec_durable(sql, &[]),
+                "exec-commit" => db.exec_commit(sql, &[]),
+                _ => {
+                    db.exec("BEGIN", &[]).unwrap();
+                    let answer = db.exec(sql, &[]);
+                    no_host_savepoint(&mut db);
+                    // The transaction goes on, without it.
+                    db.exec("COMMIT", &[]).unwrap();
+                    answer
+                }
+            };
+            if runs {
+                assert_eq!(answer.unwrap(), 0, "{how}: {sql}");
+            } else {
+                let err = answer.unwrap_err();
+                assert_eq!(err.kind, SqlErrorKind::Syntax, "{how}: {sql}: {err:?}");
+                assert!(err.message.contains("query"), "{how}: {sql}: {err:?}");
+            }
+            assert!(!db.in_transaction(), "{how}: {sql}");
+            assert_eq!(rows_and_log(&mut db), before, "{how}: {sql}");
+            let committed = db.take_changes().unwrap().is_some();
+            // (That transaction commits, with nothing in it.)
+            assert!(!committed || how == "in a transaction", "{how}: {sql}");
+        }
+    }
+    // A read of no rows stays what it was.
+    db.exec("SELECT a FROM t WHERE a > 5", &[]).unwrap();
+}
+
+/// The host's savepoint around a `RETURNING` write is closed.
+fn no_host_savepoint(db: &mut wasmkeep_storage::ActorDb) {
+    let err = db.exec("RELEASE _wasmkeep_returning", &[]).unwrap_err();
+    assert!(err.message.contains("no such savepoint"), "{err:?}");
+}
+
+/// A `RETURNING` write inside a transaction that fails, before its first
+/// step or after, leaves none of the host's savepoints open.
+#[test]
+fn a_returning_write_that_fails_closes_its_savepoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = with_a_trigger(&dir, 16 << 20);
+    db.exec("BEGIN", &[]).unwrap();
+    db.exec("INSERT INTO t VALUES (4, 'mine')", &[]).unwrap();
+    let two = [V::Integer(9), V::Integer(9)];
+    let calls: [(&str, &[V]); 3] = [
+        // A parameter short, one too many, and a constraint.
+        ("INSERT INTO t VALUES (?1, ?2) RETURNING a", &two[..1]),
+        ("INSERT INTO t VALUES (?1, 'p') RETURNING a", &two),
+        ("INSERT INTO t VALUES (1, 'twice') RETURNING a", &[]),
+    ];
+    for (sql, params) in calls {
+        db.query(sql, params).unwrap_err();
+        no_host_savepoint(&mut db);
+        db.exec(sql, params).unwrap_err();
+        no_host_savepoint(&mut db);
+    }
+    db.exec("COMMIT", &[]).unwrap();
+    assert_eq!(rows_and_log(&mut db).0.len(), 4);
+}
+
+/// `EXPLAIN` of a write writes nothing: the host puts no savepoint around
+/// it (one would fail here).
+#[test]
+fn explain_of_a_write_is_not_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = with_a_trigger(&dir, 16 << 20);
+    db.exec("BEGIN", &[]).unwrap();
+    wasmkeep_storage::faults::fail_next("returning:savepoint");
+    for sql in [
+        "EXPLAIN INSERT INTO t VALUES (9, 'y')",
+        "EXPLAIN QUERY PLAN UPDATE t SET b = 'y' WHERE a > 1 RETURNING a",
+    ] {
+        assert!(!db.query(sql, &[]).unwrap().values.is_empty(), "{sql}");
+    }
+    db.query("DELETE FROM t RETURNING a", &[]).unwrap_err();
+    db.exec("COMMIT", &[]).unwrap();
+    assert_eq!(rows_and_log(&mut db).0.len(), 3);
+}
+
+/// When the host cannot close its savepoint, nothing of the transaction
+/// commits: the event's transaction is over, and the next event is as any.
+/// The error is the statement's own if it failed.
+#[test]
+fn a_savepoint_that_cannot_be_closed_ends_the_transaction() {
+    use wasmkeep_storage::faults::fail_next;
+    let too_large = "INSERT INTO t VALUES (9, printf('%.*c', 9000, 'y')) RETURNING b";
+    let fits = "INSERT INTO t VALUES (9, 'y') RETURNING b";
+    let twice = "INSERT INTO t VALUES (1, 'y') RETURNING b";
+    let short = "INSERT INTO t VALUES (9, ?1) RETURNING b";
+    let none = "UPDATE t SET b = 'y' WHERE a > 50 RETURNING a";
+    for (sql, exec, step, says) in [
+        (too_large, false, "undo", "memory"),
+        (too_large, false, "release", "memory"),
+        (fits, false, "release", "memory"),
+        (fits, true, "undo", "memory"),
+        (none, true, "release", "memory"),
+        (twice, false, "release", "UNIQUE"),
+        (twice, true, "release", "UNIQUE"),
+        (short, false, "undo", "parameter"),
+    ] {
+        // How many of the host's `ROLLBACK`s fail too.
+        for stuck in 0..3 {
+            let at = format!("{sql} (exec: {exec}), {step}, {stuck}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = with_a_trigger(&dir, 4096);
+            let before = rows_and_log(&mut db);
+            db.exec("BEGIN", &[]).unwrap();
+            db.exec("INSERT INTO t VALUES (4, 'mine')", &[]).unwrap();
+            fail_next(&format!("returning:{step}"));
+            for _ in 0..stuck {
+                fail_next("returning:rollback");
+            }
+            let err = if exec {
+                db.exec(sql, &[]).unwrap_err()
+            } else {
+                db.query(sql, &[]).unwrap_err()
+            };
+            assert!(err.message.contains(says), "{at}: {err:?}");
+            assert_eq!(db.in_transaction(), stuck > 0, "{at}");
+            // Neither the guest nor the host adds to it or commits it.
+            db.exec("COMMIT", &[]).unwrap_err();
+            db.exec("INSERT INTO t VALUES (5, 'after')", &[])
+                .unwrap_err();
+            if stuck == 2 {
+                db.set_meta("k", "v").unwrap_err();
+                assert!(db.in_transaction(), "{at}");
+            }
+            db.set_meta("k", "w").unwrap();
+            assert!(!db.in_transaction(), "{at}");
+            db.end_event().unwrap();
+            assert_eq!(rows_and_log(&mut db), before, "{at}");
+            assert_eq!(db.meta("k").unwrap().as_deref(), Some("w"), "{at}");
+            db.exec("INSERT INTO t VALUES (6, 'next')", &[]).unwrap();
+        }
+    }
+}
+
+/// At the end of an event too: a transaction that cannot be rolled back
+/// takes no other statement, and is rolled back before the next one.
+#[test]
+fn a_transaction_stuck_at_the_end_of_an_event_never_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = with_a_trigger(&dir, 4096);
+    let before = rows_and_log(&mut db);
+    db.exec("BEGIN", &[]).unwrap();
+    for step in ["undo", "rollback", "rollback"] {
+        wasmkeep_storage::faults::fail_next(&format!("returning:{step}"));
+    }
+    db.exec("INSERT INTO t VALUES (9, 'y') RETURNING b", &[])
+        .unwrap_err();
+    db.end_event().unwrap_err();
+    assert!(db.in_transaction());
+    db.exec("INSERT INTO t VALUES (6, 'next')", &[]).unwrap();
+    assert!(!db.in_transaction());
+    let (rows, log) = rows_and_log(&mut db);
+    assert_eq!((rows.len(), log), (4, before.1 + 1));
+    assert_eq!(rows[3][0], V::Integer(6));
+}
+
+/// The answer of a call that is cut while it is held at `point` (of
+/// [`wasmkeep_storage::faults`]); its event ends.
+fn cut_at<T: Send>(
+    db: &mut wasmkeep_storage::ActorDb,
+    point: &str,
+    call: impl FnOnce(&mut wasmkeep_storage::ActorDb) -> T + Send,
+) -> T {
+    use wasmkeep_storage::faults::{held, hold_next, release};
+    hold_next(point);
+    let cut = db.statement_cut();
+    let answer = std::thread::scope(|s| {
+        let call = s.spawn(|| call(db));
+        while !held(point) {
+            assert!(!call.is_finished(), "{point} was not reached");
+            std::thread::yield_now();
+        }
+        // SQLite's handler reads its clock at most once a millisecond.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        drop(cut);
+        release(point);
+        call.join().unwrap()
+    });
+    db.end_event().unwrap();
+    answer
+}
+
+/// Stopped while the host closes its savepoint, a write that succeeded
+/// answers so, and one that is given up on is undone alone. The host's
+/// statements are kept, and SQLite counts their steps from one run to the
+/// next: it looks whether to stop in one run of some dozens.
+#[test]
+fn a_stop_does_not_reach_the_hosts_savepoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = with_a_trigger(&dir, 4096);
+    let fits = "INSERT INTO t (b) VALUES ('y') RETURNING b";
+    let too_large = "INSERT INTO t VALUES (9, printf('%.*c', 9000, 'y')) RETURNING b";
+    for i in 0..60 {
+        db.exec("BEGIN", &[]).unwrap();
+        cut_at(&mut db, "returning:release", |db| db.query(fits, &[])).unwrap();
+        for step in ["returning:undo", "returning:release"] {
+            db.exec("BEGIN", &[]).unwrap();
+            let (err, open) = cut_at(&mut db, step, |db| {
+                (db.query(too_large, &[]).unwrap_err(), db.in_transaction())
+            });
+            assert!(err.message.contains("result larger"), "{i}: {err:?}");
+            assert!(open, "{i}");
+        }
+    }
+    assert_eq!(rows_and_log(&mut db).0.len(), 3);
+}
+
+/// A deadline that passes as the host opens its savepoint leaves none open
+/// in a transaction that goes on.
+#[test]
+fn a_stop_at_the_hosts_savepoint_leaves_none_open() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(with_a_trigger(&dir, 4096));
+    let mut db = rooted(StorageConfig {
+        max_statement_time: std::time::Duration::from_millis(5),
+        ..StorageConfig::new(dir.path())
+    })
+    .open("c", "a")
+    .unwrap();
+    let late = std::time::Duration::from_millis(8);
+    for i in 0..60 {
+        db.exec("BEGIN", &[]).unwrap();
+        wasmkeep_storage::faults::delay_next("returning:savepoint", late);
+        let _ = db.query("UPDATE log SET x = x WHERE x > 50 RETURNING x", &[]);
+        let left = db.exec("RELEASE _wasmkeep_returning", &[]);
+        assert!(left.is_err(), "{i}: left open");
+        db.end_event().unwrap();
+    }
+}
+
+/// SQLite looks whether to stop a statement again after it committed
+/// it: stopped from its commit on, a statement answers that it is done.
+/// It looks after every hundredth step, so the shapes differ in theirs.
+#[test]
+fn a_statement_stopped_at_its_commit_answers_that_it_is_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = storage(&dir).open("c", "a").unwrap();
+    db.exec("CREATE TABLE t (a INTEGER PRIMARY KEY, b)", &[])
+        .unwrap();
+    let x = [V::Text("x".into())];
+    let mut wrong = Vec::new();
+    for k in 1..110 {
+        for how in [
+            "exec",
+            "exec-durable",
+            "exec-commit",
+            "query",
+            "table",
+            "COMMIT",
+        ] {
+            db.exec("DELETE FROM t", &[]).unwrap();
+            let insert = format!("INSERT INTO t VALUES (1, ?1{})", " || ?1".repeat(k));
+            let table = format!("CREATE TABLE n{k} AS SELECT 1{}", ", 1".repeat(k));
+            if how == "COMMIT" {
+                db.exec("BEGIN", &[]).unwrap();
+                db.exec(&insert, &x).unwrap();
+            }
+            let answer = cut_at(&mut db, "commit", |db| match how {
+                "exec" => db.exec(&insert, &x),
+                "exec-durable" => db.exec_durable(&insert, &x),
+                "exec-commit" => db.exec_commit(&insert, &x),
+                "query" => {
+                    let rows = db.query(&format!("{insert} RETURNING a"), &x);
+                    rows.map(|rows| rows.values.len() as u64)
+                }
+                "table" => db.exec(&table, &[]).map(|_| 1),
+                _ => db.exec("COMMIT", &[]),
+            });
+            let there = if how == "table" {
+                format!("SELECT count(*) FROM sqlite_master WHERE name = 'n{k}'")
+            } else {
+                "SELECT count(*) FROM t".to_owned()
+            };
+            let there = db.query(&there, &[]).unwrap();
+            assert_eq!(there.values, vec![vec![V::Integer(1)]], "{how}, {k}");
+            if answer != Ok(1) {
+                wrong.push((how, k));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "done, and answered an error: {wrong:?}");
+}
+
+/// A write whose rows are too large to return writes nothing, triggers
+/// included. Inside a transaction, it alone is undone: what the transaction
+/// wrote before stays, it goes on, and its own savepoints work.
+#[test]
+fn a_write_whose_result_is_too_large_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = with_a_trigger(&dir, 4096);
+    db.start_capture().unwrap();
+    let before = rows_and_log(&mut db);
+    let many = "WITH RECURSIVE c(x) AS (SELECT 10 UNION ALL SELECT x + 1 FROM c WHERE x < 300)";
+    let writes = [
+        format!("{many} INSERT INTO t SELECT x, 'new' FROM c RETURNING a, b"),
+        "INSERT INTO t VALUES (9, printf('%.*c', 9000, 'y')) RETURNING b".to_owned(),
+        "UPDATE t SET b = printf('%.*c', 3000, 'y') RETURNING b".to_owned(),
+        "DELETE FROM t RETURNING printf('%.*c', 3000, b)".to_owned(),
+    ];
+    for sql in &writes {
+        let err = db.query(sql, &[]).unwrap_err();
+        assert_eq!(err.kind, SqlErrorKind::QuotaExceeded, "{sql}: {err:?}");
+        assert!(err.message.contains("result larger"), "{sql}: {err:?}");
+        assert!(!db.in_transaction(), "{sql}");
+        assert_eq!(rows_and_log(&mut db), before, "{sql}");
+        assert!(db.take_changes().unwrap().is_none(), "{sql}: a commit");
+    }
+    for sql in &writes {
+        db.exec("BEGIN", &[]).unwrap();
+        db.exec("INSERT INTO t VALUES (4, 'mine')", &[]).unwrap();
+        db.exec("SAVEPOINT s", &[]).unwrap();
+        db.exec("INSERT INTO t VALUES (5, 'back')", &[]).unwrap();
+        let open = rows_and_log(&mut db);
+        let err = db.query(sql, &[]).unwrap_err();
+        assert!(err.message.contains("result larger"), "{sql}: {err:?}");
+        assert!(db.in_transaction(), "{sql}");
+        assert_eq!(rows_and_log(&mut db), open, "{sql}");
+        db.exec("ROLLBACK TO s", &[]).unwrap();
+        db.exec("COMMIT", &[]).unwrap();
+        let (rows, log) = rows_and_log(&mut db);
+        assert_eq!((rows.len(), log), (4, before.1 + 1), "{sql}");
+        assert_eq!(rows[3], [V::Integer(4), V::Text("mine".into())], "{sql}");
+        db.exec("DELETE FROM t WHERE a = 4", &[]).unwrap();
+        db.exec("DELETE FROM log", &[]).unwrap();
+        db.exec("INSERT INTO log VALUES (1), (2), (3)", &[])
+            .unwrap();
+    }
+    // One whose rows fit is as before, by itself and in a transaction,
+    // which has no savepoint left over.
+    for in_transaction in [false, true] {
+        if in_transaction {
+            db.exec("BEGIN", &[]).unwrap();
+        }
+        let rows = db
+            .query("INSERT INTO t (b) VALUES ('fits') RETURNING b", &[])
+            .unwrap();
+        assert_eq!(rows.values, vec![vec![V::Text("fits".into())]]);
+        let err = db.query("INSERT INTO t VALUES (1, 'twice') RETURNING a", &[]);
+        assert_eq!(err.unwrap_err().kind, SqlErrorKind::Constraint);
+        if in_transaction {
+            no_host_savepoint(&mut db);
+            db.exec("COMMIT", &[]).unwrap();
+        }
+    }
+    assert_eq!(rows_and_log(&mut db).0.len(), 5);
+}
+
+/// Stopped at its CPU budget, wherever that falls, while it writes or while
+/// it returns its rows, a write that answers an error wrote nothing.
+#[test]
+fn a_returning_write_stopped_at_its_budget_writes_nothing() {
+    let (mut stopped, mut done) = (0, 0);
+    for step in 0..60 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = rooted(StorageConfig {
+            max_sql_cpu_per_event: std::time::Duration::from_micros(500 + step * step * 40),
+            ..StorageConfig::new(dir.path())
+        })
+        .open("c", "a")
+        .unwrap();
+        db.exec("CREATE TABLE t (a)", &[]).unwrap();
+        db.end_event().unwrap();
+        let answer = db.query(
+            "INSERT INTO t WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+             WHERE x < 5000) SELECT x FROM c RETURNING a",
+            &[],
+        );
+        db.end_event().unwrap();
+        db.end_event().unwrap();
+        let there = db.query("SELECT count(*) FROM t", &[]).unwrap();
+        let expected = match answer {
+            Ok(rows) => {
+                done += 1;
+                assert_eq!(rows.values.len(), 5000);
+                5000
+            }
+            Err(e) => {
+                stopped += 1;
+                assert_eq!(e.kind, SqlErrorKind::QuotaExceeded, "{e:?}");
+                0
+            }
+        };
+        assert_eq!(
+            there.values,
+            vec![vec![V::Integer(expected)]],
+            "step {step}"
+        );
+    }
+    assert!(stopped > 0 && done > 0, "{stopped} stopped, {done} done");
+}
+
 #[test]
 fn sandbox_blocks_attach_pragmas_and_file_escapes() {
     let dir = tempfile::tempdir().unwrap();
@@ -2159,6 +2614,7 @@ fn string_functions_answer_as_sqlites_own() {
         ("trim", 2),
         ("ltrim", 2),
         ("rtrim", 2),
+        ("unhex", 2),
     ] {
         let mut combos: Vec<Vec<&V>> = vec![vec![]];
         for i in 0..arity {
@@ -2200,6 +2656,78 @@ fn string_functions_answer_as_sqlites_own() {
     assert!(checked > 1000, "{checked}");
 }
 
+/// `unhex` with a set of characters to skip, on random text and sets, short
+/// and long, against SQLite's own.
+#[test]
+fn unhex_answers_as_sqlites_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = storage(&dir).open("c", "a").unwrap();
+    let plain = rusqlite::Connection::open_in_memory().unwrap();
+    // xorshift: the same inputs at each run.
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed >> 33).unwrap() % n
+    };
+    // Pairs of digits, skipped characters of one to four bytes, others past
+    // the last of Unicode or malformed, a NUL and a lone digit.
+    let pieces: [&[u8]; 18] = [
+        b"00",
+        b"aB",
+        b"Ff",
+        b"9c",
+        b"7E",
+        b" ",
+        b"-",
+        b":",
+        "é".as_bytes(),
+        "→".as_bytes(),
+        "😀".as_bytes(),
+        b"\xf7\xbf\xbf\xbf",
+        b"\xfb\xbf\xbf\xbf\xbf",
+        b"\xc3",
+        b"\xa9",
+        b"\xed\xa0\x80",
+        b"\0",
+        b"a",
+    ];
+    let mut some = 0;
+    for round in 0..40_000 {
+        // The rarer pieces less often, so that some inputs decode.
+        let kinds = [6, 8, 12, 17, 18][random(5)];
+        let mut text = Vec::new();
+        for _ in 0..random(12) {
+            text.extend_from_slice(pieces[random(kinds)]);
+        }
+        let mut skip = Vec::new();
+        for _ in 0..random(8) {
+            skip.extend_from_slice(pieces[5 + random(13)]);
+        }
+        if round % 4 == 0 {
+            // A long set is read another way.
+            skip.extend(std::iter::repeat_n(b'_', 200));
+            skip.extend_from_slice(pieces[5 + random(13)]);
+        }
+        let sql = "SELECT quote(unhex(CAST(?1 AS TEXT), CAST(?2 AS TEXT)))";
+        let expected: String = plain.query_row(sql, (&text, &skip), |r| r.get(0)).unwrap();
+        let got = db
+            .query(sql, &[V::Blob(text.clone()), V::Blob(skip.clone())])
+            .unwrap();
+        assert_eq!(
+            got.values[0][0],
+            V::Text(expected.clone()),
+            "{text:x?} {skip:x?}"
+        );
+        some += usize::from(expected != "NULL");
+        if round % 1000 == 0 {
+            db.end_event().unwrap();
+        }
+    }
+    assert!((5_000..35_000).contains(&some), "{some} decoded");
+}
+
 /// The same functions on inputs that take SQLite's own versions minutes:
 /// stopped at the event's SQL CPU budget.
 #[test]
@@ -2216,6 +2744,8 @@ fn slow_string_functions_stop_at_the_sql_cpu_budget() {
         "SELECT length(trim(printf('%.*c', 1000000, 'a'), replace(printf('%.*c', 500000, 'b'), 'b', 'é') || 'a'))",
         "SELECT length(ltrim(printf('%.*c', 1000000, 'a'), replace(printf('%.*c', 500000, 'b'), 'b', 'é') || 'a'))",
         "SELECT length(rtrim(printf('%.*c', 1000000, 'a'), replace(printf('%.*c', 500000, 'b'), 'b', 'é') || 'a'))",
+        // Characters past the last of Unicode are looked for one by one.
+        "SELECT length(unhex(CAST(replace(hex(zeroblob(200000)), '00', x'f7bfbfbfbf') AS TEXT), CAST(replace(hex(zeroblob(200000)), '00', x'f7bfbfbebf') AS TEXT) || CAST(x'f7bfbfbfbf' AS TEXT)))",
     ] {
         let started = std::time::Instant::now();
         let err = db.query(sql, &[]).unwrap_err();
@@ -2320,6 +2850,143 @@ fn trim_with_a_large_set_takes_no_memory_of_its_own() {
     // A list of 8 bytes a character would be 32 MiB or more. A larger set
     // would run into the event's CPU limit in a debug build.
     assert!(grown < 16 << 10, "grew by {grown} KiB");
+}
+
+/// The full-text tables `ft0` to `ft7`, each of 40 segments: `optimize`
+/// merges them, and commits.
+fn with_segments(db: &mut wasmkeep_storage::ActorDb, module: &str) {
+    for n in 0..8 {
+        db.exec(
+            &format!("CREATE VIRTUAL TABLE ft{n} USING {module}(w)"),
+            &[],
+        )
+        .unwrap();
+        for i in 0..40 {
+            db.exec(
+                &format!("INSERT INTO ft{n} VALUES ('word{i} other{i} more')"),
+                &[],
+            )
+            .unwrap();
+            db.end_event().unwrap();
+        }
+    }
+}
+
+/// `optimize`, a function of fts3 and fts4, commits inside a `SELECT` that
+/// goes on: the statement's limits all apply after it.
+#[test]
+fn a_commit_inside_a_statement_leaves_its_limits() {
+    let many: String = (0..8)
+        .map(|n| format!("WHEN {n} THEN (SELECT optimize(ft{n}) FROM ft{n} LIMIT 1) "))
+        .collect();
+    let first = "SELECT 1, (SELECT optimize(ft0) FROM ft0 LIMIT 1)";
+    // Once, then a long loop; in each row; and a commit in each of some.
+    let reads = [
+        format!("{first} UNION ALL SELECT x + 1, o FROM c"),
+        format!("{first} UNION ALL SELECT x + 1, (SELECT optimize(ft0) FROM ft0 LIMIT 1) FROM c"),
+        format!("SELECT 0, 0 UNION ALL SELECT x + 1, CASE x % 1000 {many} END FROM c"),
+    ]
+    .map(|c| format!("WITH RECURSIVE c(x, o) AS ({c} WHERE x < 30000000) SELECT count(o) FROM c"));
+    let millis = std::time::Duration::from_millis;
+    for module in ["fts3", "fts4"] {
+        for sql in &reads {
+            for limit in ["time", "CPU", "cut"] {
+                let at = format!("{module}, {limit}: {sql}");
+                let dir = tempfile::tempdir().unwrap();
+                with_segments(&mut storage(&dir).open("c", "a").unwrap(), module);
+                let mut config = StorageConfig::new(dir.path());
+                config.max_sql_cpu_per_event = millis(60_000);
+                match limit {
+                    "time" => config.max_statement_time = millis(200),
+                    "CPU" => config.max_sql_cpu_per_event = millis(200),
+                    _ => {}
+                }
+                let mut db = rooted(config).open("c", "a").unwrap();
+                let started = std::time::Instant::now();
+                let cut = db.statement_cut();
+                let err = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        std::thread::sleep(millis(200));
+                        if limit == "cut" {
+                            drop(cut);
+                        } else {
+                            cut.finished();
+                        }
+                    });
+                    db.query(sql, &[]).unwrap_err()
+                });
+                let says = match limit {
+                    "time" => "statement ran longer",
+                    "CPU" => "SQL used its",
+                    _ => "event was ended",
+                };
+                // Stopped inside `optimize`, fts3 answers for it.
+                let stopped = [says, "SQL logic error"];
+                assert!(
+                    stopped.iter().any(|says| err.message.contains(says)),
+                    "{at}: {err:?}"
+                );
+                let took = started.elapsed();
+                assert!(took < millis(1500), "{at}: {took:?}");
+                // It did commit inside.
+                let left = db.query("SELECT count(*) FROM ft0_segdir", &[]);
+                if limit == "time" {
+                    assert_eq!(left.unwrap().values, vec![vec![V::Integer(1)]], "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// A read that writes (`optimize`) is held to the write-ahead log's cap for
+/// what it adds; other reads run when the log is full.
+#[test]
+fn a_read_is_stopped_for_what_it_adds_to_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = rooted(StorageConfig {
+        max_wal_bytes: 1024 * 1024,
+        ..StorageConfig::new(dir.path())
+    })
+    .open("c", "a")
+    .unwrap();
+    db.start_capture().unwrap();
+    for n in 0..8 {
+        db.exec(&format!("CREATE VIRTUAL TABLE ft{n} USING fts4(w)"), &[])
+            .unwrap();
+        for i in 0..4 {
+            db.exec(
+                &format!(
+                    "INSERT INTO ft{n} WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 \
+                     FROM c WHERE x < 4000) SELECT hex(randomblob(20)) || ' {i}' FROM c"
+                ),
+                &[],
+            )
+            .unwrap();
+            db.end_event().unwrap();
+            db.take_changes().unwrap();
+        }
+    }
+    let mut wal = db.path().as_os_str().to_owned();
+    wal.push("-wal");
+    let len = || std::fs::metadata(&wal).unwrap().len();
+    let sql: Vec<String> = (0..8)
+        .map(|n| format!("(SELECT optimize(ft{n}) FROM ft{n} LIMIT 1)"))
+        .collect();
+    let err = db
+        .query(&format!("SELECT {}", sql.join(", ")), &[])
+        .unwrap_err();
+    assert!(err.message.contains("write-ahead log"), "{err:?}");
+    let full = len();
+    assert!(full > 1 << 20 && full < 4 << 20, "the WAL grew to {full}");
+    db.exec("INSERT INTO ft0 VALUES ('x')", &[]).unwrap_err();
+    // Long enough for the log to be looked at many times.
+    db.query(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300000) \
+         SELECT count(*) FROM c",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(len(), full);
 }
 
 /// One statement that writes far more than the write-ahead log's cap is
