@@ -1198,3 +1198,12 @@ async fn assets_refused_fetch_evicts_nothing() {
         assert_eq!(plain.await.unwrap().status(), 200);
     }
 }
+
+/// A `%` escape in an asset's path takes two hex digits, never a sign.
+#[test]
+fn an_escape_is_two_hex_digits() {
+    assert_eq!(decode("a%20b").as_deref(), Some("a b"));
+    for bad in ["a%+4", "a%-4", "a%4", "a%zz"] {
+        assert_eq!(decode(bad), None, "{bad}");
+    }
+}

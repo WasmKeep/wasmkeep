@@ -264,6 +264,14 @@ impl Cluster {
     }
 }
 
+/// Removes what a node puts on a request it forwards ([`FORWARDED`],
+/// [`APP`], [`ADMITTED`]), from a request no node can have forwarded.
+pub(crate) fn strip_forward_marks(headers: &mut hyper::HeaderMap) {
+    for name in [FORWARDED, APP, ADMITTED] {
+        headers.remove(name);
+    }
+}
+
 /// Whether a request must not be forwarded to another node: another node
 /// already forwarded it, or it arrived on the cluster port (ADR 0011).
 pub(crate) fn never_forward<B>(req: &Request<B>) -> bool {
@@ -299,6 +307,13 @@ fn identity_headers(headers: &hyper::HeaderMap) -> String {
     body_sha256(&bytes)
 }
 impl Cluster {
+    /// Whether `req` arrived where no node sends anything: on the public
+    /// port, when nodes speak on the cluster port only (`--cluster-plaintext
+    /// refuse`).
+    pub(crate) fn no_node_sends_here<B>(&self, req: &Request<B>) -> bool {
+        self.refuse_plaintext && req.extensions().get::<ArrivedOnClusterPort>().is_none()
+    }
+
     pub(super) async fn sign_admission<B>(
         &self,
         owner: &str,

@@ -13,7 +13,7 @@ limits below are enforced by the code (each has a test), not aspirations.
 | Party | Can | Cannot |
 | --- | --- | --- |
 | Anyone who reaches the HTTP port | Send requests and open WebSockets to actors of `open` classes (creating actors by naming them), and to existing actors of `existing` classes | Reach `internal` classes; pass for another actor or node; create actors of `existing` classes; hold connections, bodies or sockets past the limits below |
-| An actor (tenant code) | Use its own database, alarm, sockets, configuration; call actors of its tenant; make outbound HTTP to public addresses | Read files, open sockets, see the node's environment, reach private networks or cloud metadata, touch another actor's data, crash the host, run past its CPU, wall-clock, memory and SQL limits |
+| An actor (tenant code) | Use its own database, alarm, sockets, configuration; call actors of its tenant; make outbound HTTP to public addresses | Read files, open sockets, see the node's environment, reach private networks or cloud metadata, touch another actor's data, crash the host, run past its CPU, wall-clock, memory and SQL limits (**except in SQL:** no time limit stops the computation of a single row, see the SQLite sandbox below) |
 | A node of the cluster | Sign calls to other nodes; take leases; write the bucket | (Trusted: nodes and the bucket's owner control the cluster) |
 | Whoever can write the bucket | Everything: data, deploys, the cluster secret | (Trusted) |
 
@@ -40,7 +40,7 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
 | Guest | Host resources (handles) held at once | 4,096 | `wasmkeep-server/src/guest_tables.rs` (`MAX_GUEST_RESOURCES`) |
 | Guest | A `wasi:http` `fields`, and an outbound response's head or trailers | 64 KiB | `guest_tables.rs` (`MAX_GUEST_FIELDS_BYTES`) |
 | Guest | `actors.call` headers, path and headers, chain | 96, 62 KiB, 16 callers | `wasmkeep-server/src/actor/routing.rs` (`MAX_CALL_*`) |
-| Guest | Event CPU, SQL CPU, wall clock | 50 ms, 2 s, 30 s | `wasmkeep-server/src/actor.rs` (`wall_per_event`), `wasmkeep-storage/src/db.rs` (`max_sql_cpu_per_event`); the front's CPU is `front.rs` (`DEFAULT_CPU_BUDGET`) |
+| Guest | Event CPU, SQL CPU, wall clock | 50 ms, 2 s, 30 s; the last two do not bound the computation of a single row of SQL | `wasmkeep-server/src/actor.rs` (`wall_per_event`), `wasmkeep-storage/src/db.rs` (`max_sql_cpu_per_event`); the front's CPU is `front.rs` (`DEFAULT_CPU_BUDGET`) |
 | Guest | Log lines: per instance, per app, per process | 50, 1,000, 5,000 a second; 4,096 bytes a line | `wasmkeep-server/src/guest_log.rs` |
 | Actor | Outbound HTTP in flight, name lookups | 16 (256 per node), 4 (32 per node); half of each node budget per app with several apps; none past the event | [concepts](concepts.md) |
 | Actor | Database size, value, query result | 1 GiB, 16 MiB, 16 MiB | `wasmkeep-storage/src/db.rs` (`max_db_bytes`, `max_value_bytes`, `max_result_bytes`) |
@@ -104,7 +104,8 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
 - `x-wasmkeep-*` headers from clients are stripped or ignored: only the host
   sets who is calling. None reaches the front, none the front sets reaches
   the client, and none a guest sets on `actors.call` reaches the callee (but the
-  SDKs' four key-value and queue headers, which the host gives no meaning).
+  SDKs' five headers for key-value stores, queues and sharded maps, which the
+  host gives no meaning).
 
 **Who may create an actor** (ADR 0010): per class, `open` (default),
 `existing` (outside requests reach only existing actors; nothing is created
@@ -218,8 +219,10 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   pragmas from an allow-list; defensive mode; `trusted_schema=OFF`. Any
   other authorizer action is refused.
 - Host tables (`_wasmkeep_*`) invisible to guests: a guest can neither read
-  nor write them, nor give a table, view, index or trigger such a name,
-  rename onto one, or declare a foreign key to a host table. Their names and
+  nor write them, nor give a table, view, index or trigger such a name or
+  `_wasmkeep` itself (a virtual table so named would have its module's own
+  tables under the prefix), rename onto one, or declare a foreign key to a
+  host table. Their names and
   schema (not their rows) show in `sqlite_master`, which stays readable:
   guests read their own schema there (a migration checks which tables
   exist). Host statements run with
@@ -241,9 +244,12 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   budget counts text/blob payloads after UTF-8 replacement, column names
   once, and conservative result/row/cell, allocation and vector-capacity
   overhead, including empty values ([details](concepts.md#storage)). A statement
-  is stopped at the event's wall clock and SQL CPU budget, checked between
-  steps of SQLite's virtual machine and inside `instr`, `replace`, `trim`,
-  `LIKE` and `GLOB`. These are the host's, with SQLite's answers, and match
+  is stopped once it has run for as long as an event may take (the wall
+  clock's 30 s, counted from the statement's own start) or once the event's
+  SQL CPU budget is used, whichever comes first. Both are checked where a
+  loop of the statement turns and where it returns a row, every 100 steps of
+  SQLite's virtual machine and at most once a millisecond, and inside
+  `instr`, `replace`, `trim`, `LIKE` and `GLOB`. These are the host's, with SQLite's answers, and match
   without recursion, also on the offline connections that verify, read and
   inspect exports (their `integrity_check` recomputes a guest's indexes,
   under the same 5 s deadline). SQLite's own `LIKE` and `GLOB` can narrow
@@ -255,8 +261,14 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   `LIKE` on any other column never used an index. A stop inside one
   of these functions fails the statement only; it does not roll back the
   guest's open transaction (a stop between steps of a statement that writes
-  does). Another single step over a large value is not interrupted, so a
-  statement can still overrun the budgets by as long as such a step takes.
+  does). **The computation of a single row is bounded by neither budget.** It is
+  not interrupted, and only the cap on instructions below ends it: that
+  allows hours, not seconds. Until then it holds a thread of the node and
+  its actor, and a drain of the node waits for it. So the SQL limits do not
+  protect a node from code you do not trust. The end of an event's wall
+  clock does not stop its running statement either: the event's answer and
+  the actor's next event wait until the statement ends or reaches one of
+  its own limits.
   Host statements have the same wall-clock limit.
 - At most 2,000,000 instructions per compiled statement (past it,
   `quota-exceeded`). SQLite's own limits on columns, function arguments,
@@ -365,7 +377,11 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   without a cluster listener are not used (their actors get a 503 from
   this node), and TLS peers are never reached in plaintext. The forwarded
   header gives no privilege on any port: it only stops a request being
-  forwarded again.
+  forwarded again. On the public port of a node that refuses plaintext, and
+  of a node without a cluster, where no node forwards anything, what a
+  client sends under the forward's names is removed first: the request is
+  routed, counted by the ingress limits and seen by the actor as if it had
+  none.
 - An app is two prefixes, `apps/<tenant>/<app>/` (deploys and secrets)
   and `state/<tenant>/<app>/` (its actors' state), so several apps of one
   tenant can share a bucket prefix without sharing an actor
@@ -396,7 +412,8 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
 `--env CLASS=FILE` (`NAME=value` files, readable only by the server: on
 Unix a file is refused at start if other users can open it, if its group
 can write it, or if its group can read it while it is the server's user's
-own. So `0600` the server's user's, or `0640` another user's (root's)
+own (a server running as root does read root's file that its group can
+read). So `0600` the server's user's, or `0640` another user's (root's)
 with the server's group, which the service cannot rewrite. The same holds for `--front-env`
 files and for `wasmkeep dev`'s local values, which are read with a
 warning on a filesystem that keeps no file modes). A `--connection` or
@@ -405,7 +422,8 @@ same rule from 0.18: one that fails it is refused at start, where 0.17 read
 it with a warning. A secret mounted by Kubernetes or Docker Swarm fails it
 unless [its mode is set](deploy/where-to-run.md#secret-files-in-a-container).
 A file of bucket credentials given to `backup --to-env`, `--from-env` or
-`actor restore --from-env` is read with a warning when it fails the rule.
+`actor restore --from-env`, or of secrets given to `secrets set --file` or
+`secrets reset --from`, is read with a warning when it fails the rule.
 Values never reach the data directory, the bucket or the logs; parse errors
 name the file and line, never the value.
 

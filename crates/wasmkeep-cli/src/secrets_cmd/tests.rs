@@ -393,6 +393,30 @@ fn a_set_with_the_front_is_refused_while_a_node_cannot_read_it() {
     assert!(refuse_front(true, &front, &old, "acme", "shop").is_ok());
 }
 
+/// A file of secrets that others can open is read, with one warning that
+/// names it and the fix and holds nothing of it.
+#[cfg(unix)]
+#[test]
+fn a_file_of_secrets_others_can_open_is_read_with_a_warning() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"api KEY 6\nhidden\n").unwrap();
+    for (mode, warned) in [(0o600, false), (0o400, false), (0o644, true), (0o604, true)] {
+        std::fs::set_permissions(file.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        let mut said = Vec::new();
+        let set = super::read_set(file.path(), |w| said.push(w.to_owned())).unwrap();
+        assert_eq!(set.class("api").unwrap()["KEY"], "hidden");
+        assert_eq!(said.len(), usize::from(warned), "{mode:o}: {said:?}");
+        for text in said {
+            assert!(
+                text.contains(&format!("chmod 600 {}", file.path().display())),
+                "{text}"
+            );
+            assert!(!text.contains("hidden") && !text.contains("KEY"), "{text}");
+        }
+    }
+}
+
 #[test]
 fn secret_inputs_stop_one_byte_after_the_limit() {
     struct Endless(usize);
@@ -414,11 +438,11 @@ fn secret_inputs_stop_one_byte_after_the_limit() {
     assert!(value_from(&b"\xff"[..]).is_err());
     let file = tempfile::NamedTempFile::new().unwrap();
     file.as_file().set_len(limit as u64 + 1).unwrap();
-    let error = super::read_set(&file.path().to_owned()).unwrap_err();
+    let error = super::read_set(file.path(), |w| panic!("{w}")).unwrap_err();
     assert!(error.to_string().contains("too large"));
     std::fs::write(file.path(), b"api KEY 1\nv\n").unwrap();
     assert_eq!(
-        super::read_set(&file.path().to_owned())
+        super::read_set(file.path(), |w| panic!("{w}"))
             .unwrap()
             .class("api")
             .unwrap()["KEY"],

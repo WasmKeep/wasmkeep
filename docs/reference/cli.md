@@ -627,7 +627,7 @@ Usage: `wasmkeep secrets set [OPTIONS] --bucket <BUCKET> --app <APP> --key <KEYS
 | `--class <CLASS>` |  | The class, with NAME (value from stdin) |
 | `--front` |  | The front's secret NAME (ADR 0023), read with `env.get` by the app's front (value from stdin) |
 | `--connection <NAME>` |  | The URL of the app's connection NAME (ADR 0032), from stdin: the whole `postgres://` URL, read by the node alone, never by `env.get`. |
-| `--file <FILE>` |  | Several secrets at once, in the sealed format (`<class> <name> <length>\n<value>\n` per secret; `_front` as the class for the front's, `_connection` for a connection's URL) |
+| `--file <FILE>` |  | Several secrets at once, in the sealed format (`<class> <name> <length>\n<value>\n` per secret; `_front` as the class for the front's, `_connection` for a connection's URL). |
 
 #### `wasmkeep secrets unset`
 

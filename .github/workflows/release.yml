@@ -161,7 +161,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           [ "$REF_TYPE" = tag ] || { echo "not a tag: nothing to wait for"; exit 0; }
-          [[ $TAG =~ ^v([0-9]+\.[0-9]+)\.[0-9]+ ]] || { echo "::error::$TAG is not vX.Y.Z"; exit 1; }
+          [[ $TAG =~ ^v([0-9]+\.[0-9]+)\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::$TAG is not vX.Y.Z"; exit 1; }
           line=${BASH_REMATCH[1]}
           # The rule, the same in publish.yml and scripts/release.sh
           # (scripts/ci-gate.sh, docs/releasing.md): among the CI runs for

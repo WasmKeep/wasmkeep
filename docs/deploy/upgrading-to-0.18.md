@@ -133,3 +133,24 @@ with a firewall on the machine or by binding them to `127.0.0.1`.
 
 In a cluster, each node refuses its own addresses only: give each node its
 own, or all of them to every node.
+
+## A table named `_wasmkeep`
+
+The name `_wasmkeep` is reserved from 0.18, as names starting with
+`_wasmkeep_` are. If an actor of yours has a table so named, it opens as
+before and its rows can be read and written, but three statements that name
+it are refused with `not-allowed`: `CREATE TABLE IF NOT EXISTS _wasmkeep`,
+`ALTER TABLE _wasmkeep RENAME TO ...` and
+`ALTER TABLE _wasmkeep RENAME COLUMN ...`. The first is often in `on-init`,
+where a refusal keeps the actor from starting.
+
+Give the table another name in a deploy before the upgrade, with
+`ALTER TABLE _wasmkeep RENAME TO mine`. From 0.18, copy it instead, declaring
+the new table as the old one was, since `CREATE TABLE ... AS SELECT` keeps
+no key, default or index:
+
+```sql
+CREATE TABLE mine (id INTEGER PRIMARY KEY, value TEXT);  -- your columns
+INSERT INTO mine SELECT * FROM _wasmkeep;
+DROP TABLE _wasmkeep;
+```

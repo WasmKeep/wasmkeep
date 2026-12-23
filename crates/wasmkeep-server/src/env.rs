@@ -173,6 +173,17 @@ pub fn check_credentials_file(file: &std::fs::File, path: &Path) -> Result<Optio
     }))
 }
 
+/// A warning if a file of an app's secrets (`secrets set --file`, `secrets
+/// reset --from`) is not private, by the same rule; it is read all the same.
+///
+/// # Errors
+/// The file's owner and mode cannot be read.
+pub fn check_secrets_file(file: &std::fs::File, path: &Path) -> Result<Option<String>, String> {
+    // Read by a command, not mounted for a server: as for `dev`.
+    Ok(open_file(file, path, true)?
+        .map(|(who, fix)| format!("{}: {who}; it holds secrets: {fix}", path.display())))
+}
+
 /// What makes the file of secrets at `path` private, for a server running
 /// as `euid` and `egid`. A mounted secret is another user's (root's) and
 /// cannot be changed from inside the container, so for a server (not
