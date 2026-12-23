@@ -75,24 +75,27 @@ fn a_re_acquire_carries_the_frozen_head() {
     let carried = heads.prepare("owners/x", Some(&record(None, 5)), 6, "a", "i1");
     assert_eq!(carried.map(|r| r.head), Some(at(5, 12)));
     // Transferred to the hold of generation 6: the entry is its.
-    heads.transferred("owners/x", 6);
+    heads.transferred("owners/x");
     assert!(heads.is_empty());
 }
 
 /// Review S2: an absent record (the app deleted and recreated, or
-/// replaced by a whole-app restore, which removes every record) drops
-/// the entry: its history is gone, and a floor kept from it would
-/// refuse the actor forever.
+/// replaced by a whole-app restore, which removes every record) carries
+/// nothing: the entry's history is gone, and a floor kept from it would
+/// refuse the actor forever. The entry goes once that acquisition's write
+/// lands, not before: a stale read shows no record either (#800).
 #[test]
-fn an_absent_record_drops_local_evidence() {
+fn an_absent_record_carries_nothing_and_its_acquisition_drops_the_entry() {
     let mut heads = LocalHeads::default();
     heads.register(&hold(5, Some(at(5, 12)), None));
     assert!(heads.prepare("owners/x", None, 1, "a", "i1").is_none());
+    assert_eq!(heads.get("owners/x").map(|e| e.generation), Some(5));
+    heads.transferred("owners/x");
     assert!(heads.is_empty());
 }
 
-/// Case 16: another holder at a higher generation, or a release there
-/// this process never tried, retires the entry; a record naming this
+/// Case 16: another holder at the entry's generation or above, or a release
+/// above it that this process never tried, retires the entry; a record naming this
 /// process, or a release at a generation it tried (its own unresolved
 /// acquisition), does not.
 #[test]
@@ -158,7 +161,8 @@ fn only_a_remote_successor_retires_local_evidence() {
             .prepare("owners/x", Some(&record(None, 6)), 7, "a", "i1")
             .is_some()
     );
-    // Same or lower generation, another holder: kept.
+    // Another holder at the entry's own generation (#800): this process
+    // wrote that one, so this is another incarnation's record.
     let mut heads = fresh();
     assert!(
         heads
@@ -169,82 +173,78 @@ fn only_a_remote_successor_retires_local_evidence() {
                 "a",
                 "i1"
             )
-            .is_some()
+            .is_none()
     );
+    assert!(heads.is_empty());
 }
 
-/// A record below the entry's generation was written by another
-/// incarnation of the key (the app deleted and created again between
-/// two reads, its record gone and written anew): its history is not
-/// the entry's, so the entry is retired, whoever the record names, and
-/// the acquisition carries nothing of it (neither its floor nor its
-/// `set-at`, which would be at or above the new generation).
+/// A record below the entry's generation (another incarnation's, or a
+/// stale read): whoever it names, the acquisition carries nothing of the
+/// entry, neither its floor nor its `set-at`, which would be at or above
+/// the new generation. The entry stays: the next acquisition, reading the
+/// current record, carries it (#800).
 #[test]
-fn a_record_below_the_entrys_generation_retires_it() {
+fn a_record_below_the_entrys_generation_carries_nothing_and_keeps_it() {
     for holder in [None, Some(("b", "i2")), Some(("a", "i1"))] {
         let mut heads = LocalHeads::default();
         heads.register(&hold(7, Some(at(7, 12)), None));
+        let stale = record(holder, 2);
         assert!(
             heads
-                .prepare("owners/x", Some(&record(holder, 2)), 3, "a", "i1")
+                .prepare("owners/x", Some(&stale), 3, "a", "i1")
                 .is_none(),
             "{holder:?}"
         );
-        assert!(heads.is_empty(), "{holder:?}");
+        // Its write never lands.
+        heads.finished("owners/x", 3);
+        let current = record(Some(("a", "i1")), 7);
+        let carried = heads.prepare("owners/x", Some(&current), 8, "a", "i1");
+        assert_eq!(carried.map(|r| r.head), Some(at(7, 12)), "{holder:?}");
     }
 }
 
-/// A reserved entry (an acquisition that read it is unfinished) is
-/// retired by a record below its generation too, as by a remote
-/// successor: the unfinished acquisition's later end, and the old
-/// hold's release landing, leave nothing behind.
+/// A write that lands over a record below the entry proves the entry
+/// another incarnation's, at whatever generation it lands: the entry goes,
+/// reserved or not, and what is left of the earlier incarnation (an
+/// unfinished acquisition, the old hold's release) changes nothing of the
+/// new hold's entry.
 #[test]
-fn a_reserved_entry_is_retired_by_a_record_below_it() {
-    let mut heads = LocalHeads::default();
-    heads.register(&hold(7, Some(at(7, 12)), None));
-    let mine = record(Some(("a", "i1")), 7);
-    assert!(
-        heads
-            .prepare("owners/x", Some(&mine), 8, "a", "i1")
-            .is_some()
-    );
-    assert_eq!(heads.get("owners/x").map(|e| e.reserved), Some(1));
-    assert!(
-        heads
-            .prepare("owners/x", Some(&record(None, 2)), 3, "a", "i1")
-            .is_none()
-    );
-    assert!(heads.is_empty());
-    heads.finished("owners/x");
-    heads.released("owners/x", 7);
-    assert!(heads.is_empty());
-}
-
-/// After the retire, the new incarnation's hold registers its own
-/// entry (an entry of a higher generation would have kept it out), and
-/// the next acquisition carries that one, set below its generation.
-#[test]
-fn the_new_incarnations_hold_registers_after_the_retire() {
-    let mut heads = LocalHeads::default();
-    heads.register(&hold(7, Some(at(7, 12)), None));
-    assert!(
-        heads
-            .prepare("owners/x", Some(&record(None, 2)), 3, "a", "i1")
-            .is_none()
-    );
-    heads.register(&hold(3, Some(at(3, 4)), None));
-    assert_eq!(heads.get("owners/x").map(|e| e.generation), Some(3));
-    let carried = heads.prepare(
-        "owners/x",
-        Some(&record(Some(("a", "i1")), 3)),
-        4,
-        "a",
-        "i1",
-    );
-    assert_eq!(carried.map(|r| (r.head, r.set_at)), Some((at(3, 4), 3)));
-    // The old hold's release landing late does not touch it.
-    heads.released("owners/x", 7);
-    assert_eq!(heads.get("owners/x").map(|e| e.generation), Some(3));
+fn a_landed_acquisition_drops_the_entry_of_another_incarnation() {
+    for (below, landed) in [(2, 3), (6, 7)] {
+        let mut heads = LocalHeads::default();
+        heads.register(&hold(7, Some(at(7, 12)), None));
+        let mine = record(Some(("a", "i1")), 7);
+        assert!(
+            heads
+                .prepare("owners/x", Some(&mine), 8, "a", "i1")
+                .is_some()
+        );
+        assert!(
+            heads
+                .prepare("owners/x", Some(&record(None, below)), landed, "a", "i1")
+                .is_none()
+        );
+        heads.transferred("owners/x");
+        assert!(heads.is_empty());
+        // The new hold ends: its own entry, carried by the next one.
+        heads.register(&hold(landed, Some(at(landed, 4)), None));
+        let theirs = record(Some(("a", "i1")), landed);
+        let carried = heads.prepare("owners/x", Some(&theirs), landed + 1, "a", "i1");
+        assert_eq!(
+            carried.map(|r| (r.head, r.set_at)),
+            Some((at(landed, 4), landed))
+        );
+        // Its release lands while it is reserved: only the end of its own
+        // acquisition drops it, not that of the earlier entry's.
+        heads.released("owners/x", landed);
+        assert_eq!(heads.len(), 1);
+        if landed + 1 != 8 {
+            heads.finished("owners/x", 8);
+            assert_eq!(heads.len(), 1, "the earlier entry's reservation");
+        }
+        heads.finished("owners/x", landed + 1);
+        assert!(heads.is_empty());
+    }
 }
 
 /// A release that lands while an acquisition that read the entry is
@@ -266,9 +266,9 @@ fn a_reserved_entry_outlives_its_release() {
             .prepare("owners/x", Some(&record(None, 5)), 6, "a", "i1")
             .is_some()
     );
-    heads.finished("owners/x");
+    heads.finished("owners/x", 6);
     assert_eq!(heads.len(), 1, "one reservation left");
-    heads.finished("owners/x");
+    heads.finished("owners/x", 6);
     assert!(heads.is_empty());
 }
 

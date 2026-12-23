@@ -660,9 +660,10 @@ the implementation judged each difference acceptable:
   listed and the base links back to it through listed segments (each
   naming its parent generation). No checksum is compared at the floor on
   that route; nothing below the base is replayed.
-- **Local evidence** is dropped when the ownership record is absent
+- **Local evidence** is not carried when the ownership record is absent
   (only a delete and recreate or a whole-app restore removes one, and
-  either removes the history it names).
+  either removes the history it names), and goes once that acquisition
+  lands (hardening of 2026-12-23).
 - **Known limit:** a clean stop gives each actor 3 s for its release,
   then writes the node lease `released`; actors whose release has not
   landed take the crash path, with the floor last recorded.
@@ -929,9 +930,9 @@ Follow-ups from the review of the build:
   idle expiry and `delete-self` write a reset at the next transaction and
   keep the record. Only `app delete` then `--recreate` removes both the
   record and the history, and generations may start again from 1; no
-  floor survives it (the record is gone, and local evidence is dropped
-  on an absent record, or on a record below its generation: see
-  "Hardening (2026-12-18)" below).
+  floor survives it (the record is gone, and local evidence is not
+  carried over an absent record, or one below its generation: see the two
+  "Hardening" sections below).
 
 - **Case 10 scoped (2026-11-17): liveness, not built.** The structural
   route indeed compares no checksum at the floor, but a local file is used
@@ -990,12 +991,96 @@ that returned a lower generation would drop the entry early. That fails
 open: the acquisition carries less evidence, never another
 incarnation's.
 
-Left open (#800): a recreated record that has reached the entry's
-generation or above is not told apart (a partial close: also retire on a
-record at the entry's generation naming another holder); and a stronger
-design would carry nothing on a lower read but drop the entry only once
-that acquisition's write lands or its hold registers.
+Superseded in part by "Hardening (2026-12-23)" below: a lower or absent
+record no longer drops the entry at the read.
 
-Tested in `local_heads::tests`: `a_record_below_the_entrys_generation_retires_it`,
-`a_reserved_entry_is_retired_by_a_record_below_it` and
-`the_new_incarnations_hold_registers_after_the_retire`.
+## Hardening (2026-12-23): evidence goes when the write lands
+
+Two things were left open above (#800). Built in `0.18.1`; nothing changes
+in the records.
+
+**What went wrong.**
+
+1. *Dropped on a read.* `LocalHeads::prepare` dropped an entry as soon as
+   it read no record, or one below the entry. A stale read shows the same.
+   The write that follows conflicts, but the evidence was gone: the next
+   acquisition, reading the current record while the old hold's release was
+   still pending, carried only what that record says, which can be less than
+   what this process acknowledged. Worse, with a read stale by exactly one
+   generation, the write tried is byte for byte the ended hold's own record.
+   The read after the conflict found it and took it for its own landing: a
+   hold on a record whose release was under way.
+2. *Carried into another incarnation.* On a node without `--app` whose
+   records were removed by hand, a recreated record held by another node at
+   the entry's own generation kept the entry, floor and `set-at` included.
+
+**The rules.** An entry goes only:
+
+- **when an acquisition of this process lands**, whatever the entry's
+  generation. Either the new hold inherited it, or the write landed over a
+  record that is absent or below it: conditional on that read, it lands only
+  if the read was current, and then the record is another incarnation's.
+  Until it lands the acquisition carries nothing of the entry, and the entry
+  stays;
+- **when its hold's release lands**: the bucket's record carries it;
+- **when the record names another holder at the entry's generation or
+  above**, or names nobody above it at a generation this process never
+  tried. Such a record cannot come from a stale read. At the entry's own
+  generation it is another incarnation's: this process wrote that one.
+
+The entry is told of a landing before the new hold is registered, so a
+lapse at that instant leaves the new hold's entry, not none.
+
+**An ended hold's record is never a later attempt's write.** This does not
+rest on the evidence: a hold that ended unverified leaves none, and its
+record taken for a landing gives two owners all the same (its release lands
+under the live hold, and another node acquires). `Owners` keeps, by key, the
+newest generation at which it gave a hold or sent a release, until the
+record is known to name this process there no more. An acquisition looks at
+it before its first read. If its write conflicts and the record read back
+names this process at the generation tried, and that generation was already
+its own, the read before the write was stale, since generations only rise:
+no hold is given, nothing is left to resolve, and the actor's next event
+acquires again.
+
+What this promises: one stale read before the write gives no hold, however
+the ended hold ended and wherever its release is. What it does not: it
+judges on the read after the conflict. If that one is stale too, and the
+release has landed since, the record it shows is no longer known as this
+process's own, and passes for a landing. Nothing in the record tells the
+two apart: the body is the same, a store may derive the version from the
+body, and the epoch of a hold is not in it. A nonce for each acquisition in
+the record would, whatever is stale. It is a new version of the record
+(`wasmkeep-owner 4`), which older nodes cannot read, behind an upgrade
+floor; not worth it for buckets that are not supported.
+
+An acquisition's reservation of an entry is kept by the generation it
+tried: one that carried an earlier entry of the key ends no reservation of
+the present one.
+
+**The limit that stays.** A recreated record that names nobody, at the
+entry's generation or at one this process tried while it kept the entry,
+cannot be told from this process's own release: the resolver of an
+unanswered acquisition can release a generation with less than its hold
+froze, so what the record carries does not tell them apart either. The
+entry is then carried. That is the safe side: the actor can be refused (a
+floor its history does not have), and never serves less than it
+acknowledged. It takes removing `state/default/default/` by hand while a
+node of the implicit app runs, which is not supported: the nodes are stopped
+first ([deleting an app](../cluster-operations.md#deleting-an-app)). Every
+other app's nodes acquire nothing once it was deleted or created again. A
+marker for the implicit app would close it, at the price of a read of it by
+every node without `--app`; it is not worth one.
+
+GETs of ownership records must still be strongly consistent (see
+Decision). These rules make one stale read harmless to the evidence; they
+do not make a store with stale reads supported.
+
+Tested in `local_heads::tests` (each rule alone), in
+`node_lease::tests` (an ended hold's record), on a node over a store with
+one stale read (`cluster::tests`), and in
+`sim/tests/madsim_local_heads.rs`: one stale read of any earlier version of
+the record, or none, and a record removed and written anew up to the
+entry's generation. Caught there: dropping at the read, keeping an entry
+past a landing, taking the ended hold's record for a write, and carrying a
+superseded entry.

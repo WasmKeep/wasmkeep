@@ -1,8 +1,9 @@
 //! A node's local evidence of each actor's acknowledged head ([ADR 0035],
 //! section 2): the head each ended, parked or pending hold froze, kept by
-//! actor key from the moment the hold ends until a successor here
-//! inherits it, its release lands, or a fresh read of the record proves a
-//! remote successor ([`LocalHeads::prepare`]).
+//! actor key from the moment the hold ends until an acquisition here lands
+//! (the new hold inherited it, or proved it another incarnation's), its
+//! release lands, or a read of the record proves that another holder came
+//! after it ([`LocalHeads::prepare`]).
 //!
 //! An acquisition reads it under the actor's lock, after the record's
 //! authoritative read and before its conditional write (the preparation
@@ -10,8 +11,13 @@
 //! process re-acquire never starts from less than what this process
 //! acknowledged, even while its release is still queued, in flight or
 //! pending, or the hold is parked. The new hold carries the requirement
-//! ([`crate::hold_cell::HoldHead::inherited`]); once it is registered the
-//! entry is transferred to it ([`LocalHeads::transferred`]).
+//! ([`crate::hold_cell::HoldHead::inherited`]); once its write has landed
+//! the entry is transferred to it ([`LocalHeads::transferred`]).
+//!
+//! A read that shows no record, or one below the entry, is another
+//! incarnation's or stale, and does not say which: nothing is carried, and
+//! the entry stays until that acquisition's conditional write lands, which
+//! a stale read's never does.
 //!
 //! Process-local: a crash loses it (ADR 0035, section 4). Until the record
 //! itself carries the head (`wasmkeep-owner 2` written on release), this
@@ -232,10 +238,13 @@ pub struct LocalHead {
     /// process's own unresolved acquisition, which inherited nothing it
     /// could publish, so it retires nothing.
     attempts: Vec<u64>,
-    /// Acquisitions that read it and have not finished (registered,
-    /// failed, or their unresolved write resolved): while any lasts, a
-    /// landed release only marks it ([`LocalHeads::released`]).
-    reserved: u32,
+    /// The generations tried by the acquisitions that carry it and have not
+    /// finished (landed, failed, or their unresolved write resolved), one
+    /// each: while any lasts, a landed release only marks it
+    /// ([`LocalHeads::released`]). By generation, so that an acquisition
+    /// that carried an earlier entry of the key ends no reservation of this
+    /// one: every one of this entry tried a generation above it.
+    reserved: Vec<u64>,
     /// The release of its hold landed while it was reserved.
     released: bool,
 }
@@ -268,7 +277,7 @@ impl LocalHeads {
                         generation: hold.generation,
                         requirement,
                         attempts: Vec::new(),
-                        reserved: 0,
+                        reserved: Vec::new(),
                         released: false,
                     },
                 );
@@ -278,24 +287,33 @@ impl LocalHeads {
 
     /// The preparation of an acquisition of `key` at `attempted`, after
     /// the authoritative read found `record` (`None`: absent) and before
-    /// the conditional write: retires the entry if the record proves a
-    /// remote successor, then returns the requirement the acquisition
-    /// carries.
+    /// the conditional write: the requirement the acquisition carries, its
+    /// entry reserved for it until [`Self::finished`] or
+    /// [`Self::transferred`]. `None` reserves nothing.
     ///
-    /// Proof of a remote successor: the record, freshly read and decoded,
-    /// names another holder (not this node's process `node`/`instance`) at
-    /// a strictly higher generation than the entry's, or names nobody at a
-    /// strictly higher generation that this process never tried. A record
-    /// at the same generation and (by the caller never calling this) an
-    /// unreadable one or a failed read prove nothing. An absent record
-    /// drops the entry: only a delete, a whole-app replacement or a
-    /// removal (ADR 0054) removes a record, and each removes the history
-    /// it names. So does a record at a lower generation, whoever it names:
-    /// a key's generations only rise, so it was written after such a
-    /// removal (the app created again between two reads), and the entry's
-    /// history, floor and `set-at` are another incarnation's. A record
-    /// naming this process at a higher generation is its own unresolved
-    /// acquisition: it inherited the entry, and keeps it.
+    /// The entry goes at once only on a proof no later read can undo: the
+    /// record names another holder (not this node's process
+    /// `node`/`instance`) at the entry's generation or above, or names
+    /// nobody at a strictly higher generation that this process never
+    /// tried. Above it, that is a remote successor. At the entry's own
+    /// generation it is another incarnation of the key (#800): this process
+    /// wrote that generation, and only one holder can.
+    ///
+    /// An absent record, or one below the entry's generation, whoever it
+    /// names, is another incarnation's too, if the read is current: only a
+    /// delete, a whole-app replacement or a removal (ADR 0054) removes a
+    /// record, each with the history it names, and a key's generations only
+    /// rise. The acquisition then carries nothing, neither floor nor
+    /// `set-at`. But a stale read looks the same, so the entry stays, and
+    /// goes once the acquisition's write has landed
+    /// ([`Self::transferred`]): conditional on what was read, a stale read's
+    /// never does.
+    ///
+    /// A record naming this process at a higher generation is its own
+    /// unresolved acquisition: it inherited the entry, and keeps it. A
+    /// record released at the entry's generation, or at one this process
+    /// tried, may be its own, and keeps it too. The caller never calls this
+    /// for an unreadable record or a failed read: they prove nothing.
     pub fn prepare(
         &mut self,
         key: &str,
@@ -304,32 +322,20 @@ impl LocalHeads {
         node: &str,
         instance: &str,
     ) -> Option<Requirement> {
-        // An absent record (review S2): the app was deleted and recreated,
-        // or replaced by a whole-app restore, which removes every record;
-        // the history the entry names is gone.
-        if record.is_none() {
+        let entry = self.by_key.get(key)?;
+        let record = record.filter(|r| r.generation >= entry.generation)?;
+        let succeeded = match &record.holder {
+            Some((n, i)) => !(n == node && i == instance),
+            None => {
+                record.generation > entry.generation && !entry.attempts.contains(&record.generation)
+            }
+        };
+        if succeeded {
             self.by_key.remove(key);
             return None;
         }
-        if let (Some(entry), Some(record)) = (self.by_key.get(key), record) {
-            let retired = if record.generation < entry.generation {
-                // Another incarnation's record (#684): generations of one
-                // key never go down.
-                true
-            } else if record.generation > entry.generation {
-                match &record.holder {
-                    Some((n, i)) => !(n == node && i == instance),
-                    None => !entry.attempts.contains(&record.generation),
-                }
-            } else {
-                false
-            };
-            if retired {
-                self.by_key.remove(key);
-            }
-        }
         let entry = self.by_key.get_mut(key)?;
-        entry.reserved = entry.reserved.saturating_add(1);
+        entry.reserved.push(attempted);
         if !entry.attempts.contains(&attempted) {
             if entry.attempts.len() >= ATTEMPTS_KEPT {
                 entry.attempts.remove(0);
@@ -339,28 +345,32 @@ impl LocalHeads {
         Some(entry.requirement)
     }
 
-    /// An acquisition that [prepared](Self::prepare) with `key`'s entry
-    /// failed, or its unresolved write was resolved, without a hold to
-    /// inherit the entry: its reservation ends.
-    pub fn finished(&mut self, key: &str) {
-        if let Some(e) = self.by_key.get_mut(key) {
-            e.reserved = e.reserved.saturating_sub(1);
-            if e.reserved == 0 && e.released {
+    /// The acquisition of `key` at `attempted` failed, or its unresolved
+    /// write was resolved, without a hold to inherit the entry: its
+    /// reservation ends, if [`Self::prepare`] gave it one of this entry.
+    pub fn finished(&mut self, key: &str, attempted: u64) {
+        if let Some(e) = self.by_key.get_mut(key)
+            && let Some(at) = e.reserved.iter().position(|g| *g == attempted)
+        {
+            e.reserved.swap_remove(at);
+            if e.reserved.is_empty() && e.released {
                 self.by_key.remove(key);
             }
         }
     }
 
-    /// A hold at `generation` inherited the entry and is registered: the
-    /// entry is its now, and it registers its own when it ends.
-    pub fn transferred(&mut self, key: &str, generation: u64) {
-        if self
-            .by_key
-            .get(key)
-            .is_some_and(|e| e.generation < generation)
-        {
-            self.by_key.remove(key);
-        }
+    /// The write of an acquisition of `key` landed, and its hold is about
+    /// to be registered: whatever entry the key has ends. Either the hold
+    /// inherited it, and registers its own when it ends, or the write
+    /// proved it another incarnation's (see [`Self::prepare`]), at whatever
+    /// generation. Called before the hold is registered: an entry the new
+    /// hold itself leaves must not be the one that goes.
+    ///
+    /// Never for the record of a hold that ended here, met after a stale
+    /// read: `Owners` gives no hold on it
+    /// ([`crate::node_lease::AcquireError::StaleRecord`]).
+    pub fn transferred(&mut self, key: &str) {
+        self.by_key.remove(key);
     }
 
     /// The release of the hold at `generation` landed. Its entry ends
@@ -369,7 +379,7 @@ impl LocalHeads {
     /// inherit it.
     pub fn released(&mut self, key: &str, generation: u64) {
         match self.by_key.get_mut(key) {
-            Some(e) if e.generation == generation && e.reserved > 0 => e.released = true,
+            Some(e) if e.generation == generation && !e.reserved.is_empty() => e.released = true,
             Some(e) if e.generation == generation => {
                 self.by_key.remove(key);
             }
