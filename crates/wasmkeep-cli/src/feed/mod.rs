@@ -62,11 +62,12 @@ pub struct Args {
     /// during a key change. Readable by its owner only.
     #[arg(long = "secrets-key", value_name = "FILE")]
     secrets_keys: Vec<PathBuf>,
-    /// Go on although `state-keys/current`, which says how the app is
-    /// encrypted, went back since an earlier poll: for one that was written
-    /// again on purpose. Prints both, and is needed for one poll.
-    #[arg(long, requires = "secrets_keys")]
-    accept_current: bool,
+    /// Accept that `state-keys/current`, which says how the app is encrypted,
+    /// went back since an earlier poll: LINE is the one the refusal shows, and
+    /// no other is accepted. For one poll, after it was written again on
+    /// purpose: with nothing that went back, the poll is refused.
+    #[arg(long, value_name = "LINE", requires = "secrets_keys")]
+    accept_current: Option<String>,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -273,7 +274,7 @@ async fn poll_inner(
     }
     // Copies of actor data land here: this account's alone (0700).
     wasmkeep_storage::prepare_data_root(&scratch)?;
-    let stood = went_back(note(&db, STANDS)?, &opener, args.accept_current).await?;
+    let stood = went_back(note(&db, STANDS)?, &opener, args.accept_current.as_deref()).await?;
     set_note(&db, STANDS, stood.as_deref())?;
     let warning = opener.warning().await;
     if note(&db, WARNED)? != warning {
@@ -583,14 +584,25 @@ fn set_note(db: &Connection, key: &str, value: Option<&str>) -> anyhow::Result<(
 /// `before`: refused if it is behind (ADR 0051, section 8, rule 2). The bucket
 /// does not tell that an older line was put back, or that all of it was
 /// deleted; the feed's own state does.
+///
+/// `accept` is the one line that is taken all the same: what an operator saw
+/// in the refusal. A line that changed since is another, and an argument that
+/// was left in a scheduler accepts nothing later.
 async fn went_back(
     before: Option<String>,
     opener: &history::Opener,
-    accept: bool,
+    accept: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     let now = opener.stands().await;
     let written = |of: Current| {
         serde_json::json!([of.number, of.oldest, of.used == Use::SealedOnly]).to_string()
+    };
+    let line = |of: Current| {
+        let used = match of.used {
+            Use::SealedOnly => "sealed-only",
+            Use::Sealed | Use::Unused => "sealed",
+        };
+        format!("{}:{}:{used}", of.number, of.oldest)
     };
     let shown = |of: Current| {
         let plain = match of.used {
@@ -600,7 +612,16 @@ async fn went_back(
         let (number, oldest) = (of.number, of.oldest);
         format!("data key {number}, none accepted below {oldest}, {plain}")
     };
+    let nothing_to_accept = || {
+        ensure!(
+            accept.is_none(),
+            "--accept-current: the app's state-keys/current did not go back since the last poll \
+             of this feed, so there is nothing to accept. Remove the argument; nothing was read"
+        );
+        Ok(())
+    };
     let Some(noted) = before else {
+        nothing_to_accept()?;
         return Ok(now.map(written));
     };
     let (number, oldest, only): (u64, u64, bool) =
@@ -611,11 +632,14 @@ async fn went_back(
         used: if only { Use::SealedOnly } else { Use::Sealed },
     };
     match now {
-        Some(now) if !now.is_behind(&seen) => Ok(Some(written(now))),
-        Some(now) if accept => {
+        Some(now) if !now.is_behind(&seen) => {
+            nothing_to_accept()?;
+            Ok(Some(written(now)))
+        }
+        Some(now) if accept == Some(&line(now)) => {
             eprintln!(
                 "The app's state-keys/current went back, and is accepted as you ask. Before: {}. \
-                 Now: {}.",
+                 Now: {}. Remove --accept-current from the next poll.",
                 shown(seen),
                 shown(now)
             );
@@ -623,10 +647,15 @@ async fn went_back(
         }
         Some(now) => anyhow::bail!(
             "the app's state-keys/current went back since an earlier poll of this feed. Before: \
-             {}. Now: {}. An older one was put back, so nothing is read. If it was written again \
-             on purpose (wasmkeep state seal --rewrite-current), pass --accept-current once",
+             {}. Now: {}. An older one was put back, so nothing is read.{} If the line that is \
+             there now was written again on purpose (wasmkeep state seal --rewrite-current), run \
+             one poll with --accept-current {}",
             shown(seen),
-            shown(now)
+            shown(now),
+            accept.map_or(String::new(), |given| format!(
+                " It is not the line that was given to accept, {given:?}."
+            )),
+            line(now)
         ),
         None => match opener.denied().await {
             // Not that it went back: nobody could look.
@@ -639,7 +668,9 @@ async fn went_back(
                 "at an earlier poll of this feed the app was encrypted in the bucket ({}), and \
                  its state-keys/current no longer says so: it was deleted, or an older one was \
                  put back. Nothing is read. Bring it back from a version the bucket kept, or \
-                 write it again (wasmkeep state seal --rewrite-current)",
+                 write it again (wasmkeep state seal --rewrite-current). Only if the app itself \
+                 was deleted and made again, not encrypted, start a new feed (new --out and \
+                 --state, or a new schema)",
                 shown(seen)
             ),
         },

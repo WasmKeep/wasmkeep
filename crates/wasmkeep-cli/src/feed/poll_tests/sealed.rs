@@ -231,13 +231,22 @@ async fn a_feed_refuses_an_app_that_went_back() {
         e.contains("went back") && e.contains("no plain object"),
         "{e}"
     );
-    assert!(e.contains("--accept-current"), "{e}");
-    // Accepted once: from then on it is what the feed knows.
-    let accepting = Args {
-        accept_current: true,
+    // It gives the argument to paste, for this line and no other.
+    let (_, pasted) = e.split_once("--accept-current ").unwrap();
+    assert_eq!(pasted, "0:0:sealed", "{e}");
+    let accepting = |line: &str| Args {
+        accept_current: Some(line.into()),
         ..with_keys(args(&out, &state), &[&file])
     };
-    assert_eq!(poll(&accepting, &store, "").await.unwrap(), 0);
+    for other in ["0:0:sealed-only", "1:0:sealed", ""] {
+        let e = poll(&accepting(other), &store, "").await.unwrap_err();
+        assert!(e.to_string().contains("not the line that was given"), "{e}");
+    }
+    // Accepted once: from then on it is what the feed knows, and the argument
+    // that was left accepts nothing.
+    assert_eq!(poll(&accepting(pasted), &store, "").await.unwrap(), 0);
+    let e = poll(&accepting(pasted), &store, "").await.unwrap_err();
+    assert!(e.to_string().contains("nothing to accept"), "{e}");
     assert_eq!(poll(&given, &store, "").await.unwrap(), 0);
     // Nobody could look: that is what is said, and not that it went back.
     let denied: Arc<dyn ObjectStore> = Arc::new(CountingGets::denying(&store));
@@ -247,9 +256,10 @@ async fn a_feed_refuses_an_app_that_went_back() {
     assert!(!e.contains("went back") && !e.contains("deleted"), "{e}");
     // All of it deleted, and the history in the clear: not to be accepted.
     let bare = fixture().await;
-    for args in [args(&out, &state), accepting] {
+    for args in [args(&out, &state), accepting("0:0:sealed")] {
         let e = poll(&args, &bare, "").await.unwrap_err().to_string();
         assert!(e.contains("no longer says so"), "{e}");
+        assert!(e.contains("start a new feed"), "{e}");
     }
     assert_eq!(files(&out), before);
     // Forward is no matter, and a new feed knows nothing.
@@ -257,5 +267,11 @@ async fn a_feed_refuses_an_app_that_went_back() {
     keys.rotate(own, 0).await.unwrap();
     assert_eq!(poll(&given, &store, "").await.unwrap(), 0);
     let (out, state) = (dir.path().join("out2"), dir.path().join("state2"));
+    let first = Args {
+        accept_current: Some("0:0:sealed".into()),
+        ..with_keys(args(&out, &state), &[&file])
+    };
+    let e = poll(&first, &bare, "").await.unwrap_err();
+    assert!(e.to_string().contains("nothing to accept"), "{e}");
     assert_eq!(poll(&args(&out, &state), &bare, "").await.unwrap(), 0);
 }

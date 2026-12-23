@@ -117,15 +117,15 @@ impl StateKeys {
             else {
                 return Ok(());
             };
-            last = Some(e);
+            last = Some(bucket("write", self.retired_folder())(e));
             // Refused because it is there, or landed unanswered.
             match self.store.head(&at).await {
                 Ok(_) => return Ok(()),
                 Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => last = Some(e),
+                Err(e) => last = Some(bucket("read", self.retired_folder())(e)),
             }
         }
-        Err(last.map_or(StateKeyError::Busy, bucket("write", self.retired_folder())))
+        Err(last.unwrap_or(StateKeyError::Busy))
     }
 
     /// Those of `numbers` whose reservation is so old, by the bucket's clock,
@@ -242,16 +242,38 @@ impl StateKeys {
     ///
     /// # Errors
     /// [`StateKeyError::Retired`], [`StateKeyError::StillThere`], and the
-    /// bucket's. Run again, it goes on.
+    /// bucket's: [`StateKeyError::Stopped`] once it began to mark the keys that
+    /// go. The marks stay, since a run the other way may have read them. Run
+    /// again, it goes on.
     pub async fn retire_other_keys(
         &self,
         keep: &SecretsKey,
         old: &[SecretsKey],
     ) -> Result<Retired, StateKeyError> {
-        let mut retired = Retired {
-            kept: self.kept_under(keep, old).await?,
-            ..Retired::default()
-        };
+        let mut retired = Retired::default();
+        let mut given_up = BTreeSet::new();
+        match self.retire(keep, old, &mut retired, &mut given_up).await {
+            Err(StateKeyError::Bucket(why)) if !given_up.is_empty() => {
+                Err(StateKeyError::Stopped {
+                    why,
+                    given_up: given_up.into_iter().collect(),
+                    deleted: retired.deleted,
+                })
+            }
+            ended => ended.map(|()| retired),
+        }
+    }
+
+    /// [`Self::retire_other_keys`], which notes in `retired` what it did, and
+    /// in `given_up` the keys it marks, before it does.
+    async fn retire(
+        &self,
+        keep: &SecretsKey,
+        old: &[SecretsKey],
+        retired: &mut Retired,
+        given_up: &mut BTreeSet<String>,
+    ) -> Result<(), StateKeyError> {
+        retired.kept = self.kept_under(keep, old).await?;
         let mut wrapped_again = 0;
         let mut marked: BTreeSet<String> = BTreeSet::new();
         // Each copy is deleted once: this ends.
@@ -259,7 +281,7 @@ impl StateKeys {
         while retired.kept.is_whole() {
             if let Some(listed) = self.look(keep, &mut retired.kept).await? {
                 let Some(copy) = other_copy(&listed, &retired.kept, keep) else {
-                    return Ok(retired);
+                    return Ok(());
                 };
                 let ids = listed.into_values().flat_map(|at| at.under);
                 let others: BTreeSet<String> = ids
@@ -271,6 +293,7 @@ impl StateKeys {
                         self.check_bucket().await?;
                     }
                     for id in &others {
+                        given_up.insert(id.clone());
                         self.mark_retired(id).await?;
                     }
                     // Only now, and before any delete.
@@ -305,7 +328,7 @@ impl StateKeys {
             retired.wrapped.extend(again.wrapped);
             retired.kept = self.kept_under(keep, old).await?;
         }
-        Ok(retired)
+        Ok(())
     }
 
     /// Looks again: a number that was not there, or whose copy under `keep` is

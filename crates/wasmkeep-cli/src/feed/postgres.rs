@@ -174,7 +174,12 @@ async fn poll_dsn(
     let mut db = TargetDb::open(dsn).await?;
     let binding = serde_json::json!({"format":1,"bucket":args.bucket,"prefix":prefix,"tenant":args.app.0,"app":args.app.1}).to_string();
     db.init(&binding).await?;
-    let stood = went_back(db.note(STANDS).await?, opener, args.accept_current).await?;
+    let stood = went_back(
+        db.note(STANDS).await?,
+        opener,
+        args.accept_current.as_deref(),
+    )
+    .await?;
     db.set_note(STANDS, stood.as_deref()).await?;
     let warning = opener.warning().await;
     if db.note(WARNED).await? != warning {

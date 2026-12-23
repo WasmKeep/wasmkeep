@@ -508,8 +508,10 @@ any file:
   left is a lost key, and refuses the app.
 - The feed keeps the furthest `current` it saw in its own state, as a node does
   (rule 2 of section 8), and refuses an app that went back. A line that was
-  written again on purpose is accepted with `--accept-current`, for one poll and
-  with a secrets key; an app that no longer says it is sealed is not.
+  written again on purpose is accepted with a secrets key and
+  `--accept-current LINE`, LINE being the one that the operator was shown: any
+  other is refused, and so is a poll where nothing went back. An app that no
+  longer says it is sealed is not accepted.
 
 ### 5. Writing: every history writer seals
 

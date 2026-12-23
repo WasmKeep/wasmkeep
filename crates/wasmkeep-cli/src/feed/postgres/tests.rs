@@ -15,7 +15,7 @@ fn args() -> Args {
         max_bytes: 2 << 20,
         list_concurrency: 1,
         secrets_keys: vec![],
-        accept_current: false,
+        accept_current: None,
     }
 }
 async fn connect(dsn: &str) -> Client {

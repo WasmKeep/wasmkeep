@@ -51,7 +51,7 @@ use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use zeroize::Zeroizing;
 
 use crate::sealed::{DataKey, DataKeyId, KEY_LEN};
-use crate::secret_store::bucket_description;
+use crate::secret_store::{bucket_description, is_denied_delete};
 use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, push_field, unhex};
 
 mod history;
@@ -112,7 +112,15 @@ pub enum NoAnswer {
     /// The credentials do not allow the request (a 403, not a 401). S3 answers
     /// so for an object that is not there too, to whoever may not list the
     /// bucket.
-    #[error("permission denied: the credentials may not {doing} {at}")]
+    #[error(
+        "permission denied: the credentials may not {doing} {at}{}",
+        if *doing == "read" {
+            " (give them GET and LIST there: without LIST, S3 refuses to say that an object is \
+             not there)"
+        } else {
+            ""
+        }
+    )]
     Denied {
         /// What was asked: "read", "list", "write" or "delete".
         doing: &'static str,
@@ -203,6 +211,21 @@ pub enum StateKeyError {
     /// The secrets key to keep is one that another run gives up, or gave up.
     #[error("secrets key {0} was given up by another `secrets rotate-key --finish`")]
     Retired(String),
+    /// The end of a change of secrets key stopped after it wrote that the
+    /// other secrets keys are given up, which stays.
+    #[error(
+        "bucket: {why}. {deleted} copy(ies) of data keys were deleted before that, and secrets key \
+         {} is marked as given up",
+        .given_up.join(", ")
+    )]
+    Stopped {
+        /// What stopped it.
+        why: NoAnswer,
+        /// The ids of the secrets keys that are marked, or may be.
+        given_up: Vec<String>,
+        /// Copies it had deleted.
+        deleted: usize,
+    },
     /// The bucket lists what it said it deleted.
     #[error(
         "state-keys/{0} is listed again after it was deleted: the bucket's listings are not \
@@ -234,8 +257,10 @@ fn bucket(
 ) -> impl Fn(object_store::Error) -> StateKeyError {
     let at = at.into();
     move |e| {
+        let denied = matches!(e, object_store::Error::PermissionDenied { .. })
+            || (doing == "delete" && is_denied_delete(&e));
         StateKeyError::Bucket(match e {
-            object_store::Error::PermissionDenied { .. } => NoAnswer::Denied {
+            _ if denied => NoAnswer::Denied {
                 doing,
                 at: format!("{}/", at.trim_end_matches('/')),
             },
@@ -245,12 +270,15 @@ fn bucket(
 }
 
 impl StateKeyError {
-    /// Whether nothing was learned of what the bucket holds. Every variant is
-    /// named, so that a new one does not compile before somebody has said
-    /// which it is.
+    /// Whether the bucket did not answer, or cannot be trusted to: whoever
+    /// meets it stops. The others are about what is stored, or about this
+    /// command itself (no randomness, no secrets key, too many others at
+    /// work); of those too, nothing says that an object is absent. Every
+    /// variant is named, so that a new one does not compile before somebody has
+    /// said which it is.
     const fn is_no_answer(&self) -> bool {
         match self {
-            Self::Bucket(_) | Self::Unsafe(_) => true,
+            Self::Bucket(_) | Self::Unsafe(_) | Self::Stopped { .. } => true,
             Self::Corrupt(_)
             | Self::LaterForm(_)
             | Self::Tampered(_)
@@ -1186,14 +1214,21 @@ impl StateKeys {
         let key = probe_key();
         let checked = check_conditional_writes(&bucket, &key).await;
         let _ = self.store.delete(&self.under_prefix(&key)).await;
-        checked.map_err(|e| match e {
-            CheckError::Unsafe(why) => StateKeyError::Unsafe(why),
-            // Its text may be the provider's own.
-            CheckError::Unavailable(_) => {
-                StateKeyError::Bucket("the check of its conditional writes did not pass".into())
+        match checked {
+            Ok(()) => self.probe().await.map(drop),
+            Err(CheckError::Unsafe(why)) => Err(StateKeyError::Unsafe(why)),
+            Err(CheckError::Unavailable(why)) => {
+                // Its error does not say whether the request was denied. The
+                // probe reads and writes in the same folder, and does.
+                self.probe().await?;
+                // The step is this crate's own words; what follows may be the
+                // provider's.
+                let step = why.split(": ").next().unwrap_or_default();
+                Err(StateKeyError::Bucket(
+                    format!("the check of its conditional writes did not pass ({step})").into(),
+                ))
             }
-        })?;
-        self.probe().await.map(drop)
+        }
     }
 
     fn under_prefix(&self, key: &str) -> StorePath {

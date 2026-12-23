@@ -523,6 +523,15 @@ async fn wrap_data_keys(
 /// What to do about a data key that is not under `key`, where it is not plain:
 /// no command writes over a damaged copy, nor takes a reserved number again.
 fn what_to_do((tenant, app): (&str, &str), why: &StateKeyError, key: &SecretsKey) -> String {
+    // The way back from a key that was given up.
+    let take_back = |id: &str| {
+        format!(
+            "once no other --finish runs, none paused or stuck either (end such a process first), \
+             and `wasmkeep state status` with that key alone shows that every data key opens under \
+             it, delete this one object by hand, formats/{tenant}/{app}/state-keys-retired/{id} \
+             (under the bucket's prefix), and run this again"
+        )
+    };
     match why {
         StateKeyError::Corrupt(name) | StateKeyError::Tampered(name)
             if name.ends_with(key.id()) =>
@@ -541,12 +550,22 @@ fn what_to_do((tenant, app): (&str, &str), why: &StateKeyError, key: &SecretsKey
             .into(),
         StateKeyError::Retired(id) => format!(
             ". KEEP BOTH KEY FILES: another run keeps the other key, or did. Usually {id} is then \
-             the key to give up, and --new-key names the wrong file. To keep {id} after all: once \
-             no other --finish runs, none paused or stuck either (end such a process first), and `wasmkeep state status` with that key alone shows that \
-             every data key opens under it, delete this one object by hand, \
-             formats/{tenant}/{app}/state-keys-retired/{id} (under the bucket's prefix), and run \
-             this again"
+             the key to give up, and --new-key names the wrong file. To keep {id} after all: {}",
+            take_back(id)
         ),
+        StateKeyError::Stopped { given_up, .. } => {
+            let back: Vec<_> = given_up
+                .iter()
+                .map(|id| format!("{id}: {}", take_back(id)))
+                .collect();
+            format!(
+                ". KEEP BOTH KEY FILES. Every data key opens with key {}: put right what stopped \
+                 this, and run it again with the same --new-key. Until it has ended, --finish \
+                 refuses to keep the other key. To keep that one after all, {}",
+                key.id(),
+                back.join("; ")
+            )
+        }
         _ => String::new(),
     }
 }

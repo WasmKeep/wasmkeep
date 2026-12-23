@@ -66,7 +66,7 @@ fn args(out: &Path, state: &Path) -> Args {
         max_bytes: 2 << 20,
         list_concurrency: 16,
         secrets_keys: vec![],
-        accept_current: false,
+        accept_current: None,
     }
 }
 fn files(path: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
