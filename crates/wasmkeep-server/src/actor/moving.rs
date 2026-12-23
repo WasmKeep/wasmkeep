@@ -149,6 +149,11 @@ impl Claim {
             .is_ok()
     }
 
+    /// Whether neither the job nor the attempt has it yet.
+    pub(super) fn is_open(&self) -> bool {
+        self.state.load(Ordering::Acquire) == CLAIM_OPEN
+    }
+
     /// A claim whose job, once claimed, waits while `held` holds `true`.
     #[cfg(feature = "test-hooks")]
     pub(super) fn held_by(held: tokio::sync::watch::Receiver<bool>) -> Self {
@@ -994,9 +999,25 @@ pub(super) async fn close_sockets_and_wait(
 /// hold is dropped there, as the move's or the hand-over's job would. On
 /// anything but [`Pinned::Held`], nothing was closed.
 pub(super) async fn pin_held(inner: &ServiceInner, address: &ActorAddress) -> Pinned {
-    let Some(pin) = inner.mailboxes.pin(address) else {
+    let Some((pin, held)) = look_held(inner, address) else {
         return Pinned::Gone;
     };
+    match tokio::time::timeout(MOVE_WAIT, held).await {
+        Ok(held) => Pinned::of(pin, held),
+        Err(_) => Pinned::Gone,
+    }
+}
+
+/// [`pin_held`]'s pin, and its look, queued already: whether the actor holds
+/// its lease, once the events before it ran. `None`: not resident.
+pub(super) fn look_held(
+    inner: &ServiceInner,
+    address: &ActorAddress,
+) -> Option<(
+    wasmkeep_runtime::ResidentPin,
+    impl Future<Output = Result<bool, MailboxError>> + Send + 'static,
+)> {
+    let pin = inner.mailboxes.pin(address)?;
     let held = inner
         .mailboxes
         .submit_if_resident(address, |state: &mut ActorState| {
@@ -1011,11 +1032,7 @@ pub(super) async fn pin_held(inner: &ServiceInner, address: &ActorAddress) -> Pi
                 false
             })
         });
-    match tokio::time::timeout(MOVE_WAIT, held).await {
-        Ok(Ok(true)) => Pinned::Held(Arc::new(pin)),
-        Ok(Ok(false)) => Pinned::NotHeld,
-        Ok(Err(_)) | Err(_) => Pinned::Gone,
-    }
+    Some((pin, held))
 }
 
 /// What [`pin_held`] found.
@@ -1027,6 +1044,17 @@ pub(super) enum Pinned {
     NotHeld,
     /// Not resident, or busy past the move's wait.
     Gone,
+}
+
+impl Pinned {
+    /// What a look ([`look_held`]) answered.
+    pub(super) fn of(pin: wasmkeep_runtime::ResidentPin, held: Result<bool, MailboxError>) -> Self {
+        match held {
+            Ok(true) => Self::Held(Arc::new(pin)),
+            Ok(false) => Self::NotHeld,
+            Err(_) => Self::Gone,
+        }
+    }
 }
 
 /// Queues a move's or a hand-over's `job` on `address`, a job that claims
