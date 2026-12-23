@@ -438,7 +438,8 @@ does not rest on the retention window either.
 *An answer lost on the switch.* A rollback that failed after its write of
 `current` landed would be run again and go two versions back. After any
 error of that write, a deploy and a rollback read `current`: the id is
-theirs alone, so if it is there, the switch took place.
+theirs alone, so if it is there, or is the `previous` of the version
+there, the switch took place.
 
 *A current version that lost its manifest.* `current` can still come to
 name a version without its manifest or one of its configurations (the
@@ -448,16 +449,25 @@ are refused, and `app delete` was the only way out. `wasmkeep deploy
 --replace-lost-version` takes its place, and keeps the app's actors and
 files, which do not depend on it. It is the app's next deploy, not a
 first one: the same conditional write over the `current` read, the next
-`seq`, the app's upgrade floor, its live nodes and every gate. Its
-version names no `previous`. Since nothing says any more what the lost
-version was, the command must: an access rule for each class (a class
+`seq`, the app's upgrade floor, its live nodes and every gate. If only a
+configuration is lost, the manifest still says the rest: the deploy
+starts from it as any other, asks for that configuration again, and names
+the lost version's `previous` as its own, so a rollback goes past it. If
+the manifest is lost, the new version names no `previous`, and nothing
+says any more what the lost one was, so the command must: an access rule
+for each class (a class
 without one is open to the network), and every class the bucket still
 shows, by the objects left of the version and the ownership records of
 its actors, either given or left out by name (`--without`). What leaves no
 trace (rate limits, connections, assets, idle limits, modes of writes,
-required names) is named in a warning. It is refused while the version can
-be read, and over a manifest that is there but cannot be (perhaps from a
-newer WasmKeep). A node that runs the lost version goes on serving it and
+required names) is named in a warning before the switch, and so are static
+assets the bucket holds and the deploy does not give. What is left of the
+lost version is removed after the switch, since without a manifest no
+collection would take it. The flag is refused while the version can be
+read, over a manifest that is there but cannot be (perhaps from a newer
+WasmKeep), and for an app without a current version. Before it replaces
+one, it asks a second time after 2 s, and refuses if a listing shows the
+manifest: a store whose answers lag must not lose a healthy version. A node that runs the lost version goes on serving it and
 follows the replacement; one that starts meanwhile cannot load it, and
 does not start.
 

@@ -32,8 +32,8 @@ never reaches the version your app runs
 
 ## A way back from a current version that lost its manifest
 
-If the manifest of the version an app runs was gone from the bucket, every deploy
-and rollback was refused, and `app delete` was the only way out. `wasmkeep deploy
+If the manifest of the version an app runs, or a configuration it names, was gone
+from the bucket, every deploy and rollback was refused, and `app delete` was the only way out. `wasmkeep deploy
 --replace-lost-version` now replaces that version and keeps the app's actors and
 files ([how](../cluster-deploying.md#when-the-current-version-is-lost)).
 

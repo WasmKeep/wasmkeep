@@ -30,6 +30,9 @@ struct Client {
     open: Arc<tokio::sync::watch::Sender<bool>>,
     /// The first write of `current` lands and is answered with this.
     lost: Arc<std::sync::Mutex<Option<LostAs>>>,
+    /// The next reads of an object so many times say that it is absent,
+    /// while a listing shows it: a store whose answers lag.
+    lags: Arc<std::sync::Mutex<Option<(String, usize)>>>,
 }
 
 /// How a write whose answer was lost is answered.
@@ -38,6 +41,8 @@ enum LostAs {
     Error,
     /// The client sent it again, and met itself.
     Conflict,
+    /// As an error, once another deploy has replaced it.
+    Replaced,
 }
 
 impl Client {
@@ -49,6 +54,7 @@ impl Client {
             reached: Arc::default(),
             open: Arc::default(),
             lost: Arc::default(),
+            lags: Arc::default(),
         }
     }
 
@@ -100,9 +106,14 @@ impl ObjectStore for Client {
                 return Ok(done);
             }
             let source = "the answer was lost".into();
-            match this.lost.lock().unwrap().take() {
+            let lost = this.lost.lock().unwrap().take();
+            if matches!(lost, Some(LostAs::Replaced)) {
+                let other = Client::new(&this.bucket, NEVER).app();
+                deploy(&other).await.unwrap();
+            }
+            match lost {
                 None => Ok(done),
-                Some(LostAs::Error) => Err(object_store::Error::Generic {
+                Some(LostAs::Error | LostAs::Replaced) => Err(object_store::Error::Generic {
                     store: "test",
                     source,
                 }),
@@ -128,6 +139,16 @@ impl ObjectStore for Client {
         o: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         self.turn().await;
+        if let Some((key, left)) = self.lags.lock().unwrap().as_mut()
+            && p.as_ref().ends_with(key.as_str())
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(object_store::Error::NotFound {
+                path: p.to_string(),
+                source: "not yet".into(),
+            });
+        }
         self.bucket.get_opts(p, o).await
     }
     fn delete_stream(
@@ -635,6 +656,91 @@ async fn a_rollback_whose_switch_landed_unanswered_succeeds() {
         assert_eq!(app.current().await.unwrap(), Some(back.current));
         whole(&bucket, "after the rollback").await;
     }
+}
+
+/// The switch landed unanswered, and another deploy replaced it before the
+/// rollback read `current`: it says so, and not that it may still land.
+#[tokio::test(start_paused = true)]
+async fn a_switch_that_landed_and_was_replaced_is_said_so() {
+    let bucket = line(4).await;
+    let client = Client::new(&bucket, NEVER);
+    *client.lost.lock().unwrap() = Some(LostAs::Replaced);
+    let e = client.app().rollback(false).await.unwrap_err().to_string();
+    assert!(e.contains("has replaced it since"), "{e}");
+    whole(&bucket, "after both").await;
+}
+
+/// A switch another deploy won is a conflict, as it always was, not a write
+/// that may still land.
+#[tokio::test(start_paused = true)]
+async fn a_switch_lost_to_another_deploy_is_a_conflict() {
+    let mut conflicts = 0;
+    for at in 0.. {
+        let bucket = line(3).await;
+        let client = Client::new(&bucket, at);
+        let mut rolled = rollback(&client);
+        if !client.held(&mut rolled).await {
+            break;
+        }
+        let app = Client::new(&bucket, NEVER).app();
+        deploy(&app).await.unwrap();
+        let theirs = app.current().await.unwrap();
+        client.release();
+        if let Err(e) = rolled.await.unwrap() {
+            assert!(matches!(e, DeployError::Conflict), "request {at}: {e}");
+            assert_eq!(app.current().await.unwrap(), theirs);
+            conflicts += 1;
+        }
+    }
+    assert!(conflicts > 5, "{conflicts}");
+}
+
+/// `current` itself has no manifest: what it was made from cannot be told,
+/// so nothing outside the lineage goes, whatever its age.
+#[tokio::test]
+async fn nothing_outside_the_lineage_goes_while_current_has_no_manifest() {
+    let bucket = line(3).await;
+    let app = Client::new(&bucket, NEVER).app();
+    write_version(&app, "00000000000000e1", Some("00000000000000e0".into())).await;
+    bucket.delete(&app.path("v2/manifest")).await.unwrap();
+    let later = crate::alarm::now_ms_i64() + 2 * 24 * 3_600_000;
+    let gone = app.collect_orphans_at(Duration::ZERO, later, None).await;
+    assert_eq!(gone.unwrap(), 0);
+    assert!(app.exists("00000000000000e1/manifest").await.unwrap());
+}
+
+/// A store whose answers lag says that the current version's manifest is
+/// absent. It is not replaced: a listing shows it, and so does a second
+/// read.
+#[tokio::test(start_paused = true)]
+async fn a_manifest_that_a_lagging_store_hides_is_not_lost() {
+    use super::super::Changes;
+    use super::super::lost::Lost;
+    let bucket = line(3).await;
+    let client = Client::new(&bucket, NEVER);
+    let app = client.app();
+    let current = app.current().await.unwrap().unwrap();
+    let hide = |times| *client.lags.lock().unwrap() = Some(("v2/manifest".into(), times));
+    hide(usize::MAX);
+    let error = app.manifest("v2").await.unwrap_err();
+    let lost = app.lost(&current, &error).await.unwrap().unwrap();
+    assert_eq!(lost, Lost::Manifest);
+    let whole_version = Changes {
+        classes: Some(vec![("counter".into(), b"wasm".to_vec())]),
+        access: vec![("counter".into(), "open".into())],
+        ..Changes::default()
+    };
+    let e = app.check_replaces_lost(&current, &whole_version, &[]).await;
+    assert!(e.unwrap_err().to_string().contains("answers lag"));
+    hide(0);
+    let e = app.still_lost(&current, &error, &lost).await;
+    assert!(e.unwrap_err().to_string().contains("answers lag"));
+    // Gone for good: lost.
+    bucket.delete(&app.path("v2/manifest")).await.unwrap();
+    app.check_replaces_lost(&current, &whole_version, &[])
+        .await
+        .unwrap();
+    app.still_lost(&current, &error, &lost).await.unwrap();
 }
 
 /// What a rollback or a deploy that stopped anywhere left goes, and so do

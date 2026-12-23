@@ -318,6 +318,41 @@ impl AppRef {
         Ok(deleted)
     }
 
+    /// Removes what is left of the version `lost`, which had no manifest
+    /// when a deploy replaced it with `now`: its directory says nothing of
+    /// what it was, so no pass would ever take it. No command names it
+    /// again, nor copies it: no manifest names it as `previous`. Behind the
+    /// same reads as a pass's deletes, and only while `now` is current; not
+    /// if its manifest is there after all.
+    pub(super) async fn remove_replaced(
+        &self,
+        lost: &str,
+        now: &super::Current,
+    ) -> Result<(), DeployError> {
+        let watch = self.watch().await?;
+        let left: Vec<_> = self
+            .store
+            .list(Some(&self.path(lost)))
+            .try_collect()
+            .await
+            .map_err(bucket)?;
+        let manifest = self.manifest_path(lost);
+        if !watch.quiet()
+            || watch.current.as_ref() != Some(now)
+            || !is_version_id(lost)
+            || left.iter().any(|object| object.location == manifest)
+        {
+            return Ok(());
+        }
+        for object in left {
+            let guard = Guard::App(&watch);
+            if self.guarded_delete(&object.location, guard, None).await? != Outcome::Deleted {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn manifest_path(&self, version: &str) -> object_store::path::Path {
         self.path(&format!("{version}/manifest"))
     }

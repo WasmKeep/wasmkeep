@@ -98,31 +98,46 @@ A deploy starts from the current version, and a rollback reads it. If its
 or a bucket restored in part), both are refused:
 
 ```text
-acme/shop: the current version, 22efbe932f640932, lost its manifest or a configuration in the bucket, …
+acme/shop: the current version, 22efbe932f640932, has lost its manifest: what it was cannot be told. …
 ```
 
 The app's actors and files are not concerned. Nodes that run the version go on
 serving it; a node that starts meanwhile cannot load it, so **do not restart one**
-before the next step. Then deploy the app whole, from its project file or with
-flags:
+before the next step.
+
+**If the manifest is lost, deploy the app from its [project file](project-file.md):**
 
 ```bash
 wasmkeep deploy --bucket s3://wasmkeep-demo --replace-lost-version
 ```
 
-- **Every class needs its access rule**, since the ones it had are lost. A project
-  file gives them all; with flags, give `--access CLASS=MODE` for each, `open`
-  too.
-- **The deploy is refused if it leaves out a class, the front or a configuration
-  the bucket still shows.** Add it, or leave it out by name: `--without
-  CLASS,_front`. The actors of a class left out stay in the bucket, and answer
-  again once a deploy gives the class.
-- **Check the rest yourself**: rate limits, connections, static assets, idle
-  limits, modes of writes and required names leave no trace. What you do not
-  give is not there.
-- All other checks of a deploy apply. There is no version to roll back to until
-  the next deploy.
-- The flag is refused while the current version can be read.
+The file says everything a version holds. With flags, nothing is kept, so it is
+easy to leave something out:
+
+- **Static assets are dropped without `--assets`.** The command warns of it before
+  it switches, if the bucket holds some.
+- **Rate limits and connections** can only be given by a project file. Idle limits,
+  modes of writes and required names leave no trace either: give each again.
+- **Every class needs its access rule**: `--access CLASS=MODE`, `open` too.
+
+Either way, the deploy is refused if it leaves out a class, the front or a
+configuration the bucket still shows. Add it, or leave it out by name:
+`--without CLASS,_front`. The actors of a class left out stay in the bucket, and
+answer again once a deploy gives the class. There is no version to roll back to
+until the next deploy. Files that an earlier version served as immutable are not
+compared with the new ones.
+
+**If only a configuration is lost**, the message names its class. Everything else is
+kept, as in any deploy; give that configuration again, or go without it with
+`--without CLASS`:
+
+```bash
+wasmkeep deploy --app acme/shop --bucket s3://wasmkeep-demo --replace-lost-version \
+  --config room=room.env
+```
+
+All other checks of a deploy apply. The flag is refused while the current version
+can be read, and for an app that has none in this bucket.
 
 ### Deploying static assets
 

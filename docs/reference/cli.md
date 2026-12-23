@@ -288,7 +288,7 @@ Usage: `wasmkeep deploy [OPTIONS] --bucket <BUCKET>`
 | `--writes <CLASS=MODE>` |  | How a class's plain writes reach the bucket, as CLASS=MODE: `strict` (each event's writes before the next event, the default), `batched` (several events to a segment, ADR 0034) or `peer-held` (a write is acknowledged once another node ... |
 | `--recreate` |  | Deploy to an app deleted with `wasmkeep app delete`: its tombstone is removed first, only if nothing else of it is left in the bucket |
 | `--replace-lost-version` |  | Deploy over a current version whose manifest, or a configuration, is gone from the bucket, which refuses every other deploy and rollback. |
-| `--without <NAMES>` |  | With --replace-lost-version, classes known to have been in the app that this version leaves out (`_front` for the front), as NAME,NAME |
+| `--without <NAMES>` |  | With --replace-lost-version, what was in the app and is left out on purpose, as NAME,NAME: classes, or classes whose configuration is lost (`_front` for the front) |
 | `--version-retention-secs <SECS>` | `3600` | Seconds an old version stays in the bucket before this command may delete it (ADR 0012). |
 
 ### `wasmkeep build`

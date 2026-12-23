@@ -5,6 +5,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
 use sha2::{Digest, Sha256};
 use wasmkeep_runtime::Runtime;
 
+use super::lost::Lost;
 use super::{
     AppRef, Changes, Current, DeployError, Deployed, Diff, FrontChange, Manifest, Settings,
     StorageImports, Writes, assets_deploy, bucket, error_chain, format_config, hex, limits,
@@ -274,6 +275,10 @@ impl AppRef {
             self.check_new().await?;
             recreated = self.recreated().await?;
         }
+        // What a version that lost an object is replaced by: what to say of
+        // it, and the version before it, which the new one follows.
+        let mut lost_notes = Vec::new();
+        let mut follows = None;
         let base = match &read {
             Some((current, _)) => {
                 let read = async {
@@ -297,12 +302,42 @@ impl AppRef {
                             current.version
                         )));
                     }
-                    (Err(e), Some(without)) if self.is_lost(current, &e).await? => {
-                        self.check_replaces_lost(current, &changes, without).await?;
-                        None
+                    (Err(e), None) => return Err(self.or_lost(current, e).await),
+                    (Err(e), Some(without)) => {
+                        let Some(lost) = self.lost(current, &e).await? else {
+                            return Err(e);
+                        };
+                        match &lost {
+                            Lost::Manifest => {
+                                self.check_replaces_lost(current, &changes, without).await?;
+                                self.still_lost(current, &e, &lost).await?;
+                                lost_notes = self.lost_notes(&changes).await?;
+                                None
+                            }
+                            Lost::Configs(manifest, classes) => {
+                                self.check_replaces_configs(classes, &changes, without)?;
+                                self.still_lost(current, &e, &lost).await?;
+                                let mut left = (**manifest).clone();
+                                left.config.retain(|class, _| !classes.contains(class));
+                                let (access, config) =
+                                    self.settings(&current.version, &left).await?;
+                                follows = Some(manifest.previous.clone());
+                                Some((
+                                    current.clone(),
+                                    (**manifest).clone(),
+                                    Settings { access, config },
+                                ))
+                            }
+                        }
                     }
-                    (Err(e), _) => return Err(self.or_lost(current, e).await),
                 }
+            }
+            None if changes.replace_lost.is_some() => {
+                return Err(DeployError::Refused(format!(
+                    "{}: --replace-lost-version, and this app has no current version in this \
+                     bucket: check --app, and the prefix in --bucket. Nothing was changed",
+                    self.name()
+                )));
             }
             None => None,
         };
@@ -753,12 +788,16 @@ impl AppRef {
             uploads.push((format!("{class}.config"), bytes));
         }
 
-        let diff = Diff::between(base.as_ref().map(|(_, m, s)| (m, s)), (&manifest, &set));
+        let mut diff = Diff::between(base.as_ref().map(|(_, m, s)| (m, s)), (&manifest, &set));
+        let replaced = (!lost_notes.is_empty())
+            .then(|| read.as_ref().map(|(current, _)| current.version.clone()))
+            .flatten();
+        diff.lost = lost_notes;
         let unchanged = base
             .as_ref()
             .is_some_and(|(_, m, _)| m.identity() == manifest.identity());
         if let Some((current, _, _)) = &base {
-            manifest.previous = Some(current.version.clone());
+            manifest.previous = follows.unwrap_or_else(|| Some(current.version.clone()));
         }
         if !unchanged {
             if read.is_none() {
@@ -831,12 +870,21 @@ impl AppRef {
                 newly_marked,
             })
         };
-        if has_assets {
+        let done = if has_assets {
             self.with_assets_marker(|marker| publish(Some(marker)))
-                .await
+                .await?
         } else {
-            publish(None).await
+            publish(None).await?
+        };
+        if let Some(version) = replaced
+            && let Err(e) = self.remove_replaced(&version, &done.current).await
+        {
+            eprintln!(
+                "warning: the deploy is done; what was left of {version} could not be removed, \
+                 and stays in the bucket: {e}"
+            );
         }
+        Ok(done)
     }
 
     /// Writes `contents` as a new version and makes it current: what a
@@ -914,7 +962,21 @@ impl AppRef {
                 // The write may have landed without its answer, or have been
                 // answered as a conflict with itself once the client sent it
                 // again. `current` tells: only this command makes this id.
-                let names = match retried(|| self.read_current()).await {
+                let now = retried(|| self.read_current()).await;
+                if let Ok(Some((now, _))) = &now
+                    && let Ok(after) = self.manifest(&now.version).await
+                    && after.previous.as_ref() == Some(&version)
+                {
+                    return Err(DeployError::Bucket(format!(
+                        "{}: the switch to {version} (seq {seq}) landed ({e}), and another \
+                         deploy has replaced it since: `current` names {} (seq {}). Do not run \
+                         this again without looking",
+                        self.name(),
+                        now.version,
+                        now.seq
+                    )));
+                }
+                let names = match now {
                     Ok(Some((now, _))) if now.version == version => None,
                     Ok(_) if matches!(e, DeployError::Conflict) => return Err(e),
                     Ok(_) => Some("`current` does not name it now, and may later".to_owned()),

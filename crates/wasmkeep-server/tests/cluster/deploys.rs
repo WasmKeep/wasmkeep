@@ -1697,7 +1697,19 @@ async fn a_lost_current_version_is_replaced_and_the_actors_kept() {
         .await;
     assert_eq!(bucket_keys(&store).await, before);
 
-    let done = app.deploy_changes(&rt, whole()).await.unwrap();
+    let mut said = Vec::new();
+    let done = app
+        .deploy_changes_with(&rt, whole(), |diff| {
+            said = diff.lost.clone();
+            true
+        })
+        .await
+        .unwrap();
+    assert!(said[0].contains("rate limits"), "{said:?}");
+    assert_eq!(said.len(), 1, "no assets in the bucket: {said:?}");
+    // What was left of the lost version is gone.
+    let left = bucket_keys(&store).await;
+    assert!(!left.iter().any(|k| k.contains(&first.version)), "{left:?}");
     assert_eq!(done.current.seq, first.seq + 1);
     assert_eq!(done.previous, Some(first.version.clone()));
     let written = app.manifest(&done.current.version).await.unwrap();
@@ -1730,4 +1742,166 @@ async fn a_lost_current_version_is_replaced_and_the_actors_kept() {
     let left = app.deploy_changes(&rt, without).await.unwrap();
     runs_deploy(&service, left.current.seq).await;
     assert_eq!(send(a.addr, "POST", "/actor/c/x", "").await.status, 404);
+}
+
+/// The whole directory of the current version is gone: a class is still
+/// known from the ownership records of its actors. And the flag is refused
+/// on an app without a current version (a mistyped prefix looks like one).
+/// Static assets the bucket holds, and the deploy does not give, are told
+/// before the switch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_version_is_known_from_its_actors_alone() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_server::apps::{Changes, DeployError};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let rt = deploy_runtime();
+    let give = |class: &str, without: &[&str]| Changes {
+        classes: Some(vec![(class.to_owned(), counter_wasm().to_vec())]),
+        access: vec![(class.to_owned(), "open".to_owned())],
+        replace_lost: Some(without.iter().map(|s| (*s).to_owned()).collect()),
+        ..Changes::default()
+    };
+    let e = app.deploy_changes(&rt, give("d", &[])).await.unwrap_err();
+    assert!(e.to_string().contains("no current version"), "{e}");
+    assert!(bucket_keys(&store).await.is_empty());
+
+    let first = app
+        .deploy(&rt, vec![("c".into(), counter_wasm().to_vec())])
+        .await
+        .unwrap();
+    for key in bucket_keys(&store).await {
+        if key.contains(&first.version) {
+            store.delete(&key.into()).await.unwrap();
+        }
+    }
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "default", "shop");
+    let record = root.bucket_key(wasmkeep_cluster::state_root::Family::Owners, "c/x");
+    store
+        .put(&record.into(), b"x".to_vec().into())
+        .await
+        .unwrap();
+    let index = format!("apps/default/shop/_assets/index/{}", "a".repeat(64));
+    store
+        .put(&index.into(), b"x".to_vec().into())
+        .await
+        .unwrap();
+    let e = app.deploy_changes(&rt, give("d", &[])).await.unwrap_err();
+    assert!(e.to_string().contains("does not give: c."), "{e}");
+    let mut said = Vec::new();
+    let stopped = app
+        .deploy_changes_with(&rt, give("d", &["c"]), |diff| {
+            said = diff.lost.clone();
+            false
+        })
+        .await;
+    assert!(matches!(stopped, Err(DeployError::Stopped)), "{stopped:?}");
+    assert!(said[1].contains("--assets"), "{said:?}");
+    assert_eq!(app.current().await.unwrap(), Some(first));
+}
+
+/// Only a configuration of the current version is gone, and its manifest
+/// reads: the deploy starts from it. Its rules, required names, idle limits
+/// and rate limits are kept, or shown as changed; the configuration is asked
+/// for again. The same one repairs the version; another makes the next one,
+/// from which a rollback goes past the lost version.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_configuration_is_given_again_and_the_rest_kept() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_server::apps::Changes;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let rt = deploy_runtime();
+    let vars = |text: &str| Some(wasmkeep_server::env::parse(text).unwrap());
+    let before = app
+        .deploy(&rt, vec![("c".into(), counter_wasm().to_vec())])
+        .await
+        .unwrap();
+    let limits = wasmkeep_server::apps::limits::Policies::from([(
+        "api".to_owned(),
+        wasmkeep_server::apps::limits::Policy::parse("/*", "ip", None, "5/s", 10).unwrap(),
+    )]);
+    let first = app
+        .deploy_changes(
+            &rt,
+            Changes {
+                classes: Some(vec![
+                    ("c".into(), counter_wasm().to_vec()),
+                    ("d".into(), counter_wasm().to_vec()),
+                ]),
+                access: vec![("c".into(), "internal".into())],
+                config: vec![("c".into(), vars("A=1")), ("d".into(), vars("B=1"))],
+                requires: vec![("c".into(), ["TOKEN".to_owned()].into())],
+                expire: vec![("d".into(), Some(7200))],
+                limits: Some(limits),
+                ..Changes::default()
+            },
+        )
+        .await
+        .unwrap()
+        .current;
+    let was = app.manifest(&first.version).await.unwrap();
+    let lose = || async {
+        let key = format!("apps/default/shop/{}/c.config", first.version);
+        store.delete(&key.into()).await.unwrap();
+    };
+    let replace =
+        |config: Vec<(String, Option<wasmkeep_server::env::Vars>)>, without: &[&str]| Changes {
+            config,
+            replace_lost: Some(without.iter().map(|s| (*s).to_owned()).collect()),
+            ..Changes::default()
+        };
+    lose().await;
+    let e = app
+        .deploy_changes(&rt, Changes::default())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("has lost the configuration of c"), "{e}");
+    let e = app
+        .deploy_changes(&rt, replace(vec![], &[]))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("the configuration of c is lost"), "{e}");
+    // The same again: the version is repaired, and stays.
+    let same = app
+        .deploy_changes(&rt, replace(vec![("c".into(), vars("A=1"))], &[]))
+        .await
+        .unwrap();
+    assert!(same.unchanged && same.current == first);
+    assert_eq!(app.deployed_config("c").await.unwrap(), vars("A=1"));
+
+    lose().await;
+    let next = app
+        .deploy_changes(&rt, replace(vec![("c".into(), vars("A=2"))], &[]))
+        .await
+        .unwrap();
+    assert!(next.diff.lost.is_empty(), "{:?}", next.diff.lost);
+    assert!(next.diff.limits.is_empty() && next.diff.rules.is_empty());
+    assert!(next.diff.requires.is_empty() && next.diff.expire.is_empty());
+    let now = app.manifest(&next.current.version).await.unwrap();
+    assert_eq!(
+        (
+            &now.classes,
+            &now.access,
+            &now.requires,
+            &now.expire,
+            &now.limits
+        ),
+        (
+            &was.classes,
+            &was.access,
+            &was.requires,
+            &was.expire,
+            &was.limits
+        )
+    );
+    assert_eq!(now.config["d"], was.config["d"]);
+    assert_ne!(now.config["c"], was.config["c"]);
+    assert_eq!(now.previous, Some(before.version.clone()));
+    assert_eq!(
+        app.rollback(true).await.unwrap().copy_of,
+        Some(before.version)
+    );
 }
