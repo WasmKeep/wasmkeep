@@ -52,7 +52,7 @@
   hibernation; a count left over from an earlier round is not taken into
   a scale window
   ([section 7](#7-joining-and-how-edges-are-created-found-and-drained)).
-- Amended 2026-12-23 (after 0.18.0): a live home whose load line is old is still
+- Amended 2026-12-23 (0.18.1): a live home whose load line is old is still
   asked to take a cold edge, and a node that refuses a relayed upgrade
   because the record names another owner is no longer suspected for it
   ([section 14](#14-edges-spread-over-the-nodes-amended-2026-11-22)).
