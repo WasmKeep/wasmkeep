@@ -129,11 +129,13 @@ impl Closed {
         *self.done.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Waits until then, `until` at the latest; whether it is closed.
-    fn wait_until(&self, until: std::time::Instant) -> bool {
-        let left = until.saturating_duration_since(std::time::Instant::now());
+    /// Waits for it, `left` at most, and takes the time waited from
+    /// `left`; whether it is closed.
+    fn wait(&self, left: &mut Duration) -> bool {
+        let started = std::time::Instant::now();
         let done = self.done.lock().unwrap_or_else(|p| p.into_inner());
-        let waited = self.told.wait_timeout_while(done, left, |done| !*done);
+        let waited = self.told.wait_timeout_while(done, *left, |done| !*done);
+        *left = left.saturating_sub(started.elapsed());
         *waited.unwrap_or_else(|p| p.into_inner()).0
     }
 }
@@ -182,6 +184,8 @@ pub(crate) struct NodeStore {
     /// When this process opened the store: the start of the quiet of a
     /// tenure not called about since ([`SWEEP_AGE`]).
     opened: tokio::time::Instant,
+    /// One line a minute for each kind of failure of a call.
+    failed: Arc<crate::warn_limit::WarnLimit>,
     /// Last: dropped after the store above.
     _closed: TellClosed,
 }
@@ -243,7 +247,7 @@ impl NodeStore {
                 Err(error) => {
                     if !self.retire_failed.swap(true, Ordering::Relaxed) {
                         tracing::warn!(
-                            %error,
+                            error = %crate::logging::text(&error),
                             "removing a finished tenure from the witness store failed: its files stay until this node's next start, and the store goes on (logged once)"
                         );
                     }
@@ -350,7 +354,9 @@ impl Witness {
     fn open_inner(data: &Path, app: &str, wait: Duration) -> Result<Self, Error> {
         let data = fs::canonicalize(data).map_err(io("resolving", data))?;
         let root = data.join("witness");
-        let until = std::time::Instant::now() + wait;
+        // Only what is spent waiting for a closing counts, not the time
+        // the registry's lock takes.
+        let mut left = wait;
         let mut stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
         let open = loop {
             stores.retain(|_, (_, closed)| !closed.is());
@@ -364,7 +370,7 @@ impl Witness {
             // now, this process's own lock would refuse it.
             let closed = Arc::clone(closed);
             drop(stores);
-            if !closed.wait_until(until) {
+            if !closed.wait(&mut left) {
                 return Err(Error::Disk(format!(
                     "waited {wait:?} for this process to close {}, which its last app let go",
                     root.display()
@@ -410,6 +416,7 @@ impl Witness {
                     changed: tokio::sync::Notify::new(),
                     unwaited_told: std::sync::atomic::AtomicBool::new(false),
                     opened: tokio::time::Instant::now(),
+                    failed: crate::warn_limit::WarnLimit::once("witness store call failed"),
                     _closed: TellClosed(Arc::clone(&closed)),
                 });
                 stores.insert(root, (Arc::downgrade(&node), closed));
@@ -703,6 +710,12 @@ impl Witness {
     ) -> Result<Message, StatusCode> {
         use crate::metrics::{WitnessAnswer, witness_answered};
         let call = call_of(&message);
+        let called = match &call {
+            Some(crate::metrics::WitnessCall::Append) => "append",
+            Some(crate::metrics::WitnessCall::Landed) => "landed",
+            Some(crate::metrics::WitnessCall::Seal) => "seal",
+            None => "other",
+        };
         let answered = |answer| {
             if let Some(call) = call {
                 witness_answered(call, answer);
@@ -839,10 +852,18 @@ impl Witness {
                 .witness_fsync_seconds
                 .observe(Duration::from_nanos(fsync));
         }
-        let reply = result.unwrap_or_else(|_| {
+        // The store's own failures; a refusal of the call is not one.
+        let mut failure = None;
+        let reply = result.unwrap_or_else(|error| {
             if !drain_refused {
                 crate::metrics::inc(&crate::metrics::METRICS.witness_errors);
             }
+            failure = match error {
+                Error::Disk(_) => Some(("disk", error)),
+                Error::Poisoned => Some(("poisoned", error)),
+                Error::Corrupt => Some(("corrupt", error)),
+                _ => None,
+            };
             Message::Failed { store: id }
         });
         if matches!(reply, Message::NoRoom { .. }) {
@@ -860,6 +881,16 @@ impl Witness {
         }
         let over = s.store.retirable() > 0;
         drop(s);
+        if let Some((reason, error)) = failure
+            && self
+                .node
+                .failed
+                .allow(&Arc::from(self.app.as_str()), reason)
+        {
+            let app = crate::logging::named(&self.app);
+            let error = crate::logging::text(&error);
+            tracing::warn!(%app, call = called, reason, %error, "this node's witness store failed a call, answered as failed (one line a minute for each reason)");
+        }
         self.node.changed.notify_waiters();
         // After the answer is decided, never before it: a tenure this call
         // passed or emptied is removed off its path.
@@ -1036,7 +1067,7 @@ impl Witness {
                     Ok(other) => break Ok(other),
                     Err(error) => {
                         tracing::warn!(
-                            %error,
+                            error = %crate::logging::text(&error),
                             "the witness store's sweep failed on its disk: what it holds stays"
                         );
                         break Err("failed");
@@ -1497,7 +1528,7 @@ impl RealDisk {
             .map_err(io("opening", &path))?;
         lock.try_lock().map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => Error::Disk(format!(
-                "{} is locked: another process uses this data directory",
+                "{} is locked: another process, or this one under another path, uses this data directory",
                 path.display()
             )),
             std::fs::TryLockError::Error(e) => io("locking", &path)(e),

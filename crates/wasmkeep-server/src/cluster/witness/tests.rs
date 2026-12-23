@@ -1306,7 +1306,7 @@ fn a_store_another_process_holds_is_refused_at_once() {
         started.elapsed()
     );
     assert!(
-        said.contains("another process uses this data directory"),
+        said.contains("another process, or this one under another path"),
         "{said}"
     );
     drop(theirs);
@@ -1427,4 +1427,86 @@ fn a_store_that_does_not_finish_closing_fails_the_start() {
     drop(hold);
     closed.recv_timeout(SOON).unwrap();
     Witness::open(&path, "t/b").unwrap();
+}
+
+/// Only the wait for the closing counts towards its limit: not the time a
+/// start is held up by the registry's lock, which another app's start
+/// keeps across its fsyncs.
+#[test]
+fn a_busy_registry_does_not_use_up_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let w = Witness::open(&path, "t/a").unwrap();
+    let id = w.id();
+    let hold = hold_closing(&path);
+    let closed = within(move || drop(w));
+    std::thread::sleep(Duration::from_millis(50));
+    let registry = STORES.lock().unwrap();
+    let opened = within(move || {
+        Witness::open_inner(&path, "t/b", Duration::from_secs(1))
+            .map(|w| w.id())
+            .map_err(|e| e.to_string())
+    });
+    std::thread::sleep(Duration::from_millis(1_200));
+    drop(registry);
+    let early = opened.recv_timeout(Duration::from_millis(100));
+    assert!(early.is_err(), "still closing: {early:?}");
+    drop(hold);
+    closed.recv_timeout(SOON).unwrap();
+    assert_eq!(opened.recv_timeout(SOON).unwrap(), Ok(id));
+}
+
+/// A call the disk fails says so in the log, once a minute for each kind
+/// of failure: with what was done, the path and the system's error for the
+/// one that failed, and that the store refuses work for those after it. An
+/// ordinary refusal says nothing.
+#[test]
+fn a_call_the_disk_fails_is_logged() {
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let dir = tempfile::tempdir().unwrap();
+    let w = Witness::open(dir.path(), "t/shop").unwrap();
+    let id = w.id();
+    let failed = Ok(Message::Failed { store: id });
+    tracing::subscriber::with_default(subscriber, || {
+        // Behind what the store knows: refused, and the disk is well.
+        assert_eq!(w.apply(segment(id, "counter/a", 1, 5), None), failed);
+        let said = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(!said.contains("WARN"), "{said}");
+        // A directory where a base goes: its installation fails, and the
+        // store refuses work from then on.
+        let base = "witness/tenures/t/shop/counter/b@0000000000000001/base";
+        fs::create_dir_all(dir.path().join(base).join("in-the-way")).unwrap();
+        for _ in 0..3 {
+            assert_eq!(w.apply(segment(id, "counter/b", 1, 1), None), failed);
+        }
+    });
+    let said = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = said.lines().filter(|l| l.contains("WARN")).collect();
+    assert_eq!(lines.len(), 2, "{said}");
+    assert!(
+        lines[0].contains("installing") && lines[0].contains("os error"),
+        "{said}"
+    );
+    assert!(lines[0].contains("b@0000000000000001/base"), "{said}");
+    assert!(
+        lines[0].contains("app=t/shop") && lines[0].contains("call=\"append\""),
+        "{said}"
+    );
+    assert!(lines[1].contains("until it is reopened"), "{said}");
 }
