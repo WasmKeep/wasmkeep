@@ -68,6 +68,10 @@
 //!   blob as ?1; `&blobs=K` binds K of them as ?1...): runs it with
 //!   `query`, answers `ok:ROWS` or `err:KIND` (`&exec`: with `exec`,
 //!   answers `ok:CHANGED`)
+//! - `POST /sql-mix?rounds=R&rows=N&short=K&ms=MS&to=CLASS/NAME`: in one
+//!   event, R times a query that counts to N, K short ones, a wait of MS and,
+//!   with `to`, a call that has that actor count to N too; then one short
+//!   query. Answers `ok`, or the first error
 //! - `POST /env-long?mb=M`: `env.get` of a name of M MiB
 //! - `POST /body-len`: reads the whole body (up to 64 MB) and answers its
 //!   length, or `unreadable`
@@ -920,6 +924,47 @@ impl http::Guest for TestActor {
                         Ok(rows) => format!("ok:{}", rows.values.len()),
                         Err(e) => format!("err:{:?}", e.kind),
                     }
+                }
+            }
+            (Method::Post, "/sql-mix") => {
+                let rows = num("rows");
+                let count = format!(
+                    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                     WHERE x < {rows}) SELECT count(*) FROM c"
+                );
+                let short = "SELECT 1";
+                let query = |sql: &str| {
+                    let ran = storage::query(sql, &[]);
+                    ran.map(drop).map_err(|e| format!("err:{:?}", e.kind))
+                };
+                let to = query_param(&full, "to").map(|t| percent_decode(&t));
+                let round = || {
+                    query(&count)?;
+                    for _ in 0..num("short") {
+                        query(short)?;
+                    }
+                    let ns = u64::try_from(num("ms")).unwrap_or(0) * 1_000_000;
+                    if ns > 0 {
+                        wasmkeep_sdk::wasi::clocks::monotonic_clock::subscribe_duration(ns).block();
+                    }
+                    if let Some(to) = &to {
+                        let request = actors::Request {
+                            method: "POST".into(),
+                            path: format!("/sql-mix?rounds=1&rows={rows}"),
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                        };
+                        let answered = answer(actors::call(to, &request));
+                        if answered != "200:ok" {
+                            return Err(answered);
+                        }
+                    }
+                    Ok(())
+                };
+                let ran = (0..num("rounds")).try_for_each(|_| round());
+                match ran.and_then(|()| query(short)) {
+                    Ok(()) => "ok".to_owned(),
+                    Err(e) => e,
                 }
             }
             (Method::Post, "/body-len") => match http::read_body(&request, 64 << 20) {

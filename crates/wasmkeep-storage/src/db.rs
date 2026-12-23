@@ -68,6 +68,9 @@ pub struct StorageConfig {
     /// [`MIN_SQLITE_HEAP_BYTES`]; 0 is read as the minimum (SQLite reads 0
     /// as no cap).
     pub sqlite_heap_bytes: u64,
+    /// The turns that the app's long guest statements take, shared by every
+    /// database opened with this configuration or a clone of it.
+    pub long_turns: crate::LongTurns,
 }
 
 /// [`StorageConfig::sqlite_heap_bytes`] by default: room for the default
@@ -112,6 +115,7 @@ impl StorageConfig {
             max_result_bytes: 16 * 1024 * 1024,
             max_wal_bytes: 256 * 1024 * 1024,
             max_sql_cpu_per_event: Duration::from_secs(2),
+            long_turns: crate::LongTurns::default(),
             sqlite_heap_bytes: DEFAULT_SQLITE_HEAP_BYTES,
         }
     }
@@ -433,6 +437,8 @@ pub struct ActorDb {
     max_wal_bytes: u64,
     /// SQL CPU time this event, and the budget for it.
     sql_cpu_used: Duration,
+    /// Whether the last event's was past [`crate::turns::LONG_AFTER`].
+    was_long: bool,
     max_sql_cpu: Duration,
     /// What stops the guest's statements: the CPU deadline of the running
     /// one, and a cut ([`StatementCut`]).
@@ -454,6 +460,28 @@ pub struct ActorDb {
     segment_byte_cap: u64,
     /// Last, so it is released after the connection has closed.
     open_guard: Option<OpenGuard>,
+}
+
+/// A guest's statement, from before it waits for a turn: at its end, a panic
+/// included, its limits are off, and its event's turn may go to another.
+struct Running<'a> {
+    stops: &'a GuestStops,
+    deadline: &'a AtomicU64,
+    wal_cap: &'a AtomicU64,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        // After a panic it may still be in the line for one.
+        if std::thread::panicking() {
+            self.stops.end_turn();
+        } else {
+            self.stops.pause_turn();
+        }
+        self.stops.cpu_deadline.store(0, Ordering::Relaxed);
+        self.deadline.store(0, Ordering::Relaxed);
+        self.wal_cap.store(0, Ordering::Relaxed);
+    }
 }
 
 impl Drop for ActorDb {
@@ -971,7 +999,10 @@ impl ActorDb {
         // CPU budget (0: none set). The statement runs on this thread, so
         // the thread's CPU clock is its time.
         let deadline = Arc::new(AtomicU64::new(0));
-        let guest_stops = Arc::<GuestStops>::default();
+        let guest_stops = Arc::new(GuestStops {
+            turns: config.long_turns.clone(),
+            ..GuestStops::default()
+        });
         let budget = crate::guest_functions::Budget {
             deadline: Arc::clone(&deadline),
             guest: Arc::clone(&guest_stops),
@@ -1001,6 +1032,10 @@ impl ActorDb {
             false
         }))
         .map_err(open_err)?;
+        // SQLite calls this one last time as it closes, if a transaction is
+        // open, after it freed what the closure owns: `ActorDb::drop` takes
+        // it off for that reason. Until there is an `ActorDb` nothing does:
+        // open no transaction below, where an error closes the connection.
         let rolled_back = Arc::clone(&guest_stops);
         conn.rollback_hook(Some(move || {
             rolled_back.rolled_back.store(true, Ordering::Relaxed);
@@ -1020,7 +1055,7 @@ impl ActorDb {
                     return false;
                 }
                 checked = now;
-                if budget.spent() {
+                if budget.must_stop() {
                     return true;
                 }
                 let max = cap.load(Ordering::Relaxed);
@@ -1057,6 +1092,7 @@ impl ActorDb {
             max_result_bytes: config.max_result_bytes,
             max_wal_bytes: config.max_wal_bytes,
             sql_cpu_used: Duration::ZERO,
+            was_long: false,
             max_sql_cpu: config.max_sql_cpu_per_event,
             guest_stops,
             capture: None,
@@ -1559,6 +1595,17 @@ impl ActorDb {
             .map(|c| (c.wal_path(), self.max_wal_bytes))
     }
 
+    /// Whether the event's SQL is long already, or is likely to be: the last
+    /// event's was. For who bounds how many such calls hold a thread, before
+    /// one is known to be.
+    pub fn likely_long(&self) -> bool {
+        self.was_long || self.long_sql()
+    }
+
+    fn long_sql(&self) -> bool {
+        self.sql_cpu_used >= crate::turns::LONG_AFTER
+    }
+
     /// For the guest call about to run its statements: dropped before
     /// [`StatementCut::finished`], it stops the one running, where the
     /// budgets are checked, and refuses the rest of that call. It never
@@ -1592,6 +1639,20 @@ impl ActorDb {
         if cpu_left.is_zero() {
             return Err(self.sql_cpu_spent());
         }
+        let stops = &self.guest_stops;
+        if stops.began.load(Ordering::Relaxed) == 0 {
+            stops.began.store(clock_ms(), Ordering::Relaxed);
+        }
+        let running = Running {
+            stops,
+            deadline: &self.deadline,
+            wal_cap: &self.wal_cap,
+        };
+        // Before its limits are set: what it waits is none of its own time.
+        // One too short to be looked at as it runs waits here too.
+        if self.long_sql() && !stops.take_turn() {
+            return Err(event_cut());
+        }
         let limit = u64::try_from(self.max_statement_time.as_millis()).unwrap_or(u64::MAX);
         self.deadline
             .store(clock_ms().saturating_add(limit).max(1), Ordering::Relaxed);
@@ -1600,14 +1661,18 @@ impl ActorDb {
         self.guest_stops
             .cpu_deadline
             .store(cpu_start.saturating_add(cpu_left).max(1), Ordering::Relaxed);
+        let short = crate::turns::LONG_AFTER.saturating_sub(self.sql_cpu_used);
+        let short = u64::try_from(short.as_nanos()).unwrap_or(u64::MAX);
+        self.guest_stops
+            .long_from
+            .store(cpu_start.saturating_add(short), Ordering::Relaxed);
+        self.guest_stops.waited_cpu.store(0, Ordering::Relaxed);
         self.wal_stopped.store(false, Ordering::Relaxed);
         self.guest_stops.rolled_back.store(false, Ordering::Relaxed);
         self.guest_stops.rollback.store(false, Ordering::Relaxed);
         self.rollback_seen.store(false, Ordering::Relaxed);
         let mut result = f(&self.conn);
-        self.guest_stops.cpu_deadline.store(0, Ordering::Relaxed);
-        self.deadline.store(0, Ordering::Relaxed);
-        self.wal_cap.store(0, Ordering::Relaxed);
+        drop(running);
         // SQLite rolls an explicit transaction back on some errors (an
         // interrupt, a full disk), while the guest believes it open. Most
         // leave the connection in autocommit. A failed `RELEASE` of an
@@ -1631,7 +1696,9 @@ impl ActorDb {
             // If this fails, the next call tries again.
             let _ = self.ready();
         }
-        self.sql_cpu_used += Duration::from_nanos(thread_cpu_ns().saturating_sub(cpu_start));
+        let waited = self.guest_stops.waited_cpu.load(Ordering::Relaxed);
+        let cpu = thread_cpu_ns().saturating_sub(cpu_start);
+        self.sql_cpu_used += Duration::from_nanos(cpu.saturating_sub(waited));
         let wal_stopped = self.wal_stopped.swap(false, Ordering::Relaxed);
         result.map_err(|e| {
             if wal_stopped && e.message.contains("interrupted") {
@@ -1987,6 +2054,9 @@ impl ActorDb {
     /// Ends an event: rolls back a transaction the guest left open.
     /// Returns whether a rollback happened.
     pub fn end_event(&mut self) -> Result<bool, SqlError> {
+        self.guest_stops.end_turn();
+        self.guest_stops.began.store(0, Ordering::Relaxed);
+        self.was_long = self.long_sql();
         // The next event gets the full SQL CPU budget, and statements again.
         self.sql_cpu_used = Duration::ZERO;
         self.transaction_aborted = false;
@@ -2837,6 +2907,162 @@ mod tests {
         assert_eq!(store, 2);
     }
 
+    /// Waits until `n` events wait for a turn.
+    fn waiting(turns: &crate::LongTurns, n: usize) {
+        let started = Instant::now();
+        while turns.waiting() != n {
+            assert!(started.elapsed() < Duration::from_secs(10), "not {n}");
+            std::thread::yield_now();
+        }
+    }
+
+    fn count_to(n: u32) -> String {
+        format!(
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+             WHERE x < {n}) SELECT count(*) FROM c"
+        )
+    }
+
+    /// A database of an app that has one turn, and the turn, taken.
+    fn without_a_turn(dir: &tempfile::TempDir) -> (ActorDb, crate::LongTurns, impl Drop + Send) {
+        let mut config = crate::StorageConfig::new(dir.path());
+        config.long_turns = crate::LongTurns::new(1);
+        config.max_statement_time = Duration::from_secs(1);
+        let turns = config.long_turns.clone();
+        let taken = turns.hold();
+        (open(config), turns, taken)
+    }
+
+    /// While the app's only turn is taken, the statements of a short event,
+    /// the host's, a capture and the end of an event go on. (They run on this
+    /// thread: one that waited would never end.)
+    #[test]
+    fn only_a_long_event_waits_for_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, turns, _taken) = without_a_turn(&dir);
+        db.start_capture().unwrap();
+        db.exec("CREATE TABLE t (x)", &[]).unwrap();
+        let n: i64 = db
+            .internal(|conn| conn.query_row(&count_to(300_000), [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(n, 300_000);
+        // The host's, for an event that is long.
+        db.sql_cpu_used = crate::turns::LONG_AFTER;
+        db.set_meta("k", "v").unwrap();
+        assert!(db.take_changes().unwrap().is_some());
+        db.end_event().unwrap();
+        db.query("SELECT 1", &[]).unwrap();
+        assert_eq!(turns.waiting(), 0);
+    }
+
+    /// Each way in which a long event comes to need a turn: as its statement
+    /// runs, before its next one however short, and in a function of the
+    /// host's, which is one step of SQLite's. It goes on when it is there,
+    /// though it waited longer than a statement may run.
+    #[test]
+    fn a_long_event_waits_and_goes_on() {
+        let instr = "SELECT instr(printf('%.*c', 60000, 'a'), printf('%.*c', 30000, 'a') || 'b')";
+        for (name, sql, long) in [
+            ("a long statement", count_to(300_000), false),
+            ("the next statement", "SELECT 1".to_owned(), true),
+            ("one long step", instr.to_owned(), false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut db, turns, taken) = without_a_turn(&dir);
+            if long {
+                db.sql_cpu_used = crate::turns::LONG_AFTER;
+            }
+            let (answer, mut db) = std::thread::scope(|s| {
+                let ran = s.spawn(move || (db.query(&sql, &[]), db));
+                waiting(&turns, 1);
+                std::thread::sleep(Duration::from_millis(1_500));
+                assert_eq!(turns.waiting(), 1, "{name}: it did not wait");
+                drop(taken);
+                ran.join().unwrap()
+            });
+            answer.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert!(db.sql_cpu_used < Duration::from_secs(1), "{name}");
+            // It keeps the turn for its next statement; its end gives it back.
+            assert!(db.guest_stops.turn.lock().unwrap().is_some(), "{name}");
+            assert_ne!(db.guest_stops.began.load(Ordering::Relaxed), 0);
+            db.end_event().unwrap();
+            assert!(db.guest_stops.turn.lock().unwrap().is_none(), "{name}");
+            assert_eq!(db.guest_stops.began.load(Ordering::Relaxed), 0);
+            drop(turns.hold());
+        }
+    }
+
+    /// A panic in a guest's call leaves neither a turn nor the statement's
+    /// limits behind, though the database lives on.
+    #[test]
+    fn a_panic_in_a_call_ends_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut db, turns, taken) = without_a_turn(&dir);
+        drop(taken);
+        db.sql_cpu_used = crate::turns::LONG_AFTER;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = db.guest::<()>(|_| panic!("in the call"));
+        }));
+        assert!(panicked.is_err());
+        assert!(db.guest_stops.turn.lock().is_ok_and(|turn| turn.is_none()));
+        drop(turns.hold());
+        assert_eq!(db.deadline.load(Ordering::Relaxed), 0);
+        assert_eq!(db.guest_stops.cpu_deadline.load(Ordering::Relaxed), 0);
+    }
+
+    /// A write that waits for its turn, in the guest's transaction or by
+    /// itself, holds its own database alone: another one of the app commits
+    /// and is captured. Cut there, it wrote nothing: the transaction is gone,
+    /// and what the event had committed before stays and is captured.
+    #[test]
+    fn a_write_cut_as_it_waits_for_a_turn_wrote_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::StorageConfig::new(dir.path().join("a"));
+        config.long_turns = crate::LongTurns::new(1);
+        let turns = config.long_turns.clone();
+        let mut db = open(config.clone());
+        config.data_dir = dir.path().join("b");
+        let mut other = open(config);
+        for db in [&mut db, &mut other] {
+            db.start_capture().unwrap();
+            db.exec("CREATE TABLE t (x)", &[]).unwrap();
+            db.take_changes().unwrap();
+            db.end_event().unwrap();
+        }
+        let long = "INSERT INTO t WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL \
+                    SELECT x + 1 FROM c WHERE x < 300000) SELECT x FROM c";
+        for in_transaction in [false, true] {
+            let taken = turns.hold();
+            let cut = db.statement_cut();
+            if in_transaction {
+                db.exec("BEGIN", &[]).unwrap();
+            }
+            db.exec("INSERT INTO t VALUES (0)", &[]).unwrap();
+            let started = Instant::now();
+            std::thread::scope(|s| {
+                let waits = s.spawn(|| db.exec(long, &[]).unwrap_err());
+                waiting(&turns, 1);
+                other.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+                assert!(other.take_changes().unwrap().is_some());
+                other.end_event().unwrap();
+                drop(cut);
+                let err = waits.join().unwrap();
+                assert!(err.message.contains("event was ended"), "{err:?}");
+            });
+            assert!(started.elapsed() < Duration::from_secs(1));
+            db.end_event().unwrap();
+            let captured = db.take_changes().unwrap().is_some();
+            assert_eq!(captured, !in_transaction);
+            let n = db.query("SELECT count(*) FROM t", &[]).unwrap();
+            let left = i64::from(!in_transaction);
+            assert_eq!(n.values, vec![vec![SqlValue::Integer(left)]]);
+            db.exec("DELETE FROM t", &[]).unwrap();
+            db.take_changes().unwrap();
+            db.end_event().unwrap();
+            drop(taken);
+        }
+    }
+
     /// A host statement has a deadline too, and stopping one inside a
     /// guest transaction ends the event's statements like a guest's.
     #[test]
@@ -2968,17 +3194,30 @@ mod tests {
         let mut db = open(config.clone());
         db.exec("CREATE TABLE t (x)", &[]).unwrap();
         db.end_event().unwrap();
-        for begin in ["BEGIN", "BEGIN IMMEDIATE", "SAVEPOINT s"] {
+        let write = "INSERT INTO t VALUES (1)";
+        for (begin, then) in [
+            ("BEGIN", write),
+            ("BEGIN IMMEDIATE", write),
+            ("SAVEPOINT s", write),
+            ("BEGIN", "SELECT x FROM t"),
+        ] {
             db.exec(begin, &[]).unwrap();
-            db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+            db.query(then, &[]).unwrap();
             assert!(db.in_transaction());
             let stops = Arc::clone(&db.guest_stops);
             drop(db);
-            assert!(!stops.rolled_back.load(Ordering::Relaxed), "{begin}");
-            assert_eq!(Arc::strong_count(&stops), 1, "{begin}");
+            assert!(
+                !stops.rolled_back.load(Ordering::Relaxed),
+                "{begin}, {then}"
+            );
+            assert_eq!(Arc::strong_count(&stops), 1, "{begin}, {then}");
             db = open(config.clone());
             let left = db.query("SELECT count(*) FROM t", &[]).unwrap();
-            assert_eq!(left.values, vec![vec![SqlValue::Integer(0)]], "{begin}");
+            assert_eq!(
+                left.values,
+                vec![vec![SqlValue::Integer(0)]],
+                "{begin}, {then}"
+            );
         }
     }
 

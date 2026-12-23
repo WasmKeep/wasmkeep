@@ -94,6 +94,7 @@ pub(super) fn state(
         behind_deploy: false,
         activation_interrupted: false,
         egress: Arc::default(),
+        sql_threads: crate::sql_threads::SqlThreads::default(),
         guest_log: crate::guest_log::GuestLog::default(),
         residency,
         collecting: Arc::default(),
@@ -987,6 +988,53 @@ async fn a_failed_worker_gives_up_the_hold_when_discarding_a_store() {
         assert_eq!(got, (true, true, true), "keep={keep}");
         f.mailboxes.hibernate(&address);
     }
+}
+
+/// A strict class's `exec-durable` waits for its thread before it takes the
+/// replica, and asks only then whether replication stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_durable_call_waits_for_its_thread_without_the_replica() {
+    let f = fixture().await;
+    let address = ActorAddress::new("t", "c", "durable").unwrap();
+    f.mailboxes
+        .submit(&address, move |s: &mut ActorState| {
+            Box::pin(async move {
+                restored(s).await;
+                let slot = s.replica().cloned().unwrap();
+                let mut host = ActorHost::new(
+                    s.db.take().unwrap(),
+                    Arc::clone(&s.sockets),
+                    crate::egress::EgressHooks::new(Arc::clone(&s.egress)),
+                );
+                host.replica = Some(Arc::clone(&slot));
+                host.sql_threads = crate::sql_threads::SqlThreads::of(2);
+                let threads = host.sql_threads.clone();
+                let held = [threads.thread(false).await, threads.thread(false).await];
+                {
+                    let sql = "CREATE TABLE durable (x)".to_owned();
+                    let mut call = Box::pin(host.exec_durable_untimed(sql, Vec::new()));
+                    let early = tokio::time::timeout(Duration::from_millis(100), &mut call).await;
+                    assert!(early.is_err(), "it had a thread");
+                    let mut replica = slot.try_lock().expect("it waits with the replica");
+                    replica.fail("a test".to_owned());
+                    drop(replica);
+                    drop(held);
+                    let error = call.await.unwrap().unwrap_err();
+                    assert!(
+                        error.message.contains("replication stopped (a test)"),
+                        "{}",
+                        error.message
+                    );
+                }
+                let made = "SELECT 1 FROM sqlite_schema WHERE name = 'durable'";
+                let made = host.with_db(move |db| db.query(made, &[])).await.unwrap();
+                assert!(made.unwrap().values.is_empty(), "it ran");
+                s.db = host.db.take();
+            })
+        })
+        .await
+        .unwrap();
+    f.mailboxes.hibernate(&address);
 }
 
 /// Mailboxes of batched states with room for `queue_capacity` jobs, and an

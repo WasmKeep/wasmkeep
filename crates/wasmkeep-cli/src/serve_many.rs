@@ -402,7 +402,7 @@ async fn start_runtime(
     config.mailbox.max_resident = max_resident
         .unwrap_or(usize::MAX)
         .min(shared.residents.limit());
-    config.resident_pool = Some(Arc::clone(&shared.residents));
+    config.one_of(shared.apps, Arc::clone(&shared.residents));
     config.min_resident = min_resident;
     config.socket_limits.per_actor = args.max_sockets_per_actor;
     config.socket_limits.per_app = args.max_sockets_per_app.unwrap_or(shared.requested_sockets);

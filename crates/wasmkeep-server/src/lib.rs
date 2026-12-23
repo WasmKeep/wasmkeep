@@ -39,6 +39,7 @@ pub mod secrets;
 pub mod settle;
 mod shares;
 mod socket_limits;
+mod sql_threads;
 pub mod state_keys;
 mod supervisor;
 pub mod traces;

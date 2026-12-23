@@ -13,8 +13,8 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::types::{ToSql, ToSqlOutput, ValueRef};
@@ -52,6 +52,18 @@ pub(crate) struct GuestStops {
     pub(crate) rollback: AtomicBool,
     /// SQLite rolled back all that was open since the guest's call began.
     pub(crate) rolled_back: AtomicBool,
+    /// The turns that long events take ([`crate::LongTurns`]).
+    pub(crate) turns: crate::LongTurns,
+    /// The event's, once it is long.
+    pub(crate) turn: Mutex<Option<crate::turns::Turn>>,
+    /// When the event's SQL began (`clock_ms`); 0: it did not.
+    pub(crate) began: AtomicU64,
+    /// Thread CPU time (`thread_cpu_ns`) from which the event is long, as
+    /// its running statement counts it.
+    pub(crate) long_from: AtomicU64,
+    /// What `thread_cpu_ns` counted while the running statement waited for a
+    /// turn: nothing, but where it is a wall clock.
+    pub(crate) waited_cpu: AtomicU64,
     /// The open transaction must not commit: it is still to be rolled back.
     pub(crate) stuck: AtomicBool,
 }
@@ -85,6 +97,28 @@ impl GuestStops {
         out
     }
 
+    fn turn(&self) -> MutexGuard<'_, Option<crate::turns::Turn>> {
+        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has a long event wait for its turn, if it has none. False: it was cut,
+    /// and must not go on. Its wall clock ends the wait: nothing else does.
+    pub(crate) fn take_turn(&self) -> bool {
+        let began = self.began.load(Ordering::Relaxed);
+        self.turns.take(&mut self.turn(), began, || self.is_cut())
+    }
+
+    /// The end of a statement: the event keeps its turn for the next one, for
+    /// what is left of its slice.
+    pub(crate) fn pause_turn(&self) {
+        self.turns.pause(self.turn().as_ref());
+    }
+
+    /// Leaves the turn, or the line for one, to the others.
+    pub(crate) fn end_turn(&self) {
+        *self.turn() = None;
+    }
+
     /// Whether the guest call whose statements run was cut.
     pub(crate) fn is_cut(&self) -> bool {
         let call = self.call.load(Ordering::Relaxed);
@@ -102,6 +136,39 @@ pub(crate) struct Budget {
 }
 
 impl Budget {
+    /// Where a running statement is looked at: whether it must stop. If its
+    /// event is long, and no turn is free, this waits for one.
+    pub(crate) fn must_stop(&self) -> bool {
+        self.spent() || !self.has_turn()
+    }
+
+    fn has_turn(&self) -> bool {
+        let guest = &self.guest;
+        // The host's statements have no CPU deadline, and need no turn.
+        if guest.cpu_deadline.load(Ordering::Relaxed) == 0
+            || crate::db::thread_cpu_ns() < guest.long_from.load(Ordering::Relaxed)
+            || crate::LongTurns::has(guest.turn().as_ref())
+        {
+            return true;
+        }
+        let (clock, cpu) = (crate::db::clock_ms(), crate::db::thread_cpu_ns());
+        let goes_on = guest.take_turn();
+        self.waited(
+            crate::db::clock_ms().saturating_sub(clock),
+            crate::db::thread_cpu_ns().saturating_sub(cpu),
+        );
+        goes_on
+    }
+
+    /// The statement waited, for a while that is none of its own time.
+    fn waited(&self, clock_ms: u64, cpu_ns: u64) {
+        if self.deadline.load(Ordering::Relaxed) != 0 {
+            self.deadline.fetch_add(clock_ms, Ordering::Relaxed);
+        }
+        self.guest.cpu_deadline.fetch_add(cpu_ns, Ordering::Relaxed);
+        self.guest.waited_cpu.fetch_add(cpu_ns, Ordering::Relaxed);
+    }
+
     /// Whether the running statement is past one of its deadlines.
     pub(crate) fn spent(&self) -> bool {
         let at = self.deadline.load(Ordering::Relaxed);
@@ -124,7 +191,7 @@ impl Meter<'_> {
         self.work += u64::try_from(units).unwrap_or(u64::MAX).max(1);
         if self.work >= WORK_PER_CHECK {
             self.work = 0;
-            if self.budget.spent() {
+            if self.budget.must_stop() {
                 // The message is what the caller recognises as a stop.
                 return Err(Error::UserFunctionError(
                     "interrupted: the statement reached its time or CPU budget".into(),
@@ -789,6 +856,51 @@ pub(crate) fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no turn free, a statement goes on while its event is short, and
+    /// a host's always does. A long event's waits, here until its cut.
+    #[test]
+    fn a_short_event_needs_no_turn() {
+        let turns = crate::LongTurns::new(1);
+        let taken = Arc::<GuestStops>::new(GuestStops {
+            turns: turns.clone(),
+            ..GuestStops::default()
+        });
+        assert!(taken.take_turn());
+        let budget = Budget {
+            deadline: Arc::default(),
+            guest: Arc::new(GuestStops {
+                turns,
+                ..GuestStops::default()
+            }),
+        };
+        let guest = &budget.guest;
+        // Cut from the start: waiting ends at once, by a stop.
+        guest.call.store(1, Ordering::Relaxed);
+        guest.cut.store(1, Ordering::Relaxed);
+        guest.cpu_deadline.store(u64::MAX / 2, Ordering::Relaxed);
+        guest.long_from.store(u64::MAX, Ordering::Relaxed);
+        assert!(budget.has_turn(), "it is short");
+        guest.long_from.store(0, Ordering::Relaxed);
+        assert!(!budget.has_turn(), "it is long");
+        guest.cpu_deadline.store(0, Ordering::Relaxed);
+        assert!(budget.has_turn(), "it is the host's");
+    }
+
+    /// What a statement waited, on either clock, moves its limits.
+    #[test]
+    fn waiting_is_none_of_a_statements_own_time() {
+        let budget = Budget::default();
+        budget.waited(5, 7);
+        assert_eq!(budget.deadline.load(Ordering::Relaxed), 0, "it had none");
+        budget.deadline.store(100, Ordering::Relaxed);
+        budget.guest.cpu_deadline.store(1_000, Ordering::Relaxed);
+        budget.guest.waited_cpu.store(0, Ordering::Relaxed);
+        budget.waited(5, 7);
+        assert_eq!(budget.deadline.load(Ordering::Relaxed), 105);
+        assert_eq!(budget.guest.cpu_deadline.load(Ordering::Relaxed), 1_007);
+        assert_eq!(budget.guest.waited_cpu.load(Ordering::Relaxed), 7);
+    }
 
     /// Reading a long set of characters to skip, for one of ASCII or not,
     /// counts against the budgets.

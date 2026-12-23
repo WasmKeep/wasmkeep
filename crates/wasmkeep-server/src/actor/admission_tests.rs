@@ -22,6 +22,10 @@ fn address(name: &str) -> ActorAddress {
 }
 
 fn fixture(idle_timeout: Duration) -> Fixture {
+    fixture_of(idle_timeout, 1)
+}
+
+fn fixture_of(idle_timeout: Duration, max_resident: usize) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let storage = Storage::new(
         StorageConfig::new(directory.path()),
@@ -31,7 +35,7 @@ fn fixture(idle_timeout: Duration) -> Fixture {
     let mailboxes = Mailboxes::new_with_residency(
         MailboxConfig {
             idle_timeout,
-            max_resident: 1,
+            max_resident,
             ..MailboxConfig::default()
         },
         move |address: ActorAddress, residency| {
@@ -776,6 +780,189 @@ async fn a_cut_event_stops_its_statement_and_nothing_after_it() {
     );
 }
 
+/// Has a guest's call hold its thread until `release` is dropped; the
+/// receiver hears that it does.
+fn holds() -> (
+    impl FnOnce(&mut wasmkeep_storage::ActorDb) + Send,
+    oneshot::Receiver<()>,
+    mpsc::Sender<()>,
+) {
+    let (entered, ready) = oneshot::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let hold = move |_: &mut wasmkeep_storage::ActorDb| {
+        entered.send(()).unwrap();
+        let _ = held.recv();
+    };
+    (hold, ready, release)
+}
+
+/// A call whose event was cut counts for as long as it holds its thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_call_counts_until_its_thread_is_free() {
+    let app = crate::sql_threads::SqlThreads::of(2);
+    let _other = app.thread(false).await;
+    let f = fixture(Duration::from_secs(60));
+    let actor = address("held");
+    let threads = app.clone();
+    let (hold, ready, release) = holds();
+    let job = f.mailboxes.submit(&actor, |host| {
+        Box::pin(async move {
+            host.sql_threads = threads;
+            tokio::select! {
+                _ = host.with_guest_db(hold) => panic!("not held"),
+                entered = ready => entered.unwrap(),
+            }
+        })
+    });
+    within(job).await.unwrap();
+    assert!(app.none_left(), "its thread was given to another call");
+    drop(release);
+    within(app.thread(false)).await;
+}
+
+/// While one app's calls hold all the threads that they may, and one more
+/// waits, the host's work for that app's own actors and another app's SQL
+/// find one at once.
+#[test]
+fn a_busy_apps_sql_leaves_threads_for_the_rest() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(3)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let app = crate::sql_threads::SqlThreads::of(2);
+            let f = fixture_of(Duration::from_secs(60), 16);
+            let addresses: Vec<_> = (0..3).map(|n| address(&format!("busy-{n}"))).collect();
+            let (mut jobs, mut held) = (Vec::new(), Vec::new());
+            let mut last = None;
+            for (n, busy) in addresses.iter().enumerate() {
+                let (hold, ready, release) = holds();
+                let app = app.clone();
+                jobs.push(f.mailboxes.submit(busy, |host| {
+                    Box::pin(async move {
+                        host.sql_threads = app;
+                        host.with_guest_db(hold).await.unwrap();
+                    })
+                }));
+                // The third only once the others have the two threads.
+                if n < 2 {
+                    within(ready).await.unwrap();
+                    held.push(release);
+                } else {
+                    last = Some((ready, release));
+                }
+            }
+            let (mut last, release) = last.unwrap();
+            assert!(app.none_left());
+            let mine = app.clone();
+            let host_work = address("mine");
+            let quiet = address("quiet");
+            within(f.mailboxes.submit(&host_work, |host| {
+                Box::pin(async move {
+                    host.sql_threads = mine;
+                    host.with_db(|db| {
+                        db.start_capture().unwrap();
+                        db.set_meta("k", "v").unwrap();
+                        db.take_changes().unwrap();
+                        db.end_event().unwrap();
+                    })
+                    .await
+                    .unwrap();
+                })
+            }))
+            .await
+            .unwrap();
+            within(f.mailboxes.submit(&quiet, |host| {
+                Box::pin(async move {
+                    host.sql_threads = crate::sql_threads::SqlThreads::of(2);
+                    let one = host.with_guest_db(|db| db.query("SELECT 1", &[]));
+                    one.await.unwrap().unwrap();
+                })
+            }))
+            .await
+            .unwrap();
+            assert!(last.try_recv().is_err(), "the third had a thread");
+            drop(held);
+            within(last).await.unwrap();
+            drop(release);
+            for job in jobs {
+                within(job).await.unwrap();
+            }
+        });
+}
+
+/// An actor whose last event had long SQL waits with the long ones, though
+/// a thread is left for the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_likely_long_call_leaves_a_thread_to_a_short_one() {
+    let app = crate::sql_threads::SqlThreads::of(2);
+    let long = app.thread(true).await;
+    let f = fixture_of(Duration::from_secs(60), 2);
+    let (threads, short) = (app.clone(), app.clone());
+    let actor = address("long");
+    within(f.mailboxes.submit(&actor, |host| {
+        Box::pin(async move {
+            host.with_guest_db(|db| db.query(COUNT, &[]).unwrap())
+                .await
+                .unwrap();
+            host.with_db(|db| db.end_event()).await.unwrap().unwrap();
+            host.sql_threads = threads;
+            let next = host.with_guest_db(|db| db.query("SELECT 1", &[]).unwrap());
+            let limit = Duration::from_millis(100);
+            assert!(tokio::time::timeout(limit, next).await.is_err());
+            host.with_db(|db| db.end_event()).await.unwrap().unwrap();
+        })
+    }))
+    .await
+    .unwrap();
+    within(f.mailboxes.submit(&address("short"), |host| {
+        Box::pin(async move {
+            host.sql_threads = short;
+            let one = host.with_guest_db(|db| db.query("SELECT 1", &[]));
+            one.await.unwrap().unwrap();
+        })
+    }))
+    .await
+    .unwrap();
+    drop(long);
+}
+
+/// More than 5 ms of SQL.
+const COUNT: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                     WHERE x < 300000) SELECT count(*) FROM c";
+
+/// The app's share is the one that its actors' SQL waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actors_have_their_apps_share_of_threads() {
+    let data = tempfile::tempdir().unwrap();
+    let app = crate::sql_threads::SqlThreads::of(2);
+    let config = app.clone();
+    let service = call_service_with(data.path(), 16, &[], |c| c.sql_threads = config);
+    let held = [app.thread(false).await, app.thread(false).await];
+    let call = call_path(&service, "default", "callee", "GET", "/fired");
+    tokio::pin!(call);
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut call).await;
+    assert!(early.is_err(), "it had a thread");
+    drop(held);
+    call.await.unwrap();
+}
+
+/// One of several apps has its part of the threads.
+#[test]
+fn one_of_several_apps_has_a_part_of_the_threads() {
+    let mut config = ActorConfig::new("unused");
+    let whole = format!("{:?}", config.sql_threads);
+    config.one_of(4, wasmkeep_runtime::ResidentPool::new(8));
+    assert!(config.resident_pool.is_some());
+    let part = format!("{:?}", config.sql_threads);
+    assert!(
+        whole.contains("384") && part.contains("96"),
+        "{whole}, {part}"
+    );
+}
+
 /// The actor of such an event hibernates without waiting for the
 /// statement's own limits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -870,13 +1057,12 @@ async fn activation_deadline(lease_lapse: bool) {
                 ),
             );
             entered.send(()).unwrap();
-            state
-                .request(
-                    hyper::Request::new(http_body_util::Empty::<bytes::Bytes>::new()),
-                    tx,
-                    Arc::from(Vec::new()),
-                )
-                .await;
+            Box::pin(state.request(
+                hyper::Request::new(http_body_util::Empty::<bytes::Bytes>::new()),
+                tx,
+                Arc::from(Vec::new()),
+            ))
+            .await;
             assert!(state.live.is_none());
             assert!(state.db.is_none());
             assert!(state.held.is_none());

@@ -16,6 +16,13 @@ use wasmkeep_server::{ActorConfig, ActorService};
 mod guests;
 
 async fn start(data: &std::path::Path) -> SocketAddr {
+    start_with(data, |config| {
+        config.storage.max_statement_time = Duration::from_millis(500);
+    })
+    .await
+}
+
+async fn start_with(data: &std::path::Path, set: impl FnOnce(&mut ActorConfig)) -> SocketAddr {
     let wasm = guests::build_guest("tests/guests/test-actor", "test_actor");
     let runtime = Runtime::new(&RuntimeConfig {
         max_instances: 8,
@@ -24,7 +31,7 @@ async fn start(data: &std::path::Path) -> SocketAddr {
     .unwrap();
     let component = runtime.compile(&wasm).unwrap();
     let mut config = ActorConfig::new(data);
-    config.storage.max_statement_time = Duration::from_millis(500);
+    set(&mut config);
     let service = ActorService::new(runtime, config, vec![("t".into(), component, wasm)]).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -36,8 +43,8 @@ async fn start(data: &std::path::Path) -> SocketAddr {
     addr
 }
 
-/// The guest's answer to `POST /actor/t/<name>/sql<query>` with `sql`.
-async fn sql(addr: SocketAddr, name: &str, query: &str, sql: &str) -> String {
+/// The whole answer to `POST /actor/t/<name>/sql<query>` with `sql`.
+async fn raw_sql(addr: SocketAddr, name: &str, query: &str, sql: &str) -> String {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let req = format!(
         "POST /actor/t/{name}/sql{query} HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sql}",
@@ -46,6 +53,12 @@ async fn sql(addr: SocketAddr, name: &str, query: &str, sql: &str) -> String {
     stream.write_all(req.as_bytes()).await.unwrap();
     let mut raw = String::new();
     stream.read_to_string(&mut raw).await.unwrap();
+    raw
+}
+
+/// The guest's answer to it, which is to be a 200.
+async fn sql(addr: SocketAddr, name: &str, query: &str, sql: &str) -> String {
+    let raw = raw_sql(addr, name, query, sql).await;
     assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
     let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
     let body = match body.split_once("\r\n") {
@@ -55,6 +68,59 @@ async fn sql(addr: SocketAddr, name: &str, query: &str, sql: &str) -> String {
         _ => body,
     };
     body.trim_end().to_owned()
+}
+
+/// Two events, with the app's only two turns between their statements, each
+/// call an actor whose SQL needs one: nothing waits for an event's end.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_that_calls_another_actor_keeps_no_turn_from_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let addr = start_with(dir.path(), |config| {
+        config.storage.long_turns = wasmkeep_storage::LongTurns::new(2);
+    })
+    .await;
+    let started = Instant::now();
+    let pairs = [("a", "b"), ("c", "d")].map(|(from, to)| async move {
+        let path = format!("/sql-mix?rounds=5&rows=100000&to=t%2F{to}");
+        post(addr, from, &path).await
+    });
+    let [one, two] = pairs;
+    let (one, two) = tokio::join!(one, two);
+    for (status, answer) in [one, two] {
+        assert!(status == 200 && answer.contains("\r\nok"), "{answer}");
+    }
+    // One wait for an event's end is 30 s.
+    assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+/// An event that waits for its turn past its wall-clock limit is cut as any
+/// other: the caller gets a 500, the write that waited is not there, and the
+/// actor answers its next request.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_that_waits_too_long_for_a_turn_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let turns = wasmkeep_storage::LongTurns::new(1);
+    let addr = start_with(dir.path(), |config| {
+        config.storage.long_turns = turns.clone();
+        config.wall_per_event = Duration::from_secs(1);
+    })
+    .await;
+    let created = sql(addr, "w", "?exec", "CREATE TABLE t (x)").await;
+    assert!(created.starts_with("ok:"), "{created}");
+    let taken = turns.hold();
+    let long = "INSERT INTO t WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                WHERE x < 50000) SELECT x FROM c";
+    let started = Instant::now();
+    let answer = raw_sql(addr, "w", "?exec", long).await;
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(answer.starts_with("HTTP/1.1 500"), "{answer}");
+    // As for every event that is cut: what it did before may be there.
+    assert!(answer.contains("x-wasmkeep-outcome: unknown"), "{answer}");
+    // While no turn is free yet.
+    assert_eq!(sql(addr, "w", "", "SELECT x FROM t LIMIT 1").await, "ok:0");
+    drop(taken);
+    assert_eq!(sql(addr, "w", "?exec", long).await, "ok:50000");
 }
 
 #[tokio::test(flavor = "multi_thread")]

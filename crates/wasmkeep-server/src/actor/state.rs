@@ -172,6 +172,8 @@ pub(super) struct ActorState {
     pub(super) activation_interrupted: bool,
     /// What the actor's outbound HTTP may reach.
     pub(super) egress: Arc<crate::egress::EgressPolicy>,
+    /// The app's share of the threads that SQL may hold.
+    pub(super) sql_threads: crate::sql_threads::SqlThreads,
     /// Where the instance's stdout and stderr go.
     pub(super) guest_log: crate::guest_log::GuestLog,
     /// Shared with open databases and blocking work until their files close.
@@ -2256,6 +2258,7 @@ impl ActorState {
                 crate::egress::EgressHooks::new(Arc::clone(&self.egress)),
             );
             host.replica = self.replica().cloned();
+            host.sql_threads = self.sql_threads.clone();
             host.deleter = Some((self.storage.clone(), self.address.clone()));
             host.wasi = self.guest_log.wasi(
                 crate::logging::named(&self.app_name).to_string(),

@@ -241,6 +241,9 @@ impl ActorHost {
             };
             return Ok(self.flush_batched(slot).await.map(|()| changed));
         }
+        // Its thread first: what waits for the replica does not wait for
+        // that too. The replica may stop meanwhile: it is asked below.
+        let thread = self.sql_thread().await?;
         // In a cluster, durable means uploaded while the lease was valid:
         // the commit is not fsynced locally as well. A node trusts a local
         // file again only if it is exactly the bucket's head
@@ -255,7 +258,7 @@ impl ActorHost {
             }));
         }
         let outcome = self
-            .with_guest_db(move |db| {
+            .with_guest_db_on(thread, move |db| {
                 // Inside a transaction this runs only a COMMIT (refusing
                 // anything else before it runs): nothing in a transaction is
                 // durable before then. Either way no transaction is open
@@ -543,6 +546,7 @@ impl ActorHost {
             alarm_index: None,
             batched: None,
             egress,
+            sql_threads: crate::sql_threads::SqlThreads::default(),
             env: Arc::default(),
             blob: crate::blobs::host::Caller::new(
                 None,
@@ -587,10 +591,33 @@ impl ActorHost {
         f: impl FnOnce(&mut ActorDb) -> T + Send + 'static,
     ) -> futures_util::future::BoxFuture<'_, wasmtime::Result<T>> {
         Box::pin(async move {
-            self.drain_db().await?;
+            let thread = self.sql_thread().await?;
+            self.with_guest_db_on(thread, f).await
+        })
+    }
+
+    /// Waits for the thread of a call that runs the guest's SQL.
+    async fn sql_thread(&mut self) -> wasmtime::Result<crate::sql_threads::SqlThread> {
+        self.drain_db().await?;
+        let likely_long = self.db.as_ref().is_some_and(|db| db.likely_long());
+        Ok(self.sql_threads.thread(likely_long).await)
+    }
+
+    /// [`Self::with_guest_db`], once there is a thread.
+    fn with_guest_db_on<T: Send + 'static>(
+        &mut self,
+        thread: crate::sql_threads::SqlThread,
+        f: impl FnOnce(&mut ActorDb) -> T + Send + 'static,
+    ) -> futures_util::future::BoxFuture<'_, wasmtime::Result<T>> {
+        Box::pin(async move {
             // Dropped with this future, it stops the statement.
             let cut = self.db.as_mut().map(|db| db.statement_cut());
-            let out = self.with_db(f).await;
+            let out = self
+                .with_db(move |db| {
+                    let _thread = thread;
+                    f(db)
+                })
+                .await;
             if let Some(cut) = cut {
                 cut.finished();
             }

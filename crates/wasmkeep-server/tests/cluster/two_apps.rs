@@ -145,7 +145,7 @@ async fn process_inner(
                 config.mailbox.idle_timeout = Duration::from_secs(30);
                 if let Some(pool) = pool {
                     config.mailbox.max_resident = pool.limit();
-                    config.resident_pool = Some(pool);
+                    config.one_of(2, pool);
                     config.min_resident = d.min_resident;
                 }
                 let mut cluster =

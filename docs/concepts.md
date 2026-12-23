@@ -195,6 +195,15 @@ WebSocket open, message or close, an alarm, or a call from another actor.
   the event ends. The computation of a single row is not interrupted,
   however long it takes, nor is a sort, which can take tens of seconds on a
   large table ([security](security.md)).
+- **Long SQL takes turns.** Once an event's SQL has used 5 ms of CPU, it goes
+  on in turns with the app's other long events, two at a time for each
+  processor. It takes longer when many run at once, and the wait counts in the
+  event's wall time; no statement is refused for it. Short events do not wait
+  for these turns, nor do other apps on the node.
+- **An app has a share of the node's threads for SQL:** 384 divided by the
+  number of its apps, and 16 at least, so that past 24 apps busy ones can wait
+  for each other. More calls than that at once wait. Half of the share is kept
+  for actors whose last event was short.
 - An event that traps or is stopped **fails**: a request gets a `500`, a
   transaction it left open is rolled back, and the actor's instance is
   discarded (the next event gets a fresh one, with the same database).
