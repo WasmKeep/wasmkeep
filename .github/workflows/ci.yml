@@ -465,12 +465,14 @@ jobs:
             *) echo "::error::a test shard on ubuntu-24.04-arm did not pass ($RESULT): see the shard jobs"; exit 1 ;;
           esac
 
-  # The cluster suite and its TLS copy again as the next minor release
+  # The cluster suite, its TLS copy and the unit tests of the cluster, server
+  # and CLI crates again as the next minor release
   # (scripts/next-release-suites.sh): nodes that report it create a fresh
   # app's upgrade floor there, so every format the release turns on is in
   # force. Without it such a format first runs in these suites on the
   # release's own pull request (the removal of ended actors' records at
-  # 0.15 did). Three shards, on every run, a pull request too; not a
+  # 0.15 did), and so does a unit test that holds a constant against this
+  # build's version. Three shards, on every run, a pull request too; not a
   # required check.
   test-next-release:
     name: cluster suites as the next release (${{ matrix.shard }}/3)

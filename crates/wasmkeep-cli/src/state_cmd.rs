@@ -20,14 +20,16 @@ pub(crate) enum StateCommand {
     /// works without a secrets key, saying what it then could not check. Exits
     /// with an error when something is missing or damaged.
     Status(StatusArgs),
-    /// Encrypt an app's state in the bucket from now on, for good. Refused by
-    /// this version: it arrives with the release that can serve such an app.
+    /// Refused by this version: it encrypts nothing. With the release that can
+    /// serve such an app, encrypts its state in the bucket from then on, for
+    /// good.
     /// With `--rewrite-current`: write the object that says how the app stands
     /// again, once lost or damaged.
     Seal(SealArgs),
-    /// Draw a new data key for an app: new state is encrypted under it, and
-    /// what is there stays under the keys before. Refused by this version, as
-    /// `state seal` is. To change the secrets key: `secrets rotate-key`.
+    /// Refused by this version, as `state seal` is. With the release that
+    /// encrypts state, draws a new data key for an app: new state is encrypted
+    /// under it, and what is there stays under the keys before. To change the
+    /// secrets key: `secrets rotate-key`.
     RotateKey(RotateArgs),
 }
 

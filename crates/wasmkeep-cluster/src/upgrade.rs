@@ -1183,10 +1183,10 @@ pub const FORMATS: &[Format] = &[
     // does: the word `sealed-state` joins the row with the node that
     // announces it, and `since` is the minor whose `.0` holds every reader
     // and writer of the form, a later one than this if they are not all in
-    // 0.18.0.
+    // 0.19.0.
     row(
         "wasmkeep-sealed 1",
-        m(0, 18),
+        m(0, 19),
         Rule::Gate(&[]),
         "a_sealed_object_of_a_later_form_is_refused",
     ),
@@ -1197,7 +1197,7 @@ pub const FORMATS: &[Format] = &[
     // `since` change as the row above says.
     row(
         "wasmkeep-state-key 1",
-        m(0, 18),
+        m(0, 19),
         Rule::Gate(&[]),
         "a_wrapped_key_of_a_later_form_is_refused",
     ),
@@ -1215,7 +1215,7 @@ pub const STATE_SEALING_BUILT: bool = false;
 /// of the rows `wasmkeep-sealed 1` and `wasmkeep-state-key 1`, and always
 /// above this build's version while [`STATE_SEALING_BUILT`] is off (a test
 /// holds both).
-pub const STATE_SEALING_RELEASE: Minor = m(0, 18);
+pub const STATE_SEALING_RELEASE: Minor = m(0, 19);
 
 /// The row of [`FORMATS`] named `name`.
 pub fn format(name: &str) -> Option<&'static Format> {

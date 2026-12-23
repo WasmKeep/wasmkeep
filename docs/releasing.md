@@ -191,7 +191,12 @@ carries them. Cut `release/X.Y.Z` at the chosen commit and follow the
 steps below; `release.sh tag --at` only moves the tag to a later commit
 of the same branch.
 
-- Cut `release/X.Y` (or `release/X.Y.Z`) from the `vX.Y.0` tag. Both
+- Cut `release/X.Y` (or `release/X.Y.Z`) from the latest tag of that minor
+  version (`git tag -l 'vX.Y.*' --sort=-v:refname | head -1`), never from
+  `vX.Y.0` once a patch is out: a patch released from `main` has fixes that no
+  release branch holds, and the next patch would lose them. If the branch is
+  there already, check that it holds that tag
+  (`git merge-base --is-ancestor TAG origin/release/X.Y`), or cut another. Both
   workflows match that name: they accept a `full suite` on `main` or on the
   release branch of the tag's minor version, and no other branch. A push
   to `release/**` runs the full suite, as on `main`.
@@ -236,13 +241,13 @@ how nodes behave in a cluster (step 7 above), and it decides what the
 release's upgrade guide may say (below):
 
 ```bash
-./scripts/mixed-version.sh            # from v0.17.2 to this checkout's version
+./scripts/mixed-version.sh            # from v0.17.6 to this checkout's version
 ./scripts/mixed-version.sh v0.16.1    # or OLD_VERSION=v0.16.1
 ```
 
-The checkout must report a different version from the old release. For a
-future candidate after 0.17.3, pass `v0.17.3` explicitly once that candidate's
-version is prepared.
+The checkout must report a different version from the old release. Each
+release adds its SHA-256, from its signed `SHA256SUMS`, to the script, and
+becomes the default.
 
 The old version must be 0.8.1 or later. It runs in one of two modes, by
 the minor versions of the old release and of the checkout's build, and
@@ -375,9 +380,10 @@ or on a tag anything but the tag's version. Without the variable, a
 checkout whose version still has the old release's minor version runs the
 same-minor mode.
 
-The same feature runs the cluster suites as the next minor release before
+The same feature runs the cluster suites, and the unit tests of the cluster,
+server and CLI crates, as the next minor release before
 the bump: `./scripts/next-release-suites.sh` (CI's "cluster suites as the
-next release" jobs, and the cluster suite in `./scripts/check.sh --full`).
+next release" jobs, and without the TLS copy in `./scripts/check.sh --full`).
 Its nodes create a fresh app's upgrade floor at the next minor version
 (0.17.0 while 0.16 is built, and from the 0.16 release on), so every
 format the release turns on is in force there, as it will be on the

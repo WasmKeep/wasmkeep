@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The cluster suites (crates/wasmkeep-server/tests/cluster/ and its TLS
-# copy, cluster_over_tls) as the next minor release: every node of this
+# copy, cluster_over_tls) and the unit tests of the cluster, server and CLI
+# crates as the next minor release: every node of this
 # checkout reports the next minor version, so a fresh app's upgrade floor
 # is created there and every format gated on it is in force. A format a
 # release turns on (the removal of ended actors' records at 0.15, ADR 0054)
@@ -8,15 +9,18 @@
 # request bumps the workspace version, and a test it breaks then blocks the
 # release. The build uses the test-only cargo feature `test-version` of
 # wasmkeep-cluster and WASMKEEP_TEST_VERSION (see its build.rs): the nodes
-# report `<next>+test.<commit>`. No other suite is run this way: the deploy
-# writers, the CLI and the unit tests compare against this build's version
-# as well, and the cluster suites are where nodes meet a gated format.
+# report `<next>+test.<commit>`. The unit tests are in it because some hold
+# a constant against this build's version (a form still to come names a
+# later release), and would otherwise fail first on the release's pull
+# request too. A test there reads the version from wasmkeep_cluster
+# (`VERSION`, `this_minor`), never from CARGO_PKG_VERSION, which stays.
 #
 # NEXT_RELEASE_VERSION=X.Y.Z overrides the version (default: the workspace
 # version's next minor, X.(Y+1).0, and never below 0.17.0: while 0.16 is
 # built, the suites run as 0.17.0, so a format 0.16 turns on is in force
 # too). Arguments go to nextest after the
-# suites' own: `--test cluster` alone runs one copy, and `--partition
+# suites' own: `--test cluster` alone runs one copy, `--lib --bins` alone the
+# unit tests, and `--partition
 # hash:1/3` or `--profile pr` work as in any run. WASMKEEP_TEST_THREADS=N
 # caps nextest's threads, as in scripts/check.sh.
 #
@@ -34,15 +38,17 @@ fi
 next=${NEXT_RELEASE_VERSION:-$default_next}
 [[ $next =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
   echo "NEXT_RELEASE_VERSION '$next' is not X.Y.Z" >&2; exit 2; }
-suites=(--test cluster --test cluster_over_tls)
+suites=(--lib --bins --test cluster --test cluster_over_tls)
 for arg in "$@"; do
-  # A `--test` given (`--test NAME` or `--test=NAME`) chooses the suites.
-  case "$arg" in --test|--test=*) suites=() ;; esac
+  # A target given (`--test NAME`, `--test=NAME`, `--lib`, `--bins`) chooses
+  # what runs.
+  case "$arg" in --test|--test=*|--lib|--bins) suites=() ;; esac
 done
 threads=()
 if [ -n "${WASMKEEP_TEST_THREADS:-}" ]; then
   threads=(--test-threads "$WASMKEEP_TEST_THREADS")
 fi
-echo "the cluster suites as $next (this checkout is $version)"
-WASMKEEP_TEST_VERSION=$next cargo nextest run -p wasmkeep-server --locked \
+echo "the cluster suites and unit tests as $next (this checkout is $version)"
+WASMKEEP_TEST_VERSION=$next cargo nextest run --locked \
+  -p wasmkeep-cluster -p wasmkeep-server -p wasmkeep-cli \
   --features wasmkeep-cluster/test-version "${suites[@]}" "${threads[@]}" "$@"

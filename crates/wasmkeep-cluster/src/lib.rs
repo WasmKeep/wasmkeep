@@ -16,12 +16,25 @@ pub const VERSION: &str = env!("WASMKEEP_VERSION");
 
 #[cfg(test)]
 mod version_tests {
+    /// The version this build stands for: the workspace's, or the one the
+    /// test-only feature `test-version` was given (see `build.rs`).
+    pub(crate) const RELEASE: &str = match option_env!("WASMKEEP_TEST_VERSION") {
+        Some(test) if cfg!(feature = "test-version") => test,
+        _ => env!("CARGO_PKG_VERSION"),
+    };
+
     #[test]
     fn the_version_is_the_release_or_names_its_commit() {
-        let release = env!("CARGO_PKG_VERSION");
         let rest = super::VERSION
-            .strip_prefix(release)
-            .expect("starts with the workspace version");
+            .strip_prefix(RELEASE)
+            .expect("starts with the version this build stands for");
+        let rest = if RELEASE == env!("CARGO_PKG_VERSION") {
+            rest.to_owned()
+        } else {
+            // Named as a test build, whatever follows.
+            assert!(rest.starts_with("+test"), "{}", super::VERSION);
+            rest.replacen("+test", "", 1).replacen('.', "+", 1)
+        };
         if let Some(commit) = rest.strip_prefix('+') {
             assert!(commit.len() >= 12, "{}", super::VERSION);
             assert!(
