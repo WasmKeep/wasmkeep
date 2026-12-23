@@ -28,6 +28,16 @@ struct Client {
     sent: Arc<AtomicUsize>,
     reached: Arc<tokio::sync::Notify>,
     open: Arc<tokio::sync::watch::Sender<bool>>,
+    /// The first write of `current` lands and is answered with this.
+    lost: Arc<std::sync::Mutex<Option<LostAs>>>,
+}
+
+/// How a write whose answer was lost is answered.
+#[derive(Debug, Clone, Copy)]
+enum LostAs {
+    Error,
+    /// The client sent it again, and met itself.
+    Conflict,
 }
 
 impl Client {
@@ -38,6 +48,7 @@ impl Client {
             sent: Arc::default(),
             reached: Arc::default(),
             open: Arc::default(),
+            lost: Arc::default(),
         }
     }
 
@@ -84,7 +95,22 @@ impl ObjectStore for Client {
         let (this, p) = (self.clone(), p.clone());
         tokio::spawn(async move {
             this.turn().await;
-            this.bucket.put_opts(&p, b, o).await
+            let done = this.bucket.put_opts(&p, b, o).await?;
+            if !p.as_ref().ends_with("/current") {
+                return Ok(done);
+            }
+            let source = "the answer was lost".into();
+            match this.lost.lock().unwrap().take() {
+                None => Ok(done),
+                Some(LostAs::Error) => Err(object_store::Error::Generic {
+                    store: "test",
+                    source,
+                }),
+                Some(LostAs::Conflict) => Err(object_store::Error::Precondition {
+                    path: p.to_string(),
+                    source,
+                }),
+            }
         })
         .await
         .unwrap()
@@ -450,6 +476,164 @@ async fn a_collection_never_takes_a_copy_being_written() {
             rolled.await.unwrap().unwrap();
             whole(&bucket, &what).await;
         }
+    }
+}
+
+/// The version directories with an id shaped like a generated one: here
+/// (`line` names its own `v0`, `v1`, …) the copies rollbacks wrote.
+async fn copies(bucket: &Arc<InMemory>) -> Vec<String> {
+    let app = Client::new(bucket, NEVER).app();
+    let listed = bucket.list_with_delimiter(Some(&app.path(""))).await;
+    let names = listed.unwrap().common_prefixes;
+    names
+        .iter()
+        .filter_map(|p| p.filename().map(str::to_owned))
+        .filter(|id| is_generated_id(id))
+        .collect()
+}
+
+/// The first request of a pass over `line(n)` whose late landing, after a
+/// rollback, removes `key`.
+async fn late_delete_of(n: usize, key: &str) -> usize {
+    for at in 0.. {
+        let bucket = line(n).await;
+        let client = Client::new(&bucket, at);
+        let mut pass = collect(&client);
+        assert!(client.held(&mut pass).await, "no request removes {key}");
+        assert_eq!(roll_back(&bucket, 1).await, 1);
+        client.release();
+        let _ = pass.await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let app = Client::new(&bucket, NEVER).app();
+        if !app.exists(key).await.unwrap() {
+            return at;
+        }
+    }
+    unreachable!()
+}
+
+/// The version a rollback copies loses its manifest to a delete that an old
+/// pass sent, after the rollback read it: nothing in the bucket then tells
+/// that the copy may become current. A new pass with no retention, held at
+/// each of its requests, does not take it, before the switch or after. From
+/// a line whose copied version is the app's first, and from a longer one.
+#[tokio::test(start_paused = true)]
+async fn a_copy_is_kept_when_the_version_it_copies_loses_its_manifest() {
+    for n in [KEEP_PREVIOUS + 2, KEEP_PREVIOUS + 3] {
+        let copied = format!("v{}/manifest", n - KEEP_PREVIOUS - 2);
+        let old_at = late_delete_of(n, &copied).await;
+        let mut ran = 0;
+        'rollback: for rolling_at in 0.. {
+            for collecting_at in 0.. {
+                let what = format!("{n}: rollback at {rolling_at}, pass at {collecting_at}");
+                let bucket = line(n).await;
+                let old = Client::new(&bucket, old_at);
+                let mut old_pass = collect(&old);
+                assert!(old.held(&mut old_pass).await);
+                assert_eq!(roll_back(&bucket, KEEP_PREVIOUS).await, KEEP_PREVIOUS);
+                let before = copies(&bucket).await.len();
+                let client = Client::new(&bucket, rolling_at);
+                let mut rolled = rollback(&client);
+                if !client.held(&mut rolled).await {
+                    break 'rollback;
+                }
+                if copies(&bucket).await.len() == before {
+                    break; // the copy is not begun
+                }
+                old.release();
+                let _ = old_pass.await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let collector = Client::new(&bucket, collecting_at);
+                let mut pass = collect(&collector);
+                let held = collector.held(&mut pass).await;
+                client.release();
+                let _ = rolled.await.unwrap();
+                whole(&bucket, &what).await;
+                if !held {
+                    break;
+                }
+                collector.release();
+                let _ = pass.await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                whole(&bucket, &what).await;
+                ran += 1;
+            }
+        }
+        assert!(ran > 100, "{ran}");
+    }
+}
+
+/// At every request of a rollback, a directory it began has its manifest:
+/// that is what tells a collection what it was made from, once the rollback
+/// stopped.
+#[tokio::test(start_paused = true)]
+async fn a_copy_begins_with_its_manifest() {
+    let mut begun = 0;
+    for at in 0.. {
+        let bucket = line(3).await;
+        let client = Client::new(&bucket, at);
+        let mut rolled = rollback(&client);
+        if !client.held(&mut rolled).await {
+            break;
+        }
+        let app = Client::new(&bucket, NEVER).app();
+        for id in copies(&bucket).await {
+            begun += 1;
+            let manifest = app.exists(&format!("{id}/manifest")).await.unwrap();
+            assert!(manifest, "request {at}: {id} has no manifest");
+        }
+    }
+    assert!(begun > 2, "{begun}");
+}
+
+/// An object of the version a rollback copies goes at each of its requests:
+/// the rollback makes a whole copy current, or fails and changes nothing.
+#[tokio::test(start_paused = true)]
+async fn a_rollback_whose_source_loses_an_object_changes_nothing_or_goes_through() {
+    for key in ["v1/counter.wasm", "v1/manifest"] {
+        let (mut went, mut failed) = (0, 0);
+        for at in 0.. {
+            let what = format!("{key} gone at request {at}");
+            let bucket = line(3).await;
+            let app = Client::new(&bucket, NEVER).app();
+            let before = app.current().await.unwrap();
+            let client = Client::new(&bucket, at);
+            let mut rolled = rollback(&client);
+            if !client.held(&mut rolled).await {
+                break;
+            }
+            bucket.delete(&app.path(key)).await.unwrap();
+            client.release();
+            if rolled.await.unwrap().is_ok() {
+                went += 1;
+            } else {
+                failed += 1;
+                assert_eq!(app.current().await.unwrap(), before, "{what}");
+            }
+            whole(&bucket, &what).await;
+        }
+        assert!(
+            went > 0 && failed > 0,
+            "{key}: {went} went, {failed} failed"
+        );
+    }
+}
+
+/// The write of `current` lands and its answer is lost, as an error or as a
+/// conflict with itself: the rollback reads `current`, finds the version it
+/// made, and succeeds. Reported as a failure, it would be run again and go
+/// two versions back.
+#[tokio::test(start_paused = true)]
+async fn a_rollback_whose_switch_landed_unanswered_succeeds() {
+    for lost in [LostAs::Error, LostAs::Conflict] {
+        let bucket = line(4).await;
+        let client = Client::new(&bucket, NEVER);
+        *client.lost.lock().unwrap() = Some(lost);
+        let app = client.app();
+        let back = app.rollback(false).await.unwrap();
+        assert_eq!(back.copy_of.as_deref(), Some("v2"), "{lost:?}");
+        assert_eq!(app.current().await.unwrap(), Some(back.current));
+        whole(&bucket, "after the rollback").await;
     }
 }
 

@@ -123,6 +123,12 @@ pub struct Changes {
     /// The version's connections (ADR 0032, section 3): `None` keeps the
     /// current ones, `Some` replaces them all (empty removes them).
     pub connections: Option<BTreeMap<String, Connection>>,
+    /// The current version lost its manifest or a configuration: this is
+    /// the whole next version, and nothing is kept. `Some` holds the
+    /// classes known to have been there that it leaves out (`_front` for
+    /// the front). Refused while the current version can be read
+    /// (`apps::lost`).
+    pub replace_lost: Option<Vec<String>>,
 }
 
 /// A part of a whole version (a deploy from the project file, ADR 0026):

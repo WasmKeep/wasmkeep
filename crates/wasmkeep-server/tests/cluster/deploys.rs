@@ -1549,3 +1549,185 @@ async fn an_unreadable_local_marker_keeps_the_app_and_makes_the_node_not_ready()
     wait_for(None).await;
     assert_eq!(std::fs::read(local.join("kept")).unwrap(), b"state");
 }
+
+/// A current version whose manifest is gone from the bucket (#578): its
+/// node goes on serving it; no deploy and no rollback can start from it. A
+/// deploy that gives the whole version takes its place: the app keeps its
+/// actors, and the node follows. It is refused while it leaves unsaid a
+/// class's rule or a part the app is known to have had, by a `wasmkeep`
+/// older than the app's floor, and over a manifest that is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_current_version_is_replaced_and_the_actors_kept() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_server::apps::{Changes, DeployError};
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let app = AppRef::new(Arc::clone(&store), "", "default", "shop");
+    let rt = deploy_runtime();
+    let vars = |text: &str| Some(wasmkeep_server::env::parse(text).unwrap());
+    let given = |classes: &[&str]| Changes {
+        classes: Some(
+            classes
+                .iter()
+                .map(|c| ((*c).to_owned(), counter_wasm().to_vec()))
+                .collect(),
+        ),
+        ..Changes::default()
+    };
+    let first = app
+        .deploy_changes(
+            &rt,
+            Changes {
+                access: vec![("d".into(), "internal".into())],
+                config: vec![("d".into(), vars("A=1"))],
+                ..given(&["c", "d"])
+            },
+        )
+        .await
+        .unwrap()
+        .current;
+    let dir = tempfile::tempdir().unwrap();
+    let (a, service) = node_app(
+        "a",
+        dir.path(),
+        &store,
+        Duration::from_secs(30),
+        Duration::from_millis(100),
+    )
+    .await;
+    settle().await;
+    let count = |want: &'static str| async move {
+        let r = send(a.addr, "POST", "/actor/c/x", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, want), "{}", r.body);
+    };
+    count("1").await;
+    let key = |file: &str| {
+        object_store::path::Path::from(format!("apps/default/shop/{}/{file}", first.version))
+    };
+    let lost = |changes: Changes, without: &[&str]| Changes {
+        replace_lost: Some(without.iter().map(|s| (*s).to_owned()).collect()),
+        ..changes
+    };
+    let ruled = |classes: &[&str]| Changes {
+        access: classes
+            .iter()
+            .map(|c| {
+                (
+                    (*c).to_owned(),
+                    if *c == "d" { "internal" } else { "open" }.to_owned(),
+                )
+            })
+            .collect(),
+        ..given(classes)
+    };
+    let refused = |done: Result<wasmkeep_server::apps::Deployed, DeployError>, why: &str| {
+        let e = done.unwrap_err().to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    };
+    // Not while it can be read, nor while its manifest is there and cannot.
+    refused(
+        app.deploy_changes(&rt, lost(ruled(&["c", "d"]), &[])).await,
+        "is not lost",
+    );
+    let manifest = store.get(&key("manifest")).await.unwrap();
+    let manifest = manifest.bytes().await.unwrap();
+    let put = |bytes: bytes::Bytes| {
+        let (store, key) = (Arc::clone(&store), key("manifest"));
+        async move { store.put(&key, bytes.into()).await }
+    };
+    put(bytes::Bytes::from_static(b"wasmkeep-manifest 99\n"))
+        .await
+        .unwrap();
+    refused(
+        app.deploy_changes(&rt, lost(ruled(&["c", "d"]), &[])).await,
+        "unreadable",
+    );
+    // A configuration it names gone is a loss too, and so is the manifest.
+    put(manifest.clone()).await.unwrap();
+    let config = store.get(&key("d.config")).await.unwrap();
+    let config = config.bytes().await.unwrap();
+    store.delete(&key("d.config")).await.unwrap();
+    refused(
+        app.deploy_changes(&rt, ruled(&["c", "d"])).await,
+        "--replace-lost-version",
+    );
+    store.put(&key("d.config"), config.into()).await.unwrap();
+    store.delete(&key("manifest")).await.unwrap();
+    refused(
+        app.deploy_changes(&rt, ruled(&["c", "d"])).await,
+        "--replace-lost-version",
+    );
+    refused(app.rollback(true).await, "--replace-lost-version");
+    // The node serves what it runs.
+    count("2").await;
+    assert_eq!(service.not_ready(), None);
+
+    // Said whole, or not at all.
+    refused(
+        app.deploy_changes(&rt, lost(given(&["c", "d"]), &[])).await,
+        "access rule for each class",
+    );
+    refused(
+        app.deploy_changes(&rt, lost(ruled(&["d"]), &[])).await,
+        "does not give: c, d.config",
+    );
+    let floor = app
+        .readers()
+        .await
+        .unwrap()
+        .floor()
+        .clone()
+        .unwrap()
+        .unwrap();
+    let older = app.clone().as_version(floor.previous().unwrap());
+    let whole = || {
+        lost(
+            Changes {
+                config: vec![("d".into(), vars("A=2"))],
+                ..ruled(&["c", "d"])
+            },
+            &[],
+        )
+    };
+    refused(older.deploy_changes(&rt, whole()).await, "older than");
+    assert_eq!(app.current().await.unwrap(), Some(first.clone()));
+    // A pass beside it plans nothing: what it would keep is not known.
+    let before = bucket_keys(&store).await;
+    let _ = app
+        .collect_versions(wasmkeep_server::apps::KEEP_PREVIOUS, Duration::ZERO)
+        .await;
+    assert_eq!(bucket_keys(&store).await, before);
+
+    let done = app.deploy_changes(&rt, whole()).await.unwrap();
+    assert_eq!(done.current.seq, first.seq + 1);
+    assert_eq!(done.previous, Some(first.version.clone()));
+    let written = app.manifest(&done.current.version).await.unwrap();
+    assert_eq!(written.previous, None);
+    runs_deploy(&service, done.current.seq).await;
+    count("3").await;
+    let r = send(a.addr, "POST", "/actor/d/x", "").await;
+    assert_ne!(r.status, 200, "the rule given is in force: {}", r.body);
+    // Nothing before it to go back to, until the next deploy.
+    assert!(matches!(
+        app.rollback(true).await,
+        Err(DeployError::Nothing(_))
+    ));
+    app.deploy_changes(&rt, given(&["c"])).await.unwrap();
+    let back = app.rollback(true).await.unwrap();
+    assert_eq!(back.copy_of, Some(done.current.version));
+    // A class left out by name; its actor stays in the bucket.
+    let now = app.current().await.unwrap().unwrap();
+    let key = format!("apps/default/shop/{}/manifest", now.version);
+    store.delete(&key.into()).await.unwrap();
+    let left = app.deploy_changes(&rt, lost(ruled(&["d"]), &["c"])).await;
+    refused(left, "does not give: d.config");
+    let without = lost(
+        Changes {
+            config: vec![("d".into(), None)],
+            ..ruled(&["d"])
+        },
+        &["c"],
+    );
+    let left = app.deploy_changes(&rt, without).await.unwrap();
+    runs_deploy(&service, left.current.seq).await;
+    assert_eq!(send(a.addr, "POST", "/actor/c/x", "").await.status, 404);
+}

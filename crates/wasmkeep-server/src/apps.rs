@@ -40,6 +40,7 @@ mod delete;
 mod deploy;
 mod diff;
 mod follow;
+mod lost;
 mod manifest;
 mod readers;
 #[cfg(test)]

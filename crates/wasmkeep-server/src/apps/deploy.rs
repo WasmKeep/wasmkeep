@@ -276,15 +276,33 @@ impl AppRef {
         }
         let base = match &read {
             Some((current, _)) => {
-                let manifest = self.manifest(&current.version).await?;
-                // Kept from it unless the whole set is given, so it must be
-                // readable then: a deploy never drops rules it could not read.
-                let settings = match self.settings(&current.version, &manifest).await {
-                    Ok((access, config)) => Settings { access, config },
-                    Err(_) if exact.is_some() => Settings::default(),
-                    Err(e) => return Err(e),
+                let read = async {
+                    let manifest = self.manifest(&current.version).await?;
+                    // Kept from it unless the whole set is given, so it must be
+                    // readable then: a deploy never drops rules it could not read.
+                    let settings = match self.settings(&current.version, &manifest).await {
+                        Ok((access, config)) => Settings { access, config },
+                        Err(_) if exact.is_some() => Settings::default(),
+                        Err(e) => return Err(e),
+                    };
+                    Ok((current.clone(), manifest, settings))
                 };
-                Some((current.clone(), manifest, settings))
+                match (read.await, &changes.replace_lost) {
+                    (Ok(read), None) => Some(read),
+                    (Ok(_), Some(_)) => {
+                        return Err(DeployError::Refused(format!(
+                            "{}: --replace-lost-version, and the current version, {}, is not \
+                             lost: deploy without it",
+                            self.name(),
+                            current.version
+                        )));
+                    }
+                    (Err(e), Some(without)) if self.is_lost(current, &e).await? => {
+                        self.check_replaces_lost(current, &changes, without).await?;
+                        None
+                    }
+                    (Err(e), _) => return Err(self.or_lost(current, e).await),
+                }
             }
             None => None,
         };
@@ -892,8 +910,24 @@ impl AppRef {
                 marker.check()?;
                 marker.switching(&version, seq);
             }
-            self.swap_current(read.map(|(_, v)| v), &version, seq)
-                .await?;
+            if let Err(e) = self.swap_current(read.map(|(_, v)| v), &version, seq).await {
+                // The write may have landed without its answer, or have been
+                // answered as a conflict with itself once the client sent it
+                // again. `current` tells: only this command makes this id.
+                let names = match retried(|| self.read_current()).await {
+                    Ok(Some((now, _))) if now.version == version => None,
+                    Ok(_) if matches!(e, DeployError::Conflict) => return Err(e),
+                    Ok(_) => Some("`current` does not name it now, and may later".to_owned()),
+                    Err(read) => Some(format!("reading `current` back failed too ({read})")),
+                };
+                if let Some(names) = names {
+                    return Err(DeployError::Bucket(format!(
+                        "{}: switching `current` to {version} (seq {seq}) got no good answer \
+                         ({e}); {names}: check what it names before running this again",
+                        self.name()
+                    )));
+                }
+            }
             // Then the change marker; a failure is reported after the
             // checks below, which run either way.
             let announced = self.announce_switch().await;
@@ -1084,7 +1118,10 @@ impl AppRef {
             .read_current()
             .await?
             .ok_or(DeployError::Nothing("nothing is deployed"))?;
-        let manifest = self.manifest(&current.version).await?;
+        let manifest = match self.manifest(&current.version).await {
+            Ok(manifest) => manifest,
+            Err(e) => return Err(self.or_lost(&current, e).await),
+        };
         let previous = manifest
             .previous
             .clone()
@@ -1093,7 +1130,10 @@ impl AppRef {
         if let Some(hash) = &back.assets {
             self.read_assets_index(hash).await?;
         }
-        let (access, config) = self.settings(&current.version, &manifest).await?;
+        let (access, config) = match self.settings(&current.version, &manifest).await {
+            Ok(settings) => settings,
+            Err(e) => return Err(self.or_lost(&current, e).await),
+        };
         let now = Settings { access, config };
         let (access, config) = self.settings(&previous, &back).await?;
         let then = Settings { access, config };

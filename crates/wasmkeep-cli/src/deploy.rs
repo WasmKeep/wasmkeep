@@ -146,6 +146,25 @@ pub(super) struct DeployArgs {
     #[arg(long, conflicts_with = "rollback")]
     recreate: bool,
 
+    /// Deploy over a current version whose manifest, or a configuration, is
+    /// gone from the bucket, which refuses every other deploy and rollback.
+    /// The app keeps its actors and files. Nothing of the lost version is
+    /// kept, so give the whole version: every class, each with its access
+    /// rule, the front, configuration, assets and limits. Refused while the
+    /// current version can be read.
+    #[arg(long, conflicts_with_all = ["rollback", "recreate"])]
+    replace_lost_version: bool,
+
+    /// With --replace-lost-version, classes known to have been in the app
+    /// that this version leaves out (`_front` for the front), as NAME,NAME.
+    #[arg(
+        long,
+        value_name = "NAMES",
+        value_delimiter = ',',
+        requires = "replace_lost_version"
+    )]
+    without: Vec<String>,
+
     /// Seconds an old version stays in the bucket before this command may
     /// delete it (ADR 0012). The current version and the five before it are
     /// always kept, for rollbacks; 0 deletes older ones at once.
@@ -364,6 +383,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
                     asset_scan = Some(scan);
                 }
                 changes.assets_verify = args.assets_verify;
+                changes.replace_lost = args.replace_lost_version.then(|| args.without.clone());
                 file_changes = Some(changes);
             }
             app
@@ -534,6 +554,7 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
             every_rule: false,
             // Kept: only the project file sets them (ADR 0032, section 3).
             connections: None,
+            replace_lost: args.replace_lost_version.then(|| args.without.clone()),
         };
         rt.block_on(app_ref.deploy_changes_with(&runtime, changes, |diff| {
             asset_plan(diff, asset_scan.as_ref(), args.yes)
@@ -555,6 +576,14 @@ pub(super) fn deploy(args: DeployArgs) -> anyhow::Result<()> {
         for warning in deploy_warnings(&deployed.diff, None) {
             eprintln!("warning: {warning}");
         }
+    }
+    if args.replace_lost_version {
+        eprintln!(
+            "warning: the version before was lost: check that this one has everything it had. \
+             Nothing can say what its rate limits, connections, static assets, idle limits, \
+             modes of writes and required names were. There is no version to roll back to until \
+             the next deploy"
+        );
     }
     if deployed.diff.front == Some("removed") {
         let secrets = wasmkeep_server::secret_store::SecretStore::new(store, &prefix, tenant, name);

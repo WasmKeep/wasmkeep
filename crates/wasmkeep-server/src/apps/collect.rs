@@ -35,8 +35,11 @@
 //! back from or copied, a directory a deploy or a rollback left when it
 //! stopped, the versions behind one whose manifest is gone. A second rule
 //! ([`AppRef::collect_orphans_at`]) deletes only a directory that no
-//! command can ever point `current` at again, whatever happens while the
-//! pass runs: the rule does not rest on timing.
+//! command from 0.19 on can ever point `current` at again, whatever
+//! happens while the pass runs, whatever the retention and however late a
+//! delete lands. A collection by an older `wasmkeep` does not know this
+//! rule's exception for a version before `current` that lost its manifest:
+//! beside one, only the retention protects a rollback's copy then.
 //!
 //! A directory's `previous` tells. The command that wrote it switches
 //! `current` only from the version it read there. For a deploy that is the
@@ -63,7 +66,10 @@
 //!
 //! The version before `current` is always in the lineage and kept
 //! ([`KEEP_PREVIOUS`] is at least one), so the version a rollback under way
-//! copies, and the `previous` of its copy, are known. Nothing is collected
+//! copies, and the `previous` of its copy, are known. Not if a delete sent
+//! before that version was this close to `current` lands late and takes its
+//! manifest: nothing outside the lineage is collected then, until a deploy
+//! puts another version there. Nor is anything
 //! while the lineage is not known to its end (a manifest present but
 //! unreadable, perhaps from a newer WasmKeep, an id that is not one, or a
 //! cycle). `current` is also read again before each delete, and the pass
@@ -608,7 +614,7 @@ impl AppRef {
     }
 
     /// Whether the app holds `key`.
-    async fn exists(&self, key: &str) -> Result<bool, DeployError> {
+    pub(super) async fn exists(&self, key: &str) -> Result<bool, DeployError> {
         match self.store.head(&self.path(key)).await {
             Ok(_) => Ok(true),
             Err(object_store::Error::NotFound { .. }) => Ok(false),
@@ -618,8 +624,9 @@ impl AppRef {
 
     /// Every version of `current`'s lineage, if it is known to its end:
     /// `None` if the walk meets a manifest present but unreadable, an id
-    /// that is not one, or a cycle. A missing manifest ends it (a version
-    /// half deleted: nothing behind it is reachable).
+    /// that is not one, or a cycle, or if the manifest of `current` or of
+    /// the version before it is missing. Further back a missing manifest
+    /// ends it (a version half deleted: nothing behind it is reachable).
     async fn whole_lineage(&self, current: &str) -> Result<Option<Lineage>, DeployError> {
         let mut lineage = HashSet::new();
         let mut to_first = false;
@@ -636,6 +643,13 @@ impl AppRef {
                 Err(DeployError::Corrupt(_)) => {
                     match self.store.head(&self.manifest_path(&version)).await {
                         Ok(_) => return Ok(None),
+                        // The version before `current` (or `current` itself)
+                        // lost its manifest: a rollback that read it before
+                        // may be writing its copy, whose `previous` this can
+                        // no longer tell.
+                        Err(object_store::Error::NotFound { .. }) if lineage.len() <= 2 => {
+                            return Ok(None);
+                        }
                         Err(object_store::Error::NotFound { .. }) => None,
                         Err(e) => return Err(bucket(e)),
                     }

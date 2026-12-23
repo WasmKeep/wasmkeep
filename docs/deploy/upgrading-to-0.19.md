@@ -30,8 +30,17 @@ This is so that a delete of an old version, however late the bucket applies it,
 never reaches the version your app runs
 ([ADR 0012](../adr/0012-bucket-garbage-collection.md), amendment of 2026-12-23).
 
+## A way back from a current version that lost its manifest
+
+If the manifest of the version an app runs was gone from the bucket, every deploy
+and rollback was refused, and `app delete` was the only way out. `wasmkeep deploy
+--replace-lost-version` now replaces that version and keeps the app's actors and
+files ([how](../cluster-deploying.md#when-the-current-version-is-lost)).
+
 ## While both versions run
 
-Nodes and commands of 0.18 read these versions as any other. A rollback or a
+Nodes and commands of 0.18 read these versions as any other. While commands of
+both versions deploy, do not give 0.18 `--version-retention-secs 0`: a rollback by
+0.19 beside its collection is protected by that time in one rare case. A rollback or a
 deploy made with a 0.18 `wasmkeep` still works as in 0.18, without this
 protection. Once the app is finalized at 0.19, they are refused.
