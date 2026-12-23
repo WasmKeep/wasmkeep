@@ -184,14 +184,30 @@ impl ServiceInner {
             return Cold::Owner(owner);
         }
         use wasmkeep_cluster::node_lease::Route;
-        match tokio::time::timeout(ADMISSION_WAIT, cluster.route(address)).await {
-            Ok(Ok(Route::Owner(owner))) => {
+        match Self::read_record(cluster, address).await {
+            Some(Route::Owner(owner)) => {
                 self.remember_owner(address, &owner);
                 Cold::Owner(owner)
             }
-            Ok(Ok(Route::Nobody)) => Cold::Nobody,
-            _ => Cold::Here,
+            Some(Route::Nobody) => Cold::Nobody,
+            Some(Route::Named) | None => Cold::Here,
         }
+    }
+
+    /// One read of `address`'s record for its route, `None` if it failed or
+    /// had no answer within a lease attempt (2.67 s with the defaults): a
+    /// bucket slower than that keeps no lease valid either. Not sooner: what
+    /// follows a read given up is an acquisition, which asks for the record
+    /// again from the start, so on a slow bucket giving up early costs the
+    /// wait twice, and places no wake-up. No slot is held meanwhile.
+    async fn read_record(
+        cluster: &Cluster,
+        address: &ActorAddress,
+    ) -> Option<wasmkeep_cluster::node_lease::Route> {
+        tokio::time::timeout(cluster.lease_attempt, cluster.route(address))
+            .await
+            .ok()?
+            .ok()
     }
 
     /// Where an event another node sent for `address` goes once this node saw
@@ -206,8 +222,8 @@ impl ServiceInner {
         let Some(cluster) = self.cluster.as_ref() else {
             return Cold::Here;
         };
-        match tokio::time::timeout(ADMISSION_WAIT, cluster.route(address)).await {
-            Ok(Ok(Route::Owner(owner))) => Cold::Owner(owner),
+        match Self::read_record(cluster, address).await {
+            Some(Route::Owner(owner)) => Cold::Owner(owner),
             _ => Cold::Reread,
         }
     }

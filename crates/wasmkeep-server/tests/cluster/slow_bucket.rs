@@ -406,3 +406,69 @@ async fn a_node_restarted_under_its_id_is_read_by_key_whatever_the_listing() {
         drop(b2);
     }
 }
+
+/// A bucket that takes 400 ms to answer the read of an ownership record: a
+/// request for an actor nobody holds is still placed. The routing path used
+/// to give the read up at 250 ms and go on as if it had failed: the actor
+/// was taken where the request landed, a full node, by a second read of the
+/// same record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_up_is_placed_though_its_record_is_slow_to_read() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky_a = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    let seen_by_a: Arc<dyn ObjectStore> = Arc::clone(&flaky_a) as Arc<dyn ObjectStore>;
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let placing = |resident: usize| {
+        move |config: &mut ActorConfig| {
+            config.mailbox.max_resident = resident;
+            let cluster = config.cluster.as_mut().unwrap();
+            // A read may take a third of the ttl less the margin: 1.67 s.
+            cluster.lease = LeaseConfig::new(6_000, 500, 1_000, 100).unwrap();
+            cluster.placement = true;
+        }
+    };
+    let (idle, wall) = (Duration::from_secs(600), Duration::from_secs(30));
+    let wasm = test_actor_wasm();
+    let (a, b) = tokio::join!(
+        node_configured(
+            "a",
+            dirs.0.path(),
+            &seen_by_a,
+            idle,
+            &["t"],
+            wasm,
+            wall,
+            "",
+            placing(1)
+        ),
+        node_configured(
+            "b",
+            dirs.1.path(),
+            &shared,
+            idle,
+            &["t"],
+            wasm,
+            wall,
+            "",
+            placing(100)
+        ),
+    );
+    settle().await;
+    // a's only slot.
+    let r = send(a.addr, "GET", "/actor/t/w/plain", "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    settle().await;
+
+    flaky_a.delay_lease_get_ms.store(400, Ordering::SeqCst);
+    let reads = flaky_a.lease_gets.load(Ordering::SeqCst);
+    let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("b")),
+        "{}",
+        r.body
+    );
+    let reads = flaky_a.lease_gets.load(Ordering::SeqCst) - reads;
+    assert_eq!(reads, 1, "one read of the record on a");
+    drop((a, b));
+}
