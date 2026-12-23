@@ -125,6 +125,23 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   hold, a call already on its way at the restore can still empty a copy**; the
   guide says when
   ([#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
+- **No known restore of a shard deletes the only copy of a row any more**, with or
+  without the hold (Rust SDK of 0.18, every node at 0.18). Affected: a sharded map
+  of 0.17 or before, after `actor restore` of one or more of its shards. A shard
+  could delete rows on something another had told it, and a restore can make that
+  true of another history: a range served by two shards (#919), a page counted short
+  or put on another copy (#920, #932), a late cleanup (#922), an end taken for an
+  opening (#930), and, with several actors put back before one `repair`, the newest
+  copy (#943). A shard now deletes only when the shard that opened that very copy
+  answers it. Otherwise it keeps the rows `aside`, `check` lists them, and
+  `Admin::advice` says what to do, one step at a time. **A restore still needs the
+  hold:** two shards can serve one range after one without it (#940)
+  ([guide](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
+  [ADR 0049](docs/adr/0049-sharding-on-the-directory.md#amendment-of-2026-12-22-a-row-is-deleted-only-first-hand),
+  [#953](https://github.com/WasmKeep/wasmkeep/pull/953)).
+- **A range could be left with no server after a clean `check`** when the directory of
+  a sharded map was put back while a change was ending. The change now ends in the map
+  too (Rust SDK, [#953](https://github.com/WasmKeep/wasmkeep/pull/953)).
 - **`Admin::clear_aside` can end a range set aside on both shards.** It refused
   both, and only a restore of the map was left
   ([#917](https://github.com/WasmKeep/wasmkeep/pull/917)).

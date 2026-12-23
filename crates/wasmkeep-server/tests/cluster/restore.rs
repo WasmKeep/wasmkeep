@@ -499,6 +499,24 @@ pub(super) async fn actor_restore_stage_of(
     class: &str,
     name: &str,
 ) -> (Vec<u8>, wasmkeep_cluster::actor_restore::Request) {
+    let point = wasmkeep_server::history::Point::Head;
+    let (_, bytes, request, _) = actor_restore_stage_at(store, class, name, point).await;
+    (bytes, request)
+}
+
+/// [`actor_restore_stage_of`] at a point of its history: its transaction,
+/// the snapshot, the request, and the database, to look into.
+pub(super) async fn actor_restore_stage_at(
+    store: &Arc<dyn ObjectStore>,
+    class: &str,
+    name: &str,
+    point: wasmkeep_server::history::Point,
+) -> (
+    u64,
+    Vec<u8>,
+    wasmkeep_cluster::actor_restore::Request,
+    wasmkeep_storage::ActorDb,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let storage = wasmkeep_storage::Storage::new(
         wasmkeep_storage::StorageConfig::new(tmp.path()),
@@ -514,7 +532,7 @@ pub(super) async fn actor_restore_stage_of(
         store,
         &StateRoot::new("", "default", "default"),
         &wasmkeep_runtime::ActorAddress::new("default", class, name).unwrap(),
-        wasmkeep_server::history::Point::Head,
+        point,
         &path,
         1 << 20,
     )
@@ -533,7 +551,7 @@ pub(super) async fn actor_restore_stage_of(
         checksum: all.post_apply.value(),
         if_head: None,
     };
-    (bytes, request)
+    (export.position.txid, bytes, request, db)
 }
 
 pub(super) async fn actor_restore_submit(

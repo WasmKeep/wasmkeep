@@ -638,9 +638,21 @@ fn a_page_and_its_answer_carry_the_round_after_the_fields_of_016() {
         rows: Vec::new(),
         absent: vec![b"k".to_vec()],
         round: Some(2),
+        prev: None,
     };
     let body = page.encode();
     assert_eq!(Page::decode(&body).unwrap(), page);
+    // From 0.18 the id of the page before it, after the round.
+    for prev in [vec![], vec![9; 16]] {
+        let named = Page {
+            prev: Some(prev.clone()),
+            ..page.clone()
+        };
+        let mut w = Writer::default();
+        w.bytes(&prev);
+        assert_eq!(named.encode(), [&body[..], &w.finish()].concat());
+        assert_eq!(Page::decode(&named.encode()).unwrap(), named);
+    }
     let old = Page {
         round: None,
         ..page.clone()
@@ -1650,7 +1662,12 @@ fn repair_report(names: &Names, p: &[&str]) -> Report {
 fn repair_vectors() {
     let names = Names::new("kv", "m");
     let mut seen = 0;
-    for line in lines(include_str!("repair-vectors.txt")) {
+    // The second is of the SDKs with the amendment of 0.18.
+    let all = [
+        include_str!("repair-vectors.txt"),
+        include_str!("repair-018-vectors.txt"),
+    ];
+    for line in all.into_iter().flat_map(lines) {
         let p: Vec<_> = line.split('|').collect();
         assert_eq!(p.len(), 5, "{line}");
         let report = repair_report(&names, &p);
@@ -1666,7 +1683,7 @@ fn repair_vectors() {
         assert_eq!(got, p[4], "{line}");
         seen += 1;
     }
-    assert!(seen >= 15, "{seen}");
+    assert_eq!(seen, 51);
 }
 
 /// A repair's loop over reports given in turn, its steps recorded, its plan
@@ -1977,6 +1994,8 @@ fn mark_of(p: &[&str]) -> CopyMark {
         kept: flags & 1 != 0,
         emptying: flags & 2 != 0,
         token: bytes_of(p[3]),
+        own: p.get(4).and_then(|o| some(o)),
+        put_back: flags & 4 != 0,
     }
 }
 fn bytes_of(hex: &str) -> Vec<u8> {
@@ -1990,8 +2009,8 @@ fn bytes_of(hex: &str) -> Vec<u8> {
 #[test]
 fn incarnation_vectors() {
     use super::incarnation::{
-        EMPTYING_COPY, HELD, KEPT_COPY, Reset, STALE, decode_drop, encode_drop, is_kept,
-        kept_token, kept_with,
+        Dropped, EMPTYING_COPY, HELD, KEPT_COPY, Reset, STALE, asked_token, is_kept, kept_token,
+        kept_with, token_with,
     };
     let mut seen = BTreeMap::<&str, u32>::new();
     for line in lines(include_str!("incarnation-vectors.txt")) {
@@ -2012,6 +2031,27 @@ fn incarnation_vectors() {
                 let mark = mark_of(&p[1..5]);
                 assert_eq!(mark.encode(), bytes_of(p[5]), "{line}");
                 assert_eq!(CopyMark::decode(&bytes_of(p[5])).unwrap(), mark, "{line}");
+            }
+            "owned" => {
+                let mark = mark_of(&p[1..6]);
+                assert_eq!(mark.encode(), bytes_of(p[6]), "{line}");
+                assert_eq!(CopyMark::decode(&bytes_of(p[6])).unwrap(), mark, "{line}");
+            }
+            "look" => {
+                let mut mark = mark_of(&p[1..6]);
+                let of = Incarnations::default().and_callee(Some(p[6]).filter(|s| *s != "-"));
+                let token = || bytes_of(p[7]).try_into().unwrap();
+                let changed = mark.look(of.callee.as_ref(), token);
+                assert_eq!(
+                    (changed, mark),
+                    (p[8] == "changed", mark_of(&p[9..14])),
+                    "{line}"
+                );
+            }
+            "asked" => {
+                let token = asked_token(p[1].as_bytes());
+                let got = token.map_or("no".into(), |t| crate::wire::hex(&t));
+                assert_eq!(got, p[2], "{line}");
             }
             "unmark" => {
                 let got = CopyMark::decode(&bytes_of(p[1]));
@@ -2036,22 +2076,27 @@ fn incarnation_vectors() {
                 let reset = Reset {
                     op: p[1].parse().unwrap(),
                     round: p[2].parse().unwrap(),
-                    token: bytes_of(p[3]),
+                    token: (p[3] != "none").then(|| bytes_of(p[3])),
                     held: p[4] == "1",
                 };
                 assert_eq!(reset.encode(), bytes_of(p[5]), "{line}");
                 assert_eq!(Reset::decode(&bytes_of(p[5])).unwrap(), reset, "{line}");
             }
             "drop" => {
-                let (op, held) = (p[1].parse().unwrap(), p[2] == "1");
-                assert_eq!(encode_drop(op, held), bytes_of(p[3]), "{line}");
-                assert_eq!(decode_drop(&bytes_of(p[3])).unwrap(), (op, held), "{line}");
+                let held = (p[2] != "none").then(|| p[2] == "1");
+                let op = p[1].parse().unwrap();
+                let asked = Dropped { op, held };
+                assert_eq!(asked.encode(), bytes_of(p[3]), "{line}");
+                assert_eq!(Dropped::decode(&bytes_of(p[3])).unwrap(), asked, "{line}");
+                assert_eq!(asked.done(false), bytes_of(p[4]), "{line}");
+                assert_eq!(asked.done(true), bytes_of(p[5]), "{line}");
             }
             "answer" => {
                 let token = |s: &str| bytes_of(&s[5..37]);
                 let (status, text) = match p[1] {
                     "page" => (409, KEPT_COPY.to_owned()),
                     "reset" => (409, kept_with(&token(p[3]))),
+                    "token" => (409, token_with(&bytes_of(&p[3][6..38]))),
                     "stale" => (409, STALE.to_owned()),
                     "emptying" => (409, EMPTYING_COPY.to_owned()),
                     "held" => (503, HELD.to_owned()),
@@ -2081,13 +2126,16 @@ fn incarnation_vectors() {
             other => panic!("{other}"),
         }
     }
-    assert_eq!(seen.len(), 9, "{seen:?}");
+    assert_eq!(seen.len(), 12, "{seen:?}");
     // A copy once emptied belongs to the source last heard.
-    let mut mark = mark_of(&["3", "00112233445566aa.0", "00112233445566aa.1", "0011"]);
-    mark.emptied();
+    // It keeps this shard's own incarnation, and takes another token.
+    let (one, two) = ("00112233445566aa.0", "00112233445566aa.1");
+    let mut mark = mark_of(&["7", one, two, "0011", "0123456789abcdef.4"]);
+    mark.emptied([255; 16]);
+    let token = "ff".repeat(16);
     assert_eq!(
         mark,
-        mark_of(&["0", "00112233445566aa.1", "00112233445566aa.1", "-"])
+        mark_of(&["0", two, two, &token, "0123456789abcdef.4"])
     );
 }
 
@@ -2100,7 +2148,8 @@ fn advice_vectors() {
     let view = |s: &str| {
         let mut p = s.split(' ');
         let (held, marks) = (p.next() == Some("held"), p.next() == Some("0.18"));
-        let ranges = p.next().unwrap().split(',').map(|r| {
+        let ranges = p.next().unwrap().split(',').filter(|r| *r != "-");
+        let ranges = ranges.map(|r| {
             let f: Vec<_> = r.split(':').collect();
             let (lo, hi) = span_of(f[0]);
             RangeView {
@@ -2119,7 +2168,7 @@ fn advice_vectors() {
             let f: Vec<_> = c.split(':').collect();
             let (lo, hi) = span_of(f[2]);
             ChangeView {
-                source: f[0] == "cancelling",
+                source: matches!(f[0], "copying" | "cancelling" | "cleaning"),
                 op: f[1].parse().ok(),
                 step: if f[0] == "kept" {
                     "incoming".into()
@@ -2178,10 +2227,14 @@ fn advice_vectors() {
         while let Some(t) = texts.next_if(|t| t.starts_with("-> ")) {
             want.push(t[3..].to_owned());
         }
-        assert_eq!(restore::advice(&names, &report), want, "{line}");
+        assert_eq!(
+            crate::shard::advice::advice(&names, &report),
+            want,
+            "{line}"
+        );
         seen += 1;
     }
-    assert_eq!(seen, 12);
+    assert_eq!(seen, 20);
 }
 
 #[test]
@@ -2225,5 +2278,21 @@ fn kept_vectors() {
         assert_eq!(clean, p[4] == "clean", "{line}");
         seen += 1;
     }
-    assert_eq!(seen, 7);
+    assert_eq!(seen, 15);
+}
+
+/// The keeper's answer to who the map names for a range, byte for byte.
+#[test]
+fn the_shards_the_map_names_on_the_wire() {
+    let named = keeper::Named {
+        version: 7,
+        entries: vec![(4, Some(8), "kv/m.1".into()), (8, None, "kv/m.2".into())],
+    };
+    let mut w = Writer::default();
+    w.u64(7).u64(2);
+    w.u64(4).u64(8).bytes(b"kv/m.1");
+    w.u64(8).u64(0).bytes(b"kv/m.2");
+    let body = w.finish();
+    assert_eq!(keeper::Named::decode(&body), Some(named));
+    assert_eq!(keeper::Named::decode(&body[..body.len() - 1]), None);
 }

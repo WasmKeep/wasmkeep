@@ -306,6 +306,8 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         // target opened this op only while it serves the range.
         let opened = tc.is_some_and(|tc| tc.step == "open") || (ended && serves);
         let named = all_named((c.lo, c.hi), &c.peer);
+        let sealed = |tc: &ChangeView| tc.sealed != 0 && tc.sealed == c.round;
+        let opens = ended || tc.is_some_and(|tc| tc.step == "open" || sealed(tc));
         // Set aside only when the map names this shard for none of the
         // range (#686): a range it names in part serves again, and the
         // next round sets aside, on each shard, only what the map gives
@@ -315,6 +317,10 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             .entries
             .iter()
             .any(|e| overlaps((e.lo, e.hi), (c.lo, c.hi)) && e.target == me);
+        let astray = map
+            .entries
+            .iter()
+            .any(|e| overlaps((e.lo, e.hi), (c.lo, c.hi)) && e.target != me && e.target != c.peer);
         let forget = if named_here {
             Adopt::Forget
         } else {
@@ -323,6 +329,11 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         // The target holds a copy of this op it has not opened (#835).
         let copy = tc.is_some_and(|tc| tc.step == "incoming");
         let how = match c.step.as_str() {
+            // Past its commit and cleaning, a source asks its target until it
+            // opens. One that holds nothing of the change never will (put
+            // back, the range served by another shard, or it were lost): the
+            // rows left go aside.
+            "cleaning" | "finishing" if (ungranted || !named) && !opens => Some(Adopt::ForgetAside),
             // Past its commit, but the keeper or the map put back: it ends
             // under the hold, its target holding the range.
             "committed" | "cleaning" | "finishing" if ungranted || !named => Some(Adopt::Commit),
@@ -347,8 +358,9 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             "closed" | "sealed" if serves => Some(forget),
             // Ungranted, or behind its target (`check`'s `behind`): cancelled
             // by the protocol, under the hold, the target's copy set aside
-            // first (below).
-            "closed" | "sealed" if ungranted || behind => Some(Adopt::Cancel),
+            // first (below). So is one whose range the map gives to a third
+            // shard: it was put back since, and refuses the commit.
+            "closed" | "sealed" if ungranted || behind || astray => Some(Adopt::Cancel),
             "copying" if opened || serves => Some(forget),
             // Ungranted, or its target holding a copy (#835): a source put
             // back inside its copy, the keeper still granting, would find
@@ -358,6 +370,39 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             "copying" if ungranted || copy => Some(Adopt::Cancel),
             _ => None,
         };
+        // A closed range that serves again, beside another shard that serves
+        // it: at most one may. Not here if the map names this shard for none
+        // of it; else the others' parts that it names here go aside first.
+        // Not while one of them is in a change: the next round plans again.
+        let closed = matches!(c.step.as_str(), "closed" | "sealed");
+        let again = closed && matches!(how, Some(Adopt::Forget | Adopt::Cancel));
+        let beside: Vec<_> = views
+            .iter()
+            .zip(0..)
+            .filter(|(_, other)| again && *other != n)
+            .flat_map(|(v, other)| {
+                let serving = v.ranges.iter().filter(|r| r.state == State::Serving);
+                serving.filter_map(move |r| Some((other, meet((r.lo, r.hi), span)?)))
+            })
+            .collect();
+        let how = if beside.is_empty() || named_here {
+            how
+        } else {
+            Some(Adopt::ForgetAside)
+        };
+        let here = map.entries.iter().filter(|e| e.target == me);
+        let first: Vec<_> = here
+            .flat_map(|e| {
+                let part = |(other, r): &(u64, _)| Some((*other, meet((e.lo, e.hi), *r)?));
+                beside.iter().filter_map(part)
+            })
+            .collect();
+        if first.iter().any(|(other, part)| moving(*other, *part)) {
+            continue;
+        }
+        for (other, (lo, hi)) in first {
+            push_aside(&mut steps, other, lo, hi);
+        }
         // A cancel drops the target's copy, which may hold rows newer than
         // what the source serves (#830): a source put back, even inside its
         // round, sent them from the history the restore took back, and no
@@ -366,7 +411,7 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
         // kept, reported, the operator's (the source's drop then finds the
         // op ended there and deletes nothing). One cancelling already sent
         // its target nothing past what it holds.
-        if how == Some(Adopt::Cancel)
+        if matches!(how, Some(Adopt::Cancel | Adopt::ForgetAside))
             && c.step != "cancelling"
             && let (Some(t), Some(tc)) = (names.shard_number(&c.peer), tc)
             && tc.step == "incoming"
@@ -420,9 +465,14 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             })
             .collect();
         // Nothing opens while another shard holds part of the range in a
-        // change: it may reopen or serve it.
+        // change: it may reopen or serve it. Not one with no source, which
+        // ends no more by itself: two such copies would wait for each other.
+        let orphan = |n: u64| {
+            let mut lines = report.lines.iter();
+            lines.any(|l| matches!(l, Line::Orphan { shard, .. } if *shard == n))
+        };
         if others.iter().any(|(n, a, b)| moving(*n, (*a, *b)))
-            || (0..views.len() as u64).any(|n| n != *shard && moving(n, span))
+            || (0..views.len() as u64).any(|n| n != *shard && !orphan(n) && moving(n, span))
         {
             continue;
         }
@@ -499,7 +549,16 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
                 let Some(tv) = views.get(t as usize) else {
                     continue;
                 };
-                if tv.ranges.iter().any(|x| overlaps((x.lo, x.hi), (lo, hi))) {
+                // Fenced, and deleting nothing yet, a source brings the
+                // same range there: what it holds came after what an
+                // unnamed shard was put back to (#943).
+                let brought = views.iter().any(|v| {
+                    v.change.as_ref().is_some_and(|c| {
+                        let whole = matches!(&*c.step, "closed" | "sealed" | "committed");
+                        c.source && whole && c.peer == e.target && overlaps((c.lo, c.hi), (lo, hi))
+                    })
+                });
+                if brought || tv.ranges.iter().any(|x| overlaps((x.lo, x.hi), (lo, hi))) {
                     push_aside(&mut steps, n as u64, lo, hi);
                 } else if tv.change.is_none() && v.change.is_none() {
                     steps.push(RepairStep::Move {
@@ -886,10 +945,11 @@ mod node_side {
                 let ok = row.as_ref().is_some_and(|c| {
                     c.side == Side::Source
                         && c.op == (op > 0).then_some(op)
-                        && matches!(
+                        && (matches!(
                             c.step,
                             Phase::Asked | Phase::Copying | Phase::Closed | Phase::Sealed
-                        )
+                        ) || how == Adopt::ForgetAside
+                            && matches!(c.step, Phase::Cleaning | Phase::Finishing))
                 });
                 let Some(c) = row.filter(|_| ok) else {
                     return reply(409, "refused: no such change to forget here");

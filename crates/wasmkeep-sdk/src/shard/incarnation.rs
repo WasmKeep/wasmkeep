@@ -34,6 +34,8 @@ impl std::fmt::Display for Incarnation {
 #[non_exhaustive]
 pub struct Incarnations {
     pub caller: Option<Incarnation>,
+    /// The called actor's own.
+    pub callee: Option<Incarnation>,
 }
 impl Incarnations {
     /// From the value of `x-wasmkeep-caller-incarnation`, if the request
@@ -41,7 +43,15 @@ impl Incarnations {
     pub fn of_caller(value: Option<&str>) -> Self {
         Self {
             caller: value.and_then(Incarnation::parse),
+            callee: None,
         }
+    }
+    /// And that of `x-wasmkeep-incarnation`, the called actor's own: a
+    /// shard that was itself put back by a restore knows it by this one.
+    #[must_use]
+    pub fn and_callee(mut self, value: Option<&str>) -> Self {
+        self.callee = value.and_then(Incarnation::parse);
+        self
     }
 }
 
@@ -70,9 +80,16 @@ pub struct CopyMark {
     pub kept: bool,
     /// A cleanup deleted rows of the copy and has not ended.
     pub emptying: bool,
-    /// Drawn each time another incarnation is heard while the copy is kept
-    /// (empty: not kept): what a source must bring back to empty it.
+    /// What a source must bring back to empty the copy: drawn when the
+    /// copy begins, each time it is emptied, each time another incarnation
+    /// is heard while it is kept, and each time this shard finds itself put
+    /// back. So a `reset` from before any of these names another.
     pub token: Vec<u8>,
+    /// This shard's own incarnation when it last looked.
+    pub own: Option<Incarnation>,
+    /// This shard was put back since the copy began: the source may have
+    /// gone on from a later copy, so this one takes no page.
+    pub put_back: bool,
 }
 /// The value's tag: a target before 0.18 left the column empty.
 const TAG: &[u8] = b"wk-copy:";
@@ -81,7 +98,22 @@ const TAG: &[u8] = b"wk-copy:";
 const VERSION: u64 = 1;
 const KEPT: u64 = 1;
 const EMPTYING: u64 = 2;
+const PUT_BACK: u64 = 4;
 impl CopyMark {
+    /// Compares this shard's incarnation, as the host says it now, with the
+    /// one the copy was last touched in. Whether that is to be recorded,
+    /// before any answer. One that is not known changes nothing; a copy
+    /// that names none (a shard before 0.18 began it) is taken as put back,
+    /// which at worst costs one more copy.
+    pub fn look(&mut self, callee: Option<&Incarnation>, token: impl FnOnce() -> [u8; 16]) -> bool {
+        let Some(callee) = callee.filter(|c| self.own.as_ref() != Some(c)) else {
+            return false;
+        };
+        self.own = Some(callee.clone());
+        self.put_back = true;
+        self.token = token().to_vec();
+        true
+    }
     /// Hears a call from `caller`; `token` draws the next token.
     pub fn hear(
         &mut self,
@@ -107,10 +139,12 @@ impl CopyMark {
     }
     /// The copy was emptied: what comes next belongs to the source last
     /// heard.
-    pub fn emptied(&mut self) {
+    pub fn emptied(&mut self, token: [u8; 16]) {
         *self = Self {
             began: self.heard.clone(),
             heard: self.heard.take(),
+            token: token.to_vec(),
+            own: self.own.take(),
             ..Self::default()
         };
     }
@@ -123,15 +157,23 @@ impl CopyMark {
         let text = |i: &Option<Incarnation>| i.as_ref().map_or(String::new(), ToString::to_string);
         let mut w = Writer::default();
         w.u64(VERSION)
-            .u64(u64::from(self.kept) * KEPT + u64::from(self.emptying) * EMPTYING)
+            .u64(
+                u64::from(self.kept) * KEPT
+                    + u64::from(self.emptying) * EMPTYING
+                    + u64::from(self.put_back) * PUT_BACK,
+            )
             .bytes(text(&self.began).as_bytes())
             .bytes(text(&self.heard).as_bytes())
             .bytes(&self.token);
+        if self.own.is_some() {
+            w.bytes(text(&self.own).as_bytes());
+        }
         [TAG, &w.finish()].concat()
     }
     /// A value with no tag says nothing. One with the tag that does not
     /// read, or of another version, is an error: taken as nothing, the copy
-    /// could be deleted. Bytes after the token are a later field's.
+    /// could be deleted. What follows the token and does not read as this
+    /// shard's incarnation is one that is not known.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let Some(rest) = bytes.strip_prefix(TAG) else {
             return Ok(Self::default());
@@ -153,7 +195,10 @@ impl CopyMark {
         if kept && token.is_empty() {
             return Err(invalid());
         }
+        let own = r.bytes().and_then(|b| std::str::from_utf8(b).ok());
         Ok(Self {
+            own: own.and_then(Incarnation::parse),
+            put_back: flags & PUT_BACK != 0,
             began,
             heard,
             token,
@@ -188,25 +233,41 @@ pub(crate) fn is_kept(body: &[u8]) -> bool {
     body.starts_with(b"kept:") || kept_token(body).is_some()
 }
 
-/// The body of a `reset`: the `op`, the source's new round, then only when
-/// there is something to say (a target before 0.18 ignores them) the token
-/// of the target's last refusal (empty: none) and 1 if the source is held.
+/// The refusal of a `reset` that names another copy than this one, though it
+/// is not kept: `token <32 hex digits>: ...`. Its source says it again.
+pub(crate) fn token_with(token: &[u8]) -> String {
+    format!("token {}: say it again with this one", wire::hex(token))
+}
+/// The token in either refusal of a `reset`.
+pub(crate) fn asked_token(body: &[u8]) -> Option<Vec<u8>> {
+    kept_token(body).or_else(|| {
+        let (hex, rest) = body.strip_prefix(b"token ")?.split_at_checked(32)?;
+        let hex = std::str::from_utf8(hex).ok()?;
+        rest.starts_with(b":").then(|| wire::unhex(hex))?
+    })
+}
+
+/// The body of a `reset`: the `op`, the source's new round, then the token
+/// of the target's last refusal (empty: none; a target before 0.18 ignores
+/// what follows the round) and 1 if the source is held.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Reset {
     pub op: u64,
     pub round: u64,
-    pub token: Vec<u8>,
+    /// `None`: a source before 0.18, which knows none and would never say
+    /// one.
+    pub token: Option<Vec<u8>>,
     pub held: bool,
 }
 impl Reset {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.u64(self.op).u64(self.round);
-        if self.held || !self.token.is_empty() {
-            w.bytes(&self.token);
-        }
-        if self.held {
-            w.u64(1);
+        if let Some(token) = &self.token {
+            w.bytes(token);
+            if self.held {
+                w.u64(1);
+            }
         }
         w.finish()
     }
@@ -217,21 +278,43 @@ impl Reset {
         Ok(Self {
             op: r.u64().ok_or_else(invalid)?,
             round: r.u64().unwrap_or(0),
-            token: r.bytes().unwrap_or_default().to_vec(),
+            token: r.bytes().map(<[u8]>::to_vec),
             held: r.u64() == Some(1),
         })
     }
 }
-/// The body of a `drop`: the `op`, and 1 after it if the source is held.
-pub(crate) fn encode_drop(op: u64, held: bool) -> Vec<u8> {
-    let mut w = Writer::default();
-    w.u64(op);
-    if held {
-        w.u64(1);
-    }
-    w.finish()
+/// The body of a `drop`: the `op`, then 1 if the source is held, else 0. A
+/// source before 0.18 sends the `op` alone (`held` is then `None`), and
+/// reads any answer longer than the one it knows as "not done yet".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Dropped {
+    pub op: u64,
+    pub held: Option<bool>,
 }
-pub(crate) fn decode_drop(body: &[u8]) -> Result<(u64, bool), Error> {
-    let mut r = Reader::new(body);
-    Ok((r.u64().ok_or_else(invalid)?, r.u64() == Some(1)))
+impl Dropped {
+    pub(crate) fn encode(self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(self.op);
+        if let Some(held) = self.held {
+            w.u64(u64::from(held));
+        }
+        w.finish()
+    }
+    pub(crate) fn decode(body: &[u8]) -> Result<Self, Error> {
+        let mut r = Reader::new(body);
+        Ok(Self {
+            op: r.u64().ok_or_else(invalid)?,
+            held: r.u64().map(|v| v == 1),
+        })
+    }
+    /// The answer: 1, nothing of the change is left; and 1 after it, to a
+    /// source from 0.18, if the change had ended there before this call.
+    pub(crate) fn done(self, before: bool) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u64(1);
+        if before && self.held.is_some() {
+            w.u64(1);
+        }
+        w.finish()
+    }
 }

@@ -68,6 +68,8 @@ pub const HINT_HEADER: &str = "x-wasmkeep-shard-hint";
 /// calling actor made the call (ADR 0049, amendment of 2026-12-22): it
 /// changes when the caller is put back by `actor restore`.
 pub const CALLER_INCARNATION_HEADER: &str = "x-wasmkeep-caller-incarnation";
+/// The request header in which the host says the called actor's own.
+pub const INCARNATION_HEADER: &str = "x-wasmkeep-incarnation";
 /// The response header with which a shard names, on every key request it
 /// served (never on a refusal), the map version of the range that served
 /// it: the version of that range's last change, read from the shard's own
@@ -856,7 +858,7 @@ impl Admin {
     /// add to the lines.
     #[cfg(feature = "actor")]
     pub fn advice(&self, report: &Report) -> Vec<String> {
-        restore::advice(&self.names, report)
+        advice::advice(&self.names, report)
     }
     /// [`Admin::summary`] and the source's view of the change in progress
     /// (its step, closed time, reopenings, `delta`, `stalled`, pages): one
@@ -1148,21 +1150,21 @@ pub(crate) fn aside_decision(
                     names.shard(n as u64)
                 )));
             }
-            // The map gives the range to a shard whose copy was never
-            // opened: that copy is not complete, this one is (as of this
-            // shard's restore point). Reopened here and the other dropped,
-            // a repair moves the range to where the map says (0.18).
+            // The map gives the range to a shard that holds nothing of it, or
+            // a copy that was never opened: that copy is not complete, this
+            // one is (as of this shard's restore point). Reopened here and the
+            // other dropped, a repair moves the range to where the map says
+            // (0.18).
             let named = over.iter().all(|e| e.target == me);
-            let only_unopened = other.is_some()
-                && report.shards.iter().enumerate().all(|(n, v)| {
-                    n as u64 == shard
-                        || v.as_ref().is_some_and(|v| {
-                            v.ranges
-                                .iter()
-                                .filter(|r| overlaps(r.lo, r.hi))
-                                .all(|r| r.state == State::Aside && r.version == 0)
-                        })
-                });
+            let only_unopened = report.shards.iter().enumerate().all(|(n, v)| {
+                n as u64 == shard
+                    || v.as_ref().is_some_and(|v| {
+                        v.ranges
+                            .iter()
+                            .filter(|r| overlaps(r.lo, r.hi))
+                            .all(|r| r.state == State::Aside && r.version == 0)
+                    })
+            });
             if !named && !only_unopened {
                 return Err(Error::Refused(
                     "the map does not name that shard for all of the range".into(),
@@ -1183,8 +1185,36 @@ pub(crate) fn aside_decision(
                     .all(|l| matches!(l, Line::Unnamed { lo, hi, .. } if overlaps(*lo, *hi)))
                 && (0..report.shards.len() as u64).any(|n| n != shard && serves(n, lo, hi));
             // Otherwise no line that blocks, and every part of the range
-            // served by the shard the map names there.
-            if !beside && !report.clean() {
+            // served by the shard the map names there. Or the rows keep out a
+            // change that brings the range here: its source holds every row
+            // of it until the change has opened. Nothing else blocks then,
+            // but that this source still serves the range while it copies.
+            let brings = |v: &restore::ShardView, a: u64, b: Option<u64>| {
+                v.change.as_ref().is_some_and(|c| {
+                    c.source
+                        && c.peer == me
+                        && matches!(&*c.step, "copying" | "closed" | "sealed" | "committed")
+                        && c.lo <= a
+                        && end(b) <= end(c.hi)
+                })
+            };
+            let brought = |a: u64, b: Option<u64>| {
+                let mut views = report.shards.iter().flatten();
+                views.any(|v| brings(v, a, b))
+            };
+            let kept_out = |l: &Line| matches!(l, Line::Blocked { shard: s, .. } if *s == shard);
+            let its_source = |l: &Line| match l {
+                Line::Unnamed { shard, lo, hi, .. } => {
+                    let view = report.shards.get(*shard as usize);
+                    let view = view.and_then(Option::as_ref);
+                    view.is_some_and(|v| brings(v, *lo, *hi))
+                }
+                _ => false,
+            };
+            let mut blocks = report.lines.iter().filter(|l| l.blocks());
+            let only_out =
+                report.lines.iter().any(kept_out) && blocks.all(|l| kept_out(l) || its_source(l));
+            if !beside && !only_out && !report.clean() {
                 return Err(Error::Refused(
                     "check is not clean: drop an aside range only from a clean map".into(),
                 ));
@@ -1196,10 +1226,9 @@ pub(crate) fn aside_decision(
                     (x, None) => x,
                     (None, y) => y,
                 };
-                e.target != me
-                    && names
-                        .shard_number(&e.target)
-                        .is_some_and(|n| serves(n, a, b))
+                let named = names.shard_number(&e.target);
+                let served = e.target != me && named.is_some_and(|n| serves(n, a, b));
+                served || (only_out && brought(a, b))
             });
             if !beside && (over.is_empty() || !covered) {
                 return Err(Error::Refused(
@@ -1216,6 +1245,8 @@ pub(crate) fn aside_decision(
     Ok((hi, how))
 }
 
+#[cfg(feature = "actor")]
+mod advice;
 #[cfg(feature = "actor")]
 pub mod auto;
 #[cfg(feature = "actor")]

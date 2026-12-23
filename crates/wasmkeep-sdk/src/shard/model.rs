@@ -174,7 +174,14 @@ fn from_sql(v: Sv) -> Value {
     }
 }
 
+thread_local! {
+    /// While set, what the bucket holds after each durable commit.
+    static FILM: RefCell<Option<Vec<repairs::Frame>>> = const { RefCell::new(None) };
+}
 pub(super) struct World {
+    /// For each key a client deleted, the version of the row it took: what a
+    /// restore brings back at or below it, a repair may take again.
+    deletes: RefCell<BTreeMap<Vec<u8>, u64>>,
     actors: BTreeMap<String, RefCell<Actor>>,
     dir: RefCell<Option<directory::State>>,
     now: Cell<u64>,
@@ -247,6 +254,7 @@ impl World {
                 kills: 0,
                 script: None,
             }),
+            deletes: RefCell::default(),
             late: RefCell::new(Vec::new()),
             config,
             calls: RefCell::new(BTreeMap::new()),
@@ -358,12 +366,23 @@ impl World {
         }
         let caller = format!("default/{from}");
         // An SDK before 0.18 adds nothing after the fields it knows.
-        let short = (self.older.borrow().contains(from) && matches!(op, "drop" | "reset"))
-            .then(|| body[..body.len().min(if op == "drop" { 8 } else { 16 })].to_vec());
+        let older = self.older.borrow().contains(from);
+        let short = match op {
+            "drop" if older => Some(body[..body.len().min(8)].to_vec()),
+            "reset" if older => Some(body[..body.len().min(16)].to_vec()),
+            "page" if older => Page::decode(body)
+                .ok()
+                .map(|p| Page { prev: None, ..p }.encode()),
+            _ => None,
+        };
         let body = short.as_deref().unwrap_or(body);
         let audited = matches!(op, "drop" | "reset") && self.audit.borrow().is_some();
         let held = audited.then(|| self.held_by(to));
         let mut ctx = self.ctx(to, false);
+        let sent_by = &Incarnations {
+            callee: self.incarnation(to).caller,
+            ..sent_by.clone()
+        };
         let r = if to == KEEPER {
             node::serve_keeper_with(&mut ctx, &mut MDir { w: self }, &caller, op, body)
         } else {
@@ -468,7 +487,23 @@ impl World {
                 .get_or_insert(now + 250);
         }
     }
+    /// A client's request; a delete it makes is remembered.
     fn client(&self, to: &str, key: &[u8], op: KeyOp) -> Result<(u16, Vec<u8>), String> {
+        let version = || {
+            let q = "SELECT version FROM wasmkeep_shard_kv WHERE key = ?1";
+            let rows = self.ctx(to, true).query(q, &[Value::Blob(key.to_vec())]);
+            node::int(rows.unwrap().first().and_then(|r| r.first()))
+        };
+        let before = matches!(op, KeyOp::Delete { .. }).then(version).flatten();
+        let r = self.client_as_is(to, key, op);
+        if let Some(v) = before.filter(|_| version().is_none()) {
+            let mut all = self.deletes.borrow_mut();
+            let last = all.entry(key.to_vec()).or_default();
+            *last = v.max(*last);
+        }
+        r
+    }
+    fn client_as_is(&self, to: &str, key: &[u8], op: KeyOp) -> Result<(u16, Vec<u8>), String> {
         let mut ctx = self.ctx(to, false);
         let r = mapped::key_request(&mut ctx, key, op);
         let _ = node::wake_if_lost(&mut ctx);
@@ -586,6 +621,14 @@ impl Db for Ctx<'_> {
         }
         a.bucket = snapshot(&a.conn);
         a.uploads += 1;
+        drop(a);
+        if !self.quiet {
+            FILM.with_borrow_mut(|f| {
+                if let Some(f) = f {
+                    f.push(self.w.frame());
+                }
+            });
+        }
         Ok(())
     }
 }
@@ -2113,8 +2156,17 @@ fn a_retried_done_is_answered_only_once_the_end_is_in_the_bucket() {
     assert_eq!(r.w.deliver(&s, &t, "done", &op).unwrap().0, 200);
     r.w.kill(&t);
     assert!(r.w.change_row(&t).is_none(), "the restored target holds it");
-    r.finish("a retried done");
-    assert_eq!(r.w.map().entries.len(), 2);
+    // The source did not send that `done`: it has not cleaned. It deletes
+    // nothing on an end it did not ask for, and the change is over.
+    r.w.faults(false);
+    let rows = |w: &World| w.held_by(&s).into_keys().collect::<Vec<_>>();
+    let before = rows(&r.w);
+    for _ in 0..100 {
+        r.w.now.set(r.w.now.get() + 5_000);
+        r.w.fire(&s);
+    }
+    assert!(r.w.change_row(&s).is_none() && r.w.map().entries.len() == 2);
+    assert_eq!(rows(&r.w), before);
 }
 
 #[test]

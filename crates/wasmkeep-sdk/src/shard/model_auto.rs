@@ -1349,7 +1349,7 @@ fn kept_copy_is_repaired(w: &World, c: &Clients, case: &str) -> Option<(u64, Hel
     let copy = w.held_by(&shard(n));
     let report = w.report(Some(SHARDS - 1));
     assert!(!report.clean(), "{case}");
-    let said = crate::shard::restore::advice(&Names::new("kv", "m"), &report);
+    let said = crate::shard::advice::advice(&Names::new("kv", "m"), &report);
     assert!(
         said.iter().any(|l| l.contains("keeps its copy of change")),
         "{case}: {said:?}"

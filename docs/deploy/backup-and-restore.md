@@ -719,8 +719,9 @@ known ways, and `check` does not see all of them
   the map again and run `repair`.
 
 **To restore several actors of one map, do it one at a time,** under the same
-hold: put one back, run `check` and `repair` until clean, then the next. With
-several put back before one `repair`, an old copy on one shard can hide that
+hold: put one back, run `check` and `repair` until clean and until `check` lists no
+`change`, wait 30 s, then the next. A call that `repair` gave up on can arrive that
+late. With several put back before one `repair`, up to 0.17, an old copy on one shard can hide that
 another holds the only new one: `repair` deletes the new copy, and `check` is
 clean ([#943](https://github.com/WasmKeep/wasmkeep/issues/943)). **Do not go on to
 the next actor while `check` is not clean:** that loses the rows too. Put the same
@@ -769,10 +770,6 @@ the map held are those of [what is left to you](#what-is-left-to-you).
 Rows lost this way stay in the history of the shard that had them, as long as it
 is retained: `wasmkeep actor export` reads an earlier moment.
 
-Restore everything you mean to **before the first `repair`**. To restore a shard
-again after one, stay held, wait until `check` lists no `change`, then 30 s more: a
-call that `repair` gave up on can arrive that late.
-
 **Export before `repair`** (`wasmkeep actor export`) when `check` says `two`, or
 when a source was put back beside a target that serves its range: if `repair`
 finishes that change, the source's cleaning deletes the writes it took since
@@ -788,21 +785,31 @@ With no hold, from 0.18 (every node, and the SDK the shards are built with):
   such a copy a change in progress
   ([#929](https://github.com/WasmKeep/wasmkeep/issues/929)): after a restore,
   use the Rust one.
-- **A call on its way when a shard is restored can still empty a copy.** A
-  `reset` or a `drop` sent before the restore of its source is obeyed until the
-  target hears the restored source on that change. The rows lost are those it
-  would have deleted just before the restore, and that the restore took from
-  the source. One sent before a second restore of the target can empty that
-  target after its source deleted its rows: the range is `lost` already, and the
-  rows are in the target's history (see the table below). Held, a target
-  refuses all of them.
+- **No known restore deletes the only copy of a row.** A shard deletes its rows only
+  on the word of the shard that opened that very copy. When it cannot have that, it
+  keeps them `aside`.
+- **That does not make a restore without the hold safe.** Two shards can serve one
+  range until you repair the map: put back to before a split that ended long ago, a
+  shard serves the whole range again, and a client with an old map can write there.
+  And the last value of a key can be among the rows set aside while the map answers an
+  older one. `check` says `two`, or `aside`. In random tests with no hold, full of
+  failures on purpose, up to 7 % of the runs ended with a key answered with an older
+  value, and up to 14 % with a deleted key answered. With no restore, none did.
+- **A call on its way when a shard is restored can still empty a copy**, a `reset` or
+  a `drop` sent before the restore of its source. The rows are those it would have
+  deleted just before, and that the restore took from the source. Held, a target
+  refuses it.
 - **Two shards put back into a change that had ended wait for you.** Each
   has a part, and no shard serves the range until you choose (below). 0.17
   copied again by itself there, and could lose the later rows. Under the hold
   both versions end the same way.
-- A source put back beside a target that already serves the range can leave both
-  serving, and `repair` does not always end it
-  ([#919](https://github.com/WasmKeep/wasmkeep/issues/919)).
+- A source put back beside a target that already serves the range sets its own rows
+  aside, at its next step, if the map names the target.
+
+After a restore, ask **`Admin::advice(&report)`** (Rust SDK) what to do about a report
+of `check` or `repair`: it names one next step at a time, and only calls that would be
+accepted then. Rows `aside` are never deleted by themselves, and stop a policy: export
+them, compare, write again what is newer, then `Admin::clear_aside`.
 
 **A backup restored whole** puts each actor back at the moment the run read
 it. The run reads several at once, about in the order of their names, class by
@@ -965,6 +972,7 @@ way: keep the map held, and give `--accept-lost-writes`.)
 | `lost S OP RANGE` | The source `S` has deleted some or all of the range's rows, and the shard the map names serves none of it: writes the source deleted after the target's copy are on no shard. A source still `cleaning` stops deleting once its target refuses `open`, but not while the target answers that it ended the change, so export what the source holds first (`wasmkeep actor export`). Put back the change's target (the map names it) to a point after it opened the range. Putting back the source `S` to its `committed` step does not bring the range back: writes after the commit went to the target, and the source's copy lacks them. When several changes are past their commit over the range, the line names the newest. `repair` refuses while the report has this line. |
 | `stale S OP RANGE` | The change's target was put back to a point where it served the range itself, before the change: it serves rows older than the source `S` holds. Export the target's rows of the range if it took writes since, then put the target back to a point after it opened the range, or to one after the change it was put back before. `repair` refuses while the report has this line. |
 | `none`, `incoming` | Put back the shard the directory names to a point after the change that brought it the range ended. Never delete an `incoming` range: it can be the only copy left. |
+| `blocked S OP` (Rust, 0.18) | Change `OP` brings shard `S` a range over which it keeps rows aside, and waits. Export `S`, drop those rows with `Admin::clear_aside`, let the change end, then write again through the map the keys that the export holds later. |
 | `grant`, `ungranted`, `orphan` | Put back the keeper, or the shard named, to a point where it agrees with the other side (the keeper's `status` and the shards' `status` name the change). |
 | `silent`, `no-keeper`, `no-map` | Make the actor reachable, then check again. |
 | `beyond`, `no-number` | Give the highest number `wasmkeep actor list --map` prints. |

@@ -12,17 +12,26 @@ use std::collections::BTreeSet;
 /// directory's state.
 #[derive(Clone)]
 pub(super) struct Frame {
+    deletes: BTreeMap<Vec<u8>, u64>,
     pub(super) buckets: BTreeMap<String, Snapshot>,
+    /// The host's count of each one's restores, and its scope.
+    incarnations: BTreeMap<String, (u64, u64)>,
     pub(super) dir: Option<directory::State>,
     pub(super) now: u64,
 }
 impl World {
     pub(super) fn frame(&self) -> Frame {
         Frame {
+            deletes: self.deletes.borrow().clone(),
             buckets: self
                 .actors
                 .keys()
                 .map(|n| (n.clone(), self.bucket_of(n)))
+                .collect(),
+            incarnations: self
+                .actors
+                .iter()
+                .map(|(n, a)| (n.clone(), (a.borrow().scope, a.borrow().restores)))
                 .collect(),
             dir: self.dir.borrow().clone(),
             now: self.now.get(),
@@ -87,35 +96,33 @@ impl World {
         }
     }
 }
-/// The points two shards serve, by their live rows or their buckets' (a
-/// takeover brings the bucket back), at every boundary any shard holds.
-fn doubled(w: &World) -> BTreeSet<u64> {
-    let both: Vec<(Vec<Range>, Vec<Range>)> = (0..SHARDS)
+/// Every shard's ranges, live and in its bucket.
+type Ranges = Vec<[Vec<Range>; 2]>;
+fn ranges_of(w: &World) -> Ranges {
+    (0..SHARDS)
         .map(|n| {
             let live = node::ranges_in(&mut w.ctx(&shard(n), true)).unwrap().0;
-            (live, bucket_ranges(&w.actors[&shard(n)].borrow().bucket))
-        })
-        .collect();
-    let mut points = BTreeSet::new();
-    for (live, bucket) in &both {
-        for r in live.iter().chain(bucket) {
-            points.extend([r.lo, r.lo.wrapping_sub(1)]);
-            if let Some(hi) = r.hi {
-                points.extend([hi, hi - 1]);
-            }
-        }
-    }
-    points
-        .into_iter()
-        .filter(|p| {
-            both.iter()
-                .filter(|(live, bucket)| {
-                    check(live, 0, *p) == Answer::Serve || check(bucket, 0, *p) == Answer::Serve
-                })
-                .count()
-                > 1
+            [live, bucket_ranges(&w.actors[&shard(n)].borrow().bucket)]
         })
         .collect()
+}
+/// Whether two shards serve the point, by their live state or their bucket.
+fn twice(all: &Ranges, p: u64) -> bool {
+    let serves = |r: &Vec<Range>| check(r, 0, p) == Answer::Serve;
+    all.iter().filter(|a| a.iter().any(serves)).count() > 1
+}
+/// The points, at the ends of every range, that two shards serve.
+fn doubled(w: &World) -> BTreeSet<u64> {
+    let all = ranges_of(w);
+    let mut points = BTreeSet::new();
+    for r in all.iter().flatten().flatten() {
+        points.extend([r.lo, r.lo.wrapping_sub(1)]);
+        if let Some(hi) = r.hi {
+            points.extend([hi, hi - 1]);
+        }
+    }
+    points.retain(|p| twice(&all, *p));
+    points
 }
 /// A world at `last`, with the actors `back` names put back at their copies
 /// of other frames: as a restore leaves a map.
@@ -144,15 +151,18 @@ pub(super) fn restored_with(
             .map_or(copy, |(_, f)| &f.buckets[name]);
         w.put_back(name, copy);
         // The others are where the map left them: not restored.
-        if !back.iter().any(|(n, _)| n == name) {
-            w.actors[name].borrow_mut().restores = 0;
-        }
+        let restored = back.iter().any(|(n, _)| n == name);
+        let (scope, restores) = last.incarnations[name];
+        let mut a = w.actors[name].borrow_mut();
+        a.scope = scope;
+        a.restores = restores + u64::from(restored);
     }
     let dir = back
         .iter()
         .find(|(n, _)| *n == "directory")
         .map_or(&last.dir, |(_, f)| &f.dir);
     *w.dir.borrow_mut() = dir.clone();
+    *w.deletes.borrow_mut() = last.deletes.clone();
     w
 }
 
@@ -162,16 +172,16 @@ struct Io<'w> {
     w: &'w World,
     waits: usize,
     steps: Vec<String>,
-    /// The points two shards served after the restore: a repair never adds
-    /// one.
-    baseline: BTreeSet<u64>,
+    /// The ranges after the restore: a repair never has two shards serve a
+    /// point that one served then.
+    baseline: Ranges,
     /// Alarms of a held move's source in `copying`, checked unpaced.
     moved_pages: usize,
 }
 impl Io<'_> {
     fn never_more(&self, context: &str) {
         let now = doubled(self.w);
-        let new: Vec<_> = now.difference(&self.baseline).collect();
+        let new: Vec<_> = now.iter().filter(|p| !twice(&self.baseline, **p)).collect();
         assert!(new.is_empty(), "{new:x?} served by two ({context})");
     }
 }
@@ -254,7 +264,7 @@ fn try_repair_held(w: &World, _c: &Clients) -> Result<(Report, Vec<String>), (Er
         waits: 0,
         moved_pages: 0,
         steps: Vec::new(),
-        baseline: doubled(w),
+        baseline: ranges_of(w),
     };
     let report = match repair::run(&Names::new("kv", "m"), &mut io) {
         Ok(r) => r,
@@ -287,14 +297,16 @@ fn try_repair_held(w: &World, _c: &Clients) -> Result<(Report, Vec<String>), (Er
     Ok((report, io.steps))
 }
 /// The row rule both sweeps share: a row held in `before` and gone now may
-/// go only if a `serving` range holds its key at a strictly higher version
-/// (no client here deletes a key). A deleted row newer than what is served
+/// go only if a `serving` range holds its key at a version strictly higher
+/// than its own, or if a client had deleted that very row, or a later one of
+/// its key: a restore brought it back, and nothing of it is owed. Any other
 /// is a write lost (#830, #835).
 fn no_write_lost(w: &World, before: &BTreeSet<(Vec<u8>, Vec<u8>, u64)>, context: &str) {
     let (after, served) = (w.rows(), w.served());
     let gone: Vec<_> = before
         .difference(&after)
         .filter(|(key, _, version)| served.get(key).is_none_or(|v| v <= version))
+        .filter(|(key, _, version)| w.deletes.borrow().get(key).is_none_or(|v| v < version))
         .collect();
     assert!(
         gone.is_empty(),
@@ -352,7 +364,7 @@ pub(super) fn repair_once(w: &World) -> Result<Report, Error> {
         waits: 0,
         moved_pages: 0,
         steps: vec![],
-        baseline: doubled(w),
+        baseline: ranges_of(w),
     };
     repair::run(&Names::new("kv", "m"), &mut io)
 }
@@ -393,7 +405,7 @@ pub(super) fn repair_checked(w: &World, rows: bool) -> String {
             waits: 19_500,
             moved_pages: 0,
             steps: vec![],
-            baseline: doubled(w),
+            baseline: ranges_of(w),
         };
         let before = w.rows();
         let r = repair::run(&Names::new("kv", "m"), &mut io);

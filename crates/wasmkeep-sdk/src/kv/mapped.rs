@@ -824,7 +824,8 @@ pub mod mapped {
             let from = crate::shard::Incarnations::of_caller(wire::header(
                 &headers,
                 crate::shard::CALLER_INCARNATION_HEADER,
-            ));
+            ))
+            .and_callee(wire::header(&headers, crate::shard::INCARNATION_HEADER));
             if let Some(r) =
                 node::serve_from(&mut Host, &KvStore, config, caller, &from, rest, &body)
             {

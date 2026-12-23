@@ -1,0 +1,28 @@
+# ADR 0049, amendment of 2026-12-22: what a `repair` of 0.18 plans otherwise
+# than one before it. Read as repair-vectors.txt, which every SDK passes; the
+# Rust SDK has these, and a port of the amendment takes them over.
+#
+# a closed range never serves again beside a shard that serves it. The map
+# names the source: the other shard's rows go aside first
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:4:closed:8000000000000000-max:1;8000000000000000-max:serving|0-max:0|4:0/3|raise op=4 shard=2;aside 1 8000000000000000-max;adopt 0 4 forget
+# the same with a third shard, and a change to cancel
+2|0-8000000000000000:serving,8000000000000000-max:closed/src:4:sealed:8000000000000000-max:1;-;c000000000000000-max:serving|0-max:0|-/3|raise op=4 shard=3;aside 2 c000000000000000-max;adopt 0 4 cancel
+# ... the map names another shard: the source's rows go aside instead
+2|0-8000000000000000:serving,8000000000000000-max:closed/src:4:sealed:8000000000000000-max:1;8000000000000000-max:incoming/tgt:4:incoming:8000000000000000-max:0:0:r2;c000000000000000-max:serving|0-8000000000000000:0,8000000000000000-c000000000000000:1,c000000000000000-max:2|-/3|raise op=4 shard=3;aside 1 8000000000000000-max end 4;adopt 0 4 forget-aside
+# a change between two shards of which the map, put back, names neither: the
+# keeper would refuse its commit, and its source serve beside the third
+2|0-8000000000000000:serving,8000000000000000-max:closed/src:4:sealed:8000000000000000-max:1;-;8000000000000000-max:serving|0-8000000000000000:0,8000000000000000-max:2|4:0/3|raise op=4 shard=3;adopt 0 4 forget-aside
+# not while that shard is in a change of its own: the next plan has it
+2|0-8000000000000000:serving,8000000000000000-max:closed/src:4:sealed:8000000000000000-max:1;-;c000000000000000-max:serving/src:5:copying:c000000000000000-max:1|0-max:0|5:2/4|raise op=5 shard=3
+# a source that still copies serves already: nothing waits for its target
+1|0-8000000000000000:serving,8000000000000000-max:serving/src:4:copying:8000000000000000-max:1;8000000000000000-max:serving/tgt:4:open:8000000000000000-max:0:1|0-max:0|4:0/3|raise op=4 shard=2;adopt 0 4 forget
+# two copies whose changes have no source do not wait for each other
+2|0-8000000000000000:serving;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:0;8000000000000000-max:incoming/tgt:4:incoming:8000000000000000-max:1:0|0-8000000000000000:0,8000000000000000-max:2|-/4|raise op=4 shard=3;aside 1 8000000000000000-max end 3;aside 2 8000000000000000-max end 4
+# #943: past its commit, a source has the newest rows until its target opened
+# them. A shard put back that serves the range again with old rows sets them
+# aside, and gives them to nobody
+2|0-max:serving;8000000000000000-c000000000000000:serving,c000000000000000-max:closed/src:4:committed:c000000000000000-max:2:1;-|0-8000000000000000:0,8000000000000000-c000000000000000:1,c000000000000000-max:2|-/3|raise op=4 shard=3;adopt 1 4 committed 1;aside 0 8000000000000000-c000000000000000;aside 0 c000000000000000-max
+2|0-8000000000000000:serving,c000000000000000-max:serving;8000000000000000-c000000000000000:serving,c000000000000000-max:closed/src:4:sealed:c000000000000000-max:2:1;-|0-8000000000000000:0,8000000000000000-c000000000000000:1,c000000000000000-max:2|4:1/3|raise op=4 shard=3;adopt 1 4 committed 1;aside 0 c000000000000000-max
+# ... but a source that cleans may have deleted some already: the rows that
+# are whole go to the shard the map names, and what the source has goes aside
+2|0-8000000000000000:serving,c000000000000000-max:serving;8000000000000000-c000000000000000:serving,c000000000000000-max:closed/src:4:cleaning:c000000000000000-max:2:1;-|0-8000000000000000:0,8000000000000000-c000000000000000:1,c000000000000000-max:2|-/3|raise op=4 shard=3;adopt 1 4 forget-aside;move 0 c000000000000000-max
