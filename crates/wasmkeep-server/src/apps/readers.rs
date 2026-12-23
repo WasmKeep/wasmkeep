@@ -304,6 +304,18 @@ impl AppRef {
         .await
     }
 
+    /// Refuses a command that writes to the app without a manifest to
+    /// judge ([`Readers::writer`]): `assets collect`.
+    ///
+    /// # Errors
+    /// Why this version may not write, or the bucket did not answer.
+    pub async fn check_writer(&self) -> Result<(), DeployError> {
+        let readers = self.readers().await?;
+        self.this_minor()
+            .and_then(|this| readers.writer(this))
+            .map_err(|why| DeployError::Refused(format!("{}: {why}", self.name())))
+    }
+
     /// Refuses `manifest` while it may not be written (ADR 0043, section
     /// 2): its format's row of the gate table, through [`Readers::gate`].
     /// Format 5 needs `flush` (ADR 0034), and every format inherits the

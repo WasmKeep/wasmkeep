@@ -1868,6 +1868,40 @@ fn assets_collect_command() {
     assert!(runtime.block_on(store.head(&key)).is_err());
 }
 
+/// `assets collect` deletes from the app, so it is refused as every other
+/// writer is once the app is finalized above this version, and deletes
+/// nothing.
+#[test]
+fn assets_collect_is_refused_under_a_later_floor() {
+    use object_store::{ObjectStoreExt as _, memory::InMemory, path::Path};
+    use wasmkeep_cluster::app_format::floor;
+    let store = std::sync::Arc::new(InMemory::new());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let key = Path::from(format!("apps/acme/shop/_assets/content/{}", "a".repeat(64)));
+    runtime.block_on(store.put(&key, vec![].into())).unwrap();
+    let this = wasmkeep_cluster::upgrade::this_minor().unwrap();
+    let collect = |at: floor::Minor| {
+        let record = Path::from(floor::key("", "acme", "shop"));
+        runtime
+            .block_on(store.put(&record, floor::encode(at).into()))
+            .unwrap();
+        let args = crate::AssetsCollectArgs {
+            app: ("acme".into(), "shop".into()),
+            bucket: "s3://bucket".into(),
+            version_retention_secs: 0,
+        };
+        crate::assets_collect_in(args, store.clone(), store.clone(), "")
+    };
+    let e = collect(this.next()).unwrap_err().to_string();
+    assert!(e.contains("older than the cluster"), "{e}");
+    assert!(runtime.block_on(store.head(&key)).is_ok());
+    collect(this).unwrap();
+    assert!(runtime.block_on(store.head(&key)).is_err());
+}
+
 /// Node links point where configuration says, in this order, never at a
 /// request's `Host` (ADR 0030, decision 7).
 #[test]
