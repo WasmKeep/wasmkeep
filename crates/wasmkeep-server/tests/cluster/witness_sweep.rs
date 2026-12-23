@@ -1,7 +1,8 @@
 //! ADR 0046, the witness store's sweep (amendment of 2026-12-12), on three
 //! real nodes: bytes a store holds of a tenure whose last landing was never
 //! told go once no owner has called about it for the sweep's age and the
-//! bucket returns its last segment held; bytes the bucket does not hold
+//! actor's record shows the tenure over (amendment of 2026-12-23), or the
+//! bucket returns its last segment held; bytes a takeover may still need
 //! stay, whatever their age. A child of the takeover tests, whose rig it
 //! uses; like them it runs in the copy of the suite over TLS only (the
 //! witness answers on the cluster port).
@@ -9,8 +10,9 @@
 //! - The issue's sequence: a write held on the witness, the witness stopped
 //!   before its landing could be told (the notice, a second's try, is
 //!   lost), the owner stopped cleanly (its last landing told once more, to
-//!   a witness still down), the witness started again on its data
-//!   directory: nothing calls about the tenure, and the sweep drops it.
+//!   a witness still down), the actor's segments collected (#622), the
+//!   witness started again on its data directory: nothing calls about the
+//!   tenure, and the sweep drops it.
 //! - The owner cut off from the bucket with writes held only on the
 //!   witness: the sweep judges the tenure and keeps it, and the takeover
 //!   that comes after serves every acknowledged write from it.
@@ -79,7 +81,7 @@ async fn page_until(within: Duration, what: &str, done: impl Fn(&str) -> bool) -
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_tenure_whose_landing_was_lost_is_swept_once_the_bucket_holds_it() {
+async fn a_tenure_whose_landing_was_lost_is_swept_though_its_segments_were_collected() {
     if !over_tls() {
         return;
     }
@@ -119,6 +121,14 @@ async fn a_tenure_whose_landing_was_lost_is_swept_once_the_bucket_holds_it() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     tokio::time::sleep(Duration::from_secs(1)).await;
+    // What a compaction above them leaves of the tenure's segments: none.
+    use object_store::ObjectStoreExt as _;
+    for key in bucket_keys(&t.shared).await {
+        if key.contains("/wal/") {
+            t.shared.delete(&StorePath::from(key)).await.unwrap();
+        }
+    }
+    assert_eq!(segments(&t).await, 0);
     // The witness again, on its data directory: it holds the bytes, and no
     // owner will ever land them here.
     t.start_sweeping(witness, &data).await;
@@ -129,7 +139,7 @@ async fn a_tenure_whose_landing_was_lost_is_swept_once_the_bucket_holds_it() {
         0,
         "not before the age"
     );
-    // Once quiet for the age, the bucket shows the segment: dropped.
+    // Once quiet for the age, the record shows the tenure over: dropped.
     let page = page_until(AGE * 4, "the tenure was never swept", |page| {
         sweeps(page, "dropped") == 1
     })

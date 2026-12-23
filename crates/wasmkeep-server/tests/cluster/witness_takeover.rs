@@ -142,7 +142,7 @@ async fn trio_withholding(withheld: Option<&str>) -> Trio {
 }
 
 /// [`trio_withholding`], each node's witness store swept at `sweep_age`
-/// (if given) instead of a day.
+/// (if given) instead of an hour.
 async fn trio_configured(withheld: Option<&str>, sweep_age: Option<Duration>) -> Trio {
     trio_adjusted(withheld, sweep_age, |_| {}).await
 }

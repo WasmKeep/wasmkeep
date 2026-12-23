@@ -55,18 +55,19 @@ const RETIRE_PAUSE: Duration = Duration::from_millis(2);
 /// reads every file under its own directory as a tenure's).
 const EPOCHS: &str = "witness-apps";
 /// How long no owner (and no takeover) may have called about a tenure
-/// that holds bytes before a sweep asks the bucket for its last segment
-/// ([`ClusterConfig::witness_sweep_age`](super::ClusterConfig)): a day.
+/// that holds bytes before a sweep asks the bucket about it
+/// ([`ClusterConfig::witness_sweep_age`](super::ClusterConfig)): an hour.
 /// Counted on this process's monotonic clock from the tenure's last call,
 /// or from the store's opening for a tenure not called about since: a
 /// node restarted more often than this sweeps nothing. The sweep's safety
-/// does not rest on it: it drops only segments the bucket shows
-/// ([`Store::sweep`]).
-pub(crate) const SWEEP_AGE: Duration = Duration::from_secs(24 * 3600);
-/// The tenures one sweep pass asks the bucket about, at most: a listing of
-/// its history's segment keys from its first held one to its last (a page
-/// for most), and one GET of one segment (at most one append's
-/// bytes) each. The oldest first; one the bucket did not show covered is
+/// does not rest on it: it drops only segments of a tenure the ownership
+/// record shows over, or that the bucket shows ([`Store::sweep`]).
+pub(crate) const SWEEP_AGE: Duration = Duration::from_secs(3600);
+/// The tenures one sweep pass asks the bucket about, at most: one GET of
+/// the actor's ownership record each and, unless that shows the tenure
+/// over, a listing of its history's segment keys from its first held one
+/// to its last (a page for most), and one GET of one segment (at most one
+/// append's bytes). The oldest first; one the bucket did not show covered is
 /// asked again an age later.
 const SWEEP_TENURES: usize = 16;
 /// How long a sweep waits for the bucket's answer, and again for the
@@ -95,6 +96,10 @@ pub(crate) struct SweepRead {
     /// The segment keys listed, relative to the history (`wal/...`), from
     /// the first held one to the last.
     pub(crate) keys: std::collections::BTreeSet<String>,
+    /// The actor's ownership record shows the tenure over
+    /// ([`wasmkeep_cluster::takeover::tenure_over`]): the history was not
+    /// read.
+    pub(crate) over: bool,
 }
 
 /// How long an app's start waits for this process to finish closing the
@@ -649,7 +654,7 @@ impl Witness {
     /// this app, without waiting. Bytes can stay behind (a `landed` is
     /// best effort: an owner tells its last one again when its hold ends,
     /// but an owner that was killed tells nothing, and the sweep drops a
-    /// tenure the bucket covers only a day after its last call), so once
+    /// tenure that is over only an hour after its last call), so once
     /// the drain has found them for [`DRAIN_WAIT`] it
     /// reports drained all the same, and says once what is left: their
     /// tenures wait for a takeover that seals them, or for the loss to be
@@ -911,19 +916,20 @@ impl Witness {
         account_in(&self.node, &self.app, before, after);
     }
 
-    /// One pass of this app's sweep (ADR 0046, amendments of 2026-12-12
-    /// and 2026-12-15): of the tenures of this app that hold bytes and
-    /// have been quiet for `age` (no call, and no judgment of a sweep), the
-    /// oldest [`SWEEP_TENURES`]. For each, the bucket is asked, with the
-    /// store's lock free, for its last segment held under the actor's
-    /// history key, and for a listing of the history from its first held
-    /// segment on; then the store drops what the bucket shows of the tenure
+    /// One pass of this app's sweep (ADR 0046, amendments of 2026-12-12,
+    /// 2026-12-15 and 2026-12-23): of the tenures of this app that hold
+    /// bytes and have been quiet for `age` (no call, and no judgment of a
+    /// sweep), the oldest [`SWEEP_TENURES`]. For each, the bucket is asked,
+    /// with the store's lock free, for the actor's ownership record and,
+    /// unless that shows the tenure over, for its last segment held under
+    /// the actor's history key and a listing of the history from its first
+    /// held segment on; then the store drops what the bucket shows of the tenure
     /// ([`Store::sweep`]), [`SWEEP_STEP`] segments under one turn of its
     /// lock, and only while no call came about the tenure since it was
     /// judged.
     ///
-    /// Kept, and judged again an age later: a segment the bucket does not
-    /// show (not there, its history removed with its actor, other bytes
+    /// Kept, and judged again an age later: a tenure the record does not
+    /// show over, with a segment the bucket does not show (not there, its history removed with its actor, other bytes
     /// under its key, an earlier one not listed), an actor named by a
     /// digest (no history key can be read from it), a bucket that does not
     /// answer. Neither an absent history nor the age is taken as proof of
@@ -1025,6 +1031,7 @@ impl Witness {
                     let shown = Shown {
                         last: read.last.as_deref(),
                         keys: &read.keys,
+                        over: read.over,
                     };
                     let before = s.store.bytes();
                     let swept = s.store.sweep(&judged, shown, SWEEP_STEP);
@@ -1080,12 +1087,12 @@ impl Witness {
                 Ok(Swept::Dropped(bytes)) => {
                     crate::metrics::witness_swept("dropped", bytes);
                     pass.dropped += 1;
-                    tracing::info!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, bytes, "swept a tenure from this node's witness store: no owner had called about it for {age:?}, and the bucket shows its segments held");
+                    tracing::info!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, bytes, "swept a tenure from this node's witness store: no owner had called about it for {age:?}, and its ownership record shows it over or the bucket shows its segments held");
                 }
                 Ok(Swept::NotCovered) => {
                     crate::metrics::witness_swept("not_in_bucket", 0);
                     pass.kept += 1;
-                    tracing::debug!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, "the bucket does not show the segments a quiet tenure holds on this node's witness store: kept");
+                    tracing::debug!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(actor), generation = held.generation, "a quiet tenure on this node's witness store that its ownership record does not show over, nor the bucket its segments: kept");
                 }
                 // Landed, sealed and told, or forgotten since the judgment,
                 // or a call came about it: nothing more to do, and what
@@ -1269,9 +1276,10 @@ impl Cluster {
         )
     }
 
-    /// What the bucket shows of `held`'s tenure, in the history whose key
-    /// ends in `tail` ([`super::witness_client::history_tail`]): its
-    /// segment keys from the tenure's first held segment to its last held
+    /// What the bucket shows of `held`'s tenure, for the actor whose keys
+    /// end in `tail` ([`super::witness_client::history_tail`]). First
+    /// whether its ownership record shows the tenure over (#622): then
+    /// nothing more is read. Otherwise, in its history, its segment keys from the tenure's first held segment to its last held
     /// one (#621), and, if the last held segment's key is listed, what the
     /// bucket holds under it. An error for a bucket that refused
     /// or did not answer within [`SWEEP_READ`].
@@ -1280,6 +1288,15 @@ impl Cluster {
         tail: &str,
         held: &Held,
     ) -> Result<SweepRead, String> {
+        // Read after the judgment, so never an earlier incarnation's record
+        // for a tenure of a later one; and the drop checks that the tenure
+        // is still the one judged.
+        if self.witness_sweep_over(tail, held).await? {
+            return Ok(SweepRead {
+                over: true,
+                ..SweepRead::default()
+            });
+        }
         let keys = tokio::time::timeout(SWEEP_READ, self.witness_sweep_list(tail, held))
             .await
             .map_err(|_| "no answer".to_owned())??;
@@ -1288,7 +1305,35 @@ impl Cluster {
         } else {
             None
         };
-        Ok(SweepRead { last, keys })
+        Ok(SweepRead {
+            last,
+            keys,
+            over: false,
+        })
+    }
+
+    /// Whether the ownership record of the actor whose keys end in `tail`
+    /// shows `held`'s tenure over. No record, a removal's mark or one this
+    /// version cannot read shows nothing.
+    async fn witness_sweep_over(&self, tail: &str, held: &Held) -> Result<bool, String> {
+        let key = self.location(&self.root.key(super::Family::Owners, tail));
+        let read = async {
+            super::ObjectStoreExt::get(self.store.as_ref(), &key)
+                .await?
+                .bytes()
+                .await
+        };
+        let body = match tokio::time::timeout(SWEEP_READ, read).await {
+            Err(_) => return Err("no answer".into()),
+            Ok(Err(object_store::Error::NotFound { .. })) => return Ok(false),
+            Ok(Err(e)) => return Err(e.to_string()),
+            Ok(Ok(body)) => body,
+        };
+        Ok(
+            wasmkeep_cluster::node_lease::OwnerRecord::decode(&body).is_some_and(|record| {
+                wasmkeep_cluster::takeover::tenure_over(&record, held.generation)
+            }),
+        )
     }
 
     /// The segment keys a sweep lists of the history whose key ends in

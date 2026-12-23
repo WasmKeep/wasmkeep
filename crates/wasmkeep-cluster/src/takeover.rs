@@ -592,6 +592,28 @@ pub fn pointer(record: &OwnerRecord) -> Option<(NodeName, RecordStore, u64)> {
         .map(|w| (w.node, w.store, record.generation))
 }
 
+/// Whether `record`, the actor's ownership record as read now, shows that
+/// no takeover will ask a store for the actor's tenure at `generation`
+/// again (ADR 0046, amendment of 2026-12-23), so that what a store still
+/// holds of it is read by nobody:
+///
+/// - the tenure ended: a later one was acquired, or the record is the
+///   tenure's own release;
+/// - and the record points at no store for it or an earlier one. A record
+///   loses such a pointer in three ways only: the backlog landed (rule 5),
+///   a takeover resolved the tail and verified its restore (rules 2 and
+///   3), or an operator accepted the loss.
+///
+/// Neither is undone: generations only rise, and a pointer is only ever
+/// copied from the record before. A tenure still held at `generation`, or
+/// one whose tail any later record still carries, is not over: its bytes
+/// may be the only copy of acknowledged writes.
+pub fn tenure_over(record: &OwnerRecord, generation: u64) -> bool {
+    let ended = record.generation > generation
+        || (record.generation == generation && record.holder.is_none());
+    ended && pointer(record).is_none_or(|(_, _, of)| of > generation)
+}
+
 /// What the ownership records of an app say of one node as a witness
 /// ([`records_naming`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

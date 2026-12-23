@@ -28,9 +28,17 @@
 //! - a loss accepted: a tail given up, its writes held only on the store
 //!   with it, and the next tenure starting from the bucket's chain.
 //!
+//! And in every run the actor's ownership record (the amendment of
+//! 2026-12-23): acquired, released, carrying a tail, written by an accepted
+//! loss, gone with a deleted app. A sweep reads it with the history, at the
+//! judgment or at the drop, and the real `takeover::tenure_over` judges it.
+//!
 //! - Every restore covers every acknowledged write, whatever was retired
 //!   or swept.
-//! - A sweep drops no segment the bucket never held.
+//! - A sweep drops no segment the bucket never held, but those an accepted
+//!   loss gave up.
+//! - Once the actor's last tenure is released, a sweep empties the store,
+//!   with no landing told and whatever was collected (#622).
 //! - Once every landing is told, the store keeps one tenure of the actor at
 //!   most, and no byte.
 //! - An actor's newest tenure is never refused an append.
@@ -52,6 +60,9 @@ mod witness;
 
 use std::collections::{BTreeMap, BTreeSet};
 use support::*;
+use wasmkeep_cluster::node_lease::OwnerRecord;
+use wasmkeep_cluster::recorded_head::{self as rh, NodeName, RecordedHead};
+use wasmkeep_cluster::takeover::tenure_over;
 use wasmkeep_sim::rng::Rng;
 use witness::*;
 
@@ -63,6 +74,7 @@ fn seeds() -> u64 {
 }
 
 const NEVER_HELD: &str = "a sweep dropped a segment the bucket never held";
+const LEFT: &str = "a sweep left bytes of a tenure that is over";
 const NO_SEAL: &str = "a takeover could not seal its tail";
 
 #[derive(Debug, Default)]
@@ -85,8 +97,21 @@ struct Outcome {
 }
 
 /// What a sweep read of the bucket: the bytes under the last segment's
-/// key, and the keys listed.
-type Read = (Option<Vec<u8>>, BTreeSet<String>);
+/// key, the keys listed, and whether the record showed the tenure over.
+type Read = (Option<Vec<u8>>, BTreeSet<String>, bool);
+
+/// How a sweep judges the ownership record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByRecord {
+    /// `tenure_over`, the real rule.
+    Real,
+    /// Not read: the history alone (0.16 to 0.18.0).
+    Unread,
+    /// Mutant: a later tenure, whatever tail its record carries.
+    AnyTail,
+    /// Mutant: the tenure's own record counts while it is held.
+    StillHeld,
+}
 
 struct World {
     store: Store<MemoryDisk>,
@@ -103,6 +128,12 @@ struct World {
     /// Every segment the bucket held at some point, by generation and
     /// transaction: a collection removes none of them from here.
     ever: BTreeSet<(u64, u64)>,
+    /// The actor's ownership record.
+    record: Option<OwnerRecord>,
+    by_record: ByRecord,
+    /// The segments an accepted loss gave up: held on the store alone, by
+    /// generation and transaction.
+    given_up: BTreeSet<(u64, u64)>,
     acknowledged: BTreeSet<u64>,
     /// The last segment each tenure that named the store asked it to hold.
     last: BTreeMap<u64, Position>,
@@ -173,6 +204,39 @@ impl World {
         self.out.collected += 1;
     }
 
+    /// The record as a tenure or a takeover at `generation` writes it.
+    fn write_record(&mut self, generation: u64, held: bool, tail: Option<u64>) {
+        let node = NodeName::new("w").unwrap();
+        let store = rh::StoreId(ID.0);
+        self.record = Some(OwnerRecord {
+            holder: held.then(|| ("a".to_owned(), format!("i{generation}"))),
+            generation,
+            recorded: Some(RecordedHead {
+                witness: (held && tail.is_none()).then_some(rh::Witness { node, store }),
+                tail: tail.map(|generation| rh::Tail {
+                    node,
+                    store,
+                    generation,
+                }),
+                ..RecordedHead::UNKNOWN
+            }),
+        });
+    }
+
+    /// Whether the record shows tenure `generation` over, as this run's
+    /// sweeps judge it.
+    fn over(&self, generation: u64) -> bool {
+        let Some(record) = &self.record else {
+            return false;
+        };
+        match self.by_record {
+            ByRecord::Real => tenure_over(record, generation),
+            ByRecord::Unread => false,
+            ByRecord::AnyTail => record.generation > generation,
+            ByRecord::StillHeld => record.generation >= generation && record.tail().is_none(),
+        }
+    }
+
     fn segment(&mut self, generation: u64, parent: Position) -> Append {
         self.txid += 1;
         Append {
@@ -185,6 +249,12 @@ impl World {
             parent,
             bytes: self.txid.to_be_bytes().to_vec(),
         }
+    }
+
+    /// Whether this run judges as the real store and the real rule do.
+    fn real(&self) -> bool {
+        self.mutation == Mutation::None
+            && matches!(self.by_record, ByRecord::Real | ByRecord::Unread)
     }
 
     fn violate(&mut self, what: &'static str) {
@@ -263,7 +333,7 @@ impl World {
             .map(key)
             .chain(self.snapshots.iter().map(|p| snapshot_key(*p)))
             .collect();
-        (last, keys)
+        (last, keys, self.over(held.generation))
     }
 
     /// The segments the store holds of tenure `generation`.
@@ -298,10 +368,14 @@ impl World {
             let shown = Shown {
                 last: read.0.as_deref(),
                 keys: &read.1,
+                over: read.2,
             };
             let swept = self.store.sweep(&h, shown, most);
             let after = self.holds(h.generation);
-            if before.difference(&after).any(|p| !self.ever.contains(p)) {
+            if before
+                .difference(&after)
+                .any(|p| !self.ever.contains(p) && !self.given_up.contains(p))
+            {
                 self.violate(NEVER_HELD);
             }
             match swept {
@@ -322,7 +396,7 @@ impl World {
     fn told(&mut self, generation: u64, at: Position) {
         let taken = self.store.landed(ID, ACTOR, generation, at);
         assert!(
-            taken.is_ok() || self.mutation != Mutation::None,
+            taken.is_ok() || !self.real(),
             "a landing refused: {taken:?}"
         );
     }
@@ -336,6 +410,10 @@ impl World {
 }
 
 fn simulate(seed: u64, mutation: Mutation) -> Outcome {
+    simulate_judging(seed, mutation, ByRecord::Real)
+}
+
+fn simulate_judging(seed: u64, mutation: Mutation, by_record: ByRecord) -> Outcome {
     let disk = MemoryDisk::default();
     let mut store = Store::open(disk.clone(), ID, STORE_BYTES).unwrap();
     store.mutate(mutation);
@@ -350,6 +428,9 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
         bucket: BTreeMap::new(),
         snapshots: BTreeSet::new(),
         ever: BTreeSet::new(),
+        record: None,
+        by_record,
+        given_up: BTreeSet::new(),
         acknowledged: BTreeSet::new(),
         last: BTreeMap::new(),
         sealed: BTreeSet::new(),
@@ -387,6 +468,8 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
             w.bucket.clear();
             w.snapshots.clear();
             w.ever.clear();
+            w.record = None;
+            w.given_up.clear();
             w.acknowledged.clear();
             w.last.clear();
             w.sealed.clear();
@@ -395,7 +478,10 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
             generation = 1;
             w.out.recreated += 1;
         }
-        if tail.is_some() && w.losing && w.extra.chance(35) {
+        if let Some(of) = tail
+            && w.losing
+            && w.extra.chance(35)
+        {
             // `accept-loss`: the record's pointer given up, one generation
             // up. What the tail's tenure held only on the store is lost;
             // the next tenure starts from the bucket's chain, and writes
@@ -405,10 +491,23 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
             w.txid = head.txid;
             stale = None;
             tail = None;
+            w.write_record(generation, false, None);
+            // The history alone tells no accepted loss: a sweep that does
+            // not read the record may not drop what one gave up.
+            if w.by_record != ByRecord::Unread {
+                let lost: Vec<_> = w.holds(of).difference(&w.ever).copied().collect();
+                w.given_up.extend(lost);
+            }
             generation += 1;
             w.out.losses += 1;
         }
+        w.write_record(generation, true, tail);
         if let Some(of) = tail {
+            // The takeover's record is written, and it has not sealed yet
+            // (its witness does not answer): sweeps in between.
+            while w.extra.chance(50) {
+                w.sweep();
+            }
             // Rule 2: resolve the tail before the restore. Rule 4: this
             // tenure names no witness.
             let mut listed = match stale.take() {
@@ -476,6 +575,7 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
                 w.land(a);
             }
             w.collect(generation);
+            w.write_record(generation, false, None);
             continue;
         }
         w.restore(w.head());
@@ -526,6 +626,8 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
             if w.rng.chance(30) {
                 tail = Some(generation);
                 w.out.unwritten += 1;
+            } else {
+                w.write_record(generation, false, None);
             }
             continue;
         }
@@ -539,6 +641,7 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
                 w.told(generation, head);
             }
             w.collect(generation);
+            w.write_record(generation, false, None);
         } else {
             // An unclean end: the next acquisition carries it as its tail
             // (rule 1).
@@ -563,6 +666,23 @@ fn simulate(seed: u64, mutation: Mutation) -> Outcome {
                 w.restore(head);
             }
             Err(_) => w.violate(NO_SEAL),
+        }
+    }
+    // The last takeover released: with no landing told, a sweep of each
+    // tenure left empties the store, whatever a compaction collected.
+    w.write_record(generation + 1, false, None);
+    if w.out.violation.is_none() && w.extra.chance(50) {
+        for h in w.store.held().collect::<Vec<_>>() {
+            let read = w.read(&h);
+            let shown = Shown {
+                last: read.0.as_deref(),
+                keys: &read.1,
+                over: read.2,
+            };
+            let _ = w.store.sweep(&h, shown, usize::MAX);
+        }
+        if w.store.bytes() > 0 {
+            w.violate(LEFT);
         }
     }
     let told: Vec<(u64, Position)> = w.last.iter().map(|(g, at)| (*g, *at)).collect();
@@ -639,20 +759,24 @@ fn a_store_forgets_only_tenures_that_are_over() {
 
 /// `expected`: the violations that count as the mutant caught.
 fn caught(mutation: Mutation, expected: &[&'static str]) {
+    caught_judging(mutation, ByRecord::Real, expected);
+}
+
+fn caught_judging(mutation: Mutation, by_record: ByRecord, expected: &[&'static str]) {
     let mut first = None;
     let mut count = 0;
     for seed in 0..seeds() {
-        if let Some(found) = simulate(seed, mutation).violation
+        if let Some(found) = simulate_judging(seed, mutation, by_record).violation
             && expected.contains(&found)
         {
             first.get_or_insert((seed, found));
             count += 1;
         }
     }
-    assert!(count > 0, "{mutation:?} was never caught");
+    assert!(count > 0, "{mutation:?} {by_record:?} was never caught");
     let (seed, found) = first.unwrap();
     eprintln!(
-        "{mutation:?}: {count}/{} seeds caught, first seed {seed}: {found}",
+        "{mutation:?} {by_record:?}: {count}/{} seeds caught, first seed {seed}: {found}",
         seeds()
     );
 }
@@ -714,12 +838,36 @@ fn a_sweep_on_the_last_segment_alone_is_caught() {
     caught(Mutation::SweepUnlisted, &[NEVER_HELD, NO_SEAL]);
 }
 
-/// #622: a later generation's head taken as coverage (rule 6). It also
-/// follows an accepted loss, where the bucket never held what the store
-/// holds.
+/// #622: a later generation's head in the listing taken as coverage (rule
+/// 6), with no record read. It also follows an accepted loss, where the
+/// bucket never held what the store holds, and the listing does not say so.
 #[test]
 fn a_later_generation_taken_as_coverage_is_caught() {
-    caught(Mutation::SweepLaterGeneration, &[NEVER_HELD]);
+    caught_judging(
+        Mutation::SweepLaterGeneration,
+        ByRecord::Unread,
+        &[NEVER_HELD],
+    );
+}
+
+/// #622: judged on the history alone, a tenure whose segments a later
+/// compaction collected stays on the store for good.
+#[test]
+fn a_sweep_that_reads_no_record_leaves_what_was_collected() {
+    caught_judging(Mutation::None, ByRecord::Unread, &[LEFT]);
+}
+
+/// A later tenure is not enough: its record may still carry the tail of
+/// the one judged, whose bytes its takeover has yet to seal.
+#[test]
+fn a_record_judged_without_its_tail_is_caught() {
+    caught_judging(Mutation::None, ByRecord::AnyTail, &[NEVER_HELD, NO_SEAL]);
+}
+
+/// A tenure's own record, held, says nothing of what it has yet to land.
+#[test]
+fn a_tenure_still_held_taken_as_over_is_caught() {
+    caught_judging(Mutation::None, ByRecord::StillHeld, &[NEVER_HELD, NO_SEAL]);
 }
 
 /// #620, one schedule: a sweep judged and read, one step dropped; then the
@@ -756,6 +904,7 @@ fn created_again_between_two_steps(mutation: Mutation) -> Option<&'static str> {
     let shown = Shown {
         last: Some(&last),
         keys: &keys,
+        over: false,
     };
     assert_eq!(store.sweep(&judged, shown, 1), Ok(Swept::More(8)));
     // The app created again: nothing of the new one in the bucket.

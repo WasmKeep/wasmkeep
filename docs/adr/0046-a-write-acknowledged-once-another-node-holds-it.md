@@ -5,7 +5,8 @@
   `writes = "peer-held"`; a holder that names a witness again, in `0.13`
   (amendment of 2026-12-07); a store's sweep of bytes no owner lands, in
   `0.15` (amendment of 2026-12-12), in steps and on every segment in
-  `0.16` (amendment of 2026-12-15). **Measured first, designed
+  `0.16` (amendment of 2026-12-15), and by the ownership record in
+  `0.18.1` (amendment of 2026-12-23). **Measured first, designed
   second.** Measured on 2026-11-28 (section 2): both conditions are met,
   and the answer is to build in `0.12`. Section 1 was written before the
   run. Statements marked
@@ -627,8 +628,9 @@ Bytes of a tenure whose owner stopped uncleanly stay until a landing is
 told: a takeover tells a store of a landing only after uploading what its
 seal returned (best effort), and does not ask the store at all when a
 later generation covers the tail (rule 6), so such bytes can stay on disk
-until the store's sweep finds them in the bucket (amendment of
-2026-12-12).
+until the store's sweep finds that the actor's record shows the tenure
+over, or finds them in the bucket (amendments of 2026-12-12 and
+2026-12-23).
 
 What each end of such a hold does:
 
@@ -1439,7 +1441,8 @@ tenure and day.
   generation's compaction collected (one retention window, an hour by
   default, after a snapshot above them) keeps its bytes. This is the
   common case for an actor that kept writing after the landing was lost;
-  dropping on rule 6 is left for a later change, with its own review.
+  dropping on rule 6 is left for a later change, with its own review
+  (since `0.18.1` the ownership record decides: amendment of 2026-12-23).
 - **Apps the node no longer serves** are not swept: their bytes count in
   `wasmkeep_witness_orphan_bytes`, as before.
 - **No retry on the owner's side**, and nothing new on the wire.
@@ -1644,7 +1647,9 @@ them, both rejected for now:
 Either needs more than the bucket shows today: a record in the bucket of
 which generations an `accept-loss` gave up (a format change), and a
 restore that makes every store forget the app's tenures (or records the
-restore's lineage). Until then such bytes stay, and #622 stays open.
+restore's lineage). Until then such bytes stay. (The bucket did show more
+than this section looked at: the ownership record. Amendment of
+2026-12-23.)
 
 ### In steps (#620)
 
@@ -1772,6 +1777,107 @@ takeover serves every acknowledged write. Its mutant, a rewrite that
 keeps the acquired `set-at`, writes the acquired bytes again, and the
 late copy lands on them: caught on every seed. The node's unit test
 (`node_lease::tests`) checks the report and the fallback.
+
+## Amendment (2026-12-23): a tenure its record shows over
+
+What the sweep still kept for good (#622). Built in `0.18.1`. Nothing new
+on the wire, on disk or in the bucket.
+
+### What went wrong
+
+An owner writes at the level; the witness misses the landings (it was
+restarting); the owner stops cleanly, or goes on writing in this tenure or
+a later one. Within a retention window (an hour by default) a snapshot
+above those segments collects them. The sweep came a day after the last
+call, asked the bucket for segments that were gone, and kept the bytes:
+for good, since they never come back. They count against the store's 256
+MiB. A node restarted more often than daily never swept at all.
+
+### The rule
+
+A sweep first reads the actor's ownership record, one GET. The tenure of
+generation N is **over** (`takeover::tenure_over`) if:
+
+1. **it ended**: the record is of a later generation, or is of generation
+   N and names nobody (the tenure's own release);
+2. **and nothing of it is owed**: the record carries no witness and no
+   tail of generation N or below.
+
+Then what the store holds of it, up to the segment judged, goes as a
+landing told there would have dropped it: the mark first, in steps, each
+step checking that the tenure is still the one judged. Otherwise the
+history is read, as before.
+
+### Why it is sound
+
+A store's bytes have one reader: the seal of a takeover whose record
+carries that tenure as its tail. So they are needed exactly as long as a
+record may still carry it. A record loses the pointer in three ways:
+
+- **the backlog landed** (rule 5): every write acknowledged on the store is
+  in the bucket, or was until a compaction replaced it by a snapshot that
+  contains it;
+- **a takeover resolved the tail** (rules 2, 3 and 6), its restore verified:
+  the same;
+- **an operator accepted the loss**: `wasmkeep actor accept-loss` says that
+  it gives the writes up and cannot be undone. Nothing can seal them after
+  it, with or without their bytes.
+
+And it never gets it back. A record's pointer is only ever copied from the
+record before, or names the writer's own generation; generations only rise;
+every write of a record is conditional on the version read. So the answer
+"over" stays true, however long the sweep then takes. The read of the
+record is a strongly consistent GET, as for ownership (ADR 0035); one that
+returned an older record would show less, or something as final.
+
+The two things the section "Not built" asked for are not needed:
+
+- **which generations an accepted loss gave up.** What tells "restored over
+  these bytes" from "started without them" does not change who may still
+  ask for them: nobody, in both. The listing alone cannot show that (a
+  later generation's head, seen without the record, stays a mutant that
+  the simulation catches); the record does.
+- **the lineage of a whole-app restore.** The rule compares nothing with
+  the history, so a foreign archive's keys show nothing. The restore
+  removes every ownership record: while one is absent, nothing is over.
+  The actor's next record is of a generation above every earlier one, over
+  a state the restore replaced on purpose. A restore that is only prepared,
+  or is called off, leaves the records, and their tails, as they are.
+
+**What keeps the bytes**: a tenure still held, whatever its owner has told;
+a tail not resolved, in whatever later record carries it; no record, one
+that cannot be read, or a removal's mark (ADR 0054); a record below the
+tenure's generation (another incarnation's); a bucket that does not answer;
+an actor the store names by a digest (its record cannot be found).
+
+**The age is an hour**, not a day. The safety never rested on it, and a node
+restarted daily now sweeps. A tenure kept is asked about again an hour
+later: one GET, a listing and at most one more GET, at most 16 tenures
+every ten minutes.
+
+A bucket put back by hand to an earlier state, ownership records included,
+can name a tail whose bytes were swept since, as it could since `0.15`:
+the takeover is told "behind" until the loss is accepted.
+
+### Tested
+
+- `takeover::tests::a_tenure_is_over_once_the_record_moved_on_and_points_at_none_of_it`:
+  the rule, each condition alone.
+- `cluster::witness::tests::a_tenure_whose_segments_were_collected_is_swept_by_its_record`:
+  the node's pass over a bucket where a later compaction left only its
+  snapshot, for each kind of record, under each prefix. With the rule of
+  `0.16` the two that are over were kept.
+- `tests/witness_sweep.rs`: only up to the segment judged; a tenure of the
+  same name known again is left; cut at each disk step.
+- `tests/cluster/witness_sweep.rs`, on three nodes: a landing lost, the
+  segments collected, the witness back: swept. An owner cut off with
+  writes only on the witness: kept, and served by the takeover.
+- `sim/tests/madsim_witness_retire.rs` models the record. With the real
+  rule, a sweep drops nothing the bucket never held but what an accepted
+  loss gave up, every restore covers every acknowledged write, and once the
+  last tenure is released a sweep empties the store. Caught: a sweep that
+  reads no record (it leaves bytes for good), one that ignores the tail,
+  and one that takes a tenure still held as over.
 
 ## Not settled
 

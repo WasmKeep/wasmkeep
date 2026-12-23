@@ -19,12 +19,13 @@
 //!   tenure of an actor is kept, sealed or not: it is what refuses a late
 //!   append, and what tells a seal at a head behind its landings so.
 //! - A tenure whose owner's last `landed` never came keeps its bytes until
-//!   a sweep ([`Store::sweep`]) finds the bucket shows them: its last
+//!   a sweep ([`Store::sweep`]) finds that the actor's ownership record
+//!   shows the tenure over, or that the bucket shows them: its last
 //!   segment read back from the actor's history with the same bytes, and
 //!   every earlier one listed. What it holds up to that segment is
 //!   then dropped as that landing would have dropped it, a bounded number
 //!   of segments a call. When a sweep runs (a tenure no owner called about
-//!   for a day) is the node's; the store decides only on what the bucket
+//!   for an hour) is the node's; the store decides only on what the bucket
 //!   showed.
 //!
 //! A node keeps one store per data directory (`<data_dir>/witness/`) and
@@ -267,6 +268,11 @@ pub struct Shown<'a> {
     /// never a key shown absent: a listing cut short keeps bytes, it drops
     /// none.
     pub keys: &'a std::collections::BTreeSet<String>,
+    /// The actor's ownership record, read after the judgment, showed the
+    /// tenure over (`takeover::tenure_over`): no takeover asks for what it
+    /// holds any more, whatever the bucket still lists. `false` for a
+    /// record not read, absent or unreadable.
+    pub over: bool,
 }
 
 /// What [`Store::sweep`] did.
@@ -279,7 +285,8 @@ pub enum Swept {
     /// as it was allowed, up to an intermediate one, with a landing mark
     /// there: the rest up to the segment judged is for another call.
     More(usize),
-    /// The bucket did not return that segment with those bytes: kept.
+    /// The record does not show the tenure over, and the bucket did not
+    /// return that segment with those bytes: kept.
     NotCovered,
     /// The tenure no longer holds that segment (it landed, or the tenure
     /// was forgotten): nothing to do.
@@ -864,10 +871,13 @@ impl<D: Disk> Store<D> {
     }
 
     /// Drops what the tenure `judged` holds up to the segment it was
-    /// judged on, if the bucket shows every segment held up to there
-    /// (`shown`): the landing its owner owed, told by the bucket instead.
+    /// judged on, if the actor's ownership record shows the tenure over
+    /// ([`Shown::over`]: the bucket held its writes, or an operator gave
+    /// them up, and no takeover asks for them), or if the bucket shows
+    /// every segment held up to there: the landing its owner owed, told by
+    /// the bucket instead.
     ///
-    /// Shown, segment by segment (ADR 0046, amendments of 2026-12-12 and
+    /// Shown by the history, segment by segment (ADR 0046, amendments of 2026-12-12 and
     /// 2026-12-15), so that the landing mark never passes a segment the
     /// bucket did not hold:
     /// - the segment judged: the bucket returned its very bytes under
@@ -876,7 +886,7 @@ impl<D: Disk> Store<D> {
     ///   rest on every writer landing a tenure's segments in order; this
     ///   does not.
     ///
-    /// Nothing else shows a segment: not a snapshot above it (an archive
+    /// Nothing else in the history shows a segment: not a snapshot above it (an archive
     /// restored under the app's keys can hold one of another lineage with
     /// the same generation), and not a later generation (it also follows an
     /// accepted loss, where the bucket never held what the store holds).
@@ -925,7 +935,7 @@ impl<D: Disk> Store<D> {
         };
         #[cfg(not(test))]
         let rule = Rule::default();
-        let covered = shows(&t.entries, judged, shown, rule);
+        let covered = shown.over || shows(&t.entries, judged, shown, rule);
         #[cfg(test)]
         let covered = covered || self.mutation == Mutation::SweepWithoutBucket;
         if !covered {

@@ -820,7 +820,8 @@ that changed while it was read; run the command again. Each actor's line
 is printed as its record is written, so an error at a later actor (the
 bucket not answering, say) still shows every change already made; run
 the command again for the rest. The actor's next event serves what the
-bucket holds. It cannot be undone.
+bucket holds. It cannot be undone: if the node comes back after all, its
+store drops the bytes given up about an hour later.
 
 ### A tenure that gets its level back
 
@@ -964,26 +965,28 @@ and then logs those bytes and their tenures.
 **Bytes whose landing was lost.** An owner tells its witness when what
 it held has landed in the bucket, a second's try, and once more when its
 hold ends. A store that missed both (it was restarting, or ran a version
-that is not told again) keeps the bytes. Since 0.15 each node sweeps
-them: a tenure of an app it serves that holds bytes and that no owner or
-takeover has called about for a day (counted on the node's own clock,
-from its last call or from the process's start) has its last segment
-read back from the actor's history in the bucket, one GET, and the
-history listed from the tenure's first held segment (usually one page),
-at most 16 tenures every ten minutes. Only if the bucket shows every
-segment the tenure holds (the last one with the same bytes, each earlier
-one listed) does the store drop what the tenure holds up to the last
-one, 64 segments at a time with the store free between
-them. A segment that is not there (a history removed with its actor, a
-segment a later generation's compaction collected, an owner cut off
-before its upload), an actor the store names by a digest, or a bucket
-that does not answer keeps the bytes, judged again a day later
-(`wasmkeep_witness_sweeps_total`). The drain stops listing a tenure the
-sweep emptied. Bytes of apps the node no longer serves are not swept.
-After a sweep the store is no longer a second copy of those segments: a
-restore of the bucket that removes them (an operator's, from an older
-backup) leaves a takeover of that tenure told "behind" until its loss is
-accepted.
+that is not told again) keeps the bytes. Each node sweeps them: a tenure
+of an app it serves that holds bytes and that no owner or takeover has
+called about for an hour (a day before 0.18.1; counted on the node's own
+clock, from its last call or from the process's start) is looked up in the
+bucket, at most 16 tenures every ten minutes. Its bytes go in two cases:
+
+- **The actor's ownership record shows the tenure over** (since 0.18.1):
+  the tenure ended, and the record names no witness for it any more. Its
+  writes reached the bucket, or their loss was accepted, and no takeover
+  will ask for them.
+- **The bucket shows every segment the tenure holds**: the last one with
+  the same bytes, each earlier one listed.
+
+They stay, and are judged again an hour later, while the tenure is still
+held or its record still points at this store and the bucket does not show
+them (an owner cut off before its upload), when the actor has no ownership
+record (removed with it), when the store names the actor by a digest, and
+when the bucket does not answer (`wasmkeep_witness_sweeps_total`). The
+drain stops listing a tenure the sweep emptied. Bytes of apps the node no
+longer serves are not swept. After a sweep the store is no longer a second
+copy: if you put the bucket back to an earlier state by hand, a takeover of
+that tenure can be told "behind" until its loss is accepted.
 
 **`drained` does not mean the node can be removed.** A drained node
 holds no actor, but tenures held on other nodes may still name it as

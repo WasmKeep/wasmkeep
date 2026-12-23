@@ -939,6 +939,7 @@ fn shows(held: &Held, last: Option<Vec<u8>>) -> SweepRead {
                 )
             })
             .collect(),
+        over: false,
     }
 }
 
@@ -1180,6 +1181,95 @@ async fn a_sweep_lists_and_reads_the_history_where_its_uploaders_wrote_it() {
             .await
             .unwrap();
         assert_eq!(c.witness_sweep_read(tail, &held).await.unwrap().last, None);
+    }
+}
+
+/// #622: a sweep's read of the actor's ownership record, under every node
+/// prefix. Tenure 1 wrote segments its store was never told had landed, a
+/// later tenure went on writing, and its compaction collected them: the
+/// bucket shows none of them, and before this rule the store kept them for
+/// good. Swept once the record moved past the tenure and points at none of
+/// it; kept while the record is absent, unreadable, a removal's mark, the
+/// tenure's own, or carries its tail.
+#[tokio::test(start_paused = true)]
+async fn a_tenure_whose_segments_were_collected_is_swept_by_its_record() {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId as RecordStore, Tail};
+    let record = |generation, held: bool, tail: Option<u64>| {
+        OwnerRecord {
+            holder: held.then(|| ("n2".to_owned(), "i".to_owned())),
+            generation,
+            recorded: Some(RecordedHead {
+                tail: tail.map(|generation| Tail {
+                    node: NodeName::new("n1").unwrap(),
+                    store: RecordStore([7; 16]),
+                    generation,
+                }),
+                ..RecordedHead::UNKNOWN
+            }),
+        }
+        .encode()
+    };
+    let mark = wasmkeep_cluster::removal::Mark {
+        generation: 9,
+        at_ms: 1,
+    }
+    .encode();
+    let cases = [
+        ("no record", None, false),
+        ("unreadable", Some(b"?".to_vec()), false),
+        ("a removal's mark", Some(mark), false),
+        ("the tenure's own", Some(record(1, true, None)), false),
+        ("its tail owed", Some(record(1, false, Some(1))), false),
+        ("its tail carried", Some(record(4, true, Some(1))), false),
+        ("released, landed", Some(record(1, false, None)), true),
+        ("a later tenure", Some(record(4, true, None)), true),
+    ];
+    let age = Duration::from_secs(60);
+    for prefix in ["", "p", "p/"] {
+        let store: Arc<dyn object_store::ObjectStore> =
+            Arc::new(object_store::memory::InMemory::new());
+        let mut config = super::super::ClusterConfig::new("n1", "http://n1", Arc::clone(&store));
+        config.prefix = prefix.into();
+        let c = Cluster::new(
+            &config,
+            &wasmkeep_cluster::state_root::StateRoot::new("ignored/", "acme", "blog"),
+        )
+        .unwrap();
+        let address = wasmkeep_runtime::ActorAddress::new("acme", "chat", "room-1").unwrap();
+        let wire = super::super::witness_actor(&address).unwrap();
+        // What the later tenure's compaction left: its snapshot alone.
+        let snapshot = format!(
+            "{}/snapshot/0000000000000009-0000000000000004.ltx",
+            c.history_key(&address)
+        );
+        store
+            .put(&super::super::StorePath::from(snapshot), vec![1].into())
+            .await
+            .unwrap();
+        let owner = c.location(&c.owner_key(&address));
+        for (case, body, dropped) in &cases {
+            let dir = tempfile::tempdir().unwrap();
+            let w = Witness::open(dir.path(), "acme/blog").unwrap();
+            for txid in 1..=2 {
+                w.apply(held_segment(w.id(), &wire, txid, 5), None).unwrap();
+            }
+            match body {
+                Some(body) => {
+                    store.put(&owner, body.clone().into()).await.unwrap();
+                }
+                None => assert!(store.get(&owner).await.is_err()),
+            }
+            tokio::time::advance(age).await;
+            let pass = w.sweep_pass(&c, age).await;
+            assert_eq!(
+                (pass.dropped, pass.kept),
+                (usize::from(*dropped), usize::from(!dropped)),
+                "{case}, prefix {prefix:?}"
+            );
+            assert_eq!(w.empty(), *dropped, "{case}, prefix {prefix:?}");
+        }
     }
 }
 

@@ -577,3 +577,33 @@ fn accepting_a_loss_clears_both_fields_and_the_head_one_generation_up() {
         Loss::Absent
     );
 }
+
+/// #622: when a record shows that no takeover will ask a store for a
+/// tenure (here the tenure of generation 6, the records' own) again.
+#[test]
+fn a_tenure_is_over_once_the_record_moved_on_and_points_at_none_of_it() {
+    let held = Some(("a", "i"));
+    // The tenure's own record: held, it may still acknowledge, whether it
+    // names a witness or not. Released with its tail, its bytes are owed.
+    assert!(!tenure_over(&record(held, true, None), 6));
+    assert!(!tenure_over(&record(held, false, None), 6));
+    assert!(!tenure_over(&record(None, false, Some(6)), 6));
+    // Released with no pointer: its backlog had landed.
+    assert!(tenure_over(&record(None, false, None), 6));
+    // A later tenure (6) over an earlier one (5): over unless the record
+    // still carries a tail of it, or of one before it.
+    assert!(tenure_over(&record(held, true, None), 5));
+    assert!(tenure_over(&record(held, false, None), 5));
+    assert!(tenure_over(&record(None, false, None), 5));
+    assert!(!tenure_over(&record(held, false, Some(5)), 5));
+    assert!(!tenure_over(&record(None, false, Some(5)), 5));
+    assert!(!tenure_over(&record(None, false, Some(4)), 5));
+    // A tail of a tenure after it is not its.
+    assert!(tenure_over(&record(None, false, Some(5)), 4));
+    // A record below the tenure is of another incarnation: nothing shown.
+    assert!(!tenure_over(&record(None, false, None), 7));
+    assert!(!tenure_over(&record(held, true, None), 7));
+    // An accepted loss: over from the operator's write on.
+    let owed = record(None, false, Some(6));
+    assert!(tenure_over(&loss_accepted(&owed).unwrap(), 6));
+}
