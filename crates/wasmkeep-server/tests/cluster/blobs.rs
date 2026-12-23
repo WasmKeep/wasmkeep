@@ -2331,12 +2331,17 @@ async fn nothing_is_judged_while(why: Unknown) {
     let reads = faulty.setting_reads.load(Ordering::SeqCst) - reads;
     let passes = faulty.passes.load(Ordering::SeqCst) - passes;
     assert!(reads <= passes + 1, "{reads} reads in {passes} passes");
-    // Told once, or again after a lapse (a loaded machine may have one).
-    let told = std::fs::read_to_string(log.path())
-        .unwrap()
-        .matches("the app's record format is not known")
-        .count();
-    assert!((1..=reads / 3).contains(&told), "{told} warnings");
+    // Each reason told once in a lease epoch, however many epochs a loaded
+    // machine has: every line says its epoch, and none comes twice.
+    let log = std::fs::read_to_string(log.path()).unwrap();
+    let told: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.split_once("the app's record format is not known"))
+        .map(|(_, why)| why)
+        .collect();
+    assert!(told.iter().all(|why| why.contains("lease_epoch=")));
+    let once: std::collections::HashSet<_> = told.iter().collect();
+    assert!(!told.is_empty() && once.len() == told.len(), "{told:#?}");
     assert_eq!(owners_left(&store).await, before, "{why:?}: an actor taken");
     let (files, records) = file_keys(&store).await;
     assert_eq!((files.len(), records.len()), (3, 3), "{why:?}");

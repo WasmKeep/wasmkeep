@@ -5475,46 +5475,55 @@ impl ObjectStore for SlowSetting {
     }
 }
 
-/// A read of the format setting that a lapse of the lease overtook, and
-/// that answers after a read of the new epoch: it replaces neither the
-/// newer answer nor the format this node writes, and gives none itself.
+/// A read of the format setting that answers after one asked later did:
+/// its older answer replaces neither the newer one nor the format this node
+/// writes. In the same lease epoch it gives the newer one; overtaken by a
+/// lapse, none.
 #[tokio::test]
-async fn an_answer_of_an_earlier_epoch_does_not_replace_the_format_read_since() {
+async fn an_older_answer_does_not_replace_the_format_read_since() {
     use wasmkeep_cluster::app_format;
-    let slow = Arc::new(SlowSetting {
-        inner: Arc::new(object_store::memory::InMemory::new()),
-        armed: std::sync::atomic::AtomicBool::new(false),
-        asked: tokio::sync::Notify::new(),
-        let_go: tokio::sync::Notify::new(),
-    });
-    let store: Arc<dyn ObjectStore> = slow.clone();
-    let a = stall_tolerant_node("a", &store);
-    a.identity().await.unwrap();
-    wait_lease_valid(&a).await;
-    slow.armed.store(true, std::sync::atomic::Ordering::SeqCst);
-    let early = tokio::spawn({
-        let a = Arc::clone(&a);
-        async move { a.records_heads().await }
-    });
-    // Its answer, held: no setting.
-    slow.asked.notified().await;
-    store
-        .put(
-            &StorePath::from(app_format::key("", "t", "default")),
-            app_format::ENABLED_BODY.to_vec().into(),
-        )
-        .await
-        .unwrap();
-    a.validity.bump_epoch();
-    assert!(a.records_heads().await.unwrap());
-    slow.let_go.notify_one();
-    let early = early.await.unwrap();
-    assert!(
-        matches!(&early, Err(OwnershipError::Unavailable(why)) if why.contains("lapsed")),
-        "{early:?}"
-    );
-    assert!(a.owners.recorded_head(), "the older answer's format");
-    assert!(a.records_heads().await.unwrap());
+    for lapse in [false, true] {
+        let slow = Arc::new(SlowSetting {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            asked: tokio::sync::Notify::new(),
+            let_go: tokio::sync::Notify::new(),
+        });
+        let store: Arc<dyn ObjectStore> = slow.clone();
+        let a = stall_tolerant_node("a", &store);
+        a.identity().await.unwrap();
+        wait_lease_valid(&a).await;
+        slow.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let early = tokio::spawn({
+            let a = Arc::clone(&a);
+            async move { a.records_heads().await }
+        });
+        // Its answer, held: no setting.
+        slow.asked.notified().await;
+        store
+            .put(
+                &StorePath::from(app_format::key("", "t", "default")),
+                app_format::ENABLED_BODY.to_vec().into(),
+            )
+            .await
+            .unwrap();
+        if lapse {
+            a.validity.bump_epoch();
+        }
+        assert!(a.records_heads().await.unwrap());
+        slow.let_go.notify_one();
+        let early = early.await.unwrap();
+        if lapse {
+            assert!(
+                matches!(&early, Err(OwnershipError::Unavailable(why)) if why.contains("lapsed")),
+                "{early:?}"
+            );
+        } else {
+            assert!(matches!(early, Ok(true)), "{early:?}");
+        }
+        assert!(a.owners.recorded_head(), "{lapse}: the older format");
+        assert!(a.records_heads().await.unwrap(), "{lapse}");
+    }
 }
 
 /// A bucket whose listings leave out history keys written while `lag` is

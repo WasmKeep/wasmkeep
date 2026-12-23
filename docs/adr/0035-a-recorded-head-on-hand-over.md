@@ -643,10 +643,12 @@ the implementation judged each difference acceptable:
   `complete` records.
 - **(b) The setting and the peers' capability are read once per lease
   epoch,** on the first acquisition (and again after a format mismatch),
-  not at startup and not on a timer. Two reads may be under way at once.
-  Since 0.18.0 one that answers after its epoch ended is refused, not kept:
-  it could have replaced the answer of the epoch that followed. The sweep of
-  deleted actors' files reads them too (ADR 0030, section 5).
+  not at startup and not on a timer. Two reads may be under way at once,
+  and answer in another order than they were asked. Since 0.18.0 an older
+  answer never replaces a newer one: one that comes after its epoch ended is
+  refused, and in one epoch "not enabled" never replaces "enabled", since
+  the setting goes one way. The sweep of deleted actors' files reads them
+  too (ADR 0030, section 5).
 - **(c) No outer deadline on one listing stream.** Attempts are bounded
   (ten in 15 s), a single listing keeps its idle rule, and caller
   deadlines are not propagated.

@@ -895,12 +895,14 @@ impl LeaseHold {
             )),
             Err(AcquireError::FormatMismatch) => {
                 // The setting may have been enabled since it was read:
-                // read again before the next acquisition.
-                *cluster
+                // read again before the next acquisition. Not if another
+                // acquisition has read it so since.
+                cluster
                     .pending
                     .format
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = None;
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take_if(|(_, format)| *format == AppFormat::Version1);
                 Err(OwnershipError::Unavailable(
                     "the ownership record is in the recorded-head format (wasmkeep-owner 2), \
                      which this node had not seen the app enable: reading the setting again"
@@ -1272,8 +1274,11 @@ impl Cluster {
         let body = match read {
             Ok(Ok(body)) => body,
             Ok(Err(e)) => {
+                // A fixed text for each kind of failure: the sweep warns
+                // again when it changes.
                 return Err(OwnershipError::Unavailable(format!(
-                    "reading the app's ownership-format setting: {e}"
+                    "reading the app's ownership-format setting: {}",
+                    crate::secret_store::bucket_description(&e)
                 )));
             }
             Err(_) => {
@@ -1301,6 +1306,13 @@ impl Cluster {
                 "this node's lease lapsed while it read the app's ownership-format setting".into(),
             ));
         }
+        // In one epoch too, the answers may come in another order than the
+        // questions. The setting goes one way: an answer from before it was
+        // enabled never replaces one from after.
+        let format = match *kept {
+            Some((e, AppFormat::RecordedHead)) if e == epoch => AppFormat::RecordedHead,
+            _ => format,
+        };
         *kept = Some((epoch, format));
         // Enabled: acquisitions and releases write version 2, and every
         // activation proves the recorded floor (ADR 0035, sections 1-3).
@@ -1333,10 +1345,21 @@ impl Cluster {
             wasmkeep_cluster::membership::all_heartbeats(&self.control_keys),
         )
         .await;
-        let Ok(Ok(nodes)) = nodes else {
-            return Err(OwnershipError::Unavailable(
-                "listing the app's nodes for their capabilities: no answer".into(),
-            ));
+        let nodes = match nodes {
+            Ok(Ok(nodes)) => nodes,
+            Ok(Err(e)) => {
+                tracing::debug!(error = %e, "listing the app's nodes for their capabilities failed");
+                return Err(OwnershipError::Unavailable(
+                    "listing the app's nodes for their capabilities: the bucket answered with an \
+                     error"
+                        .into(),
+                ));
+            }
+            Err(_) => {
+                return Err(OwnershipError::Unavailable(
+                    "listing the app's nodes for their capabilities: no answer".into(),
+                ));
+            }
         };
         let served = format!("{}/{}", self.root.tenant(), self.root.app());
         let old = wasmkeep_cluster::membership::without_recorded_head(

@@ -156,29 +156,39 @@ pub(super) struct Kept {
 
 type Bodies = std::collections::HashMap<String, Kept>;
 
-/// Why the app's record format was last not known, as the log was told: a
-/// refusal that lasts is warned of once in a lease epoch, not every minute.
+/// How long a refusal that lasts goes without being told again.
+const TELL_AGAIN: Duration = Duration::from_secs(60 * 60);
+
+/// Why the app's record format was not known, as the log was told: each
+/// reason once in a lease epoch and then every [`TELL_AGAIN`], not every
+/// pass.
 #[derive(Debug, Default)]
-pub(super) struct Told(Option<(u64, String)>);
+pub(super) struct Told {
+    epoch: u64,
+    /// When each reason was told. The gate words a failure of the bucket by
+    /// its kind, so there are few.
+    at: std::collections::HashMap<String, tokio::time::Instant>,
+}
 
 impl Told {
-    /// Whether `e`, met in lease epoch `epoch`, is news. What the bucket
-    /// says when it does not answer may differ each time (a request id):
-    /// one of those is like another. The others name what to fix.
+    /// Whether to tell of `e`, met in lease epoch `epoch`; noted as told.
     fn news(&mut self, epoch: u64, e: &OwnershipError) -> bool {
-        let why = match e {
-            OwnershipError::Unavailable(_) => String::new(),
-            e => format!("{e:?}"),
-        };
-        let now = Some((epoch, why));
-        let news = self.0 != now;
-        self.0 = now;
-        news
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.at.clear();
+        }
+        self.at.retain(|_, at| at.elapsed() < TELL_AGAIN);
+        let why = format!("{e:?}");
+        if self.at.contains_key(&why) {
+            return false;
+        }
+        self.at.insert(why, tokio::time::Instant::now());
+        true
     }
 
     /// The format is known: a refusal after this is news.
     fn known(&mut self) {
-        self.0 = None;
+        self.at.clear();
     }
 }
 
@@ -299,8 +309,9 @@ pub(super) async fn pass(
             heads
         }
         Err(e) => {
-            if told.news(cluster.lease_epoch(), &e) {
-                tracing::warn!(error = ?e, "blob sweep: the app's record format is not known; no idle actor is judged until it is");
+            let epoch = cluster.lease_epoch();
+            if told.news(epoch, &e) {
+                tracing::warn!(error = ?e, lease_epoch = epoch, "blob sweep: the app's record format is not known; no idle actor is judged until it is");
             }
             false
         }
@@ -475,17 +486,28 @@ pub(super) async fn epochs_pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_refusal_that_lasts_is_told_once_an_epoch() {
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_that_lasts_is_told_once_an_epoch_and_then_once_an_hour() {
         let mut told = Told::default();
-        let silent = |id: &str| OwnershipError::Unavailable(format!("500, request {id}"));
+        let bucket = |kind: &str| OwnershipError::Unavailable(format!("the setting: {kind}"));
         let older = |node: &str| OwnershipError::Refused(format!("live nodes ({node})"));
-        assert!(told.news(1, &silent("a")));
-        assert!(!told.news(1, &silent("b")), "the same, told");
-        assert!(told.news(2, &silent("c")), "another epoch");
+        assert!(told.news(1, &bucket("no answer")));
+        assert!(!told.news(1, &bucket("no answer")), "the same, told");
+        // A reason is never hidden behind another, nor told again because
+        // the two alternate.
+        assert!(told.news(1, &bucket("permission denied")));
+        assert!(!told.news(1, &bucket("no answer")));
+        assert!(!told.news(1, &bucket("permission denied")));
+        assert!(told.news(2, &bucket("no answer")), "another epoch");
         assert!(told.news(2, &older("x")), "another answer");
-        assert!(!told.news(2, &older("x")));
         assert!(told.news(2, &older("x, y")), "another node");
+        // Every minute for as long as an epoch lasts: once an hour.
+        let mut again = 0;
+        for _ in 0..180 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+            again += u32::from(told.news(2, &older("x, y")));
+        }
+        assert_eq!(again, 3);
         told.known();
         assert!(told.news(2, &older("x, y")), "known in between");
     }
