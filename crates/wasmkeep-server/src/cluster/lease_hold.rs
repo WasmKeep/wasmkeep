@@ -411,14 +411,14 @@ impl Pending {
     }
 
     /// A wake's outcome for `key` (ADR 0024, section 2): drops the parked
-    /// hold if the acquisition may have moved the record. Whether one was
-    /// dropped.
-    fn after_wake(&self, key: &str, acquired: &Result<Hold, AcquireError>) -> bool {
+    /// hold if the acquisition may have moved the record. The generation of
+    /// the one dropped, if one was.
+    fn after_wake(&self, key: &str, acquired: &Result<Hold, AcquireError>) -> Option<u64> {
         let mut parked = self.parked();
         let before = parked.len();
-        let dropped = parked.after_wake(key, acquired).is_some();
+        let dropped = parked.after_wake(key, acquired);
         parked_moved(before, parked.len());
-        dropped
+        dropped.map(|(hold, _)| hold.generation)
     }
 
     /// The generation of a parked hold of `key` that ended with its
@@ -845,8 +845,11 @@ impl LeaseHold {
         };
         // A parked hold of this actor (ADR 0024): dropped if this write may
         // have moved the record.
-        if cluster.pending.after_wake(&key, &acquired) && acquired.is_ok() {
-            crate::metrics::inc(&crate::metrics::METRICS.parked_wakes);
+        if let Some(parked) = cluster.pending.after_wake(&key, &acquired) {
+            cluster.owners.ended(&key, parked);
+            if acquired.is_ok() {
+                crate::metrics::inc(&crate::metrics::METRICS.parked_wakes);
+            }
         }
         match acquired {
             Ok(hold) => {
@@ -2199,6 +2202,7 @@ impl Cluster {
         }
         match self.owners.still_names_this(&key, generation).await {
             Ok(false) => {
+                self.owners.ended(&key, generation);
                 if self.pending.take_parked(&key, Some(generation)).is_some() {
                     tracing::warn!(app = %crate::logging::named(&self.serves), actor = %crate::logging::actor(address), generation, "a parked record no longer names this node; forgotten");
                 }
@@ -2229,6 +2233,7 @@ impl Cluster {
         )
         .await;
         if matches!(read, Ok(Ok(false))) {
+            self.owners.ended(key, parked);
             let _ = self.pending.take_parked(key, Some(parked));
             tracing::info!(
                 key,

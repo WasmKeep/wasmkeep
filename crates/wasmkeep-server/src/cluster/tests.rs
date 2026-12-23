@@ -5435,6 +5435,50 @@ async fn the_generations_a_node_keeps_go_with_its_holds() {
     assert!(a.nothing_pending());
 }
 
+/// #800: nor is anything kept for a parked hold that is forgotten with no
+/// release: its record read again and found another's, or met by a wake that
+/// finds another holder.
+#[tokio::test]
+async fn a_parked_hold_forgotten_leaves_no_generation_kept() {
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let (a, b) = (
+        stall_tolerant_node("a", &store),
+        stall_tolerant_node("b", &store),
+    );
+    for node in [&a, &b] {
+        node.identity().await.unwrap();
+        wait_lease_valid(node).await;
+    }
+    let instance = b.membership.instance().unwrap().to_owned();
+    for wakes in [false, true] {
+        let x = ActorAddress::new("t", "c", format!("x-{wakes}")).unwrap();
+        let hold = LeaseHold::acquire(&a, &x).await.unwrap();
+        let generation = hold.generation().unwrap();
+        hold.park(&x);
+        assert_eq!(a.owners.own_kept(), 1, "parked: its release is to come");
+        let theirs = wasmkeep_cluster::node_lease::OwnerRecord {
+            holder: Some(("b".into(), instance.clone())),
+            generation: generation + 1,
+            recorded: None,
+        };
+        store
+            .put(&a.location(&a.owner_key(&x)), theirs.encode().into())
+            .await
+            .unwrap();
+        if wakes {
+            assert!(matches!(
+                LeaseHold::acquire(&a, &x).await,
+                Err(OwnershipError::NotOwner { .. })
+            ));
+        } else {
+            a.drop_parked_if_stale(&x, generation).await;
+        }
+        assert!(!a.is_parked(&x));
+        assert_eq!(a.owners.own_kept(), 0, "by a wake: {wakes}");
+    }
+}
+
 /// The app's upgrade floor, read before the first lease write: above this
 /// binary's minor version, the start stops with both versions named and
 /// no lease written; unreadable, it refuses to start; at or below this
