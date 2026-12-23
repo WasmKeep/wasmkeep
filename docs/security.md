@@ -218,8 +218,10 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   pragmas from an allow-list; defensive mode; `trusted_schema=OFF`. Any
   other authorizer action is refused.
 - Host tables (`_wasmkeep_*`) invisible to guests: a guest can neither read
-  nor write them, nor give a table, view, index or trigger such a name,
-  rename onto one, or declare a foreign key to a host table. Their names and
+  nor write them, nor give a table, view, index or trigger such a name or
+  `_wasmkeep` itself (a virtual table so named would have its module's own
+  tables under the prefix), rename onto one, or declare a foreign key to a
+  host table. Their names and
   schema (not their rows) show in `sqlite_master`, which stays readable:
   guests read their own schema there (a migration checks which tables
   exist). Host statements run with

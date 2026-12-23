@@ -96,6 +96,57 @@ fn reserved_objects_are_kept_and_closed_to_ddl() {
     assert_eq!(kept, 6);
 }
 
+/// A database that already has a table named `_wasmkeep`, virtual (with its
+/// module's tables under the prefix) or not, opens as it is: the host's
+/// tables work, the rows of an ordinary one stay the guest's to read, write
+/// and take out, and the virtual one's tables stay closed.
+#[test]
+fn a_table_of_the_bare_name_is_kept() {
+    for module in [
+        None,
+        Some("fts5(a)"),
+        Some("fts4(a)"),
+        Some("fts3(a)"),
+        Some("rtree(a, b, c)"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = storage(&dir);
+        store.open("c", "a").unwrap().set_meta("k", "v").unwrap();
+        let raw = rusqlite::Connection::open(dir.path().join("actors/t/c/a.db")).unwrap();
+        let make = match module {
+            Some(module) => format!("CREATE VIRTUAL TABLE f USING {module}"),
+            None => "CREATE TABLE f (a)".to_owned(),
+        };
+        raw.execute_batch(&format!(
+            "{make}; INSERT INTO f (a) VALUES (7); ALTER TABLE f RENAME TO _wasmkeep;"
+        ))
+        .unwrap();
+        let count = |raw: &rusqlite::Connection| -> i64 {
+            raw.query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
+                .unwrap()
+        };
+        let before = count(&raw);
+
+        let mut db = store.open("c", "a").unwrap();
+        assert_eq!(db.meta("k").unwrap().as_deref(), Some("v"), "{module:?}");
+        db.set_alarm(1_000).unwrap();
+        db.exec("CREATE TABLE mine (x)", &[]).unwrap();
+        db.exec("INSERT INTO mine VALUES (1)", &[]).unwrap();
+        assert_eq!(count(&raw), before + 1, "{module:?}");
+        if module.is_none() {
+            db.exec("INSERT INTO _wasmkeep VALUES (8)", &[]).unwrap();
+            db.exec("CREATE TABLE moved AS SELECT * FROM _wasmkeep", &[])
+                .unwrap();
+            db.exec("DROP TABLE _wasmkeep", &[]).unwrap();
+            let rows = db.query("SELECT sum(a) FROM moved", &[]).unwrap();
+            assert_eq!(rows.values, vec![vec![V::Integer(15)]]);
+        }
+        db.end_event().unwrap();
+        drop(db);
+        drop(store.open("c", "a").unwrap());
+    }
+}
+
 /// A guest table that carries a trigger with a reserved name cannot be
 /// dropped (SQLite asks to drop the trigger); one that carries only an
 /// index with a reserved name can (SQLite drops the index with it, without
