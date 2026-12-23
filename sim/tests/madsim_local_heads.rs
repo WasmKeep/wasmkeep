@@ -41,12 +41,19 @@
 //!   H is not carried into it, and the hold that lands there leaves its own
 //!   evidence.
 //!
+//! - **a resolver behind a later hold**: an acquisition's write has no
+//!   answer and lands late, or never; the next one takes the same
+//!   generation, acknowledges more and ends; the first one's resolver and
+//!   the hold's release run in either order: the record says what the hold
+//!   acknowledged.
+//!
 //! An unverified hold re-freezes what it inherited, stamp unchanged.
 //! Broken variants must each be caught: dropping H on re-acquire,
 //! keeping superseded evidence after a remote takeover, draining the live
 //! set before freezing, restamping an inherited floor with each new
 //! generation, dropping H when the record is read and not when the write
-//! lands, keeping it past a landing, and using the ended hold's own record.
+//! lands, keeping it past a landing, using the ended hold's own record, and
+//! a resolver that releases over a later hold.
 //! Every case must be exercised.
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --target-dir target/madsim`
@@ -103,6 +110,9 @@ struct Faults {
     /// The next get of the owner record returns this earlier version of it
     /// (`Some(None)`: it shows no record).
     stale_get: Option<Stale>,
+    /// The next owner-record replace has no answer, and is applied this
+    /// long later (ms), if its condition still holds.
+    late_replace: Option<u64>,
 }
 
 /// An earlier version of the owner record.
@@ -182,6 +192,17 @@ impl Bucket for Mem {
         expected: &Version,
     ) -> Result<Version, BucketError> {
         self.pause().await;
+        let late = (key == KEY)
+            .then(|| self.faults.lock().unwrap().late_replace.take())
+            .flatten();
+        if let Some(late) = late {
+            let (mem, key, expected) = (self.clone(), key.to_owned(), expected.clone());
+            madsim::task::spawn_local(async move {
+                sleep(Duration::from_millis(late)).await;
+                let _ = Box::pin(mem.replace(&key, body, &expected)).await;
+            });
+            return Err(BucketError::Unavailable("no answer".into()));
+        }
         let found = self
             .objects
             .lock()
@@ -216,6 +237,8 @@ struct Breaks {
     keep_on_landing: bool,
     /// The ended hold's own record is taken for a landing.
     use_own_record: bool,
+    /// The resolver releases a record a later hold has yet to release.
+    resolver_ignores_hold: bool,
 }
 
 type Cell = Arc<Mutex<Option<Hold>>>;
@@ -437,6 +460,7 @@ enum Case {
     V2Release,
     StaleRead,
     Recreated,
+    LateResolver,
 }
 
 #[derive(Debug, Default)]
@@ -457,6 +481,8 @@ fn simulate(seed: u64, breaks: Breaks, case: Case) -> Outcome {
             owners: Owners::new(mem.clone(), SimClock, "a", "i1", "nodes/", cfg).with_fault(
                 if breaks.use_own_record {
                     OwnersFault::TakesEndedRecord
+                } else if breaks.resolver_ignores_hold {
+                    OwnersFault::ResolverIgnoresHold
                 } else {
                     OwnersFault::None
                 },
@@ -473,7 +499,7 @@ fn simulate(seed: u64, breaks: Breaks, case: Case) -> Outcome {
         // Case 7 runs with the recorded-head format enabled; the last two
         // with it or not.
         node.owners.set_recorded_head(match case {
-            Case::V2Release => true,
+            Case::V2Release | Case::LateResolver => true,
             Case::StaleRead => rng.chance(50),
             // Carried into another incarnation, H's `set-at` would trip the
             // debug assertion on an acquired record first.
@@ -703,6 +729,40 @@ fn simulate(seed: u64, breaks: Breaks, case: Case) -> Outcome {
                     );
                 }
             }
+            Case::LateResolver => {
+                // The first hold's release lands: the record carries H.
+                let hold = node.take(&cell).unwrap();
+                assert_eq!(node.release(&hold).await, Released::Released);
+                mem.faults.lock().unwrap().late_replace = Some(rng.below(120));
+                if node.acquire().await.is_ok() {
+                    // It landed before its read-back.
+                    count(Counter::Refused, true);
+                    return out;
+                }
+                sleep(Duration::from_millis(rng.below(60))).await;
+                let c = node.acquire().await.unwrap();
+                let g = c.lock().unwrap().as_ref().unwrap().generation;
+                count(Counter::SameGeneration, g == g1 + 1);
+                hold_cell::verify(&c, || true, h_at(txid)).unwrap();
+                hold_cell::acknowledge(&c, || true, Some(h_at(txid + 1))).unwrap();
+                node.end_all().await;
+                let first = rng.chance(50);
+                if first {
+                    node.resolve().await;
+                }
+                node.retry_pending().await;
+                node.resolve().await;
+                assert!(node.pending.lock().unwrap().is_empty());
+                assert!(node.unresolved.lock().unwrap().is_empty());
+                let record = mem.record().unwrap();
+                let says = Requirement::of_record(&record).map(|r| (r.head, r.set_at));
+                if record.holder.is_some() || says != Some((h_at(txid + 1), g)) {
+                    fail(
+                        &mut out,
+                        format!("released with {record:?}, want the later hold's head"),
+                    );
+                }
+            }
             Case::Recreated => {
                 // H in a pending release; the record removed, and written
                 // anew by another node, up to H's generation or below it.
@@ -823,10 +883,11 @@ enum Counter {
     Stale,
     OwnRecord,
     Recreated,
+    SameGeneration,
 }
 
 thread_local! {
-    static COUNTS: std::cell::RefCell<[u64; 8]> = const { std::cell::RefCell::new([0; 8]) };
+    static COUNTS: std::cell::RefCell<[u64; 9]> = const { std::cell::RefCell::new([0; 9]) };
 }
 
 fn count(c: Counter, yes: bool) {
@@ -846,12 +907,13 @@ fn case_of(seed: u64) -> Case {
         Case::V2Release,
         Case::StaleRead,
         Case::Recreated,
-    ][usize::try_from(seed % 9).unwrap()]
+        Case::LateResolver,
+    ][usize::try_from(seed % 10).unwrap()]
 }
 
 #[test]
 fn local_evidence_survives_every_same_process_hand_over() {
-    COUNTS.with(|k| *k.borrow_mut() = [0; 8]);
+    COUNTS.with(|k| *k.borrow_mut() = [0; 9]);
     for seed in 0..seeds() {
         let case = case_of(seed);
         if let Some(why) = simulate(seed, Breaks::default(), case).violation {
@@ -867,11 +929,13 @@ fn local_evidence_survives_every_same_process_hand_over() {
         stale,
         own,
         recreated,
+        same_generation,
     ] = COUNTS.with(|k| *k.borrow());
     eprintln!(
         "{} seeds: {carried} carried, {refused} refused, {saw_live} saw the live hold, \
          {lost_wake} lost wakes, {retired} retired, {stale} stale reads ({own} found the \
-         ended hold's own record), {recreated} recreated",
+         ended hold's own record), {recreated} recreated, {same_generation} later holds at an \
+         unanswered acquisition's generation",
         seeds()
     );
     let floor = (seeds() / 60).max(1);
@@ -882,6 +946,7 @@ fn local_evidence_survives_every_same_process_hand_over() {
     assert!(stale >= floor, "stale reads {stale}");
     assert!(own >= 1, "own records found {own}");
     assert!(recreated >= floor, "recreated {recreated}");
+    assert!(same_generation >= floor, "later holds {same_generation}");
 }
 
 fn caught(breaks: Breaks, cases: &[Case]) -> u64 {
@@ -942,6 +1007,14 @@ fn every_broken_variant_is_caught() {
                 ..Breaks::default()
             },
             &[Case::Recreated][..],
+        ),
+        (
+            "release over a later hold",
+            Breaks {
+                resolver_ignores_hold: true,
+                ..Breaks::default()
+            },
+            &[Case::LateResolver][..],
         ),
         (
             "use the ended hold's own record",

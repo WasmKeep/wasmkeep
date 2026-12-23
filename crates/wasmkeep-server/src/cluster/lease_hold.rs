@@ -2395,7 +2395,7 @@ impl Cluster {
                                 self.pending.held_at(key, generation)
                             })
                             .await;
-                        if retried == Retried::Ended {
+                        if matches!(retried, Retried::Ended | Retried::Behind) {
                             self.pending.acquisition_finished(&key, tried);
                             self.forget_parked_behind(&key, tried).await;
                         }
@@ -2420,6 +2420,8 @@ impl Cluster {
                         refused_in_a_row.store(0, Ordering::SeqCst);
                         Tried::Ended
                     }
+                    // Nothing was asked: the count is left as it is.
+                    Retried::Behind => Tried::Ended,
                 }
             })
             .buffer_unordered(PENDING_CONCURRENCY)

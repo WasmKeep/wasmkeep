@@ -161,8 +161,12 @@ pub fn add(entries: &mut Vec<PendingEntry>, entry: PendingEntry) {
 /// What one more try of a pending entry did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retried {
-    /// It ended: landed, superseded, or behind a live hold here.
+    /// It ended: landed, or superseded.
     Ended,
+    /// An unresolved acquire ended behind a hold of this process, live, or
+    /// ended with its release still to land: the bucket was asked nothing,
+    /// so a caller that counts its refusals learns nothing from it.
+    Behind,
     /// No answer, or not known yet: still pending.
     Pending(PendingEntry),
     /// An unresolved acquire whose record is still the one its write was
@@ -175,7 +179,7 @@ impl Retried {
     /// The entry, if it is still pending.
     pub fn still(self) -> Option<PendingEntry> {
         match self {
-            Self::Ended => None,
+            Self::Ended | Self::Behind => None,
             Self::Pending(entry) | Self::Waiting(entry) => Some(entry),
         }
     }
@@ -330,8 +334,8 @@ pub async fn retry<B: Bucket, C: Clock>(
             before,
             until_ms,
         } => {
-            if held_here(&key, generation) {
-                return Retried::Ended;
+            if held_here(&key, generation) || owners.held_at(&key, generation) {
+                return Retried::Behind;
             }
             // Asked before the read is sent: a read that ends the entry
             // for its time being up was issued after that time.
@@ -476,7 +480,10 @@ mod tests {
         );
         assert_eq!(read("owners/x").holder, None);
         // An unresolved acquire that landed, with no hold here: released.
-        let landed = run(owners.acquire("owners/x", || true, async || Ok(1))).unwrap();
+        // Another value of the same process writes it: `owners` was given
+        // no hold for it.
+        let unanswered = Owners::new(&mem, At(&t), "a", "i1", "nodes/", cfg);
+        let landed = run(unanswered.acquire("owners/x", || true, async || Ok(1))).unwrap();
         let entry = PendingEntry::Unresolved {
             key: "owners/x".into(),
             generation: landed.generation,
@@ -495,9 +502,11 @@ mod tests {
         };
         assert_eq!(entry.key(), "owners/x");
         assert_eq!(
-            run(retry(&owners, entry, |k, _| k == "owners/x")),
-            Retried::Ended
+            run(retry(&owners, entry.clone(), |k, _| k == "owners/x")),
+            Retried::Behind
         );
+        // Ended, its release not landed: the same.
+        assert_eq!(run(retry(&owners, entry, |_, _| false)), Retried::Behind);
         assert!(
             read("owners/x").holder.is_some(),
             "a live hold was released"

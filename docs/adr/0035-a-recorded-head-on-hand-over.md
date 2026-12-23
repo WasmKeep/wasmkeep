@@ -1072,6 +1072,18 @@ other app's nodes acquire nothing once it was deleted or created again. A
 marker for the implicit app would close it, at the price of a read of it by
 every node without `--app`; it is not worth one.
 
+**The resolver leaves the record to a later hold.** An acquisition whose
+write has no answer waits for its resolver. The next one can read the same
+record and be given a hold at the same generation, which acknowledges more
+and ends. If the resolver came before that hold's release, it released the
+record with the head its own acquisition had inherited, and the hold's
+release was superseded: a wrong record, with an older head than was
+acknowledged. It needed no stale read. It cost nothing by itself: this
+process keeps the head, and another node restores from the listing, which
+shows more unless it is behind, the very case the recorded head is for. Now
+the resolver does nothing while `Owners` keeps a hold of that generation
+whose release has not landed.
+
 GETs of ownership records must still be strongly consistent (see
 Decision). These rules make one stale read harmless to the evidence; they
 do not make a store with stale reads supported.
@@ -1082,5 +1094,6 @@ one stale read (`cluster::tests`), and in
 `sim/tests/madsim_local_heads.rs`: one stale read of any earlier version of
 the record, or none, and a record removed and written anew up to the
 entry's generation. Caught there: dropping at the read, keeping an entry
-past a landing, taking the ended hold's record for a write, and carrying a
+past a landing, taking the ended hold's record for a write, a resolver that
+releases over a later hold, and carrying a
 superseded entry.
