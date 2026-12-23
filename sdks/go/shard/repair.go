@@ -562,7 +562,7 @@ func repairRun(names Names, io repairIo) (Report, error) {
 		}
 		if repairing(report) {
 			if !io.wait() {
-				return Report{}, errorOf(NotBuilt, "repair is moving a range; run repair again")
+				return Report{}, errorOf(NotBuilt, "repair is moving a range: keep the map held, and run repair again")
 			}
 			continue
 		}

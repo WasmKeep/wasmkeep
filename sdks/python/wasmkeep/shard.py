@@ -1621,7 +1621,7 @@ def _repair_run(
         report = check()
         if any(v and v.change and v.change.source and v.change.kind == "move" for v in report.shards):
             if not wait():
-                raise ShardError("not-built", "repair is moving a range; run repair again")
+                raise ShardError("not-built", "repair is moving a range: keep the map held, and run repair again")
             continue
         # A clean report may still hold a change the hold must end (#835: a
         # source put back inside its copy, the keeper still granting, its
