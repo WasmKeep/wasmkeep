@@ -64,6 +64,13 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 - **`wasmkeep actor move`: a request replaced by one to another node, or
   expired,** while its move waited no longer sends the actor to the first
   node ([#915](https://github.com/WasmKeep/wasmkeep/pull/915)).
+- **Files left behind by a deleted actor are removed on a quiet node too.**
+  When a delete cannot remove an actor's files at once, one node of the app
+  removes them later. In an app that enabled the recorded-head format, that
+  node skipped every idle actor until it had run an actor itself since its
+  start. If it ran none for about a day, the files stayed for good and counted
+  in the app's stored bytes. No file in use was affected. Files already left
+  that way stay ([#942](https://github.com/WasmKeep/wasmkeep/pull/942)).
 
 ## 0.17.6 (2026-12-22)
 

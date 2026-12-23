@@ -225,7 +225,9 @@ bucket is the backstop:
   older than the longest a file must live only if the app keeps no file
   that long; otherwise leave them, they cost storage only (and count in the
   app's stored bytes). From 0.6.0 to 0.17.5, in a bucket with a prefix, files
-  whose removal at the delete failed or was cut short were left this way too:
+  whose removal at the delete failed or was cut short were left this way too,
+  and up to 0.17.6, in any bucket, when the node that checks ran no actor in the
+  day after:
   `wasmkeep_blob_sweeps_total{outcome="aged_out"}` counts the deletes whose
   check was given up, most of which left no file. An
   [in-place restore](deploy/backup-and-restore.md#restore-an-online-archive)

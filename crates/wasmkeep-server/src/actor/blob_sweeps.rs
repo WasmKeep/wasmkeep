@@ -35,9 +35,12 @@ impl ActorState {
     /// uploaded, an earlier hold's upload that may still land). A
     /// `NotDeleted` record is dropped here, in the mailbox, and only if it
     /// is still the version listed: a delete that rewrote it since keeps it.
+    /// `heads`: the pass knows that the app records heads
+    /// ([`Cluster::records_heads`]).
     pub(super) async fn judge_files(
         &mut self,
         listed: crate::blobs::sweep::Listed,
+        heads: bool,
     ) -> Option<Answer> {
         let cluster = self.cluster.clone()?;
         let held_here = self.held.as_ref().is_some_and(Held::is_valid);
@@ -51,7 +54,7 @@ impl ActorState {
             // Without the recorded-head format a release always rewrites
             // the record, and with it the idle age: an idle actor is not
             // acquired to judge it (decision 8); its record ages out.
-            if !cluster.owners.recorded_head() {
+            if !heads {
                 return None;
             }
             // Only a record naming nobody, as listed, as idle expiry takes
@@ -252,8 +255,21 @@ pub(super) async fn pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, bodi
             break;
         }
     }
+    if due.is_empty() {
+        return;
+    }
+    // Asked here, not left to an acquisition: this node may have made none
+    // since it started (#913). Once for the pass, since a gate that refuses
+    // reads again each time. Without an answer no idle actor is judged.
+    let heads = match cluster.records_heads().await {
+        Ok(heads) => heads,
+        Err(e) => {
+            tracing::warn!(error = ?e, "blob sweep: the app's record format is not known; no idle actor is judged in this pass");
+            false
+        }
+    };
     for (l, record, action, age) in due {
-        let judged = match judge_one(inner, &l.class, &record.name, &l).await {
+        let judged = match judge_one(inner, &l.class, &record.name, &l, heads).await {
             Some(Answer::Judged(judged)) => Some(judged),
             Some(Answer::WaitsUntil(until)) => {
                 if let Some(kept) = bodies.get_mut(&l.key()) {
@@ -304,6 +320,7 @@ async fn judge_one(
     class: &str,
     name: &str,
     listed: &crate::blobs::sweep::Listed,
+    heads: bool,
 ) -> Option<Answer> {
     let address = ActorAddress::new(&inner.tenant, class, name).ok()?;
     if !read(&inner.classes).contains_key(class) {
@@ -315,7 +332,7 @@ async fn judge_one(
         inner
             .mailboxes
             .submit_wait(&address, ADMISSION_WAIT, move |state: &mut ActorState| {
-                Box::pin(state.judge_files(listed))
+                Box::pin(state.judge_files(listed, heads))
             });
     let judged = match tokio::time::timeout(JUDGE_WAIT, job).await {
         Ok(Ok(j)) => j,

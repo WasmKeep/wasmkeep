@@ -778,6 +778,39 @@ once a minute and, for each record:
   through `Cluster::location`, and a key relative to the prefix is a type
   of its own (`state_root::RelativeKey`), which the store does not take.
 
+  **Correction (2026-12-22, 0.18.0, #913): the pass asks for the app's
+  record format itself.** An actor nobody holds is judged only in an app
+  with the recorded head (decision 8), and a node read that setting (ADR
+  0035, section 5) only before an acquisition: one that had taken no actor
+  since it started judged none, and the records aged out. A pass with a
+  record due now asks first, through the gate an acquisition goes through
+  (`Cluster::records_heads`).
+
+  - *How old an answer may be.* As old as the node's lease epoch, as for an
+    acquisition: from one lapse of its lease to the next. The setting goes
+    one way, and `app format --enable` refuses while a node of the app runs,
+    so an answer kept is out of date only for a setting written by hand, or
+    for a node that starts while the command runs. An app then seen without
+    the format has nothing judged until the next epoch, or until an
+    acquisition meets a record in the new format. A node without
+    `recorded-head` that starts later in the epoch is not seen before the
+    next one either, by a judgement as by an acquisition.
+  - *No answer*: the setting unreadable or not answered, the nodes not
+    listed, or a live node of the app that does not announce
+    `recorded-head`. No idle actor is judged in that pass, whatever an
+    earlier epoch read, and the next pass asks again. An actor this node
+    holds is judged as before: it was taken under the setting. A record
+    past 25 hours ages out, as any that nobody could judge.
+  - *A lapse during a pass.* The judgement of an idle actor is an
+    acquisition, which reads the setting again in its new epoch and
+    refuses without an answer.
+  - *Requests.* With no record due, none. Otherwise one GET of the setting
+    in a lease epoch, plus a read of `nodes/` (one LIST, and one GET for
+    each node listed) if the format is enabled, both shared with the
+    acquisitions of that epoch. An answer that is an error is not kept: the
+    same again at each pass with a record due, once a minute, however many
+    are due.
+
 **Idle expiry** (ADR 0028, section 4) counts events only. A file
 downloaded through a link every day does not keep its actor alive: no
 code runs. The docs say so beside `expire-after-idle`.
