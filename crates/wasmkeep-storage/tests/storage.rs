@@ -402,7 +402,7 @@ fn a_stop_at_the_hosts_savepoint_leaves_none_open() {
     }
 }
 
-/// SQLite looks whether to stop a statement once more after it committed
+/// SQLite looks whether to stop a statement again after it committed
 /// it: stopped from its commit on, a statement answers that it is done.
 /// It looks after every hundredth step, so the shapes differ in theirs.
 #[test]
@@ -414,10 +414,21 @@ fn a_statement_stopped_at_its_commit_answers_that_it_is_done() {
     let x = [V::Text("x".into())];
     let mut wrong = Vec::new();
     for k in 1..110 {
-        for how in ["exec", "exec-durable", "exec-commit", "query", "table"] {
+        for how in [
+            "exec",
+            "exec-durable",
+            "exec-commit",
+            "query",
+            "table",
+            "COMMIT",
+        ] {
             db.exec("DELETE FROM t", &[]).unwrap();
             let insert = format!("INSERT INTO t VALUES (1, ?1{})", " || ?1".repeat(k));
             let table = format!("CREATE TABLE n{k} AS SELECT 1{}", ", 1".repeat(k));
+            if how == "COMMIT" {
+                db.exec("BEGIN", &[]).unwrap();
+                db.exec(&insert, &x).unwrap();
+            }
             let answer = cut_at(&mut db, "commit", |db| match how {
                 "exec" => db.exec(&insert, &x),
                 "exec-durable" => db.exec_durable(&insert, &x),
@@ -426,7 +437,8 @@ fn a_statement_stopped_at_its_commit_answers_that_it_is_done() {
                     let rows = db.query(&format!("{insert} RETURNING a"), &x);
                     rows.map(|rows| rows.values.len() as u64)
                 }
-                _ => db.exec(&table, &[]).map(|_| 1),
+                "table" => db.exec(&table, &[]).map(|_| 1),
+                _ => db.exec("COMMIT", &[]),
             });
             let there = if how == "table" {
                 format!("SELECT count(*) FROM sqlite_master WHERE name = 'n{k}'")
@@ -2838,6 +2850,143 @@ fn trim_with_a_large_set_takes_no_memory_of_its_own() {
     // A list of 8 bytes a character would be 32 MiB or more. A larger set
     // would run into the event's CPU limit in a debug build.
     assert!(grown < 16 << 10, "grew by {grown} KiB");
+}
+
+/// The full-text tables `ft0` to `ft7`, each of 40 segments: `optimize`
+/// merges them, and commits.
+fn with_segments(db: &mut wasmkeep_storage::ActorDb, module: &str) {
+    for n in 0..8 {
+        db.exec(
+            &format!("CREATE VIRTUAL TABLE ft{n} USING {module}(w)"),
+            &[],
+        )
+        .unwrap();
+        for i in 0..40 {
+            db.exec(
+                &format!("INSERT INTO ft{n} VALUES ('word{i} other{i} more')"),
+                &[],
+            )
+            .unwrap();
+            db.end_event().unwrap();
+        }
+    }
+}
+
+/// `optimize`, a function of fts3 and fts4, commits inside a `SELECT` that
+/// goes on: the statement's limits all apply after it.
+#[test]
+fn a_commit_inside_a_statement_leaves_its_limits() {
+    let many: String = (0..8)
+        .map(|n| format!("WHEN {n} THEN (SELECT optimize(ft{n}) FROM ft{n} LIMIT 1) "))
+        .collect();
+    let first = "SELECT 1, (SELECT optimize(ft0) FROM ft0 LIMIT 1)";
+    // Once, then a long loop; in each row; and a commit in each of some.
+    let reads = [
+        format!("{first} UNION ALL SELECT x + 1, o FROM c"),
+        format!("{first} UNION ALL SELECT x + 1, (SELECT optimize(ft0) FROM ft0 LIMIT 1) FROM c"),
+        format!("SELECT 0, 0 UNION ALL SELECT x + 1, CASE x % 1000 {many} END FROM c"),
+    ]
+    .map(|c| format!("WITH RECURSIVE c(x, o) AS ({c} WHERE x < 30000000) SELECT count(o) FROM c"));
+    let millis = std::time::Duration::from_millis;
+    for module in ["fts3", "fts4"] {
+        for sql in &reads {
+            for limit in ["time", "CPU", "cut"] {
+                let at = format!("{module}, {limit}: {sql}");
+                let dir = tempfile::tempdir().unwrap();
+                with_segments(&mut storage(&dir).open("c", "a").unwrap(), module);
+                let mut config = StorageConfig::new(dir.path());
+                config.max_sql_cpu_per_event = millis(60_000);
+                match limit {
+                    "time" => config.max_statement_time = millis(200),
+                    "CPU" => config.max_sql_cpu_per_event = millis(200),
+                    _ => {}
+                }
+                let mut db = rooted(config).open("c", "a").unwrap();
+                let started = std::time::Instant::now();
+                let cut = db.statement_cut();
+                let err = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        std::thread::sleep(millis(200));
+                        if limit == "cut" {
+                            drop(cut);
+                        } else {
+                            cut.finished();
+                        }
+                    });
+                    db.query(sql, &[]).unwrap_err()
+                });
+                let says = match limit {
+                    "time" => "statement ran longer",
+                    "CPU" => "SQL used its",
+                    _ => "event was ended",
+                };
+                // Stopped inside `optimize`, fts3 answers for it.
+                let stopped = [says, "SQL logic error"];
+                assert!(
+                    stopped.iter().any(|says| err.message.contains(says)),
+                    "{at}: {err:?}"
+                );
+                let took = started.elapsed();
+                assert!(took < millis(1500), "{at}: {took:?}");
+                // It did commit inside.
+                let left = db.query("SELECT count(*) FROM ft0_segdir", &[]);
+                if limit == "time" {
+                    assert_eq!(left.unwrap().values, vec![vec![V::Integer(1)]], "{at}");
+                }
+            }
+        }
+    }
+}
+
+/// A read that writes (`optimize`) is held to the write-ahead log's cap for
+/// what it adds; other reads run when the log is full.
+#[test]
+fn a_read_is_stopped_for_what_it_adds_to_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = rooted(StorageConfig {
+        max_wal_bytes: 1024 * 1024,
+        ..StorageConfig::new(dir.path())
+    })
+    .open("c", "a")
+    .unwrap();
+    db.start_capture().unwrap();
+    for n in 0..8 {
+        db.exec(&format!("CREATE VIRTUAL TABLE ft{n} USING fts4(w)"), &[])
+            .unwrap();
+        for i in 0..4 {
+            db.exec(
+                &format!(
+                    "INSERT INTO ft{n} WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 \
+                     FROM c WHERE x < 4000) SELECT hex(randomblob(20)) || ' {i}' FROM c"
+                ),
+                &[],
+            )
+            .unwrap();
+            db.end_event().unwrap();
+            db.take_changes().unwrap();
+        }
+    }
+    let mut wal = db.path().as_os_str().to_owned();
+    wal.push("-wal");
+    let len = || std::fs::metadata(&wal).unwrap().len();
+    let sql: Vec<String> = (0..8)
+        .map(|n| format!("(SELECT optimize(ft{n}) FROM ft{n} LIMIT 1)"))
+        .collect();
+    let err = db
+        .query(&format!("SELECT {}", sql.join(", ")), &[])
+        .unwrap_err();
+    assert!(err.message.contains("write-ahead log"), "{err:?}");
+    let full = len();
+    assert!(full > 1 << 20 && full < 4 << 20, "the WAL grew to {full}");
+    db.exec("INSERT INTO ft0 VALUES ('x')", &[]).unwrap_err();
+    // Long enough for the log to be looked at many times.
+    db.query(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300000) \
+         SELECT count(*) FROM c",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(len(), full);
 }
 
 /// One statement that writes far more than the write-ahead log's cap is

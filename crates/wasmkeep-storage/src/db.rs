@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::guest_functions::GuestStops;
+use crate::guest_functions::{GuestStops, WAL_UNREAD};
 use crate::wal::{BoundaryChanges, BoundaryPlan, CaptureError, Changes, WalBoundary, WalCapture};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -706,12 +706,22 @@ fn host_step(point: &str, stmt: &mut rusqlite::Statement<'_>) -> rusqlite::Resul
     stmt.execute([]).map(drop)
 }
 
-/// Has the progress handler watch the WAL while `stmt` runs, if it may
-/// write and the WAL is capped; [`ActorDb::guest`] clears it afterwards.
-fn watch_wal(stmt: &rusqlite::Statement<'_>, limit: Option<&(Arc<Path>, u64)>, cap: &AtomicU64) {
-    if let Some((_, max)) = limit
-        && !stmt.readonly()
-    {
+/// Tells the progress handler and the commit hook about `stmt`, which is
+/// about to run. If the WAL is capped the handler watches it;
+/// [`ActorDb::guest`] clears that afterwards. A read may write too (the
+/// `optimize` function of fts3 and fts4): it is stopped for what it adds to
+/// the WAL, not for what was there.
+fn watch(
+    stmt: &rusqlite::Statement<'_>,
+    limit: Option<&(Arc<Path>, u64)>,
+    cap: &AtomicU64,
+    stops: &GuestStops,
+) {
+    let writes = !stmt.readonly();
+    stops.writes.store(writes, Ordering::Relaxed);
+    if let Some((_, max)) = limit {
+        let from = if writes { 0 } else { WAL_UNREAD };
+        stops.wal_from.store(from, Ordering::Relaxed);
         cap.store((*max).max(1), Ordering::Relaxed);
     }
 }
@@ -967,21 +977,21 @@ impl ActorDb {
             GUEST_MAX_LIKE_PATTERN as usize,
         )
         .map_err(open_err)?;
-        // While a writing guest statement runs during capture, the WAL is
-        // checked too: one statement must not grow it far past its cap.
+        // While a guest statement runs during capture, the WAL is checked
+        // too: one statement must not grow it far past its cap.
         let wal_cap = Arc::new(AtomicU64::new(0));
         let wal_stopped = Arc::new(AtomicBool::new(false));
         let cap = Arc::clone(&wal_cap);
         let stopped = Arc::clone(&wal_stopped);
         let wal_path = crate::files::with_suffix(path, crate::files::WAL);
-        // SQLite looks once more whether to stop a statement after it has
+        // SQLite looks again whether to stop a statement after it has
         // committed. It calls this right before the commit itself, once all
         // that can still be stopped is done.
         let committing = Arc::clone(&guest_stops);
         conn.commit_hook(Some(move || {
             #[cfg(feature = "fault-injection")]
             crate::faults::pause("commit");
-            committing.committing.store(true, Ordering::Relaxed);
+            committing.commits();
             false
         }))
         .map_err(open_err)?;
@@ -1003,11 +1013,17 @@ impl ActorDb {
                     return true;
                 }
                 let max = cap.load(Ordering::Relaxed);
-                if max != 0 && std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > max) {
-                    stopped.store(true, Ordering::Relaxed);
-                    return true;
+                if max == 0 {
+                    return false;
                 }
-                false
+                let len = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+                let from = &budget.guest.wal_from;
+                if from.load(Ordering::Relaxed) == WAL_UNREAD {
+                    from.store(len, Ordering::Relaxed);
+                }
+                let full = len > max.max(from.load(Ordering::Relaxed));
+                stopped.store(full, Ordering::Relaxed);
+                full
             }),
         )
         .map_err(open_err)?;
@@ -1457,7 +1473,7 @@ impl ActorDb {
         self.guest(|conn| {
             let stmt = prepare_guest(conn, sql, &ddl_seen)?;
             let mut stmt = refuse_writes_if(|| wal_over(wal.as_ref()), why, stmt)?;
-            watch_wal(&stmt, wal.as_ref(), &wal_cap);
+            watch(&stmt, wal.as_ref(), &wal_cap, &stops);
             if !returning(&stmt) {
                 let changed = stmt.execute(bind(params))?;
                 return Ok(u64::try_from(changed).unwrap_or(u64::MAX));
@@ -1622,6 +1638,7 @@ impl ActorDb {
     /// Rolls back a transaction marked as one that must not commit. Until it
     /// is, no statement runs, the guest's or the host's: one would join it.
     fn ready(&mut self) -> Result<(), SqlError> {
+        self.guest_stops.writes.store(false, Ordering::Relaxed);
         self.guest_stops.committing.store(false, Ordering::Relaxed);
         if !self.guest_stops.stuck.load(Ordering::Relaxed) {
             return Ok(());
@@ -1839,7 +1856,7 @@ impl ActorDb {
         self.guest(|conn| {
             let stmt = prepare_guest(conn, sql, &ddl_seen)?;
             let mut stmt = refuse_writes_if(|| wal_over(wal.as_ref()), why, stmt)?;
-            watch_wal(&stmt, wal.as_ref(), &wal_cap);
+            watch(&stmt, wal.as_ref(), &wal_cap, &stops);
             let mut remaining = max;
             let mut charge = |bytes: usize| {
                 remaining = remaining.checked_sub(bytes).ok_or_else(|| {
@@ -2864,6 +2881,28 @@ mod tests {
         db.query("SELECT 1", &[]).unwrap_err();
         db.end_event().unwrap();
         db.query(long, &[]).unwrap();
+    }
+
+    /// The host's statements too, after one of them committed.
+    #[test]
+    fn a_commit_among_the_hosts_statements_leaves_their_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig {
+            max_statement_time: Duration::from_millis(200),
+            ..crate::StorageConfig::new(dir.path())
+        });
+        // A guest's write, the last one before.
+        db.exec("CREATE TABLE t (x)", &[]).unwrap();
+        let answer = db.internal(|conn| {
+            conn.execute("INSERT INTO t VALUES (1)", [])?;
+            conn.query_row(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                 WHERE x < 30000000) SELECT count(*) FROM c",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        });
+        assert!(answer.unwrap_err().message.contains("interrupted"));
     }
 
     #[test]

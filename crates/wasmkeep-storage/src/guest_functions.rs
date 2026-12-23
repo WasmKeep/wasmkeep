@@ -39,14 +39,35 @@ pub(crate) struct GuestStops {
     /// The host runs a statement of its own inside a guest's call: nothing
     /// stops it.
     pub(crate) host: AtomicBool,
-    /// The running statement has reached its commit: nothing stops it, for
-    /// it would answer an error for what is committed.
+    /// The running guest statement writes, as SQLite sees it
+    /// (`sqlite3_stmt_readonly`).
+    pub(crate) writes: AtomicBool,
+    /// The running statement has reached its own commit, its last act:
+    /// nothing stops it, for it would answer an error for what is committed.
     pub(crate) committing: AtomicBool,
+    /// The log's length below which it stops no statement; [`WAL_UNREAD`]:
+    /// what it is when first looked at.
+    pub(crate) wal_from: AtomicU64,
     /// The open transaction must not commit: it is still to be rolled back.
     pub(crate) stuck: AtomicBool,
 }
 
+/// For [`GuestStops::wal_from`].
+pub(crate) const WAL_UNREAD: u64 = u64::MAX;
+
 impl GuestStops {
+    /// SQLite is about to commit. It is the running statement's own commit
+    /// only if that statement writes: while one does, SQLite commits nothing
+    /// else on the connection (`COMMIT` and `RELEASE` answer "SQL statements
+    /// in progress", and a statement run inside it leaves its writes to it).
+    /// A read may have a commit inside it and go on, as with the `optimize`
+    /// function of fts3 and fts4.
+    pub(crate) fn commits(&self) {
+        if self.writes.load(Ordering::Relaxed) {
+            self.committing.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Whether no limit applies to what runs now.
     pub(crate) fn off(&self) -> bool {
         self.host.load(Ordering::Relaxed) || self.committing.load(Ordering::Relaxed)
