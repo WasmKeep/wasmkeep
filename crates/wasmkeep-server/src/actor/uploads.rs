@@ -21,6 +21,7 @@
 //! Strict classes never come here.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::replica::UploadBudget;
@@ -149,6 +150,9 @@ impl DbAt<'_> {
 pub(super) struct Completion {
     pub(super) service: Option<std::sync::Weak<ServiceInner>>,
     pub(super) address: ActorAddress,
+    /// Whether a completion job of this state waits in the queue
+    /// ([`post_completion`]).
+    waiting: Arc<AtomicBool>,
     /// What a periodic snapshot started at this gap needs; `None`: none
     /// starts here.
     pub(super) snapshots: Option<Snapshots>,
@@ -242,27 +246,66 @@ async fn start_snapshot(
 
 impl Completion {
     /// Spawns the driver of one segment: it waits for `landed`, then posts
-    /// the completion job if the actor is resident. A `Full` or `Gone`
-    /// answer is dropped: the outcome waits in the replica's cell.
+    /// the completion job if the actor is resident and none waits already
+    /// ([`post_completion`]). A `Full` or `Gone` answer is dropped: the
+    /// outcome waits in the replica's cell.
     fn spawn(&self, landed: impl std::future::Future<Output = ()> + Send + 'static) {
         let (service, address) = (self.service.clone(), self.address.clone());
+        let waiting = Arc::clone(&self.waiting);
         tokio::spawn(async move {
             landed.await;
             let Some(inner) = service.and_then(|w| w.upgrade()) else {
                 return;
             };
-            let job = inner.mailboxes.submit_if_resident(&address, completion_job);
+            let job = post_completion(&inner.mailboxes, &address, &waiting);
             drop(inner);
-            let _ = job.await;
+            if let Some(job) = job {
+                job.await;
+            }
         });
     }
 }
 
-/// The completion job (ADR 0034, section 2). A plain function returning a
-/// boxed future: the driver it may spawn again names this function, not
-/// an async body, so the future's type does not refer to itself.
-fn completion_job(state: &mut ActorState) -> BoxFuture<'_, ()> {
-    state.complete_uploads()
+/// The mark that a completion job waits in the queue, held by the job:
+/// gone when it starts, and when it never runs (refused by a full queue,
+/// or dropped with it).
+struct Waiting(Arc<AtomicBool>);
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        // Read and written, as in `post_completion`: what a landing
+        // recorded before it found the mark is seen after this.
+        self.0.swap(false, Ordering::AcqRel);
+    }
+}
+
+/// Queues the completion job (ADR 0034, section 2) of `address`, unless
+/// one waits already (`waiting`, its state's mark): `None` then. The job
+/// carries nothing and applies whatever has landed when it runs, so the
+/// one ahead does this landing's work too. One job a landing filled the
+/// queue of a busy actor, whose events' ends apply and start segments
+/// faster than the queue empties, and its callers were refused.
+///
+/// The landing is recorded before the mark is looked at, and the job takes
+/// the mark away before it looks at the landings. So one that finds the
+/// mark is seen by the job that has it, and one that comes once that job
+/// started finds none, and queues another.
+pub(super) fn post_completion(
+    mailboxes: &wasmkeep_runtime::Mailboxes<ActorState>,
+    address: &ActorAddress,
+    waiting: &Arc<AtomicBool>,
+) -> Option<impl Future<Output = ()> + Send + 'static> {
+    if waiting.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let mark = Waiting(Arc::clone(waiting));
+    let job = mailboxes.submit_if_resident(address, move |state: &mut ActorState| {
+        drop(mark);
+        state.complete_uploads()
+    });
+    Some(async move {
+        let _ = job.await;
+    })
 }
 
 /// Turns batched capture on for `db` under `token`, starting capture first
@@ -655,6 +698,7 @@ impl ActorState {
         Completion {
             service: self.service.get().cloned(),
             address: self.address.clone(),
+            waiting: Arc::clone(&self.completion_waiting),
             snapshots: Some(Snapshots {
                 timing: Arc::clone(&self.timing),
                 address: self.address.clone(),

@@ -700,6 +700,32 @@ async fn a_completion_dropped_by_a_full_mailbox_is_applied_at_the_next_boundary(
     );
 }
 
+/// Callers that each wait for their answer, fewer than the queue has
+/// slots, are never refused: the uploads landing behind their writes take
+/// one slot, not one each.
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_landing_do_not_fill_a_batched_actors_queue() {
+    let p = batched_pair(Duration::from_secs(30), |c| {
+        c.mailbox.queue_capacity = 16;
+    })
+    .await;
+    warmed(&p).await;
+    let addr = p.a.addr;
+    let callers: Vec<_> = (0..12)
+        .map(|_| {
+            tokio::spawn(async move {
+                for _ in 0..15 {
+                    let r = send(addr, "POST", "/actor/t/x/sleep?ms=5", "").await;
+                    assert_eq!(r.status, 200, "{}", r.body);
+                }
+            })
+        })
+        .collect();
+    for caller in callers {
+        caller.await.unwrap();
+    }
+}
+
 /// A drain's hand-over of a batched actor flushes first: the peer that
 /// takes it finds every write (ADR 0034, section 6).
 #[tokio::test(flavor = "multi_thread")]
