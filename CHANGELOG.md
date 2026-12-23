@@ -34,6 +34,13 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 - **Outbound HTTP to the node's own addresses is refused,** public ones
   included; `--allow-outbound ADDRESS` allows one, and the node logs the value
   to give. Calls between actors are not affected ([#904](https://github.com/WasmKeep/wasmkeep/pull/904)).
+- **`wasmkeep backup restore` is 10 to 45 times faster for many small objects,**
+  measured at 200 ms a request: up to 32 requests are in flight instead of
+  one. Large databases gain less. It says every 10 seconds on stderr how many
+  actors and objects are done. It writes the same objects, and stops, resumes
+  and is undone as before.
+  [How long a restore takes](docs/deploy/backup-and-restore.md#how-long-a-restore-takes)
+  has the measures and a rule of thumb ([#934](https://github.com/WasmKeep/wasmkeep/issues/934)).
 - **`wasmkeep actor restore` needs every node of the app at 0.18,** stopped
   ones included (`wasmkeep cluster forget` removes one that is not coming
   back). Just after an upgrade or a node's start it first waits about 45
