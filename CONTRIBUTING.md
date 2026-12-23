@@ -189,6 +189,10 @@ repository rules, not elapsed time:
   `wasmkeep-cluster`.
 - Every host function a guest can call is declared in `wasmkeep-wit` first.
 - A new dependency needs a one-line justification in the pull request.
+- A change to how many bucket requests an operation of an actor makes, or waits for one after
+  the other, changes its line in the
+  [request ledger](crates/wasmkeep-server/tests/request_ledger.md); one to what a node asks for
+  at rest changes `model` in `bench/idle-requests.py`.
 
 ## Pull requests
 

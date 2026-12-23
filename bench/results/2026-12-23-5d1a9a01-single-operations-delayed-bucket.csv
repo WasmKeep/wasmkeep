@@ -1,0 +1,46 @@
+commit,workload,delay_ms,repeats,requests_waited_for_min,requests_waited_for_max,median_ms,min_ms,max_ms
+5d1a9a01,"create, the first actor of an app",0,3,18,18,2.87,2.61,7.17
+5d1a9a01,"create",0,5,7,7,4.44,2.52,8.08
+5d1a9a01,"read, resident",0,5,0,0,0.59,0.55,0.64
+5d1a9a01,"read, forwarded, over 1 s after the last",0,5,1,1,0.91,0.61,1.14
+5d1a9a01,"read, forwarded, under 1 s after the last",0,5,0,0,0.58,0.47,0.68
+5d1a9a01,"write, strict, plain",0,5,0,1,0.81,0.74,1.31
+5d1a9a01,"write, strict, durable",0,5,1,1,7.14,1.18,17.42
+5d1a9a01,"write, batched, plain",0,5,0,0,0.68,0.53,0.77
+5d1a9a01,"sleep, after a write",0,5,3,3,0.30,0.25,0.86
+5d1a9a01,"wake, released, same node",0,5,4,4,5.12,3.23,12.31
+5d1a9a01,"sleep, nothing written",0,5,1,1,0.01,0.00,0.01
+5d1a9a01,"wake, released, other node",0,5,5,5,8.24,3.34,9.53
+5d1a9a01,"sleep, a socket open (parked)",0,5,2,2,0.06,0.05,0.06
+5d1a9a01,"wake, parked",0,5,3,3,2.25,1.78,3.00
+5d1a9a01,"takeover, its node fenced",0,5,7,7,3.18,2.29,21.02
+5d1a9a01,"create, the first actor of an app",20,3,18,18,365.27,364.02,370.25
+5d1a9a01,"create",20,5,7,7,154.78,152.12,157.25
+5d1a9a01,"read, resident",20,5,0,0,0.69,0.54,3.85
+5d1a9a01,"read, forwarded, over 1 s after the last",20,5,1,1,22.33,22.04,26.50
+5d1a9a01,"read, forwarded, under 1 s after the last",20,5,0,0,0.55,0.48,1.21
+5d1a9a01,"write, strict, plain",20,5,0,0,2.06,0.70,6.25
+5d1a9a01,"write, strict, durable",20,5,1,1,24.41,21.82,24.73
+5d1a9a01,"write, batched, plain",20,5,0,0,0.78,0.64,2.30
+5d1a9a01,"sleep, after a write",20,5,3,3,65.16,64.27,67.94
+5d1a9a01,"wake, released, same node",20,5,4,4,89.88,88.19,93.01
+5d1a9a01,"sleep, nothing written",20,5,1,1,21.20,20.32,21.53
+5d1a9a01,"wake, released, other node",20,5,5,5,118.30,116.02,121.91
+5d1a9a01,"sleep, a socket open (parked)",20,5,2,2,42.43,41.41,43.30
+5d1a9a01,"wake, parked",20,5,3,3,67.88,66.04,98.67
+5d1a9a01,"takeover, its node fenced",20,5,7,7,131.65,129.79,140.42
+5d1a9a01,"create, the first actor of an app",200,3,18,18,3426.26,3424.61,3430.82
+5d1a9a01,"create",200,5,7,7,1416.29,1413.21,1427.61
+5d1a9a01,"read, resident",200,5,0,0,0.79,0.72,0.94
+5d1a9a01,"read, forwarded, over 1 s after the last",200,5,1,1,203.71,201.42,205.94
+5d1a9a01,"read, forwarded, under 1 s after the last",200,5,0,0,0.52,0.39,4.26
+5d1a9a01,"write, strict, plain",200,5,0,0,1.16,0.61,2.13
+5d1a9a01,"write, strict, durable",200,5,1,1,206.41,202.17,232.10
+5d1a9a01,"write, batched, plain",200,5,0,0,0.80,0.60,2.55
+5d1a9a01,"sleep, after a write",200,5,3,3,608.96,604.75,613.88
+5d1a9a01,"wake, released, same node",200,5,4,4,807.30,805.62,811.49
+5d1a9a01,"sleep, nothing written",200,5,1,1,201.54,200.54,201.66
+5d1a9a01,"wake, released, other node",200,5,5,5,1014.56,1013.31,1023.99
+5d1a9a01,"sleep, a socket open (parked)",200,5,2,2,402.64,401.70,411.58
+5d1a9a01,"wake, parked",200,5,3,3,612.96,609.51,648.37
+5d1a9a01,"takeover, its node fenced",200,5,7,7,1214.78,1211.57,1222.70

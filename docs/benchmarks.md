@@ -1251,7 +1251,7 @@ when a key is more than one read away from its share. Reproduce after building t
 uvx --from 'moto[server]==5.2.5' moto_server -H 127.0.0.1 -p 5055
 python3 bench/idle-requests.py --endpoint http://127.0.0.1:5055 \
   --wasm examples/counter/target/wasm32-wasip2/release/counter.wasm \
-  --output bench/results/idle-bucket-requests-repeat.csv
+  --output bench/results/idle-bucket-requests-repeat.csv   # --apps 1,2,5,10 by default
 ```
 
 Rates per process-second; all three processes had identical GET counts.
@@ -1304,18 +1304,15 @@ unexplained multi-app GET source. On that build a shared transport did not
 coalesce these independently timed membership observations. No polling or
 safety timing is changed by this investigation.
 
-**The harness since, by family.** It counts peer bodies per process: every
-`nodes/<id>` body must be read the same number of times, once a period and
-again at each scheduled listing of `nodes/` (every ten periods), either by
-each app's runtime (the measured build: `apps` readers) or once by the
-process for all of them ([ADR 0056](adr/0056-storage-efficiency.md),
-option 2: 1 reader), within 10 %, and the CSV's `model` row names which.
-The table above counted no read at a listing; the harness now does. It
-also reads every request by key family: the server's `family` label on
-`wasmkeep_bucket_requests_total` against the family of each key on the
-wire, by operation and status, and fails when they differ by more than
-the snapshot boundary or when the server put any request under `other`.
-The CSV gains a `family` column. No figure above was measured with it.
+**The harness since.** It has one model of every request a process sends at
+rest, GETs, PUTs and LISTs, key by key, and fails on a request the model does
+not have or a key more than 10% off its rate (a slow one: more than one
+request of each loop that sends it). It also reads every request by key
+family: the server's `family` label on `wasmkeep_bucket_requests_total`
+against the family of each key on the wire, by operation and status, and
+fails when they differ by more than the snapshot boundary or when the server
+put any request under `other`. The CSV gains a `family` column and `model`
+rows. No figure above was measured with it.
 
 **Not-found is a subset of GET.** The server labels each request once
 with `operation` and `status` (`counted_store::get_opts`); total GET is the
@@ -1350,6 +1347,75 @@ listings of each app (every ten periods) plus 8 remover rounds per app;
 b and c make only the scheduled ones. The GET model held on every node.
 [The idle model](cluster.md#what-an-idle-cluster-asks-of-the-bucket) now
 counts it: +0.067 LIST/s on the remover, per app.
+
+**From one app to ten, on `d542bfc6` (0.18.0).** The same three processes
+and windows, with 1, 2, 5 and 10 apps in each process
+([raw counts](../bench/results/2026-12-23-d542bfc6-idle-bucket-requests-loopback-3nodes-2min.csv)).
+Requests a second of one process, the mean of the three; every key of every
+node was within the model:
+
+| Apps | GET of `nodes/*` | Other GET | PUT | LIST | All | Each app more |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 1.10 | 0.78 | 0.50 | 0.14 | 2.53 |  |
+| 2 | 2.40 | 1.57 | 1.00 | 0.28 | 5.25 | +2.72 |
+| 5 | 7.49 | 3.92 | 2.50 | 0.72 | 14.63 | +3.13 |
+| 10 | 20.01 | 7.83 | 5.00 | 1.44 | 34.28 | +3.93 |
+
+Two changes of 0.17 are in it: the process reads each node once a period for
+all its apps, and an app's change marker replaces six reads a period. One app
+asks for 1.88 GET/s where the 0.7.0 table above has 3.35, two for 3.97
+instead of 8.70. What still grows with the square of the apps is the listing
+of `nodes/`, which each app makes every 30 s and which reads every node of
+every app again: 0.1 GET/s with one app, 10 with ten, half of the GETs of
+`nodes/*` there. PUTs are the node leases, one an app every 2 s: the earlier
+tables' 0.333 is from before 0.10, when it was one every 3 s.
+
+### Single operations behind a delay
+
+**Measured on 0.18.0** (the bench's own commit, `5d1a9a01`, changes nothing
+in the server). What one operation costs when the bucket is far: each runs
+alone, with a fixed delay on every request to the bucket. The operations,
+and how many requests each waits for one after the other, are those of the
+[request ledger](../crates/wasmkeep-server/tests/request_ledger.md), which a
+test checks at every pull request.
+
+From [`…-5d1a9a01-single-operations-delayed-bucket.csv`](../bench/results/2026-12-23-5d1a9a01-single-operations-delayed-bucket.csv):
+five repeats (three for the first actor of an app), median and range in
+milliseconds.
+
+| Operation | 0 ms | 20 ms | 200 ms |
+| --- | --- | --- | --- |
+| create, the first actor of an app | 2.9 (2.6 to 7.2) | 365.3 (364.0 to 370.3) | 3426.3 (3424.6 to 3430.8) |
+| create | 4.4 (2.5 to 8.1) | 154.8 (152.1 to 157.2) | 1416.3 (1413.2 to 1427.6) |
+| read, resident | 0.6 (0.6 to 0.6) | 0.7 (0.5 to 3.9) | 0.8 (0.7 to 0.9) |
+| read, forwarded, over 1 s after the last | 0.9 (0.6 to 1.1) | 22.3 (22.0 to 26.5) | 203.7 (201.4 to 205.9) |
+| read, forwarded, under 1 s after the last | 0.6 (0.5 to 0.7) | 0.5 (0.5 to 1.2) | 0.5 (0.4 to 4.3) |
+| write, strict, plain | 0.8 (0.7 to 1.3) | 2.1 (0.7 to 6.3) | 1.2 (0.6 to 2.1) |
+| write, strict, durable | 7.1 (1.2 to 17.4) | 24.4 (21.8 to 24.7) | 206.4 (202.2 to 232.1) |
+| write, batched, plain | 0.7 (0.5 to 0.8) | 0.8 (0.6 to 2.3) | 0.8 (0.6 to 2.6) |
+| sleep, after a write | 0.3 (0.3 to 0.9) | 65.2 (64.3 to 67.9) | 609.0 (604.8 to 613.9) |
+| wake, released, same node | 5.1 (3.2 to 12.3) | 89.9 (88.2 to 93.0) | 807.3 (805.6 to 811.5) |
+| sleep, nothing written | 0.0 (0.0 to 0.0) | 21.2 (20.3 to 21.5) | 201.5 (200.5 to 201.7) |
+| wake, released, other node | 8.2 (3.3 to 9.5) | 118.3 (116.0 to 121.9) | 1014.6 (1013.3 to 1024.0) |
+| sleep, a socket open (parked) | 0.1 (0.0 to 0.1) | 42.4 (41.4 to 43.3) | 402.6 (401.7 to 411.6) |
+| wake, parked | 2.3 (1.8 to 3.0) | 67.9 (66.0 to 98.7) | 613.0 (609.5 to 648.4) |
+| takeover, its node fenced | 3.2 (2.3 to 21.0) | 131.7 (129.8 to 140.4) | 1214.8 (1211.6 to 1222.7) |
+
+**How to read it.** Two nodes in one process and an in-memory bucket, on an
+AMD Ryzen 9 7950X workstation that was running other work: the 0 ms column
+is only indicative. The others are the requests in sequence times the delay,
+and little else: 7 for a new actor, 4 to 5 for a wake, 6 for a takeover. An
+actor going to sleep keeps nobody waiting; its time is that of its own
+requests. A takeover is timed once the dead node is fenced: the up to 15 s
+its lease takes to run out come before. A plain write answers before the
+bucket has it ([what saved means](what-saved-means.md)). The delay is the
+whole answer time of a request: a real bucket also has a spread, and a body
+to carry.
+
+```sh
+cargo bench -p wasmkeep-server --bench operations -- \
+  --delays 0,20,200 --repeats 5 --output bench/results/DATE-COMMIT-single-operations.csv
+```
 
 ## The change feed at 100,000 actors
 

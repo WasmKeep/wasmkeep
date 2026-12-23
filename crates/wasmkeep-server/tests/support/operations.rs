@@ -102,8 +102,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Log {
-    /// Records a request sent now.
-    fn start(&self, node: &'static str, operation: &'static str, key: &str) -> Sent {
+    /// Records a request sent now, until what this returns is dropped: its
+    /// answer, or whoever sent it no longer waiting (a cold address waits
+    /// 250 ms at most for its record).
+    fn start(self: &Arc<Self>, node: &'static str, operation: &'static str, key: &str) -> InFlight {
         let traced = TRACED.take();
         let own = lock(&self.current)
             .as_ref()
@@ -125,7 +127,10 @@ impl Log {
             ended: None,
         };
         lock(&self.sent).push(sent.clone());
-        sent
+        InFlight {
+            sent,
+            log: Arc::clone(self),
+        }
     }
 
     /// Holds the request as the pace says.
@@ -181,6 +186,18 @@ impl Log {
             }
             tokio::time::sleep(left).await;
         }
+    }
+}
+
+/// A request until its end.
+struct InFlight {
+    sent: Sent,
+    log: Arc<Log>,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.log.end(&self.sent);
     }
 }
 
@@ -245,14 +262,10 @@ impl Watched {
         request: impl Future<Output = Result<T>>,
     ) -> Result<T> {
         self.alive()?;
-        let sent = self.log.start(self.node, operation, key.as_ref());
-        self.log.hold(&sent).await;
-        let result = match self.alive() {
-            Ok(()) => request.await,
-            Err(e) => Err(e),
-        };
-        self.log.end(&sent);
-        result
+        let flight = self.log.start(self.node, operation, key.as_ref());
+        self.log.hold(&flight.sent).await;
+        self.alive()?;
+        request.await
     }
 
     fn alive(&self) -> Result<()> {
@@ -273,10 +286,10 @@ impl Watched {
         let this = self.clone();
         let (prefix, offset) = (prefix.cloned(), offset.cloned());
         let key = prefix.as_ref().map_or("", AsRef::as_ref);
-        let sent = self.log.start(self.node, "LIST", key);
+        let flight = self.log.start(self.node, "LIST", key);
         futures_util::stream::once(async move {
-            this.log.hold(&sent).await;
-            this.log.end(&sent);
+            this.log.hold(&flight.sent).await;
+            drop(flight);
             match (this.alive(), offset) {
                 (Err(e), _) => futures_util::stream::iter([Err(e)]).boxed(),
                 (Ok(()), None) => this.inner.list(prefix.as_ref()),
@@ -324,15 +337,13 @@ impl ObjectStore for Watched {
         let this = self.clone();
         futures_util::stream::once(async move {
             let keys: Vec<Result<Path>> = keys.collect().await;
-            let sent: Vec<Sent> = keys
+            let flights: Vec<InFlight> = keys
                 .iter()
                 .flatten()
                 .map(|key| this.log.start(this.node, "DELETE", key.as_ref()))
                 .collect();
-            futures_util::future::join_all(sent.iter().map(|s| this.log.hold(s))).await;
-            for s in &sent {
-                this.log.end(s);
-            }
+            futures_util::future::join_all(flights.iter().map(|f| this.log.hold(&f.sent))).await;
+            drop(flights);
             match this.alive() {
                 Ok(()) => this
                     .inner
