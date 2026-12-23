@@ -10,7 +10,7 @@ mod parallel;
 mod s3;
 mod state_keys;
 mod support;
-use support::{FailMutation, Fixture, ReadOnly, Unreadable};
+use support::{FailMutation, Fixture, ReadOnly, Unreadable, verify_now};
 
 #[tokio::test]
 async fn incremental_archive_replays_and_verification_refuses_missing_data() {
@@ -22,11 +22,11 @@ async fn incremental_archive_replays_and_verification_refuses_missing_data() {
         history::list_objects(&f.source, "").await.unwrap(),
         "backup mutated source"
     );
-    verify(&f.dest, "", &first, None).await.unwrap();
+    verify_now(&f.dest, "", &first, None).await.unwrap();
     f.increment().await;
     let second = f.create().await;
-    verify(&f.dest, "", &first, None).await.unwrap();
-    verify(&f.dest, "", &second, None).await.unwrap();
+    verify_now(&f.dest, "", &first, None).await.unwrap();
+    verify_now(&f.dest, "", &second, None).await.unwrap();
     let run = load(&f.dest, "", &second).await.unwrap();
     assert_eq!(disk_actor(&run.actors[0]).unwrap()["txid"], 2);
     assert_eq!(
@@ -42,12 +42,12 @@ async fn incremental_archive_replays_and_verification_refuses_missing_data() {
         .delete(&Key::from(format!("data/{hash}")))
         .await
         .unwrap();
-    assert!(verify(&f.dest, "", &second, None).await.is_err());
+    assert!(verify_now(&f.dest, "", &second, None).await.is_err());
 }
 #[tokio::test]
 async fn incomplete_partial_and_tampered_manifests_are_refused() {
     let f = Fixture::new().await;
-    assert!(verify(&f.dest, "", "unfinished", None).await.is_err());
+    assert!(verify_now(&f.dest, "", "unfinished", None).await.is_err());
     let id = f.create().await;
     let run = load(&f.dest, "", &id).await.unwrap();
     let mut complete = run.complete.clone();
@@ -55,7 +55,7 @@ async fn incomplete_partial_and_tampered_manifests_are_refused() {
     json_put(&f.dest, &format!("runs/{id}/complete"), &complete, true)
         .await
         .unwrap();
-    assert!(verify(&f.dest, "", &id, Some(1)).await.is_err());
+    assert!(verify_now(&f.dest, "", &id, Some(1)).await.is_err());
     json_put(&f.dest, &format!("runs/{id}/complete"), &run.complete, true)
         .await
         .unwrap();
@@ -67,7 +67,7 @@ async fn incomplete_partial_and_tampered_manifests_are_refused() {
     )
     .await
     .unwrap();
-    assert!(verify(&f.dest, "", &id, None).await.is_err());
+    assert!(verify_now(&f.dest, "", &id, None).await.is_err());
 }
 /// ADR 0043, section 2: a backup run is the CLI's own format. A run of a
 /// later format, whole and with its digests right, is refused by this
@@ -137,8 +137,8 @@ async fn recreated_source_keys_do_not_overwrite_an_earlier_run() {
         disk_actor(&a.actors[0]).unwrap()["objects"],
         disk_actor(&b.actors[0]).unwrap()["objects"]
     );
-    verify(&f.dest, "", &first, None).await.unwrap();
-    verify(&f.dest, "", &second, None).await.unwrap();
+    verify_now(&f.dest, "", &first, None).await.unwrap();
+    verify_now(&f.dest, "", &second, None).await.unwrap();
 }
 #[tokio::test]
 async fn tombstone_and_prune_refuse_completion() {
@@ -307,7 +307,7 @@ async fn corrupt_raw_cache_falls_back_and_deleted_boundary_replays_empty() {
     .unwrap();
     f.increment().await;
     let second = f.create().await;
-    verify(&f.dest, "", &second, None).await.unwrap();
+    verify_now(&f.dest, "", &second, None).await.unwrap();
     let run = load(&f.dest, "", &second).await.unwrap();
     assert!(
         disk_actor(&run.actors[0]).unwrap()["replayed_objects"]
@@ -363,8 +363,8 @@ async fn corrupt_raw_cache_falls_back_and_deleted_boundary_replays_empty() {
             .tables
             .is_empty()
     );
-    verify(&f.dest, "", &first, None).await.unwrap();
-    verify(&f.dest, "", &deleted, None).await.unwrap();
+    verify_now(&f.dest, "", &first, None).await.unwrap();
+    verify_now(&f.dest, "", &deleted, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -438,7 +438,7 @@ async fn corrupt_ltx_records_partial_and_never_verifies() {
     let id = latest(&f.dest, "").await.unwrap().unwrap();
     let run = load(&f.dest, "", &id).await.unwrap();
     assert_eq!(array(&run.complete, "failed").unwrap().len(), 1);
-    assert!(verify(&f.dest, "", &id, None).await.is_err());
+    assert!(verify_now(&f.dest, "", &id, None).await.is_err());
 }
 
 #[tokio::test]
@@ -525,7 +525,7 @@ async fn editing_complete_cannot_hide_failed_membership() {
         .await
         .unwrap();
     assert!(
-        verify(&f.dest, "", &id, None).await.is_err(),
+        verify_now(&f.dest, "", &id, None).await.is_err(),
         "failure hidden by complete-only edit"
     );
 }
@@ -646,7 +646,10 @@ async fn a_miss_no_collection_explains_stays_a_gap() {
         assert_eq!(actor["status"], if refused { "failed" } else { "copied" });
         assert_eq!(actor["gaps"], json!([segment_key(&at(1, 1))]), "{actor}");
         assert_eq!(actor["collected"], json!([]), "{actor}");
-        assert_eq!(verify(&f.dest, "", &run_id, None).await.is_err(), refused);
+        assert_eq!(
+            verify_now(&f.dest, "", &run_id, None).await.is_err(),
+            refused
+        );
     }
 }
 
@@ -723,7 +726,7 @@ async fn backup_create_during_an_idle_pass() {
             "the pass's delete ran"
         );
         assert_eq!(latest(&f.dest, "").await.unwrap().unwrap(), run_id);
-        verify(&f.dest, "", &run_id, None).await.unwrap();
+        verify_now(&f.dest, "", &run_id, None).await.unwrap();
         let run = load(&f.dest, "", &run_id).await.unwrap();
         let actor = disk_actor(&run.actors[0]).unwrap();
         assert_eq!(actor["status"], "copied");
@@ -889,7 +892,7 @@ async fn latest_digest_and_protected_app_membership_are_checked() {
     .await
     .unwrap();
     assert!(
-        verify(&f.dest, "", &id, None)
+        verify_now(&f.dest, "", &id, None)
             .await
             .unwrap_err()
             .to_string()
@@ -973,7 +976,7 @@ async fn a_collected_historical_segment_splits_ranges_without_a_gap() {
         );
         assert_eq!(array(&actor, "gaps").unwrap().len(), 0);
         assert_eq!(array(&actor, "collected").unwrap().len(), 1);
-        verify(&f.dest, "", &id, None).await.unwrap();
+        verify_now(&f.dest, "", &id, None).await.unwrap();
     }
 }
 
@@ -1115,7 +1118,7 @@ async fn rereview_old_run_complete_has_own_digest() {
     json_put(&f.dest, &format!("runs/{first}/complete"), &complete, true)
         .await
         .unwrap();
-    assert!(verify(&f.dest, "", &first, None).await.is_err());
+    assert!(verify_now(&f.dest, "", &first, None).await.is_err());
 }
 
 #[test]
@@ -1319,7 +1322,7 @@ async fn rereview_old_two_app_run_cannot_drop_failed_app() {
         .await
         .unwrap();
     assert!(
-        verify(&f.dest, "", &old, None)
+        verify_now(&f.dest, "", &old, None)
             .await
             .unwrap_err()
             .to_string()
@@ -1334,7 +1337,7 @@ async fn rereview_old_two_app_run_cannot_drop_failed_app() {
     .await
     .unwrap();
     assert!(
-        verify(&f.dest, "", &old, None)
+        verify_now(&f.dest, "", &old, None)
             .await
             .unwrap_err()
             .to_string()
@@ -1356,7 +1359,7 @@ async fn rereview_old_two_app_run_cannot_drop_failed_app() {
     .await
     .unwrap();
     assert!(
-        verify(&f.dest, "", &old, None)
+        verify_now(&f.dest, "", &old, None)
             .await
             .unwrap_err()
             .to_string()
@@ -3394,7 +3397,7 @@ async fn prune_retention_latest_shared_objects_and_destination_only() {
     prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
     assert!(load(&f.dest, "", &first).await.is_ok());
     assert!(load(&f.dest, "", &second).await.is_err());
-    verify(&f.dest, "", &first, None).await.unwrap();
+    verify_now(&f.dest, "", &first, None).await.unwrap();
     assert_eq!(before, list_bounded(&f.source, "").await.unwrap());
 }
 
@@ -3422,7 +3425,7 @@ async fn prune_pins_undo_and_restoring_runs() {
     .unwrap();
     prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
     for id in [undo, restoring, latest] {
-        verify(&f.dest, "", &id, None).await.unwrap();
+        verify_now(&f.dest, "", &id, None).await.unwrap();
     }
 }
 
@@ -3525,7 +3528,7 @@ async fn prune_interruption_each_mutation_and_lost_response() {
             f.dest.delete(&Key::from("prune-lock")).await.unwrap();
             prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
             assert!(load(&f.dest, "", &old).await.is_err());
-            verify(&f.dest, "", &latest, None).await.unwrap();
+            verify_now(&f.dest, "", &latest, None).await.unwrap();
             if exhausted {
                 break;
             }
@@ -3696,7 +3699,7 @@ async fn prune_concurrent_create_both_start_orders() {
             let (result, ()) = tokio::join!(pruning, racing);
             result.unwrap();
         }
-        verify(&f.dest, "", &latest, None).await.unwrap();
+        verify_now(&f.dest, "", &latest, None).await.unwrap();
     }
 }
 
@@ -3738,7 +3741,7 @@ async fn prune_removes_unshared_content_but_keeps_shared_app_objects() {
         .unwrap()
         .is_some()
     );
-    verify(&f.dest, "", &kept, None).await.unwrap();
+    verify_now(&f.dest, "", &kept, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -3773,7 +3776,7 @@ async fn prune_protects_run_of_real_interrupted_restore_fence() {
     let journal: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(journal["run"], restoring);
     prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
-    verify(&f.dest, "", &restoring, None).await.unwrap();
+    verify_now(&f.dest, "", &restoring, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -3824,8 +3827,8 @@ async fn prune_prefix_isolation() {
         .await
         .unwrap();
     assert!(load(&f.dest, "archive", &old).await.is_err());
-    verify(&f.dest, "archive", &kept, None).await.unwrap();
-    verify(&f.dest, "", &outside, None).await.unwrap();
+    verify_now(&f.dest, "archive", &kept, None).await.unwrap();
+    verify_now(&f.dest, "", &outside, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -3855,7 +3858,7 @@ async fn prune_cannot_enter_between_create_complete_and_latest() {
     let (result, ()) = tokio::join!(creating, racing);
     let id = result.unwrap();
     assert_eq!(latest(&f.dest, "").await.unwrap(), Some(id.clone()));
-    verify(&f.dest, "", &id, None).await.unwrap();
+    verify_now(&f.dest, "", &id, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -3958,12 +3961,12 @@ async fn prune_dropped_future_leaves_barrier_until_late_delete_is_drained() {
             .await
             .unwrap();
         }
-        verify(&f.dest, "", &latest, None).await.unwrap();
+        verify_now(&f.dest, "", &latest, None).await.unwrap();
         // Model the documented operator recovery only after remote I/O drains.
         f.dest.delete(&Key::from("prune-lock")).await.unwrap();
         prune::execute(&f.dest, "", 0, prune_time()).await.unwrap();
         assert!(load(&f.dest, "", &old).await.is_err());
-        verify(&f.dest, "", &latest, None).await.unwrap();
+        verify_now(&f.dest, "", &latest, None).await.unwrap();
         prune::markers(&f.dest, "").await.unwrap();
     }
 }
@@ -4005,7 +4008,7 @@ async fn pin_paused_after_first_marker_snapshot_detects_a_whole_prune() {
         load(&f.dest, "", &old).await.is_err(),
         "failed pin cannot resurrect a run"
     );
-    verify(&f.dest, "", &latest, None).await.unwrap();
+    verify_now(&f.dest, "", &latest, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -4033,14 +4036,14 @@ async fn prune_waits_for_delayed_delete_before_finalizing() {
         assert!(prune::markers(&f.dest, "").await.is_err());
         assert!(prune::pin(&f.dest, "", &old).await.is_err());
         assert!(prune::execute(&f.dest, "", 0, prune_time()).await.is_err());
-        verify(&f.dest, "", &latest, None).await.unwrap();
+        verify_now(&f.dest, "", &latest, None).await.unwrap();
         pause.release.notify_one();
     };
     let (result, ()) = tokio::join!(pruning, interleave);
     result.unwrap();
     prune::markers(&f.dest, "").await.unwrap();
     assert!(load(&f.dest, "", &old).await.is_err());
-    verify(&f.dest, "", &latest, None).await.unwrap();
+    verify_now(&f.dest, "", &latest, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -4351,7 +4354,7 @@ async fn files_and_assets_come_back_under_the_new_epoch() {
     .unwrap();
     let (index_digest, content_digest) = deploy_assets(&f.source).await;
     let id = f.create().await;
-    verify(&f.dest, "", &id, None).await.unwrap();
+    verify_now(&f.dest, "", &id, None).await.unwrap();
     let run = load(&f.dest, "", &id).await.unwrap();
     assert_eq!(
         disk_actor(&run.actors[0]).unwrap()["blob_namespace"],
@@ -4466,13 +4469,13 @@ async fn a_second_run_reads_no_unchanged_file_and_verify_needs_every_file() {
     );
     let second = latest(&f.dest, "").await.unwrap().unwrap();
     assert_ne!(first, second);
-    verify(&f.dest, "", &second, None).await.unwrap();
+    verify_now(&f.dest, "", &second, None).await.unwrap();
     f.dest
         .delete(&Key::from(format!("data/{}", digest(b"one"))))
         .await
         .unwrap();
     assert!(
-        verify(&f.dest, "", &second, None).await.is_err(),
+        verify_now(&f.dest, "", &second, None).await.is_err(),
         "verify passed without the file's object"
     );
 }
@@ -4566,7 +4569,7 @@ async fn prune_keeps_a_named_file_and_drops_an_unnamed_one() {
             .unwrap()
             .is_none()
     );
-    verify(&f.dest, "", &second, None).await.unwrap();
+    verify_now(&f.dest, "", &second, None).await.unwrap();
 }
 
 #[tokio::test]
@@ -4788,7 +4791,7 @@ async fn file_changed_after_actor_copy_restores_newer_than_its_row() {
     create(&f.args(), &source, "", &f.dest, "").await.unwrap();
     assert!(changed.load(Ordering::SeqCst));
     let id = latest(&f.dest, "").await.unwrap().unwrap();
-    verify(&f.dest, "", &id, None).await.unwrap();
+    verify_now(&f.dest, "", &id, None).await.unwrap();
     let run = load(&f.dest, "", &id).await.unwrap();
     assert!(array(&run.complete, "failed").unwrap().is_empty());
     let target: Store = Arc::new(object_store::memory::InMemory::new());
@@ -5039,8 +5042,8 @@ async fn a_run_with_a_floor_is_format_2_and_one_without_stays_format_1() {
 
     set_floor(&f.source, NINE).await;
     let id = f.create().await;
-    verify(&f.dest, "", &id, None).await.unwrap();
-    verify(&f.dest, "", &plain, None).await.unwrap();
+    verify_now(&f.dest, "", &id, None).await.unwrap();
+    verify_now(&f.dest, "", &plain, None).await.unwrap();
     let run = load(&f.dest, "", &id).await.unwrap();
     assert_eq!(run.complete["format"], 2);
     assert_eq!(run.apps[0]["floor"], "0.9");
@@ -6206,7 +6209,7 @@ async fn a_history_removed_during_a_backup_leaves_the_actor_out() {
     let run_id = create(&f.args(), &source, "", &f.dest, "")
         .await
         .unwrap_or_else(|e| panic!("{e:#}"));
-    verify(&f.dest, "", &run_id, None).await.unwrap();
+    verify_now(&f.dest, "", &run_id, None).await.unwrap();
     let run = load(&f.dest, "", &run_id).await.unwrap();
     let actors: Vec<String> = run
         .actors

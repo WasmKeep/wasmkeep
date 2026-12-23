@@ -41,6 +41,10 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   and is undone as before.
   [How long a restore takes](docs/deploy/backup-and-restore.md#how-long-a-restore-takes)
   has the measures and a rule of thumb ([#934](https://github.com/WasmKeep/wasmkeep/issues/934)).
+- **`wasmkeep backup verify` and `actor restore --from` read an archive of many
+  small objects 15 to 70 times faster,** the same way: up to 32 requests in
+  flight, and progress on stderr every 10 seconds
+  ([#944](https://github.com/WasmKeep/wasmkeep/pull/944)).
 - **`wasmkeep actor restore` needs every node of the app at 0.18,** stopped
   ones included (`wasmkeep cluster forget` removes one that is not coming
   back). Just after an upgrade or a node's start it first waits about 45

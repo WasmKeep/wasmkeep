@@ -570,7 +570,24 @@ first, then removed. The table's in-place row replaces as much as it restores.
   copy cut short is never a readable older state of it: the object its history
   starts from is written last.
 
-`backup verify` and `actor restore --from` still send one request at a time.
+**`backup verify` and `actor restore --from`** read the archive the same way
+from 0.18.0, within the same limits, and say every 10 seconds where they are.
+Measured as above
+([`2026-12-22-backup-verify-actor-restore-moto-200ms.csv`](../../bench/results/2026-12-22-backup-verify-actor-restore-moto-200ms.csv)):
+
+| Command | Archive | 0.17.6 | 0.18.0 |
+| --- | --- | --- | --- |
+| `backup verify` | 57 actors of 3 objects | 1 min 58 s | 4 s |
+| | One actor of 1,000 objects | 10 min 13 s | 9 s |
+| | 1,000 actors of one object | 13 min 37 s | 15 s |
+| | 10,000 actors of one object | not measured | 2 min 11 s |
+| | 6 databases of 300 MiB | 1 min 30 s | 1 min 35 s |
+| `actor restore --from`, until it filed its request | 1,000 actors of one object | 3 min 30 s | 13 s |
+| | 10,000 actors of one object | 33 min 58 s | 1 min 10 s |
+
+`verify` takes about (objects + actors) × *t* / 32. An actor restore reads the
+whole run's index, one request for each actor of the run, since nothing in it
+says where an actor is: about actors × *t* / 32, then the actor's own objects.
 
 In place, a verified backup of the old state is made first; `--force` may
 accept failed actors only in this undo backup. All successfully copied actors

@@ -56,7 +56,7 @@ async fn an_archive_copied_under_another_prefix_verifies_and_restores() {
     for prefix in ["", "elsewhere", "fleet/nested", "a/b"] {
         let copy: Store = Arc::new(object_store::memory::InMemory::new());
         copy_archive(&f.dest, &copy, prefix).await;
-        verify(&copy, prefix, &id, None).await.unwrap();
+        verify_now(&copy, prefix, &id, None).await.unwrap();
         let target: Store = Arc::new(object_store::memory::InMemory::new());
         restore::execute(
             &restore_args(&id, false),
@@ -116,20 +116,23 @@ async fn a_copy_never_reads_the_archive_it_was_copied_from() {
         let path = format!("copy/runs/{id}/{chunk}");
         let whole = read(&f.dest, &path, META_MAX).await.unwrap();
         put(&f.dest, &path, b"[]".to_vec(), true).await.unwrap();
-        let error = verify(&f.dest, "copy", &id, None).await.unwrap_err();
+        let error = verify_now(&f.dest, "copy", &id, None).await.unwrap_err();
         assert!(
             error.to_string().contains("manifest digest mismatch"),
             "{chunk}: {error:#}"
         );
         f.dest.delete(&Key::from(path.as_str())).await.unwrap();
-        assert!(verify(&f.dest, "copy", &id, None).await.is_err(), "{chunk}");
+        assert!(
+            verify_now(&f.dest, "copy", &id, None).await.is_err(),
+            "{chunk}"
+        );
         put(&f.dest, &path, whole, true).await.unwrap();
     }
     // The original gone: the copy verifies.
     for meta in list_bounded(&f.dest, "fleet/").await.unwrap().values() {
         f.dest.delete(&meta.location).await.unwrap();
     }
-    verify(&f.dest, "copy", &id, None).await.unwrap();
+    verify_now(&f.dest, "copy", &id, None).await.unwrap();
 }
 
 /// Moved or not, a run's chunks are its own: one name each, under the one
@@ -195,7 +198,7 @@ async fn a_moved_run_keeps_every_membership_check() {
         }
     }
     for prefix in ["fleet", "copy"] {
-        verify(&f.dest, prefix, &id, None).await.unwrap();
+        verify_now(&f.dest, prefix, &id, None).await.unwrap();
     }
 }
 
@@ -219,7 +222,7 @@ async fn a_moved_runs_file_chunks_stay_under_its_recorded_prefix() {
             let mut complete = whole.clone();
             complete["apps"][0]["sha256"] = json!(hash);
             rewrite_complete(&f.dest, prefix, &id, &complete).await;
-            let error = verify(&f.dest, prefix, &id, None).await.unwrap_err();
+            let error = verify_now(&f.dest, prefix, &id, None).await.unwrap_err();
             assert!(
                 error.to_string().contains("invalid/duplicate file chunk"),
                 "{prefix}, {other}: {error:#}"
@@ -258,18 +261,18 @@ async fn a_copy_is_continued_and_pruned() {
             .unwrap()
             .starts_with(&format!("copy/runs/{new}/files/"))
     );
-    verify(&f.dest, "copy", &old, None).await.unwrap();
-    verify(&f.dest, "copy", &new, None).await.unwrap();
+    verify_now(&f.dest, "copy", &old, None).await.unwrap();
+    verify_now(&f.dest, "copy", &new, None).await.unwrap();
     // Both runs kept, every reference of the moved one followed: nothing of
     // it is collected.
     prune::pin(&f.dest, "copy", &old).await.unwrap();
     prune::execute(&f.dest, "copy", 1, prune_time())
         .await
         .unwrap();
-    verify(&f.dest, "copy", &old, None).await.unwrap();
-    verify(&f.dest, "copy", &new, None).await.unwrap();
+    verify_now(&f.dest, "copy", &old, None).await.unwrap();
+    verify_now(&f.dest, "copy", &new, None).await.unwrap();
     // The original is untouched by the copy's life.
-    verify(&f.dest, "fleet", &old, None).await.unwrap();
+    verify_now(&f.dest, "fleet", &old, None).await.unwrap();
 }
 
 /// `prune` on a copy deletes what no kept run names, and only that: the
@@ -301,10 +304,10 @@ async fn prune_deletes_junk_beside_a_moved_run_and_keeps_the_run() {
         assert!(optional(&f.dest, gone).await.unwrap().is_none(), "{gone}");
     }
     assert!(load(&f.dest, "copy", &old).await.is_err());
-    verify(&f.dest, "copy", &kept, None).await.unwrap();
+    verify_now(&f.dest, "copy", &kept, None).await.unwrap();
     assert_eq!(
         list_bounded(&f.dest, "fleet/").await.unwrap().len(),
         original
     );
-    verify(&f.dest, "fleet", &old, None).await.unwrap();
+    verify_now(&f.dest, "fleet", &old, None).await.unwrap();
 }

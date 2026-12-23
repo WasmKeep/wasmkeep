@@ -400,3 +400,14 @@ impl ObjectStore for FailMutation {
         unreachable!()
     }
 }
+
+/// `backup verify` of an opened archive.
+pub(super) async fn verify_now(
+    store: &Store,
+    prefix: &str,
+    id: &str,
+    sample: Option<u64>,
+) -> anyhow::Result<()> {
+    let lanes = Lanes::many(wasmkeep_server::settle::Settle::new());
+    verify(store, prefix, id, sample, &lanes).await
+}

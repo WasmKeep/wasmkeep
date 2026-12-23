@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Times `wasmkeep backup restore` against moto with a delay added to every
+"""Times `wasmkeep backup restore`, or with `--command` `backup verify` or
+`actor restore --from` (one actor, its request filed and not waited for),
+against moto with a delay added to every
 request, for one or more builds of `wasmkeep`, and compares the buckets they
 write.
 
@@ -16,12 +18,15 @@ a bucket of its own. With `--in-place` it restores over the source, which is
 written again for each build. Requests are counted, and the most in flight, by the proxy that adds the
 delay. It needs `moto_server`, or `uvx`, and nothing of the network.
 `--compare` reads every object of both buckets and fails if they differ but
-for the operation's own ID.
+for the operation's own ID. For `verify` it compares the report each build
+left in the archive, for `actor-restore` the database each build staged.
 """
 
 import argparse
 import asyncio
 import csv
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -152,6 +157,15 @@ def same(one, two):
     return len(one)
 
 
+def left(moto, command):
+    """What `verify` reported, or a digest of what `actor restore` staged last."""
+    if command == "verify":
+        reports = [v for k, v in bucket(moto, "archive").items() if k.split("/")[-1] == "verified"]
+        return [{k: v for k, v in json.loads(report).items() if k != "at_ms"} for report in reports]
+    staged = [(k, v) for k, v in bucket(moto, "source").items() if "restores" in k.split("/") and k.endswith(".ltx")]
+    return sorted({hashlib.sha256(v).hexdigest() for _, v in staged})
+
+
 async def run(env, *command):
     """Runs a command to its end: its time and the most memory it held, in
     KiB. Not wait4's figure: that one starts from this process's own."""
@@ -179,6 +193,7 @@ async def main():
     parse.add_argument("--build", action="append", required=True, metavar="NAME=PATH")
     parse.add_argument("--shape", action="append", required=True, metavar="ACTORSxSEGMENTS[xMIB]")
     parse.add_argument("--delay-ms", type=float, default=200)
+    parse.add_argument("--command", choices=["restore", "verify", "actor-restore"], default="restore")
     parse.add_argument("--in-place", action="store_true", help="restore over the source itself")
     parse.add_argument("--compare", action="store_true")
     parse.add_argument("--port", type=int, default=5066)
@@ -230,19 +245,25 @@ async def main():
             actors, segments, mib = map(int, [*shape.split("x"), 0][:3])
             written = []
             for turn, (name, path) in enumerate(builds):
-                target = "source" if args.in_place else f"target-{turn}"
+                target = "source" if args.in_place or args.command == "actor-restore" else f"target-{turn}"
                 if turn == 0 or args.in_place:
                     await prepare(actors, segments, mib)
-                if not args.in_place:
+                if target != "source":
                     fresh(target)
                 proxy.reset()
                 proxy.delay = args.delay_ms / 1000
+                command = {
+                    "restore": ["backup", "restore", "--app", APP, "--bucket", f"s3://{target}"],
+                    "verify": ["backup", "verify"],
+                    "actor-restore": ["actor", "restore", "counter/a", "--app", APP, "--bucket", f"s3://{target}",
+                                      "--txid", segments, "--no-wait"],
+                }[args.command]
                 into = ["--in-place"] if args.in_place else []
-                took, peak = await run(env, path, "backup", "restore", "--from", "s3://archive", "--app", APP,
-                                       "--bucket", f"s3://{target}", *into)
+                took, peak = await run(env, path, *command, "--from", "s3://archive", *into)
                 proxy.delay = 0
                 row = {
                     "build": name,
+                    "command": args.command,
                     "actors": actors,
                     "objects": actors * segments,
                     "mib_each": mib,
@@ -256,9 +277,16 @@ async def main():
                 }
                 rows.append(row)
                 print(row, flush=True)
-                if args.compare:
+                if args.compare and args.command == "restore":
                     written.append(bucket(args.port, target))
+                elif args.compare:
+                    written.append(left(args.port, args.command))
             for other in written[1:]:
+                if args.command != "restore":
+                    if not other or other != written[0]:
+                        sys.exit(f"{shape}: the builds left different results: {written}")
+                    print(f"{shape}: the same result from both builds", flush=True)
+                    continue
                 print(f"{shape}: {same(written[0], other)} objects, the same in both buckets", flush=True)
     finally:
         os.killpg(moto.pid, 15)

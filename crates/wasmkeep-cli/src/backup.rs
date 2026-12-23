@@ -475,6 +475,21 @@ impl object_store::client::HttpConnector for Observed {
     }
 }
 
+/// The archive at `url` as [`crate::open_bucket_unchecked`] opens it, with
+/// every HTTP attempt recorded in `settle`.
+fn open_observed(
+    url: &str,
+    settle: &Arc<wasmkeep_server::settle::Settle>,
+) -> anyhow::Result<(Store, String)> {
+    let (bucket, prefix) = crate::parse_bucket(url)?;
+    let store = object_store::aws::AmazonS3Builder::from_env()
+        .with_bucket_name(bucket)
+        .with_http_connector(Observed(Arc::clone(settle)))
+        .build()
+        .with_context(|| format!("opening bucket {url}"))?;
+    Ok((Arc::new(store), prefix.to_owned()))
+}
+
 /// The store at `url` under `settings` and no others, with every mutating
 /// HTTP attempt recorded in `settle`. An endpoint that names `other_bucket`,
 /// the other side's, is refused as one that names `url`'s own.
@@ -720,12 +735,16 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                 Ok(())
             }
             Command::Verify(args) => {
-                let (store, prefix) = crate::open_bucket_unchecked(&args.from)?;
+                let settle = wasmkeep_server::settle::Settle::new();
+                let (store, prefix) = open_observed(&args.from, &settle)?;
                 let id = match &args.run {
                     Some(id) => id.clone(),
                     None => latest(&store, &prefix).await?.context("no latest run")?,
                 };
-                verify(&store, &prefix, id.trim(), args.sample).await
+                let lanes = Lanes::many(settle);
+                lanes
+                    .watched(verify(&store, &prefix, id.trim(), args.sample, &lanes))
+                    .await
             }
         }
     })
@@ -1295,10 +1314,15 @@ fn check_range_header(
     );
     Ok(())
 }
-async fn verify(store: &Store, prefix: &str, id: &str, sample: Option<u64>) -> anyhow::Result<()> {
-    let lanes = Lanes::one();
-    let run = load_in(store, prefix, id, &lanes).await?;
-    verify_mode(store, prefix, id, run, sample, false, true, &lanes)
+async fn verify(
+    store: &Store,
+    prefix: &str,
+    id: &str,
+    sample: Option<u64>,
+    lanes: &Lanes,
+) -> anyhow::Result<()> {
+    let run = load_in(store, prefix, id, lanes).await?;
+    verify_mode(store, prefix, id, run, sample, false, true, lanes)
         .await
         .map(drop)
 }
@@ -1400,6 +1424,8 @@ async fn verify_mode(
     let selected = sample.map_or(actors.len(), |n| {
         usize::try_from(n).unwrap_or(usize::MAX).min(actors.len())
     });
+    // How many objects a sample has is not known before it is read.
+    let objects = if sample.is_none() { objects } else { 0 };
     lanes.step("verifying the backup's actors", selected as u64, objects);
     let count = std::sync::atomic::AtomicUsize::new(0);
     lanes
@@ -1411,11 +1437,7 @@ async fn verify_mode(
                     lanes.did(1, 0);
                     return Ok(());
                 }
-                if lanes.width() == 1 {
-                    verify_actor(store, prefix, &actor).await?;
-                } else {
-                    verify_actor_in(lanes, store, prefix, &actor).await?;
-                }
+                verify_actor_in(lanes, store, prefix, &actor).await?;
                 count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 lanes.did(
                     1,
@@ -2752,6 +2774,10 @@ pub async fn execute_with_stores(
 /// Export one actor from a verified backup run for live actor restoration.
 /// Content hashes are checked before the normal history replay verifies LTX.
 /// Writes the run's pin to the archive, and nothing else.
+///
+/// The run's whole index is read, several requests at once: nothing in it
+/// says which part names an actor. The stores are the caller's, so a 503
+/// lowers the pace only once a read gave up; it is then made again alone.
 #[allow(clippy::too_many_arguments)]
 pub async fn export_actor(
     store: &Store,
@@ -2764,6 +2790,27 @@ pub async fn export_actor(
     point: history::Point,
     output: &std::path::Path,
 ) -> anyhow::Result<(history::Export, String)> {
+    let lanes = Lanes::many(wasmkeep_server::settle::Settle::new());
+    lanes
+        .watched(export_actor_in(
+            store, prefix, run_id, tenant, app, class, name, point, output, &lanes,
+        ))
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn export_actor_in(
+    store: &Store,
+    prefix: &str,
+    run_id: Option<&str>,
+    tenant: &str,
+    app: &str,
+    class: &str,
+    name: &str,
+    point: history::Point,
+    output: &std::path::Path,
+    lanes: &Lanes,
+) -> anyhow::Result<(history::Export, String)> {
     let id = match run_id {
         Some(id) => id.to_owned(),
         None => latest(store, prefix)
@@ -2771,7 +2818,7 @@ pub async fn export_actor(
             .context("backup has no complete run")?,
     };
     prune::pin(store, prefix, &id).await?;
-    let run = load(store, prefix, &id).await?;
+    let run = load_in(store, prefix, &id, lanes).await?;
     let (_, source_prefix) = crate::parse_bucket(text(&run.complete, "source")?)?;
     let suffix = format!(
         "state/{tenant}/{app}/actors/{class}/{}/",
@@ -2797,10 +2844,25 @@ pub async fn export_actor(
                 listing.segments.len() + listing.snapshots.len() == 1,
                 "invalid history key"
             );
-            let bytes = blob(store, prefix, object).await?;
-            charge(&mut total, bytes.len() as u64, SPOOL_MAX, "actor restore")?;
-            put(&local, &format!("{suffix}{tail}"), bytes, false).await?;
+            let size = number(object, "size")?;
+            charge(&mut total, size, SPOOL_MAX, "actor restore")?;
         }
+        lanes.step("reading the actor's history", 0, objects.len() as u64);
+        lanes
+            .each(objects, |(tail, object)| {
+                let (local, suffix) = (&local, &suffix);
+                async move {
+                    let bytes = lanes
+                        .carry(number(object, "size")?, async || {
+                            blob(store, prefix, object).await
+                        })
+                        .await?;
+                    put(local, &format!("{suffix}{tail}"), bytes, false).await?;
+                    lanes.did(0, 1);
+                    Ok(())
+                }
+            })
+            .await?;
         return history::export_raw(&local, &root, &address, point, output, MAX)
             .await
             .map(|export| (export, id))
