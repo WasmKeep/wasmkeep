@@ -9,18 +9,54 @@ The text under a version's heading is its GitHub release text
 
 ## 0.18.0 (unreleased)
 
-**Two things to check before you upgrade.** A node given a connection URL file
-that others can open does not start: Kubernetes and Docker Swarm mount a
-secret that way by default. And a guest can no longer call its own node's
-machine through a public address, such as the app's own URL behind a proxy
-there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find out, and the settings.
+**Backups of many small objects restore 10 to 30 times faster, and a restore in
+place that you cancel no longer loses your app's files.** SQL that runs past its
+limits stops sooner. **Two things can stop what works today:** a node does not start
+with a database URL file that others can open, which is how Kubernetes and Docker
+Swarm mount a secret by default, and an app no longer reaches its own node's machine
+through a public address. [Check both before you upgrade](docs/deploy/upgrading-to-0.18.md).
+
+### Breaking changes
+
+- **Make each `--connection` file private before you upgrade.** One that others
+  can open is refused, as `--env` files are: the node, or that app of a node
+  file, does not start, nor does `wasmkeep dev`. 0.17.5 and 0.17.6 warn of it
+  ([how to check](docs/deploy/upgrading-to-0.18.md#connection-files-others-can-open-are-refused),
+  [#914](https://github.com/WasmKeep/wasmkeep/pull/914)).
+- **Give `--allow-outbound ADDRESS` if an app calls a service on its own node's
+  machine,** its own public URL behind a proxy there included. Outbound HTTP to
+  the node's own addresses is refused without it, public ones too, and the node
+  logs the value to give. Calls between actors are not affected
+  ([#904](https://github.com/WasmKeep/wasmkeep/pull/904)).
+- **Copy a table called `_wasmkeep` to another name before you upgrade.** The name is reserved,
+  as names starting with `_wasmkeep_` are, for every kind of table, view, index
+  and trigger. A database that has one opens as before, but `CREATE TABLE IF NOT
+  EXISTS _wasmkeep`, `RENAME TO` and `RENAME COLUMN` on it are refused
+  ([how](docs/deploy/upgrading-to-0.18.md#a-table-named-_wasmkeep),
+  [#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
+- **Do not plan a `wasmkeep actor restore` during the upgrade:** it is refused
+  until every node of the app runs 0.18, stopped ones included (`wasmkeep cluster
+  forget` removes one that is not coming back). Just after an upgrade or a
+  node's start it first waits up to about 45 seconds, and says so. It waits 120
+  seconds for its outcome by default, not 60
+  ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
+- **Hold a sharded map before you restore one of its actors.** `wasmkeep actor
+  restore` refuses a shard, the keeper or the directory of a map that the deployed
+  configuration does not hold, or has held for less than 30 seconds, and says
+  what to do, in order. It also refuses a moment less than 30 seconds from a split
+  or a merge, held or not. `--accept-lost-writes` restores it all the same. A map
+  behaves as in 0.17 otherwise: without that order a restore can still lose
+  acknowledged writes
+  ([guide](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
+  [#939](https://github.com/WasmKeep/wasmkeep/pull/939)).
 
 ### Added
 
 - **An actor can tell that its caller was restored.** Calls between actors
   carry `x-wasmkeep-caller-incarnation` and `x-wasmkeep-incarnation`, set by
   the host: `actor restore` and a delete change the value, a failover or a
-  deploy does not ([calls between actors](docs/concepts.md#incarnations),
+  deploy does not. The SDKs' own patterns do not use them yet
+  ([calls between actors](docs/concepts.md#incarnations),
   [#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
 - **`wasmkeep_app_up`** on the metrics page: 0 for an app of a node file that
   does not run, which showed only in the log. With a count of its failed
@@ -28,133 +64,88 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 
 ### Changed
 
-- **A connection URL file others can open is refused,** as `--env` files are:
-  the node does not start, nor does `wasmkeep dev`. 0.17.5 and 0.17.6 warn of
-  it ([#914](https://github.com/WasmKeep/wasmkeep/pull/914)).
-- **Outbound HTTP to the node's own addresses is refused,** public ones
-  included; `--allow-outbound ADDRESS` allows one, and the node logs the value
-  to give. Calls between actors are not affected ([#904](https://github.com/WasmKeep/wasmkeep/pull/904)).
-- **`wasmkeep backup restore` is 10 to 45 times faster for many small objects,**
+- **`wasmkeep backup restore` is 10 to 30 times faster for many small objects,**
   measured at 200 ms a request: up to 32 requests are in flight instead of
-  one. Large databases gain less. It says every 10 seconds on stderr how many
-  actors and objects are done. It writes the same objects, and stops, resumes
-  and is undone as before.
-  [How long a restore takes](docs/deploy/backup-and-restore.md#how-long-a-restore-takes)
-  has the measures and a rule of thumb ([#934](https://github.com/WasmKeep/wasmkeep/issues/934)).
-- **`wasmkeep backup verify` and `actor restore --from` read an archive of many
-  small objects 15 to 70 times faster,** the same way: up to 32 requests in
-  flight, and progress on stderr every 10 seconds
-  ([#944](https://github.com/WasmKeep/wasmkeep/pull/944)).
+  one. Large databases gain little or nothing. It says every 10 seconds on
+  stderr where it is
+  ([measures and a rule of thumb](docs/deploy/backup-and-restore.md#how-long-a-restore-takes),
+  [#938](https://github.com/WasmKeep/wasmkeep/pull/938)).
+- **`wasmkeep backup verify` and `actor restore --from` read an archive of a
+  thousand small objects 15 to 65 times faster,** the same way. An archive with
+  many files can take longer to verify than before, since the files are now read
+  (below) ([#944](https://github.com/WasmKeep/wasmkeep/pull/944)).
 - **`wasmkeep backup restore --in-place` reads the backup's files before it
   removes anything,** and refuses a damaged one while the app is still whole.
-  Its undo run no longer counts on an archived copy that nobody has read.
   `--skip-file-bodies` leaves the check out
   ([#955](https://github.com/WasmKeep/wasmkeep/pull/955)).
-- **`wasmkeep actor restore` needs every node of the app at 0.18,** stopped
-  ones included (`wasmkeep cluster forget` removes one that is not coming
-  back). Just after an upgrade or a node's start it first waits about 45
-  seconds, and says so; it waits 120 seconds for its outcome by default,
-  not 60 ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
-- **`wasmkeep actor restore` refuses a shard, the keeper or the directory of a
-  sharded map while the map is not held** in the deployed configuration, and says
-  what to do, in order. It also refuses a moment less than 30 s from a split or a
-  merge, held or not. Restored alone while the map runs, one of them can cost
-  acknowledged writes. `--accept-lost-writes` restores it all the same. For any
-  other actor nothing is refused, but the command reads the latest state too
-  ([guide](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
-  [#939](https://github.com/WasmKeep/wasmkeep/pull/939)).
-- **During the upgrade, use the 0.18 command for `actor restore`.** An older
-  one still gets a restore done by an older node, uncounted. The restore
-  itself loses nothing; until a 0.18 node runs the actor, its calls do not
-  say that it was restored. The shards of a map do not use that yet: restore one
-  as on 0.17
-  ([guide](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
-  An actor restored before the upgrade gets a new
-  incarnation once, at its first event on 0.18
-  ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
 - **`--secrets-key` accepts root's file that its group can only read**
-  (`0440`, `0640`), the only way a non-root server can use one mounted by
-  Kubernetes. Whoever is in that group can read the key ([#918](https://github.com/WasmKeep/wasmkeep/pull/918)).
-- **`backup --to-env`, `--from-env` and `actor restore --from-env`** warn about
-  a file others can open, and refuse one over 1 MiB ([#914](https://github.com/WasmKeep/wasmkeep/pull/914)).
-- **The name `_wasmkeep` is reserved,** as names starting with `_wasmkeep_`
-  are: an actor cannot give it to a table, view, index, trigger or virtual
-  table, nor rename one onto it. A database that has such a table opens as
-  before, but `CREATE TABLE IF NOT EXISTS _wasmkeep`, `RENAME TO` and
-  `RENAME COLUMN` on it are now refused: create a new table from it and drop
-  the old one ([how](docs/deploy/upgrading-to-0.18.md#a-table-named-_wasmkeep))
-  ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
-- **`secrets set --file` and `secrets reset --from`** warn about a file
-  others can open, and still read it
-  ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
+  (`0440`, `0640`), so a server that is not root can use one mounted by
+  Kubernetes. Whoever is in that group can read the key
+  ([#918](https://github.com/WasmKeep/wasmkeep/pull/918)).
+- **Files of credentials and secrets given to a command are checked too.**
+  `backup --to-env`, `--from-env` and `actor restore --from-env` warn about one
+  that others can open, and refuse one over 1 MiB
+  ([#914](https://github.com/WasmKeep/wasmkeep/pull/914)). `secrets set --file`
+  and `secrets reset --from` warn ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
 
 ### Fixed
 
 - **`wasmkeep backup restore --abort` of a restore in place no longer loses the
-  app's files.** The app came back without a single one, and its nodes deleted
-  them within about an hour. An abort by an older command still does, even of a
-  restore that 0.18 began. If you aborted one, stop the app's nodes and see
+  app's files.** From 0.6.0 to 0.17.6 the app came back without a single one, and
+  its nodes deleted them within about an hour; its databases were not affected.
+  **Abort with 0.18 only:** an older command still loses them, even of a restore
+  that 0.18 began. If you aborted one, stop the app's nodes and see
   [#961](https://github.com/WasmKeep/wasmkeep/issues/961): it has the ways to get
   the files back ([#955](https://github.com/WasmKeep/wasmkeep/pull/955)).
-- **`wasmkeep backup verify` reads the files too.** It passed a file damaged at
-  the same size, or two files of one size put in each other's place: until
-  now it checked only that each was there. **Run it again on an archive you count
-  on.** It now downloads every file; `--skip-file-bodies` leaves them out, and
-  the last line says so. A run it refuses no longer keeps the report of an
-  earlier pass. A restore already refused such a file, but only as it copied
-  it ([#949](https://github.com/WasmKeep/wasmkeep/pull/949)).
-- **`backup restore --abort` with no restore in progress says that,** and no
-  longer that an abort is only safe in `prepare`
-  ([#949](https://github.com/WasmKeep/wasmkeep/pull/949)).
+- **`wasmkeep backup verify` reads the files too. Run it again on an archive you
+  count on.** Until now it checked only that each file was there with its size,
+  so it passed one damaged at the same size. A restore already refused such a
+  file, but only as it copied it. It now downloads every file;
+  `--skip-file-bodies` leaves them out. A run it refuses no longer keeps the
+  report of an earlier pass
+  ([#949](https://github.com/WasmKeep/wasmkeep/pull/949),
+  [#955](https://github.com/WasmKeep/wasmkeep/pull/955)).
 - **`wasmkeep backup restore --abort` no longer opens the app while one of its
   deletions can still land.** One the bucket did not answer, then sent again,
   could remove a key that a node started right after had written again. The
   command now waits first, up to 40 seconds, and only after a request without
-  an answer ([#944](https://github.com/WasmKeep/wasmkeep/pull/944)).
-- **A drain ends however long an actor's queue is.** With 30 s or more of
-  events always waiting, a node could try to hand an actor over again and
-  again and never report `drained`. The hand-over now keeps its place in the
-  queue, and after a minute the log names the actor.
-  [Draining a node](docs/cluster-operations.md#draining-a-node) says what a
-  slow drain looks like and what stopping the node early costs
-  ([#915](https://github.com/WasmKeep/wasmkeep/pull/915),
+  an answer ([#944](https://github.com/WasmKeep/wasmkeep/pull/944)). With no
+  restore in progress, it says that
+  ([#949](https://github.com/WasmKeep/wasmkeep/pull/949)).
+- **SQL stops closer to its CPU and time budgets,** checked at most once a
+  millisecond where a loop turns or a row is returned, no longer every 10,000
+  steps of SQLite. A statement of few slow steps ran far past them, and can now
+  fail where it used to end. **Neither budget bounds the computation of a single
+  row,** nor stops a sort before its end (seconds to tens of seconds on a large
+  table), in this version as in earlier ones ([security](docs/security.md),
+  [#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
+- **An event that is cut stops its running SQL statement,** which ran on for up
+  to 30 seconds while the caller, the actor's next event, a move or a drain
+  waited. A write cut this way is not committed, unless it had passed its last
+  check; its outcome is answered as unknown, as before. A single row and a sort
+  still run to their end ([#952](https://github.com/WasmKeep/wasmkeep/pull/952)).
+- **A drain ends however long an actor's queue is,** unless the queue stays full.
+  With 30 seconds or more of events always waiting, a node might never report
+  `drained`. After a minute the log now names the actor
+  ([a drain that takes long](docs/cluster-operations.md#draining-a-node),
+  [#915](https://github.com/WasmKeep/wasmkeep/pull/915),
   [#925](https://github.com/WasmKeep/wasmkeep/pull/925)).
 - **`wasmkeep actor move`: a request replaced by one to another node, or
   expired,** while its move waited no longer sends the actor to the first
   node ([#915](https://github.com/WasmKeep/wasmkeep/pull/915)).
-- **Files left behind by a deleted actor are removed on a quiet node too.**
-  When a delete cannot remove an actor's files at once, one node of the app
-  removes them later. In an app that enabled the recorded-head format, that
-  node skipped every idle actor until it had run an actor itself since its
-  start. If it ran none for about a day, the files stayed for good and counted
-  in the app's stored bytes. No file in use was affected. Files already left
-  that way stay ([#942](https://github.com/WasmKeep/wasmkeep/pull/942)).
+- **Files left behind by a deleted actor are removed on a quiet node too,** in an
+  app that enabled the recorded-head format. If the node that removes them ran no
+  actor for about a day, they stayed for good and counted in the app's stored
+  bytes. No file in use was affected. Files already left that way stay
+  ([#942](https://github.com/WasmKeep/wasmkeep/pull/942)).
 - **`--rebalance-by-load` (off by default): a node no longer gives away more
   actors than it holds above the cluster's fill** when its moves are slow
   ([#916](https://github.com/WasmKeep/wasmkeep/pull/916)).
-- **An app of a node file could fail to start with `cannot open witness store …:
-  Disk`,** rarely, when the last other app of the process was stopping at that
-  moment. It was tried again a second later, and nothing was lost. It now waits
-  for the store to be closed. The message names what failed, the path and the
-  system's error, and says when another process uses the data directory
+- **An app of a node file no longer fails its start with `cannot open witness
+  store …: Disk`** when the last other app of the process was stopping at that
+  moment. It was rare, tried again a second later, and nothing was lost. The
+  message now says what failed, and when another process uses the data directory
   ([#950](https://github.com/WasmKeep/wasmkeep/pull/950)).
-- **SQL stops closer to its CPU and time budgets.** They were looked at every
-  10,000 steps of SQLite, so a statement of few slow steps, such as a function
-  over a large value in each row, ran far past them. They are now checked
-  where a loop turns or a row is returned, at most once a millisecond.
-  **Neither budget bounds the computation of a single row,** nor stops a sort
-  before its end (seconds to tens of seconds on a large table), in this version
-  as in earlier ones ([security](docs/security.md))
-  ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
-- **An event that is cut stops its running SQL statement.** When its wall
-  clock ended, the node lost the actor's lease, a clean stop reached its
-  deadline or replication stopped (the last two for batched classes), the
-  statement ran on, up to 30 s from its own start, and the caller's answer,
-  the actor's next event, a move and a drain waited for it. A write cut this
-  way is not committed, unless it had passed its last check; its outcome is
-  answered as unknown, as before. The computation of a single row and a sort
-  still run to their end
-  ([#952](https://github.com/WasmKeep/wasmkeep/pull/952)).
 - **A client's `x-wasmkeep-forwarded` header changes nothing** on a node's
   public port, unless the node takes plain HTTP from other nodes: the request
   is routed and counted by the ingress limits as any other, and the actor does

@@ -1,8 +1,9 @@
 # 0048. WASI 0.3 beside 0.2
 
-- Status: proposed (2026-11-30), amended (2026-12-05), not built. Not
+- Status: proposed (2026-11-30), amended (2026-12-05). Not
   ready for `0.12` ([section 12](#12-the-answer-on-2026-11-30)). An
-  experimental world, opted into per node, is planned for `0.13`
+  experimental world, opted into per node, was planned for `0.13` and
+  shipped in `0.14.0`; the rest is not built
   ([amendment of 2026-12-05](#amendment-of-2026-12-05-an-experimental-world-before-wasmtime-calls-it-ready)).
 - Milestone: `0.11.0` for this record and the trial behind it; `0.13.0`
   for the experimental world; the world without "experimental" not

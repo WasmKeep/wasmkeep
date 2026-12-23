@@ -11,9 +11,14 @@ upgrading page of the release you move to says
 [0.12.0](deploy/upgrading-to-0.12.md), [0.13.0](deploy/upgrading-to-0.13.md),
 [0.14.0](deploy/upgrading-to-0.14.md), [0.15.0](deploy/upgrading-to-0.15.md),
 [0.16.0](deploy/upgrading-to-0.16.md), [0.17](deploy/upgrading-to-0.17.md),
-[0.18](deploy/upgrading-to-0.18.md), not released yet):
+[0.18](deploy/upgrading-to-0.18.md)):
 it is the rule for that release, and this page does not override it.
 
+- **From 0.17.6 to 0.18.0: one node at a time, or stop every node**, with each
+  app finalized at 0.17 first. Some settings and apps that work on 0.17 stop
+  working: [upgrading to 0.18](deploy/upgrading-to-0.18.md) says how to find
+  out before the first node. Until every node runs 0.18, no single actor can be
+  restored. Finalize once you will not go back.
 - **From 0.16.1 to the latest 0.17, or between 0.17 patches: one node at a
   time.** [Upgrading to 0.17](deploy/upgrading-to-0.17.md) lists the
   pairs that were tested and the tracing configuration change in 0.17.1.

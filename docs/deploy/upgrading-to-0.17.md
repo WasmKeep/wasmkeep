@@ -22,7 +22,7 @@ same sources apply. After an upgrade to 0.17.6, a node removes what the deletes
 of the last 25 hours left of their actors' files, and an actor idle past its
 limit in a bucket with a prefix may expire soon. 0.17.5 warns at start about a `--connection` file that
 other users can open, as a secret mounted by Kubernetes or Docker Swarm is
-by default; 0.18 will refuse it, so fix its mode now
+by default; 0.18 refuses it, so fix its mode now
 ([secret files in a container](where-to-run.md#secret-files-in-a-container)).
 From 0.16.1, go straight to the latest patch. A patch upgrade within 0.17 does not
 change the app's upgrade floor. The 0.16-to-0.17 finalization and backfill
