@@ -1850,8 +1850,17 @@ async fn without_the_recorded_head_an_idle_actor_is_not_acquired_and_its_record_
             .body,
         "touched"
     );
-    // Hibernated: its record names nobody.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Hibernated: its record names nobody. Waited for, not timed: on a slow
+    // machine the release came after a fixed pause, and its write was taken
+    // for an acquisition by the sweep.
+    eventually("the actor is released", async || {
+        owner_record(&store, "idle")
+            .await
+            .split(|b| *b == b'\n')
+            .nth(1)
+            .is_some_and(|holder| holder.starts_with(b"- "))
+    })
+    .await;
     let owner = object_store::path::Path::from("state/default/default/owners/blob/idle");
     let before = store.head(&owner).await.unwrap().last_modified;
     let id = sha256_hex(b"idle");
