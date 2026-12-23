@@ -546,6 +546,7 @@ Usage: `wasmkeep actor restore [OPTIONS] --bucket <BUCKET> <ACTOR>`
 | `--if-head <IF_HEAD>` |  | Refuse if the owner's flushed head changed (GEN:TXID) |
 | `--wait <WAIT>` | `120` | Seconds to wait for an outcome (maximum 3000); requests expire after 50 minutes |
 | `--no-wait` |  | Return immediately; the request remains live for 50 minutes |
+| `--accept-lost-writes` |  | Restore a shard, the keeper or the directory of a sharded map though the map is not held, or to a moment in the middle of a split or a merge: acknowledged writes can be lost, and two shards can serve one range |
 
 #### `wasmkeep actor accept-loss`
 

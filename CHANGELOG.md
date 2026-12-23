@@ -46,6 +46,14 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   back). Just after an upgrade or a node's start it first waits about 45
   seconds, and says so; it waits 120 seconds for its outcome by default,
   not 60 ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
+- **`wasmkeep actor restore` refuses a shard, the keeper or the directory of a
+  sharded map while the map is not held** in the deployed configuration, and says
+  what to do, in order. It also refuses a moment less than 30 s from a split or a
+  merge, held or not. Restored alone while the map runs, one of them can cost
+  acknowledged writes. `--accept-lost-writes` restores it all the same. For any
+  other actor nothing is refused, but the command reads the latest state too
+  ([guide](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
+  [#939](https://github.com/WasmKeep/wasmkeep/pull/939)).
 - **During the upgrade, use the 0.18 command for `actor restore`.** An older
   one still gets a restore done by an older node, uncounted. The restore
   itself loses nothing; until a 0.18 node runs the actor, a restored shard of

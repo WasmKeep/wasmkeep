@@ -694,6 +694,23 @@ known ways, and `check` does not see all of them
   last copy as soon as the hold is gone. If `check` does not get clean, stay held:
   export the shards it names, and restore again to another such moment.
 
+From 0.18, `wasmkeep actor restore` refuses a shard, the keeper or the directory
+of a map in three cases, says why, and writes nothing:
+
+- the deployed configuration of the shards' class does not hold the map;
+- it does, but was deployed less than 30 s ago;
+- a split or a merge ran less than 30 s from the moment you chose, held or not. It
+  then offers a moment before and one after, if this actor's history has them.
+
+It knows such an actor by the tables in its database, and the changes by the
+actor's own state and the keeper's list. It says so when it cannot tell: a moment
+older than that list, a keeper that was itself put back (known since 0.18 only), a
+state that cannot be read. **It does not see a node's own `--env`, nor a secret:** a
+`WASMKEEP_SHARD_HOLD` there wins over the deployed one, and can lift the hold.
+
+`--accept-lost-writes` restores all the same. The only restores that need it with
+the map held are those of [what is left to you](#what-is-left-to-you).
+
 Rows lost this way stay in the history of the shard that had them, as long as it
 is retained: `wasmkeep actor export` reads an earlier moment.
 
@@ -791,8 +808,14 @@ is retained: `wasmkeep actor export` reads an earlier moment.
    run it again if it says a move is still running.
 5. **Deploy without the hold** once `check` is clean.
 
+### What is left to you
+
 What `repair` leaves in the report is yours. Do this by hand, then run
 `check` again:
+
+(Some of these put a shard back into a change, or beside one. `wasmkeep actor
+restore` refuses such a moment, since it is a mistake anywhere else. Here it is the
+way: keep the map held, and give `--accept-lost-writes`.)
 
 | Line | What to do |
 | --- | --- |

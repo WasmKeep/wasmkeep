@@ -22,6 +22,7 @@ mod diagnose;
 mod new_cmd;
 mod node_file;
 mod project;
+mod restore_guard;
 mod secrets_cmd;
 mod serve;
 mod serve_many;
