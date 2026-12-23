@@ -6,11 +6,15 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 ## Unreleased
 
+[Full notes](docs/changelog/unreleased.md)
+
+## 0.18.1 (2026-12-23)
+
 - Upgrade soon if your actors write with `RETURNING`: since 0.1.0, such a write could answer an error and be there all the same, so trying again could write twice.
 - Upgrade soon if they group writes with `SAVEPOINT`: after an error at the end of the group, its first part could be lost while a later part was kept.
 - A big room's clients are disconnected less often after a node restarts, and idle actors expire on a very slow bucket too.
 
-[Full notes](docs/changelog/unreleased.md)
+[Full notes](docs/changelog/0.18.1.md)
 
 ## 0.18.0 (2026-12-23)
 
@@ -170,17 +174,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.10.1.md)
 
-## 0.10.0 (2026-11-30)
-
-- **Breaking:** an edge of a big room that you move by hand goes back to its home node after a minute. Start nodes with `--no-rebalance` to place edges yourself.
-- One slow renewal no longer makes a node lose its actors, and a late `wasmkeep cluster fence` no longer frees those of a running node.
-- Rebuild room apps with the 0.10.0 Rust or TypeScript SDK, or clients that reconnect can be refused for a minute or more.
-- The leases that stopped nodes leave behind are removed without an operator, once the upgrade is finalized.
-
-[Full notes](docs/changelog/0.10.0.md)
-
 ## Older versions
 
+- [0.10.0](docs/changelog/0.10.0.md) (2026-11-30, breaking): An edge of a big room that you move by hand goes back to its home node after a minute. Start nodes with `--no-rebalance` to place edges yourself. One slow renewal no longer makes a node lose its actors, and a late `wasmkeep cluster fence` no longer frees those of a running node.
 - [0.9.2](docs/changelog/0.9.2.md) (2026-11-28): `wasmkeep cluster upgrade finalize` works with every node stopped. Only the `wasmkeep` that runs it needs 0.9.2.
 - [0.9.1](docs/changelog/0.9.1.md) (2026-11-28): Tagged, not released: 0.9.2 carries its changes.
 - [0.9.0](docs/changelog/0.9.0.md) (2026-11-26, breaking): Go through 0.8 first, and upgrade backup jobs too: 0.8 cannot read a backup made once the upgrade is finalized. A cluster can be upgraded one node at a time.
