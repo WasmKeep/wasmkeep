@@ -1,4 +1,5 @@
 //! Bucket-only operator restore staging and outcome waiting (ADR 0033).
+use crate::restore_guard;
 use anyhow::{Context, bail, ensure};
 use clap::Args;
 use wasmkeep_cluster::{
@@ -40,7 +41,13 @@ pub(crate) struct RestoreArgs {
     /// Return immediately; the request remains live for 50 minutes.
     #[arg(long)]
     no_wait: bool,
+    /// Restore a shard, the keeper or the directory of a sharded map though the map is not held, or to a moment in the middle of a split or a merge: acknowledged writes can be lost, and two shards can serve one range.
+    #[arg(long)]
+    accept_lost_writes: bool,
 }
+
+/// The largest database the command reads.
+const LARGEST: u64 = 2 << 30;
 
 pub(crate) fn run(args: &RestoreArgs) -> anyhow::Result<()> {
     let ((tenant, app), class, name) = crate::move_target(&args.actor, args.app.as_ref())?;
@@ -164,21 +171,90 @@ async fn execute(
         (export, format!("backup {id}"))
     } else {
         (
-            history::export_raw(&store, &root, &address, point, &path, 2 << 30).await?,
+            history::export_raw(&store, &root, &address, point, &path, LARGEST).await?,
             "live".to_owned(),
         )
     };
-    let (bytes, page_size, checksum) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let mut db = storage.open(&class, &name)?;
-        db.start_capture()?;
-        let all = db.snapshot()?;
-        Ok((
-            all.to_ltx(1, export.position.txid, export.timestamp_ms)?,
-            all.page_size,
-            all.post_apply.value(),
-        ))
-    })
-    .await??;
+    let (bytes, page_size, checksum, member) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut db = storage.open(&class, &name)?;
+            // Not an error of the restore: an app's own table can bear one of
+            // these names.
+            let member = restore_guard::member(&mut db, &class, &name);
+            db.start_capture()?;
+            let all = db.snapshot()?;
+            Ok((
+                all.to_ltx(1, export.position.txid, export.timestamp_ms)?,
+                all.page_size,
+                all.post_apply.value(),
+                member,
+            ))
+        })
+        .await??;
+    let app_ref = wasmkeep_server::apps::AppRef::new(store.clone(), &prefix, &tenant, &app);
+    // Before anything is written. The staged copy on disk is done with.
+    drop(temp);
+    let of = || {
+        let (class, name) = (address.class().to_owned(), address.name().to_owned());
+        move |db: &mut wasmkeep_storage::ActorDb| restore_guard::member(db, &class, &name)
+    };
+    let member = match member {
+        Ok(Some(member)) => Ok(Some(member)),
+        // What it is now; not whether a change ran at the moment asked for.
+        then => {
+            let now = read_at(&store, &root, &address, Point::Head, of()).await;
+            match now {
+                Ok(Some(mut m)) => {
+                    m.changing = false;
+                    Ok(Some(m))
+                }
+                // Neither shows a part: what could not be read then is said.
+                Ok(None) => then,
+                Err(e) => Err(e),
+            }
+        }
+    };
+    let member = member.unwrap_or_else(|e| {
+        let actor = address.to_string();
+        eprintln!("{}", restore_guard::unknown(&actor, &e.to_string()));
+        None
+    });
+    if let Some(member) = member {
+        let (class, map) = member.keeper();
+        let keeper = wasmkeep_runtime::ActorAddress::new(&tenant, class, map)?;
+        let list = restore_guard::Changes::of;
+        let changes = read_at(&store, &root, &keeper, Point::Head, list).await;
+        let moment = restore_guard::Moment {
+            ms: match point {
+                Point::At(ms) => ms,
+                _ => export.timestamp_ms,
+            },
+            changes: changes.map_err(|e| e.to_string()),
+        };
+        // Offered only if this actor's history has it, and by its database
+        // too no change ran then. An archive's history is another.
+        let mut others = moment.others(&member, restore_guard::now_ms());
+        for other in &mut others {
+            let Some(ms) = other.filter(|_| archive.is_none() && !args.accept_lost_writes) else {
+                *other = None;
+                continue;
+            };
+            let then = read_at(&store, &root, &address, Point::At(ms), of()).await;
+            if !matches!(then, Ok(Some(m)) if !m.changing) {
+                *other = None;
+            }
+        }
+        let asked = restore_guard::Asked {
+            app: &app_ref,
+            app_name: &served,
+            bucket: &args.bucket,
+            actor: &format!("{}/{}", address.class(), address.name()),
+            moment,
+            others,
+            accepted: args.accept_lost_writes,
+        };
+        restore_guard::check(&asked, &member).await?;
+    }
     let id = control::new_request_id();
     let key = control::checked_restore_key(&root, address.class(), address.name(), &id)?;
     let request = wasmkeep_cluster::actor_restore::Request {
@@ -191,7 +267,6 @@ async fn execute(
         checksum,
         if_head,
     };
-    let app_ref = wasmkeep_server::apps::AppRef::new(store.clone(), &prefix, &tenant, &app);
     // The database first: a node may read the request as soon as it is there.
     let staged = format!("{key}.ltx");
     let filed = async {
@@ -217,6 +292,30 @@ async fn execute(
     }
     println!("Operation ID: {id}");
     wait(args, &keys, &key, &id, Some(export.position)).await
+}
+
+/// What `read` finds in an actor's database as it was at `point`.
+async fn read_at<T: Send + 'static>(
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    root: &StateRoot,
+    address: &wasmkeep_runtime::ActorAddress,
+    point: Point,
+    read: impl FnOnce(&mut wasmkeep_storage::ActorDb) -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let temp = wasmkeep_cli::private_tempdir()?;
+    let storage = wasmkeep_storage::Storage::new(
+        wasmkeep_storage::StorageConfig::new(temp.path()),
+        wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: address.tenant().to_owned(),
+        },
+    );
+    let (class, name) = (address.class().to_owned(), address.name().to_owned());
+    let path = storage.db_path(&class, &name);
+    std::fs::create_dir_all(path.parent().context("scratch path has no parent")?)?;
+    history::export_raw(store, root, address, point, &path, LARGEST).await?;
+    tokio::task::spawn_blocking(move || read(&mut storage.open(&class, &name)?)).await?
 }
 
 /// What the command says while a restore has not started.
@@ -351,6 +450,7 @@ mod tests {
             if_head: None,
             wait: 0,
             no_wait: true,
+            accept_lost_writes: false,
         };
         let old = Path::from("nodes/old");
         store.put(&old, b"wasmkeep-node 3\nlive test\n0\nold\nhttp://old\n0.4.2\nt/a\n\n\nserving\n\ntake ends restore\n".to_vec().into()).await.unwrap();
@@ -403,6 +503,162 @@ mod tests {
         assert!(request.source.starts_with("live "));
     }
 
+    /// Put back to before the map knew it, a shard's staged database has
+    /// none of the shard tables: its latest state says what it is. When that
+    /// cannot be read, the restore, which may be the way to mend it, goes on.
+    #[tokio::test]
+    async fn a_shard_put_back_to_before_its_map_is_known_by_its_latest_state() {
+        // Its staged database holds none of the tables, or one of the app's
+        // own that bears such a name.
+        for own in ["data", "wasmkeep_shard_keeper"] {
+            put_back_to_before_its_map(own).await;
+        }
+    }
+    async fn put_back_to_before_its_map(own: &str) {
+        use object_store::{ObjectStoreExt as _, path::Path};
+        let store: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let temp = tempfile::tempdir().unwrap();
+        let state = wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "t".into(),
+        };
+        let config = wasmkeep_storage::StorageConfig::new(temp.path());
+        let mut db = wasmkeep_storage::Storage::new(config, state)
+            .open("kv", "users.1")
+            .unwrap();
+        let put = async |file: &str, bytes: Vec<u8>| {
+            let key = Path::from(format!("state/t/a/actors/kv/users.1/{file}.ltx"));
+            store.put(&key, bytes.into()).await.unwrap();
+        };
+        db.exec(&format!("CREATE TABLE {own} (n INTEGER)"), &[])
+            .unwrap();
+        db.start_capture().unwrap();
+        let first = db.snapshot().unwrap().to_ltx(1, 1, 1).unwrap();
+        put("snapshot/0000000000000001-0000000000000001", first).await;
+        let table = "CREATE TABLE wasmkeep_shard_meta (id INTEGER PRIMARY KEY)";
+        let row = "INSERT INTO wasmkeep_shard_meta VALUES (1)";
+        db.exec(table, &[]).unwrap();
+        db.exec(row, &[]).unwrap();
+        // A change runs now, not at the moment asked for.
+        let change = "CREATE TABLE wasmkeep_shard_change (id INTEGER PRIMARY KEY)";
+        db.exec(change, &[]).unwrap();
+        db.exec("INSERT INTO wasmkeep_shard_change VALUES (1)", &[])
+            .unwrap();
+        let second = db.take_changes().unwrap().unwrap();
+        let second_file = "wal/0000000000000002-0000000000000001-0000000000000001";
+        put(second_file, second.to_ltx(2, 2, 2).unwrap()).await;
+        let args = RestoreArgs {
+            resume: None,
+            actor: "kv/users.1".into(),
+            app: Some(("t".into(), "a".into())),
+            bucket: "s3://test".into(),
+            txid: Some(1),
+            at: None,
+            from: None,
+            from_env: None,
+            run: None,
+            if_head: None,
+            wait: 0,
+            no_wait: true,
+            accept_lost_writes: false,
+        };
+        let restore = async || {
+            let (kv, name) = ("kv".into(), "users.1".into());
+            let (t, a, none) = ("t".into(), "a".into(), String::new());
+            let point = Point::Txid(1);
+            execute(
+                &args,
+                None,
+                store.clone(),
+                none,
+                t,
+                a,
+                kv,
+                name,
+                point,
+                None,
+            )
+            .await
+        };
+        let keys =
+            wasmkeep_cluster::object_store::ObjectStoreBucket::new(store.clone(), String::new());
+        let requests = async || keys.list_keys("state/t/a/restores/").await.unwrap().len();
+        let refused = restore().await.unwrap_err().to_string();
+        assert!(
+            refused.contains("kv/users.1 is a shard of the sharded map users"),
+            "{refused}"
+        );
+        assert!(!refused.contains("At the moment you chose"), "{refused}");
+        assert_eq!(requests().await, 0);
+        put(second_file, b"not a database".to_vec()).await;
+        restore().await.unwrap();
+        assert!(requests().await > 0);
+    }
+
+    /// An app's own table can bear a name of the shards': the restore says
+    /// that it could not check, and goes on, with no flag.
+    #[tokio::test]
+    async fn a_table_of_the_apps_own_is_no_error_of_the_restore() {
+        use object_store::{ObjectStoreExt as _, path::Path};
+        for name in ["wasmkeep_shard_keeper", "wasmkeep_directory_map"] {
+            let store: std::sync::Arc<dyn object_store::ObjectStore> =
+                std::sync::Arc::new(object_store::memory::InMemory::new());
+            let temp = tempfile::tempdir().unwrap();
+            let state = wasmkeep_storage::StateDir {
+                dir: "actors".into(),
+                scratch: "scratch".into(),
+                tenant: "t".into(),
+            };
+            let config = wasmkeep_storage::StorageConfig::new(temp.path());
+            let mut db = wasmkeep_storage::Storage::new(config, state)
+                .open("notes", "a")
+                .unwrap();
+            db.exec(&format!("CREATE TABLE {name} (note TEXT)"), &[])
+                .unwrap();
+            db.start_capture().unwrap();
+            let bytes = db.snapshot().unwrap().to_ltx(1, 1, 1).unwrap();
+            let file = "state/t/a/actors/notes/a/snapshot/0000000000000001-0000000000000001.ltx";
+            store.put(&Path::from(file), bytes.into()).await.unwrap();
+            let args = RestoreArgs {
+                resume: None,
+                actor: "notes/a".into(),
+                app: Some(("t".into(), "a".into())),
+                bucket: "s3://test".into(),
+                txid: Some(1),
+                at: None,
+                from: None,
+                from_env: None,
+                run: None,
+                if_head: None,
+                wait: 0,
+                no_wait: true,
+                accept_lost_writes: false,
+            };
+            let (t, a, none) = ("t".into(), "a".into(), String::new());
+            let (class, actor) = ("notes".into(), "a".into());
+            let point = Point::Txid(1);
+            execute(
+                &args,
+                None,
+                store.clone(),
+                none,
+                t,
+                a,
+                class,
+                actor,
+                point,
+                None,
+            )
+            .await
+            .unwrap();
+            let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(store, String::new());
+            let filed = keys.list_keys("state/t/a/restores/").await.unwrap();
+            assert!(!filed.is_empty(), "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn stable_id_actor_restore_timeout_finish_recreate_resume() {
         use object_store::{ObjectStoreExt as _, path::Path};
@@ -427,6 +683,7 @@ mod tests {
             if_head: None,
             wait: 0,
             no_wait: false,
+            accept_lost_writes: false,
         };
         let run = || {
             execute(
@@ -528,6 +785,7 @@ mod tests {
             if_head: None,
             wait: 5,
             no_wait: false,
+            accept_lost_writes: false,
         };
         wait(&args, &keys, &request, "0123456789abcdef", None)
             .await
@@ -553,6 +811,7 @@ mod tests {
             if_head: None,
             wait: 5,
             no_wait: false,
+            accept_lost_writes: false,
         };
         let error = wait(
             &args,
@@ -587,6 +846,7 @@ mod tests {
             if_head: None,
             wait: 0,
             no_wait: true,
+            accept_lost_writes: false,
         };
         assert!(
             execute(

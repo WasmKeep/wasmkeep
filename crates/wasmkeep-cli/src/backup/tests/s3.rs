@@ -29,6 +29,13 @@ struct Log {
     /// Multipart uploads neither completed nor aborted: their key and parts.
     uploads: BTreeMap<String, (String, BTreeMap<u32, Vec<u8>>)>,
     next_upload: u32,
+    /// More requests at once than this are told to slow down.
+    most: Option<usize>,
+    now: usize,
+    /// The next deletion is answered 503.
+    slow_delete: bool,
+    /// The next PUT under this prefix takes 3 s.
+    slow_put: Option<String>,
 }
 
 /// Where a multipart upload fails.
@@ -108,6 +115,22 @@ impl S3 {
         self.log.lock().unwrap().fail_puts = prefix.map(str::to_owned);
     }
 
+    /// Answers 503 `SlowDown` to every request past `most` at once, and
+    /// takes 20 ms for each of the others.
+    pub fn throttle(&self, most: usize) {
+        self.log.lock().unwrap().most = Some(most);
+    }
+
+    /// Answers 503 to the next deletion, once.
+    pub fn slow_next_delete(&self) {
+        self.log.lock().unwrap().slow_delete = true;
+    }
+
+    /// Takes 3 s, then answers, for the next PUT under `prefix`, once.
+    pub fn stall_next_put(&self, prefix: &str) {
+        self.log.lock().unwrap().slow_put = Some(prefix.to_owned());
+    }
+
     pub fn fail_upload(&self, fail: Option<FailUpload>) {
         self.log.lock().unwrap().fail_upload = fail;
     }
@@ -185,12 +208,34 @@ impl S3 {
                     .as_ref()
                     .is_some_and(|prefix| key.as_ref().is_some_and(|key| key.starts_with(prefix)))
         };
+        let most = {
+            let mut log = self.log.lock().unwrap();
+            log.now += 1;
+            if query.starts_with("delete") && std::mem::take(&mut log.slow_delete) {
+                Some(true)
+            } else {
+                log.most.map(|most| log.now > most)
+            }
+        };
+        let stalled = {
+            let mut log = self.log.lock().unwrap();
+            let slow = |prefix: &String| key.as_ref().is_some_and(|k| k.starts_with(prefix));
+            method == "PUT" && log.slow_put.take_if(|prefix| slow(prefix)).is_some()
+        };
+        if stalled {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+        if most == Some(false) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         let (status, extra, reply) = match key {
+            _ if most == Some(true) => error("503 Slow Down", "SlowDown"),
             Some(key) if signed && !failing => {
                 self.answer(&method, &key, query, &headers, body).await
             }
             _ => error("403 Forbidden", "AccessDenied"),
         };
+        self.log.lock().unwrap().now -= 1;
         // A HEAD's length is its object's; it has no body.
         let mut out = format!(
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",

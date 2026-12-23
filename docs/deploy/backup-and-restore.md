@@ -475,7 +475,12 @@ delete --recreate` and the abort path's fixed waits rely on the same bound.
 restore failed. It guards against a request of this restore that got no
 answer (a timeout, a connection error, a 5xx, 408 or 429 status, or a request
 cut short) landing later. A late deletion of `restoring`, for example, could
-otherwise remove the fence of the next restore. The command records every
+otherwise remove the fence of the next restore. From 0.18.0, a restore
+also settles before it removes `restoring`, so that a write of its own cannot
+land on what a node has written since, and one in place settles between
+removing the old state and writing the new, so that a late deletion cannot
+take an object just written. Each waits up to 40 seconds, and only after a
+request that got no answer. The command records every
 mutating HTTP attempt to the target and archive buckets, including the retries
 the S3 client makes on its own. An answered request was applied or refused, so
 it cannot land later. If every one was answered, the lock is released at once.
@@ -486,6 +491,84 @@ A restore into an empty root of a stopped cluster therefore runs for as long
 as its copy and verification take.
 A restore right after the app's nodes stopped still waits up to 41 seconds
 after the bucket stored their last lease write. `--abort` keeps its two fixed 40 second waits, below.
+
+### How long a restore takes
+
+From 0.18.0 a restore keeps up to 32 requests in flight, to the archive and the
+target together, its undo run included; before, it sent one at a time. Measured
+on one machine against moto, with 200 ms added to every request (what a PUT to
+a bucket in another region can take), 0.17.6 and 0.18.0 restoring the same app
+([`bench/results/2026-12-22-backup-restore-moto-200ms.csv`](../../bench/results/2026-12-22-backup-restore-moto-200ms.csv),
+made by `bench/restore.py`):
+
+| Restored | Objects | 0.17.6 | 0.18.0 |
+| --- | --- | --- | --- |
+| 57 actors of 3 objects | 171 | 4 min 25 s | 26 s |
+| One actor with a history of 1,000 objects | 1,000 | 20 min 38 s | 48 s |
+| 1,000 actors of one object | 1,000 | 30 min 47 s | 60 s |
+| 10,000 actors of one object | 10,000 | about 5 h (*) | 6 min 47 s |
+| 200 actors of one object, in place | 200 | 15 min 31 s | 55 s |
+| 24 databases of 40 MiB | 24 | 2 min 17 s | 1 min 32 s |
+| 6 databases of 300 MiB | 6 | 2 min 33 s | 2 min 22 s |
+
+(*) Not timed: the 90,000 requests it sends one after the other, counted, at
+200 ms each. Both versions wrote the same objects, byte for byte, apart from
+the restore's own ID.
+
+**The gain is in the number of objects, not in their size.** Many actors, or a
+long history, restore many times faster. Large databases do not: one over 32
+MiB travels alone and is verified alone, so a few very large databases take as
+long as before.
+
+**Rule of thumb**, with *t* the time your bucket takes to answer one small
+request:
+
+> 100 × *t*, then (4 × objects + 2 × actors) × *t* / 32
+
+At 200 ms, that is 20 s, then 25 s for each 1,000 objects and 12 s for each
+1,000 actors: a little over an hour for 100,000 actors of one object (a run
+that size was not measured). The first part
+is what the restore does in a fixed order, a request at a time, whatever the
+size of the app: its fence, its checks of the app's nodes and its floors. The
+second is each object read from the archive to verify the run, copied, and read
+back from the target. Add the size of the databases over your bandwidth, four
+times (three downloads and an upload), and the quiet wait above if the app's
+nodes have just stopped.
+
+**In place** takes longer: the state being replaced is backed up and verified
+first, then removed. The table's in-place row replaces as much as it restores.
+
+- **Where it is** goes to stderr every 10 seconds: the step, and how many
+  actors and objects of it are done. A restore shorter than that says nothing
+  more than before, and stdout has not changed. `2>/dev/null` hides it, with
+  the warnings.
+- **Memory and scratch space are bounded, above what one at a time needs.** At
+  most 32 MiB of objects travel at once, and a larger object travels alone.
+  Measured at the peak: 24 MiB of memory for the 10,000 actors, 119 MiB for the
+  24 databases of 40 MiB (94 MiB with 0.17.6), and 623 MiB for databases of
+  300 MiB, as with 0.17.6: about twice the largest object, so some 4 GiB for
+  one of 2 GiB. The scratch directory (`TMPDIR`) holds up to 128 MiB of
+  archived objects and 64 MiB of replayed databases, counted at their full
+  size, or one larger actor alone. Leave it 200 MiB more than 0.17.6 needed: two
+  copies of the largest database, and its history.
+- **On a slow link it goes back to one object at a time.** The S3 client gives
+  one `PUT` 30 seconds. When one runs out of time, the restore sends it again
+  with no other object in flight, and sends the next ones fewer at a time until
+  it ends. What 0.17.6 could restore over a link, 0.18.0 can. The limit that
+  remains is the same: the largest object must pass in 30 seconds, so 2.3
+  Mbit/s for 8 MiB and 85 Mbit/s for 300 MiB (a file over 16 MiB goes in parts
+  of 16 MiB: 4.5 Mbit/s).
+- **A bucket that throttles** (503 `SlowDown`, or 429) is sent half as many
+  requests at once, at most once a second and down to one, then one more at a
+  time as they succeed. The pace is one for both buckets: a slow archive slows
+  the writes to the target too. The line on stderr says so. There is no option
+  to set: if you see it often, the restore is already going as fast as it can.
+- **A failure stops it as before.** No new request starts, those in flight are
+  waited for, and the same command resumes. While an actor is being copied, a
+  copy cut short is never a readable older state of it: the object its history
+  starts from is written last.
+
+`backup verify` and `actor restore --from` still send one request at a time.
 
 In place, a verified backup of the old state is made first; `--force` may
 accept failed actors only in this undo backup. All successfully copied actors
@@ -610,6 +693,58 @@ known ways, and `check` does not see all of them
 - **Only then lift the hold.** While `check` says `lost`, a shard may delete the
   last copy as soon as the hold is gone. If `check` does not get clean, stay held:
   export the shards it names, and restore again to another such moment.
+- **Run `check` once more after the lift.** After a restore of the directory, a
+  change that had one step left can end then, and leave a range that no shard
+  serves though `check` was clean: it now says `unnamed`. Nothing is lost. Hold
+  the map again and run `repair`.
+
+**To restore several actors of one map, do it one at a time,** under the same
+hold: put one back, run `check` and `repair` until clean, then the next. With
+several put back before one `repair`, an old copy on one shard can hide that
+another holds the only new one: `repair` deletes the new copy, and `check` is
+clean ([#943](https://github.com/WasmKeep/wasmkeep/issues/943)). **Do not go on to
+the next actor while `check` is not clean:** that loses the rows too. Put the same
+one back to another moment, or stay held.
+
+**If you already put several back before one `repair`,** compare before you trust
+the map, even with a clean `check`:
+
+1. Hold the map again. It keeps the rest from changing while you compare.
+2. Export each shard that you did not put back, as it was just before the
+   `repair` (`wasmkeep actor export --at`). Its history has the rows that
+   `repair` deleted, as long as it is retained.
+3. Export the shard that the directory names for those keys twice: as it was just
+   after the `repair`, and as it is now.
+4. Lift the hold. Write a key again, through the map, only if both are true:
+   - its row is the same in both exports of step 3, or in neither: one that
+     changed was written by a client since;
+   - its `version` in the export of step 2 is higher, or the map has no such key.
+     **Do not skip this one:** a shard can also hold old rows, and they would
+     replace newer ones.
+
+   Make each write conditional on the version that you saw in the export of now
+   (or on the key being absent), so that a client's newer write wins. Leave out
+   what your restore was meant to undo.
+
+Do not put the shard back to before the `repair` instead: the next `repair`
+deletes the same rows again.
+
+From 0.18, `wasmkeep actor restore` refuses a shard, the keeper or the directory
+of a map in three cases, says why, and writes nothing:
+
+- the deployed configuration of the shards' class does not hold the map;
+- it does, but was deployed less than 30 s ago;
+- a split or a merge ran less than 30 s from the moment you chose, held or not. It
+  then offers a moment before and one after, if this actor's history has them.
+
+It knows such an actor by the tables in its database, and the changes by the
+actor's own state and the keeper's list. It says so when it cannot tell: a moment
+older than that list, a keeper that was itself put back (known since 0.18 only), a
+state that cannot be read. **It does not see a node's own `--env`, nor a secret:** a
+`WASMKEEP_SHARD_HOLD` there wins over the deployed one, and can lift the hold.
+
+`--accept-lost-writes` restores all the same. The only restores that need it with
+the map held are those of [what is left to you](#what-is-left-to-you).
 
 Rows lost this way stay in the history of the shard that had them, as long as it
 is retained: `wasmkeep actor export` reads an earlier moment.
@@ -708,8 +843,14 @@ is retained: `wasmkeep actor export` reads an earlier moment.
    run it again if it says a move is still running.
 5. **Deploy without the hold** once `check` is clean.
 
+### What is left to you
+
 What `repair` leaves in the report is yours. Do this by hand, then run
 `check` again:
+
+(Some of these put a shard back into a change, or beside one. `wasmkeep actor
+restore` refuses such a moment, since it is a mistake anywhere else. Here it is the
+way: keep the map held, and give `--accept-lost-writes`.)
 
 | Line | What to do |
 | --- | --- |
