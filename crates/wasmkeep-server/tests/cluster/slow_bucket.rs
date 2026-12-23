@@ -502,11 +502,7 @@ struct Relayed {
     /// Reads of the actor's record by the node that relays.
     reads: u32,
     median: Duration,
-    /// Of ten requests, nine took less.
-    ninth: Duration,
     longest: Duration,
-    /// All of them together.
-    total: Duration,
 }
 
 /// Requests for `t/x`, which a holds, sent to b for five seconds: one every
@@ -519,6 +515,8 @@ async fn relayed_on_a_slow_bucket(every: Option<Duration>) -> Relayed {
     let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let lease = |config: &mut ActorConfig| {
         let cluster = config.cluster.as_mut().unwrap();
+        // A peer is trusted for three periods: well past a read of its lease.
+        cluster.heartbeat = Duration::from_secs(1);
         cluster.lease = LeaseConfig::new(6_000, 500, 1_000, 100).unwrap();
     };
     let (idle, wall) = (Duration::from_secs(600), Duration::from_secs(30));
@@ -558,7 +556,13 @@ async fn relayed_on_a_slow_bucket(every: Option<Duration>) -> Relayed {
     let ask = move || async move {
         let sent = std::time::Instant::now();
         let r = send(addr, "GET", "/actor/t/x/plain", "").await;
-        assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+        assert_eq!(
+            (r.status, r.node.as_deref()),
+            (200, Some("a")),
+            "after {:?}: {}",
+            sent.elapsed(),
+            r.body
+        );
         sent.elapsed()
     };
     let end = std::time::Instant::now() + Duration::from_secs(5);
@@ -583,9 +587,7 @@ async fn relayed_on_a_slow_bucket(every: Option<Duration>) -> Relayed {
         requests: took.len(),
         reads: flaky_b.lease_gets.load(Ordering::SeqCst) - before,
         median: took[took.len() / 2],
-        ninth: took[took.len() * 9 / 10],
         longest: took[took.len() - 1],
-        total: took.iter().sum(),
     }
 }
 
@@ -595,10 +597,17 @@ async fn relayed_on_a_slow_bucket(every: Option<Duration>) -> Relayed {
 /// more than that one read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_busy_actor_is_relayed_to_by_a_name_remembered_on_a_slow_bucket() {
+    // A read given up at 250 ms was followed by an acquisition that asked for
+    // the record and the owner's lease: over a second.
+    let one_read = Duration::from_millis(800);
     let one = relayed_on_a_slow_bucket(None).await;
-    eprintln!("one after the other: {one:?}");
+    assert!(one.longest < one_read && one.reads <= 7, "{one:?}");
+    // Those that come during a read make one of their own.
     let steady = relayed_on_a_slow_bucket(Some(Duration::from_millis(50))).await;
-    eprintln!("every 50 ms: {steady:?}");
-    let many = relayed_on_a_slow_bucket(Some(Duration::from_millis(4))).await;
-    eprintln!("every 4 ms: {many:?}");
+    assert!(steady.longest < one_read, "{steady:?}");
+    assert!(steady.median < Duration::from_millis(200), "{steady:?}");
+    assert!(
+        steady.reads as usize * 3 < steady.requests * 2,
+        "{steady:?}"
+    );
 }

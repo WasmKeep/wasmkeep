@@ -4705,8 +4705,8 @@ async fn a_kept_request_handed_back_after_its_wait_is_sent_nowhere() {
 /// this node's lease has lapsed: it is not sent. The lapse falls between the
 /// check that begins its look and what it finds, here while it waits for the
 /// lock of what is known of the owners.
-#[test]
-fn a_kept_request_is_not_sent_to_an_owner_found_alive_after_its_wait() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_request_is_not_sent_to_an_owner_found_alive_after_its_wait() {
     use wasmkeep_cluster::failover::Seen;
     use wasmkeep_cluster::node_lease::NodeState;
     let x = ActorAddress::new("t", "c", "x").unwrap();
