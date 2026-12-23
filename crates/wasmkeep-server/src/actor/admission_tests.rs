@@ -722,6 +722,82 @@ async fn batched_capture_is_enabled_after_a_cancelled_database_step() {
     assert_eq!(enabled, (Ok(()), true));
 }
 
+/// A statement that ends only at its limits (2 s of CPU by default).
+const ENDLESS: &str = "INSERT INTO t WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL \
+                       SELECT x + 1 FROM c) SELECT x FROM c WHERE x < 0";
+
+/// Creates `t`, commits a row into it, and is cut while [`ENDLESS`] runs.
+async fn cut_in_a_statement(host: &mut ActorHost) {
+    host.with_db(|db| {
+        db.exec("CREATE TABLE t (x)", &[]).unwrap();
+        db.start_capture().unwrap();
+        db.exec("INSERT INTO t VALUES (7)", &[]).unwrap();
+    })
+    .await
+    .unwrap();
+    let cut = tokio::time::timeout(
+        Duration::from_millis(100),
+        host.with_guest_db(|db| db.exec(ENDLESS, &[])),
+    )
+    .await;
+    assert!(cut.is_err(), "the statement ended by itself");
+}
+
+/// An event cut while its SQL runs stops the statement: the database is
+/// back at once, the capture of what the event committed is whole, and the
+/// next event's statements run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_event_stops_its_statement_and_nothing_after_it() {
+    let f = fixture(Duration::from_secs(60));
+    let job = f.mailboxes.submit(&address("cut"), |host| {
+        Box::pin(async move {
+            cut_in_a_statement(host).await;
+            let started = std::time::Instant::now();
+            host.drain_db().await.unwrap();
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "stopped after {took:?}");
+            let captured = host.with_db(|db| db.take_changes()).await.unwrap();
+            assert!(captured.unwrap().is_some(), "the event's commit");
+            host.with_db(|db| db.end_event()).await.unwrap().unwrap();
+        })
+    });
+    within(job).await.unwrap();
+    let next = f.mailboxes.submit(&address("cut"), |host| {
+        Box::pin(async move {
+            host.with_guest_db(|db| db.query("SELECT x FROM t", &[]))
+                .await
+                .unwrap()
+        })
+    });
+    let rows = within(next).await.unwrap().unwrap();
+    assert_eq!(
+        rows.values,
+        vec![vec![wasmkeep_storage::SqlValue::Integer(7)]]
+    );
+}
+
+/// The actor of such an event hibernates without waiting for the
+/// statement's own limits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_actor_cut_in_a_statement_hibernates_at_once() {
+    let f = fixture(Duration::from_millis(10));
+    let actor = address("sleeps");
+    let path = f.storage.db_path("class", "sleeps");
+    let job = f
+        .mailboxes
+        .submit(&actor, |host| Box::pin(cut_in_a_statement(host)));
+    within(job).await.unwrap();
+    let started = std::time::Instant::now();
+    within(async {
+        while f.mailboxes.contains(&actor) || f.storage.is_open(&path) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(1), "closed after {took:?}");
+}
+
 async fn activation_deadline(lease_lapse: bool) {
     use super::*;
     let data = tempfile::tempdir().unwrap();

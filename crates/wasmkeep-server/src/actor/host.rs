@@ -226,14 +226,14 @@ impl ActorHost {
         let params = params.into_iter().map(to_db).collect::<Vec<_>>();
         let Some(slot) = self.replica.clone() else {
             let r = self
-                .with_db(move |db| db.exec_durable(&sql, &params))
+                .with_guest_db(move |db| db.exec_durable(&sql, &params))
                 .await?;
             return Ok(r.map_err(from_db_error));
         };
         // A batched hold: `exec` and then `flush` (ADR 0034, section 4).
         if let Some(slot) = self.batched_slot() {
             let changed = self
-                .with_db(move |db| db.exec_commit(&sql, &params))
+                .with_guest_db(move |db| db.exec_commit(&sql, &params))
                 .await?;
             let changed = match changed {
                 Ok(n) => n,
@@ -255,7 +255,7 @@ impl ActorHost {
             }));
         }
         let outcome = self
-            .with_db(move |db| {
+            .with_guest_db(move |db| {
                 // Inside a transaction this runs only a COMMIT (refusing
                 // anything else before it runs): nothing in a transaction is
                 // durable before then. Either way no transaction is open
@@ -577,6 +577,27 @@ impl ActorHost {
         Ok(received.await?)
     }
 
+    /// [`Self::with_db`] for a call that runs the guest's SQL: cancelled (its
+    /// event was cut), the statement running stops at its next check, and
+    /// what waits for the database does not wait for the statement's own
+    /// limits. The host's statements in `f`, and after it, are not stopped.
+    /// Boxed: the event's future, which holds this one, stays small.
+    pub(super) fn with_guest_db<T: Send + 'static>(
+        &mut self,
+        f: impl FnOnce(&mut ActorDb) -> T + Send + 'static,
+    ) -> futures_util::future::BoxFuture<'_, wasmtime::Result<T>> {
+        Box::pin(async move {
+            self.drain_db().await?;
+            // Dropped with this future, it stops the statement.
+            let cut = self.db.as_mut().map(|db| db.statement_cut());
+            let out = self.with_db(f).await;
+            if let Some(cut) = cut {
+                cut.finished();
+            }
+            out
+        })
+    }
+
     /// What was committed since the last capture, a capture that failed
     /// reading a file tried again first ([`super::state::capture_retry`]).
     async fn take_changes_retrying(
@@ -893,7 +914,7 @@ impl storage::Host for ActorHost {
             return Ok(Err(deleted_in_this_event()));
         }
         let params = params.into_iter().map(to_db).collect::<Vec<_>>();
-        let r = self.with_db(move |db| db.exec(&sql, &params)).await?;
+        let r = self.with_guest_db(move |db| db.exec(&sql, &params)).await?;
         Ok(r.map_err(from_db_error))
     }
 
@@ -930,7 +951,9 @@ impl storage::Host for ActorHost {
             return Ok(Err(deleted_in_this_event()));
         }
         let params = params.into_iter().map(to_db).collect::<Vec<_>>();
-        let r = self.with_db(move |db| db.query(&sql, &params)).await?;
+        let r = self
+            .with_guest_db(move |db| db.query(&sql, &params))
+            .await?;
         Ok(r.map(|rows| Rows {
             columns: rows.columns,
             values: rows

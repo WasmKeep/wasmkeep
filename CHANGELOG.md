@@ -130,9 +130,19 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   10,000 steps of SQLite, so a statement of few slow steps, such as a function
   over a large value in each row, ran far past them. They are now checked
   where a loop turns or a row is returned, at most once a millisecond.
-  **Neither budget bounds the computation of a single row,** in this version
+  **Neither budget bounds the computation of a single row,** nor stops a sort
+  before its end (seconds to tens of seconds on a large table), in this version
   as in earlier ones ([security](docs/security.md))
   ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
+- **An event that is cut stops its running SQL statement.** When its wall
+  clock ended, the node lost the actor's lease, a clean stop reached its
+  deadline or replication stopped (the last two for batched classes), the
+  statement ran on, up to 30 s from its own start, and the caller's answer,
+  the actor's next event, a move and a drain waited for it. A write cut this
+  way is not committed, unless it had passed its last check; its outcome is
+  answered as unknown, as before. The computation of a single row and a sort
+  still run to their end
+  ([#952](https://github.com/WasmKeep/wasmkeep/pull/952)).
 - **A client's `x-wasmkeep-forwarded` header changes nothing** on a node's
   public port, unless the node takes plain HTTP from other nodes: the request
   is routed and counted by the ingress limits as any other, and the actor does

@@ -573,3 +573,82 @@ async fn a_withdrawn_drain_ends_a_queued_hand_over_and_keeps_the_actor() {
     );
     assert_eq!(a.service.hand_over_attempts_for_tests(), ["abandoned"]);
 }
+
+/// Events of four seconds, and SQL that ends at no budget of its own
+/// before: only the event's end stops an endless statement early.
+fn slow_sql(config: &mut ActorConfig) {
+    no_placement(config);
+    config.storage.max_sql_cpu_per_event = Duration::from_secs(60);
+}
+
+/// `t/x` leaves `a` while an event of it runs an endless statement: at the
+/// event's end, not at the statement's own limit, four seconds after it
+/// began. `leave` asks for the drain or the move.
+async fn leaves_when_the_event_ends(leave: impl AsyncFnOnce(&Arc<dyn ObjectStore>)) {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut nodes = Vec::new();
+    for (id, dir) in [("a", dirs.0.path()), ("b", dirs.1.path())] {
+        nodes.push(
+            node_configured(
+                id,
+                dir,
+                &store,
+                Duration::from_secs(600),
+                &["t"],
+                test_actor_wasm(),
+                Duration::from_secs(4),
+                "",
+                slow_sql,
+            )
+            .await,
+        );
+    }
+    wait_drain_line(&store, "b", "serving").await;
+    eventually("mutual discovery", async || all_seen()).await;
+    let r = send(nodes[0].addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+
+    // The guest waits for its body: the statement begins three seconds
+    // into the event.
+    let sql = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
+               SELECT sum(x) FROM c";
+    let started = std::time::Instant::now();
+    let mut stream = TcpStream::connect(nodes[0].addr).await.unwrap();
+    let head = format!(
+        "POST /actor/t/x/sql HTTP/1.1\r\nHost: t\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        sql.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    stream.write_all(sql.as_bytes()).await.unwrap();
+    leave(&store).await;
+    eventually("a gives the actor up", async || {
+        lease_holder(&store, "x").await.as_deref() != Some("a")
+    })
+    .await;
+    let took = started.elapsed();
+    assert!(
+        took > Duration::from_millis(3_500) && took < Duration::from_millis(6_500),
+        "handed over after {took:?}"
+    );
+    let r = send_reachable(nodes[1].addr, "GET", "/actor/t/x/durable", "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref(), r.body.trim()),
+        (200, Some("b"), "1")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_waits_for_the_event_not_for_its_statement() {
+    leaves_when_the_event_ends(async |store| drain(store, "a").await).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_waits_for_the_event_not_for_its_statement() {
+    leaves_when_the_event_ends(async |store| {
+        request_move(store, "x", "b").await;
+    })
+    .await;
+}

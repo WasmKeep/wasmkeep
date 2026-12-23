@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::guest_functions::GuestStops;
 use crate::wal::{BoundaryChanges, BoundaryPlan, CaptureError, Changes, WalBoundary, WalCapture};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -33,8 +34,8 @@ pub struct StorageConfig {
     pub max_db_bytes: u64,
     /// Longest a guest statement may run before it is interrupted (the
     /// event's wall-clock limit is the natural value), counted from the
-    /// statement's own start. A statement on a blocking thread does not stop
-    /// when its event is cut, so this and the CPU budget are what bound it.
+    /// statement's own start. When its event is cut, it is stopped before
+    /// that ([`ActorDb::statement_cut`]).
     pub max_statement_time: Duration,
     /// Largest text or blob value (SQLite's `SQLITE_LIMIT_LENGTH`).
     pub max_value_bytes: usize,
@@ -433,9 +434,9 @@ pub struct ActorDb {
     /// SQL CPU time this event, and the budget for it.
     sql_cpu_used: Duration,
     max_sql_cpu: Duration,
-    /// Thread CPU time (ns, `thread_cpu`) at which the running guest
-    /// statement must stop; 0: none.
-    cpu_deadline: Arc<AtomicU64>,
+    /// What stops the guest's statements: the CPU deadline of the running
+    /// one, and a cut ([`StatementCut`]).
+    guest_stops: Arc<GuestStops>,
     /// Change capture for replication, once started.
     capture: Option<WalCapture>,
     /// A checkpoint was blocked (a reader still on the WAL) after moving
@@ -833,10 +834,10 @@ impl ActorDb {
         // CPU budget (0: none set). The statement runs on this thread, so
         // the thread's CPU clock is its time.
         let deadline = Arc::new(AtomicU64::new(0));
-        let cpu_deadline = Arc::new(AtomicU64::new(0));
+        let guest_stops = Arc::<GuestStops>::default();
         let budget = crate::guest_functions::Budget {
             deadline: Arc::clone(&deadline),
-            cpu_deadline: Arc::clone(&cpu_deadline),
+            guest: Arc::clone(&guest_stops),
         };
         crate::guest_functions::register(
             &conn,
@@ -895,7 +896,7 @@ impl ActorDb {
             max_wal_bytes: config.max_wal_bytes,
             sql_cpu_used: Duration::ZERO,
             max_sql_cpu: config.max_sql_cpu_per_event,
-            cpu_deadline,
+            guest_stops,
             capture: None,
             wal_restart_ok: false,
             checkpoint_blocked: false,
@@ -1366,6 +1367,21 @@ impl ActorDb {
             .map(|c| (c.wal_path(), self.max_wal_bytes))
     }
 
+    /// For the guest call about to run its statements: dropped before
+    /// [`StatementCut::finished`], it stops the one running, where the
+    /// budgets are checked, and refuses the rest of that call. It never
+    /// reaches a host statement, nor the statements of another call, however
+    /// late it is dropped.
+    pub fn statement_cut(&mut self) -> StatementCut {
+        let stops = &self.guest_stops;
+        let call = stops.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        stops.call.store(call, Ordering::Relaxed);
+        StatementCut {
+            call,
+            stops: Arc::clone(stops),
+        }
+    }
+
     /// Runs a guest statement under its deadline, and names an interrupt
     /// for what it is.
     fn guest<T>(
@@ -1379,6 +1395,9 @@ impl ActorDb {
                  (stopped at its deadline or CPU budget, say); nothing more runs in this event",
             ));
         }
+        if self.guest_stops.is_cut() {
+            return Err(event_cut());
+        }
         let in_transaction = !self.conn.is_autocommit();
         let cpu_left = self.max_sql_cpu.saturating_sub(self.sql_cpu_used);
         if cpu_left.is_zero() {
@@ -1389,11 +1408,12 @@ impl ActorDb {
             .store(clock_ms().saturating_add(limit).max(1), Ordering::Relaxed);
         let cpu_start = thread_cpu_ns();
         let cpu_left = u64::try_from(cpu_left.as_nanos()).unwrap_or(u64::MAX);
-        self.cpu_deadline
+        self.guest_stops
+            .cpu_deadline
             .store(cpu_start.saturating_add(cpu_left).max(1), Ordering::Relaxed);
         self.wal_stopped.store(false, Ordering::Relaxed);
         let result = f(&self.conn);
-        self.cpu_deadline.store(0, Ordering::Relaxed);
+        self.guest_stops.cpu_deadline.store(0, Ordering::Relaxed);
         self.deadline.store(0, Ordering::Relaxed);
         self.wal_cap.store(0, Ordering::Relaxed);
         // SQLite rolls an explicit transaction back on some errors (an
@@ -1415,6 +1435,8 @@ impl ActorDb {
                     "the statement is too large, or needs more memory than SQLite may use \
                      on this node; work on less at once",
                 )
+            } else if e.message.contains("interrupted") && self.guest_stops.is_cut() {
+                event_cut()
             } else if e.message.contains("interrupted") && self.sql_cpu_used >= self.max_sql_cpu {
                 self.sql_cpu_spent()
             } else if e.message.contains("interrupted") {
@@ -1702,6 +1724,7 @@ impl ActorDb {
         // The next event gets the full SQL CPU budget, and statements again.
         self.sql_cpu_used = Duration::ZERO;
         self.transaction_aborted = false;
+        self.guest_stops.call.store(0, Ordering::Relaxed);
         let rolled_back = if self.conn.is_autocommit() {
             false
         } else {
@@ -1914,6 +1937,37 @@ impl ActorDb {
         restored?;
         Ok(value)
     }
+}
+
+/// Stops the statements of one guest call if dropped before
+/// [`Self::finished`]: the call's future was, because its event was cut
+/// ([`ActorDb::statement_cut`]).
+#[derive(Debug)]
+#[must_use = "dropped at once, it stops the call"]
+pub struct StatementCut {
+    /// The call; 0 once it finished.
+    call: u64,
+    stops: Arc<GuestStops>,
+}
+
+impl StatementCut {
+    /// The call ended by itself: nothing to stop.
+    pub fn finished(mut self) {
+        self.call = 0;
+    }
+}
+
+impl Drop for StatementCut {
+    fn drop(&mut self) {
+        self.stops.cut.fetch_max(self.call, Ordering::Relaxed);
+    }
+}
+
+fn event_cut() -> SqlError {
+    SqlError::new(
+        crate::SqlErrorKind::QuotaExceeded,
+        "the event was ended while its SQL ran",
+    )
 }
 
 /// What [`ActorDb::internal`] changes for a host statement, restored when
@@ -2539,6 +2593,58 @@ mod tests {
         db.set_meta("k", "v").unwrap();
         let rows = db.query("SELECT count(*) FROM t", &[]).unwrap();
         assert_eq!(rows.values, vec![vec![SqlValue::Integer(0)]]);
+    }
+
+    /// A call that was cut has its running statement stopped and no other
+    /// begun; the host's statements, another call's and the next event's
+    /// run.
+    #[test]
+    fn a_cut_reaches_the_guest_statements_of_its_call_only() {
+        let long = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                    WHERE x < 300000) SELECT count(*) FROM c";
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        // Running: stopped, long before its own limits (2 s of CPU).
+        let cut = db.statement_cut();
+        let started = Instant::now();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(cut);
+        });
+        let err = db
+            .query(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
+                 SELECT count(*) FROM c",
+                &[],
+            )
+            .unwrap_err();
+        stopper.join().unwrap();
+        assert!(err.message.contains("event was ended"), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        // Another statement of the call does not begin.
+        let err = db.query("SELECT 1", &[]).unwrap_err();
+        assert!(err.message.contains("event was ended"), "{err:?}");
+        // The host's runs, however long.
+        let n: i64 = db
+            .internal(|conn| conn.query_row(long, [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(n, 300_000);
+        // The next call's do, with the last one's cut late.
+        let late = db.statement_cut();
+        let next = db.statement_cut();
+        drop(late);
+        db.query(long, &[]).unwrap();
+        next.finished();
+        db.query(long, &[]).unwrap();
+        // And so do the next event's.
+        drop(db.statement_cut());
+        db.query("SELECT 1", &[]).unwrap_err();
+        db.end_event().unwrap();
+        db.query(long, &[]).unwrap();
     }
 
     #[test]
