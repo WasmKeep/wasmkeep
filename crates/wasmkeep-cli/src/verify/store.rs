@@ -123,9 +123,9 @@ impl ObjectStore for ReadOnly {
         self.counts.gets.fetch_add(1, Ordering::Relaxed);
         let got = self.inner.get_opts(location, options).await?;
         self.counts.objects.fetch_add(1, Ordering::Relaxed);
-        self.counts
-            .bytes
-            .fetch_add(got.meta.size, Ordering::Relaxed);
+        // A range counts for itself, not for its object.
+        let bytes = got.range.end.saturating_sub(got.range.start);
+        self.counts.bytes.fetch_add(bytes, Ordering::Relaxed);
         Ok(got)
     }
 

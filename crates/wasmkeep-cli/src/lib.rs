@@ -232,6 +232,10 @@ fn private_builder() -> tempfile::Builder<'static, 'static> {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/sealed_app.rs"]
+mod sealed_app;
+
+#[cfg(test)]
 mod late_landing_tests {
     use std::time::Duration;
 

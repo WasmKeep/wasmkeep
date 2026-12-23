@@ -106,8 +106,9 @@ Usage: `wasmkeep backup create [OPTIONS] --bucket <BUCKET> --to <TO>`
 | `--history <HISTORY>` | `head] [possible values: head, all` |  |
 | `--require-continuous <REQUIRE_CONTINUOUS>` |  | Fail if listed retained history could not be archived (default for all) One of: true, false. |
 | `--history-retention-secs <SECS>` | `3600` | The cluster's history retention window: with --history all, a key gone during the run from below a kept snapshot and its segment, and last modified at least this long before, was collected and is not a gap |
-| `--cache <CACHE>` |  | Local verified content cache; contains plaintext actor data |
+| `--cache <CACHE>` |  | Local verified content cache; contains plaintext actor data, unless the app is encrypted in the bucket |
 | `--to-env <TO_ENV>` |  | Destination AWS_* settings, without changing the source environment |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 
 #### `wasmkeep backup list`
 
@@ -127,6 +128,9 @@ Usage: `wasmkeep backup verify [OPTIONS] --from <FROM>`
 | `--run <RUN>` |  |  |
 | `--sample <N>` |  | Verify only N actors, and the content of N objects of each app's files, at random. |
 | `--skip-file-bodies` |  | Do not download the files' content: only check that each is there, with its size. |
+| `--bucket <BUCKET>` |  | The cluster's bucket, s3://BUCKET[/PREFIX], with the credentials of the environment: an app that is encrypted has its data keys there, and a run does not carry them yet. |
+| `--digests-only` |  | Accept that the encrypted history of a run is not opened: check that its objects are the ones archived, and exit 0. |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 
 #### `wasmkeep backup restore`
 
@@ -446,6 +450,7 @@ Usage: `wasmkeep cluster verify [OPTIONS] --bucket <BUCKET>`
 | `--sample <N>` |  | Read the ownership record (and with --deep the history) of N actors of each app, chosen at random, instead of every actor (the listing is still whole, so every actor's chain is still checked by its key names) |
 | `--deep` |  | Also read every history object a restore would read and check its checksums (without --deep, damage inside one is not found), the previous versions a deploy keeps, and each static asset. |
 | `--json` |  | Print JSON instead of text, for scripts |
+| `--secrets-key <FILE>` |  | The app's secrets key file (`wasmkeep secrets new-key`): needed once the app's state is encrypted in the bucket (ADR 0051). |
 
 ### `wasmkeep actor`
 

@@ -1,0 +1,310 @@
+//! `backup` and `cluster verify` of an app that is encrypted in the bucket
+//! (ADR 0051), as an operator runs them, and what they leave on this machine
+//! when they end, fail and are killed. Needs an S3 bucket
+//! (`scripts/s3-suites.sh`).
+#![cfg(unix)]
+#![allow(clippy::unwrap_used)] // test code
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+
+use futures_util::{StreamExt as _, TryStreamExt as _};
+use object_store::{ObjectStore, ObjectStoreExt as _, path::Path as Key};
+use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
+use wasmkeep_cluster::state_root::{Family, StateRoot};
+use wasmkeep_server::state_keys::Use;
+use wasmkeep_storage::{SqlValue, StateDir, Storage, StorageConfig};
+
+#[path = "support/sealed_app.rs"]
+mod sealed_app;
+use sealed_app::{seal_app, secrets_key};
+
+/// What the actors store.
+const MARKER: &str = "the-patients-name";
+/// Enough that a run lasts long enough to be killed in the middle.
+const ACTORS: usize = 60;
+
+fn command(tmp: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wasmkeep"));
+    command.args(args).env("TMPDIR", tmp);
+    command
+}
+
+fn wasmkeep(tmp: &Path, args: &[&str]) -> (Output, String) {
+    let out = command(tmp, args).output().unwrap();
+    let text = [out.stdout.clone(), out.stderr.clone()].concat();
+    let text = String::from_utf8(text).unwrap();
+    // The commands' own words, to read with --no-capture.
+    println!("$ wasmkeep {}\n{text}", args.join(" "));
+    (out, text)
+}
+
+fn shows(bytes: &[u8]) -> bool {
+    String::from_utf8_lossy(bytes).contains(MARKER)
+}
+
+/// The files under `dir` that show what the actors store. One that goes
+/// meanwhile shows nothing.
+fn shown_under(dir: &Path) -> Vec<PathBuf> {
+    let mut shown = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            shown.extend(shown_under(&path));
+        } else if std::fs::read(&path).is_ok_and(|bytes| shows(&bytes)) {
+            shown.push(path);
+        }
+    }
+    shown
+}
+
+async fn objects(store: &Arc<dyn ObjectStore>, prefix: &str) -> Vec<(Key, Vec<u8>)> {
+    let listed: Vec<_> = store
+        .list(Some(&Key::from(prefix)))
+        .try_collect()
+        .await
+        .unwrap();
+    futures_util::stream::iter(listed)
+        .map(|meta| async move {
+            let body = store.get(&meta.location).await.unwrap().bytes().await;
+            (meta.location, body.unwrap().to_vec())
+        })
+        .buffered(16)
+        .collect()
+        .await
+}
+
+/// A deployed app of [`ACTORS`] actors, each at its first snapshot.
+async fn write_app(store: &Arc<dyn ObjectStore>, prefix: &str, root: &StateRoot) {
+    for (name, body) in [
+        ("current", "v1 1 3\n"),
+        ("v1/manifest", "wasmkeep-manifest 1\n"),
+    ] {
+        let at = Key::from(format!("{prefix}/apps/acme/shop/{name}"));
+        store.put(&at, body.into()).await.unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let place = StateDir {
+        dir: "actors".into(),
+        scratch: "scratch".into(),
+        tenant: root.tenant().into(),
+    };
+    let storage = Storage::new(StorageConfig::new(dir.path()), place);
+    let mut db = storage.open("cart", "alice").unwrap();
+    db.exec("CREATE TABLE items(name TEXT, more BLOB)", &[])
+        .unwrap();
+    let value = SqlValue::Text(MARKER.into());
+    db.exec("INSERT INTO items VALUES(?, randomblob(100000))", &[value])
+        .unwrap();
+    db.start_capture().unwrap();
+    let ltx = db.snapshot().unwrap().to_ltx(1, 1, 100).unwrap();
+    assert!(shows(&ltx), "the marker cannot be looked for");
+    let object = snapshot_key(SegmentId {
+        generation: 1,
+        txid: 1,
+    });
+    for n in 0..ACTORS {
+        let at = root.bucket_key(Family::History, &format!("cart/a{n}/{object}"));
+        store.put(&Key::from(at), ltx.clone().into()).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
+    let Ok(bucket) = std::env::var("WASMKEEP_TEST_S3_BUCKET") else {
+        eprintln!("WASMKEEP_TEST_S3_BUCKET not set; skipping");
+        return;
+    };
+    let id = wasmkeep_cluster::control::new_request_id();
+    let base = format!("sealed-backup-{id}");
+    let (prefix, archive) = (format!("{base}/live"), format!("{base}/archive"));
+    let store = object_store::aws::AmazonS3Builder::from_env()
+        .with_bucket_name(&bucket)
+        .build()
+        .unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(store);
+    let root = StateRoot::new(&prefix, "acme", "shop");
+    write_app(&store, &prefix, &root).await;
+    let files = tempfile::tempdir().unwrap();
+    let (key, file) = secrets_key(files.path(), "key");
+    let (_, other) = secrets_key(files.path(), "other");
+    seal_app(&store, &root, &key, Use::SealedOnly).await;
+
+    let (live, to) = (
+        format!("s3://{bucket}/{prefix}"),
+        format!("s3://{bucket}/{archive}"),
+    );
+    let work = tempfile::tempdir().unwrap();
+    let (tmp, cache) = (work.path().join("tmp"), work.path().join("cache"));
+    std::fs::create_dir(&tmp).unwrap();
+    let [file, other, cached] = [&file, &other, &cache].map(|f| f.to_str().unwrap());
+    let create = [
+        "backup",
+        "create",
+        "--bucket",
+        &live,
+        "--to",
+        &to,
+        "--app",
+        "acme/shop",
+        "--cache",
+        cached,
+        "--history",
+        "all",
+    ];
+    let verify = ["backup", "verify", "--from", &to];
+    let deep = ["cluster", "verify", "--bucket", &live, "--deep"];
+    let given = |args: &[&str], more: &[&str]| {
+        let (out, text) = wasmkeep(&tmp, &[args, more].concat());
+        assert!(!text.contains(MARKER), "{text}");
+        (out.status.code(), text)
+    };
+    let left = || std::fs::read_dir(&tmp).unwrap().count();
+    let nothing_plain = async |when: &str| {
+        assert_eq!(shown_under(work.path()), Vec::<PathBuf>::new(), "{when}");
+        for (at, body) in objects(&store, &archive).await {
+            assert!(!shows(&body), "{at} {when}");
+        }
+    };
+
+    // Killed outright while a database is replayed: that one stays, until the
+    // next command. By a signal it hears: nothing does.
+    let killed = |args: &[&str], outright: bool| {
+        use rustix::process::{Pid, Signal, kill_process};
+        let mut child = command(&tmp, args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = Pid::from_child(&child);
+        loop {
+            // Stopped first, so that what is there stays there.
+            kill_process(pid, Signal::STOP).unwrap();
+            if !shown_under(&tmp).is_empty() {
+                break;
+            }
+            kill_process(pid, Signal::CONT).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            assert!(child.try_wait().unwrap().is_none(), "ended before the kill");
+        }
+        if outright {
+            child.kill().unwrap();
+        } else {
+            kill_process(pid, Signal::TERM).unwrap();
+            kill_process(pid, Signal::CONT).unwrap();
+        }
+        assert!(!child.wait().unwrap().success());
+        // All that a command keeps is in one place, which the next one finds.
+        assert_eq!(left(), usize::from(outright));
+    };
+    let with_key = [&create[..], &["--secrets-key", file]].concat();
+    for outright in [true, false] {
+        killed(&with_key, outright);
+        if outright {
+            assert!(!shown_under(&tmp).is_empty());
+            let (_, text) = given(&with_key, &[]);
+            assert!(text.contains("a backup command that was killed"), "{text}");
+        }
+        assert_eq!(left(), 0);
+        nothing_plain("after a kill").await;
+        // The next is from the beginning, into an empty cache.
+        for (at, _) in objects(&store, &archive).await {
+            store.delete(&at).await.unwrap();
+        }
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    // It ends.
+    let (code, text) = given(&create, &["--secrets-key", file]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("NOT its data keys"), "{text}");
+    assert!(shown_under(&cache).is_empty() && std::fs::read_dir(&cache).unwrap().count() > 0);
+    let opened: &[&str] = &["--bucket", &live, "--secrets-key", file];
+    let (code, text) = given(&verify, opened);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("60/60 actors"), "{text}");
+    assert!(text.contains("60 encrypted objects opened"), "{text}");
+    for (more, wanted, said) in [
+        (&[][..], 2, "Error: no verdict: 60 actors"),
+        (&["--digests-only"][..], 0, "by digest only"),
+    ] {
+        let (code, text) = given(&verify, more);
+        assert_eq!(code, Some(wanted), "{text}");
+        assert!(text.starts_with("Checked 0/60 actors"), "{text}");
+        assert!(text.contains("NOT opened"), "{text}");
+        assert!(text.contains(said), "{text}");
+    }
+    killed(&[&verify[..], opened].concat(), true);
+    let (code, text) = given(&verify, opened);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("a backup command that was killed"), "{text}");
+    // An actor of the live app from the run: not yet, and for that reason.
+    let one = [
+        "actor",
+        "restore",
+        "cart/a0",
+        "--app",
+        "acme/shop",
+        "--bucket",
+        &live,
+        "--from",
+        &to,
+        "--txid",
+        "1",
+        "--no-wait",
+    ];
+    let (code, text) = given(&one, &[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("acme/shop is encrypted in this backup"),
+        "{text}"
+    );
+    assert!(!text.contains("missing"), "{text}");
+    let asked = objects(&store, &format!("{prefix}/state/acme/shop/restores")).await;
+    assert!(asked.is_empty());
+    let (code, text) = given(&deep, &["--secrets-key", file]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("60 history objects encrypted, 0 plain"),
+        "{text}"
+    );
+    assert_eq!(left(), 0);
+    nothing_plain("after success").await;
+
+    // Another key, and none: named, and never the key itself.
+    let otherwise: &[&str] = &["--bucket", &live, "--secrets-key", other];
+    for (args, more, code) in [
+        (&create[..], &["--secrets-key", other][..], 1),
+        (&create[..], &[][..], 1),
+        (&verify[..], otherwise, 2),
+        (&deep[..], &["--secrets-key", other][..], 2),
+        (&deep[..], &[][..], 2),
+    ] {
+        let (ran, text) = given(args, more);
+        assert_eq!(ran, Some(code), "{text}");
+        assert!(text.contains(key.id()), "{text}");
+        assert!(text.contains("--secrets-key"), "{text}");
+        for file in [file, other] {
+            let secret = std::fs::read_to_string(file).unwrap();
+            let secret = secret.lines().max_by_key(|line| line.len()).unwrap();
+            assert!(secret.len() >= 32 && !text.contains(secret));
+        }
+    }
+
+    // It fails.
+    let (at, mut body) = objects(&store, &format!("{prefix}/state")).await.remove(0);
+    let last = body.len() - 1;
+    body[last] ^= 1;
+    store.put(&at, body.into()).await.unwrap();
+    let (code, text) = given(&create, &["--secrets-key", file]);
+    assert_eq!(code, Some(1), "{text}");
+    let (code, text) = given(&deep, &["--secrets-key", file]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains(at.as_ref()), "{text}");
+    assert_eq!(left(), 0);
+    nothing_plain("after a failure").await;
+    for (at, _) in objects(&store, &base).await {
+        store.delete(&at).await.unwrap();
+    }
+}

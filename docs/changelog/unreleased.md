@@ -11,6 +11,11 @@
   actors and files. Before, every deploy and rollback was refused
   ([how](../cluster-deploying.md#when-the-current-version-is-lost),
   [#977](https://github.com/WasmKeep/wasmkeep/pull/977)).
+- **`cluster verify`, `backup create` and `backup verify` read an app whose
+  state is encrypted in the bucket**, with `--secrets-key`. No release encrypts
+  it yet, and restores do not take such an app yet
+  ([backups](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
+  [#957](https://github.com/WasmKeep/wasmkeep/pull/957)).
 
 ### Changed
 
@@ -20,6 +25,11 @@
   current version
   ([details](../deploy/upgrading-to-0.19.md#a-rollback-ends-on-a-new-version-id),
   [#977](https://github.com/WasmKeep/wasmkeep/pull/977)).
+- **`cluster verify` needs GET on `state/<tenant>/<app>/actors/` without
+  `--deep` too**: it looks at the start of one history object of each app.
+  Where that is denied, it ends with exit code 2
+  ([verifying a bucket](../cluster-operations.md#verifying-a-bucket),
+  [#957](https://github.com/WasmKeep/wasmkeep/pull/957)).
 
 ### Fixed
 

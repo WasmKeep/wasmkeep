@@ -1,7 +1,8 @@
 //! An app's wrapped data keys (ADR 0051, section 2) through every command
 //! here that deletes: they are under `formats/`, which none of them lists
 //! or writes, so no restore, undo or prune loses one. Their names are the
-//! ones `wasmkeep_server::state_keys` writes.
+//! ones `wasmkeep_server::state_keys` writes. Nothing is sealed under them yet:
+//! a backup of an app that is encrypted takes its key (`sealed.rs`).
 
 use super::*;
 
@@ -17,7 +18,7 @@ const KEYS: [(&str, &[u8]); 4] = [
     ),
     (
         "formats/acme/shop/state-keys/current",
-        b"0000000000000000 0000000000000000 sealed 00\n",
+        b"0000000000000000 0000000000000000 unused 00\n",
     ),
 ];
 

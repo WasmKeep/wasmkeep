@@ -10,7 +10,7 @@ use bytes::Bytes;
 use object_store::ObjectStore;
 use object_store::path::Path as StorePath;
 use tokio::sync::Mutex;
-use wasmkeep_cluster::state_root::StateRoot;
+use wasmkeep_cluster::state_root::{Family, StateRoot};
 
 use super::Error;
 use crate::sealed::{self, Accept, DataKey, Form, ObjectName, Opened, SealedError};
@@ -50,6 +50,17 @@ impl std::fmt::Debug for Opener {
             .field("secrets", &self.secrets)
             .finish_non_exhaustive()
     }
+}
+
+/// Where an object is read, for what may be read there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The live app: a number below the oldest it accepts is refused, and a
+    /// plain file once it takes only sealed ones.
+    Live,
+    /// A backup that the operator named, which may be older than a rotation
+    /// or than the app's conversion (ADR 0051, section 7): neither is.
+    Archive,
 }
 
 /// How the app stood when it was last read, and the data keys opened so far.
@@ -190,7 +201,7 @@ impl Opener {
     /// Why data key `number` does not open without a secrets key.
     async fn without(&self, number: u64) -> Error {
         match self.keys.list().await {
-            Err(StateKeyError::Bucket(NoAnswer::Denied { .. })) => Error::Refused(format!(
+            Err(StateKeyError::Bucket(NoAnswer::Denied { .. })) => Error::Denied(format!(
                 "{} is encrypted in the bucket and no secrets key was given; which one it takes \
                  is not known, since the credentials may not list {}",
                 self.app(),
@@ -219,7 +230,7 @@ impl Opener {
 
     fn refused(&self, e: StateKeyError) -> Error {
         match e {
-            StateKeyError::Bucket(NoAnswer::Denied { .. }) => Error::Refused(format!(
+            StateKeyError::Bucket(NoAnswer::Denied { .. }) => Error::Denied(format!(
                 "{} cannot be read: the credentials may not read {}, which says how it is \
                  encrypted",
                 self.app(),
@@ -253,24 +264,27 @@ impl Opener {
     }
 
     /// Opens the object read at `path`, as `name`. `limit` is the longest LTX
-    /// file the caller takes.
+    /// file the caller takes, and `place` where it was read.
     ///
     /// # Errors
-    /// [`Error::Corrupt`] for the object alone; [`Error::Refused`] and
-    /// [`Error::NeedsKey`] for the app.
+    /// [`Error::Corrupt`] for the object alone; [`Error::Refused`],
+    /// [`Error::Denied`] and [`Error::NeedsKey`] for the app.
     pub(super) async fn open(
         &self,
         name: &ObjectName,
         path: &StorePath,
         object: Bytes,
         limit: u64,
+        place: Place,
     ) -> Result<Opened, Error> {
         let corrupt = |e: String| Error::Corrupt(format!("{path}: {e}"));
         let (accept, key, later) = match sealed::peek(&object) {
             Ok(Form::Sealed { number, .. }) => {
-                let (current, key) = self.key(path, number).await?;
+                let (current, key) = self.key(path, number, place).await?;
                 (accept(Some(&current)), Some(key), number > current.number)
             }
+            // Of a plain one, how the app stands now says nothing.
+            _ if place == Place::Archive => (Accept::PlainToo, None, false),
             // Not a file this opens, for `sealed::open` to say.
             other => {
                 let sealed = matches!(
@@ -289,14 +303,89 @@ impl Opener {
             e => corrupt(e.to_string()),
         })?;
         if later {
-            // Nothing is sealed under a number before `current` names it, and
-            // this one is authentic. What else the line says is as old.
-            return Err(self.keys_gone(&format!(
-                "{path} is sealed under a later data key than its state-keys/current names: an \
-                 older one was put back"
-            )));
+            return Err(self.put_back(path));
         }
         Ok(opened)
+    }
+
+    /// For an authentic object under a number that `current` does not name
+    /// yet: nothing is sealed under one before. What else the line says is as
+    /// old.
+    fn put_back(&self, path: &StorePath) -> Error {
+        self.keys_gone(&format!(
+            "{path} is sealed under a later data key than its state-keys/current names: an older \
+             one was put back"
+        ))
+    }
+
+    /// Opens a history object that was read whole from a backup: `object`
+    /// (`wal/...` or `snapshot/...`) of the actor of `class` whose encoded
+    /// name is `encoded`. What is returned is an LTX file of at most `limit`
+    /// bytes, its pages not checked yet.
+    ///
+    /// # Errors
+    /// [`Error::Corrupt`] for the object alone; [`Error::Refused`],
+    /// [`Error::Denied`], [`Error::NeedsKey`] and [`Error::Bucket`] for the
+    /// app and its keys.
+    pub async fn open_archived(
+        &self,
+        (class, encoded, object): (&str, &str, &str),
+        bytes: Bytes,
+        limit: u64,
+    ) -> Result<Bytes, Error> {
+        let name = ObjectName::history(&self.root, class, encoded, object);
+        let path = self.history_key(class, encoded, object);
+        let opened = self
+            .open(&name, &path, bytes, limit, Place::Archive)
+            .await?;
+        Ok(match opened {
+            Opened::Plain(ltx) | Opened::Sealed { ltx, .. } => ltx.into(),
+        })
+    }
+
+    /// Whether the object that starts with `first` (its first
+    /// [`PEEK_LEN`](sealed::PEEK_LEN) bytes) is sealed, for one that is not
+    /// read whole again because a backup holds it already. One whose data key
+    /// is not there, or does not open with what was given, is an error, as
+    /// when the object is opened.
+    ///
+    /// # Errors
+    /// As [`Self::open_archived`].
+    pub async fn account(
+        &self,
+        (class, encoded, object): (&str, &str, &str),
+        first: &[u8],
+        place: Place,
+    ) -> Result<bool, Error> {
+        let path = self.history_key(class, encoded, object);
+        let corrupt = |e: SealedError| Error::Corrupt(format!("{path}: {e}"));
+        let Form::Sealed { number, id } = sealed::peek(first).map_err(corrupt)? else {
+            let taken = match place {
+                Place::Live => self.taken(&path, false).await?,
+                Place::Archive => Accept::PlainToo,
+            };
+            return match taken {
+                Accept::PlainToo => Ok(false),
+                Accept::SealedOnly => Err(corrupt(SealedError::NotSealed)),
+            };
+        };
+        let (current, key) = self.key(&path, number, place).await?;
+        if key.id() != id {
+            return Err(corrupt(SealedError::OtherKey {
+                number,
+                sealed: id,
+                held: key.id(),
+            }));
+        }
+        if number > current.number {
+            return Err(self.put_back(&path));
+        }
+        Ok(true)
+    }
+
+    fn history_key(&self, class: &str, encoded: &str, object: &str) -> StorePath {
+        let tail = format!("{class}/{encoded}/{object}");
+        StorePath::from(self.root.bucket_key(Family::History, &tail))
     }
 
     /// What is accepted of an object without a data key number: `sealed` if
@@ -313,7 +402,12 @@ impl Opener {
 
     /// How the app stands, and the data key of the number that the object at
     /// `path` names.
-    async fn key(&self, path: &StorePath, number: u64) -> Result<(Current, Arc<DataKey>), Error> {
+    async fn key(
+        &self,
+        path: &StorePath,
+        number: u64,
+        place: Place,
+    ) -> Result<(Current, Arc<DataKey>), Error> {
         self.look().await?;
         let mut seen = self.seen.lock().await;
         let seen = seen.get_or_insert_default();
@@ -324,7 +418,7 @@ impl Opener {
         let Some(current) = seen.current else {
             return Err(self.keys_gone("nothing says that it is sealed"));
         };
-        if number < current.oldest {
+        if place == Place::Live && number < current.oldest {
             return Err(Error::Corrupt(format!(
                 "{path}: sealed under data key {number}, and the app takes none below {}",
                 current.oldest
@@ -360,10 +454,11 @@ impl Opener {
     async fn again(&self, path: &StorePath, seen: &mut Seen) -> Result<(), Error> {
         let now = self.read(true).await.map_err(|e| match e {
             Error::Refused(why) => Error::Refused(format!("{why}. {path} is sealed")),
+            Error::Denied(why) => Error::Denied(format!("{why}. {path} is sealed")),
             e => e,
         })?;
         if now.denied {
-            return Err(Error::Refused(format!(
+            return Err(Error::Denied(format!(
                 "{} cannot be read: {path} is sealed, no secrets key was given, and the \
                  credentials may not read {}, where the app's data keys are",
                 self.app(),

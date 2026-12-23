@@ -1044,6 +1044,20 @@ async fn execute_in(
         journal["phase"] != "abort",
         "cleanup in progress; rerun --abort"
     );
+    // While an undo backup is still to be made, and before a lock, a fence or a
+    // marker is written.
+    if args.in_place
+        && (existing.is_none()
+            || (journal["phase"] == "prepare" && journal["before_restore"].is_null()))
+    {
+        let refused = reading::refuse_encrypted_target(target, tp, &args.app).await;
+        refused.map_err(|e| match &existing {
+            None => e,
+            Some(_) => anyhow::anyhow!(
+                "{e}. An earlier run of this restore still holds the app: --abort lets it go"
+            ),
+        })?;
+    }
     // Before the archive is asked or given anything, its pin included.
     if existing.is_some() {
         same_archive(&journal, archive_endpoint)?;
@@ -1348,7 +1362,8 @@ async fn execute_in(
                 if journal["before_restore"].is_null() {
                     let create_args = Create { bucket: args.bucket.clone(), to: args.from.clone(),
                         app: Some(args.app.clone()), all: false, history: History::Head,
-                        require_continuous: Some(true), history_retention_secs: 3600, cache: None, to_env: None };
+                        require_continuous: Some(true), history_retention_secs: 3600, cache: None, to_env: None,
+                        secrets: Default::default() };
                     let fence_bytes = read(target, &fence, META_MAX).await?;
                     lanes.step("backing up the state it replaces", 0, 0);
                     let undo = create_undo(&create_args, target, tp, archive, ap, Some(&fence_bytes), known.as_ref(), lanes).await?;
@@ -1655,7 +1670,17 @@ async fn execute_in(
             },
         )
         .await;
-    result?;
+    // Nothing of the state is replaced yet, and no node serves the app.
+    if journal["phase"] == "prepare" {
+        result.map_err(|e| {
+            anyhow::anyhow!(
+                "{e:#}. The restore still holds {name}: no node serves it. Its state was not \
+                 replaced; go on with the same command, or let the app go with --abort"
+            )
+        })?;
+    } else {
+        result?;
+    }
     unlock?;
     Ok(())
 }

@@ -208,7 +208,8 @@ may count more files than N. The last line and the report say how many were
 read.
 
 **The report, `runs/<id>/verified`, is of a full run when `sample` is `null` and
-`file_bodies` equals `files`**, with no `refused`. A run that is refused has its
+`file_bodies` equals `files`**, with no `refused` and no `verdict`
+([an app that is encrypted](#an-app-that-is-encrypted-in-the-bucket)). A run that is refused has its
 report replaced by one that says why (`refused`), so an earlier pass, with
 `--skip-file-bodies` for example, no longer stands. A verification that could
 not reach the archive, or was cut short, changes no report: `at_ms` says when
@@ -272,6 +273,70 @@ an older one copies neither and restores neither. When the selected app
 version imports `blobs` but the run has no file manifest, `backup restore`
 prints a warning to stderr and continues. An empty file manifest is valid
 and does not warn.
+
+### An app that is encrypted in the bucket
+
+No release encrypts actor state in the bucket yet
+([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)), and restores
+do not take such an app yet: `backup restore` and `actor restore --from` refuse
+a run of it, and a restore in place over it is refused, each before anything is
+written to the target. If the app's data keys are gone and its history is only
+partly encrypted, a restore in place can find that out later, as it backs up the
+state: nothing is replaced then, and `--abort` lets the app go. `backup create` and `backup verify` read one already. `create` needs the app's secrets
+key, the file `serve --secrets-key` takes, since it replays each actor:
+
+```bash
+wasmkeep backup create --bucket s3://live/prod --app acme/shop \
+  --to s3://archive/prod --to-env backup.env --secrets-key secrets.key
+wasmkeep backup verify --from s3://archive/prod \
+  --bucket s3://live/prod --secrets-key secrets.key
+# Where the key is not at hand: the digests alone.
+wasmkeep backup verify --from s3://archive/prod --digests-only
+```
+
+- **The archive holds the objects as the bucket does**, encrypted, and **not
+  the app's data keys**: they stay in the live bucket, under
+  `formats/<tenant>/<app>/state-keys/`. Nothing opens the run without them and
+  the secrets key, so `create` says so. `verify` reads them from `--bucket`,
+  with the same `AWS_*` environment as the archive.
+- **Without the key**, or with another, `create` refuses before it writes
+  anything, and names the key it needs. With `--all`, one such app stops the
+  run: give every app's key (`--secrets-key` is repeatable), or back the apps
+  up one by one.
+- **`verify` without the key, or with another, gives no verdict** and exits 2,
+  as `cluster verify --deep` does. Without one it still checks that every object
+  is the one that was archived, by its digest; one that is not is an error (1).
+  With `--digests-only` that is all that was asked for: it exits 0, and its
+  last line says that nothing was opened or replayed. So does the report
+  (`runs/<id>/verified`): `verdict` is `digests only`, `digests_only` counts
+  the actors not opened, and `checked` leaves them out. Without a verdict, the
+  report of an earlier verification stands. A run of an app that is not
+  encrypted is verified in full, with that flag too.
+- **An encrypted object that nothing accounts for ends the run**: its data key
+  is gone, or what says that the app is encrypted is. No run is completed, and
+  `latest` stays. This holds for objects that an earlier run archived and this
+  one does not read again: for an app that says it is encrypted, the first
+  bytes of each are looked at in the archive, one small read per object. For any
+  other app, those of one object are. An object that is damaged fails its
+  actor, as in any app.
+- **The credentials for the live bucket** need GET and LIST on
+  `formats/<tenant>/<app>/state-keys/` too. Without them an app that is not
+  encrypted is backed up as before, with a warning, and an encrypted object
+  ends the run. Any other failure to read there is an error.
+- **This machine** holds no database of the app once the command ends. `--cache`
+  keeps the encrypted objects only, and drops the databases it held from
+  before. While a run replays an actor, its database is in the clear in the
+  system's directory for temporary files (`TMPDIR`), for this account alone. It
+  goes when the command ends, fails or is stopped with Ctrl-C or SIGTERM. After
+  SIGKILL or a power cut it stays until the next `backup create` or `backup
+  verify` with the same `TMPDIR`: put that on a disk that is encrypted, or in
+  memory. **`TMPDIR` must be local to this machine.** File locks tell a command
+  that runs from one that was killed: where there are none, a warning says that
+  nothing is swept, and machines that share a directory whose locks do not reach
+  between them could remove each other's files.
+- **What was copied before the app was encrypted stays plain**: older runs, and
+  the plain objects in an older `--cache`. Delete both once you no longer need
+  them.
 
 ## Prune an online archive
 

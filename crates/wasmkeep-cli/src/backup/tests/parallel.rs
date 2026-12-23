@@ -314,6 +314,7 @@ impl App {
             history_retention_secs: 3600,
             cache: None,
             to_env: None,
+            secrets: Default::default(),
         };
         let run = create(&args, &store, "", &dynamic(&archive), "")
             .await
