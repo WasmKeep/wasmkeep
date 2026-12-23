@@ -12,7 +12,8 @@
 //!    never lies there without what opens it, and a bucket that refuses these
 //!    writes has lost nothing.
 //! 3. [`Settled::write`] writes each object of the history: as it is, or sealed
-//!    again under the current data key if the target takes its number no more.
+//!    again under the current data key if the target has another key of its
+//!    number, or takes that number no more.
 //! 4. [`Settled::finish`], once all was read back, says `sealed-only` again
 //!    where that is true and nothing can need to be undone.
 //!
@@ -152,13 +153,13 @@ impl Target {
 }
 
 impl<'a> Plan<'a> {
-    /// `run` and `source` are the run's id and the bucket it was made from,
-    /// `bucket` the target's, and `actors` the manifests to restore.
+    /// `run` is the run's id, `actors` the manifests to restore, and `copy`
+    /// whether the target is not where the run was made.
     pub(super) fn new(
         target: &'a Target,
         reading: &'a Reading,
         run: &'a str,
-        (source, bucket): (&str, &str),
+        copy: bool,
         actors: impl Iterator<Item = anyhow::Result<Value>>,
     ) -> anyhow::Result<Self> {
         let mut holds = Holds::default();
@@ -183,7 +184,7 @@ impl<'a> Plan<'a> {
             run,
             needed: holds.sealed.keys().copied().collect(),
             holds,
-            copy: crate::parse_bucket(source)? != crate::parse_bucket(bucket)?,
+            copy,
         })
     }
 
@@ -227,10 +228,6 @@ impl<'a> Plan<'a> {
 
     fn refused(&self, e: &StateKeyError) -> anyhow::Error {
         let more = match e {
-            StateKeyError::Taken(_) => {
-                ". The app there is not the one of the backup, or a copy of it that has drawn data \
-                 keys since: history of both cannot be in one app. Restore into another prefix"
-            }
             StateKeyError::Uncovered { .. } => {
                 ". Give both files with --secrets-key, or end the change of secrets key first with \
                  `wasmkeep secrets rotate-key --finish`"
@@ -289,28 +286,30 @@ impl<'a> Plan<'a> {
                  not change that."
             ));
         }
-        for (number, why) in &adoption.left_out {
+        let of = |numbers: &dyn Fn(u64) -> bool| -> u64 {
+            let sealed = self.holds.sealed.iter();
+            sealed.filter(|(n, _)| numbers(**n)).map(|(_, n)| n).sum()
+        };
+        let oldest = adoption.after.oldest;
+        let other = of(&|n| n >= oldest && adoption.seals_again(n));
+        if other > 0 {
             notes.push(format!(
-                "NOTE: data key {number} of backup run {run} is left out: {why}. No object that is \
-                 restored needs it."
+                "NOTE: {other} objects of backup run {run} are encrypted under data keys whose \
+                 numbers are other keys in {app} here, since both drew keys. They are encrypted \
+                 again under {app}'s own; its keys stay as they are."
             ));
         }
-        let old = self.below(adoption.after.oldest);
+        let old = of(&|n| n < oldest);
         if old > 0 {
             notes.push(format!(
                 "NOTE: {old} objects of backup run {run} are encrypted under data keys that {app} \
                  no longer accepts (below {}). They are encrypted again under its current one. If \
                  such a key leaked, whoever held it could have written objects like these to the \
                  archive: they are taken on the archive's word.",
-                adoption.after.oldest
+                oldest
             ));
         }
         notes
-    }
-
-    /// How many objects are sealed under a number below `oldest`.
-    fn below(&self, oldest: u64) -> u64 {
-        self.holds.sealed.range(..oldest).map(|(_, n)| n).sum()
     }
 
     /// Brings the run's data keys, once all that [`Self::check`] refuses was
@@ -351,7 +350,11 @@ impl Settled<'_> {
     ) -> anyhow::Result<()> {
         let store = &self.plan.target.store;
         let key = match (reading::form_of(object)?, &self.adopted) {
-            (Form::Sealed { number, .. }, Some((_, now, key))) if number < now.oldest => key,
+            (Form::Sealed { number, .. }, Some((adoption, _, key)))
+                if adoption.seals_again(number) =>
+            {
+                key
+            }
             (Form::Sealed { number, .. }, None) => {
                 bail!("{actor}{tail} is encrypted under data key {number}, which was not brought")
             }

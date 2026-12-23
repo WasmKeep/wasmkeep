@@ -123,15 +123,20 @@ async fn a_line_is_merged_field_by_field_and_never_goes_back() {
 /// Every request of bringing a run's keys fails in every way: whatever it said,
 /// no number has two keys, `current` opens and is behind nothing it said, and
 /// run again it ends the same. Into an app without keys, one with its own older
-/// line, and a copy, which draws one more.
+/// line, and a copy, which seals under a key of its own at every moment: a new
+/// one, one that is there already, and one that was drawn since.
 #[tokio::test(start_paused = true)]
 async fn no_failure_leaves_a_target_half_keyed() {
     let keys = two_keys();
-    for (prefix, held, ends) in [
-        ("prod", 0, 1),
-        ("prod", 1, 1),
+    for (prefix, held, ends, draws) in [
+        ("prod", 0, 1, false),
+        ("prod", 1, 1, false),
         // The keys of the run, and one of its own.
-        ("east", 0, 2),
+        ("east", 0, 2, true),
+        // It has drawn one since: another key 0, and so a later one.
+        ("east", 2, 2, true),
+        // Or both, and stays at its own.
+        ("east", 3, 1, false),
     ] {
         let source = app_of(prefix, &keys, 2, Use::SealedOnly).await;
         let run = run_of(&source, &keys).await;
@@ -142,9 +147,9 @@ async fn no_failure_leaves_a_target_half_keyed() {
             needed: &needed,
             copy: prefix != "prod",
         };
-        let mut given = Vec::new();
+        let mut theirs = Vec::new();
         for number in 0..2 {
-            given.push((number, source.open(&keys, number).await.unwrap()));
+            theirs.push((number, source.open(&keys, number).await.unwrap()));
         }
         for fault in FAULTS {
             let mut met = 0;
@@ -165,6 +170,29 @@ async fn no_failure_leaves_a_target_half_keyed() {
                     let line = line.sign(&key, &place()).unwrap().encode();
                     put_raw(&app, CURRENT, &line).await;
                 }
+                let mut given = theirs.clone();
+                if held >= 2 {
+                    app.first(&keys).await.unwrap();
+                    let [unused, sealed] =
+                        [Use::Unused, Use::Sealed].map(|used| current(0, 0, used));
+                    app.advance(&keys, unused, sealed).await.unwrap();
+                    if held == 3 {
+                        app.rotate(&keys, 0).await.unwrap();
+                    }
+                    for number in 0..held - 1 {
+                        given[number as usize].1 = app.open(&keys, number).await.unwrap();
+                    }
+                }
+                let own = async |when: &str| {
+                    let Some(now) = app.current().await.unwrap().filter(|_| bring.copy) else {
+                        return;
+                    };
+                    let key = app.open(&keys, now.number).await.unwrap();
+                    assert!(
+                        theirs.iter().all(|(_, other)| *other != key),
+                        "{when}: {now:?}"
+                    );
+                };
                 bucket.broken.lock().unwrap().clear();
                 let before = app.current().await.unwrap();
                 *bucket.plan() = Plan {
@@ -180,6 +208,7 @@ async fn no_failure_leaves_a_target_half_keyed() {
                     .cloned()
                     .collect();
                 check(&bucket, &keys, &known, &when).await;
+                own(&when).await;
                 let now = app.current().await.unwrap();
                 assert!(
                     before.is_none_or(|before| !now.unwrap().is_behind(&before)),
@@ -193,9 +222,10 @@ async fn no_failure_leaves_a_target_half_keyed() {
                     .await
                     .unwrap_or_else(|e| panic!("{when}, again: {e}"));
                 check(&bucket, &keys, &given, &format!("{when}, again")).await;
+                own(&when).await;
                 // A number that a command took as it died is not used.
                 let more = again.number - ends;
-                assert!(more == 0 || (ends == 2 && more == 1), "{when}: {again:?}");
+                assert!(more == 0 || (draws && more == 1), "{when}: {again:?}");
                 assert_eq!((again.oldest, again.used), (0, Use::Sealed), "{when}");
                 if !met_it {
                     assert!(said.is_ok(), "{when}: {said:?}");
@@ -250,19 +280,6 @@ async fn keys_that_cannot_be_brought_are_refused_and_change_nothing() {
     // An object under a number that the run does not have.
     let missing = refused(&none, own, own, &[0, 5]).await;
     assert_eq!(missing, StateKeyError::Missing(5));
-    // Another app's keys, or the same one's after both drew.
-    let another = app_of("prod", own, 1, Use::Sealed).await;
-    assert_eq!(
-        refused(&another, own, own, &[0]).await,
-        StateKeyError::Taken(0)
-    );
-    // Without its reservation, by the key itself.
-    let name = copy_name(0, RESERVATION);
-    another.store.delete(&another.path(&name)).await.unwrap();
-    assert_eq!(
-        refused(&another, own, own, &[0]).await,
-        StateKeyError::Taken(0)
-    );
     // Wrapped under a secrets key more than was given.
     source.wrap_again(own, &third).await.unwrap();
     let uncovered = refused(&source, own, own, &[0]).await;
@@ -275,6 +292,172 @@ async fn keys_that_cannot_be_brought_are_refused_and_change_nothing() {
     let both = [keys[0].clone(), third];
     let retired = refused(&source, &both, own, &[0]).await;
     assert_eq!(retired, StateKeyError::Retired(keys[0].id().to_owned()));
+}
+
+/// The numbers under `state-keys/`.
+async fn numbers(app: &StateKeys) -> Vec<u64> {
+    app.list().await.unwrap().into_keys().collect()
+}
+
+/// An app and its copy that both draw keys: what the copy is given of each run,
+/// the number it is left at, and what is sealed again. Its keys stay.
+#[tokio::test]
+async fn a_copy_takes_what_it_lacks_and_keeps_its_own() {
+    let keys = two_keys();
+    let live = app_of("east", &keys, 3, Use::Sealed).await;
+    let (bucket, copy) = new_app();
+    let bring = async |run: &StateKeys, needed: &[u64], copied| {
+        let needed = needs(needed);
+        let bring = Bring {
+            run,
+            opens: &keys,
+            needed: &needed,
+            copy: copied,
+        };
+        let (adoption, now, key) = copy.adopt(&keys, bring).await.unwrap();
+        assert_eq!(copy.current().await.unwrap(), Some(now));
+        assert_eq!(adoption.after, now);
+        let again: Vec<_> = (0..9).filter(|n| adoption.seals_again(*n)).collect();
+        (now, adoption.draws, again, key.id())
+    };
+    let sealed = |number, oldest| current(number, oldest, Use::Sealed);
+
+    // Into nothing: what is needed, and one that no number of the run is.
+    let first = run_of(&live, &keys).await;
+    let (now, draws, again, own) = bring(&first, &[0, 1], true).await;
+    assert_eq!((now, draws, again), (sealed(3, 0), true, vec![]));
+    assert_eq!(numbers(&copy).await, [0, 1, 3]);
+
+    // The live app draws 3 too, and gives up what is below it.
+    live.rotate(&keys, 2).await.unwrap();
+    live.advance(&keys, sealed(3, 0), sealed(3, 3))
+        .await
+        .unwrap();
+    let second = run_of(&live, &keys).await;
+    let (now, draws, again, key) = bring(&second, &[1, 3], true).await;
+    assert_eq!((now, draws, again), (sealed(3, 0), false, vec![3]));
+    assert!(key == own && live.read(&keys, 3).await.unwrap().id() != own);
+    assert_eq!(numbers(&copy).await, [0, 1, 3]);
+
+    // And 4, which the copy has not drawn: it is given, and is not its own.
+    live.rotate(&keys, 3).await.unwrap();
+    let third = run_of(&live, &keys).await;
+    let (now, draws, again, key) = bring(&third, &[3, 4], true).await;
+    assert_eq!((now, draws, again), (sealed(5, 0), true, vec![3]));
+    assert_eq!(numbers(&copy).await, [0, 1, 3, 4, 5]);
+    assert_eq!(copy.read(&keys, 3).await.unwrap().id(), own);
+    let given = copy.read(&keys, 4).await.unwrap().id();
+    assert_eq!(given, live.read(&keys, 4).await.unwrap().id());
+
+    // A run of the copy itself changes nothing, nor does an older one.
+    let undo = run_of(&copy, &keys).await;
+    for (run, needed) in [(&undo, &[0, 3, 5][..]), (&first, &[0, 1])] {
+        let (now, draws, again, again_key) = bring(run, needed, run.prefix == "east").await;
+        assert_eq!((now, draws, again), (sealed(5, 0), false, vec![]));
+        assert_eq!(again_key, key);
+    }
+    check(&bucket, &keys, &[], "a copy").await;
+
+    // A first key that seals nothing yet is the app's own too.
+    let (_, copy) = new_app();
+    let own = copy.first(&keys).await.unwrap().id();
+    for place in [true, false] {
+        let needed = needs(&[0]);
+        let bring = Bring {
+            run: &first,
+            opens: &keys,
+            needed: &needed,
+            copy: place,
+        };
+        let (adoption, now, key) = copy.adopt(&keys, bring).await.unwrap();
+        assert_eq!((now, key.id()), (sealed(0, 0), own));
+        assert!(adoption.seals_again(0) && !adoption.draws);
+        assert_eq!(numbers(&copy).await, [0]);
+    }
+}
+
+/// A number that the target takes no more does not come back with an old run:
+/// its objects are sealed again.
+#[tokio::test]
+async fn a_retired_number_is_not_brought_back() {
+    let keys = two_keys();
+    let source = app_of("prod", &keys, 3, Use::Sealed).await;
+    let (_, mut carried) = source.carry(&keys).await.unwrap();
+    let run = run_of(&source, &keys).await;
+    carried.retain(|name, _| name.starts_with("0000000000000002."));
+    let (_, app) = new_app();
+    for (name, body) in &carried {
+        put_raw(&app, name, body.as_bytes()).await;
+    }
+    let key = app.read(&keys, 2).await.unwrap();
+    let line = current(2, 2, Use::Sealed);
+    let line = line.sign(&key, &place()).unwrap().encode();
+    put_raw(&app, CURRENT, &line).await;
+    let needed = needs(&[0, 2]);
+    let bring = Bring {
+        run: &run,
+        opens: &keys,
+        needed: &needed,
+        copy: false,
+    };
+    let (adoption, now, _) = app.adopt(&keys, bring).await.unwrap();
+    assert_eq!(now, current(2, 2, Use::Sealed));
+    assert!(adoption.seals_again(0) && !adoption.seals_again(2));
+    assert_eq!(numbers(&app).await, [2]);
+}
+
+/// A number whose copies are damaged in the target cannot be told to be the
+/// run's: nothing is written over, and what is restored does not need it.
+#[tokio::test]
+async fn a_damaged_number_is_left_as_it_is() {
+    let keys = two_keys();
+    let source = app_of("prod", &keys[..1], 1, Use::Sealed).await;
+    let run = run_of(&source, &keys[..1]).await;
+    for reserved in [true, false] {
+        let (_, app) = new_app();
+        app.first(&keys[..1]).await.unwrap();
+        app.rotate(&keys[..1], 0).await.unwrap();
+        let copy = copy_name(0, keys[0].id());
+        put_raw(&app, &copy, b"damaged").await;
+        if !reserved {
+            let id = app.path(&copy_name(0, RESERVATION));
+            app.store.delete(&id).await.unwrap();
+        }
+        let needed = needs(&[0]);
+        let bring = Bring {
+            run: &run,
+            opens: &keys[..1],
+            needed: &needed,
+            copy: false,
+        };
+        let (adoption, now, _) = app.adopt(&keys[..1], bring).await.unwrap();
+        assert_eq!((now.number, adoption.draws), (1, false));
+        assert!(adoption.seals_again(0));
+        assert_eq!(body_of(&app, &copy).await.unwrap(), b"damaged");
+    }
+}
+
+/// A secrets key given up while its copies are written: `current` does not
+/// move.
+#[tokio::test]
+async fn a_secrets_key_given_up_meanwhile_is_not_relied_on() {
+    let keys = two_keys();
+    let source = app_of("prod", &keys[..1], 1, Use::Sealed).await;
+    let run = run_of(&source, &keys[..1]).await;
+    let (bucket, app) = new_app();
+    let id = keys[0].id().to_owned();
+    let mark = (format!("{FOLDER}-retired/{id}"), b"retired\n".to_vec());
+    *bucket.follows.lock().unwrap() = Some((copy_name(0, &id), vec![mark]));
+    let needed = needs(&[0]);
+    let bring = Bring {
+        run: &run,
+        opens: &keys[..1],
+        needed: &needed,
+        copy: false,
+    };
+    let refused = app.adopt(&keys[..1], bring).await.map(drop);
+    assert_eq!(refused, Err(StateKeyError::Retired(id)));
+    assert_eq!(app.current().await, Ok(None));
 }
 
 /// A key that no object to restore needs, and that does not open, is left out,
@@ -306,11 +489,9 @@ async fn a_key_that_nothing_needs_may_be_lost() {
         needed: &needed,
         copy: false,
     };
-    let (adoption, now, _) = app.adopt(&keys, bring).await.unwrap();
+    let (_, now, _) = app.adopt(&keys, bring).await.unwrap();
     assert_eq!(now, current(2, 0, Use::Sealed));
-    assert_eq!(adoption.left_out, [(1, StateKeyError::Unwrapped(1))]);
-    let listed: Vec<_> = app.list().await.unwrap().into_keys().collect();
-    assert_eq!(listed, [0, 2]);
+    assert_eq!(numbers(&app).await, [0, 2]);
 }
 
 /// A run from before a secrets key was given up opens with the one that was

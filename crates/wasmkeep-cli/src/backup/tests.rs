@@ -1615,6 +1615,7 @@ fn restore_args(id: &str, in_place: bool) -> Restore {
         secrets: Default::default(),
         from_secrets: Vec::new(),
         writer: None,
+        endpoint: None,
     }
 }
 
@@ -3366,6 +3367,7 @@ async fn actor_restore_from_backup_replays_selected_position_and_rejects_tamperi
         &output,
         &[],
         (&f.source, ""),
+        &ActorScratch::new().unwrap(),
     )
     .await
     .unwrap();
@@ -3402,6 +3404,7 @@ async fn actor_restore_from_backup_replays_selected_position_and_rejects_tamperi
             &refused,
             &[],
             (&f.source, ""),
+            &ActorScratch::new().unwrap(),
         )
         .await
         .is_err()

@@ -12,9 +12,17 @@
 //!
 //! - everything that can be refused is refused by [`StateKeys::plan_adoption`],
 //!   which writes nothing;
-//! - each data key of the run is reserved in the target under its own number
-//!   and id, wrapped under each secrets key given and read back, before
-//!   `current` names one of them, and all that before any history object;
+//! - only the data keys that something restored needs are brought. Each is
+//!   reserved in the target under its own number and id, wrapped under each
+//!   secrets key given and read back, before `current` moves, and all that
+//!   before any history object;
+//! - where the target has another key of a number, its own stays. The objects
+//!   of that number are sealed again as they are written
+//!   ([`Adoption::seals_again`]), so an app and its copy can both draw keys and
+//!   the copy still be made anew from the app;
+//! - a copy never seals under a key that it was brought, not even if the restore
+//!   stops: the number it draws for itself is reserved, wrapped and proven
+//!   before `current` moves, straight to it;
 //! - `current` never goes back, and never to `sealed-only`: the restore that
 //!   undoes this one may hold plain history.
 
@@ -25,8 +33,9 @@ use object_store::memory::InMemory;
 use object_store::{ObjectStoreExt as _, PutPayload};
 
 use super::{
-    CURRENT, Current, Listed, MAX_OBJECT, NONE, Plain, RESERVATION, StateKeyError, StateKeys, Use,
-    answered, copy_name, covered, id_of, parse_copy, parse_object_name, unhex,
+    ATTEMPTS, CURRENT, Current, Listed, MAX_OBJECT, NONE, Plain, RESERVATION, StateKeyError,
+    StateKeys, Use, answered, copy_name, covered, id_of, new_key, object_name, parse_copy,
+    parse_object_name, unhex,
 };
 use crate::sealed::{DataKey, DataKeyId};
 use crate::secrets::SecretsKey;
@@ -53,21 +62,43 @@ pub struct Bring<'a> {
 pub struct Adoption {
     /// How the target stood; `None`: not sealed, and without a data key.
     pub before: Option<Current>,
-    /// How it stands after, but for the number if one [is drawn](Self::draws).
+    /// How it stands after. The number may be a higher one if it
+    /// [is drawn](Self::draws).
     pub after: Current,
     /// How the app stood when the run was made.
     pub run: Current,
-    /// Whether the target then draws the next number, for itself alone.
+    /// Whether that number is a new one, that the target draws for itself.
     pub draws: bool,
-    /// Data keys of the run that no object to be restored needs, and that do
-    /// not open: they are not brought.
-    pub left_out: Vec<(u64, StateKeyError)>,
+    /// Needed numbers that are another key in the target, or that it cannot
+    /// tell: they are not brought.
+    pub other: BTreeSet<u64>,
+}
+
+impl Adoption {
+    /// Whether an object of the run sealed under `number` is sealed again under
+    /// the target's current data key: the target has another key of that number,
+    /// or takes it no more.
+    #[must_use]
+    pub fn seals_again(&self, number: u64) -> bool {
+        number < self.after.oldest || self.other.contains(&number)
+    }
 }
 
 /// [`Adoption`], and the keys it brings.
 struct Look {
     adoption: Adoption,
-    keys: Vec<(u64, Plain)>,
+    keys: BTreeMap<u64, Plain>,
+}
+
+/// What the target has of a number of the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Here {
+    /// Nothing.
+    Nothing,
+    /// The same key, or what is left of it: its copies come back.
+    Same,
+    /// Another key, or something that cannot be told to be the same one.
+    Other,
 }
 
 /// Whether a run may hold an object of this name under `state-keys/`.
@@ -225,97 +256,151 @@ impl StateKeys {
         if let Some(line) = &line {
             self.check(secrets, line).await?;
         }
-        let before = line.map(|line| line.current);
-        let mut here = self.list().await?;
+        let before = line.as_ref().map(|line| line.current);
+        let here = self.list().await?;
+        let there = bring.run.list().await?;
         covered(&here, secrets, before.map(|current| current.number))?;
 
-        let mut keys = Vec::new();
-        let mut left_out = Vec::new();
-        let there = bring.run.list().await?;
-        if let Some(gone) = bring.needed.iter().find(|n| !there.contains_key(n)) {
-            return Err(StateKeyError::Missing(*gone));
-        }
-        for number in there.into_keys() {
-            match answered(bring.run.open(bring.opens, number).await)? {
-                Ok(plain) => {
-                    let listed = here.remove(&number);
-                    self.free_or_same(secrets, number, &plain, listed).await?;
-                    keys.push((number, plain));
-                }
-                Err(e) if bring.needed.contains(&number) => return Err(e),
-                Err(e) => left_out.push((number, e)),
+        // What the app's own place has seen is not forgotten: its run may know of
+        // a later number than the target does. Last, and only if it is the app of
+        // the run by all the numbers before.
+        let latest = !bring.copy && before.is_none_or(|before| run.number >= before.number);
+        let mut keys = BTreeMap::new();
+        let mut other = BTreeSet::new();
+        let needed = bring.needed.iter().map(|number| (*number, true));
+        for (number, needed) in needed.chain(latest.then_some((run.number, false))) {
+            if !needed && !other.is_empty() {
+                continue;
+            }
+            if !there.contains_key(&number) {
+                return Err(StateKeyError::Missing(number));
+            }
+            let plain = bring.run.open(bring.opens, number).await?;
+            let listed = here.contains_key(&number);
+            match self.has(secrets, number, &plain, listed).await? {
+                Here::Nothing | Here::Same => drop(keys.insert(number, plain)),
+                Here::Other => drop(other.insert(number)),
             }
         }
+        // The two have drawn keys apart: the run's oldest number is about its
+        // own, and says nothing of the target's.
+        let apart = bring.copy || !other.is_empty();
+        let oldest = match before {
+            None => run.oldest,
+            Some(before) if apart => before.oldest,
+            Some(before) => before.oldest.max(run.oldest),
+        };
+        keys.retain(|number, _| *number >= oldest);
+        let top = keys.keys().next_back().copied();
+        let draws = apart
+            && match &line {
+                None => true,
+                Some(line) => {
+                    let own = line.current.number;
+                    top.is_some_and(|top| top > own)
+                        || self.is_in(bring, secrets, &there, own).await?
+                }
+            };
+        let number = if draws {
+            let taken = here.keys().chain(there.keys()).copied();
+            let highest = taken.chain(before.map(|before| before.number)).max();
+            match highest {
+                None => 0,
+                Some(n) => n
+                    .checked_add(1)
+                    .ok_or_else(|| StateKeyError::LastNumber(object_name(n)))?,
+            }
+        } else {
+            before.map_or(run.number, |before| before.number.max(top.unwrap_or(0)))
+        };
         // Whatever the run's line says, `sealed` at least, since its history
         // is, and no more than that: see the module.
-        let after = match before {
-            None => Current {
-                used: Use::Sealed,
-                ..run
-            },
-            Some(before) => Current {
-                number: before.number.max(run.number),
-                oldest: before.oldest.max(run.oldest),
-                used: before.used.max(Use::Sealed),
-            },
+        let after = Current {
+            number,
+            oldest,
+            used: before.map_or(Use::Sealed, |before| before.used.max(Use::Sealed)),
         };
-        let draws = bring.copy && keys.iter().any(|(number, _)| *number == after.number);
         let adoption = Adoption {
             before,
             after,
             run,
             draws,
-            left_out,
+            other,
         };
         Ok(Look { adoption, keys })
     }
 
-    /// Whether data key `number` is `plain` here, or nothing yet.
-    async fn free_or_same(
+    /// Whether data key `number` of this app is one of the run's.
+    async fn is_in(
+        &self,
+        bring: Bring<'_>,
+        secrets: &[SecretsKey],
+        there: &BTreeMap<u64, Listed>,
+        number: u64,
+    ) -> Result<bool, StateKeyError> {
+        if !there.contains_key(&number) {
+            return Ok(false);
+        }
+        let id = match bring.run.reserved(number).await? {
+            Some(id) => id,
+            None => id_of(&bring.run.open(bring.opens, number).await?),
+        };
+        Ok(id_of(&self.open(secrets, number).await?) == id)
+    }
+
+    /// What this app has of data key `number`, which is `plain` in the run.
+    async fn has(
         &self,
         secrets: &[SecretsKey],
         number: u64,
         plain: &Plain,
-        listed: Option<Listed>,
-    ) -> Result<(), StateKeyError> {
-        if listed.is_none() {
-            return Ok(());
+        listed: bool,
+    ) -> Result<Here, StateKeyError> {
+        if !listed {
+            return Ok(Here::Nothing);
         }
-        let reserved = self.reserved(number).await?;
+        let reserved = answered(self.reserved(number).await)?.ok().flatten();
         if reserved.is_some_and(|id| id != id_of(plain)) {
-            return Err(StateKeyError::Taken(number));
+            return Ok(Here::Other);
         }
-        match self.open(secrets, number).await {
-            Ok(here) if here == *plain => Ok(()),
-            Ok(_) => Err(StateKeyError::Taken(number)),
+        Ok(match answered(self.open(secrets, number).await)? {
+            Ok(here) if here == *plain => Here::Same,
             // The id says that it is the same one: its copies come back, or
             // one more is made.
             Err(StateKeyError::Unwrapped(_) | StateKeyError::OtherSecretsKeys { .. })
                 if reserved.is_some() =>
             {
-                Ok(())
+                Here::Same
             }
-            Err(e) => Err(e),
-        }
+            // Nothing is written over, and nothing here is needed: what is
+            // restored is sealed under another number.
+            _ => Here::Other,
+        })
     }
 
-    /// Brings the data keys of a backup run to this app, wrapped under each of
-    /// `secrets`, and moves `current` on: field by field, the higher number, the
+    /// Brings to this app the data keys of a backup run that `bring` needs,
+    /// wrapped under each of `secrets`, and moves `current` on.
+    ///
+    /// Where the run was made, that is field by field: the higher number, the
     /// higher oldest number and the later use, `sealed` at least, and
-    /// `sealed-only` only if it said so here already. A [copy](Bring::copy)
-    /// then draws a number of its own, unless it has one above the run's.
+    /// `sealed-only` only if it said so here already. In a
+    /// [copy](Bring::copy), or once the app has another key of a needed number,
+    /// `current` stays at a number of the app's own, or moves to one that is
+    /// drawn for it, above every number of both; and the oldest number of a line
+    /// that is there stays.
     ///
     /// Called with no node serving the app, and before anything of the run's
-    /// history is written. Run again after any failure, it goes on. What it
-    /// returns last is how the app stands now, and its current data key.
+    /// history is written. Run again after any failure, it goes on: at most a
+    /// number that nothing uses is left behind. What it returns last is how the
+    /// app stands now, and its current data key.
     ///
     /// # Errors
-    /// [`StateKeyError::Taken`] if a number is another key here;
     /// [`StateKeyError::Missing`], [`StateKeyError::OtherSecretsKeys`] and the
-    /// others of [`Self::read`] for a needed key that does not open;
+    /// others of [`Self::read`] for a needed key that the run does not open;
     /// [`StateKeyError::Uncovered`] and [`StateKeyError::Retired`] for
     /// `secrets` that are not those of this app; those of
-    /// [`Self::read_current`] for either.
+    /// [`Self::read_current`] for either; [`StateKeyError::Taken`] if another
+    /// command draws keys here meanwhile.
     pub async fn adopt(
         &self,
         secrets: &[SecretsKey],
@@ -328,36 +413,74 @@ impl StateKeys {
             self.create(CURRENT, NONE).await?;
         }
         for (number, plain) in &keys {
-            let id = format!("{}\n", id_of(plain)).into_bytes();
-            if !self.create(&copy_name(*number, RESERVATION), &id).await? {
+            if !self.reserve(secrets, *number, plain).await? {
                 return Err(StateKeyError::Taken(*number));
             }
-            for key in secrets {
-                self.add_copy(key, *number, plain).await?;
+        }
+        let mut after = adoption.after;
+        if adoption.draws {
+            after.number = self.own_number(secrets, after.number).await?;
+        }
+        // Again, now that these can be seen: whoever gives a secrets key up, or
+        // wraps every number under another, either sees them or is seen here.
+        for key in secrets {
+            if self.is_retired(key).await? {
+                return Err(StateKeyError::Retired(key.id().to_owned()));
             }
         }
-        // Again, now that these can be seen, as when a key is drawn.
         let before = adoption.before.map(|current| current.number);
         covered(&self.list().await?, secrets, before)?;
 
         let (line, version) = self.current_version().await?;
         let stands = line.as_ref().map(|line| line.current);
-        if stands != Some(adoption.after) {
+        if stands != Some(after) {
             let Some(version) = version.filter(|_| stands == adoption.before) else {
-                return Err(StateKeyError::Moved(before));
+                return Err(StateKeyError::Moved(stands.map(|current| current.number)));
             };
-            let key = self.read(secrets, adoption.after.number).await?;
-            let next = adoption.after.sign(&key, &self.place())?;
+            let key = self.read(secrets, after.number).await?;
+            let next = after.sign(&key, &self.place())?;
             self.replace_current(line, version, next).await?;
         }
-        if adoption.draws {
-            self.rotate(secrets, adoption.after.number).await?;
-        } else {
-            self.announce().await?;
-        }
+        self.announce().await?;
         let stands = self.read_current(secrets).await?;
         let (current, key) = stands.ok_or(StateKeyError::CurrentGone)?;
         Ok((adoption, current, key))
+    }
+
+    /// Takes `number` for `plain` and wraps it under each of `secrets`, each
+    /// copy read back; `false` if the number is another key's.
+    async fn reserve(
+        &self,
+        secrets: &[SecretsKey],
+        number: u64,
+        plain: &Plain,
+    ) -> Result<bool, StateKeyError> {
+        let id = format!("{}\n", id_of(plain)).into_bytes();
+        if !self.create(&copy_name(number, RESERVATION), &id).await? {
+            return Ok(false);
+        }
+        for key in secrets {
+            self.add_copy(key, number, plain).await?;
+        }
+        Ok(true)
+    }
+
+    /// A new data key, under the first free number from `number` on.
+    async fn own_number(
+        &self,
+        secrets: &[SecretsKey],
+        mut number: u64,
+    ) -> Result<u64, StateKeyError> {
+        let plain = new_key()?;
+        for _ in 0..ATTEMPTS {
+            if self.reserve(secrets, number, &plain).await? {
+                return Ok(number);
+            }
+            number = number
+                .checked_add(1)
+                .ok_or_else(|| StateKeyError::LastNumber(object_name(number)))?;
+        }
+        Err(StateKeyError::Busy)
     }
 }
 

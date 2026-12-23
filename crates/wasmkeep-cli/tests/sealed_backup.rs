@@ -150,7 +150,9 @@ async fn restored(
         wasmkeep_cli::backup::execute_with_stores(&command, store, &archive, store, target, late)
             .await
     };
-    for (target, in_place, number) in [(&copy, false, 1), (&live, true, 0)] {
+    // The run says where its bucket is, and opened stores do not: a copy each
+    // time, with a data key of its own.
+    for (target, in_place, number) in [(&copy, false, 1), (&live, true, 1)] {
         let (from, to) = (url(&archive), url(target));
         let mut args = vec!["restore", "--from", &from, "--bucket", &to];
         args.extend(["--app", "acme/shop"]);
@@ -239,7 +241,7 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
 
     // Killed outright while a database is replayed: that one stays, until the
     // next command. By a signal it hears: nothing does.
-    let killed = |args: &[&str], outright: bool| {
+    let caught = |args: &[&str], outright: bool| {
         use rustix::process::{Pid, Signal, kill_process};
         let mut child = command(&tmp, args)
             .stdout(Stdio::null())
@@ -255,7 +257,9 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
             }
             kill_process(pid, Signal::CONT).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(1));
-            assert!(child.try_wait().unwrap().is_none(), "ended before the kill");
+            if child.try_wait().unwrap().is_some() {
+                return false;
+            }
         }
         if outright {
             child.kill().unwrap();
@@ -266,6 +270,10 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
         assert!(!child.wait().unwrap().success());
         // All that a command keeps is in one place, which the next one finds.
         assert_eq!(left(), usize::from(outright));
+        true
+    };
+    let killed = |args: &[&str], outright| {
+        assert!(caught(args, outright), "ended before the kill");
     };
     let with_key = [&create[..], &["--secrets-key", file]].concat();
     for outright in [true, false] {
@@ -273,7 +281,7 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
         if outright {
             assert!(!shown_under(&tmp).is_empty());
             let (_, text) = given(&with_key, &[]);
-            assert!(text.contains("a backup command that was killed"), "{text}");
+            assert!(text.contains("a command that was killed"), "{text}");
         }
         assert_eq!(left(), 0);
         nothing_plain("after a kill").await;
@@ -308,7 +316,7 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
     killed(&[&verify[..], opened].concat(), true);
     let (code, text) = given(&verify, opened);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("a backup command that was killed"), "{text}");
+    assert!(text.contains("a command that was killed"), "{text}");
     // An actor of the live app from the run: staged encrypted, with the key.
     let one = [
         "actor",
@@ -332,7 +340,18 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
         "{text}"
     );
     assert!(objects(&store, &restores).await.is_empty());
+    // Killed while its database is there: it goes with the next command. It is
+    // there for a moment only, so more than once if need be.
+    let with_key = [&one[..], &["--secrets-key", file]].concat();
+    let mut tries = 0..50;
+    assert!(tries.any(|_| caught(&with_key, true)), "never seen");
+    for (at, _) in objects(&store, &restores).await {
+        store.delete(&at).await.unwrap();
+    }
+    assert!(!shown_under(&tmp).is_empty());
     let (code, text) = given(&one, &["--secrets-key", file]);
+    assert!(text.contains("a command that was killed"), "{text}");
+    assert_eq!(left(), 0);
     assert_eq!(code, Some(0), "{text}");
     let staged = objects(&store, &restores).await;
     assert_eq!(staged.len(), 2);

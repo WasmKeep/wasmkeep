@@ -210,8 +210,8 @@ pub enum StateKeyError {
     /// The last number there is, is taken.
     #[error("no number is left for a data key: something is named state-keys/{0}.*")]
     LastNumber(String),
-    /// A backup's data key has the number that another one has here.
-    #[error("data key {0} is another key in this app than in the backup")]
+    /// Another command drew a data key under a number that a restore brings.
+    #[error("data key {0} was drawn by another command meanwhile")]
     Taken(u64),
     /// The secrets key to keep is one that another run gives up, or gave up.
     #[error("secrets key {0} was given up by another `secrets rotate-key --finish`")]
@@ -332,6 +332,17 @@ fn created_ms(plain: &Plain) -> u64 {
     let mut time = [0; TIME_LEN];
     time.copy_from_slice(&plain[KEY_LEN + ID_LEN..]);
     u64::from_be_bytes(time)
+}
+
+/// A data key that nobody has yet, drawn now.
+fn new_key() -> Result<Plain, StateKeyError> {
+    let mut plain: Plain = Zeroizing::new([0; PLAIN_LEN]);
+    SystemRandom::new()
+        .fill(plain.as_mut_slice())
+        .map_err(|_| StateKeyError::Random)?;
+    let now = crate::alarm::now_ms().to_be_bytes();
+    plain[KEY_LEN + ID_LEN..].copy_from_slice(&now);
+    Ok(plain)
 }
 
 /// The age at `now_ms` of a data key drawn at `created_ms`, by the clocks of
@@ -984,12 +995,7 @@ impl StateKeys {
                     .checked_add(1)
                     .ok_or_else(|| StateKeyError::LastNumber(object_name(n)))?,
             };
-            let mut plain: Plain = Zeroizing::new([0; PLAIN_LEN]);
-            SystemRandom::new()
-                .fill(plain.as_mut_slice())
-                .map_err(|_| StateKeyError::Random)?;
-            let now = crate::alarm::now_ms().to_be_bytes();
-            plain[KEY_LEN + ID_LEN..].copy_from_slice(&now);
+            let plain = new_key()?;
             let reservation = format!("{}\n", id_of(&plain)).into_bytes();
             let name = copy_name(number, RESERVATION);
             if !self.create(&name, &reservation).await? {

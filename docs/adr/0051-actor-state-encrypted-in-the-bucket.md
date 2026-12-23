@@ -743,7 +743,9 @@ which no app is sealed, which stays format 1 or 2, byte for byte:
   that keeps the run keeps them;
 - each object of the history that is sealed has `sealed`: the `number` and the
   `id` of its data key, from its header. One without it is plain. Whoever
-  reads the object compares the two, and refuses the run if they differ.
+  reads the object compares the two, and refuses the run if they differ;
+- `complete` has `source_endpoint`: where the bucket is, beside its name. It is
+  the endpoint's address, or one name for all of AWS's, and holds no credential.
 
 The number is 3 if and only if an app's record has `state_keys`; a floor, which
 such an app has, goes with it. `backup create` reads the run's keys back from
@@ -756,16 +758,36 @@ name, not the prefix. The wrapped keys are bound to the prefix (as
 secrets are), so `backup restore` into another prefix asks for the
 source's secrets key and writes the data keys wrapped for the target
 prefix and the target's secrets key (`--from-secrets-key FILE`). It keeps
-the bytes of the history. It draws a new number for the copy and names it in
-the copy's `current`, with the run's oldest number and use: what the copy
-writes from then on does not open in the app it was made from (section 8). A
+the bytes of the history where it can. It draws a new number for the copy and
+names it in the copy's `current`, with the run's oldest number and use: what the
+copy writes from then on does not open in the app it was made from (section 8). A
 restore under another tenant or app name is refused for a sealed app:
 every object's associated data names its app.
 
-**Two bucket and prefix pairs that differ make a copy**, whatever the
-prefix: the run records both, and a bucket of another name under the same
-prefix parts from the app just as well. A copy that has a number above the run's
-already has one of its own, and draws none.
+**A target of another bucket, prefix or endpoint than the run records is a
+copy**: under the same prefix it parts from the app just as well. An endpoint
+that was renamed makes one too, which costs a number and nothing else.
+
+**A copy seals under a number of its own at every moment**, not only once it is
+restored. The number is above every one of the app and of the copy; it is
+reserved, wrapped and read back, and then `current` moves to it in one write. If
+the restore stops before that write, `current` is what it was, and the number
+stays unused. A copy whose `current` is its own already, and above every number
+it is brought, draws none.
+
+**A copy can be made anew from the app** as often as wanted, in place or into its
+empty root, though both have drawn data keys since. Their numbers then name
+different keys. The copy keeps its own, so that the run which undoes the restore
+and its older runs still open. An object of the app that is sealed under such a
+number is sealed again under the copy's current one as it is written, in the way
+of an object below the oldest number (below), and that key of the app is not
+brought. The app's oldest number is about its own numbers: it is taken with a
+first copy, and does not change a line that the copy has. The same holds for any
+target that has another key of a needed number: an app of that name whose first
+key was drawn there, sealed or not, and one of which a copy is damaged.
+
+It costs no request more than a copy of the bytes. It costs the processor: one
+opening, one sealing and one digest for each such object.
 
 **A run from before the secrets key was changed** has its keys wrapped under
 the old one, which the operator may have destroyed. The app itself has the
@@ -780,21 +802,26 @@ old secrets key is needed: it must be kept for as long as such runs are.
 that its current number is wrapped under, as for a rotation. The run's data
 keys are wrapped under these and under no other: a copy under a key that the
 target does not have, or gave up, is not brought. One that is marked as retired
-there (above) is refused.
+there (above) is refused; the marks are read again once the copies are written,
+so that a `secrets rotate-key --finish` at the same time sees them or is seen.
+Marks are the target's own: an app that never changed its secrets key with data
+keys there has none, and a restore cannot know that the key it is given was given
+up elsewhere.
 
 `actor restore --from` an archive opens the archive's objects in the same way,
 and `actor restore` seals what it stages under the live app's current number,
 as the object it is staged as. It refuses to stage an actor of a sealed run in
-an app that is not sealed: that would write in the clear what was not. A node
+an app that is not sealed, or when it may not read whether the app is: that
+would write in the clear what was not. A node
 opens a staged object once it reads sealed history at all; one that does not
 refuses the request, and applies nothing.
 
 **`backup restore` reconciles before it writes anything**, whatever
 `--deploy` says (the in-place default is `--deploy keep`, which skips the
 deploy and secrets step of ADR 0033, section 5; the state keys are not part
-of that step). Everything that is refused is refused before the fence: a key that does not
-open, a number that is another key in the target, plain history for a
-sealed-only app, secrets keys that are not the target's, a target whose
+of that step). Everything that is refused is refused before the fence: a key that
+does not open, plain history for a sealed-only app, secrets keys that are not the
+target's, a target whose
 `current` cannot be read or checked, and a target whose floor, once raised to
 the run's, is below the release that seals state (section 9: a restore of a
 sealed run asks the gate as `state seal` does). Then, in this order:
@@ -828,8 +855,9 @@ What becomes of the target's keys, its `current` and the history:
 - Target sealed, run plain or partly plain, target not sealed-only:
   allowed; the re-sealing pass converts it.
 - **`current` is merged**, after the keys and before the first history
-  object: field by field, the higher number, the higher oldest number, the
-  later use, and a MAC under the key of the number that results. Into a
+  object. Where the run was made: field by field, the higher number, the higher
+  oldest number, the later use, and a MAC under the key of the number that
+  results. In a copy the number and the oldest number are as said above. Into a
   fresh root that is `none`, then the keys, then the line with its use.
 
   One exception: in place, a restore moves the use to `sealed` at most,
@@ -847,12 +875,14 @@ What becomes of the target's keys, its `current` and the history:
   whose `current` is `none` or `unused` is a run of an app that is not
   sealed, and carries neither it nor its keys.
 - A target's `current` never goes back in a restore; a run's data keys
-  are added beside the target's, never in place of them (their numbers
-  are reserved as in section 7; a number already reserved with another
-  data key id refuses the restore).
+  are added beside the target's, never in place of them. Only those are added
+  that a restored object needs, and, where the run was made, its current one if
+  the target knows of no later: a number that the target retired does not come
+  back with an old run.
 - Objects of a run that are sealed under a number below the target's oldest
   (the run was taken before a rotation that finished, or before the app was
-  deleted and created again) are sealed again under the target's current
+  deleted and created again), or under one that is another key in the target, are
+  sealed again under the target's current
   number as they are written; the others keep their bytes. The target's
   oldest number is never lowered. No two sealings are alike, so a restore that
   is run again takes such an object for its own if it opens as the same file.
@@ -1401,7 +1431,8 @@ And from the security review of the sealed object:
   3).
 
 Settled as backups were built (section 7): how a run of format 3 is made; that
-a restore into a bucket of another name is a copy too; that a run from before a
+a restore into a bucket of another name, or at another endpoint, is a copy too;
+that a copy can be made anew after both drew data keys; that a run from before a
 change of secrets key opens by the target's own copies; that an actor of a sealed
 run is not staged in an app that is not sealed; and the order of a restore's
 writes, in which `sealed-only` comes last and only into an empty root.

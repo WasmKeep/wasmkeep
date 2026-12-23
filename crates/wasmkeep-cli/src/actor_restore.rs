@@ -152,7 +152,20 @@ async fn execute(
             .is_empty(),
         "no such actor"
     );
-    let temp = wasmkeep_cli::private_tempdir()?;
+    // How the app stands, before anything is read of it: what is staged for an
+    // encrypted app is encrypted, so not to know is no reason to go on.
+    let secrets = args.secrets.load()?;
+    let opener = wasmkeep_cli::history_opener(&store, &root, secrets.clone()).await?;
+    let encrypted = opener.look().await?;
+    if let Some(denied) = opener.denied().await {
+        bail!(
+            "whether {served} is encrypted in the bucket is not known: {denied}. An actor could \
+             be written there in the clear. Nothing was changed"
+        );
+    }
+    wasmkeep_cli::print_warning(&opener).await;
+    let scratch = wasmkeep_cli::backup::ActorScratch::new()?;
+    let temp = scratch.tempdir()?;
     let storage = wasmkeep_storage::Storage::new(
         wasmkeep_storage::StorageConfig::new(temp.path()),
         wasmkeep_storage::StateDir {
@@ -163,12 +176,6 @@ async fn execute(
     );
     let path = storage.db_path(&class, &name);
     std::fs::create_dir_all(path.parent().context("scratch path has no parent")?)?;
-    // How the app stands, before anything is read of it: what is staged for an
-    // encrypted app is encrypted.
-    let secrets = args.secrets.load()?;
-    let opener = wasmkeep_cli::history_opener(&store, &root, secrets.clone()).await?;
-    let encrypted = opener.look().await?;
-    wasmkeep_cli::print_warning(&opener).await;
     let (export, source) = if let Some(archive) = &archive {
         let mut opens = secrets.clone();
         opens.extend(wasmkeep_cli::load_secrets_keys(&args.from_secrets)?);
@@ -183,6 +190,7 @@ async fn execute(
             &path,
             &opens,
             (&store, &prefix),
+            &scratch,
         )
         .await?;
         ensure!(
@@ -226,7 +234,7 @@ async fn execute(
         Ok(Some(member)) => Ok(Some(member)),
         // What it is now; not whether a change ran at the moment asked for.
         then => {
-            let now = read_at(&store, &opener, &address, Point::Head, of()).await;
+            let now = read_at(&scratch, &store, &opener, &address, Point::Head, of()).await;
             match now {
                 Ok(Some(mut m)) => {
                     m.changing = false;
@@ -247,7 +255,7 @@ async fn execute(
         let (class, map) = member.keeper();
         let keeper = wasmkeep_runtime::ActorAddress::new(&tenant, class, map)?;
         let list = restore_guard::Changes::of;
-        let changes = read_at(&store, &opener, &keeper, Point::Head, list).await;
+        let changes = read_at(&scratch, &store, &opener, &keeper, Point::Head, list).await;
         let moment = restore_guard::Moment {
             ms: match point {
                 Point::At(ms) => ms,
@@ -263,7 +271,7 @@ async fn execute(
                 *other = None;
                 continue;
             };
-            let then = read_at(&store, &opener, &address, Point::At(ms), of()).await;
+            let then = read_at(&scratch, &store, &opener, &address, Point::At(ms), of()).await;
             if !matches!(then, Ok(Some(m)) if !m.changing) {
                 *other = None;
             }
@@ -352,13 +360,14 @@ async fn seal_staged(
 
 /// What `read` finds in an actor's database as it was at `point`.
 async fn read_at<T: Send + 'static>(
+    scratch: &wasmkeep_cli::backup::ActorScratch,
     store: &std::sync::Arc<dyn object_store::ObjectStore>,
     opener: &history::Opener,
     address: &wasmkeep_runtime::ActorAddress,
     point: Point,
     read: impl FnOnce(&mut wasmkeep_storage::ActorDb) -> anyhow::Result<T> + Send + 'static,
 ) -> anyhow::Result<T> {
-    let temp = wasmkeep_cli::private_tempdir()?;
+    let temp = scratch.tempdir()?;
     let storage = wasmkeep_storage::Storage::new(
         wasmkeep_storage::StorageConfig::new(temp.path()),
         wasmkeep_storage::StateDir {
@@ -567,6 +576,109 @@ mod tests {
             found.push((tail, body, request.size));
         }
         found
+    }
+
+    /// Reads under `state-keys/` are denied.
+    #[derive(Debug)]
+    struct Denied(Store);
+
+    impl std::fmt::Display for Denied {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Denied")
+        }
+    }
+
+    fn denied() -> object_store::Error {
+        object_store::Error::PermissionDenied {
+            path: "state-keys".into(),
+            source: "403".into(),
+        }
+    }
+
+    type Stream<T> = futures_util::stream::BoxStream<'static, object_store::Result<T>>;
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for Denied {
+        async fn put_opts(
+            &self,
+            at: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            options: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.0.put_opts(at, payload, options).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            at: &object_store::path::Path,
+            options: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(at, options).await
+        }
+        async fn get_opts(
+            &self,
+            at: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if at.as_ref().contains("state-keys/") {
+                return Err(denied());
+            }
+            self.0.get_opts(at, options).await
+        }
+        fn delete_stream(
+            &self,
+            all: Stream<object_store::path::Path>,
+        ) -> Stream<object_store::path::Path> {
+            self.0.delete_stream(all)
+        }
+        fn list(
+            &self,
+            under: Option<&object_store::path::Path>,
+        ) -> Stream<object_store::ObjectMeta> {
+            use futures_util::StreamExt as _;
+            if under.is_some_and(|at| at.as_ref().contains("state-keys")) {
+                return futures_util::stream::iter([Err(denied())]).boxed();
+            }
+            self.0.list(under)
+        }
+        async fn list_with_delimiter(
+            &self,
+            under: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.0.list_with_delimiter(under).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    /// Credentials that may not read whether the app is encrypted: nothing is
+    /// staged, whatever the app is and wherever the actor comes from.
+    #[tokio::test]
+    async fn an_app_that_may_be_encrypted_is_staged_nothing() {
+        use wasmkeep_server::state_keys::Use;
+        let dir = tempfile::tempdir().unwrap();
+        let (key, _) = sealed_app::secrets_key(dir.path(), "key");
+        for encrypted in [true, false] {
+            let live = small_app().await;
+            let archive: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
+            back_up(&live, &archive, None).await;
+            if encrypted {
+                let root = StateRoot::new("", "t", "a");
+                sealed_app::seal_app(&live, &root, &key, Use::SealedOnly).await;
+            }
+            let hidden: Store = std::sync::Arc::new(Denied(live.clone()));
+            for from in [Some(&archive), None] {
+                let refused = restore_actor(&hidden, from, &[]).await.unwrap_err();
+                let refused = format!("{refused:#}");
+                assert!(refused.contains("is not known"), "{refused}");
+                assert!(staged(&live).await.is_empty());
+            }
+        }
     }
 
     /// What is staged for an app that is encrypted is encrypted, under its

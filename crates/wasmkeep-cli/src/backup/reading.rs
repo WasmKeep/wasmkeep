@@ -17,6 +17,9 @@ use wasmkeep_server::state_keys::{Carried, Current, StateKeys};
 /// The field of an app record that holds the app's data keys, as they are
 /// under its `state-keys/`: a run with one is of format 3.
 pub(super) const CARRIED: &str = "state_keys";
+/// The field of a run of format 3 that says where its bucket is, beside its
+/// name: an endpoint, or a name for all of AWS's. No credential is in it.
+pub(super) const SOURCE_ENDPOINT: &str = "source_endpoint";
 /// The field of an object that says what it is sealed under: absent for a
 /// plain one.
 const SEALED: &str = "sealed";

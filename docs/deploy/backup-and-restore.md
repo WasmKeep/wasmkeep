@@ -343,8 +343,15 @@ has files.
   `--secrets-key`: the one that the target's nodes hold.
 - **Into another cluster, with another secrets key**, give the backup's as well:
   `--secrets-key target.key --from-secrets-key secrets.key`. Under another
-  prefix or in another bucket the copy also gets a data key of its own, so that
-  what it writes from then on does not open in the app it was made from.
+  prefix, in another bucket or at another endpoint, the copy also gets a data key
+  of its own, so that what it writes from then on does not open in the app it was
+  made from.
+- **A copy can be refreshed from its app** as often as you like, a staging copy
+  for example: in place, or into its empty root once it is deleted. Both may have
+  changed their data keys since. The copy keeps its own keys, so its undo run and
+  its older backups still restore. What does not open under them is encrypted
+  again as it is written: the output says how many objects. That takes no request
+  more, and about REENCRYPT.
 - **In place**, `--secrets-key` is needed as soon as the target is encrypted,
   for a run that is not too: the state it replaces is backed up first. An app
   that was not encrypted is from then on, and neither `--abort` nor the undo run
@@ -365,15 +372,17 @@ has files.
   app with the new key alone, by the data keys that the app still has. Anywhere
   else, and for `verify`, it takes the old one (`--from-secrets-key`).
 - **Refused, before anything is written**: a key that does not open the run or
-  the target; a target that has another data key of the same number (another
-  app of that name, or a copy that has changed its data key since: restore into
-  another prefix); a target whose data keys or `state-keys/current` are missing
-  or damaged; a target that cannot be at the release that reads encrypted history.
+  the target; a target whose data keys or `state-keys/current` are missing
+  or damaged; a target that cannot be at the release that reads encrypted history;
+  a secrets key that `secrets rotate-key --finish` gave up for the target. That
+  last one is known only where it ran: an app that is not encrypted yet, or is new,
+  has no such mark, so check that the key you give is one that your nodes hold.
 - **What a run cannot bring back**: history whose data key is gone from the
   bucket before the run was made (no run is completed then), and anything at all
   once the secrets key is lost.
 - `actor restore --from` takes the same two flags. It writes an actor of an
-  encrypted run only into an app that is encrypted.
+  encrypted run only into an app that is encrypted, and, as any `actor restore`,
+  nothing at all where the credentials may not read whether the app is.
 
 **On this machine**, no database of the app is left once the command ends.
 `--cache` keeps the encrypted objects only, and drops the databases it held from
@@ -381,8 +390,8 @@ before. While an actor is replayed, its database is in the clear in the
 system's directory for temporary files (`TMPDIR`), for this account alone. It
 goes when the command ends, fails or is stopped with Ctrl-C or SIGTERM. After
 SIGKILL or a power cut it stays until the next `backup create`, `verify` or
-`restore` with the same `TMPDIR`: put that on a disk that is encrypted, or in
-memory. **`TMPDIR` must be local to this machine.** File locks tell a command
+`restore`, or `actor restore`, with the same `TMPDIR`: put that on a disk that is
+encrypted, or in memory. **`TMPDIR` must be local to this machine.** File locks tell a command
 that runs from one that was killed: where there are none, a warning says that
 nothing is swept, and machines that share a directory whose locks do not reach
 between them could remove each other's files.

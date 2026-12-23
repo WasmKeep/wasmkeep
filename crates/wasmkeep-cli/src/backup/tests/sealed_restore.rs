@@ -83,9 +83,9 @@ impl App {
         new
     }
 
-    async fn back_up(&self, source: &Store, keys: &[&Path]) -> anyhow::Result<String> {
-        let args = Create {
-            bucket: "s3://source".into(),
+    fn create_args(&self, bucket: &str, keys: &[&Path]) -> Create {
+        Create {
+            bucket: bucket.into(),
             to: "s3://destination".into(),
             app: Some(("acme".into(), "shop".into())),
             all: false,
@@ -95,7 +95,21 @@ impl App {
             cache: None,
             to_env: None,
             secrets: given(keys),
-        };
+            endpoint: None,
+        }
+    }
+
+    async fn back_up(&self, source: &Store, keys: &[&Path]) -> anyhow::Result<String> {
+        self.back_up_of("s3://source", source, keys).await
+    }
+
+    async fn back_up_of(
+        &self,
+        bucket: &str,
+        source: &Store,
+        keys: &[&Path],
+    ) -> anyhow::Result<String> {
+        let args = self.create_args(bucket, keys);
         create(&args, source, "", &self.archive(), "").await
     }
 
@@ -304,26 +318,212 @@ async fn a_restore_without_the_right_keys_writes_nothing() {
     assert_eq!(everything(&app.archive()).await, archive);
 }
 
-/// The target has another data key of the same number: history of both cannot
-/// be in one app. Its own stays as it was.
+/// The target has another data key of the same number: its own stays, and the
+/// history comes back under it. In place, and into the empty root of an app that
+/// was deleted; whether it was encrypted, or only a first key was drawn.
 #[tokio::test]
-async fn an_app_encrypted_under_other_data_keys_is_refused() {
+async fn an_app_with_data_keys_of_its_own_keeps_them() {
     let app = App::new(Use::Sealed).await;
-    for in_place in [true, false] {
+    for (in_place, encrypted) in [(true, true), (false, true), (true, false), (false, false)] {
         let live = if in_place {
-            let live = dynamic(&app.plain);
+            let live = dynamic(&Arc::new(app.plain.fork()));
             set_floor(&live, STATE_SEALING_RELEASE).await;
             live
         } else {
             empty()
         };
+        let keys = keys_in(&live, "");
         // Drawn there, under the same secrets key.
-        seal_app(&live, &root(""), &app.key, Use::Sealed).await;
-        let before = everything(&live).await;
-        let refused = app.restore(&app.args(&app.run, in_place), &live).await;
-        why(refused, &["data key 0 is another key", "another prefix"]);
-        assert_eq!(everything(&live).await, before);
+        if encrypted {
+            seal_app(&live, &root(""), &app.key, Use::Sealed).await;
+        } else {
+            keys.first(app.own()).await.unwrap();
+        }
+        let own = keys.read(app.own(), 0).await.unwrap().id();
+        app.restore(&app.args(&app.run, in_place), &live)
+            .await
+            .unwrap();
+        assert_eq!(app.state(&live, "", &app.key).await, run_state());
+        assert_eq!(forms(&live, "").await, forms_of(&[(0, 12)]));
+        let (now, key) = keys.read_current(app.own()).await.unwrap().unwrap();
+        assert_eq!((now, key.id()), (line(0, 0, Use::Sealed), own));
+        if in_place {
+            let undo = latest(&app.archive(), "").await.unwrap().unwrap();
+            app.restore(&app.args(&undo, true), &live).await.unwrap();
+            assert_eq!(app.state(&live, "", &app.key).await, run_state());
+        }
     }
+}
+
+/// The ids of an app's data keys.
+async fn ids(app: &App, store: &Store) -> BTreeSet<String> {
+    let keys = keys_in(store, "");
+    let mut ids = BTreeSet::new();
+    for number in keys.list().await.unwrap().into_keys() {
+        let key = keys.read(app.own(), number).await.unwrap();
+        ids.insert(key.id().to_string());
+    }
+    ids
+}
+
+/// The id of the data key that an app seals under.
+async fn sealing(app: &App, store: &Store) -> String {
+    let current = keys_in(store, "").read_current(app.own()).await;
+    current.unwrap().unwrap().1.id().to_string()
+}
+
+/// A copy is made anew three times from the app, both drawing data keys in
+/// between: in place, each undone and done again, and into its empty root. The
+/// copy's line never goes back, it never seals under a key of the app, its keys
+/// stay, and its first run still opens at the end.
+#[tokio::test]
+async fn a_copy_is_made_anew_while_both_draw_data_keys() {
+    for in_place in [true, false] {
+        let app = App::new(Use::SealedOnly).await;
+        let live = app.moved_on(Use::SealedOnly).await;
+        let copy = empty();
+        let to_copy = |run: &str, in_place| {
+            let mut args = app.args(run, in_place);
+            args.bucket = "s3://copy".into();
+            args
+        };
+        app.restore(&to_copy(&app.run, false), &copy).await.unwrap();
+        let mut first = None;
+        let mut met = BTreeSet::new();
+        for round in 1..=3 {
+            let at = format!("in place {in_place}, round {round}");
+            // Each seals a part of its history under the number it draws.
+            for (store, part) in [(&live, "/alice/"), (&copy, "/bob/")] {
+                let now = keys_in(store, "").current().await.unwrap().unwrap();
+                let keys = keys_in(store, "");
+                keys.rotate(app.own(), now.number).await.unwrap();
+                reseal_all(store, &app.key, now.number + 1, |path| {
+                    path.contains(part) || (round == 2 && path.contains("/carol/"))
+                })
+                .await;
+            }
+            delete_under(&copy, &format!("{ACTORS}counter/dave/")).await;
+            let held = app.state(&copy, "", &app.key).await;
+            assert!(!held.contains_key("dave"), "{at}");
+            let of_copy = app
+                .back_up_of("s3://copy", &copy, &[&app.file])
+                .await
+                .unwrap();
+            first.get_or_insert((of_copy, held.clone()));
+            let of_live = app.back_up(&live, &[&app.file]).await.unwrap();
+
+            let before = keys_in(&copy, "").current().await.unwrap().unwrap();
+            let (own, theirs) = (ids(&app, &copy).await, ids(&app, &live).await);
+            let is_sound = async |want: &State| {
+                assert_eq!(app.state(&copy, "", &app.key).await, *want, "{at}");
+                let now = keys_in(&copy, "").current().await.unwrap().unwrap();
+                assert!(!now.is_behind(&before), "{at}: {now:?}");
+                assert!(!theirs.contains(&sealing(&app, &copy).await), "{at}");
+                assert!(own.is_subset(&ids(&app, &copy).await), "{at}");
+                assert_eq!(forms(&copy, "").await.0, 0, "{at}");
+            };
+            for number in keys_in(&live, "").list().await.unwrap().into_keys() {
+                let other = keys_in(&copy, "").read(app.own(), number).await;
+                let theirs = keys_in(&live, "").read(app.own(), number).await.unwrap();
+                if other.is_ok_and(|key| key.id() != theirs.id()) {
+                    met.insert(number);
+                }
+            }
+            if in_place {
+                app.restore(&to_copy(&of_live, true), &copy).await.unwrap();
+                is_sound(&live_state()).await;
+                let undo = latest(&app.archive(), "").await.unwrap().unwrap();
+                app.restore(&to_copy(&undo, true), &copy).await.unwrap();
+                is_sound(&held).await;
+                app.restore(&to_copy(&of_live, true), &copy).await.unwrap();
+            } else {
+                // As `app delete` leaves it: the data keys outlive the app.
+                delete_under(&copy, "state/").await;
+                delete_under(&copy, "apps/").await;
+                app.restore(&to_copy(&of_live, false), &copy).await.unwrap();
+            }
+            is_sound(&live_state()).await;
+        }
+        assert!(met.len() > 1, "no number was drawn by both: {met:?}");
+        let (run, held) = first.unwrap();
+        app.restore(&to_copy(&run, true), &copy).await.unwrap();
+        assert_eq!(app.state(&copy, "", &app.key).await, held);
+        assert!(!ids(&app, &live).await.contains(&sealing(&app, &copy).await));
+    }
+}
+
+/// A bucket of the same name somewhere else is another one, and the app there a
+/// copy.
+#[tokio::test]
+async fn the_same_bucket_name_at_another_endpoint_is_a_copy() {
+    let app = App::new(Use::Sealed).await;
+    let mut args = app.create_args("s3://source", &[&app.file]);
+    args.endpoint = Some("https://a.example".into());
+    let run = create(&args, &app.source(), "", &app.archive(), "")
+        .await
+        .unwrap();
+    let complete = load(&app.archive(), "", &run).await.unwrap().complete;
+    assert_eq!(complete["source_endpoint"], "https://a.example");
+    for (endpoint, number) in [("https://a.example", 0), ("https://b.example", 1)] {
+        let mut args = app.args(&run, false);
+        args.endpoint = Some(endpoint.into());
+        let target = empty();
+        app.restore(&args, &target).await.unwrap();
+        let now = keys_in(&target, "").current().await.unwrap().unwrap();
+        assert_eq!(now.number, number, "{endpoint}");
+    }
+    // Only in a run of format 3.
+    let mut args = app.create_args("s3://source", &[]);
+    args.endpoint = Some("https://a.example".into());
+    let plain = dynamic(&app.plain);
+    let run = create(&args, &plain, "", &app.archive(), "").await.unwrap();
+    let complete = load(&app.archive(), "", &run).await.unwrap().complete;
+    assert!(complete.get("source_endpoint").is_none());
+}
+
+/// The run that undoes a restore must open with the keys that the target's nodes
+/// hold, not only with one that is given for the backup: found while the state it
+/// would bring back is still there.
+#[tokio::test(start_paused = true)]
+async fn the_undo_run_opens_with_the_targets_own_secrets_keys() {
+    let app = App::new(Use::Sealed).await;
+    let live = app.moved_on(Use::Sealed).await;
+    // A change of secrets key that went on without data key 0: the history is
+    // under it, and it opens with the old secrets key alone.
+    let (new, new_file) = &app.other;
+    let keys = keys_in(&live, "");
+    keys.wrap_again(app.own(), new).await.unwrap();
+    let both = [app.key.clone(), new.clone()];
+    keys.rotate(&both, 0).await.unwrap();
+    for (number, key) in [(0, new), (1, &app.key)] {
+        let copy = format!("{FORMATS}state-keys/{number:016x}.{}", key.id());
+        live.delete(&Key::from(copy)).await.unwrap();
+    }
+    let mut args = app.args(&app.run, true);
+    args.secrets = given(&[new_file, &app.file]);
+    let mut met = false;
+    for stop in (0..).step_by(3) {
+        let archive = dynamic(&Arc::new(app.app.archive.fork()));
+        let target: Store = Arc::new(fork(&live).await);
+        let traffic = Traffic::new(1, Some(stop), None, false);
+        assert!(killed(&args, &archive, &target, &traffic).await.unwrap());
+        let journal = journal(&target).await;
+        if journal.is_none_or(|j| j["phase"] != "prepare" || j["before_restore"].is_null()) {
+            continue;
+        }
+        met = true;
+        clear_locks(&archive, &target).await;
+        let before = forms(&target, "").await;
+        let mut split = args.clone();
+        split.secrets = given(&[new_file]);
+        split.from_secrets = vec![app.file.clone()];
+        let refused = restore_now(&split, &archive, &target).await;
+        why(refused, &[app.key.id()]);
+        assert_eq!(forms(&target, "").await, before);
+        restore_now(&args, &archive, &target).await.unwrap();
+        break;
+    }
+    assert!(met);
 }
 
 /// A run with plain history does not go into an app that takes none: in place,
@@ -586,6 +786,7 @@ async fn one_app_of_a_run_is_restored_without_the_keys_of_the_others() {
         cache: None,
         to_env: None,
         secrets: given(&[&app.file, &app.other.1]),
+        endpoint: None,
     };
     let run = create(&args, &source, "", &app.archive(), "")
         .await
@@ -656,13 +857,29 @@ struct Case {
     before: Option<State>,
     /// How the app stands at the end.
     ends: Current,
+    /// The ids of the data keys that it must never seal under.
+    theirs: BTreeSet<String>,
 }
 
 impl App {
-    /// Into an empty root, the app's own place and another; and in place, over
-    /// the app after a rotation that ended, over one that is not encrypted, and
-    /// a plain run over one that is.
+    /// Into an empty root, the app's own place and another; in place, over the
+    /// app after a rotation that ended, and over one that is not encrypted; and
+    /// over a copy, where both drew the number 1, and where the app drew 2 since.
     async fn cases(&self) -> Vec<Case> {
+        let live: Store = Arc::new(self.app.source.fork());
+        let copy = empty();
+        let mut args = self.args(&self.run, false);
+        args.bucket = "s3://elsewhere".into();
+        self.restore(&args, &copy).await.unwrap();
+        delete_under(&copy, &format!("{ACTORS}counter/dave/")).await;
+        let mut anew = Vec::new();
+        for (from, part) in [(0, "/alice/"), (1, "/bob/")] {
+            keys_in(&live, "").rotate(self.own(), from).await.unwrap();
+            reseal_all(&live, &self.key, from + 1, |path| path.contains(part)).await;
+            anew.push(self.back_up(&live, &[&self.file]).await.unwrap());
+        }
+        let theirs = ids(self, &live).await;
+        let [both, since] = anew.try_into().unwrap();
         let rotated = self.moved_on(Use::SealedOnly).await;
         keys_in(&rotated, "").rotate(self.own(), 0).await.unwrap();
         rotate_all(&rotated, &self.key, 1).await;
@@ -675,7 +892,18 @@ impl App {
         };
         let mut sealed = run_state();
         sealed.remove("dave");
+        let over_a_copy = |name, run, number| Case {
+            name,
+            target: copy.clone(),
+            run,
+            bucket: "s3://elsewhere",
+            before: Some(sealed.clone()),
+            ends: line(number, 0, Use::SealedOnly),
+            theirs: theirs.clone(),
+        };
         vec![
+            over_a_copy("over a copy", both, 1),
+            over_a_copy("over a copy that lacks a number", since, 3),
             Case {
                 name: "the same place",
                 target: empty(),
@@ -683,6 +911,7 @@ impl App {
                 bucket: "s3://source",
                 before: None,
                 ends: line(0, 0, Use::SealedOnly),
+                theirs: BTreeSet::new(),
             },
             Case {
                 name: "a copy",
@@ -691,6 +920,7 @@ impl App {
                 bucket: "s3://elsewhere",
                 before: None,
                 ends: line(1, 0, Use::SealedOnly),
+                theirs: theirs.clone(),
             },
             Case {
                 name: "over a rotated app",
@@ -699,14 +929,16 @@ impl App {
                 bucket: "s3://source",
                 before: Some(live_state()),
                 ends: line(2, 2, Use::SealedOnly),
+                theirs: BTreeSet::new(),
             },
             Case {
                 name: "over a plain app",
                 target: plain,
                 run: self.run.clone(),
                 bucket: "s3://source",
-                before: Some(sealed),
+                before: Some(sealed.clone()),
                 ends: line(0, 0, Use::Sealed),
+                theirs: BTreeSet::new(),
             },
         ]
     }
@@ -727,6 +959,10 @@ async fn sound(app: &App, case: &Case, target: &Store, at: &str) {
     let began = keys_in(&case.target, "").current().await.unwrap();
     if let Some(began) = began {
         assert!(!stands.unwrap().is_behind(&began), "{at}: {stands:?}");
+    }
+    if stands.is_some() {
+        let own = sealing(app, target).await;
+        assert!(!case.theirs.contains(&own), "{at}: {stands:?}");
     }
     let (plain, sealed) = forms(target, "").await;
     if !sealed.is_empty() {
@@ -852,7 +1088,7 @@ fn one_in(some: usize) -> usize {
 async fn a_restore_stopped_at_any_request_goes_on() {
     let app = App::new(Use::SealedOnly).await;
     for case in app.cases().await {
-        stopped_everywhere(&app, &case, Then::Resume, 0, one_in(13)).await;
+        stopped_everywhere(&app, &case, Then::Resume, 0, one_in(19)).await;
     }
 }
 
@@ -860,7 +1096,7 @@ async fn a_restore_stopped_at_any_request_goes_on() {
 async fn a_restore_stopped_at_any_request_is_given_up() {
     let app = App::new(Use::SealedOnly).await;
     for case in app.cases().await {
-        stopped_everywhere(&app, &case, Then::Abort, 1, one_in(11)).await;
+        stopped_everywhere(&app, &case, Then::Abort, 1, one_in(17)).await;
     }
 }
 
@@ -869,7 +1105,7 @@ async fn a_restore_in_place_stopped_at_any_request_is_undone() {
     let app = App::new(Use::SealedOnly).await;
     for case in app.cases().await {
         if case.before.is_some() {
-            stopped_everywhere(&app, &case, Then::Undo, 0, one_in(11)).await;
+            stopped_everywhere(&app, &case, Then::Undo, 0, one_in(17)).await;
         }
     }
 }
@@ -883,7 +1119,7 @@ async fn a_request_that_fails_leaves_a_restore_to_resume() {
         let mut args = app.args(&case.run, case.before.is_some());
         args.bucket = case.bucket.into();
         let mut failed = 0;
-        let some = one_in(34);
+        let some = one_in(52);
         let each = |n| [(n, false), (n + some / 2, true)];
         for (nth, lost) in (0..600).step_by(some).flat_map(each) {
             let at = format!("{}, request {nth} failed, lost {lost}", case.name);

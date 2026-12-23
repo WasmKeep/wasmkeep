@@ -107,7 +107,7 @@ pub enum Command {
     Restore(Restore),
     Prune(Prune),
 }
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct Create {
     #[arg(long)]
     bucket: String,
@@ -133,6 +133,9 @@ pub struct Create {
     to_env: Option<PathBuf>,
     #[command(flatten)]
     secrets: crate::SecretsKeyArgs,
+    /// Where the bucket is ([`endpoint_identity`]), once it was opened.
+    #[arg(skip)]
+    endpoint: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum History {
@@ -231,6 +234,9 @@ pub struct Restore {
     /// ([`Command::as_version`]).
     #[arg(skip)]
     writer: Option<wasmkeep_cluster::app_format::floor::Minor>,
+    /// Where the target is ([`endpoint_identity`]), once it was opened.
+    #[arg(skip)]
+    endpoint: Option<String>,
 }
 impl Command {
     /// The same command, a restore written as a `wasmkeep` of minor version
@@ -688,6 +694,7 @@ struct RestoreSides {
     archive_endpoint: Option<String>,
     target: Store,
     tp: String,
+    target_endpoint: String,
 }
 /// The archive `actor restore --from` reads, with what its client saw: the
 /// reads slow down when the bucket asks for it ([`export_actor`]).
@@ -765,6 +772,7 @@ fn restore_sides(
         archive_endpoint: file.map(|_| ae),
         target,
         tp,
+        target_endpoint: te,
     })
 }
 pub fn run(command: &Command) -> anyhow::Result<()> {
@@ -786,8 +794,12 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                     &environment,
                     Some(&settle),
                 )?;
+                let args = Restore {
+                    endpoint: Some(sides.target_endpoint),
+                    ..args.clone()
+                };
                 restore::execute_settled(
-                    args,
+                    &args,
                     &sides.archive,
                     &sides.ap,
                     sides.archive_endpoint.as_deref(),
@@ -809,7 +821,11 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                     (&se, crate::parse_bucket(&args.bucket)?.0, &sp),
                     (&de, crate::parse_bucket(&args.to)?.0, &dp),
                 )?;
-                create(args, &source, &sp, &dest, &dp).await.map(drop)
+                let args = Create {
+                    endpoint: Some(se),
+                    ..args.clone()
+                };
+                create(&args, &source, &sp, &dest, &dp).await.map(drop)
             }
             Command::List(args) => {
                 let (store, prefix) = crate::open_bucket_unchecked(&args.from)?;
@@ -2867,7 +2883,12 @@ async fn create_undo(
             "app deleted or recreated before completion"
         );
     }
-    let complete = json!({"format":format,"started_sha256":started_hash,"run":id,"source":args.bucket,"incarnations":starts,"actors":actor_count,"chunks":chunks,"apps":app_records,"failed":failures,"history":if args.history==History::All{"all"}else{"head"}});
+    let mut complete = json!({"format":format,"started_sha256":started_hash,"run":id,"source":args.bucket,"incarnations":starts,"actors":actor_count,"chunks":chunks,"apps":app_records,"failed":failures,"history":if args.history==History::All{"all"}else{"head"}});
+    // Which of two buckets of one name: a restore into the other makes a copy,
+    // which draws a data key of its own. Any other run stays as it was.
+    if format == RUN_FORMAT_SEALED && let Some(endpoint) = &args.endpoint {
+        complete[reading::SOURCE_ENDPOINT] = json!(endpoint);
+    }
     charge(
         &mut run_index_bytes,
         encode_bounded(&complete, META_MAX - 1)?.len() as u64,
@@ -3163,6 +3184,29 @@ pub async fn execute_with_stores(
     }
 }
 
+/// Where `actor restore` keeps an actor's database, in the clear: removed with
+/// it, or by the next command that uses one if this one is killed.
+#[derive(Debug)]
+pub struct ActorScratch(Arc<scratch::Scratch>);
+
+impl ActorScratch {
+    /// In the system's directory for temporary files.
+    ///
+    /// # Errors
+    /// It cannot be made.
+    pub fn new() -> anyhow::Result<Self> {
+        Ok(Self(Arc::new(scratch::Scratch::new()?)))
+    }
+
+    /// A directory in it, for this account alone.
+    ///
+    /// # Errors
+    /// It cannot be made.
+    pub fn tempdir(&self) -> std::io::Result<tempfile::TempDir> {
+        scratch::tempdir(Some(&self.0))
+    }
+}
+
 /// One actor's database, out of a backup run.
 #[derive(Debug)]
 pub struct ActorExport {
@@ -3181,7 +3225,8 @@ pub struct ActorExport {
 ///
 /// `secrets` open the run if its app is encrypted there, with the data keys it
 /// carries or, for those that they do not open, with those of `live`: the app
-/// that the actor goes to, its store and prefix.
+/// that the actor goes to, its store and prefix. What is read on the way is kept
+/// in `scratch`.
 ///
 /// The run's whole index is read, several requests at once: nothing in it
 /// says which part names an actor.
@@ -3197,8 +3242,9 @@ pub async fn export_actor(
     output: &std::path::Path,
     secrets: &[wasmkeep_server::secrets::SecretsKey],
     live: (&Store, &str),
+    scratch: &ActorScratch,
 ) -> anyhow::Result<ActorExport> {
-    let lanes = Lanes::many(Arc::clone(&archive.settle)).with_scratch()?;
+    let lanes = Lanes::many(Arc::clone(&archive.settle)).in_scratch(Arc::clone(&scratch.0));
     let (store, prefix) = (&archive.store, &archive.prefix);
     lanes
         .watched(export_actor_in(

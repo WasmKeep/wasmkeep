@@ -90,6 +90,7 @@ async fn an_archive_copied_under_another_prefix_verifies_and_restores() {
             &tmp.path().join("actor.db"),
             &[],
             (&f.source, ""),
+            &ActorScratch::new().unwrap(),
         )
         .await
         .unwrap();

@@ -1312,14 +1312,17 @@ async fn execute_in(
     if let (Some(floor), Some(note)) = (checked.raise, floor_note(&checked)) {
         eprintln!("WARNING: this restore sets the upgrade floor of {name} to {floor}; {note}.");
     }
-    let places = (text(&run.complete, "source")?, args.bucket.as_str());
+    // Another bucket, or one of that name somewhere else.
+    let source = crate::parse_bucket(text(&run.complete, "source")?)?;
+    let copy = source != crate::parse_bucket(&args.bucket)?
+        || run.complete[reading::SOURCE_ENDPOINT].as_str() != args.endpoint.as_deref();
     let actors = run.actors.iter().filter_map(|path| {
         let of_the_app = disk_actor(path).and_then(|actor| app_actor(actor, &source_root));
         of_the_app
             .map(|of_it| of_it.map(|(_, actor)| actor))
             .transpose()
     });
-    let plan = Plan::new(&into, &reading, &id, places, actors)?;
+    let plan = Plan::new(&into, &reading, &id, copy, actors)?;
     let adoption = plan.check().await.map_err(unchanged)?;
     plan.gate(&gated, checked.raise).await.map_err(unchanged)?;
     for note in plan.notes(adoption.as_ref()) {
@@ -1433,7 +1436,7 @@ async fn execute_in(
                     let create_args = Create { bucket: args.bucket.clone(), to: args.from.clone(),
                         app: Some(args.app.clone()), all: false, history: History::Head,
                         require_continuous: Some(true), history_retention_secs: 3600, cache: None, to_env: None,
-                        secrets: args.secrets.clone() };
+                        secrets: args.secrets.clone(), endpoint: args.endpoint.clone() };
                     let fence_bytes = read(target, &fence, META_MAX).await?;
                     lanes.step("backing up the state it replaces", 0, 0);
                     let undo = create_undo(&create_args, target, tp, archive, ap, Some(&fence_bytes), known.as_ref(), lanes).await?;
