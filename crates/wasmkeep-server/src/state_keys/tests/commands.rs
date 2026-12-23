@@ -669,6 +669,12 @@ struct Raced {
     deletes: Mutex<Vec<usize>>,
     /// Deletes are answered and do nothing.
     keeps: bool,
+    /// This request is denied, and no other.
+    denies: Option<usize>,
+    /// These are denied, each time: a kind of request, in a folder.
+    forbids: Option<(&'static str, &'static str)>,
+    /// What was denied last: "GET key".
+    denied: Mutex<Option<String>>,
     /// What was asked for and absent, if the store goes on saying so.
     absent: Option<Mutex<BTreeSet<StorePath>>>,
 }
@@ -678,7 +684,7 @@ impl Raced {
         self.requests.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    async fn request(&self) {
+    async fn request(&self, what: &str, of: &str) -> object_store::Result<()> {
         let nth = self
             .requests
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -690,6 +696,16 @@ impl Raced {
                 self.inner.delete(at).await.unwrap();
             }
         }
+        let forbidden =
+            |(kind, folder): (&str, &str)| what == kind && format!("{of}/").starts_with(folder);
+        if Some(nth) == self.denies || self.forbids.is_some_and(forbidden) {
+            *self.denied.lock().unwrap() = Some(format!("{what} {of}"));
+            return Err(object_store::Error::PermissionDenied {
+                path: of.into(),
+                source: "403".into(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -710,7 +726,7 @@ impl ObjectStore for Meanwhile {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.0.request().await;
+        self.0.request("PUT", at.as_ref()).await?;
         self.0.inner.put_opts(at, payload, options).await
     }
     async fn put_multipart_opts(
@@ -721,7 +737,7 @@ impl ObjectStore for Meanwhile {
         self.0.inner.put_multipart_opts(at, options).await
     }
     async fn get_opts(&self, at: &StorePath, o: GetOptions) -> object_store::Result<GetResult> {
-        self.0.request().await;
+        self.0.request("GET", at.as_ref()).await?;
         let answer = self.0.inner.get_opts(at, o).await;
         let Some(absent) = &self.0.absent else {
             return answer;
@@ -745,7 +761,11 @@ impl ObjectStore for Meanwhile {
             if locations.iter().any(|at| at.as_ref().is_ok_and(ours)) {
                 this.deletes.lock().unwrap().push(this.sent());
             }
-            this.request().await;
+            let first = locations.first().and_then(|at| at.as_ref().ok());
+            let first = first.map_or(String::new(), ToString::to_string);
+            if let Err(e) = this.request("DELETE", &first).await {
+                return futures_util::stream::iter([Err(e)]).boxed();
+            }
             let locations = futures_util::stream::iter(locations).boxed();
             if this.keeps {
                 locations
@@ -759,8 +779,13 @@ impl ObjectStore for Meanwhile {
     fn list(&self, prefix: Option<&StorePath>) -> Stream<ObjectMeta> {
         let (this, prefix) = (Arc::clone(&self.0), prefix.cloned());
         futures_util::stream::once(async move {
-            this.request().await;
-            this.inner.list(prefix.as_ref())
+            match this
+                .request("LIST", prefix.as_ref().map_or("", |p| p.as_ref()))
+                .await
+            {
+                Ok(()) => this.inner.list(prefix.as_ref()),
+                Err(e) => futures_util::stream::iter([Err(e)]).boxed(),
+            }
         })
         .flatten()
         .boxed()
@@ -815,6 +840,9 @@ async fn a_data_key_drawn_while_the_old_key_is_retired_is_not_lost() {
                     removed: Vec::new(),
                     deletes: Mutex::default(),
                     keeps: false,
+                    denies: None,
+                    forbids: None,
+                    denied: Mutex::default(),
                     absent: None,
                 });
                 let racing = app_in(Arc::new(Meanwhile(Arc::clone(&store))));
@@ -885,6 +913,9 @@ async fn a_kept_copy_that_goes_away_is_missed_before_the_next_delete() {
                 removed: vec![app.path(&copy_name(number, new[0].id()))],
                 deletes: Mutex::default(),
                 keeps: false,
+                denies: None,
+                forbids: None,
+                denied: Mutex::default(),
                 absent: None,
             });
             let racing = app_in(Arc::new(Meanwhile(Arc::clone(&store))));
@@ -901,6 +932,298 @@ async fn a_kept_copy_that_goes_away_is_missed_before_the_next_delete() {
             assert!(left || !deletes.is_empty(), "{when}");
         }
         assert!(saved >= 8, "{saved}");
+    }
+}
+
+/// A store of this bucket where the request `at` alone is denied.
+fn denying(inner: &Arc<InMemory>, at: usize) -> (Arc<Raced>, StateKeys) {
+    denying_and_drawn(inner, at, usize::MAX, Vec::new())
+}
+
+/// The same, with these objects written right before the request `drawn`.
+fn denying_and_drawn(
+    inner: &Arc<InMemory>,
+    at: usize,
+    drawn: usize,
+    objects: Vec<(StorePath, Vec<u8>)>,
+) -> (Arc<Raced>, StateKeys) {
+    let store = Arc::new(Raced {
+        inner: Arc::clone(inner),
+        requests: 0.into(),
+        at: drawn,
+        objects,
+        removed: Vec::new(),
+        deletes: Mutex::default(),
+        keeps: false,
+        denies: Some(at),
+        forbids: None,
+        denied: Mutex::default(),
+        absent: None,
+    });
+    let app = app_in(Arc::new(Meanwhile(Arc::clone(&store))));
+    (store, app)
+}
+
+/// An app with data keys 0 and 2 under both secrets keys, an object sealed
+/// under each, and two numbers that were only reserved: 1, below `current`, and
+/// 3, above it. Finding out that they do not matter reads times and history.
+async fn worn_twice(keys: &[SecretsKey]) -> (Arc<InMemory>, StateKeys) {
+    let inner = Arc::new(InMemory::new());
+    let app = app_in(inner.clone());
+    let id = format!("{}\n", "ab".repeat(16));
+    app.first(keys).await.unwrap();
+    put_raw(&app, &copy_name(1, RESERVATION), id.as_bytes()).await;
+    assert_eq!(app.rotate(keys, 0).await.unwrap().number(), 2);
+    put_raw(&app, &copy_name(3, RESERVATION), id.as_bytes()).await;
+    for number in [0, 2] {
+        let key = app.read(keys, number).await.unwrap();
+        history_object(&app, number, Some(&key)).await;
+    }
+    (inner, app)
+}
+
+/// Whether a command may go on after this request was denied: a write is sent
+/// again, and what a probe leaves is cleaned later. Never a read of what the
+/// app holds.
+fn may_go_on(denied: &str) -> bool {
+    denied.starts_with("PUT ")
+        || ["DELETE prod/probe/", "LIST prod/probe/"]
+            .iter()
+            .any(|start| denied.starts_with(start))
+}
+
+/// That `e` says what was denied, and in which folder, and that the secrets
+/// keys it marked are named, if it marked any.
+async fn assert_says(e: &StateKeyError, denied: &str, app: &StateKeys, old: &SecretsKey) {
+    let when = format!("{denied} denied: {e:?}");
+    let marked = app.is_retired(old).await.unwrap();
+    let (why, given_up) = match e {
+        StateKeyError::Bucket(why) => (why, false),
+        StateKeyError::Stopped { why, given_up, .. } => {
+            assert_eq!(*given_up, [old.id()], "{when}");
+            (why, true)
+        }
+        _ => panic!("{when}"),
+    };
+    // A mark that was sent may have landed, whatever was answered.
+    let sent = denied.starts_with("PUT prod/formats/acme/shop/state-keys-retired/");
+    assert!(
+        given_up || !(marked || sent),
+        "not said that it is marked: {when}"
+    );
+    let NoAnswer::Denied { doing, at } = why else {
+        // One request of the check of conditional writes, which then answered.
+        assert!(
+            e.to_string().contains("conditional writes did not pass ("),
+            "{when}"
+        );
+        assert!(denied.contains(" prod/probe/"), "{when}");
+        return;
+    };
+    let (asked, of) = denied.split_once(' ').unwrap();
+    let kind = ["GET", "LIST", "PUT", "DELETE"]
+        .into_iter()
+        .zip(["read", "list", "write", "delete"])
+        .find(|(kind, _)| *kind == asked);
+    assert_eq!(kind.unwrap().1, *doing, "{when}");
+    // The folder ends with its slash: `state-keys/` is not `state-keys-retired/`.
+    assert!(at.ends_with('/'), "{when}");
+    assert!(format!("{of}/").starts_with(at.as_str()), "{when}");
+}
+
+/// The last step of a change of key, denied one request, at each in turn: it
+/// deletes nothing after that, says what it may not do and where, and every
+/// data key still opens with the key that is kept. A data key that the old key
+/// alone opens is there from the start, or drawn at each request, or not at
+/// all: it is never lost, and a denied read is never reported as a key that is
+/// lacking.
+#[tokio::test(start_paused = true)]
+async fn a_denied_request_stops_the_end_of_a_change_of_key() {
+    let keys = two_keys();
+    let [old, new] = [&keys[..1], &keys[1..]];
+    let mut asked_for = BTreeSet::new();
+    for drawn in std::iter::once(usize::MAX).chain(0..60) {
+        for at in 0.. {
+            let (inner, app) = worn_twice(&keys).await;
+            let objects = drawn_by(&old[0], current(4, 0, Use::Unused)).into_iter();
+            let objects = objects.map(|(n, body)| (app.path(&n), body)).collect();
+            let (store, mut asked) = denying_and_drawn(&inner, at, drawn, objects);
+            asked.dead_after = Duration::ZERO;
+            let said = asked.retire_other_keys(&new[0], &[]).await;
+            let denied = store.denied.lock().unwrap().clone();
+            let when = format!("drawn at {drawn}, {denied:?} denied at {at}: {said:?}");
+            let deletes = store.deletes.lock().unwrap().clone();
+            for number in [0, 2] {
+                assert!(app.open(new, number).await.is_ok(), "{when}");
+            }
+            if store.sent() > drawn {
+                assert!(app.open(old, 4).await.is_ok(), "{when}");
+            }
+            let Some(denied) = denied else {
+                assert!(said.is_ok(), "{when}");
+                break;
+            };
+            match said {
+                Err(e) => {
+                    assert!(deletes.iter().all(|n| *n <= at), "{when}");
+                    assert_says(&e, &denied, &app, &old[0]).await;
+                    let (kind, of) = denied.split_once(' ').unwrap();
+                    let folder = of.split('/').take(5).last().unwrap_or_default();
+                    asked_for.insert(format!("{kind} {folder}"));
+                }
+                Ok(done) => {
+                    assert!(may_go_on(&denied), "{when}");
+                    assert!(done.kept.lacking.iter().all(|(_, e)| !e.is_no_answer()));
+                }
+            }
+        }
+    }
+    // Every kind of request was denied: the times and the history too.
+    for request in [
+        "GET state-keys",
+        "LIST state-keys",
+        "DELETE state-keys",
+        "GET state-keys-retired",
+        "GET actors",
+        "LIST actors",
+        "LIST restores",
+    ] {
+        assert!(asked_for.contains(request), "{request}: {asked_for:?}");
+    }
+}
+
+/// The same with a permission that is missing for the whole run, as a policy
+/// has it: it stops, says which, and no data key is lost. A delete that is not
+/// allowed leaves every copy, and says that the old key is marked all the same.
+#[tokio::test(start_paused = true)]
+async fn a_missing_permission_stops_the_end_of_a_change_of_key() {
+    let keys = two_keys();
+    let [old, new] = [&keys[..1], &keys[1..]];
+    let folders = [
+        "prod/formats/acme/shop/state-keys/",
+        "prod/formats/acme/shop/state-keys-retired/",
+        "prod/state/acme/shop/",
+        "prod/probe/state-keys/",
+    ];
+    let mut stopped = [0, 0];
+    let kinds = ["GET", "LIST", "PUT", "DELETE"];
+    let all = folders
+        .iter()
+        .flat_map(|folder| kinds.map(|kind| (kind, *folder)));
+    for (kind, folder) in all {
+        // Without a number that was only reserved, the first to need the probe
+        // is the check of conditional writes, and nobody reads the history.
+        for reserved in [false, true] {
+            let (inner, app) = worn_twice(&keys).await;
+            if !reserved {
+                for number in [1, 3] {
+                    let at = app.path(&copy_name(number, RESERVATION));
+                    inner.delete(&at).await.unwrap();
+                }
+            }
+            let store = Arc::new(Raced {
+                inner: Arc::clone(&inner),
+                requests: 0.into(),
+                at: usize::MAX,
+                objects: Vec::new(),
+                removed: Vec::new(),
+                deletes: Mutex::default(),
+                keeps: false,
+                denies: None,
+                forbids: Some((kind, folder)),
+                denied: Mutex::default(),
+                absent: None,
+            });
+            let mut asked = app_in(Arc::new(Meanwhile(Arc::clone(&store))));
+            asked.dead_after = Duration::ZERO;
+            let said = asked.retire_other_keys(&new[0], &[]).await;
+            let denied = store.denied.lock().unwrap().clone();
+            let when = format!("no {kind} in {folder}, reserved {reserved}: {said:?}");
+            for number in [0, 2] {
+                assert!(app.open(new, number).await.is_ok(), "{when}");
+            }
+            match (said, denied) {
+                (Ok(done), None) => assert_eq!(done.deleted, 2, "{when}"),
+                (Ok(done), Some(denied)) => {
+                    assert!(may_go_on(&denied) && kind != "PUT", "{when}");
+                    assert_eq!(done.deleted, 2, "{when}");
+                }
+                (Err(e), Some(denied)) => {
+                    stopped[usize::from(reserved)] += 1;
+                    // Not the step of a check: the permission.
+                    assert!(e.to_string().contains("permission denied"), "{when}");
+                    assert_says(&e, &denied, &app, &old[0]).await;
+                    for number in [0, 2] {
+                        assert!(app.open(old, number).await.is_ok(), "{when}");
+                    }
+                    let delete = matches!(e, StateKeyError::Stopped { deleted: 0, .. });
+                    assert!(kind != "DELETE" || delete, "{when}");
+                }
+                (Err(e), None) => panic!("{when}: {e}"),
+            }
+        }
+    }
+    // GET, LIST and DELETE of the keys, GET and PUT of the marks and of the
+    // probe; and GET and LIST of the history.
+    assert_eq!(stopped, [7, 9]);
+}
+
+/// The other commands that go on after an error of what is there: denied at
+/// each request, they say so, and never that a line or a key is damaged or
+/// missing.
+#[tokio::test(start_paused = true)]
+async fn a_denied_request_is_never_read_as_damage() {
+    let denied = |e: &StateKeyError| e.is_no_answer();
+    for at in 0.. {
+        let (bucket, app, _, keys) = worn().await;
+        let (store, asked) = denying(&bucket.inner, at);
+        let said = asked.report(&keys, None, 0).await;
+        if store.sent() <= at {
+            assert!(said.unwrap().problems.is_empty());
+            assert!(at >= 10, "{at}");
+            break;
+        }
+        assert!(denied(said.as_ref().unwrap_err()), "at {at}: {said:?}");
+        drop(app);
+    }
+    for at in 0.. {
+        let (bucket, _, _, keys) = worn().await;
+        let (store, asked) = denying(&bucket.inner, at);
+        let said = asked.wrap_again(&keys[..1], &keys[1]).await;
+        match &said {
+            Ok(done) => {
+                let denied = store.denied.lock().unwrap().clone();
+                let when = format!("{denied:?} at {at}: {said:?}");
+                assert!(done.lacking.is_empty(), "{when}");
+                // The copy it makes is read back once more if that is denied.
+                let made = |denied: &String| denied.ends_with(keys[1].id());
+                assert!(denied.is_none_or(|d| may_go_on(&d) || made(&d)), "{when}");
+            }
+            Err(e) => assert!(denied(e), "at {at}: {said:?}"),
+        }
+        if store.sent() <= at {
+            assert!(said.is_ok() && at >= 10, "{at}");
+            break;
+        }
+    }
+    for at in 0.. {
+        let (bucket, app, _, keys) = worn().await;
+        damage(&app, None).await;
+        let (store, _) = denying(&bucket.inner, at);
+        let asked: Arc<dyn ObjectStore> = Arc::new(Meanwhile(Arc::clone(&store)));
+        let operator = Operator::new(asked, "prod", "acme", "shop").with_built(NEXT);
+        let said = operator.plan_rewrite(&keys, 0).await;
+        if store.sent() <= at {
+            assert_eq!(said.unwrap().number, 2);
+            assert!(at >= 10, "{at}");
+            break;
+        }
+        match said {
+            Ok(_) => panic!("went on after {:?}", store.denied.lock().unwrap()),
+            Err(OperateError::App(_)) => {}
+            Err(OperateError::Keys(e)) => assert!(denied(&e), "at {at}: {e}"),
+            Err(e) => panic!("at {at}: {e}"),
+        }
     }
 }
 
@@ -1109,6 +1432,9 @@ async fn a_copy_that_stays_after_its_delete_ends_the_run() {
         removed: Vec::new(),
         deletes: Mutex::default(),
         keeps: true,
+        denies: None,
+        forbids: None,
+        denied: Mutex::default(),
         absent: None,
     });
     let kept = app_in(Arc::new(Meanwhile(store)));
@@ -1135,6 +1461,9 @@ async fn a_bucket_that_remembers_what_was_absent_is_refused() {
         removed: Vec::new(),
         deletes: Mutex::default(),
         keeps: false,
+        denies: None,
+        forbids: None,
+        denied: Mutex::default(),
         absent: Some(Mutex::default()),
     });
     let cached = app_in(Arc::new(Meanwhile(store)));

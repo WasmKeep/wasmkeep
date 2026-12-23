@@ -228,6 +228,10 @@ impl ObjectStore for ReadOnlyRace {
         path: &StorePath,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        // Before the listing: how the app stands.
+        if path.as_ref().ends_with("/state-keys/current") {
+            return self.inner.get_opts(path, options).await;
+        }
         assert!(
             path.as_ref().contains("/actors/") || path.as_ref().contains("/owners/"),
             "unexpected GET {path}"
@@ -424,6 +428,7 @@ async fn owner_match_is_enforced_before_publication() {
                 max_bytes: 1 << 20,
                 tmpdir: Some(dir.path()),
                 require_owner_match: true,
+                opener: None,
             },
         )
         .await;
@@ -476,6 +481,7 @@ async fn a_record_with_a_tail_never_matches_the_owner() {
             max_bytes: 1 << 20,
             tmpdir: Some(dir.path()),
             require_owner_match: true,
+            opener: None,
         },
     )
     .await;
@@ -552,7 +558,7 @@ async fn shared_listing_returns_more_than_ten_thousand_objects() {
 /// A bucket whose LIST reports another ETag than GET for the same bytes, and
 /// answers 412 to If-Match with the listed one, as OVHcloud does for objects
 /// made by a server-side copy. `replace` rewrites an object before the first
-/// GET; `later_get` makes GET report a last-modified one second later.
+/// GET of history; `later_get` makes GET report a last-modified one second later.
 #[derive(Debug)]
 struct CopiedTags {
     inner: Arc<dyn ObjectStore>,
@@ -598,8 +604,10 @@ impl ObjectStore for CopiedTags {
         mut options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let replace = self.replace.lock().unwrap().take();
-        if let Some((key, bytes)) = replace {
+        // Not before the listing, when the reader asks how the app stands.
+        let of_the_actor = path.as_ref().contains("/actors/");
+        let replace = of_the_actor.then(|| self.replace.lock().unwrap().take());
+        if let Some((key, bytes)) = replace.flatten() {
             self.inner.put(&key, PutPayload::from(bytes)).await?;
         }
         if let Some(tag) = options.if_match.take() {
@@ -667,7 +675,9 @@ async fn copied_objects_listed_with_another_etag_are_read_when_proven() {
     let dir = tempfile::tempdir().unwrap();
     let (export, _) = export_from_listing(
         &f.store,
-        &format!("{}/", f.root.bucket_key(Family::History, "c/a%25%20b")),
+        &Opener::new(&f.store, &f.root, Vec::new()),
+        "c",
+        "a%25%20b",
         list_objects(
             &f.store,
             &format!("{}/", f.root.bucket_key(Family::History, "c/a%25%20b")),
@@ -770,3 +780,5 @@ async fn matching_etags_still_refuse_a_replacement_between_list_and_get() {
     let got = get(&f.store, &key, Some(&meta), 1 << 20).await;
     assert!(matches!(got, Err(Error::Stale(_))), "{got:?}");
 }
+
+mod sealed;

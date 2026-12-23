@@ -21,6 +21,11 @@ use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_runtime::ActorAddress;
 use wasmkeep_storage::{ltx, readonly, wal};
 
+use crate::sealed::{ObjectName, Opened};
+
+mod opener;
+pub use opener::Opener;
+
 /// Requested boundary on the current ancestry, never an abandoned branch.
 #[derive(Debug, Clone, Copy, Default)]
 pub enum Point {
@@ -89,6 +94,25 @@ pub enum Error {
     /// Requested point has no retained base on the current chain.
     #[error("{0}")]
     Point(String),
+    /// The app is sealed (ADR 0051), and no secrets key given opens it.
+    #[error(
+        "{app} is encrypted in the bucket: its data key {number} opens with secrets key {under}, \
+         {given}"
+    )]
+    NeedsKey {
+        /// The app, `TENANT/APP`.
+        app: String,
+        /// The data key's number.
+        number: u64,
+        /// The ids of the secrets keys that open it.
+        under: String,
+        /// What was given instead.
+        given: String,
+    },
+    /// The app as a whole is not read: what says that it is sealed, or a data
+    /// key, is missing or damaged. Terminal, for every object of it.
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// Exports one actor without acquiring ownership, contacting nodes, or writing
@@ -126,6 +150,9 @@ pub struct Options<'a> {
     pub tmpdir: Option<&'a Path>,
     /// Refuse publication unless the owner generation matches the listed head.
     pub require_owner_match: bool,
+    /// Opens the app's history. `None`: read as without a secrets key, so
+    /// that an app that is sealed is refused.
+    pub opener: Option<&'a Opener>,
 }
 impl Default for Options<'_> {
     fn default() -> Self {
@@ -133,6 +160,7 @@ impl Default for Options<'_> {
             max_bytes: 2 << 30,
             tmpdir: None,
             require_owner_match: false,
+            opener: None,
         }
     }
 }
@@ -212,23 +240,48 @@ async fn export_mode(
     if root.tenant() != actor.tenant() {
         return Err(Error::Point("actor tenant differs from state root".into()));
     }
-    let tail = format!(
-        "{}/{}",
-        actor.class(),
-        wasmkeep_storage::encode_segment(actor.name())
-    );
+    let encoded = wasmkeep_storage::encode_segment(actor.name());
+    let tail = format!("{}/{encoded}", actor.class());
     let prefix = format!("{}/", root.bucket_key(Family::History, &tail));
+    let keyless;
+    let opener = match options.opener {
+        Some(opener) => opener,
+        None => {
+            keyless = Opener::new(store, root, Vec::new());
+            &keyless
+        }
+    };
+    let sealed = Sealed {
+        opener,
+        class: actor.class(),
+        encoded: &encoded,
+    };
+    // Before anything is written.
+    opener.look().await?;
+    if options.opener.is_none()
+        && let Some(why) = opener.warning().await
+    {
+        tracing::warn!("{why}");
+    }
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let scratch = tempfile::Builder::new()
-        .prefix(".wasmkeep-export-")
-        .tempdir_in(options.tmpdir.unwrap_or(parent))?;
+    let scratch = scratch_in(options.tmpdir.unwrap_or(parent))?;
     let staged = scratch.path().join("verified.db");
     let mut last = String::new();
     for attempt in 1..=8 {
-        match attempt_export(store, &prefix, point, &staged, options.max_bytes, raw).await {
+        match attempt_export(
+            store,
+            &prefix,
+            Some(sealed),
+            point,
+            &staged,
+            options.max_bytes,
+            raw,
+        )
+        .await
+        {
             Ok(mut result) => {
                 result.attempts = attempt;
                 // A hint only. Read-only credentials may deliberately omit owners/.
@@ -274,36 +327,77 @@ async fn export_mode(
     )))
 }
 
+/// A directory for this account alone, for copies of the actor's data.
+fn scratch_in(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    let mut scratch = tempfile::Builder::new();
+    scratch.prefix(".wasmkeep-export-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        scratch.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    scratch.tempdir_in(parent)
+}
+
+/// How one actor's objects are opened: its app's opener, and the class and
+/// encoded name (`wasmkeep_storage::encode_segment`) they are sealed under,
+/// which are never taken from where they are read.
+#[derive(Clone, Copy)]
+struct Sealed<'a> {
+    opener: &'a Opener,
+    class: &'a str,
+    encoded: &'a str,
+}
+
 async fn attempt_export(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
+    sealed: Option<Sealed<'_>>,
     point: Point,
     output: &Path,
     max: u64,
     raw: bool,
 ) -> Result<Export, Error> {
     let objects = list_objects(store, prefix).await?;
-    attempt_from_objects(store, prefix, point, output, max, raw, &objects, false).await
+    attempt_from_objects(
+        store, prefix, sealed, point, output, max, raw, &objects, false,
+    )
+    .await
 }
 
 /// Read a head from the caller's fresh app listing. No ownership record is read.
 /// Missing links/objects and stale identities retry with an actor listing, at
 /// most eight attempts in total. Returns the listing actually verified.
+///
+/// The actor is the one of `class` whose encoded name
+/// (`wasmkeep_storage::encode_segment`) is `encoded`, in the app of `opener`.
 pub async fn export_from_listing(
     store: &Arc<dyn ObjectStore>,
-    prefix: &str,
+    opener: &Opener,
+    class: &str,
+    encoded: &str,
     mut objects: BTreeMap<String, ObjectMeta>,
     output: &Path,
     max: u64,
 ) -> Result<(Export, BTreeMap<String, ObjectMeta>), Error> {
+    let tail = format!("{class}/{encoded}");
+    let prefix = format!("{}/", opener.root().bucket_key(Family::History, &tail));
+    let sealed = Sealed {
+        opener,
+        class,
+        encoded,
+    };
+    // Before anything is written.
+    opener.look().await?;
     let mut last = String::new();
     for attempt in 1..=8 {
         if attempt > 1 {
-            objects = list_objects(store, prefix).await?;
+            objects = list_objects(store, &prefix).await?;
         }
         match attempt_from_objects(
             store,
-            prefix,
+            &prefix,
+            Some(sealed),
             Point::Head,
             output,
             max,
@@ -328,6 +422,7 @@ pub async fn export_from_listing(
 async fn attempt_from_objects(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
+    sealed: Option<Sealed<'_>>,
     point: Point,
     output: &Path,
     max: u64,
@@ -352,6 +447,7 @@ async fn attempt_from_objects(
     let mut reader = Reader {
         store,
         prefix,
+        sealed,
         objects,
         max_object,
         read_count: 0,
@@ -380,14 +476,7 @@ async fn attempt_from_objects(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut scratch = tempfile::Builder::new();
-    scratch.prefix(".wasmkeep-export-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        scratch.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let scratch = scratch.tempdir_in(parent)?;
+    let scratch = scratch_in(parent)?;
     let path = scratch.path().join("actor.db");
     let mut restorer =
         wal::Restorer::create_private(&path, max).map_err(|e| Error::Corrupt(e.to_string()))?;
@@ -686,19 +775,20 @@ async fn select(
 struct Reader<'a> {
     store: &'a Arc<dyn ObjectStore>,
     prefix: &'a str,
+    /// `None` for a replay from a scratch store, which holds LTX files.
+    sealed: Option<Sealed<'a>>,
     objects: &'a BTreeMap<String, ObjectMeta>,
     max_object: u64,
     read_count: usize,
 }
 impl Reader<'_> {
     async fn read(&self, key: &str) -> Result<bytes::Bytes, Error> {
-        get(
-            self.store,
-            &StorePath::from(format!("{}{key}", self.prefix)),
-            self.objects.get(key),
-            self.max_object,
-        )
-        .await
+        let path = StorePath::from(format!("{}{key}", self.prefix));
+        let (listed, cap) = (self.objects.get(key), self.max_object);
+        match self.sealed {
+            Some(sealed) => get_opened(self.store, sealed, key, &path, listed, cap).await,
+            None => get(self.store, &path, listed, cap).await,
+        }
     }
     async fn stamp_position(&mut self, listing: &Listing, id: SegmentId) -> Result<i64, Error> {
         // The first upload is a snapshot at txid 1, with no segment. It
@@ -849,6 +939,89 @@ pub async fn get(
     }
 }
 
+/// Reads one history object as listed, and opens it: `object` (`wal/...` or
+/// `snapshot/...`) of the actor of `class` whose encoded name
+/// (`wasmkeep_storage::encode_segment`) is `encoded`, in the app of `opener`.
+/// What is returned is an LTX file of at most `cap` bytes, its pages not
+/// checked yet.
+///
+/// # Errors
+/// Those of [`get`], [`Error::Corrupt`] for an object that does not open, and
+/// [`Error::NeedsKey`] and [`Error::Refused`] for the app.
+pub async fn read_object(
+    store: &Arc<dyn ObjectStore>,
+    opener: &Opener,
+    (class, encoded, object): (&str, &str, &str),
+    listed: &ObjectMeta,
+    cap: u64,
+) -> Result<bytes::Bytes, Error> {
+    let sealed = Sealed {
+        opener,
+        class,
+        encoded,
+    };
+    get_opened(store, sealed, object, &listed.location, Some(listed), cap).await
+}
+
+/// [`get`], for an object that may be sealed. Where the listed and the read
+/// ETags differ, opening it takes the place of decoding it as the proof that
+/// it was read whole. One that does not open, or decode, and that a new
+/// listing still reports as the listed one, is corrupt: it is not missing,
+/// and reading it again would change nothing.
+async fn get_opened(
+    store: &Arc<dyn ObjectStore>,
+    sealed: Sealed<'_>,
+    object: &str,
+    path: &StorePath,
+    listed: Option<&ObjectMeta>,
+    cap: u64,
+) -> Result<bytes::Bytes, Error> {
+    let Sealed {
+        opener,
+        class,
+        encoded,
+    } = sealed;
+    let longest = if opener.look().await? {
+        cap.saturating_add(crate::sealed::OVERHEAD as u64)
+    } else {
+        cap
+    };
+    let (bytes, copied) = match get_once(store, path, listed, longest, true).await {
+        Err(Error::Stale(_)) if listed.is_some_and(|meta| meta.e_tag.is_some()) => {
+            let bytes = get_once(store, path, listed, longest, false).await?;
+            (bytes, listed)
+        }
+        read => (read?, None),
+    };
+    let name = ObjectName::history(opener.root(), class, encoded, object);
+    let opened = opener.open(&name, path, bytes, cap).await;
+    let Some(listed) = copied else {
+        return Ok(match opened? {
+            Opened::Plain(ltx) | Opened::Sealed { ltx, .. } => ltx.into(),
+        });
+    };
+    let proven = match opened {
+        Ok(Opened::Sealed { ltx, .. }) => Ok(ltx),
+        Ok(Opened::Plain(ltx)) if checks_out(&ltx) => Ok(ltx),
+        Ok(Opened::Plain(_)) => Err(Error::Corrupt(format!(
+            "{path}: not a whole LTX file, or its checksum is wrong"
+        ))),
+        Err(e @ Error::Corrupt(_)) => Err(e),
+        // Of the app, or of its keys.
+        Err(e) => return Err(e),
+    };
+    still_listed(store, path, listed).await?;
+    let ltx = proven?;
+    tracing::debug!(object = %path, "listed and read ETags differ; identity proven by size, time, opening it and a new listing");
+    Ok(ltx.into())
+}
+
+/// Whether `bytes` are a whole LTX file with its checksum.
+fn checks_out(bytes: &[u8]) -> bool {
+    ltx::visit(bytes, |_| Ok::<_, ()>(()), |_, _| Ok(()))
+        .is_ok_and(|(header, _)| !header.no_checksum())
+}
+
 /// The fallback's proof, after the unconditional read checked size and time.
 async fn prove_listed(
     store: &Arc<dyn ObjectStore>,
@@ -856,11 +1029,19 @@ async fn prove_listed(
     listed: &ObjectMeta,
     bytes: &[u8],
 ) -> Result<(), Error> {
-    let stale = || Error::Stale(path.to_string());
-    match ltx::visit(bytes, |_| Ok::<_, ()>(()), |_, _| Ok(())) {
-        Ok((header, _)) if !header.no_checksum() => {}
-        _ => return Err(stale()),
+    if !checks_out(bytes) {
+        return Err(Error::Stale(path.to_string()));
     }
+    still_listed(store, path, listed).await
+}
+
+/// Whether a new listing reports the object at `path` as `listed` does.
+async fn still_listed(
+    store: &Arc<dyn ObjectStore>,
+    path: &StorePath,
+    listed: &ObjectMeta,
+) -> Result<(), Error> {
+    let stale = || Error::Stale(path.to_string());
     // Listed again, after the read: a replacement since the first listing
     // shows a new listed ETag (or none). The offset is just before the key,
     // so this is one page on S3, not the whole directory.
@@ -1020,13 +1201,14 @@ impl super::bucket::ReadRules for HistoryRead<'_> {
 
 /// Replay an isolated manifest-backed store. The caller must populate only
 /// the named actor objects and compare the returned head with its manifest.
+/// It opens nothing: a sealed object there is corrupt.
 pub async fn replay(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
     output: &Path,
     max: u64,
 ) -> Result<Export, Error> {
-    attempt_export(store, prefix, Point::Head, output, max, true).await
+    attempt_export(store, prefix, None, Point::Head, output, max, true).await
 }
 
 /// Snapshot, boundary segment and ascending replay segments, without duplicates.

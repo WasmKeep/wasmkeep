@@ -79,6 +79,24 @@ pub(crate) fn bucket_description(e: &object_store::Error) -> String {
     category.into()
 }
 
+/// Whether a delete was refused for want of permission. S3 answers a delete
+/// of several objects at once, which is how `object_store` deletes one too,
+/// with a 200 and an error for each object, so it is no `PermissionDenied`;
+/// nor does `object_store` export that error. Its text ends with S3's own code.
+pub(crate) fn is_denied_delete(e: &object_store::Error) -> bool {
+    let mut next = std::error::Error::source(e);
+    while let Some(cause) = next {
+        let text = cause.to_string();
+        if text.starts_with("DeleteObjects request failed for key ")
+            && text.ends_with("(code: AccessDenied)")
+        {
+            return true;
+        }
+        next = cause.source();
+    }
+    matches!(e, object_store::Error::PermissionDenied { .. })
+}
+
 /// Why a request to the provider failed, for an operator to act on: fixed
 /// text and an HTTP status, never the provider's own words. Without it a
 /// wrong endpoint, a timeout and a 503 all read the same.

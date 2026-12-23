@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeMap, fs::OpenOptions, path::PathBuf, sync::Arc};
 use wasmkeep_cluster::replication::{Listing, SegmentId, plan_restore, segment_key, snapshot_key};
 use wasmkeep_server::history;
+use wasmkeep_server::state_keys::{Current, Use};
 use wasmkeep_storage::{Rows, SqlValue, decode_segment, encode_segment};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -54,6 +55,19 @@ pub struct Args {
     /// Concurrent history LIST ranges after the first poll (1-64); 1 is sequential.
     #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u16).range(1..=64))]
     list_concurrency: u16,
+    // Not `SecretsKeyArgs`: with a flattened field, clap takes the poll's
+    // arguments, which are optional beside a subcommand, for absent.
+    /// The app's secrets key file (`wasmkeep secrets new-key`): needed once
+    /// the app's state is encrypted in the bucket (ADR 0051). Given twice
+    /// during a key change. Readable by its owner only.
+    #[arg(long = "secrets-key", value_name = "FILE")]
+    secrets_keys: Vec<PathBuf>,
+    /// Accept that `state-keys/current`, which says how the app is encrypted,
+    /// went back since an earlier poll: LINE is the one the refusal shows, and
+    /// no other is accepted. For one poll, after it was written again on
+    /// purpose: with nothing that went back, the poll is refused.
+    #[arg(long, value_name = "LINE", requires = "secrets_keys")]
+    accept_current: Option<String>,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -142,12 +156,24 @@ async fn poll_inner(
     max_actors: usize,
     max_rows: usize,
 ) -> anyhow::Result<i32> {
+    let root = wasmkeep_cluster::state_root::StateRoot::new(prefix, &args.app.0, &args.app.1);
+    // Before a file or a table: an app that cannot be read leaves none.
+    let keys = crate::load_secrets_keys(&args.secrets_keys)?;
+    let opener = crate::history_opener(store, &root, keys).await?;
     if matches!(args.to, Target::Postgres) {
-        return postgres::poll(args, store, prefix, checkpoint, max_actors, max_rows).await;
+        return postgres::poll(
+            args, store, prefix, &opener, checkpoint, max_actors, max_rows,
+        )
+        .await;
     }
     ensure!(args.dsn_env.is_none(), "--dsn-env requires --to postgres");
     let state_path = args.state.as_ref().context("Parquet requires --state")?;
     let out_path = args.out.as_ref().context("Parquet requires --out")?;
+    // Whoever gives a key says that the data is not for everybody, whatever
+    // the bucket says at this moment.
+    if !args.secrets_keys.is_empty() {
+        private_files(&[out_path, state_path]);
+    }
     durable_directory(state_path)?;
     let lock = OpenOptions::new()
         .read(true)
@@ -248,6 +274,13 @@ async fn poll_inner(
     }
     // Copies of actor data land here: this account's alone (0700).
     wasmkeep_storage::prepare_data_root(&scratch)?;
+    let stood = went_back(note(&db, STANDS)?, &opener, args.accept_current.as_deref()).await?;
+    set_note(&db, STANDS, stood.as_deref())?;
+    let warning = opener.warning().await;
+    if note(&db, WARNED)? != warning {
+        crate::print_warning(&opener).await;
+        set_note(&db, WARNED, warning.as_deref())?;
+    }
     let (tenant, app) = &args.app;
     let base = format!(
         "{}apps/{tenant}/{app}",
@@ -288,7 +321,6 @@ async fn poll_inner(
         )?;
         publish_identity(&out, &binding)?;
     }
-    let root = wasmkeep_cluster::state_root::StateRoot::new(prefix, tenant, app);
     let history_prefix = format!(
         "{}/",
         root.bucket_key(wasmkeep_cluster::state_root::Family::History, "")
@@ -352,6 +384,7 @@ async fn poll_inner(
                     read_changed(
                         args,
                         store,
+                        &opener,
                         &scratch,
                         history_prefix,
                         actor_prefix,
@@ -390,6 +423,7 @@ async fn poll_inner(
                         checkpoint("listed")?;
                     }
                     Ok(None) => (),
+                    Err(e) if of_the_app(&e) => return Err(e),
                     Err(e) => {
                         eprintln!("feed actor left for next poll: {e:#}");
                         failed = true;
@@ -513,6 +547,166 @@ fn commit_batch_inner(
     views::publish(out)?;
     Ok(())
 }
+
+/// The note that holds the furthest `state-keys/current` the feed has seen.
+const STANDS: &str = "stands";
+/// The note that holds the warning printed last, so that it is printed once,
+/// and again only after a poll that had none or another.
+const WARNED: &str = "warned";
+
+/// What the feed noted under `key` in its own state, if anything.
+fn note(db: &Connection, key: &str) -> anyhow::Result<Option<String>> {
+    let there = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes')";
+    if !db.query_row(there, [], |r| r.get::<_, bool>(0))? {
+        return Ok(None);
+    }
+    let noted = "SELECT value FROM notes WHERE key=?1";
+    Ok(db.query_row(noted, [key], |r| r.get(0)).optional()?)
+}
+
+/// Notes `value` under `key`, or forgets what was. A feed with nothing to note
+/// gets no table for it.
+fn set_note(db: &Connection, key: &str, value: Option<&str>) -> anyhow::Result<()> {
+    if note(db, key)?.as_deref() == value {
+        return Ok(());
+    }
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )?;
+    match value {
+        Some(value) => db.execute("INSERT OR REPLACE INTO notes VALUES(?1,?2)", [key, value])?,
+        None => db.execute("DELETE FROM notes WHERE key=?1", [key])?,
+    };
+    Ok(())
+}
+
+/// What to note of how the app stands `now`, in place of what was noted
+/// `before`: refused if it is behind (ADR 0051, section 8, rule 2). The bucket
+/// does not tell that an older line was put back, or that all of it was
+/// deleted; the feed's own state does.
+///
+/// `accept` is the one line that is taken all the same: what an operator saw
+/// in the refusal. A line that changed since is another, and an argument that
+/// was left in a scheduler accepts nothing later.
+async fn went_back(
+    before: Option<String>,
+    opener: &history::Opener,
+    accept: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let now = opener.stands().await;
+    let written = |of: Current| {
+        serde_json::json!([of.number, of.oldest, of.used == Use::SealedOnly]).to_string()
+    };
+    let line = |of: Current| {
+        let used = match of.used {
+            Use::SealedOnly => "sealed-only",
+            Use::Sealed | Use::Unused => "sealed",
+        };
+        format!("{}:{}:{used}", of.number, of.oldest)
+    };
+    let shown = |of: Current| {
+        let plain = match of.used {
+            Use::SealedOnly => "no plain object accepted",
+            Use::Sealed | Use::Unused => "plain objects accepted",
+        };
+        let (number, oldest) = (of.number, of.oldest);
+        format!("data key {number}, none accepted below {oldest}, {plain}")
+    };
+    let nothing_to_accept = || {
+        ensure!(
+            accept.is_none(),
+            "--accept-current: the app's state-keys/current did not go back since the last poll \
+             of this feed, so there is nothing to accept. Remove the argument; nothing was read"
+        );
+        Ok(())
+    };
+    let Some(noted) = before else {
+        nothing_to_accept()?;
+        return Ok(now.map(written));
+    };
+    let (number, oldest, only): (u64, u64, bool) =
+        serde_json::from_str(&noted).context("the feed's note of how the app stands")?;
+    let seen = Current {
+        number,
+        oldest,
+        used: if only { Use::SealedOnly } else { Use::Sealed },
+    };
+    match now {
+        Some(now) if !now.is_behind(&seen) => {
+            nothing_to_accept()?;
+            Ok(Some(written(now)))
+        }
+        Some(now) if accept == Some(&line(now)) => {
+            eprintln!(
+                "The app's state-keys/current went back, and is accepted as you ask. Before: {}. \
+                 Now: {}. Remove --accept-current from the next poll.",
+                shown(seen),
+                shown(now)
+            );
+            Ok(Some(written(now)))
+        }
+        Some(now) => anyhow::bail!(
+            "the app's state-keys/current went back since an earlier poll of this feed. Before: \
+             {}. Now: {}. An older one was put back, so nothing is read.{} If the line that is \
+             there now was written again on purpose (wasmkeep state seal --rewrite-current), run \
+             one poll with --accept-current {}",
+            shown(seen),
+            shown(now),
+            accept.map_or(String::new(), |given| format!(
+                " It is not the line that was given to accept, {given:?}."
+            )),
+            line(now)
+        ),
+        None => match opener.denied().await {
+            // Not that it went back: nobody could look.
+            Some(denied) => anyhow::bail!(
+                "at an earlier poll of this feed the app was encrypted in the bucket, and how it \
+                 stands now is not known: {denied}, and no secrets key was given. Nothing is \
+                 read. Give the credentials GET and LIST there, and the key with --secrets-key"
+            ),
+            None => anyhow::bail!(
+                "at an earlier poll of this feed the app was encrypted in the bucket ({}), and \
+                 its state-keys/current no longer says so: it was deleted, or an older one was \
+                 put back. Nothing is read. Bring it back from a version the bucket kept, or \
+                 write it again (wasmkeep state seal --rewrite-current). Only if the app itself \
+                 was deleted and made again, not encrypted, start a new feed (new --out and \
+                 --state, or a new schema)",
+                shown(seen)
+            ),
+        },
+    }
+}
+
+/// Whether an actor's error is one of the whole app: every other actor would
+/// meet it, so the poll stops there and does not publish what it holds.
+fn of_the_app(e: &anyhow::Error) -> bool {
+    matches!(
+        e.downcast_ref(),
+        Some(history::Error::NeedsKey { .. } | history::Error::Refused(_))
+    )
+}
+
+/// The files of a feed that is given a secrets key are this account's alone:
+/// what this process creates from now on is 0600, or 0700. What is
+/// there already keeps its mode; a directory open to others is named.
+#[cfg(unix)]
+fn private_files(existing: &[&PathBuf]) {
+    use std::os::unix::fs::PermissionsExt;
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+    for dir in existing {
+        if let Ok(meta) = std::fs::metadata(dir)
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            eprintln!(
+                "warning: {} is open to other accounts, and holds the actors' data in the clear; \
+                 consider chmod 700",
+                dir.display()
+            );
+        }
+    }
+}
+#[cfg(not(unix))]
+fn private_files(_: &[&PathBuf]) {}
 
 // Sync each newly created directory's entry, not only the leaf containing files.
 fn durable_directory(path: &std::path::Path) -> anyhow::Result<()> {
@@ -720,6 +914,7 @@ fn next_saved(rows: &mut rusqlite::Rows<'_>) -> anyhow::Result<Option<Saved>> {
 async fn read_changed(
     args: &Args,
     store: &Arc<dyn ObjectStore>,
+    opener: &history::Opener,
     scratch: &std::path::Path,
     history_prefix: &str,
     actor_prefix: String,
@@ -804,8 +999,16 @@ async fn read_changed(
     }
     let temp = crate::private_tempdir_in(scratch)?;
     let path = temp.path().join("actor.db");
-    let (export, objects) =
-        history::export_from_listing(store, &actor_prefix, objects, &path, args.max_bytes).await?;
+    let (export, objects) = history::export_from_listing(
+        store,
+        opener,
+        class,
+        &written,
+        objects,
+        &path,
+        args.max_bytes,
+    )
+    .await?;
     let (position, identity) = head(&objects)?;
     let label = export.verification.replaced.clone();
     let (kind, reason) = classify(

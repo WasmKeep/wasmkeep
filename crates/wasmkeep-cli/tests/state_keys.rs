@@ -255,3 +255,80 @@ async fn s3_a_change_of_secrets_key_keeps_every_data_key() {
     }
     cluster.clean().await;
 }
+
+/// The last step without the permission to delete, as S3 says it: a 200 to a
+/// delete of several objects, with an error for the one. The command names the
+/// permission and the way on, every data key still opens with both keys, and
+/// with the permission it ends. By a policy of moto's bucket, in
+/// `scripts/s3-suites.sh`, last.
+#[tokio::test(flavor = "multi_thread")]
+async fn moto_a_finish_that_may_not_delete_says_what_to_do() {
+    if std::env::var_os("WASMKEEP_TEST_MOTO_POLICY").is_none() {
+        eprintln!("WASMKEEP_TEST_MOTO_POLICY not set; skipping");
+        return;
+    }
+    let cluster = Cluster::new().unwrap();
+    let (old, old_file) = cluster.secrets_key("old");
+    let (new, new_file) = cluster.secrets_key("new");
+    let [old, new] = [[old], [new]];
+    let app = cluster.sealed("shop", &old[0]).await;
+    app.wrap_again(&old, &new[0]).await.unwrap();
+    let bucket = std::env::var("WASMKEEP_TEST_S3_BUCKET").unwrap();
+    let endpoint = std::env::var("AWS_ENDPOINT").unwrap();
+    let policy = async |body: Option<String>| {
+        let url = format!("{}/{bucket}?policy", endpoint.trim_end_matches('/'));
+        let http = reqwest::Client::new();
+        let sent = match body {
+            Some(body) => http.put(url).body(body),
+            None => http.delete(url),
+        };
+        let answer = sent.send().await.unwrap();
+        assert!(answer.status().is_success(), "{}", answer.status());
+    };
+    let folder = format!("{}/formats/acme/shop/state-keys", cluster.prefix);
+    let deny = serde_json::json!({"Version": "2012-10-17", "Statement": [{
+        "Effect": "Deny", "Principal": "*", "Action": "s3:DeleteObject",
+        "Resource": format!("arn:aws:s3:::{bucket}/{folder}/*"),
+    }]});
+    let finish = [
+        "secrets",
+        "rotate-key",
+        "--finish",
+        "--bucket",
+        &cluster.url,
+        "--app",
+        "acme/shop",
+        "--new-key",
+        text(&new_file),
+    ];
+    policy(Some(deny.to_string())).await;
+    let (good, stopped) = said(&finish);
+    policy(None).await;
+    assert!(!good, "{stopped}");
+    for part in [
+        &*format!("may not delete {folder}/"),
+        "0 copy(ies) of data keys were deleted",
+        "KEEP BOTH KEY FILES",
+        "run it again with the same --new-key",
+        &*format!("formats/acme/shop/state-keys-retired/{}", old[0].id()),
+        "Keep every key file, the old one too",
+    ] {
+        assert!(stopped.contains(part), "{part}: {stopped}");
+    }
+    for keys in [&old, &new] {
+        app.read(keys, 0).await.unwrap();
+    }
+    // The other way is refused until this one has ended, as it says.
+    let mut other = finish;
+    *other.last_mut().unwrap() = text(&old_file);
+    let (good, refused) = said(&other);
+    assert!(
+        !good && refused.contains("KEEP BOTH KEY FILES"),
+        "{refused}"
+    );
+    let (good, ended) = said(&finish);
+    assert!(good, "{ended}");
+    app.read(&new, 0).await.unwrap();
+    assert!(app.read(&old, 0).await.is_err());
+    cluster.clean().await;
+}
