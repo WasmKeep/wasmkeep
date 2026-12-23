@@ -29,6 +29,27 @@ jobs:
           key: madsim-release
       - run: cargo test -p wasmkeep-sim --locked --release --target-dir target/madsim
 
+  # Long random histories of a sharded map and its restores
+  # (scripts/shard-histories.sh). The run's number picks the seeds, so each
+  # night has its own and a job run again has the same ones; the log and a
+  # failure name them.
+  shard-histories:
+    name: shard histories (115,000, new seeds each night)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: shard-histories-release
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-nextest@0.9.151
+      # 20,000 seeds a night: more than any part of the script uses.
+      - env:
+          RUN: ${{ github.run_number }}
+        run: ./scripts/shard-histories.sh $((RUN * 20000))
+
   # The tutorials run as written (scripts/test-tutorials.sh): three nodes
   # against moto, a kill -9, a drain. Minutes of real time, so not on pull
   # requests; a tutorial skipped for a missing tool fails here.

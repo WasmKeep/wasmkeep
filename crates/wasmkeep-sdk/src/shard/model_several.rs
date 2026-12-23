@@ -83,11 +83,10 @@ fn film(seed: u64, second: Second) -> Film {
         frames,
     }
 }
-fn films(seeds: std::ops::Range<u64>) -> Vec<Film> {
-    let kinds = [Second::None, Second::Back, Second::Third];
-    seeds
-        .flat_map(|seed| kinds.map(|k| film(700 + seed, k)))
-        .collect()
+/// Three stories for each 500 seeds from a multiple of 500 on, so that a
+/// seed has the same one whatever range it is run in.
+fn films_of(block: u64) -> [Film; 3] {
+    [Second::None, Second::Back, Second::Third].map(|kind| film(700 + block, kind))
 }
 fn live(f: &Frame) -> World {
     restored_with(small(), 7, f, &[])
@@ -521,12 +520,14 @@ fn three_restores_over_a_range_that_came_back_cost_no_row() {
 /// and once the hold is lifted over a clean map every key is served.
 #[test]
 fn several_actors_put_back_under_one_hold_lose_nothing() {
-    let more = histories(1).div_ceil(500);
-    let first = seeds(1).start;
-    let films = films(first..first + more);
+    let mut films = (u64::MAX, None);
     let mut ends = BTreeMap::<_, u64>::new();
     for seed in seeds(120) {
-        let film = &films[(seed % films.len() as u64) as usize];
+        let _named = Seed(seed);
+        if films.0 != seed / 500 {
+            films = (seed / 500, Some(films_of(seed / 500)));
+        }
+        let film = &films.1.as_ref().unwrap()[(seed % 3) as usize];
         let mut rng = Rng::new(seed ^ 0x7365_7665);
         for _ in 0..4 {
             rng.next();
