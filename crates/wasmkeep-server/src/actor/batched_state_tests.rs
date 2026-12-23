@@ -13,8 +13,10 @@ use wasmkeep_cluster::state_root::StateRoot;
 use wasmkeep_runtime::{BoxError, MailboxConfig, Mailboxes};
 use wasmkeep_storage::{Storage, StorageConfig};
 
+use super::uploads::post_completion;
 use super::*;
 use crate::cluster::ClusterConfig;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) async fn node(store: &Arc<dyn ObjectStore>) -> Arc<Cluster> {
     let mut config = ClusterConfig::new("a", "http://a-drop", Arc::clone(store));
@@ -96,6 +98,7 @@ pub(super) fn state(
         residency,
         collecting: Arc::default(),
         stepped: false,
+        completion_waiting: Arc::default(),
         event_hold: None,
         peer_level: None,
     }
@@ -984,4 +987,166 @@ async fn a_failed_worker_gives_up_the_hold_when_discarding_a_store() {
         assert_eq!(got, (true, true, true), "keep={keep}");
         f.mailboxes.hibernate(&address);
     }
+}
+
+/// Mailboxes of batched states with room for `queue_capacity` jobs, and an
+/// actor restored in one.
+async fn queued(queue_capacity: usize) -> (Fixture, ActorAddress) {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let cluster = node(&store).await;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::new(
+        StorageConfig::new(dir.path()),
+        crate::state_dir(&StateRoot::new("", "t", "default")),
+    );
+    let mailboxes = Mailboxes::new_with_residency(
+        MailboxConfig {
+            queue_capacity,
+            idle_timeout: Duration::from_secs(60),
+            ..MailboxConfig::default()
+        },
+        {
+            let cluster = Arc::clone(&cluster);
+            move |address: ActorAddress, residency| {
+                let s = state(address, residency, storage.clone(), Arc::clone(&cluster));
+                async move { Ok::<_, BoxError>(s) }
+            }
+        },
+    );
+    let address = ActorAddress::new("t", "c", "queued").unwrap();
+    mailboxes
+        .submit(&address, |s: &mut ActorState| Box::pin(restored(s)))
+        .await
+        .unwrap();
+    let f = Fixture {
+        cluster,
+        mailboxes,
+        _dir: dir,
+    };
+    (f, address)
+}
+
+/// The mark of `address`'s state, and its replica.
+async fn marked(f: &Fixture, address: &ActorAddress) -> (Arc<AtomicBool>, SharedReplica) {
+    f.mailboxes
+        .submit(address, |s: &mut ActorState| {
+            Box::pin(async move {
+                (
+                    Arc::clone(&s.completion_waiting),
+                    s.batched_replica().unwrap(),
+                )
+            })
+        })
+        .await
+        .unwrap()
+}
+
+/// Keeps the actor busy until the sender is dropped.
+async fn busy(f: &Fixture, address: &ActorAddress) -> tokio::sync::oneshot::Sender<()> {
+    let (free, freed) = tokio::sync::oneshot::channel::<()>();
+    let (started, began) = tokio::sync::oneshot::channel();
+    let job = f.mailboxes.submit(address, move |_: &mut ActorState| {
+        Box::pin(async move {
+            let _ = started.send(());
+            let _ = freed.await;
+        })
+    });
+    tokio::spawn(job);
+    began.await.unwrap();
+    free
+}
+
+async fn until(what: &str, f: impl Fn() -> bool) {
+    let started = std::time::Instant::now();
+    while !f() {
+        assert!(started.elapsed() < Duration::from_secs(5), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// However many segments land while an actor is busy, one completion job
+/// waits in its queue: each took a slot of a caller's.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_completion_job_waits_however_many_land() {
+    let (f, address) = queued(8).await;
+    let (waiting, _replica) = marked(&f, &address).await;
+    let free = busy(&f, &address).await;
+    let posted: Vec<_> = (0..5)
+        .filter_map(|_| post_completion(&f.mailboxes, &address, &waiting))
+        .collect();
+    assert_eq!(f.mailboxes.waiting(&address), 1);
+    assert_eq!(posted.len(), 1);
+    drop(free);
+    for job in posted {
+        job.await;
+    }
+    assert!(!waiting.load(Ordering::SeqCst));
+}
+
+/// A segment that lands once the waiting job has started may land after
+/// that job looked: it queues another. The job is held here before it
+/// reads anything, at the replica's lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_after_the_job_started_queues_another() {
+    let (f, address) = queued(8).await;
+    let (waiting, replica) = marked(&f, &address).await;
+    let held = replica.lock().await;
+    let first = tokio::spawn(post_completion(&f.mailboxes, &address, &waiting).unwrap());
+    until("the job starts", || {
+        f.mailboxes.waiting(&address) == 0 && !waiting.load(Ordering::SeqCst)
+    })
+    .await;
+    assert!(!first.is_finished(), "held at the replica");
+    let second = post_completion(&f.mailboxes, &address, &waiting);
+    assert!(second.is_some());
+    assert_eq!(f.mailboxes.waiting(&address), 1, "behind the one running");
+    drop(held);
+    first.await.unwrap();
+    second.unwrap().await;
+}
+
+/// A job that never runs leaves no mark that would keep the next one out:
+/// refused by a full queue, sent to an actor that is not there, or queued
+/// behind a job whose panic took the state.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_completion_job_that_never_ran_leaves_no_mark() {
+    let (f, address) = queued(1).await;
+    let (waiting, _replica) = marked(&f, &address).await;
+    // Refused: the one slot is an event's.
+    let free = busy(&f, &address).await;
+    let event = f
+        .mailboxes
+        .submit(&address, |_: &mut ActorState| Box::pin(async {}));
+    let refused = post_completion(&f.mailboxes, &address, &waiting).unwrap();
+    assert!(!waiting.load(Ordering::SeqCst));
+    refused.await;
+    drop(free);
+    event.await.unwrap();
+    // Queued behind a panic: whatever becomes of it, the mark goes.
+    let (panic, panics) = tokio::sync::oneshot::channel::<()>();
+    let job = f.mailboxes.submit(&address, move |_: &mut ActorState| {
+        Box::pin(async move {
+            let _ = panics.await;
+            panic!("injected");
+        })
+    });
+    let job = tokio::spawn(job);
+    until("the job that panics runs", || {
+        f.mailboxes.waiting(&address) == 0
+    })
+    .await;
+    let behind = post_completion(&f.mailboxes, &address, &waiting).unwrap();
+    assert!(waiting.load(Ordering::SeqCst));
+    drop(panic);
+    assert!(job.await.unwrap().is_err());
+    behind.await;
+    assert!(!waiting.load(Ordering::SeqCst));
+    // Gone: never resident.
+    let nobody = ActorAddress::new("t", "c", "nobody").unwrap();
+    post_completion(&f.mailboxes, &nobody, &waiting)
+        .unwrap()
+        .await;
+    assert!(!waiting.load(Ordering::SeqCst));
+    // The next one is queued all the same.
+    assert!(post_completion(&f.mailboxes, &nobody, &waiting).is_some());
 }

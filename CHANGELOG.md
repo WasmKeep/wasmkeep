@@ -169,6 +169,13 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   This is for Linux on x86-64, 64-bit Arm and RISC-V; on other systems the
   wait is bounded at about ten minutes ([limits](docs/security.md),
   [#958](https://github.com/WasmKeep/wasmkeep/pull/958)).
+- **A busy actor with batched writes no longer refuses callers before its queue
+  is full.** Since 0.5.0, each upload that landed took a place in the actor's
+  queue, so with hundreds of events waiting, requests were answered `429`, and
+  WebSockets closed with `1011`, from about half the documented 1,024. Only
+  classes with `batched` writes were affected. An event refused this way did not
+  run, and no write was lost. Uploads now take one place, however many land
+  ([#964](https://github.com/WasmKeep/wasmkeep/pull/964)).
 
 ## 0.17.6 (2026-12-22)
 

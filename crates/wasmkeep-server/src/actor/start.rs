@@ -278,6 +278,7 @@ impl ActorService {
                         residency,
                         collecting: Arc::default(),
                         stepped: false,
+                        completion_waiting: Arc::default(),
                         event_hold: None,
                         #[cfg(test)]
                         peer_level: None,
