@@ -35,16 +35,22 @@
   unchanged.
 - Amended 2026-12-22 (0.18.0, [#934](https://github.com/WasmKeep/wasmkeep/issues/934)):
   `backup restore` keeps up to 32 requests in flight. The steps of section 5
-  keep their order, and each is over, every request of it answered, before the
-  next begins; only the items of one step overlap. Within an actor, the
-  object its plan starts from (the snapshot, after the segment at its
-  position; without one, the first segment) is written last: until then the
-  planner finds a segment missing, so a copy cut short does not read as an
-  older state. The version directories and sealed secrets are all in before
-  either `current`. After a failure nothing more starts, and what is in flight
-  is waited for. An in-place restore also waits, after it cleared the old
-  state, until a deletion that got no answer can no longer land. The bucket
-  ends with the same objects.
+  keep their order, and each has succeeded before the next begins; only the
+  items of one step overlap. A request that succeeded may have had an earlier
+  attempt without an answer, which can still land: a create lands on the same
+  bytes, and the restore waits such attempts out (`LATE_WRITES`) before it
+  copies over a cleared state and before it removes `restoring`. Within an
+  actor, the object its plan starts from is written last: the first segment,
+  or the snapshot, after the segment at its position. Until one of those is
+  there the planner finds a segment missing. A copy cut short therefore reads
+  as a broken history or as the whole one, never as an older state: with a
+  snapshot at transaction 1, the first segment beside it holds the same
+  database, so the copy already reads whole when only that snapshot is
+  missing. The version directories and sealed secrets are all in before either
+  `current`. After a failure nothing more starts, and what is in flight is
+  waited for. A write that got no answer in time is sent once more, alone. A
+  run that names a file twice is refused. The bucket ends with the same
+  objects.
 - Amended by [ADR 0042](0042-compacting-an-idle-actors-history.md)
   (2026-11-24, shipped in 0.8.0): an idle actor's history is compacted
   one retention window after it hibernates (section 1, amended in place
