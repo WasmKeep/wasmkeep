@@ -667,7 +667,11 @@ fn restore_case(last: &Frame, c: &Clients, who: &str, back: &Frame, case: &str) 
             n += 1;
         }
         // A map clean at the restore settles: a target put back behind a
-        // committed source is `lost` (#786), never clean.
+        // committed source is `lost` (#786), never clean. A source put back
+        // beside a copy settles once that copy is repaired (0.18).
+        if !w.quiescent() && what_is_kept(&w).is_some() {
+            kept_copy_is_repaired(&w, c, case);
+        }
         assert!(
             w.quiescent(),
             "{case}: not quiescent: {:?} {:?} keeper busy {}, report {:?}",
@@ -1257,7 +1261,7 @@ fn reopened_frames(seed: u64) -> (Vec<Frame>, Clients) {
 ///   restore: the restored source's rows, never the newer copy of a round
 ///   the restore took back, nor a mix of the two.
 #[test]
-fn an_older_source_round_never_replaces_a_newer_copy() {
+fn an_older_source_round_leaves_a_newer_copy_to_a_repair() {
     let seed = 36;
     let (f, c) = reopened_frames(seed);
     let (source, target) = (shard(0), shard(1));
@@ -1317,10 +1321,71 @@ fn an_older_source_round_never_replaces_a_newer_copy() {
     );
 }
 
+/// The shard that keeps its copy of a source put back by a restore.
+fn what_is_kept(w: &World) -> Option<u64> {
+    (0..SHARDS).find(|n| w.change_row(&shard(*n)).is_some_and(|r| r.copy.kept))
+}
+/// How a source put back before its seal beside a copy ends since 0.18, no
+/// hold set: its change is cancelled, the copy stays, with every row, and
+/// `check` says so; a held repair opens a copy that was sealed and that the
+/// map names, and sets any other aside, and the map is clean. Until 0.18
+/// the source emptied the copy and sent it again. Returns the rows of the
+/// copy, from its range's `lo`, if it was opened: later than the restored
+/// source's.
+fn kept_copy_is_repaired(w: &World, c: &Clients, case: &str) -> Option<(u64, Held)> {
+    let n = what_is_kept(w).unwrap_or_else(|| panic!("{case}: no copy is kept"));
+    let row = w.change_row(&shard(n)).unwrap();
+    let source = row.peer.clone().unwrap();
+    assert!(w.change_row(&source).is_none(), "{case}: still driven");
+    let status = w.deliver(DRIVER, &source, "status", &[]).unwrap();
+    let status = change::ShardStatus::decode(&status.1).unwrap();
+    // `cancelled` alone: it had given up before it heard of the copy.
+    let how = |o: &str| o == "cancelled: kept" || o == "cancelled";
+    assert!(
+        status.outcomes.iter().any(|o| how(&o.2)),
+        "{case}: {:?}",
+        status.outcomes
+    );
+    let copy = w.held_by(&shard(n));
+    let report = w.report(Some(SHARDS - 1));
+    assert!(!report.clean(), "{case}");
+    let said = crate::shard::restore::advice(&Names::new("kv", "m"), &report);
+    assert!(
+        said.iter().any(|l| l.contains("keeps its copy of change")),
+        "{case}: {said:?}"
+    );
+    let report = repairs::repair_once(w).unwrap();
+    assert!(report.clean(), "{case}: {:?}", report.lines);
+    assert_eq!(w.held_by(&shard(n)), copy, "{case}: the copy lost a row");
+    // What was set aside is the operator's: compared, then dropped.
+    let (who, lo) = report
+        .lines
+        .iter()
+        .find_map(|l| match l {
+            Line::Aside { shard, lo, .. } => Some((*shard, *lo)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{case}: nothing aside, {:?}", report.lines));
+    let drop = auto::AsideHow::Drop { rows: 0 };
+    restored_sources::clear_aside(w, (who, lo), drop).unwrap();
+    w.set_hold(None);
+    let mut events = 0;
+    while !w.quiescent() && events < 5_000 {
+        let Some((at, name)) = w.next_alarm() else {
+            break;
+        };
+        w.now.set(w.now.get().max(at));
+        w.fire(&name);
+        one_server(w, c, case);
+        events += 1;
+    }
+    (who != n).then_some((row.lo, copy))
+}
+
 /// Each base of `f` with the source put back alone to each earlier frame of
-/// `olders`, the policy off and a source that never gives up (the restore
-/// comes a minute after the base, past the model's give-up, and a cancel
-/// would drop the target's copy before the source sent anything): every
+/// `olders`, the policy off, and a source that never gives up, gives up
+/// before it sent anything (the restore comes a minute after the base, past
+/// the model's give-up) or takes the default hour, in turn: every
 /// alarm runs, one server per point throughout, the target's round never
 /// goes down, and the map settles. Returns the number of cases and those
 /// where a key reads other than what the shard serving it held at the
@@ -1334,13 +1399,16 @@ fn source_put_back(
 ) -> (usize, Vec<String>) {
     let (source, target) = (shard(0), shard(1));
     let mut failures = Vec::new();
-    let mut cases = 0;
+    let (mut cases, mut ends) = (0, (0, 0));
     for &base in bases {
         for &t in olders.iter().filter(|t| **t < base) {
-            let case = format!("base {base}, source put back to frame {t}");
+            let give_up_after_ms = [0, small().give_up_after_ms, 3_600_000][cases % 3];
+            let case = format!(
+                "base {base}, source put back to frame {t}, give up after {give_up_after_ms}"
+            );
             let w = restored_with(
                 Config {
-                    give_up_after_ms: 0,
+                    give_up_after_ms,
                     ..small()
                 },
                 seed,
@@ -1349,7 +1417,7 @@ fn source_put_back(
             );
             let off = w.deliver(DRIVER, KEEPER, "auto", &auto::encode_auto(None));
             assert_eq!(off.map(|a| a.0), Ok(200), "{case}");
-            let expected = served_at_restore(&w, c);
+            let mut expected = served_at_restore(&w, c);
             let mut kept = target_round(&w, &target).unwrap_or(0);
             let mut n = 0;
             while !w.quiescent() && n < 5_000 {
@@ -1368,6 +1436,19 @@ fn source_put_back(
                 }
                 n += 1;
             }
+            if !w.quiescent() {
+                ends.0 += 1;
+                if let Some((lo, copy)) = kept_copy_is_repaired(&w, c, &case) {
+                    // The sealed copy the map names: the later rows.
+                    ends.1 += 1;
+                    let of = |k: &Vec<u8>| copy.get(k).map(|v| v.1.clone());
+                    for (k, v) in &mut expected {
+                        if directory::point(k) >= lo {
+                            *v = of(k);
+                        }
+                    }
+                }
+            }
             assert!(w.quiescent(), "{case}: not quiescent");
             settled_after_restore(&w, c, &case);
             let wrong = served_values(&w, &expected);
@@ -1377,6 +1458,11 @@ fn source_put_back(
             cases += 1;
         }
     }
+    eprintln!(
+        "{} of {cases} kept and repaired, {} of them opened",
+        ends.0, ends.1
+    );
+    assert!(ends.0 > 0, "no copy was kept");
     (cases, failures)
 }
 
@@ -1388,7 +1474,7 @@ fn source_put_back(
 /// its grant and the target holds pages (its seal of round 1 included); the
 /// source is put back to every earlier frame of the change.
 #[test]
-fn a_source_put_back_inside_its_round_never_keeps_a_newer_copy() {
+fn a_source_put_back_inside_its_round_leaves_a_newer_copy_to_a_repair() {
     let seed = 36;
     let (f, c) = reopened_frames(seed);
     let (source, target) = (shard(0), shard(1));
@@ -1679,7 +1765,7 @@ fn lost_page_frames(seed: u64, walk: bool, lost: u32) -> (Vec<Frame>, Clients) {
 /// put back to every earlier frame of the change, for a walk page and for a
 /// page of `delta`, over several seeds.
 #[test]
-fn a_source_put_back_between_two_attempts_of_a_page_never_keeps_the_later_one() {
+fn a_source_put_back_between_two_attempts_of_a_page_leaves_the_copy_to_a_repair() {
     let (source, target) = (shard(0), shard(1));
     let mut total = 0;
     let mut failures = Vec::new();
@@ -1785,7 +1871,7 @@ fn lost_progress_frames(seed: u64, lost: u32) -> (Vec<Frame>, Clients) {
 /// sent, the source must not take the target's `have` and cursor as its
 /// own.
 #[test]
-fn a_source_put_back_before_its_first_page_never_keeps_the_target_copy() {
+fn a_source_put_back_before_its_first_page_leaves_the_copy_to_a_repair() {
     let (source, target) = (shard(0), shard(1));
     let nothing_sent = [&b"wk-sent:"[..], &0u64.to_be_bytes()].concat();
     let (mut total, mut asked) = (0, 0);

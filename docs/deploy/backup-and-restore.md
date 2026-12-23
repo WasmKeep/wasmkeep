@@ -769,6 +769,48 @@ the map held are those of [what is left to you](#what-is-left-to-you).
 Rows lost this way stay in the history of the shard that had them, as long as it
 is retained: `wasmkeep actor export` reads an earlier moment.
 
+Restore everything you mean to **before the first `repair`**. To restore a shard
+again after one, stay held, wait until `check` lists no `change`, then 30 s more: a
+call that `repair` gave up on can arrive that late.
+
+**Export before `repair`** (`wasmkeep actor export`) when `check` says `two`, or
+when a source was put back beside a target that serves its range: if `repair`
+finishes that change, the source's cleaning deletes the writes it took since
+its restore.
+
+With no hold, from 0.18 (every node, and the SDK the shards are built with):
+
+- A shard put back in the middle of a change no longer empties the copy its
+  target holds. The target keeps it and `check` says `kept`. If the source had
+  not sealed the change, it cancels it and waits for you: hold the map and run
+  `repair`. If it had, it sends the copy again and the change ends by itself.
+  The `check` of the Go, Python, C and Zig SDKs has no `kept` line and can call
+  such a copy a change in progress
+  ([#929](https://github.com/WasmKeep/wasmkeep/issues/929)): after a restore,
+  use the Rust one.
+- **A call on its way when a shard is restored can still empty a copy.** A
+  `reset` or a `drop` sent before the restore of its source is obeyed until the
+  target hears the restored source on that change. The rows lost are those it
+  would have deleted just before the restore, and that the restore took from
+  the source. One sent before a second restore of the target can empty that
+  target after its source deleted its rows: the range is `lost` already, and the
+  rows are in the target's history (see the table below). Held, a target
+  refuses all of them.
+- **Two shards put back into a change that had ended wait for you.** Each
+  has a part, and no shard serves the range until you choose (below). 0.17
+  copied again by itself there, and could lose the later rows. Under the hold
+  both versions end the same way.
+- A source put back beside a target that already serves the range can leave both
+  serving, and `repair` does not always end it
+  ([#919](https://github.com/WasmKeep/wasmkeep/issues/919)).
+
+**A backup restored whole** puts each actor back at the moment the run read
+it. The run reads several at once, about in the order of their names, class by
+class. Held, checked and repaired, the map ends as it did before 0.18. With no
+hold, a change needs you if it was still copying when the run read its source,
+and over when the run read the map: unlikely, since it takes a change that ends
+between those two reads, but not excluded.
+
 1. **Hold the map.** Deploy the shard class with the configuration value
    `WASMKEEP_SHARD_HOLD` naming the map (map names separated by commas, or
    `*` for every map of the class), in the deployed configuration
@@ -860,8 +902,50 @@ is retained: `wasmkeep actor export` reads an earlier moment.
      clean map (0.17.1).
 
    It runs `check` again after its steps and returns the last report;
-   run it again if it says a move is still running.
+   run it again if it says a move is still running. If it says that one
+   shard's SDK is before 0.18 and another's is not, finish the deployment
+   of the class first: a held shard of 0.18 deletes nothing for an older
+   one, which cannot say that it is held too.
+
+   **`Admin::advice(&report)`** (0.18; the example prints it after `->`)
+   says in words what to do about a report of `check` or `repair`: which
+   copies there are, what each holds, and the calls to make.
 5. **Deploy without the hold** once `check` is clean.
+6. **Run `check` again** once the map serves. A shard put back in the middle
+   of a change can read as in progress until its peer hears from it, and the
+   peer then keeps its copy. If `check` says so, hold the map and repair once
+   more.
+
+### A range set aside on two shards
+
+`repair` reports `none` and two `aside` lines for the same range: the change's
+source and its target were both put back into it, and the map names the target.
+The source's range is complete, as of its restore point. The target's copy was
+never opened and is not complete, but it can hold later writes. The advice says
+how many rows each has and the highest version in each. A higher version at the
+target means later writes. The same or a lower one proves nothing: compare the
+exports.
+
+Still held, take one of the two ways:
+
+- **The target's history has a point after it opened the range**: put it back
+  there (`wasmkeep actor restore`), then `repair`. Nothing is lost but what
+  that point does not have.
+- **Otherwise, serve the range from the source.** With `kv/users.0` the source,
+  `kv/users.1` the target, 7 the highest number and `lo` the range's start:
+
+  1. `wasmkeep actor export` of both shards;
+  2. `Admin::clear_aside(7, 0, lo, AsideHow::Reopen)`;
+  3. `Admin::clear_aside(7, 1, lo, AsideHow::Drop { rows })`: this deletes the
+     target's copy, so export it first;
+  4. `Admin::repair(7)`, which moves the range to `kv/users.1`, as the map says;
+  5. deploy without the hold, and write again through the map each key the
+     target's export holds later.
+
+`clear_aside` refuses the target's copy while the source's range is there, and
+refuses to drop either while no shard serves the range.
+
+### What is left to you
 
 ### What is left to you
 
@@ -874,7 +958,8 @@ way: keep the map held, and give `--accept-lost-writes`.)
 
 | Line | What to do |
 | --- | --- |
-| `none` after an `aside` | The range was set aside where no complete copy serves it. Export the aside rows, then put back the shard the directory names to a point where it served the range, or restore the map to a point with no change in progress. After a cancelled change (0.17), both the source's range and its target's copy can be aside, when the directory names the target: neither is complete. `Admin::clear_aside` refuses to reopen the target's copy, which was never opened, while the source still holds a range over it: the copy lacks what was never sent to it (0.17). It also refuses to reopen anything while `check` is not complete (`silent`, `beyond`, `no-number`, `no-keeper`, `no-map`), since a shard that did not answer could hold that range (0.17.4). Export both, restore the map to a point before the change so that the directory names the source, reopen the source's range with `Admin::clear_aside`, rewrite through the map the keys the target's export holds newer, then drop the target's copy. |
+| `none` after an `aside` | The range was set aside where no complete copy serves it. Two `aside` lines for it: see [above](#a-range-set-aside-on-two-shards). One: export the aside rows, then put back the shard the directory names to a point where it served the range, or restore the map to a point with no change in progress. `Admin::clear_aside` refuses to reopen anything while `check` is not complete (`silent`, `beyond`, `no-number`, `no-keeper`, `no-map`), since a shard that did not answer could hold that range (0.17.4). |
+| `kept S OP` (0.18), then `incoming` and `orphan` of `S` | The source of the copy that `S` holds was put back by a restore with no hold. With `ends` after it, the source ends the change by itself, but not while the map is held: `repair` does nothing about it, so lift the hold, let it run, and check again. The line then does not block. Without `ends`, hold the map and run `repair`: it opens the copy if it is sealed and the map names its shard, and sets it aside otherwise. With a `lost` or `stale` line of the same change, follow that line instead. `Admin::advice` says which case it is. |
 | `aside` after a cancelled change | The target's copy of a change `repair` cancelled (0.17): kept, since it may hold writes the source lost in its restore. The report is clean. Export it and compare it with what the source serves; rewrite any newer keys through the map, then drop the copy with `Admin::clear_aside`. |
 | `two`, `unnamed` | Put back the shard the directory does not name (`wasmkeep actor restore`) to a point after its change ended, or restore the whole map to a point with no change in progress. Export its rows first (`wasmkeep actor export`) if both shards may have taken writes since: no rule can choose between them. |
 | `lost S OP RANGE` | The source `S` has deleted some or all of the range's rows, and the shard the map names serves none of it: writes the source deleted after the target's copy are on no shard. A source still `cleaning` stops deleting once its target refuses `open`, but not while the target answers that it ended the change, so export what the source holds first (`wasmkeep actor export`). Put back the change's target (the map names it) to a point after it opened the range. Putting back the source `S` to its `committed` step does not bring the range back: writes after the commit went to the target, and the source's copy lacks them. When several changes are past their commit over the range, the line names the newest. `repair` refuses while the report has this line. |

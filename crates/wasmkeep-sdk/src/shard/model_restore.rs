@@ -6,11 +6,16 @@ impl World {
     /// Puts an actor back at an earlier copy of its bucket, as a restore
     /// does: its database and its bucket become that copy.
     pub(super) fn put_back(&self, name: &str, copy: &Snapshot) {
+        if self.audit.borrow().is_some() && name != KEEPER {
+            let held = self.held_by(name);
+            self.before_restore.borrow_mut().insert(name.into(), held);
+        }
         {
             let mut a = self.actors[name].borrow_mut();
             a.conn = restore(copy);
             a.bucket = copy.clone();
             a.restarts += 1;
+            a.restores += 1;
             a.alarm = Some(self.now.get());
         }
         mapped::init_with(&mut self.ctx(name, true)).unwrap();
@@ -31,7 +36,11 @@ impl World {
                 .deliver(DRIVER, &shard(n), "inspect", &[])
                 .ok()
                 .filter(|r| r.0 == 200)
-                .map(|r| ShardView::decode(&r.1).unwrap());
+                .map(|r| ShardView::decode(&r.1).unwrap())
+                .map(|mut v| {
+                    v.marks &= !self.older.borrow().contains(&shard(n));
+                    v
+                });
             shards.push(view);
         }
         let keeper = self

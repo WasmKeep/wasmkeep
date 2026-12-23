@@ -25,6 +25,11 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 - **`wasmkeep_app_up`** on the metrics page: 0 for an app of a node file that
   does not run, which showed only in the log. With a count of its failed
   starts and an alert rule ([#927](https://github.com/WasmKeep/wasmkeep/pull/927)).
+- **`Admin::advice(&report)`, for a sharded map after a restore**: what to do
+  about a report of `check` or `repair`, with each copy's rows and versions
+  and the calls to make. `check` also names a copy a shard keeps (`kept`) (Rust
+  SDK,
+  [#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
 
 ### Changed
 
@@ -45,6 +50,16 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   small objects 15 to 70 times faster,** the same way: up to 32 requests in
   flight, and progress on stderr every 10 seconds
   ([#944](https://github.com/WasmKeep/wasmkeep/pull/944)).
+- **A shard put back in the middle of a change, before its seal, gives the
+  change up; it no longer copies again** (Rust SDK). The other shard keeps its
+  copy, which can hold writes the restore took back, and `check` reports it.
+  The source ends its part by itself once the map is not held, then `repair`
+  ends the copy. **When both shards
+  are put back into a change that had ended, no shard serves the range until an
+  operator chooses.** Before, the source copied again, and later rows could be
+  lost. Restore a shard under the hold, as before
+  ([guide](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
+  [#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
 - **`wasmkeep actor restore` needs every node of the app at 0.18,** stopped
   ones included (`wasmkeep cluster forget` removes one that is not coming
   back). Just after an upgrade or a node's start it first waits about 45
@@ -98,6 +113,22 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 - **`--rebalance-by-load` (off by default): a node no longer gives away more
   actors than it holds above the cluster's fill** when its moves are slow
   ([#916](https://github.com/WasmKeep/wasmkeep/pull/916)).
+- **A restore of a shard with no hold could lose rows of the shard next to it**
+  ([#835](https://github.com/WasmKeep/wasmkeep/issues/835),
+  [#836](https://github.com/WasmKeep/wasmkeep/issues/836)). Affected: a sharded
+  map, a split or a merge running, and `actor restore` of the shard giving its
+  range, with no hold. The restored shard emptied the other's copy, which could
+  be the only one with the writes the restore took back. A page or a cleanup sent
+  before the restore could do the same after it. It takes the Rust SDK of 0.18
+  and every node at 0.18. An app that calls `shard::node::serve_with` itself
+  moves to `serve_from`: the first is deprecated, and has none of this. **With no
+  hold, a call already on its way at the restore can still empty a copy**; the
+  guide says when
+  ([#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
+- **`Admin::clear_aside` can end a range set aside on both shards.** It refused
+  both, and only a restore of the map was left
+  ([#917](https://github.com/WasmKeep/wasmkeep/pull/917)).
+
 
 ## 0.17.6 (2026-12-22)
 

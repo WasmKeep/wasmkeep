@@ -996,7 +996,10 @@ pub(crate) fn run(names: &Names, io: &mut impl RepairIo) -> Result<Report, Error
         if repairing(&report) {
             if !io.wait() {
                 return Err(Error::NotBuilt(
-                    "repair is moving a range; run repair again".into(),
+                    match super::restore::older(names, &report) {
+                        Some(why) => format!("repair is moving a range, and cannot end: {why}"),
+                        None => "repair is moving a range; run repair again".into(),
+                    },
                 ));
             }
             continue;

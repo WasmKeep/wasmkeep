@@ -106,9 +106,9 @@ pub trait Store {
     /// Writes `rows` and removes `absent`, inside the caller's transaction.
     fn apply(&self, db: &mut dyn Db, rows: &[Row], absent: &[Vec<u8>]) -> Result<(), Error>;
     /// Deletes up to `limit` rows of `[lo, hi)`; returns how many. A
-    /// target's reset (section 9's guard) calls it inside a transaction
-    /// that also saves the emptied copy's new round: a custom store must
-    /// not open (or commit) a transaction of its own here.
+    /// target's `drop` and `reset` call it inside a transaction that also
+    /// saves what the deletion means for the copy: a custom store must not
+    /// open (or commit) a transaction of its own here.
     fn delete_range(
         &self,
         db: &mut dyn Db,
@@ -123,6 +123,13 @@ pub trait Store {
     /// The rows of `[lo, hi)` and their bytes, for `status` and `check`;
     /// `None` (the default) if the store does not count them.
     fn size(&self, db: &mut dyn Db, lo: u64, hi: Option<u64>) -> Result<Option<(u64, u64)>, Error> {
+        let _ = (db, lo, hi);
+        Ok(None)
+    }
+    /// The highest version of a row of `[lo, hi)`, for `check` to say
+    /// which of two copies took the later write (0.18); `None` (the
+    /// default) if the store has no versions, or no row there.
+    fn latest(&self, db: &mut dyn Db, lo: u64, hi: Option<u64>) -> Result<Option<u64>, Error> {
         let _ = (db, lo, hi);
         Ok(None)
     }
@@ -614,6 +621,10 @@ pub fn on_alarm_with<E: Env, S: Store>(
 /// `status` (from an operator or the app) and `page`, `progress`, `open`,
 /// `drop`, `done` (from the source of a change). `caller` is the host's
 /// `x-wasmkeep-caller`. `None` if `op` is not one of them.
+#[deprecated(
+    since = "0.18.0",
+    note = "a target called through it keeps no copy after a restore of its source: use `serve_from`"
+)]
 pub fn serve_with<E: Env, S: Store>(
     env: &mut E,
     store: &S,
@@ -622,7 +633,28 @@ pub fn serve_with<E: Env, S: Store>(
     op: &str,
     body: &[u8],
 ) -> Option<(u16, Vec<u8>)> {
-    change::serve(env, store, config, caller, op, body)
+    let none = Incarnations::default();
+    serve_from(env, store, config, caller, &none, op, body)
+}
+/// The shard's protocol calls that are not a store's: `start`, `cancel` and
+/// `status` (from an operator or the app) and `page`, `progress`, `open`,
+/// `drop`, `done` (from the source of a change). `caller` is the host's
+/// `x-wasmkeep-caller`, `incarnations` what it says of the caller's
+/// (`x-wasmkeep-caller-incarnation`, [`Incarnations::of_caller`]). `None`
+/// if `op` is not one of them.
+///
+/// Without the incarnation a target cannot tell a source put back by `actor restore`
+/// from the one that began its copy, and deletes at the word of either.
+pub fn serve_from<E: Env, S: Store>(
+    env: &mut E,
+    store: &S,
+    config: &Config,
+    caller: &str,
+    incarnations: &Incarnations,
+    op: &str,
+    body: &[u8],
+) -> Option<(u16, Vec<u8>)> {
+    change::serve(env, store, config, (caller, incarnations), op, body)
 }
 /// The keeper's calls (`setup`, `begin`, `commit`, `end`, `status`), from an
 /// actor of the map whose name is the map's. `None` if `op` is not one.

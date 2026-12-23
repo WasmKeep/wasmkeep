@@ -22,6 +22,9 @@ pub struct RangeView {
     /// The store's rows in the range and their bytes, if the store counts.
     pub rows: Option<u64>,
     pub bytes: Option<u64>,
+    /// The highest version of a row in the range (0.18): read only while
+    /// the map is held, if the store has versions.
+    pub latest: Option<u64>,
 }
 /// A shard's change row, as `inspect` shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +41,9 @@ pub struct ChangeView {
     pub peer: String,
     pub round: u64,
     pub sealed: u64,
+    /// The target keeps its copy (0.18): its source was put back by a
+    /// restore, and no call of that source deletes or adds to the copy.
+    pub kept: bool,
 }
 /// What a shard shows of itself: whether the hold names its map, its map
 /// version, the highest `op` it has seen and ended, its ranges and its
@@ -50,6 +56,8 @@ pub struct ShardView {
     pub ended: u64,
     pub ranges: Vec<RangeView>,
     pub change: Option<ChangeView>,
+    /// Whether the shard's SDK says on a call that it is held (0.18).
+    pub marks: bool,
 }
 fn put_hi(w: &mut Writer, hi: Option<u64>) {
     w.u64(u64::from(hi.is_some())).u64(hi.unwrap_or(0));
@@ -99,6 +107,14 @@ impl ShardView {
                 w.bytes(c.peer.as_bytes()).u64(c.round).u64(c.sealed);
             }
         }
+        // From 0.18; a reader before it ignores what follows the change.
+        if self.marks {
+            w.u64(1)
+                .u64(u64::from(self.change.as_ref().is_some_and(|c| c.kept)));
+            for r in &self.ranges {
+                w.u64(opt(r.latest));
+            }
+        }
         w.finish()
     }
     /// Reads `inspect`'s answer; bytes after the fields are ignored.
@@ -123,9 +139,10 @@ impl ShardView {
                 version: r.u64()?,
                 rows: r.u64()?.checked_sub(1),
                 bytes: r.u64()?.checked_sub(1),
+                latest: None,
             });
         }
-        let change = match r.u64()? {
+        let mut change = match r.u64()? {
             0 => None,
             1 => {
                 let source = r.u64()? == 1;
@@ -144,10 +161,21 @@ impl ShardView {
                     peer: text(&mut r)?,
                     round: r.u64()?,
                     sealed: r.u64()?,
+                    kept: false,
                 })
             }
             _ => return None,
         };
+        let marks = r.u64() == Some(1);
+        if marks {
+            let kept = r.u64()? == 1;
+            if let Some(c) = &mut change {
+                c.kept = kept;
+            }
+            for v in &mut ranges {
+                v.latest = r.u64()?.checked_sub(1);
+            }
+        }
         Some(Self {
             held,
             version,
@@ -155,6 +183,7 @@ impl ShardView {
             ended,
             ranges,
             change,
+            marks,
         })
     }
     /// The store's rows and bytes over every range, if the store counts.
@@ -237,6 +266,11 @@ pub enum Line {
     Ungranted { shard: u64, op: u64 },
     /// A target's change that no source's change names.
     Orphan { shard: u64, op: u64 },
+    /// A target that keeps its copy (0.18): its source was put back by a
+    /// restore. Blocks unless that source still has the change and ends it
+    /// by itself (`ends`), which it cannot while the map is held. Rust and
+    /// TypeScript name it; to the other SDKs' `check` it is a `change`.
+    Kept { shard: u64, op: u64, ends: bool },
     /// A source put back into its closed window behind its change: its
     /// target was activated, or the map names it, so a reopening would make
     /// two servers. Blocks until `repair` takes it on from its commit.
@@ -261,7 +295,10 @@ impl Line {
     pub fn blocks(&self) -> bool {
         !matches!(
             self,
-            Self::Aside { .. } | Self::Change { .. } | Self::NotHeld(_)
+            Self::Aside { .. }
+                | Self::Change { .. }
+                | Self::NotHeld(_)
+                | Self::Kept { ends: true, .. }
         )
     }
 }
@@ -310,6 +347,9 @@ impl std::fmt::Display for Line {
             Self::Ungranted { shard, op } => write!(f, "ungranted {shard} {op}"),
             Self::Orphan { shard, op } => write!(f, "orphan {shard} {op}"),
             Self::Behind { shard, op } => write!(f, "behind {shard} {op}"),
+            Self::Kept { shard, op, ends } => {
+                write!(f, "kept {shard} {op}{}", if *ends { " ends" } else { "" })
+            }
             Self::Aside { shard, lo, hi, .. } => write!(f, "aside {shard} {}", span(*lo, *hi)),
             Self::Change { shard, op, step } => write!(f, "change {shard} {op} {step}"),
             Self::NotHeld(n) => write!(f, "not-held {n}"),
@@ -572,6 +612,23 @@ pub fn analyze(
         };
         let me = names.shard(n);
         let op = c.op.unwrap_or(0);
+        if c.kept {
+            // Before its seal a source cancels, past it it has the copy
+            // emptied by its token, which one of 0.17 does not know. Once
+            // it cleans, its range `lost`, it only asks.
+            let gone = lines.iter().any(|l| {
+                matches!(l, Line::Lost { op: o, .. } | Line::Stale { op: o, .. } if Some(*o) == c.op)
+            });
+            let ends = !gone
+                && (moving.iter().any(|(n, s)| {
+                    s.op == c.op
+                        && s.peer == me
+                        && (s.sealed != s.round
+                            || s.step == "cancelling"
+                            || seen(*n).is_some_and(|v| v.marks))
+                }) || asked_again(op, &me));
+            lines.push(Line::Kept { shard: n, op, ends });
+        }
         if !moving.iter().any(|(_, s)| s.op == c.op && s.peer == me) && !asked_again(op, &me) {
             lines.push(Line::Orphan { shard: n, op });
         }
@@ -644,6 +701,232 @@ pub fn analyze(
         }
     }
     lines
+}
+/// The shards of an SDK before 0.18 beside others of 0.18 or later: a held
+/// target of 0.18 deletes nothing at their request, since they cannot say
+/// that they are held too, and `repair` waits for a change that never ends.
+pub(crate) fn older(names: &Names, report: &Report) -> Option<String> {
+    let by = |marks: bool| {
+        let shards = report.shards.iter().enumerate();
+        let of: Vec<String> = shards
+            .filter(|(_, v)| v.as_ref().is_some_and(|v| v.marks == marks))
+            .map(|(n, _)| names.shard(n as u64))
+            .collect();
+        of
+    };
+    let (old, new) = (by(false), by(true));
+    (!old.is_empty() && !new.is_empty()).then(|| {
+        format!(
+            "An SDK before 0.18 runs {}, one of 0.18 or later {}: while the map is held, the \
+             later ones delete nothing for the older ones, and a repair between them does not \
+             end. Finish the deployment of the class, so that every shard runs one version, \
+             then run repair again.",
+            old.join(", "),
+            new.join(", ")
+        )
+    })
+}
+/// What to do about a report, in words, for what a line alone does not say
+/// (`advice-vectors.txt`): see [`Admin::advice`].
+pub(crate) fn advice(names: &Names, report: &Report) -> Vec<String> {
+    let mut out: Vec<String> = older(names, report).into_iter().collect();
+    let highest = report.highest.unwrap_or(0);
+    let count = |v: Option<u64>| v.map_or("an unknown number of".into(), |v| v.to_string());
+    let latest = |r: &RangeView| {
+        r.latest
+            .map_or("no version known".into(), |v| format!("latest version {v}"))
+    };
+    let held = report.shards.iter().flatten().any(|v| v.held);
+    // Whether a repair would take a step now, past the keeper's counters.
+    let repairs = repair_plan(names, report)
+        .is_ok_and(|p| p.iter().any(|s| !matches!(s, RepairStep::Raise { .. })));
+    for (n, v) in report.shards.iter().enumerate() {
+        let Some((v, c)) = v.as_ref().and_then(|v| Some((v, v.change.as_ref()?))) else {
+            continue;
+        };
+        if !c.kept {
+            continue;
+        }
+        let what = v.ranges.iter().find(|r| r.lo == c.lo).map_or_else(
+            || "rows not counted".into(),
+            |r| format!("{} rows, {}", count(r.rows), latest(r)),
+        );
+        let me = names.shard(n as u64);
+        let ends = report
+            .lines
+            .iter()
+            .any(|l| matches!(l, Line::Kept { shard, ends: true, .. } if *shard == n as u64));
+        let gone = report.lines.iter().any(
+            |l| matches!(l, Line::Lost { op, .. } | Line::Stale { op, .. } if Some(*op) == c.op),
+        );
+        let next = if gone {
+            format!(
+                "Its source is past its commit and no shard serves the range with its writes: no \
+                 repair ends that. Hold the map (WASMKEEP_SHARD_HOLD={}), export both shards, and \
+                 put {me} back to a point after it opened the range (wasmkeep actor restore).",
+                names.map(),
+            )
+        } else if held && repairs {
+            "The map is held: run repair.".into()
+        } else if held && ends {
+            "Its source has to end the change, and no shard moves while the map is held: \
+             repair does nothing here. Lift the hold, then run check again."
+                .into()
+        } else if held {
+            "The map is held: run repair.".into()
+        } else if ends {
+            "Its source ends the change by itself: run check again in a moment.".into()
+        } else {
+            format!(
+                "Hold the map (WASMKEEP_SHARD_HOLD={}), then run repair.",
+                names.map()
+            )
+        };
+        out.push(format!(
+            "{me} keeps its copy of change {} ({}, {what}): its source, {}, was put back by a \
+             restore, and the copy may hold later writes. Nothing deletes it. {next}",
+            c.op.unwrap_or(0),
+            span(c.lo, c.hi),
+            c.peer,
+        ));
+    }
+    // Not clean, and nothing a repair can do while a change waits for the
+    // hold: it ends first. Not one whose target serves the range beside its
+    // source (#919), which does not end so.
+    let mut waits = false;
+    if held && !repairs && !report.clean() && out.is_empty() {
+        for l in &report.lines {
+            let Line::Change { shard, op, step } = l else {
+                continue;
+            };
+            let open = report.shards.iter().flatten().any(|v| {
+                v.change
+                    .as_ref()
+                    .is_some_and(|c| !c.source && c.op == Some(*op) && c.step == "open")
+            });
+            if !open {
+                waits = true;
+                out.push(format!(
+                    "{} is at `{step}` in change {op}, which has to end first, and no shard moves \
+                     while the map is held: repair does nothing here. Lift the hold, then run \
+                     check again.",
+                    names.shard(*shard),
+                ));
+            }
+        }
+    }
+    for l in &report.lines {
+        let Line::Unserved { lo, hi } = l else {
+            continue;
+        };
+        // Every copy of it, set aside: opened once (complete, as of its
+        // shard's restore point), or a target's never opened.
+        let copies: Vec<(u64, &RangeView)> = report
+            .shards
+            .iter()
+            .enumerate()
+            .filter_map(|(n, v)| Some((n as u64, v.as_ref()?)))
+            .flat_map(|(n, v)| v.ranges.iter().map(move |r| (n, r)))
+            .filter(|(_, r)| {
+                r.state == State::Aside
+                    && r.hi.is_none_or(|h| *lo < h)
+                    && hi.is_none_or(|h| r.lo < h)
+            })
+            .collect();
+        let (full, part): (Vec<_>, Vec<_>) = copies.into_iter().partition(|(_, r)| r.version > 0);
+        let ([(a, x)], [(b, y)]) = (&full[..], &part[..]) else {
+            continue;
+        };
+        let (from, to) = (names.shard(*a), names.shard(*b));
+        let later = match (x.latest, y.latest) {
+            (Some(x), Some(y)) if y > x => {
+                format!("The copy of {to} holds later writes than {from} does.")
+            }
+            (Some(_), Some(_)) => format!(
+                "Versions cannot tell whether the copy of {to} holds later writes, since a \
+                 restore gives them again: compare the exports."
+            ),
+            _ => format!(
+                "Nothing here tells whether the copy of {to} holds later writes: compare the \
+                 exports."
+            ),
+        };
+        out.push(format!(
+            "{range}: no shard serves it. {from} holds {} rows of it ({}), complete at the point \
+             it was put back to. {to} holds a copy that was never opened: {} rows ({}), not \
+             complete. {later} Either put {to} back to a point after it opened the range, if its \
+             history has one (wasmkeep actor restore), or serve the range from {from}: \
+             1. export both shards (wasmkeep actor export); \
+             2. Admin::clear_aside({highest}, {a}, {}, AsideHow::Reopen); \
+             3. Admin::clear_aside({highest}, {b}, {}, AsideHow::Drop {{ rows: {} }}), which \
+             deletes the copy; \
+             4. Admin::repair({highest}), which moves the range to {to}, as the map says; \
+             5. once the hold is lifted, write again through the map each key the export of {to} \
+             holds later.",
+            count(x.rows),
+            latest(x),
+            count(y.rows),
+            latest(y),
+            x.lo,
+            y.lo,
+            y.rows.unwrap_or(0),
+            range = span(*lo, *hi),
+        ));
+    }
+    // The steps above, half done: a range reopened beside the copy that was
+    // never opened, then alone where the map does not name it.
+    for l in &report.lines {
+        let Line::Unnamed {
+            shard,
+            lo,
+            hi,
+            named,
+            ..
+        } = l
+        else {
+            continue;
+        };
+        let Some((n, Some(to))) = names
+            .shard_number(named)
+            .and_then(|n| Some((n, report.shards.get(n as usize)?)))
+        else {
+            continue;
+        };
+        let from = names.shard(*shard);
+        let there: Vec<&RangeView> = to
+            .ranges
+            .iter()
+            .filter(|r| r.hi.is_none_or(|h| *lo < h) && hi.is_none_or(|h| r.lo < h))
+            .collect();
+        let range = span(*lo, *hi);
+        match there[..] {
+            [r] if r.state == State::Aside && r.version == 0 => out.push(format!(
+                "{range}: {from} serves it, the map names {named}, and {named} still has its copy \
+                 that was never opened ({} rows, {}). Do not run repair yet: it would set {from}'s \
+                 rows aside again. With {named} exported, next are \
+                 Admin::clear_aside({highest}, {n}, {}, AsideHow::Drop {{ rows: {} }}), then \
+                 Admin::repair({highest}).",
+                count(r.rows),
+                latest(r),
+                r.lo,
+                r.rows.unwrap_or(0),
+            )),
+            [] if held && !waits => out.push(format!(
+                "{range}: {from} serves it, and the map names {named}, which holds nothing of it. \
+                 Next is Admin::repair({highest}), which moves the range to {named}."
+            )),
+            _ => {}
+        }
+    }
+    if held && report.clean() {
+        out.push(
+            "Clean. Lift the hold, then run check again: a shard put back in the middle of a \
+             change can read as in progress until its peer hears from it, and the peer then \
+             keeps its copy. If check says so, hold the map and run repair once more."
+                .into(),
+        );
+    }
+    out
 }
 /// Adds a segment's line, merged into the last one when they are the same
 /// finding on adjacent segments.
@@ -746,6 +1029,12 @@ mod node_side {
         let mut views = Vec::new();
         for r in ranges {
             let size = store.size(env as &mut dyn Db, r.lo, r.hi)?;
+            // Not on every reading of a map with a policy: a second scan.
+            let latest = if held {
+                store.latest(env as &mut dyn Db, r.lo, r.hi)?
+            } else {
+                None
+            };
             views.push(RangeView {
                 lo: r.lo,
                 hi: r.hi,
@@ -754,6 +1043,7 @@ mod node_side {
                 version: r.version,
                 rows: size.map(|s| s.0),
                 bytes: size.map(|s| s.1),
+                latest,
             });
         }
         let change = super::super::change::load(env)?.map(|c| ChangeView {
@@ -771,6 +1061,9 @@ mod node_side {
             peer: c.peer.unwrap_or_default(),
             round: c.round,
             sealed: c.sealed,
+            kept: c.side == super::super::change::Side::Target
+                && c.step == super::super::change::Step::Incoming
+                && c.copy.kept,
         });
         let view = ShardView {
             held,
@@ -779,6 +1072,7 @@ mod node_side {
             ended,
             ranges: views,
             change,
+            marks: true,
         };
         Ok((200, view.encode()))
     }

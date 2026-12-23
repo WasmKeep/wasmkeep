@@ -21,14 +21,14 @@ use std::sync::atomic::AtomicU64;
 
 /// A node on its own runtime and thread, so that a kill drops every task
 /// at once, as a process death does.
-struct ShardNode {
-    addr: SocketAddr,
+pub(super) struct ShardNode {
+    pub(super) addr: SocketAddr,
     kill: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     _data: tempfile::TempDir,
 }
 impl ShardNode {
-    fn kill(&mut self) {
+    pub(super) fn kill(&mut self) {
         let _ = self.kill.take().unwrap().send(());
         self.thread.take().unwrap().join().unwrap();
     }
@@ -42,6 +42,16 @@ impl Drop for ShardNode {
 }
 
 async fn shard_node(id: &'static str, store: Arc<dyn ObjectStore>, wasm: Vec<u8>) -> ShardNode {
+    shard_node_held(id, store, wasm, None).await
+}
+/// [`shard_node`], the shard class deployed with `hold` as its
+/// `WASMKEEP_SHARD_HOLD`.
+pub(super) async fn shard_node_held(
+    id: &'static str,
+    store: Arc<dyn ObjectStore>,
+    wasm: Vec<u8>,
+    hold: Option<&'static str>,
+) -> ShardNode {
     let data = tempfile::tempdir().unwrap();
     let path = data.path().to_owned();
     let (started, ready) = oneshot::channel();
@@ -74,6 +84,10 @@ async fn shard_node(id: &'static str, store: Arc<dyn ObjectStore>, wasm: Vec<u8>
                     .into_iter()
                     .collect(),
             );
+            if let Some(hold) = hold {
+                let hold = ("WASMKEEP_SHARD_HOLD".into(), hold.into());
+                config.env.extend("kv", [hold].into_iter().collect());
+            }
             for class in ["kv", "directory"] {
                 config.access.set(class, wasmkeep_server::Access::Internal);
             }
@@ -84,6 +98,8 @@ async fn shard_node(id: &'static str, store: Arc<dyn ObjectStore>, wasm: Vec<u8>
             cluster.failover_wait = Some(Duration::ZERO);
             // Actors wake where they are first asked for, as the test places them.
             cluster.placement = false;
+            // No call from before an upgrade to wait for before a restore.
+            cluster.incarnations_settle = Some(Duration::ZERO);
             config.cluster = Some(cluster);
             let cluster_port = cluster_listener(&mut config).await;
             let service = ActorService::new(
@@ -120,7 +136,7 @@ async fn shard_node(id: &'static str, store: Arc<dyn ObjectStore>, wasm: Vec<u8>
     }
 }
 
-async fn http(
+pub(super) async fn http(
     client: &reqwest::Client,
     addr: SocketAddr,
     actor: &str,
@@ -150,10 +166,15 @@ async fn http(
         Err(e) => (503, e.to_string()),
     }
 }
-async fn get(client: &reqwest::Client, addr: SocketAddr, actor: &str, path: &str) -> (u16, String) {
+pub(super) async fn get(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    actor: &str,
+    path: &str,
+) -> (u16, String) {
     http(client, addr, actor, reqwest::Method::GET, path, "").await
 }
-async fn eventually(
+pub(super) async fn eventually(
     client: &reqwest::Client,
     addr: SocketAddr,
     actor: &str,
@@ -179,7 +200,11 @@ async fn node_of(client: &reqwest::Client, via: SocketAddr, driver: &str, addres
     assert_eq!(r.0, 200, "where is {address}: {r:?}");
     r.1
 }
-async fn operator(client: &reqwest::Client, addr: SocketAddr, change: &str) -> (u16, String) {
+pub(super) async fn operator(
+    client: &reqwest::Client,
+    addr: SocketAddr,
+    change: &str,
+) -> (u16, String) {
     http(
         client,
         addr,

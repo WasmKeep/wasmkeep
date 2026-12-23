@@ -1,0 +1,21 @@
+# ADR 0049, amendment of 2026-12-22, "a copy belongs to one incarnation of
+# its source": the line `kept` of `check`. Rust and TypeScript only: Go,
+# Python and C read report-vectors.txt, and have no such line.
+# highest|shards|map|keeper|clean|lines, as in report-vectors.txt, and:
+#   "=" before a shard whose SDK is before 0.18;
+#   ":kept" after a target's change: it keeps its copy.
+# "kept S OP": shard S keeps its copy of change OP, whose source does not
+# end it: blocks. "kept S OP ends": the source still has the change and ends
+# it by itself, once the map is not held.
+#
+# the source copies, is cancelling, or asks for its grant again: ends
+1|0-8000000000000000:serving/src:3:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:0:kept|0-max:0|3:0/2|clean|kept 1 3 ends;change 0 3 copying
+1|0-8000000000000000:serving/src:3:cancelling:8000000000000000-max:1;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:0:kept|0-max:0|3:0/2|clean|kept 1 3 ends;change 0 3 cancelling
+# past its seal: ends, but not by an SDK before 0.18, which knows no token
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:3:closed:8000000000000000-max:1:1;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:0:kept|0-max:0|3:0/2|clean|kept 1 3 ends;change 0 3 closed
+1|=0-8000000000000000:serving,8000000000000000-max:closed/src:3:closed:8000000000000000-max:1:1;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:0:kept|0-max:0|3:0/2|unclean|kept 1 3;change 0 3 closed
+1|=0-8000000000000000:serving/src:3:copying:8000000000000000-max:1;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:0:kept|0-max:0|3:0/2|clean|kept 1 3 ends;change 0 3 copying
+# no source has the change any more
+1|0-max:serving;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:0:kept|0-max:0|-/3|unclean|incoming 1 8000000000000000-max sealed=0;kept 1 3;orphan 1 3
+# past its commit and cleaning, the copy put back: no shard has the writes
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:3:cleaning:8000000000000000-max:1:1;8000000000000000-max:incoming/tgt:3:incoming:8000000000000000-max:0:0:kept|0-8000000000000000:0,8000000000000000-max:1|3:0/2|unclean|lost 0 3 8000000000000000-max;kept 1 3;change 0 3 cleaning

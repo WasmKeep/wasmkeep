@@ -112,8 +112,17 @@ curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/check?highest=7"
 curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" "$A/admin/repair?highest=7"
 ```
 
-Each prints the report's lines and `clean` (`200`) or `not clean` (`409`).
-Deploy without the hold once it is clean
+Each prints the report's lines, what to do about them after `->`, and `clean`
+(`200`) or `not clean` (`409`). When two copies of a range are left, neither
+complete, the advice names the calls that serve it again:
+
+```bash
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "$A/admin/clear-aside?highest=7&shard=0&lo=9223372036854775808&how=reopen"
+```
+
+(`how=drop` deletes the range's rows on that shard.) Deploy without the hold
+once it is clean, then check once more
 ([back up and restore](../../docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 
 ## Run on three nodes
