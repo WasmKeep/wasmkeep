@@ -82,7 +82,9 @@ pub(crate) fn run(args: &RestoreArgs) -> anyhow::Result<()> {
         }
         (from, _) => {
             let live = crate::open_bucket(&args.bucket)?;
-            let archive = from.as_deref().map(crate::open_bucket_unchecked);
+            let archive = from
+                .as_deref()
+                .map(wasmkeep_cli::backup::open_actor_archive);
             (archive.transpose()?, live)
         }
     };
@@ -98,8 +100,8 @@ pub(crate) fn run(args: &RestoreArgs) -> anyhow::Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn execute(
     args: &RestoreArgs,
-    // `--from`'s store and prefix; the rest is of the live bucket.
-    archive: Option<(std::sync::Arc<dyn object_store::ObjectStore>, String)>,
+    // `--from`'s; the rest is of the live bucket.
+    archive: Option<wasmkeep_cli::backup::ActorArchive>,
     store: std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: String,
     tenant: String,
@@ -155,10 +157,9 @@ async fn execute(
     );
     let path = storage.db_path(&class, &name);
     std::fs::create_dir_all(path.parent().context("scratch path has no parent")?)?;
-    let (export, source) = if let Some((archive, archive_prefix)) = &archive {
+    let (export, source) = if let Some(archive) = &archive {
         let (export, id) = wasmkeep_cli::backup::export_actor(
             archive,
-            archive_prefix,
             args.run.as_deref(),
             &tenant,
             &app,

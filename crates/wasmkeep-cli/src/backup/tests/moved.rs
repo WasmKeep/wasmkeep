@@ -80,8 +80,7 @@ async fn an_archive_copied_under_another_prefix_verifies_and_restores() {
         );
         let tmp = tempfile::tempdir().unwrap();
         export_actor(
-            &copy,
-            prefix,
+            &actor_archive(&copy, prefix),
             Some(&id),
             "acme",
             "shop",

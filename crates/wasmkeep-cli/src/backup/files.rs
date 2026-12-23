@@ -334,35 +334,151 @@ async fn upload_spooled(
     result
 }
 
-/// Every file entry's object is in the archive with its size.
+/// Which files' bodies a verification reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Bodies {
+    All,
+    /// So many of each app's, drawn at random.
+    Sample(u64),
+    /// None: each file is there with its size, and no more is known.
+    Unread,
+}
+
+/// The files a verification found, and how many it read.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Checked {
+    pub(super) files: u64,
+    pub(super) read: u64,
+}
+
+/// Every file entry's object is in the archive with its size, and those
+/// `bodies` says have the digest the manifest took of them when they were
+/// copied. One object may hold several files: it is read once.
 pub(super) async fn verify(
     store: &Store,
     dp: &str,
     app: &Value,
+    bodies: Bodies,
+    lanes: &Lanes,
+) -> anyhow::Result<Checked> {
+    let entries = entries(store, dp, app).await?;
+    let mut objects = BTreeMap::new();
+    for entry in &entries {
+        let (hash, size) = (text(entry, "sha256")?, number(entry, "size")?);
+        ensure!(
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid file digest"
+        );
+        let (first, files, _) = objects
+            .entry(hash)
+            .or_insert((size, 0u64, text(entry, "rel")?));
+        ensure!(*first == size, "corrupt file object {hash}");
+        *files += 1;
+    }
+    let read = drawn(&objects, bodies)?;
+    lanes.step("verifying the backup's files", 0, objects.len() as u64);
+    lanes
+        .each(&objects, |(hash, (size, files, rel))| {
+            let read = &read;
+            async move {
+                let path = Key::from(key(dp, &format!("data/{hash}")));
+                let named = || match files {
+                    1 => format!("file {rel}"),
+                    more => format!("file {rel} and {} others of the same content", more - 1),
+                };
+                if read.contains(hash) {
+                    verify_body(store, &path, hash, *size, lanes)
+                        .await
+                        .with_context(named)?;
+                } else {
+                    let meta = lanes
+                        .carry(0, async || Ok(store.head(&path).await?))
+                        .await
+                        .with_context(|| format!("missing file object {hash}"))
+                        .with_context(named)?;
+                    ensure!(
+                        meta.size == *size,
+                        "corrupt file object {hash}: {}",
+                        named()
+                    );
+                }
+                lanes.did(0, 1);
+                Ok(())
+            }
+        })
+        .await?;
+    Ok(Checked {
+        files: entries.len() as u64,
+        read: read.iter().map(|hash| objects[hash].1).sum(),
+    })
+}
+
+/// The objects whose bodies are read: a sample by fresh entropy, as the
+/// actors' is.
+fn drawn<'a>(
+    objects: &BTreeMap<&'a str, (u64, u64, &str)>,
+    bodies: Bodies,
+) -> anyhow::Result<BTreeSet<&'a str>> {
+    let count = match bodies {
+        Bodies::All => objects.len(),
+        Bodies::Sample(n) => usize::try_from(n).unwrap_or(usize::MAX),
+        Bodies::Unread => 0,
+    };
+    let nonce = crate::private_tempdir()?;
+    let mut hashes: Vec<_> = objects.keys().copied().collect();
+    hashes.sort_by_cached_key(|h| digest(format!("{}{h}", nonce.path().display()).as_bytes()));
+    Ok(hashes.into_iter().take(count).collect())
+}
+
+/// Reads one file's object and compares its digest, a part of at most
+/// [`SPOOL_FROM`] in memory at a time. Each part is a request of its own, so
+/// one given up is read again alone, and not the file from its start.
+async fn verify_body(
+    store: &Store,
+    path: &Key,
+    hash: &str,
+    size: u64,
     lanes: &Lanes,
 ) -> anyhow::Result<()> {
-    let entries = entries(store, dp, app).await?;
-    lanes.step("verifying the backup's files", 0, entries.len() as u64);
-    lanes
-        .each(&entries, |entry| async move {
-            let hash = text(entry, "sha256")?;
-            ensure!(
-                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-                "invalid file digest"
-            );
-            let path = Key::from(key(dp, &format!("data/{hash}")));
-            let meta = lanes
-                .carry(0, async || Ok(store.head(&path).await?))
-                .await
-                .with_context(|| format!("missing file object {hash}"))?;
-            ensure!(
-                meta.size == number(entry, "size")?,
-                "corrupt file object {hash}"
-            );
-            lanes.did(0, 1);
-            Ok(())
-        })
-        .await
+    let reading = || format!("reading file object {hash}");
+    let mut hasher = Sha256::new();
+    let mut at = 0;
+    loop {
+        let end = size.min(at + SPOOL_FROM as u64);
+        // A range of an empty object is refused: a file of one part is read
+        // without one.
+        let range = (size > SPOOL_FROM as u64).then(|| (at..end).into());
+        let part = lanes
+            .carry(end - at, async || {
+                let options = GetOptions {
+                    range: range.clone(),
+                    ..Default::default()
+                };
+                let got = match store.get_opts(path, options).await {
+                    Err(e @ object_store::Error::NotFound { .. }) => {
+                        return Err(
+                            anyhow::Error::from(e).context(format!("missing file object {hash}"))
+                        );
+                    }
+                    got => got.with_context(reading)?,
+                };
+                // Before the body: it may be of any size.
+                ensure!(got.meta.size == size, "corrupt file object {hash}");
+                got.bytes().await.with_context(reading)
+            })
+            .await?;
+        ensure!(part.len() as u64 == end - at, "corrupt file object {hash}");
+        hasher.update(&part);
+        at = end;
+        if at == size {
+            break;
+        }
+    }
+    ensure!(
+        format!("{:x}", hasher.finalize()) == hash,
+        "corrupt file object {hash}: its content is not what was backed up"
+    );
+    Ok(())
 }
 
 /// Write, several at once, the files of the namespaces in `wanted` (each restored actor's,

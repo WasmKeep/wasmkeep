@@ -409,5 +409,14 @@ pub(super) async fn verify_now(
     sample: Option<u64>,
 ) -> anyhow::Result<()> {
     let lanes = Lanes::many(wasmkeep_server::settle::Settle::new());
-    verify(store, prefix, id, sample, &lanes).await
+    verify(store, prefix, id, sample, false, &lanes).await
+}
+
+/// An opened archive, as `actor restore --from` reads it.
+pub(super) fn actor_archive(store: &Store, prefix: &str) -> ActorArchive {
+    ActorArchive {
+        store: store.clone(),
+        prefix: prefix.to_owned(),
+        settle: wasmkeep_server::settle::Settle::new(),
+    }
 }
