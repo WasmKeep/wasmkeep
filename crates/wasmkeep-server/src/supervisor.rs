@@ -425,6 +425,10 @@ async fn run_app(
             return;
         }
         let built = (spec.build)().await;
+        if built.is_err() {
+            // Before the ports listen: on the first page already.
+            slot.start_failed();
+        }
         if let Some(s) = started.take() {
             let _ = s.send(());
         }
@@ -711,6 +715,108 @@ mod tests {
         for addr in addrs {
             connected(addr).await;
         }
+        stop.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The metrics page has every app of the process from its first scrape,
+    /// one whose start failed too: down, with its failed starts counted and
+    /// not why, then up once a later try starts it.
+    #[tokio::test]
+    async fn the_metrics_page_shows_an_app_that_does_not_start() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let public = bind_port(([127, 0, 0, 1], 0).into()).unwrap();
+        let metrics = bind_port(([127, 0, 0, 1], 0).into()).unwrap();
+        let address = metrics.local_addr().unwrap();
+        let listeners = Listeners {
+            public,
+            metrics: Some(metrics),
+            cluster: None,
+            metrics_hosts: vec![],
+        };
+        let fixed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spec = |name: &str, starts: Arc<std::sync::atomic::AtomicBool>| AppSpec {
+            name: name.to_owned(),
+            // None: nothing but the page can say it is down.
+            hostnames: vec![],
+            build: Arc::new(move || {
+                let starts = starts.load(std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    if !starts {
+                        return Err("zq-reason".to_owned());
+                    }
+                    Ok(Runtime {
+                        app: App {
+                            front: None,
+                            actors: None,
+                        },
+                        tasks: vec![],
+                    })
+                })
+            }),
+        };
+        let apps = vec![
+            spec("acme/shop", Arc::clone(&fixed)),
+            spec(
+                "acme/blog",
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ),
+        ];
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let stopped = Arc::clone(&stop);
+        let task = tokio::spawn(async move {
+            Supervisor::new()
+                .serve_apps(
+                    listeners,
+                    apps,
+                    move || {
+                        let stopped = Arc::clone(&stopped);
+                        async move { stopped.notified().await }
+                    },
+                    ServeLimits::default(),
+                )
+                .await
+        });
+        let scrape = async || {
+            let mut s = connected(address).await;
+            s.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut page = String::new();
+            s.read_to_string(&mut page).await.unwrap();
+            page
+        };
+        let has = |page: &str, series: &str, app: &str, value: u32| {
+            page.contains(&format!(
+                "\n{series}{{tenant=\"acme\",app=\"{app}\"}} {value}\n"
+            ))
+        };
+        let page = scrape().await;
+        for (series, app, value) in [
+            ("wasmkeep_app_up", "shop", 0),
+            ("wasmkeep_app_start_failures_total", "shop", 1),
+            ("wasmkeep_app_up", "blog", 1),
+            ("wasmkeep_app_start_failures_total", "blog", 0),
+        ] {
+            assert!(
+                has(&page, series, app, value),
+                "{series} {app} {value}: {page}"
+            );
+        }
+        assert!(!page.contains("zq-reason"), "{page}");
+
+        fixed.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !has(&scrape().await, "wasmkeep_app_up", "shop", 1) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
         stop.notify_one();
         tokio::time::timeout(Duration::from_secs(5), task)
             .await

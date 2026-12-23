@@ -61,6 +61,7 @@ fn a_process_of_several_apps_has_an_info_line_per_app() {
     let page = render_for_apps(
         Gauges::default(),
         &[id("shop", "shop-1"), id("blog", "blog-1")],
+        &[],
     );
     let v = wasmkeep_cluster::VERSION;
     for line in [
@@ -344,7 +345,7 @@ fn series_with_a_class_label_carry_the_tenant_and_app() {
             || (l.starts_with("wasmkeep_blob_") && !l.starts_with("wasmkeep_blob_links_mode"))
         {
             assert!(l.contains("{tenant=\"default\",app=\"default\","), "{l}");
-        } else if !l.starts_with("wasmkeep_info{") {
+        } else if !l.starts_with("wasmkeep_info{") && !l.starts_with("wasmkeep_app_") {
             assert!(!l.contains("tenant=") && !l.contains("app="), "{l}");
         }
     }
@@ -409,7 +410,7 @@ fn the_alert_rules_use_only_metrics_that_exist() {
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(exprs.matches("- alert: ").count(), 11, "{exprs}");
+    assert_eq!(exprs.matches("- alert: ").count(), 12, "{exprs}");
     // A fresh node's page: the rules' series are there from the start,
     // except those keyed by class, which a class's first event adds.
     let m = Metrics::seeded();

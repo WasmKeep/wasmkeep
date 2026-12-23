@@ -81,6 +81,20 @@ groups:
             sends it no traffic. The wasmkeep_not_ready series at 1 of the
             same instance carries the reason.
 
+      - alert: WasmKeepAppDown
+        expr: wasmkeep_app_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.tenant }}/{{ $labels.app }} does not run on {{ $labels.instance }}"
+          description: >-
+            The node was given this app and serves the others without it: its
+            start fails, and is tried again at most a minute apart. The
+            node's log says why ("the app's runtime did not start"). An app
+            deleted on purpose stays at 0 until its entry leaves the node
+            file.
+
       - alert: WasmKeepBucketErrors
         expr: >-
           sum by (instance) (rate(wasmkeep_bucket_requests_total{status="error"}[5m])) > 0

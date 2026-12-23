@@ -24,7 +24,9 @@ or the other way round. It checks names only; types, labels and meanings are kep
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `wasmkeep_info` | gauge | `version`, app, `node` (in a cluster) | Always 1: the running version and the node's identity, for joining with other series. |
-| `wasmkeep_ready` | gauge | none | 1 when `/_wasmkeep/ready` answers 200. |
+| `wasmkeep_app_up` | gauge | app | 1 for each app of the process that runs, 0 for one that does not: its start failed or is under way, or the app was deleted. Every app of the node file is there from the first scrape. The log says why. |
+| `wasmkeep_app_start_failures_total` | counter | app | Starts of the app that failed. Each is tried again, 1 s later at first, then at most a minute apart. |
+| `wasmkeep_ready` | gauge | none | 1 when `/_wasmkeep/ready` answers 200. In a process of several apps, 1 unless an app that runs is not ready: see `wasmkeep_app_up` for one that does not run. |
 | `wasmkeep_not_ready` | gauge | `reason` | One series per reason a node can be not ready: 1 for the reason it is not ready, 0 for the others. See [Troubleshooting](../troubleshooting.md#node-not-ready). |
 | `wasmkeep_actors_resident` | gauge | none | Actors resident in memory. |
 | `wasmkeep_classes` | gauge | none | Actor classes served. |

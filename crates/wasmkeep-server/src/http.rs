@@ -1144,7 +1144,7 @@ impl Metered {
                     .iter()
                     .map(|a| a.metrics_identity().clone())
                     .collect();
-                crate::metrics::render_for_apps(process, &identities)
+                crate::metrics::render_for_apps(process, &identities, &table.runs())
             }
         }
     }

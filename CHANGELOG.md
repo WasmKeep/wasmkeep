@@ -22,6 +22,9 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   the host: `actor restore` and a delete change the value, a failover or a
   deploy does not ([calls between actors](docs/concepts.md#incarnations),
   [#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
+- **`wasmkeep_app_up`** on the metrics page: 0 for an app of a node file that
+  does not run, which showed only in the log. With a count of its failed
+  starts and an alert rule ([#927](https://github.com/WasmKeep/wasmkeep/pull/927)).
 
 ### Changed
 

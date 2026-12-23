@@ -47,11 +47,29 @@ whole of both, Compose and systemd are in
 0.17 accepts these settings: apply them first, then upgrade one node and
 see it ready before the next.
 
-**With several apps in a node file, ask for each app.** `/_wasmkeep/ready`
+**With several apps in a node file, check each app.** `/_wasmkeep/ready`
 answers for the app of the hostname it is asked with: 503 for the app that
-did not start, 200 for the others. `/_wasmkeep/health` answers 200, and the
-metrics page has no line for an app that is not running. So after each node,
-before the next, with a hostname of every app:
+did not start, 200 for the others; `/_wasmkeep/health` answers 200. The
+metrics page of a 0.18 node tells about all of them at once, those without a
+hostname included. After each node, before the next:
+
+```bash
+curl -s http://10.0.0.11:9100/metrics | grep -E '^wasmkeep_(app_up|ready)[{ ]'
+```
+
+Go on when every line ends in ` 1`:
+
+```text
+wasmkeep_app_up{tenant="acme",app="shop"} 1
+wasmkeep_app_up{tenant="acme",app="blog"} 1
+wasmkeep_ready 1
+```
+
+`wasmkeep_app_up` at 0 is an app that does not run, which `wasmkeep_ready`
+does not show. The node's log says why, at each try: `the app's runtime did
+not start`. The node tries again by itself, at most a minute apart, so once
+the file is right it needs no restart. Without a metrics listener, ask
+`/_wasmkeep/ready` with a hostname of each app:
 
 ```bash
 for host in shop.example.com blog.example.com; do
@@ -59,11 +77,6 @@ for host in shop.example.com blog.example.com; do
     http://10.0.0.11:8080/_wasmkeep/ready          # 200 for each
 done
 ```
-
-An app with no hostname is seen in the node's log only: `the app's runtime
-did not start`, with the reason, repeated at each try. The node tries again
-by itself, at most a minute apart, so once the file is right it needs no
-restart.
 
 `wasmkeep dev` stops at a `[dev] connections` file made with the usual umask
 (`0644`): `chmod 600 .connections.local`, or the name your project gives it.

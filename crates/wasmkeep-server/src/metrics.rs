@@ -2163,13 +2163,25 @@ pub fn render_for(gauges: Gauges, identity: &Identity) -> String {
 
 /// The page of a process serving several apps (ADR 0038, section 9): one
 /// `wasmkeep_info` per app's node, and each app's front series from the
-/// first scrape.
-pub(crate) fn render_for_apps(gauges: Gauges, identities: &[Identity]) -> String {
-    render_with(&METRICS, gauges, identities)
+/// first scrape. `identities` are those of the apps running now, `apps` all
+/// it was given.
+pub(crate) fn render_for_apps(gauges: Gauges, identities: &[Identity], apps: &[AppRun]) -> String {
+    render_page(&METRICS, gauges, identities, apps)
+}
+
+/// Whether an app a process was given runs in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AppRun {
+    /// `tenant/app`.
+    pub(crate) name: String,
+    /// Its runtime runs (it may still not be ready).
+    pub(crate) up: bool,
+    /// Its starts that failed so far.
+    pub(crate) failed_starts: u64,
 }
 
 mod render;
-use render::render_with;
+use render::{render_page, render_with};
 
 #[cfg(test)]
 mod tests;

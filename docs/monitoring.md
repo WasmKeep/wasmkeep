@@ -60,7 +60,11 @@ Readiness is asked with an app's hostname, and reports that app's
 runtime: 503 while it starts again after a verdict, and while a live node
 without `multi-app` (an older version) runs in the cluster, which the
 metrics page names among the not-ready reasons. `/_wasmkeep/health` is the
-process's. The metrics page has one `wasmkeep_info` per app's node; app
+process's. **An app that does not start leaves the process and the other
+apps healthy**: `wasmkeep_app_up` is 0 for it, whether or not it has a
+hostname to ask, and the log says why. So one read of the metrics page tells
+about every app of a node: all run if each `wasmkeep_app_up` is 1, and all
+are ready if `wasmkeep_ready` is 1 too. The metrics page has one `wasmkeep_info` per app's node; app
 series (`wasmkeep_events_total`, `wasmkeep_front_requests_total`, ...)
 carry each app's `tenant` and `app`; the process's gauges (residents,
 WebSockets, the socket budget) are summed over its apps; and
@@ -273,6 +277,7 @@ its first request.
 | Metric | Type | What it tells you |
 | --- | --- | --- |
 | `wasmkeep_info{version,tenant,app,node}` | gauge | Always 1: the running version and the node's app, with `node` its node id in a cluster (no `node` label otherwise). Join on it to see which version each node runs, or to add the app to the series that do not carry it: `wasmkeep_actors_resident * on (instance) group_left (tenant, app, version) wasmkeep_info`. |
+| `wasmkeep_app_up{tenant,app}`, `wasmkeep_app_start_failures_total{tenant,app}` | gauge, counter | Whether each app the process was given runs (1) or not (0), and how many of its starts failed. An app of a [node file](reference/node-file.md) whose start fails is missing from `wasmkeep_info` and does not make `wasmkeep_ready` 0: this is where it shows. |
 | `wasmkeep_actors_resident` | gauge | Actors in memory now: capacity planning. |
 | `wasmkeep_websockets_open` | gauge | Registered WebSockets, including pending close cleanup. |
 | `wasmkeep_classes` | gauge | Classes served. |
@@ -731,7 +736,7 @@ the rules below would say so. Load the file with `rule_files:` in
 It assumes a scrape job named `wasmkeep`. The rules on durable write
 latency, failed events, bucket errors and refused admissions wait 5
 minutes before they fire, the one on `unavailable` refusals 15 (see
-below), and the one on readiness 2. Two of the
+below), and those on readiness and on an app that does not run 2. Two of the
 rules below hold
 "when no node was lost": a rule cannot know that, so they fire on every
 fence and failover, a deliberate kill included, and their text says so.
@@ -747,6 +752,8 @@ fails if a rule names a metric the page does not have.
 - `rate(wasmkeep_events_total{outcome="failed"}[5m])` above 1% of all events
   for a class.
 - `/_wasmkeep/ready` failing on any node for 2 minutes.
+- `wasmkeep_app_up == 0` for 2 minutes (`WasmKeepAppDown`): an app of a node
+  that serves several does not run there, while the others do.
 - `rate(wasmkeep_bucket_requests_total{status="error"}[5m])` above 0 for
   5 minutes.
 - `increase(wasmkeep_failovers_total[15m])` above 0 when no node was lost.
