@@ -436,9 +436,15 @@ the command that fixes the directory. New cache directories are created
 ([ADR 0016](adr/0016-secrets-in-the-bucket.md)): ChaCha20-Poly1305 under a
 key derived per app from a 32-byte secrets key, which the operator gives
 to the nodes (`--secrets-key`) and to the machine running `wasmkeep
-secrets`. The key file is refused if its group or others can read it, so it
-is `0600` and owned by the service's user: unlike an `--env` file, the
-root-owned `0640` form is not accepted. Each object opens only at its own bucket
+secrets`. The key file is refused if others can open it, or its group, but
+for one case (from 0.18): root's file, which its group can only read
+(`0440`, `0640`). So it is `0600` and owned by
+the service's user, or root's with the service's group, whose every member
+can then read it: keep that group to the service. An access control list on
+the key is yours to audit (`getfacl`): the group's bits then show the most
+the list gives, not to whom, and the node does not read it. It does not
+refuse such a file, since systemd's `LoadCredential=` can give a service
+root's file that way. Each object opens only at its own bucket
 prefix, tenant, app and sequence number. Values come from stdin or a file,
 never from the command line, and are never printed or logged.
 

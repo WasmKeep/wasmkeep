@@ -878,3 +878,37 @@ fn a_redis_url_follows_its_closed_grammar_and_is_never_quoted() {
         }
     }
 }
+
+/// Who may open the key: its owner alone, or the group of a file of root's,
+/// to read it. A secret mounted by Kubernetes is root's: `0644` by default,
+/// `0440` with a `defaultMode` and an `fsGroup`. The rule before 0.18, no
+/// bit for the group at all, left a server that is not root no mode it
+/// could use.
+#[test]
+fn a_key_of_roots_may_be_read_by_its_group() {
+    const ROOT: u32 = 0;
+    const SERVER: u32 = 65532;
+    for (mode, owner) in [
+        (0o600, SERVER),
+        (0o400, SERVER),
+        (0o600, ROOT),
+        (0o400, ROOT),
+        (0o440, ROOT),
+        (0o640, ROOT),
+    ] {
+        assert!(key_is_private(mode, owner), "{mode:o} {owner}");
+    }
+    for (mode, owner) in [
+        // Kubernetes' and Swarm's defaults.
+        (0o644, ROOT),
+        (0o444, ROOT),
+        (0o660, ROOT),
+        (0o450, ROOT),
+        (0o441, ROOT),
+        // Not root's: the server's own, or another user's.
+        (0o440, SERVER),
+        (0o640, SERVER),
+    ] {
+        assert!(!key_is_private(mode, owner), "{mode:o} {owner}");
+    }
+}

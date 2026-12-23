@@ -42,6 +42,9 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   a map behaves as on 0.17. An actor restored before the upgrade gets a new
   incarnation once, at its first event on 0.18
   ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
+- **`--secrets-key` accepts root's file that its group can only read**
+  (`0440`, `0640`), the only way a non-root server can use one mounted by
+  Kubernetes. Whoever is in that group can read the key ([#918](https://github.com/WasmKeep/wasmkeep/pull/918)).
 - **`backup --to-env`, `--from-env` and `actor restore --from-env`** warn about
   a file others can open, and refuse one over 1 MiB ([#914](https://github.com/WasmKeep/wasmkeep/pull/914)).
 

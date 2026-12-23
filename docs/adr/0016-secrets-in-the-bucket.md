@@ -136,9 +136,14 @@ they changed, not their names or values.
 - **Using it.** `wasmkeep serve --secrets-key FILE`: 64 hex characters
   and an optional trailing newline, nothing else, in a regular file. A
   file readable by its group or others (`mode & 0o077`) is refused, not
-  warned about, and its content is never logged. Symlinks are followed
-  and the target's mode counts: a Kubernetes secret must be mounted with
-  `defaultMode: 0400` (its default, 0644, is refused). On systems without
+  warned about, and its content is never logged. *From 0.18, one owned by
+  root that its group can only read (`0440`, `0640`) is accepted, as for an
+  `--env` file.* Symlinks are followed
+  and the target's mode counts. A Kubernetes secret is mounted as root's:
+  give it `defaultMode: 0440` and the pod an `fsGroup` (its default, 0644,
+  is refused). *This page first said `defaultMode: 0400`: that works only
+  for a server running as root, which the image does not; another cannot
+  open the file.* On systems without
   Unix modes, nothing is checked.
 - **Two keys during a change.** `--secrets-key` may be given twice, and
   nodes open an object sealed under either key. To change the key:

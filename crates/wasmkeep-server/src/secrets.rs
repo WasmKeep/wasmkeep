@@ -34,7 +34,12 @@ pub enum SecretsError {
     #[error("{0}: not a secrets key (64 hex characters expected)")]
     BadKey(String),
     /// A key file others can read.
-    #[error("{0} is readable by its group or others; it holds the secrets key (chmod 600)")]
+    #[error(
+        "{0} is readable by its group or others; it holds the secrets key (chmod 600, or 640 if \
+         root owns it, with the server's group; for a secret mounted in a container, \
+         `defaultMode: 0440` and `fsGroup` in Kubernetes, or `mode: 0440` and `gid` in Docker \
+         Swarm)"
+    )]
     KeyFileOpen(String),
     /// Reading or writing a key file failed.
     #[error("{0}")]
@@ -74,6 +79,21 @@ pub struct SecretsKey {
 impl std::fmt::Debug for SecretsKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SecretsKey").field("id", &self.id).finish()
+    }
+}
+
+/// Whether a key file with `mode`, owned by `owner`, may be used: no one
+/// else can open it, or its group can read it and root owns it. The second
+/// is how a process that is not root is given a file it cannot change, and
+/// the only way a secret mounted by Kubernetes reaches one: root owns the
+/// file, so with `0400` the process could not open it. Root may use such a
+/// file too (`sudo wasmkeep secrets` on a node's key).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn key_is_private(mode: u32, owner: u32) -> bool {
+    match mode & 0o077 {
+        0 => true,
+        0o040 => owner == 0,
+        _ => false,
     }
 }
 
@@ -121,14 +141,15 @@ impl SecretsKey {
         &self.id
     }
 
-    /// Reads a key file. One its group or others can read is refused.
+    /// Reads a key file. One others can open is refused, and one its group
+    /// can, but to read root's ([`key_is_private`]).
     pub fn load(path: &Path) -> Result<Self, SecretsError> {
         let shown = path.display().to_string();
         let io = |e: std::io::Error| SecretsError::Io(format!("{shown}: {e}"));
         // Checked on the open file, then read from it: the path cannot be
         // swapped in between, and a FIFO or a device never blocks the
         // start. Symlinks are followed: the target's mode counts (a
-        // Kubernetes secret mounted 0644 is refused).
+        // Kubernetes secret mounted 0644, its default, is refused).
         let (file, meta) = match crate::fds::open_regular(path) {
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 return Err(SecretsError::BadKey(shown));
@@ -140,8 +161,8 @@ impl SecretsKey {
         }
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if !key_is_private(meta.permissions().mode(), meta.uid()) {
                 return Err(SecretsError::KeyFileOpen(shown));
             }
         }

@@ -71,6 +71,15 @@ restart.
 A file given to `backup --to-env`, `--from-env` or `actor restore --from-env`
 is only warned about, and may be 1 MiB at most.
 
+## A secrets key mounted by Kubernetes
+
+0.18 accepts a `--secrets-key` file owned by root that its group can only
+read (`0440`, `0640`), which is how Kubernetes gives one to a server that is
+not root ([secret files in a container](where-to-run.md#secret-files-in-a-container)).
+A key that works today needs no change. **Change its owner or mode only once
+every node runs 0.18 and you will not go back:** 0.17 refuses such a file
+and does not start.
+
 ## Outbound HTTP to the node's own addresses
 
 **Before upgrading, check whether your guests call a service on their own
