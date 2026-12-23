@@ -459,7 +459,6 @@ impl ActorService {
             // (acquiring the lease if it is free), and relay to the owner if it
             // is another node.
             if let Some(cluster) = &self.inner.cluster {
-                let asked = self.inner.owner_hints.ask();
                 let probe = self
                     .inner
                     .mailboxes
@@ -509,7 +508,7 @@ impl ActorService {
                         if crate::cluster::never_forward(&req) {
                             return crate::cluster::owner_changing(None);
                         }
-                        self.inner.owner_hints.learn(&address, &owner, asked);
+                        self.inner.remember_owner(&address, &owner);
                         match self
                             .hold(
                                 cluster,

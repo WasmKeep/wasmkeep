@@ -470,5 +470,27 @@ async fn a_wake_up_is_placed_though_its_record_is_slow_to_read() {
     );
     let reads = flaky_a.lease_gets.load(Ordering::SeqCst) - reads;
     assert_eq!(reads, 1, "one read of the record on a");
+
+    // One that has no answer at all is given up after a lease attempt, and
+    // the actor is taken where the request landed.
+    flaky_a.delay_lease_get_ms.store(0, Ordering::SeqCst);
+    let (_never, held) = oneshot::channel();
+    *flaky_a.lease_get_release.lock().unwrap() = Some(held);
+    let reads = flaky_a.lease_gets.load(Ordering::SeqCst);
+    flaky_a.hold_lease_get_at.store(reads + 1, Ordering::SeqCst);
+    let asked = std::time::Instant::now();
+    let r = send(a.addr, "GET", "/actor/t/y/plain", "").await;
+    let took = asked.elapsed();
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("a")),
+        "{}",
+        r.body
+    );
+    assert!(
+        took >= Duration::from_millis(1_600) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+    assert!(flaky_a.lease_gets.load(Ordering::SeqCst) >= reads + 2);
     drop((a, b));
 }

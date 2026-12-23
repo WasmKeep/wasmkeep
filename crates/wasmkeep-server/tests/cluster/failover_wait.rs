@@ -741,12 +741,14 @@ async fn a_kept_try_ends_with_the_node(upgrade: bool) {
     let stopped = std::time::Instant::now();
     drop(d.b._stop.stop.take());
     let r = kept.await.unwrap();
+    let took = stopped.elapsed();
     assert_eq!(
         (r.status, r.body.trim(), r.retry_after.as_deref()),
         (503, NOT_REACHABLE, Some("1")),
-        "after {:?}",
-        stopped.elapsed()
+        "after {took:?}"
     );
+    // Not when the read is given up.
+    assert!(took < Duration::from_secs(1), "after {took:?}");
     let kind = if upgrade { "websocket" } else { "request" };
     assert_eq!(d.waits(kind, "shutdown").await, 1);
     assert_eq!(

@@ -4652,7 +4652,9 @@ async fn a_try_whose_read_outlasts_the_wait_is_given_up() {
 async fn a_kept_request_handed_back_after_its_wait_is_sent_nowhere() {
     let x = ActorAddress::new("t", "c", "x").unwrap();
     type End = fn(&Cluster);
-    let ends: [(&str, End); 2] = [
+    let ends: [(&str, End); 3] = [
+        // A stop shows in what the mailbox answers before it closes waits.
+        ("stopping", |b| b.begin_stop()),
         ("shutdown", |b| b.failover.close()),
         ("lease_lost", |b| b.validity.invalidate()),
     ];
@@ -4697,6 +4699,46 @@ async fn a_kept_request_handed_back_after_its_wait_is_sent_nowhere() {
     // Never kept: an owner may be waited for, a hand-over is sent.
     assert_eq!(handed_back(&mut None, "a", false), HandedBack::Wait);
     assert_eq!(handed_back(&mut None, "a", true), HandedBack::Send);
+}
+
+/// The owner is seen alive, but by the time the waiting request learns it
+/// this node's lease has lapsed: it is not sent. The lapse falls between the
+/// check that begins its look and what it finds, here while it waits for the
+/// lock of what is known of the owners.
+#[test]
+fn a_kept_request_is_not_sent_to_an_owner_found_alive_after_its_wait() {
+    use wasmkeep_cluster::failover::Seen;
+    use wasmkeep_cluster::node_lease::NodeState;
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    for lapses in [false, true] {
+        let b = waiting_node(10, Duration::from_secs(30));
+        let deadline = b.failover.deadline_ms().unwrap();
+        let mut kept = b.keep("a", &x, deadline, Kept::Request).unwrap();
+        let mut watch = b.failover.watch();
+        let waited = std::thread::scope(|threads| {
+            let waits = threads.spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(kept.wait())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            if lapses {
+                b.validity.bump_epoch();
+            }
+            let alive = listed("a", NodeState::Live, Duration::ZERO);
+            watch.observe([Seen::from(&alive)], now_ms());
+            drop(watch);
+            waits.join().unwrap()
+        });
+        let expected = if lapses {
+            Waited::GiveUp
+        } else {
+            Waited::Leave
+        };
+        assert_eq!(waited, expected, "lapses: {lapses}");
+    }
 }
 
 /// A lease that runs out ends the wait with nobody telling it, and one that

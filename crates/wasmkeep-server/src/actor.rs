@@ -62,7 +62,6 @@ mod incarnation;
 mod load;
 mod memory;
 mod moving;
-mod owner_hints;
 mod rebalancing;
 pub(crate) mod reclaim;
 mod removal;
@@ -579,7 +578,7 @@ struct ServiceInner {
     /// Other nodes that own actors this node relays to, until when (ms):
     /// learned from the bucket or from an event that found it was not the
     /// owner, so relaying does not read the bucket for every request.
-    owner_hints: owner_hints::OwnerHints,
+    owner_hints: std::sync::Mutex<HashMap<ActorAddress, (String, u64)>>,
     /// Those that wait for a slow read to be routed.
     slow_routes: slow_routes::SlowRoutes,
     /// Actors a draining node handed this node an alarm for, until when
@@ -1233,8 +1232,7 @@ impl ActorService {
         let address = ActorAddress::new(&self.inner.tenant, class, name).ok()?;
         let hint = (owner.to_owned(), now_ms().saturating_add(600_000));
         if !in_state {
-            let (owner, until) = hint;
-            self.inner.owner_hints.set_for_tests(&address, owner, until);
+            self.inner.owner_hints().insert(address, hint);
             return None;
         }
         self.inner.forget_owner(&address);

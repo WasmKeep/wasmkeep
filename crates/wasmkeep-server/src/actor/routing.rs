@@ -184,10 +184,14 @@ impl ServiceInner {
             return Cold::Owner(owner);
         }
         use wasmkeep_cluster::node_lease::Route;
-        let asked = self.owner_hints.ask();
+        let started = tokio::time::Instant::now();
         match self.read_record(cluster, address).await {
             Some(Route::Owner(owner)) => {
-                self.owner_hints.learn(address, &owner, asked);
+                // A slower one is this request's alone: those that follow may
+                // have learned a newer name meanwhile.
+                if started.elapsed() <= ADMISSION_WAIT {
+                    self.remember_owner(address, &owner);
+                }
                 Cold::Owner(owner)
             }
             Some(Route::Nobody) => Cold::Nobody,
@@ -321,22 +325,44 @@ impl ServiceInner {
         companion_of(&class, address)
     }
 
+    pub(super) fn owner_hints(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<ActorAddress, (String, u64)>> {
+        self.owner_hints.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     pub(super) fn cached_owner(&self, address: &ActorAddress) -> Option<String> {
-        self.owner_hints.owner(address)
+        let now = now_ms();
+        let mut hints = self.owner_hints();
+        match hints.get(address) {
+            Some((owner, until)) if now < *until => Some(owner.clone()),
+            Some(_) => {
+                hints.remove(address);
+                None
+            }
+            None => None,
+        }
     }
 
-    /// Records that `owner` (another node) holds `address`'s lease, as this
-    /// node just learned.
+    /// Records that `owner` (another node) holds `address`'s lease.
     pub(super) fn remember_owner(&self, address: &ActorAddress, owner: &str) {
-        self.owner_hints
-            .learn(address, owner, self.owner_hints.ask());
+        let now = now_ms();
+        let mut hints = self.owner_hints();
+        if hints.len() >= MAX_OWNER_HINTS {
+            hints.retain(|_, (_, until)| now < *until);
+            if hints.len() >= MAX_OWNER_HINTS {
+                hints.clear();
+            }
+        }
+        hints.insert(
+            address.clone(),
+            (owner.to_owned(), now.saturating_add(HINT_MS)),
+        );
     }
 
-    /// Drops the hint for `address` (a relay to it failed, or its record is
-    /// to be read again): the next route begins a read of its own, and none
-    /// begun before brings the name back.
+    /// Drops the hint for `address` (a relay to it failed).
     pub(super) fn forget_owner(&self, address: &ActorAddress) {
-        self.owner_hints.forget(address);
+        self.owner_hints().remove(address);
     }
 
     /// The actor `address` (`class/name`) names in `tenant` (the caller's),
@@ -465,7 +491,6 @@ impl ServiceInner {
                         let (back, read_again) = *back;
                         req = back;
                         if read_again {
-                            self.forget_owner(&target);
                             let again = self.cold_route(&target).await;
                             nobody = again == Cold::Nobody;
                             owner = match again {
@@ -491,7 +516,6 @@ impl ServiceInner {
             loop {
                 let (response_tx, response_rx) = oneshot::channel();
                 let chain = Arc::clone(&chain);
-                let asked = self.owner_hints.ask();
                 let event = self.mailboxes.submit_wait_timed(
                     &target,
                     ADMISSION_WAIT,
@@ -523,7 +547,7 @@ impl ServiceInner {
                     }
                     Ok(Outcome::NotOwner(owner, req)) => {
                         self.mailboxes.hibernate(&target);
-                        self.owner_hints.learn(&target, &owner, asked);
+                        self.remember_owner(&target, &owner);
                         match &self.cluster {
                             Some(cluster) => {
                                 match cluster.call(&owner, &target, &waiting, req).await {
@@ -645,7 +669,6 @@ impl ServiceInner {
             Err(never) => match never {},
         };
         let hop = Request::from_parts(parts.clone(), http_body_util::Full::new(body.clone()));
-        let asked = self.owner_hints.ask();
         let sent = cluster.call_placed(&node, target, chain, hop, fill).await;
         crate::metrics::placement_sent(&self.app_labels, "call", sent.outcome());
         match sent {
@@ -655,7 +678,7 @@ impl ServiceInner {
                     .get(SERVED_BY)
                     .is_some_and(|v| v.as_bytes() == node.as_bytes())
                 {
-                    self.owner_hints.learn(target, &node, asked);
+                    self.remember_owner(target, &node);
                 }
                 Ok(collect_hop_response(response, budget, head).await)
             }

@@ -140,7 +140,7 @@ impl FailoverWait {
         })
     }
 
-    fn watch(&self) -> std::sync::MutexGuard<'_, OwnerWatch> {
+    pub(super) fn watch(&self) -> std::sync::MutexGuard<'_, OwnerWatch> {
         self.watch.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -338,7 +338,9 @@ impl Ticket<'_> {
     /// the actor's mailbox here is any other request from then on, since it
     /// may have begun to run.
     pub(crate) fn over(&mut self) -> bool {
-        let why = if *self.cluster.failover.closed.borrow() {
+        // `stopping` is set before the waits are closed, and at once makes
+        // the actors here be handed to other nodes.
+        let why = if self.cluster.stopping() || *self.cluster.failover.closed.borrow() {
             "shutdown"
         } else if !self.cluster.validity.valid_in(self.epoch) {
             "lease_lost"
@@ -409,6 +411,10 @@ impl Ticket<'_> {
                     return Waited::Try;
                 }
                 Step::Leave => {
+                    // Since the checks above, the wait may have ended.
+                    if self.over() {
+                        return Waited::GiveUp;
+                    }
                     self.outcome = "owner_alive";
                     return Waited::Leave;
                 }
