@@ -187,7 +187,8 @@ WebSocket open, message or close, an alarm, or a call from another actor.
 - An event may use **50 ms of CPU** (`--cpu-budget-ms`) and **30 s of wall
   time**, including time waiting on storage, calls and outbound HTTP. Time
   in host calls and time the OS spends on other threads do not count
-  against the CPU budget. An event over either limit is stopped.
+  against the CPU budget. An event over either limit is stopped, and the
+  SQL statement it is running with it.
 - SQL has its own CPU budget: **2 s per event** for all of the event's
   statements together (`--sql-cpu-budget-ms`). Past it, the running
   statement stops with `quota-exceeded` and later ones are refused until
