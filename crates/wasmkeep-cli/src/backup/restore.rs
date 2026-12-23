@@ -169,16 +169,21 @@ pub(super) async fn acquire_lock(
     ))
 }
 
+/// An endpoint for people: [`endpoint_identity`] has names for a whole AWS
+/// partition.
+fn shown_endpoint(endpoint: &str) -> &str {
+    match endpoint {
+        "aws" => "AWS",
+        "aws-cn" => "AWS China",
+        other => other,
+    }
+}
+
 /// Refuses to go on with a restore from another archive than the one it was
 /// begun with: `--from` alone may name a bucket at two endpoints, and the
 /// undo run is in one of them.
 fn same_archive(journal: &Value, endpoint: Option<&str>) -> anyhow::Result<()> {
-    // `endpoint_identity`'s names for a whole AWS partition.
-    let shown = |endpoint: &str| match endpoint {
-        "aws" => "AWS".to_owned(),
-        "aws-cn" => "AWS China".to_owned(),
-        other => other.to_owned(),
-    };
+    let shown = shown_endpoint;
     match (journal["binding"]["from_endpoint"].as_str(), endpoint) {
         (Some(begun), now) => ensure!(
             now == Some(begun),
@@ -1313,16 +1318,26 @@ async fn execute_in(
         eprintln!("WARNING: this restore sets the upgrade floor of {name} to {floor}; {note}.");
     }
     // Another bucket, or one of that name somewhere else.
-    let source = crate::parse_bucket(text(&run.complete, "source")?)?;
-    let copy = source != crate::parse_bucket(&args.bucket)?
-        || run.complete[reading::SOURCE_ENDPOINT].as_str() != args.endpoint.as_deref();
+    let place = |bucket, endpoint: Option<&str>| {
+        let (bucket, prefix) = crate::parse_bucket(bucket)?;
+        let at = endpoint.map_or_else(String::new, |at| format!(" at {}", shown_endpoint(at)));
+        anyhow::Ok(format!(
+            "s3://{}{at}",
+            key(bucket, prefix).trim_end_matches('/')
+        ))
+    };
+    let made_at = run.complete[reading::SOURCE_ENDPOINT].as_str();
+    let places = [
+        place(text(&run.complete, "source")?, made_at)?,
+        place(&args.bucket, args.endpoint.as_deref())?,
+    ];
     let actors = run.actors.iter().filter_map(|path| {
         let of_the_app = disk_actor(path).and_then(|actor| app_actor(actor, &source_root));
         of_the_app
             .map(|of_it| of_it.map(|(_, actor)| actor))
             .transpose()
     });
-    let plan = Plan::new(&into, &reading, &id, copy, actors)?;
+    let plan = Plan::new(&into, &reading, &id, places, actors)?;
     let adoption = plan.check().await.map_err(unchanged)?;
     plan.gate(&gated, checked.raise).await.map_err(unchanged)?;
     for note in plan.notes(adoption.as_ref()) {

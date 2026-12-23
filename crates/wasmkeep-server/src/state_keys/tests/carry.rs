@@ -498,8 +498,59 @@ async fn a_damaged_number_is_left_as_it_is() {
     }
 }
 
+/// A number that opens with one secrets key and whose copy under the other is
+/// damaged: a node may hold that one alone, and no copy is written over. The app
+/// goes on under a new number, which both open.
+#[tokio::test]
+async fn a_number_with_one_damaged_copy_is_not_relied_on() {
+    let keys = two_keys();
+    let source = app_of("prod", &keys, 1, Use::Sealed).await;
+    let run = run_of(&source, &keys).await;
+    let copy = copy_name(0, keys[1].id());
+    put_raw(&source, &copy, b"damaged").await;
+    let needed = needs(&[0]);
+    let bring = Bring {
+        run: &run,
+        opens: &keys,
+        needed: &needed,
+        copy: false,
+    };
+    let (adoption, now, _) = source.adopt(&keys, bring).await.unwrap();
+    assert_eq!((now, adoption.draws), (current(1, 0, Use::Sealed), true));
+    assert!(adoption.seals_again(0));
+    assert!(source.read_current(&keys[1..]).await.is_ok());
+    assert_eq!(body_of(&source, &copy).await.unwrap(), b"damaged");
+}
+
+/// A number of the run that cannot be told, not needed by any object, is no
+/// reason to refuse: the copy draws one of its own, as if it were the run's.
+#[tokio::test]
+async fn a_copy_that_cannot_tell_its_number_from_the_runs_draws_one() {
+    let keys = two_keys();
+    let live = app_of("east", &keys, 3, Use::Sealed).await;
+    let (_, mut carried) = live.carry(&keys).await.unwrap();
+    // Of number 1, only a copy under a secrets key that is not given.
+    let [reservation, first] = [RESERVATION, keys[0].id()].map(|suffix| copy_name(1, suffix));
+    carried.retain(|name, _| *name != reservation && *name != first);
+    let run = StateKeys::carried("east", "acme", "shop", &carried).await;
+    let run = run.unwrap();
+    let (_, copy) = new_app();
+    let own = &keys[..1];
+    copy.first(own).await.unwrap();
+    copy.rotate(own, 0).await.unwrap();
+    let needed = needs(&[0]);
+    let bring = Bring {
+        run: &run,
+        opens: own,
+        needed: &needed,
+        copy: true,
+    };
+    let (adoption, now, _) = copy.adopt(own, bring).await.unwrap();
+    assert_eq!((now.number, adoption.draws), (3, true));
+}
+
 /// A secrets key given up while its copies are written: `current` does not
-/// move.
+/// move, and what was written is removed as the error says.
 #[tokio::test]
 async fn a_secrets_key_given_up_meanwhile_is_not_relied_on() {
     let keys = two_keys();
@@ -517,8 +568,18 @@ async fn a_secrets_key_given_up_meanwhile_is_not_relied_on() {
         copy: false,
     };
     let refused = app.adopt(&keys[..1], bring).await.map(drop);
-    assert_eq!(refused, Err(StateKeyError::Retired(id)));
+    assert_eq!(refused, Err(StateKeyError::RetiredMeanwhile(id.clone())));
     assert_eq!(app.current().await, Ok(None));
+    // The change of secrets key, its two steps once more.
+    app.wrap_again(&keys[..1], &keys[1]).await.unwrap();
+    let done = app.retire_other_keys(&keys[1], &keys[..1]).await.unwrap();
+    assert!(done.kept.is_whole(), "{done:?}");
+    for listed in app.list().await.unwrap().into_values() {
+        assert!(!listed.under.contains(&id));
+    }
+    // And the restore, with the key that is kept.
+    let (_, now, _) = app.adopt(&keys[1..], bring).await.unwrap();
+    assert_eq!(now, current(0, 0, Use::Sealed));
 }
 
 /// A key that no object to restore needs, and that does not open, is left out,

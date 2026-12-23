@@ -216,6 +216,15 @@ pub enum StateKeyError {
     /// The secrets key to keep is one that another run gives up, or gave up.
     #[error("secrets key {0} was given up by another `secrets rotate-key --finish`")]
     Retired(String),
+    /// The same, found once data keys had been wrapped under it. What was
+    /// written stays: a delete could take a copy that another command made since.
+    #[error(
+        "secrets key {0} was given up by a `secrets rotate-key --finish` that ran at the same \
+         time, and copies of data keys under it may have been written since. Run `wasmkeep \
+         secrets rotate-key` and then its `--finish` once more: they wrap those data keys under \
+         the key that is kept, and remove these copies"
+    )]
+    RetiredMeanwhile(String),
     /// The end of a change of secrets key stopped after it wrote that the
     /// other secrets keys are given up, which stays.
     #[error(
@@ -299,6 +308,7 @@ impl StateKeyError {
             | Self::LastNumber(_)
             | Self::Taken(_)
             | Self::Retired(_)
+            | Self::RetiredMeanwhile(_)
             | Self::StillThere(_)
             | Self::NoSecretsKey
             | Self::Busy

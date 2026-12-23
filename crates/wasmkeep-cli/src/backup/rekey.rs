@@ -59,6 +59,8 @@ pub(super) struct Plan<'a> {
     needed: BTreeSet<u64>,
     /// The target is not where the run was made.
     copy: bool,
+    /// Where the run was made, and the target, as they are compared.
+    places: [String; 2],
 }
 
 /// A target that is ready for the run's history.
@@ -153,13 +155,14 @@ impl Target {
 }
 
 impl<'a> Plan<'a> {
-    /// `run` is the run's id, `actors` the manifests to restore, and `copy`
-    /// whether the target is not where the run was made.
+    /// `run` is the run's id, `actors` the manifests to restore, and `places`
+    /// where the run was made and where the target is: one address, bucket and
+    /// prefix is one place, whatever answers there.
     pub(super) fn new(
         target: &'a Target,
         reading: &'a Reading,
         run: &'a str,
-        copy: bool,
+        places: [String; 2],
         actors: impl Iterator<Item = anyhow::Result<Value>>,
     ) -> anyhow::Result<Self> {
         let mut holds = Holds::default();
@@ -184,7 +187,8 @@ impl<'a> Plan<'a> {
             run,
             needed: holds.sealed.keys().copied().collect(),
             holds,
-            copy,
+            copy: places[0] != places[1],
+            places,
         })
     }
 
@@ -279,6 +283,18 @@ impl<'a> Plan<'a> {
         let Some(adoption) = adoption else {
             return notes;
         };
+        let [source, target] = &self.places;
+        notes.push(if self.copy {
+            format!(
+                "NOTE: backup run {run} was made from {source}, and this restores it into \
+                 {target}: {app} there is a copy, and encrypts under a data key of its own."
+            )
+        } else {
+            format!(
+                "NOTE: backup run {run} was made from {source}, and this restores it there: {app} \
+                 is not taken for a copy, and goes on under its own data keys."
+            )
+        });
         if adoption.before.is_none_or(|now| now.used == Use::Unused) {
             notes.push(format!(
                 "NOTE: {app} is encrypted in the backup and not in the target. It is encrypted \
@@ -295,8 +311,9 @@ impl<'a> Plan<'a> {
         if other > 0 {
             notes.push(format!(
                 "NOTE: {other} objects of backup run {run} are encrypted under data keys whose \
-                 numbers are other keys in {app} here, since both drew keys. They are encrypted \
-                 again under {app}'s own; its keys stay as they are."
+                 numbers are other keys in {app} here, since both drew keys, or are damaged here \
+                 (`wasmkeep state status` tells). They are encrypted again under {app}'s own; its \
+                 keys stay as they are."
             ));
         }
         let old = of(&|n| n < oldest);

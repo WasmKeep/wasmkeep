@@ -97,7 +97,8 @@ enum Here {
     Nothing,
     /// The same key, or what is left of it: its copies come back.
     Same,
-    /// Another key, or something that cannot be told to be the same one.
+    /// Another key, something that cannot be told to be the same one, or one of
+    /// which a copy is damaged.
     Other,
 }
 
@@ -330,7 +331,8 @@ impl StateKeys {
         Ok(Look { adoption, keys })
     }
 
-    /// Whether data key `number` of this app is one of the run's.
+    /// Whether data key `number` of this app is one of the run's, or cannot be
+    /// told not to be: the app then draws one, which costs a number.
     async fn is_in(
         &self,
         bring: Bring<'_>,
@@ -341,11 +343,18 @@ impl StateKeys {
         if !there.contains_key(&number) {
             return Ok(false);
         }
-        let id = match bring.run.reserved(number).await? {
-            Some(id) => id,
-            None => id_of(&bring.run.open(bring.opens, number).await?),
+        let theirs = match answered(bring.run.reserved(number).await)? {
+            Ok(Some(id)) => Some(id),
+            _ => {
+                let opened = bring.run.open(bring.opens, number).await;
+                answered(opened)?.ok().map(|plain| id_of(&plain))
+            }
         };
-        Ok(id_of(&self.open(secrets, number).await?) == id)
+        let own = answered(self.open(secrets, number).await)?;
+        Ok(match (theirs, own) {
+            (Some(theirs), Ok(own)) => id_of(&own) == theirs,
+            _ => true,
+        })
     }
 
     /// What this app has of data key `number`, which is `plain` in the run.
@@ -362,6 +371,16 @@ impl StateKeys {
         let reserved = answered(self.reserved(number).await)?.ok().flatten();
         if reserved.is_some_and(|id| id != id_of(plain)) {
             return Ok(Here::Other);
+        }
+        // One copy that opens says which key it is, and another that does not
+        // would have to be written over: the number is not relied on.
+        for key in secrets {
+            let one = self.open(std::slice::from_ref(key), number).await;
+            match answered(one)? {
+                Ok(_)
+                | Err(StateKeyError::Unwrapped(_) | StateKeyError::OtherSecretsKeys { .. }) => {}
+                Err(_) => return Ok(Here::Other),
+            }
         }
         Ok(match answered(self.open(secrets, number).await)? {
             Ok(here) if here == *plain => Here::Same,
@@ -398,7 +417,8 @@ impl StateKeys {
     /// [`StateKeyError::Missing`], [`StateKeyError::OtherSecretsKeys`] and the
     /// others of [`Self::read`] for a needed key that the run does not open;
     /// [`StateKeyError::Uncovered`] and [`StateKeyError::Retired`] for
-    /// `secrets` that are not those of this app; those of
+    /// `secrets` that are not those of this app, and
+    /// [`StateKeyError::RetiredMeanwhile`]; those of
     /// [`Self::read_current`] for either; [`StateKeyError::Taken`] if another
     /// command draws keys here meanwhile.
     pub async fn adopt(
@@ -425,7 +445,7 @@ impl StateKeys {
         // wraps every number under another, either sees them or is seen here.
         for key in secrets {
             if self.is_retired(key).await? {
-                return Err(StateKeyError::Retired(key.id().to_owned()));
+                return Err(StateKeyError::RetiredMeanwhile(key.id().to_owned()));
             }
         }
         let before = adoption.before.map(|current| current.number);

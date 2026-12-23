@@ -766,7 +766,11 @@ every object's associated data names its app.
 
 **A target of another bucket, prefix or endpoint than the run records is a
 copy**: under the same prefix it parts from the app just as well. An endpoint
-that was renamed makes one too, which costs a number and nothing else.
+that was renamed makes one too, which costs a number and nothing else. The other
+way about, **one address, bucket and prefix is one place**, whatever answers
+there: through a tunnel to `localhost` two stores look the same, and what is a
+copy would go on under the app's own key. A restore cannot tell, so it says which
+of the two it took, and where.
 
 **A copy seals under a number of its own at every moment**, not only once it is
 restored. The number is above every one of the app and of the copy; it is
@@ -784,7 +788,13 @@ of an object below the oldest number (below), and that key of the app is not
 brought. The app's oldest number is about its own numbers: it is taken with a
 first copy, and does not change a line that the copy has. The same holds for any
 target that has another key of a needed number: an app of that name whose first
-key was drawn there, sealed or not, and one of which a copy is damaged.
+key was drawn there, sealed or not, and one in which a wrapped copy of that number
+is damaged, though another opens: no copy is written over, and what is restored
+does not rest on a number that a node may not open.
+
+**Giving up a data key in the app does not give it up in its copies.** A copy has
+the keys that its restored history needs, and an oldest number of its own. After a
+leak, each copy needs its own `state rotate-key` and `--finish`, or is deleted.
 
 It costs no request more than a copy of the bytes. It costs the processor: one
 opening, one sealing and one digest for each such object.
@@ -803,7 +813,11 @@ that its current number is wrapped under, as for a rotation. The run's data
 keys are wrapped under these and under no other: a copy under a key that the
 target does not have, or gave up, is not brought. One that is marked as retired
 there (above) is refused; the marks are read again once the copies are written,
-so that a `secrets rotate-key --finish` at the same time sees them or is seen.
+so that a `secrets rotate-key --finish` at the same time sees them or is seen. A
+restore that finds a mark then stops, and leaves what it wrote: the bucket has no
+delete on a condition, and a copy of that name may be another command's by then.
+The change of secrets key, run once more, wraps those data keys under the key that
+is kept and removes the copies; the error says so.
 Marks are the target's own: an app that never changed its secrets key with data
 keys there has none, and a restore cannot know that the key it is given was given
 up elsewhere.

@@ -146,18 +146,23 @@ async fn restored(
         let args = [&["wasmkeep"], args].concat();
         let cli = <Cli as clap::Parser>::parse_from(args);
         let command = cli.command.as_version(STATE_SEALING_RELEASE);
+        if target == live {
+            // All that the command does, its two clients included.
+            let ran = tokio::task::spawn_blocking(move || wasmkeep_cli::backup::run(&command));
+            return ran.await.unwrap().map(|()| None);
+        }
         let late = std::time::Duration::ZERO;
         wasmkeep_cli::backup::execute_with_stores(&command, store, &archive, store, target, late)
             .await
     };
-    // The run says where its bucket is, and opened stores do not: a copy each
-    // time, with a data key of its own.
-    for (target, in_place, number) in [(&copy, false, 1), (&live, true, 1)] {
+    // Another prefix is a copy, which draws a data key of its own. Where the run
+    // was made, by what the two commands read of the environment, none is drawn.
+    for (target, in_place, number) in [(&copy, false, 1), (&live, true, 0)] {
         let (from, to) = (url(&archive), url(target));
         let mut args = vec!["restore", "--from", &from, "--bucket", &to];
         args.extend(["--app", "acme/shop"]);
         if in_place {
-            args.extend(["--in-place", "--deploy", "backup"]);
+            args.push("--in-place");
         }
         let refused = run(&args, target).await.unwrap_err();
         let refused = format!("{refused:#}");
@@ -173,6 +178,8 @@ async fn restored(
         let read = keys.read_current(std::slice::from_ref(key)).await;
         let (stands, _) = read.unwrap().unwrap();
         assert_eq!((stands.number, stands.used), (number, Use::SealedOnly));
+        let numbers: Vec<_> = keys.list().await.unwrap().into_keys().collect();
+        assert_eq!(numbers, (0..=number).collect::<Vec<_>>(), "{target}");
         let history = keys.history(None).await.unwrap();
         assert_eq!((history.plain, history.total()), (0, ACTORS as u64));
         for (at, body) in objects(store, target).await {

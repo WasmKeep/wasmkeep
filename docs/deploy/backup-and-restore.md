@@ -346,6 +346,14 @@ has files.
   prefix, in another bucket or at another endpoint, the copy also gets a data key
   of its own, so that what it writes from then on does not open in the app it was
   made from.
+- **One address, bucket and prefix is one place.** If you reach two stores through
+  the same address, a tunnel to `localhost` for example, a restore into the second
+  is taken for one into the first, and gets no data key of its own. Give the second
+  another address. The output says which it is: a copy, or the place where the
+  backup was made.
+- **A data key that leaked must be retired in each copy too.** Retiring it in the
+  app does not reach them. Change the data key of each copy and finish that change
+  there, or delete the copy.
 - **A copy can be refreshed from its app** as often as you like, a staging copy
   for example: in place, or into its empty root once it is deleted. Both may have
   changed their data keys since. The copy keeps its own keys, so its undo run and
