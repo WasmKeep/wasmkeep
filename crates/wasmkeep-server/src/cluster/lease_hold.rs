@@ -1251,7 +1251,7 @@ impl Cluster {
     /// acquisition. Absent: version 1, as before. Enabled: version 2
     /// records, and the acquirer gate. Unreadable: refused. Unanswered:
     /// retry.
-    async fn format_gate(&self, epoch: u64) -> Result<(), OwnershipError> {
+    async fn format_gate(&self, epoch: u64) -> Result<AppFormat, OwnershipError> {
         let cached = *self
             .pending
             .format
@@ -1299,7 +1299,19 @@ impl Cluster {
         // activation proves the recorded floor (ADR 0035, sections 1-3).
         self.owners
             .set_recorded_head(format == AppFormat::RecordedHead);
-        Ok(())
+        Ok(format)
+    }
+
+    /// Whether an acquisition made now would write the recorded head: what
+    /// the sweep of deleted actors' files asks before it judges an actor
+    /// nobody holds (ADR 0030, section 5). The gate's own answer, so as old
+    /// as the lease epoch at most, and an error where an acquisition would
+    /// be refused. Never [`Owners::recorded_head`] alone: that is false
+    /// until a first acquisition, and after a lapse still says what the
+    /// epoch before read.
+    pub(crate) async fn records_heads(&self) -> Result<bool, OwnershipError> {
+        let format = self.format_gate(self.validity.epoch()).await?;
+        Ok(format == AppFormat::RecordedHead)
     }
 
     /// An app that enabled the recorded-head format is served only while
