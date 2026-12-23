@@ -13,7 +13,7 @@ use wasmkeep_server::settle::Settle;
 
 /// The requests of one restore, to both of its buckets.
 #[derive(Debug)]
-struct Traffic {
+pub(super) struct Traffic {
     /// Shuffles the order in which requests in flight at once land.
     seed: u64,
     count: AtomicUsize,
@@ -31,7 +31,12 @@ struct Traffic {
 }
 
 impl Traffic {
-    fn new(seed: u64, stop: Option<usize>, fail: Option<usize>, lost: bool) -> Arc<Self> {
+    pub(super) fn new(
+        seed: u64,
+        stop: Option<usize>,
+        fail: Option<usize>,
+        lost: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             seed,
             count: AtomicUsize::new(0),
@@ -357,7 +362,7 @@ pub(super) async fn restore_now(
 }
 
 /// Runs a restore that dies at request `traffic.stop`; whether it did.
-async fn killed(
+pub(super) async fn killed(
     args: &Restore,
     archive: &Store,
     target: &Store,

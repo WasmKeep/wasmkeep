@@ -541,3 +541,74 @@ async fn a_manifest_that_names_a_file_twice_is_refused() {
         }
     }
 }
+
+/// `--abort` of a restore that died in its copy, each of its own mutations
+/// sent twice (`again`) or lost: the emptied root opens only once no
+/// deletion can land on what a node writes there next.
+async fn late_abort(again: bool) {
+    let app = App::new().await;
+    let archive = dynamic(&app.archive);
+    let begun = Arc::new(InMemory::new());
+    let args = app.args(false);
+    let mut stop = 0;
+    // A restore dead with some of the deploy written, the last of its steps.
+    while !keys_of(&dynamic(&begun))
+        .await
+        .iter()
+        .any(|k| k.ends_with("/v2/manifest"))
+    {
+        stop += 1;
+        let target = dynamic(&begun);
+        for path in keys_of(&target).await {
+            target.delete(&Key::from(path)).await.unwrap();
+        }
+        let traffic = Traffic::new(3, Some(stop), None, false);
+        assert!(killed(&args, &archive, &target, &traffic).await.unwrap());
+    }
+    clear_locks(&archive, &dynamic(&begun)).await;
+    let mut abort = app.args(false);
+    abort.run = None;
+    abort.abort = true;
+    let mut deletions = 0;
+    for nth in 0.. {
+        let target = dynamic(&Arc::new(begun.fork()));
+        let settle = Settle::new();
+        let late = LateStore::new(&target, nth, again.then_some(&settle));
+        let shared: Store = Arc::new(Shared(late.clone()));
+        let result = restore_late(&abort, &archive, &shared, settle).await;
+        if !late.reached.load(Ordering::SeqCst) {
+            result.unwrap();
+            break;
+        }
+        let what = late.what.lock().unwrap().clone();
+        deletions += usize::from(what.starts_with("DELETE state/"));
+        let at = format!("mutation {nth}, {what}");
+        assert!(
+            !late.opened_early.load(Ordering::SeqCst),
+            "{at}: opened early"
+        );
+        tokio::time::sleep(LATE).await;
+        if again {
+            result.unwrap_or_else(|e| panic!("{at}: {e:#}"));
+        } else {
+            clear_locks(&archive, &target).await;
+            if go_on(&app, false, Then::Abort, &target).await.is_some() {
+                restore_late(&abort, &archive, &target, Settle::new())
+                    .await
+                    .unwrap_or_else(|e| panic!("{at}: {e:#}"));
+            }
+        }
+        let left = contents(&target).await;
+        ended(Then::Abort, &left, &left, &left, &at);
+    }
+    assert!(deletions > 8, "only {deletions} deletions of state");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abort_whose_deletion_was_sent_again_opens_once_it_can_no_longer_land() {
+    late_abort(true).await;
+}
+#[tokio::test(start_paused = true)]
+async fn an_abort_whose_write_was_lost_is_run_again() {
+    late_abort(false).await;
+}

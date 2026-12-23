@@ -74,7 +74,14 @@ async fn main() -> anyhow::Result<()> {
     let objects = &objects;
     futures_util::stream::iter((0..actors).flat_map(|n| {
         objects.iter().map(move |(tail, bytes)| {
-            let path = format!("state/bench/app/actors/counter/a{n:06}/{tail}");
+            // The first keeps the name in its database, which an actor
+            // restore checks.
+            let name = if n == 0 {
+                "a".to_owned()
+            } else {
+                format!("a{n:06}")
+            };
+            let path = format!("state/bench/app/actors/counter/{name}/{tail}");
             (Path::from(path), bytes.clone())
         })
     }))
