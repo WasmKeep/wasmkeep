@@ -1,0 +1,419 @@
+//! What a restore does so that its target is encrypted as it must be
+//! (ADR 0051, section 7), and refuses when it could not.
+//!
+//! In this order, whatever `--deploy` says:
+//!
+//! 1. [`Plan::check`] reads how the target stands and what the run holds, and
+//!    refuses everything that can be refused. It writes nothing, and comes
+//!    before the fence.
+//! 2. [`Plan::settle`] brings the run's data keys to the target and moves its
+//!    `state-keys/current` on: after the undo backup, and before anything of
+//!    the old state is removed or of the run's history is written. So history
+//!    never lies there without what opens it, and a bucket that refuses these
+//!    writes has lost nothing.
+//! 3. [`Settled::write`] writes each object of the history: as it is, or sealed
+//!    again under the current data key if the target takes its number no more.
+//! 4. [`Settled::finish`], once all was read back, says `sealed-only` again
+//!    where that is true and nothing can need to be undone.
+//!
+//! Each can be run again after any failure, and `current` never goes back:
+//! what is given up or undone leaves the app's data keys where they are.
+
+use super::reading::{self, Address, Held, Reading};
+use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+use wasmkeep_server::sealed::{DataKey, Form, ObjectName, seal};
+use wasmkeep_server::secrets::SecretsKey;
+use wasmkeep_server::state_keys::{Adoption, Bring, Current, StateKeyError, StateKeys, Use};
+use wasmkeep_server::{StateRoot, apps};
+
+/// The app that is restored into.
+#[derive(Debug)]
+pub(super) struct Target {
+    store: Store,
+    root: StateRoot,
+    /// `TENANT/APP`.
+    app: String,
+    pub(super) keys: StateKeys,
+    /// The secrets keys its nodes hold.
+    secrets: Vec<SecretsKey>,
+}
+
+/// What the run holds of the app, in the objects that are restored.
+#[derive(Debug, Default)]
+struct Holds {
+    /// How many are sealed, by data key number.
+    sealed: BTreeMap<u64, u64>,
+    plain: u64,
+}
+
+/// A run, and the target it goes to.
+#[derive(Debug)]
+pub(super) struct Plan<'a> {
+    target: &'a Target,
+    /// The run's data keys; `None`: the app is not encrypted there.
+    held: Option<&'a Held>,
+    run: &'a str,
+    holds: Holds,
+    needed: BTreeSet<u64>,
+    /// The target is not where the run was made.
+    copy: bool,
+}
+
+/// A target that is ready for the run's history.
+#[derive(Debug)]
+pub(super) struct Settled<'a> {
+    plan: &'a Plan<'a>,
+    /// Reads the target as its nodes will.
+    pub(super) opener: history::Opener,
+    /// What a run with data keys brought, and how the target stands now.
+    adopted: Option<(Adoption, Current, DataKey)>,
+    again: AtomicU64,
+}
+
+impl Target {
+    pub(super) fn new(
+        store: &Store,
+        tp: &str,
+        (tenant, app): &(String, String),
+        secrets: Vec<SecretsKey>,
+    ) -> Self {
+        Self {
+            store: Arc::clone(store),
+            root: StateRoot::new(tp, tenant, app),
+            app: format!("{tenant}/{app}"),
+            keys: StateKeys::new(Arc::clone(store), tp, tenant, app),
+            secrets,
+        }
+    }
+
+    fn opener(&self) -> history::Opener {
+        history::Opener::new(&self.store, &self.root, self.secrets.clone())
+    }
+
+    /// How the app stands in the target, if it is encrypted. Reads only. Any
+    /// doubt is an error: a restore that took an encrypted app for another
+    /// would write plain history into it.
+    pub(super) async fn stands(&self) -> anyhow::Result<Option<Current>> {
+        let app = &self.app;
+        // Without a key, a listing too: `current` alone may be gone.
+        let known = if self.secrets.is_empty() {
+            self.keys.current().await.map_err(|e| match e {
+                StateKeyError::Bucket(e) => anyhow::anyhow!(
+                    "whether {app} is encrypted in the target bucket is not known: {e}"
+                ),
+                e => anyhow::anyhow!("{app} is encrypted in the target bucket, or was: {e}"),
+            })?;
+            true
+        } else {
+            false
+        };
+        let opener = self.opener();
+        match opener.look().await {
+            // It could be read a moment ago.
+            Ok(_) if known && opener.denied().await.is_some() => {
+                bail!("whether {app} is encrypted in the target bucket is not known")
+            }
+            Ok(_) => Ok(opener.stands().await),
+            Err(e @ history::Error::NeedsKey { .. }) => bail!(
+                "{app} is encrypted in the target bucket: {e}. Give the file of the key that its \
+                 nodes hold with --secrets-key"
+            ),
+            Err(history::Error::Refused(why)) => {
+                bail!("{app} is encrypted in the target bucket, or was: {why}")
+            }
+            Err(e) => {
+                bail!("whether {app} is encrypted in the target bucket is not known: {e}")
+            }
+        }
+    }
+
+    /// Refuses to replace the state of an app whose data keys are lost: the
+    /// backup that is made of it first could not open it. For one that nothing
+    /// says is encrypted, one object of its history may.
+    pub(super) async fn refuse_lost_keys(&self) -> anyhow::Result<()> {
+        if self.stands().await?.is_some() {
+            return Ok(());
+        }
+        let app = &self.app;
+        let sample = self.keys.sample().await;
+        let sample =
+            sample.with_context(|| format!("whether {app} is encrypted in the target bucket"))?;
+        match sample {
+            Some((object, form)) if reading::says_sealed(&form) => bail!(
+                "{app} is encrypted in the target bucket, by {object}, and nothing says so: its \
+                 data keys, or its state-keys/current, are missing. A restore in place first backs \
+                 up the state it replaces, and cannot open it. Restore into another prefix, or \
+                 bring the app's formats/{app}/state-keys/ back first"
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl<'a> Plan<'a> {
+    /// `run` and `source` are the run's id and the bucket it was made from,
+    /// `bucket` the target's, and `actors` the manifests to restore.
+    pub(super) fn new(
+        target: &'a Target,
+        reading: &'a Reading,
+        run: &'a str,
+        (source, bucket): (&str, &str),
+        actors: impl Iterator<Item = anyhow::Result<Value>>,
+    ) -> anyhow::Result<Self> {
+        let mut holds = Holds::default();
+        for actor in actors {
+            let actor = actor?;
+            for tail in restore::plan_of(&actor)? {
+                match reading::form_of(&actor["objects"][tail])? {
+                    Form::Plain => holds.plain += 1,
+                    Form::Sealed { number, .. } => *holds.sealed.entry(number).or_default() += 1,
+                }
+            }
+        }
+        let held = reading.held(&target.app);
+        ensure!(
+            held.is_some() || holds.sealed.is_empty(),
+            "backup run {run} holds encrypted history of {}, and not its data keys",
+            target.app
+        );
+        Ok(Self {
+            target,
+            held,
+            run,
+            needed: holds.sealed.keys().copied().collect(),
+            holds,
+            copy: crate::parse_bucket(source)? != crate::parse_bucket(bucket)?,
+        })
+    }
+
+    /// Whether the target may be written to as the run needs, and what that
+    /// changes for it. Reads only.
+    pub(super) async fn check(&self) -> anyhow::Result<Option<Adoption>> {
+        let (app, run) = (&self.target.app, self.run);
+        let stands = self.target.stands().await?;
+        if self.holds.plain > 0 && stands.is_some_and(|now| now.used == Use::SealedOnly) {
+            bail!(
+                "{app} takes only encrypted history in the target bucket (it is `sealed-only`), \
+                 and {} objects of backup run {run} are not encrypted: it was made before the app \
+                 was converted. Restore it into another prefix, and encrypt the app there",
+                self.holds.plain
+            );
+        }
+        let Some(held) = self.held else {
+            return Ok(None);
+        };
+        ensure!(
+            !self.target.secrets.is_empty(),
+            "{app} is encrypted in backup run {run}, and is restored encrypted: give the file of \
+             the secrets key that the target's nodes hold with --secrets-key"
+        );
+        let planned = self
+            .target
+            .keys
+            .plan_adoption(&self.target.secrets, self.bring(held));
+        let planned = planned.await;
+        planned.map(Some).map_err(|e| self.refused(&e))
+    }
+
+    fn bring<'b>(&'b self, held: &'b Held) -> Bring<'b> {
+        Bring {
+            run: &held.keys,
+            opens: &held.secrets,
+            needed: &self.needed,
+            copy: self.copy,
+        }
+    }
+
+    fn refused(&self, e: &StateKeyError) -> anyhow::Error {
+        let more = match e {
+            StateKeyError::Taken(_) => {
+                ". The app there is not the one of the backup, or a copy of it that has drawn data \
+                 keys since: history of both cannot be in one app. Restore into another prefix"
+            }
+            StateKeyError::Uncovered { .. } => {
+                ". Give both files with --secrets-key, or end the change of secrets key first with \
+                 `wasmkeep secrets rotate-key --finish`"
+            }
+            StateKeyError::Retired(_) => {
+                ". Give the one that was kept with --secrets-key, and this one with \
+                 --from-secrets-key if the backup needs it"
+            }
+            _ => "",
+        };
+        anyhow::anyhow!(
+            "the data keys of {} in backup run {} cannot be brought to the target: {e}{more}",
+            self.target.app,
+            self.run
+        )
+    }
+
+    /// Whether nodes that read what an encrypted app is made of are all that
+    /// can serve the target once its floor is `raise`, or what it is now: the
+    /// gate of whoever encrypts an app (ADR 0043, section 2). Reads only.
+    pub(super) async fn gate(
+        &self,
+        app: &apps::AppRef,
+        raise: Option<wasmkeep_cluster::app_format::floor::Minor>,
+    ) -> anyhow::Result<()> {
+        use wasmkeep_cluster::upgrade;
+        if self.held.is_none() {
+            return Ok(());
+        }
+        let readers = app.readers().await?;
+        let floor = raise.map_or_else(|| readers.floor().clone(), |floor| Ok(Some(floor)));
+        for form in ["wasmkeep-state-key 1", "wasmkeep-sealed 1"] {
+            let row = upgrade::format(form).context("no gate for a form of encrypted state")?;
+            let blocked = upgrade::gate(row, floor.clone(), readers.live());
+            blocked.with_context(|| {
+                format!(
+                    "{} is encrypted in backup run {}, and its target cannot serve that",
+                    self.target.app, self.run
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// What the operator is told before anything is changed.
+    pub(super) fn notes(&self, adoption: Option<&Adoption>) -> Vec<String> {
+        let (app, run) = (&self.target.app, self.run);
+        let mut notes = Vec::new();
+        let Some(adoption) = adoption else {
+            return notes;
+        };
+        if adoption.before.is_none_or(|now| now.used == Use::Unused) {
+            notes.push(format!(
+                "NOTE: {app} is encrypted in the backup and not in the target. It is encrypted \
+                 there from this restore on, for good: giving this restore up, or undoing it, does \
+                 not change that."
+            ));
+        }
+        for (number, why) in &adoption.left_out {
+            notes.push(format!(
+                "NOTE: data key {number} of backup run {run} is left out: {why}. No object that is \
+                 restored needs it."
+            ));
+        }
+        let old = self.below(adoption.after.oldest);
+        if old > 0 {
+            notes.push(format!(
+                "NOTE: {old} objects of backup run {run} are encrypted under data keys that {app} \
+                 no longer accepts (below {}). They are encrypted again under its current one. If \
+                 such a key leaked, whoever held it could have written objects like these to the \
+                 archive: they are taken on the archive's word.",
+                adoption.after.oldest
+            ));
+        }
+        notes
+    }
+
+    /// How many objects are sealed under a number below `oldest`.
+    fn below(&self, oldest: u64) -> u64 {
+        self.holds.sealed.range(..oldest).map(|(_, n)| n).sum()
+    }
+
+    /// Brings the run's data keys, once all that [`Self::check`] refuses was
+    /// looked at again. For a run without any it writes nothing.
+    pub(super) async fn settle(&self) -> anyhow::Result<Settled<'_>> {
+        self.check().await?;
+        let target = self.target;
+        let adopted = match self.held {
+            None => None,
+            Some(held) => {
+                let adopted = target.keys.adopt(&target.secrets, self.bring(held)).await;
+                Some(adopted.map_err(|e| self.refused(&e))?)
+            }
+        };
+        let opener = target.opener();
+        opener.look().await?;
+        Ok(Settled {
+            plan: self,
+            opener,
+            adopted,
+            again: AtomicU64::new(0),
+        })
+    }
+}
+
+impl Settled<'_> {
+    /// Writes the archived `object`, `tail` of the actor under `actor` in the
+    /// run, whose bytes were read, to `path` of the target. One that is there
+    /// already must be the same: the same bytes, or the same file for one that
+    /// is sealed again, since no two sealings are alike.
+    pub(super) async fn write(
+        &self,
+        reading: &Reading,
+        (actor, tail): (&str, &str),
+        object: &Value,
+        bytes: Vec<u8>,
+        path: &str,
+    ) -> anyhow::Result<()> {
+        let store = &self.plan.target.store;
+        let key = match (reading::form_of(object)?, &self.adopted) {
+            (Form::Sealed { number, .. }, Some((_, now, key))) if number < now.oldest => key,
+            (Form::Sealed { number, .. }, None) => {
+                bail!("{actor}{tail} is encrypted under data key {number}, which was not brought")
+            }
+            _ => return restore::same_or_create(store, path, bytes).await,
+        };
+        let at = Address::of(actor)?;
+        let of = at.object(tail);
+        let ltx = reading.open(actor, tail, object, bytes).await?;
+        let file = digest(&ltx);
+        let name = ObjectName::history(&self.plan.target.root, of.0, of.1, of.2);
+        let sealed = seal(key, &name, ltx).with_context(|| format!("encrypting {path}"))?;
+        let created = restore::create(store, path, sealed).await?;
+        if let Some((found, e)) = created {
+            let live = history::Place::Live;
+            let there = self.opener.open_read(of, found.into(), OBJECT_MAX, live);
+            let there = there.await?;
+            ensure!(digest(&there) == file, "restore conflict at {path}: {e}");
+        }
+        self.again.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The last step of a restore whose every actor was read back: an app
+    /// restored into an empty root takes plain history no more, if it did not
+    /// where the run was made and the run holds none. In place it never does,
+    /// since the run that undoes this may hold some. Returns what to say.
+    pub(super) async fn finish(&self, in_place: bool) -> anyhow::Result<Vec<String>> {
+        let app = &self.plan.target.app;
+        let plain = self.plan.holds.plain;
+        let mut says = Vec::new();
+        let again = self.again.load(Ordering::Relaxed);
+        if again > 0 {
+            says.push(format!("{again} objects of {app} were encrypted again."));
+        }
+        let finish = format!(
+            "`wasmkeep state seal --finish --app {app}` ends that, once it has checked the history"
+        );
+        if let Some((adoption, now, _)) = &self.adopted
+            && adoption.run.used == Use::SealedOnly
+            && now.used == Use::Sealed
+        {
+            if !in_place && plain == 0 {
+                let to = Current {
+                    used: Use::SealedOnly,
+                    ..*now
+                };
+                let keys = &self.plan.target.keys;
+                keys.advance(&self.plan.target.secrets, *now, to).await?;
+            } else {
+                says.push(format!(
+                    "{app} is now `sealed`, and no longer `sealed-only` as it was in the \
+                     backup: plain history is read again. {finish}."
+                ));
+            }
+        }
+        if plain > 0 && self.opener.stands().await.is_some() {
+            says.push(format!(
+                "{plain} objects of {app} are NOT encrypted: the backup is from before the app was \
+                 converted. They stay readable to whoever can read the bucket until they are \
+                 converted. {finish}."
+            ));
+        }
+        Ok(says)
+    }
+}

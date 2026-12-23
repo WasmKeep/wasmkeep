@@ -4,6 +4,7 @@
 //! Neither wait is fixed: the quiet wait counts from the bucket's stamps of
 //! the app's node leases (`restore_fence::quiet_wait_ms`); the lock is held
 //! only while a request of this command may still land (`restore_fence::release_at_ms`).
+use super::rekey::{Plan, Settled, Target};
 use super::*;
 use object_store::ObjectStoreExt;
 use std::time::Duration;
@@ -48,33 +49,33 @@ pub(super) async fn same_or_create(
     path: &str,
     bytes: Vec<u8>,
 ) -> anyhow::Result<()> {
+    if let Some((found, e)) = create(store, path, bytes.clone()).await? {
+        ensure!(found == bytes, "restore conflict at {path}: {e}");
+    }
+    Ok(())
+}
+
+/// Creates `path`, or gives back what is there already, with the refusal: a
+/// write of this one that landed unanswered, or another object.
+pub(super) async fn create(
+    store: &Store,
+    path: &str,
+    bytes: Vec<u8>,
+) -> anyhow::Result<Option<(Vec<u8>, object_store::Error)>> {
     let path = Key::parse(path)?;
-    match store
-        .put_opts(
-            &path,
-            bytes.clone().into(),
-            PutOptions {
-                mode: PutMode::Create,
-                ..Default::default()
-            },
-        )
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(e) => {
-            let found = match history::get(store, &path, None, OBJECT_MAX).await {
-                // Not written: why, never that it is missing.
-                Err(history::Error::Missing(_)) => {
-                    return Err(anyhow::Error::from(e).context(format!("writing {path}")));
-                }
-                found => found?,
-            };
-            ensure!(
-                found.as_ref() == bytes.as_slice(),
-                "restore conflict at {path}: {e}"
-            );
-            Ok(())
-        }
+    let options = PutOptions {
+        mode: PutMode::Create,
+        ..Default::default()
+    };
+    match store.put_opts(&path, bytes.into(), options).await {
+        Ok(_) => Ok(None),
+        Err(e) => match history::get(store, &path, None, STORED_MAX).await {
+            // Not written: why, never that it is missing.
+            Err(history::Error::Missing(_)) => {
+                Err(anyhow::Error::from(e).context(format!("writing {path}")))
+            }
+            found => Ok(Some((found?.to_vec(), e))),
+        },
     }
 }
 
@@ -447,7 +448,7 @@ fn blob_namespaces(run: &Run, source_root: &str) -> anyhow::Result<BTreeSet<Stri
     Ok(namespaces)
 }
 
-fn plan_of(actor: &Value) -> anyhow::Result<Vec<&str>> {
+pub(super) fn plan_of(actor: &Value) -> anyhow::Result<Vec<&str>> {
     array(actor, "plan")?
         .iter()
         .map(|item| item.as_str().context("invalid plan"))
@@ -455,7 +456,9 @@ fn plan_of(actor: &Value) -> anyhow::Result<Vec<&str>> {
 }
 
 /// The address and the original name of an actor that has an alarm.
+#[allow(clippy::too_many_arguments)]
 async fn alarm_of(
+    reading: &Reading,
     archive: &Store,
     ap: &str,
     path: &std::path::Path,
@@ -471,11 +474,12 @@ async fn alarm_of(
         return Ok(None);
     }
     u64::try_from(actor["alarm"].as_i64().context("invalid alarm")?).context("negative alarm")?;
-    let original = alarm_address(archive, ap, &actor, &address, tenant, lanes).await?;
+    let original = alarm_address(reading, archive, ap, &actor, &address, tenant, lanes).await?;
     Ok(Some((address, original)))
 }
 
 async fn alarm_address(
+    reading: &Reading,
     archive: &Store,
     ap: &str,
     actor: &Value,
@@ -492,11 +496,12 @@ async fn alarm_address(
     }
     // Long names are shortened in history keys. The host's address row in
     // the verified database retains the original, including any slashes.
+    let of = text(actor, "prefix")?;
     let plan = plan_of(actor)?;
     let _room = lanes
         .room(lanes::archived_bytes(actor, plan.iter().copied()))
         .await?;
-    let tmp = crate::private_tempdir()?;
+    let tmp = lanes.tempdir()?;
     let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
         tmp.path(),
     )?);
@@ -507,7 +512,7 @@ async fn alarm_address(
                 let object = &actor["objects"][tail];
                 let bytes = lanes
                     .carry(number(object, "size")?, async || {
-                        blob(archive, ap, object).await
+                        reading.ltx(archive, ap, of, tail, object).await
                     })
                     .await?;
                 put(local, tail, bytes, false).await
@@ -541,8 +546,9 @@ async fn verify_undo(
     ap: &str,
     id: &str,
     force: bool,
+    keys: &reading::Keys<'_>,
     lanes: &Lanes,
-) -> anyhow::Result<Run> {
+) -> anyhow::Result<(Run, Reading)> {
     let run = load_in(archive, ap, id, lanes).await?;
     let missing = array(&run.complete, "failed")?
         .iter()
@@ -556,18 +562,29 @@ async fn verify_undo(
         );
         eprintln!("WARNING: {warning}; these actors cannot be recovered by undo (--force)");
     }
-    verify_mode(
-        archive,
-        ap,
-        id,
-        run,
-        None,
-        files::Bodies::Unread,
-        force,
-        false,
-        lanes,
+    verify_run(archive, ap, id, run, force, keys, lanes).await
+}
+
+/// Verifies a loaded run in full, but the content of its files, and gives it
+/// back with what reads its history.
+async fn verify_run(
+    archive: &Store,
+    ap: &str,
+    id: &str,
+    run: Run,
+    partial: bool,
+    keys: &reading::Keys<'_>,
+    lanes: &Lanes,
+) -> anyhow::Result<(Run, Reading)> {
+    let (_, sp) = crate::parse_bucket(text(&run.complete, "source")?)?;
+    let reading = Reading::of_run(keys, sp, &run.apps, lanes.scratch()).await;
+    let reading = reading.map_err(|e| reading::of_the_run(id, e))?;
+    let bodies = files::Bodies::Unread;
+    let run = verify_read(
+        &reading, archive, ap, id, run, None, bodies, partial, false, lanes,
     )
-    .await
+    .await?;
+    Ok((run, reading))
 }
 
 fn state_root(tp: &str, name: &str) -> String {
@@ -693,19 +710,24 @@ pub(super) fn base_last(plan: Vec<&str>) -> anyhow::Result<(Vec<&str>, Vec<&str>
 
 /// Writes one actor's head plan, never the rest of an `--history all` archive.
 async fn copy_history(
+    reading: &Reading,
     archive: &Store,
     ap: &str,
     actor: &Value,
-    target: &Store,
+    settled: &Settled<'_>,
     prefix: &str,
     lanes: &Lanes,
 ) -> anyhow::Result<()> {
+    let of = text(actor, "prefix")?;
     let copy = async |tail: &str| -> anyhow::Result<()> {
         let object = &actor["objects"][tail];
         lanes
             .carry(number(object, "size")?, async || {
                 let bytes = blob(archive, ap, object).await?;
-                same_or_create(target, &key(prefix, tail), bytes).await
+                let path = key(prefix, tail);
+                settled
+                    .write(reading, (of, tail), object, bytes, &path)
+                    .await
             })
             .await?;
         lanes.did(0, 1);
@@ -763,6 +785,7 @@ async fn verify_restored(
     name: &str,
     actor: &Value,
     target: &Store,
+    opener: &history::Opener,
     state: &str,
     lanes: &Lanes,
 ) -> anyhow::Result<()> {
@@ -770,6 +793,7 @@ async fn verify_restored(
         .room(lanes::archived_bytes(actor, plan_of(actor)?))
         .await?;
     let prefix = format!("{}/", key(state, &format!("actors/{name}")));
+    let at = &reading::Address::of(&prefix)?;
     let listing = lanes
         .carry(0, async || list_bounded(target, &prefix).await)
         .await?;
@@ -779,7 +803,7 @@ async fn verify_restored(
             && plan.head().txid == number(actor, "txid")?,
         "restored actor {name} has an unexpected head"
     );
-    let tmp = crate::private_tempdir()?;
+    let tmp = lanes.tempdir()?;
     let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
         tmp.path(),
     )?);
@@ -795,7 +819,10 @@ async fn verify_restored(
                 let path = key(prefix, &tail);
                 let bytes = lanes
                     .carry(size, async || {
-                        Ok(history::get(target, &Key::parse(&path)?, None, OBJECT_MAX).await?)
+                        let path = Key::parse(&path)?;
+                        let bytes = history::get(target, &path, None, STORED_MAX).await?;
+                        let (of, live) = (at.object(&tail), history::Place::Live);
+                        Ok(opener.open_read(of, bytes, OBJECT_MAX, live).await?)
                     })
                     .await?;
                 put(local, &tail, bytes.to_vec(), false).await?;
@@ -820,6 +847,7 @@ async fn verify_target(
     run: &Run,
     source_root: &str,
     target: &Store,
+    opener: &history::Opener,
     state: &str,
     lanes: &Lanes,
 ) -> anyhow::Result<()> {
@@ -835,7 +863,7 @@ async fn verify_target(
             let Some((name, actor)) = app_actor(actor, source_root)? else {
                 return Ok(());
             };
-            verify_restored(&name, &actor, target, state, lanes).await
+            verify_restored(&name, &actor, target, opener, state, lanes).await
         })
         .await?;
     let root = format!("{}/", key(state, "actors"));
@@ -886,7 +914,7 @@ pub(super) async fn execute_settled(
     late: Duration,
     settle: Arc<wasmkeep_server::settle::Settle>,
 ) -> anyhow::Result<()> {
-    let lanes = Lanes::many(Arc::clone(&settle));
+    let lanes = Lanes::many(Arc::clone(&settle)).with_scratch()?;
     lanes
         .watched(execute_in(
             args,
@@ -1030,6 +1058,14 @@ async fn execute_in(
             .await;
         result?;
         unlocked?;
+        // The keys it brought stay: they are needed by what they open, wherever
+        // that is, and an app does not go back to plain history.
+        let kept = Target::new(target, tp, &args.app, Vec::new()).keys;
+        if let Ok(wasmkeep_server::state_keys::Glance::Stands(now)) = kept.glance().await
+            && now.used > wasmkeep_server::state_keys::Use::Unused
+        {
+            println!("{name} is encrypted in this bucket, and stays so: its data keys are kept.");
+        }
         println!(
             "Aborted restore for {name}; {}",
             if empty_root {
@@ -1044,20 +1080,40 @@ async fn execute_in(
         journal["phase"] != "abort",
         "cleanup in progress; rerun --abort"
     );
-    // While an undo backup is still to be made, and before a lock, a fence or a
-    // marker is written.
-    if args.in_place
+    let secrets = args.secrets.load()?;
+    let into = Target::new(target, tp, &args.app, secrets.clone());
+    let unchanged = |e: anyhow::Error| match &existing {
+        None => anyhow::anyhow!("{e:#}. Nothing was changed"),
+        Some(_) => anyhow::anyhow!(
+            "{e:#}. An earlier run of this restore still holds {name}: go on with it, or see the \
+             recovery of its phase, {}",
+            journal["phase"]
+        ),
+    };
+    // Before a lock, a fence or a marker is written. While an undo backup is
+    // still to be made, that can be made too.
+    let undo_to_come = args.in_place
         && (existing.is_none()
-            || (journal["phase"] == "prepare" && journal["before_restore"].is_null()))
-    {
-        let refused = reading::refuse_encrypted_target(target, tp, &args.app).await;
-        refused.map_err(|e| match &existing {
-            None => e,
-            Some(_) => anyhow::anyhow!(
-                "{e}. An earlier run of this restore still holds the app: --abort lets it go"
-            ),
-        })?;
+            || (journal["phase"] == "prepare" && journal["before_restore"].is_null()));
+    if undo_to_come {
+        into.refuse_lost_keys().await.map_err(unchanged)?;
+    } else {
+        into.stands().await.map_err(unchanged)?;
     }
+    let mut opens = secrets.clone();
+    for given in crate::load_secrets_keys(&args.from_secrets)? {
+        if opens.iter().all(|key| !key.is_same(&given)) {
+            opens.push(given);
+        }
+    }
+    let run_keys = reading::Keys {
+        secrets: &opens,
+        digests_only: false,
+        only: Some(reading::Only {
+            app: &name,
+            live: &into.keys,
+        }),
+    };
     // Before the archive is asked or given anything, its pin included.
     if existing.is_some() {
         same_archive(&journal, archive_endpoint)?;
@@ -1073,22 +1129,11 @@ async fn execute_in(
     let root = read(archive, &root_key, META_MAX).await?;
     let partial_undo = journal["before_restore"].as_str() == Some(id.as_str());
     // The run restored below is the one verified here, not read again.
-    let run = if partial_undo {
-        verify_undo(archive, ap, &id, args.force, lanes).await?
+    let (run, reading) = if partial_undo {
+        verify_undo(archive, ap, &id, args.force, &run_keys, lanes).await?
     } else {
         let run = load_in(archive, ap, &id, lanes).await?;
-        verify_mode(
-            archive,
-            ap,
-            &id,
-            run,
-            None,
-            files::Bodies::Unread,
-            false,
-            false,
-            lanes,
-        )
-        .await?
+        verify_run(archive, ap, &id, run, false, &run_keys, lanes).await?
     };
     ensure!(
         read(archive, &root_key, META_MAX).await? == root,
@@ -1150,7 +1195,17 @@ async fn execute_in(
     let mut address_bytes = 0;
     lanes.step("reading the actors' alarms", 0, 0);
     let mut alarms = futures_util::stream::iter(&run.actors)
-        .map(|path| alarm_of(archive, ap, path, &source_root, &args.app.0, lanes))
+        .map(|path| {
+            alarm_of(
+                &reading,
+                archive,
+                ap,
+                path,
+                &source_root,
+                &args.app.0,
+                lanes,
+            )
+        })
         .buffered(lanes.width());
     while let Some(found) = alarms.try_next().await? {
         let Some((address, original)) = found else {
@@ -1257,6 +1312,19 @@ async fn execute_in(
     if let (Some(floor), Some(note)) = (checked.raise, floor_note(&checked)) {
         eprintln!("WARNING: this restore sets the upgrade floor of {name} to {floor}; {note}.");
     }
+    let places = (text(&run.complete, "source")?, args.bucket.as_str());
+    let actors = run.actors.iter().filter_map(|path| {
+        let of_the_app = disk_actor(path).and_then(|actor| app_actor(actor, &source_root));
+        of_the_app
+            .map(|of_it| of_it.map(|(_, actor)| actor))
+            .transpose()
+    });
+    let plan = Plan::new(&into, &reading, &id, places, actors)?;
+    let adoption = plan.check().await.map_err(unchanged)?;
+    plan.gate(&gated, checked.raise).await.map_err(unchanged)?;
+    for note in plan.notes(adoption.as_ref()) {
+        eprintln!("{note}");
+    }
     if existing.is_some() {
         ensure!(
             journal["binding"] == binding
@@ -1359,22 +1427,24 @@ async fn execute_in(
 
         if journal["phase"] == "prepare" {
             if args.in_place {
+                // It must open with what the app's nodes hold, and nothing else.
+                let undo_keys = reading::Keys { secrets: &secrets, ..run_keys };
                 if journal["before_restore"].is_null() {
                     let create_args = Create { bucket: args.bucket.clone(), to: args.from.clone(),
                         app: Some(args.app.clone()), all: false, history: History::Head,
                         require_continuous: Some(true), history_retention_secs: 3600, cache: None, to_env: None,
-                        secrets: Default::default() };
+                        secrets: args.secrets.clone() };
                     let fence_bytes = read(target, &fence, META_MAX).await?;
                     lanes.step("backing up the state it replaces", 0, 0);
                     let undo = create_undo(&create_args, target, tp, archive, ap, Some(&fence_bytes), known.as_ref(), lanes).await?;
-                    verify_undo(archive, ap, &undo, args.force, lanes).await?;
+                    verify_undo(archive, ap, &undo, args.force, &undo_keys, lanes).await?;
                     journal["before_restore"] = json!(undo);
                     if known.is_some() { journal["undo_files"] = json!("read"); }
                     // Persist before publishing the undo label: a retry must
                     // never replace the label with a different run.
                     save_journal(target, &fence, &journal).await?;
                 } else {
-                    let undo = verify_undo(archive, ap, text(&journal, "before_restore")?, args.force, lanes).await?;
+                    let (undo, _) = verify_undo(archive, ap, text(&journal, "before_restore")?, args.force, &undo_keys, lanes).await?;
                     // Made without reading what it carried over (an older
                     // `wasmkeep`, or the flag): read now.
                     if let Some(known) = &known && journal["undo_files"] != "read" {
@@ -1486,6 +1556,11 @@ async fn execute_in(
         // generation floor, including a resumed restore begun by 0.11.
         gated.readers().await?.gate(&wasmkeep_cluster::upgrade::GENERATION_FLOOR)
             .map_err(|blocked| anyhow::anyhow!("{name}: {blocked}; run `wasmkeep cluster upgrade finalize`, then `wasmkeep cluster markers clean` with a `wasmkeep` of 0.14 (this version has none: it was removed in 0.15); nothing of the app's state was cleared or written"))?;
+        // The data keys of a run that is encrypted, before the state they are
+        // not needed by goes and the one they are comes: on every run, a resume
+        // included.
+        plan.gate(&gated, None).await?;
+        let settled = plan.settle().await?;
         if journal["phase"] == "clear" {
             nodes(args, target, tp).await?;
             if journal["undoing"] == true {
@@ -1511,10 +1586,11 @@ async fn execute_in(
         lanes.step("copying the actors' histories", actors, objects);
         lanes.each(&run.actors, |path| {
             let (source_root, state) = (&source_root, &state);
+            let (reading, settled) = (&reading, &settled);
             async move {
                 let (actor, _held) = lanes.actor(path).await?;
                 let Some((name, actor)) = app_actor(actor, source_root)? else { return Ok(()); };
-                copy_history(archive, ap, &actor, target, &key(state, &format!("actors/{name}")), lanes).await
+                copy_history(reading, archive, ap, &actor, settled, &key(state, &format!("actors/{name}")), lanes).await
             }
         }).await?;
         // Then all generation floors, including actors absent from the run:
@@ -1637,7 +1713,9 @@ async fn execute_in(
         }
         nodes(args, target, tp).await?;
         lanes.step("checking the restored actors", actors, objects);
-        verify_target(&run, &source_root, target, &state, lanes).await?;
+        verify_target(&run, &source_root, target, &settled.opener, &state, lanes).await?;
+        // How the app stands, once all of it was read back and before a node may.
+        let says = settled.finish(args.in_place).await?;
         // Once the fence is gone a node may write: nothing of this restore
         // may land after it, on a file or a pointer written since.
         wait_settled(&settle, late_ms, "A write of this restore got no answer: opening the app in").await;
@@ -1647,6 +1725,7 @@ async fn execute_in(
         // is gone: then the marker, so nodes serve the app within a period.
         announce_done(target, tp, &args.app).await;
         println!("Restored {name} from {id}; each actor at its own moment. Due alarms may fire again; no ownership or intents restored.");
+        for line in says { println!("{line}"); }
         println!("Start: wasmkeep serve --app {name} --bucket {}", args.bucket);
         Ok(())
     }.await;

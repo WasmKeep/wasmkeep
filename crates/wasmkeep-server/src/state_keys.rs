@@ -29,7 +29,7 @@
 //!   one before it is: a secrets key that is about to be the only one left
 //!   opens them all.
 //!
-//! Modules: `report` says what is there (`wasmkeep state status`), `history`
+//! Modules: `carry` is for a backup and a restore, `report` says what is there (`wasmkeep state status`), `history`
 //! what an app's objects are sealed under, `retire` ends a change of secrets
 //! key, `operate` is `wasmkeep state seal` and `rotate-key`, which refuse until
 //! the release that seals state. No node uses this yet.
@@ -54,11 +54,13 @@ use crate::sealed::{DataKey, DataKeyId, KEY_LEN};
 use crate::secret_store::{bucket_description, is_denied_delete};
 use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, push_field, unhex};
 
+mod carry;
 mod history;
 mod operate;
 mod report;
 mod retire;
 
+pub use carry::{Adoption, Bring, Carried};
 pub use history::{History, Under};
 pub use operate::{Lost, OperateError, Operator, Rewrite, Rotated, Sealed};
 pub use report::{Copy, Number, Report, Standing};
@@ -208,6 +210,9 @@ pub enum StateKeyError {
     /// The last number there is, is taken.
     #[error("no number is left for a data key: something is named state-keys/{0}.*")]
     LastNumber(String),
+    /// A backup's data key has the number that another one has here.
+    #[error("data key {0} is another key in this app than in the backup")]
+    Taken(u64),
     /// The secrets key to keep is one that another run gives up, or gave up.
     #[error("secrets key {0} was given up by another `secrets rotate-key --finish`")]
     Retired(String),
@@ -292,6 +297,7 @@ impl StateKeyError {
             | Self::Moved(_)
             | Self::Uncovered { .. }
             | Self::LastNumber(_)
+            | Self::Taken(_)
             | Self::Retired(_)
             | Self::StillThere(_)
             | Self::NoSecretsKey

@@ -514,7 +514,7 @@ impl Near {
                 async move {
                     let bytes = lanes
                         .carry(size, async || {
-                            read(archive, path.as_ref(), OBJECT_MAX).await
+                            read(archive, path.as_ref(), STORED_MAX).await
                         })
                         .await?;
                     put(near, path.as_ref(), bytes, false).await

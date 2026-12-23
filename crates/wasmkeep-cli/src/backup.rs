@@ -17,6 +17,8 @@ use wasmkeep_server::history;
 const MAX: u64 = 2 << 30;
 /// The most one history object holds: a database of [`MAX`], and its framing.
 const OBJECT_MAX: u64 = MAX + (MAX / 16) + (1 << 20);
+/// The same as it is stored, which may be sealed.
+const STORED_MAX: u64 = OBJECT_MAX + wasmkeep_server::sealed::OVERHEAD as u64;
 const META_MAX: u64 = 64 << 20;
 // Serialized budgets bound JSON expansion as well as resident indexes. Oversize
 // archives fail explicitly; they are never silently truncated.
@@ -33,10 +35,42 @@ const RUN_FORMAT: u64 = 1;
 /// fields it does not know, and would restore the app without its floor.
 /// It refuses this number instead.
 const RUN_FORMAT_FLOOR: u64 = 2;
-/// Said once, by the `create` that writes an archive's first run of
-/// [`RUN_FORMAT_FLOOR`] after one of [`RUN_FORMAT`].
-fn needs_newer_note() -> &'static str {
-    "This run carries an app's upgrade floor (backup format 2): this archive now needs wasmkeep 0.9 or later for create, verify, restore and prune."
+/// The `format` of a run in which an app is encrypted in the bucket (ADR 0051,
+/// section 7): its app record carries the app's wrapped data keys
+/// ([`reading::CARRIED`]), and each object of its history says under which it is
+/// sealed. Written only for such a run, floors or not: a `wasmkeep` from before
+/// it would restore the objects without what opens them, and refuses it.
+const RUN_FORMAT_SEALED: u64 = 3;
+
+/// The format of a run whose app records are `apps`: the lowest that says all
+/// they hold.
+fn run_format<'a>(apps: impl IntoIterator<Item = &'a Value>) -> anyhow::Result<u64> {
+    let mut format = RUN_FORMAT;
+    for app in apps {
+        if reading::carried(app)?.is_some() {
+            format = RUN_FORMAT_SEALED;
+        } else if archived_floor(app)?.is_some() {
+            format = format.max(RUN_FORMAT_FLOOR);
+        }
+    }
+    Ok(format)
+}
+/// Said once, by the `create` that writes an archive's first run of a format
+/// that older versions refuse.
+fn needs_newer_note(format: u64, before: Option<&Value>) -> Option<&'static str> {
+    let before = before?.as_u64()?;
+    if before >= format {
+        return None;
+    }
+    match format {
+        RUN_FORMAT_SEALED => Some(
+            "This run carries an app's data keys (backup format 3): this archive now needs wasmkeep 0.19 or later for create, verify, restore and prune.",
+        ),
+        RUN_FORMAT_FLOOR => Some(
+            "This run carries an app's upgrade floor (backup format 2): this archive now needs wasmkeep 0.9 or later for create, verify, restore and prune.",
+        ),
+        _ => None,
+    }
 }
 /// The upgrade floor an app record carries, if any: `"floor":"0.9"`, the
 /// record's second line. Anything else is refused, as the record is.
@@ -130,16 +164,11 @@ pub struct Verify {
     /// Do not download the files' content: only check that each is there, with its size. The report says so.
     #[arg(long)]
     skip_file_bodies: bool,
-    /// The cluster's bucket, s3://BUCKET[/PREFIX], with the credentials of the
-    /// environment: an app that is encrypted has its data keys there, and a
-    /// run does not carry them yet. Needed with --secrets-key for such an app.
-    #[arg(long, requires = "files")]
-    bucket: Option<String>,
     /// Accept that the encrypted history of a run is not opened: check that its
     /// objects are the ones archived, and exit 0. Without this and without the
     /// key there is no verdict on such a run (exit code 2). A run of apps that
     /// are not encrypted is verified in full either way.
-    #[arg(long, conflicts_with_all = ["files", "bucket"])]
+    #[arg(long, conflicts_with = "files")]
     digests_only: bool,
     #[command(flatten)]
     secrets: crate::SecretsKeyArgs,
@@ -148,6 +177,7 @@ mod files;
 mod lanes;
 mod prune;
 mod reading;
+mod rekey;
 mod restore;
 mod scratch;
 use lanes::Lanes;
@@ -160,7 +190,7 @@ enum DeployChoice {
     Keep,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct Restore {
     /// Resume this operation ID without submitting another request.
     #[arg(long, conflicts_with = "abort")]
@@ -189,6 +219,14 @@ pub struct Restore {
     /// Allow old nodes and a partial undo backup, with a warning; never live nodes.
     #[arg(long)]
     force: bool,
+    #[command(flatten)]
+    secrets: crate::SecretsKeyArgs,
+    /// The secrets key file that the backup's app had, for an app that is
+    /// encrypted, when it is not the target's: a backup of another cluster, or
+    /// one from before the secrets key was changed. Then --secrets-key is the
+    /// one that the target's nodes hold. Repeatable.
+    #[arg(long = "from-secrets-key", value_name = "FILE", requires = "files")]
+    from_secrets: Vec<PathBuf>,
     /// The minor version the restore writes as, when not this build's
     /// ([`Command::as_version`]).
     #[arg(skip)]
@@ -797,14 +835,11 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                     Some(id) => id.clone(),
                     None => latest(&store, &prefix).await?.context("no latest run")?,
                 };
+                let secrets = args.secrets.load()?;
                 let keys = reading::Keys {
-                    secrets: args.secrets.load()?,
+                    secrets: &secrets,
                     digests_only: args.digests_only,
-                    cluster: args
-                        .bucket
-                        .as_deref()
-                        .map(crate::open_bucket_unchecked)
-                        .transpose()?,
+                    only: None,
                 };
                 let lanes = Lanes::many(settle).with_scratch()?;
                 lanes
@@ -910,7 +945,9 @@ async fn load_with_budget(
         "started membership mismatch"
     );
     ensure!(
-        (complete["format"] == RUN_FORMAT || complete["format"] == RUN_FORMAT_FLOOR)
+        [RUN_FORMAT, RUN_FORMAT_FLOOR, RUN_FORMAT_SEALED]
+            .iter()
+            .any(|format| complete["format"] == *format)
             && complete["run"] == id,
         "unknown or inconsistent backup format"
     );
@@ -1073,13 +1110,10 @@ async fn load_with_budget(
         apps.push(app);
     }
     ensure!(!apps.is_empty(), "missing app records");
-    // A floor only in the format that says so, and that format only with one.
-    let mut floors = false;
-    for app in &apps {
-        floors |= archived_floor(app)?.is_some();
-    }
+    // The number says what the records hold, and no more: a floor and data
+    // keys are read only in the format that has them, and that format has them.
     ensure!(
-        floors == (complete["format"] == RUN_FORMAT_FLOOR),
+        complete["format"] == run_format(&apps)?,
         "unknown or inconsistent backup format"
     );
     let mut membership = BTreeSet::new();
@@ -1118,12 +1152,7 @@ async fn blob(store: &Store, prefix: &str, object: &Value) -> anyhow::Result<Vec
         hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid object digest"
     );
-    let bytes = read(
-        store,
-        &key(prefix, &format!("data/{hash}")),
-        MAX + (MAX / 16) + (1 << 20),
-    )
-    .await?;
+    let bytes = read(store, &key(prefix, &format!("data/{hash}")), STORED_MAX).await?;
     ensure!(
         digest(&bytes) == hash && bytes.len() as u64 == number(object, "size")?,
         "missing or corrupt backup object {hash}"
@@ -1392,7 +1421,7 @@ async fn verify(
     id: &str,
     sample: Option<u64>,
     skip_file_bodies: bool,
-    keys: &reading::Keys,
+    keys: &reading::Keys<'_>,
     lanes: &Lanes,
 ) -> anyhow::Result<()> {
     let bodies = match sample {
@@ -1403,8 +1432,7 @@ async fn verify(
     let verified = async {
         let run = load_in(store, prefix, id, lanes).await?;
         let (_, source_prefix) = crate::parse_bucket(text(&run.complete, "source")?)?;
-        let apps = run.apps.iter().filter_map(|app| app["app"].as_str());
-        let reading = Reading::of_run(keys, source_prefix, apps, lanes.scratch())?;
+        let reading = Reading::of_run(keys, source_prefix, &run.apps, lanes.scratch()).await?;
         verify_read(
             &reading, store, prefix, id, run, sample, bodies, false, true, lanes,
         )
@@ -1415,9 +1443,6 @@ async fn verify(
     .map_err(|e| match e.downcast_ref() {
         Some(history::Error::NeedsKey { .. }) => {
             NoVerdict(format!("{e}; give that key's file with --secrets-key")).into()
-        }
-        Some(history::Error::Denied(_) | history::Error::Refused(_)) => {
-            NoVerdict(e.to_string()).into()
         }
         _ => e,
     });
@@ -1522,13 +1547,13 @@ async fn verify_actor_in(
         ))
         .await?;
     let (near, mut database) = lanes::Near::of(lanes, store, prefix, objects.values()).await?;
-    let sealed = reading.sealed(&near, prefix, objects).await?;
-    if sealed > 0 && reading.digests_alone() {
+    let of = text(actor, "prefix")?;
+    let sealed = reading.sealed(&near, prefix, of, objects).await?;
+    if sealed > 0 && reading.is_closed(of)? {
         return reading::verify_digests(&near, prefix, actor).await;
     }
     if sealed > 0 && database < u64::MAX {
         // What a sealed object replays to is in its header, once opened.
-        let of = text(actor, "prefix")?;
         for (tail, object) in objects {
             let ltx = reading.ltx(&near, prefix, of, tail, object).await?;
             let header = ltx.get(..wasmkeep_storage::ltx::HEADER_SIZE);
@@ -1579,27 +1604,6 @@ fn file_note(files: files::Checked, verifying: bool) -> String {
     }
 }
 
-/// [`verify_read`] for a restore, which reads no encrypted history yet: a
-/// run that holds some is refused.
-#[allow(clippy::too_many_arguments)]
-async fn verify_mode(
-    store: &Store,
-    prefix: &str,
-    id: &str,
-    run: Run,
-    sample: Option<u64>,
-    bodies: files::Bodies,
-    partial: bool,
-    record: bool,
-    lanes: &Lanes,
-) -> anyhow::Result<Run> {
-    let reading = Reading::refusing();
-    verify_read(
-        &reading, store, prefix, id, run, sample, bodies, partial, record, lanes,
-    )
-    .await
-}
-
 /// Verifies a loaded run, and gives it back.
 #[allow(clippy::too_many_arguments)]
 async fn verify_read(
@@ -1630,6 +1634,7 @@ async fn verify_read(
             key(source_prefix, &format!("state/{app_name}/actors"))
         );
         let mut members = BTreeMap::new();
+        let mut under = BTreeSet::new();
         for path in &run.actors {
             let actor = disk_actor(path)?;
             let address = text(&actor, "prefix")?;
@@ -1639,6 +1644,7 @@ async fn verify_read(
                     "actor belongs to duplicate app records"
                 );
                 members.insert(address.to_owned(), actor["status"].clone());
+                under.append(&mut reading::sealed_under(&actor)?);
                 objects += actor["objects"].as_object().map_or(0, |o| o.len() as u64);
             }
         }
@@ -1647,6 +1653,7 @@ async fn verify_read(
             members.len() as u64 == number(app, "actors")?,
             "app actor count mismatch"
         );
+        reading.has_keys(app, &under).await?;
         let checked = verify_app(store, prefix, source_prefix, app, bodies, lanes).await?;
         files.files += checked.files;
         files.read += checked.read;
@@ -1682,7 +1689,7 @@ async fn verify_read(
                 }
                 let of_it = verify_actor_in(reading, lanes, store, prefix, &actor).await?;
                 sealed.fetch_add(of_it, std::sync::atomic::Ordering::Relaxed);
-                if of_it > 0 && reading.digests_alone() {
+                if of_it > 0 && reading.is_closed(text(&actor, "prefix")?)? {
                     unopened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1726,9 +1733,9 @@ async fn verify_read(
     );
     if no_verdict {
         return Err(NoVerdict(format!(
-            "{unopened} actors are encrypted in the bucket, and no secrets key was given. Give it \
-             with --secrets-key, and the cluster's bucket with --bucket; or accept a check of the \
-             digests with --digests-only"
+            "{unopened} actors are encrypted, and were not opened: {}. Give that key's file with \
+             --secrets-key, or accept a check of the digests with --digests-only",
+            reading.why_closed().unwrap_or("no secrets key was given")
         ))
         .into());
     }
@@ -2103,9 +2110,7 @@ impl Copier<'_> {
                 let live = listed.get(k).is_some_and(|m| same(m, o));
                 (k, o, live)
             });
-            self.reading
-                .account(self.dest, self.dp, &at, reused.collect())
-                .await?;
+            self.reading.account(&at, reused).await?;
             return Ok(previous.context("previous entry")?.clone());
         }
         let mut copied = if self.all {
@@ -2154,24 +2159,18 @@ impl Copier<'_> {
             // Asked again: the app may have been encrypted since.
             let plain_too = !opener.look().await?;
             let cache = self.cache.filter(|_| plain_too || stored.is_sealed());
-            let mut entry = save_blob(
-                self.dest,
-                self.dp,
-                &format!("{prefix}{k}"),
-                stored.into_object().to_vec(),
-                Some(meta),
-                cache,
-            )
-            .await?;
+            let object = stored.into_object().to_vec();
+            let form = wasmkeep_server::sealed::peek(&object)?;
+            let name = format!("{prefix}{k}");
+            let mut entry = save_blob(self.dest, self.dp, &name, object, Some(meta), cache).await?;
+            reading::say_form(&mut entry, form);
             entry["timestamp_ms"] = json!(header.timestamp_ms);
             validated.insert(k.clone(), entry.clone());
             copied.insert(k.clone(), entry);
         }
         let reused = copied.iter().filter(|(k, _)| !validated.contains_key(*k));
         let reused = reused.map(|(k, o)| (k, o, listed.get(k).is_some_and(|m| same(m, o))));
-        self.reading
-            .account(self.dest, self.dp, &at, reused.collect())
-            .await?;
+        self.reading.account(&at, reused).await?;
         check_boundary(self.reading, self.dest, self.dp, prefix, &keys, &copied).await?;
         let tmp = self.reading.tempdir()?;
         let output = tmp.path().join("actor.db");
@@ -2198,7 +2197,7 @@ impl Copier<'_> {
                     Some(bytes) => bytes,
                     None => blob(self.dest, self.dp, entry).await?,
                 };
-                let ltx = self.reading.open(prefix, k, bytes).await?;
+                let ltx = self.reading.open(prefix, k, entry, bytes).await?;
                 put(&local, k, ltx, false).await?;
             }
             history::replay(&local, "", &output, MAX).await?
@@ -2648,7 +2647,8 @@ async fn create_undo(
     let mut late_chunks = LateChunks::of(lanes)?;
     let mut failures = Vec::new();
     let mut app_records = Vec::new();
-    let mut floors = false;
+    let mut format = RUN_FORMAT;
+    let mut key_notes = Vec::new();
     let mut run_index_bytes = 0;
     charge(
         &mut run_index_bytes,
@@ -2660,6 +2660,7 @@ async fn create_undo(
     for (t, a) in apps {
         let app_start = actor_count;
         let mut members = BTreeMap::new();
+        let mut under = BTreeSet::new();
         let prefix = format!("{}/", key(sp, &format!("state/{t}/{a}/actors")));
         reading
             .forget_replayed(&format!("{t}/{a}"), args.cache.as_deref(), &prefix)
@@ -2754,6 +2755,7 @@ async fn create_undo(
                 "resident index",
             )?;
             members.insert(actor_prefix, actor["status"].clone());
+            under.append(&mut reading::sealed_under(&actor)?);
             actor_count += 1;
             actors.push(actor);
             flush_chunk(dest, &base, &mut chunks, &mut actors, &mut late_chunks).await?;
@@ -2804,11 +2806,14 @@ async fn create_undo(
         })?;
         if let Some(floor) = floor {
             app["floor"] = json!(floor.to_string());
-            floors = true;
         }
+        // Its data keys, after its whole history: see `carry`.
+        carry_keys(&reading, source, sp, (&t, &a), &secrets, &under, &mut app).await?;
+        format = format.max(run_format([&app])?);
         for (field, value) in copied_files.as_object().context("file fields")? {
             app[field] = value.clone();
         }
+        key_notes.extend(encrypted_note(&app)?);
         app["run"] = json!(id);
         app["started_sha256"] = json!(started_hash);
         app["actors"] = json!(actor_count - app_start);
@@ -2862,7 +2867,7 @@ async fn create_undo(
             "app deleted or recreated before completion"
         );
     }
-    let complete = json!({"format":if floors { RUN_FORMAT_FLOOR } else { RUN_FORMAT },"started_sha256":started_hash,"run":id,"source":args.bucket,"incarnations":starts,"actors":actor_count,"chunks":chunks,"apps":app_records,"failed":failures,"history":if args.history==History::All{"all"}else{"head"}});
+    let complete = json!({"format":format,"started_sha256":started_hash,"run":id,"source":args.bucket,"incarnations":starts,"actors":actor_count,"chunks":chunks,"apps":app_records,"failed":failures,"history":if args.history==History::All{"all"}else{"head"}});
     charge(
         &mut run_index_bytes,
         encode_bounded(&complete, META_MAX - 1)?.len() as u64,
@@ -2897,16 +2902,11 @@ async fn create_undo(
         actor_count,
         failures.len()
     );
-    for app in reading.encrypted().await {
-        println!(
-            "{app} is encrypted in the bucket: this run holds its objects as they are there, and \
-             NOT its data keys. Keep the bucket's {}/ and the secrets key: nothing opens this run \
-             without both, and `backup restore` does not take it yet.",
-            key(sp, &format!("formats/{app}/state-keys"))
-        );
+    for note in key_notes {
+        println!("{note}");
     }
-    if floors && previous_format == Some(json!(RUN_FORMAT)) {
-        println!("{}", needs_newer_note());
+    if let Some(note) = needs_newer_note(format, previous_format.as_ref()) {
+        println!("{note}");
     }
     ensure!(
         failures.is_empty() || undo_fence.is_some(),
@@ -2931,6 +2931,71 @@ async fn create_undo(
     let id = result?;
     unlock?;
     Ok(id)
+}
+
+/// Adds to the record of an app that is encrypted its data keys, read now that
+/// its history was copied, and checks that they open what was: `under` is what
+/// its objects are sealed under. The run is refused otherwise.
+#[allow(clippy::too_many_arguments)]
+async fn carry_keys(
+    reading: &Reading,
+    source: &Store,
+    sp: &str,
+    (tenant, name): (&str, &str),
+    secrets: &[wasmkeep_server::secrets::SecretsKey],
+    under: &BTreeSet<(u64, String)>,
+    app: &mut Value,
+) -> anyhow::Result<()> {
+    let of = format!("{tenant}/{name}");
+    let failed = || format!("the backup stopped at the data keys of {of}, and completed no run");
+    let Some(seen) = reading.stands(&of).await else {
+        // Any sealed object would have said otherwise as it was read.
+        return reading.has_keys(app, under).await.with_context(failed);
+    };
+    let live = wasmkeep_server::state_keys::StateKeys::new(Arc::clone(source), sp, tenant, name);
+    let (now, carried) = live.carry(secrets).await.with_context(failed)?;
+    ensure!(
+        !now.is_behind(&seen),
+        "{}: its state-keys/current went back while the backup ran",
+        failed()
+    );
+    app[reading::CARRIED] = json!(carried);
+    let keys = reading::Keys {
+        secrets,
+        ..Default::default()
+    };
+    let read = Reading::of_run(&keys, sp, std::slice::from_ref(app), None).await;
+    let read = read.with_context(failed)?;
+    read.has_keys(app, under).await.with_context(failed)
+}
+
+/// What `create` says of an app that is encrypted.
+fn encrypted_note(app: &Value) -> anyhow::Result<Option<String>> {
+    let Some(carried) = reading::carried(app)? else {
+        return Ok(None);
+    };
+    let name = text(app, "app")?;
+    let under: BTreeSet<_> = carried
+        .keys()
+        .filter_map(|name| name.split_once('.'))
+        .filter(|(_, suffix)| *suffix != "id")
+        .map(|(_, id)| id)
+        .collect();
+    let mut note = format!(
+        "{name} is encrypted in the bucket and in this run, which carries its data keys wrapped \
+         under secrets key {}. Keep that key, away from the archive: without it nothing opens \
+         this run.",
+        under.into_iter().collect::<Vec<_>>().join(" and ")
+    );
+    if app["files"]
+        .as_array()
+        .is_some_and(|files| !files.is_empty())
+    {
+        note.push_str(&format!(
+            " {name}'s files are NOT encrypted, here or in the bucket."
+        ));
+    }
+    Ok(Some(note))
 }
 
 /// Verify the deploy's referenced files, not merely whichever entries a damaged
@@ -3098,9 +3163,25 @@ pub async fn execute_with_stores(
     }
 }
 
+/// One actor's database, out of a backup run.
+#[derive(Debug)]
+pub struct ActorExport {
+    /// Where in its history it is.
+    pub export: history::Export,
+    /// The run.
+    pub run: String,
+    /// Whether its app is encrypted in the run: what was exported is not, and
+    /// goes nowhere that an encrypted app would not put it.
+    pub encrypted: bool,
+}
+
 /// Export one actor from a verified backup run for live actor restoration.
 /// Content hashes are checked before the normal history replay verifies LTX.
 /// Writes the run's pin to the archive, and nothing else.
+///
+/// `secrets` open the run if its app is encrypted there, with the data keys it
+/// carries or, for those that they do not open, with those of `live`: the app
+/// that the actor goes to, its store and prefix.
 ///
 /// The run's whole index is read, several requests at once: nothing in it
 /// says which part names an actor.
@@ -3114,12 +3195,14 @@ pub async fn export_actor(
     name: &str,
     point: history::Point,
     output: &std::path::Path,
-) -> anyhow::Result<(history::Export, String)> {
-    let lanes = Lanes::many(Arc::clone(&archive.settle));
+    secrets: &[wasmkeep_server::secrets::SecretsKey],
+    live: (&Store, &str),
+) -> anyhow::Result<ActorExport> {
+    let lanes = Lanes::many(Arc::clone(&archive.settle)).with_scratch()?;
     let (store, prefix) = (&archive.store, &archive.prefix);
     lanes
         .watched(export_actor_in(
-            store, prefix, run_id, tenant, app, class, name, point, output, &lanes,
+            store, prefix, run_id, tenant, app, class, name, point, output, secrets, live, &lanes,
         ))
         .await
 }
@@ -3135,8 +3218,10 @@ async fn export_actor_in(
     name: &str,
     point: history::Point,
     output: &std::path::Path,
+    secrets: &[wasmkeep_server::secrets::SecretsKey],
+    live: (&Store, &str),
     lanes: &Lanes,
-) -> anyhow::Result<(history::Export, String)> {
+) -> anyhow::Result<ActorExport> {
     let id = match run_id {
         Some(id) => id.to_owned(),
         None => latest(store, prefix)
@@ -3151,12 +3236,22 @@ async fn export_actor_in(
         wasmkeep_storage::encode_segment(name)
     );
     let expected_prefix = key(source_prefix, &suffix);
-    let tmp = crate::private_tempdir()?;
+    let of = format!("{tenant}/{app}");
+    let live = wasmkeep_server::state_keys::StateKeys::new(Arc::clone(live.0), live.1, tenant, app);
+    let keys = reading::Keys {
+        secrets,
+        digests_only: false,
+        only: Some(reading::Only {
+            app: &of,
+            live: &live,
+        }),
+    };
+    let reading = Reading::of_run(&keys, source_prefix, &run.apps, lanes.scratch()).await;
+    let reading = &reading.map_err(|e| reading::of_the_run(&id, e))?;
+    let tmp = lanes.tempdir()?;
     let local: Store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
         tmp.path(),
     )?);
-    // An archive's encrypted history is not opened here yet: refused as such.
-    let reading = &Reading::refusing();
     let root = wasmkeep_cluster::state_root::StateRoot::new("", tenant, app);
     let address = wasmkeep_runtime::ActorAddress::new(tenant, class, name)?;
     for path in &run.actors {
@@ -3191,10 +3286,13 @@ async fn export_actor_in(
                 }
             })
             .await?;
-        return history::export_raw(&local, &root, &address, point, output, MAX)
-            .await
-            .map(|export| (export, id))
-            .map_err(Into::into);
+        let export = history::export_raw(&local, &root, &address, point, output, MAX).await?;
+        let encrypted = reading.held(&of).is_some();
+        return Ok(ActorExport {
+            export,
+            run: id,
+            encrypted,
+        });
     }
     bail!("actor is not in backup run {id}")
 }

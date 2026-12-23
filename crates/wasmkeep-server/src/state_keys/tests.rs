@@ -8,6 +8,7 @@ use object_store::{CopyOptions, GetOptions, GetResult, ListResult, ObjectMeta, P
 
 use super::*;
 
+mod carry;
 mod commands;
 
 type Stream<T> = futures_util::stream::BoxStream<'static, object_store::Result<T>>;

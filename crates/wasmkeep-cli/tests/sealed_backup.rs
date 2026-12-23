@@ -1,4 +1,4 @@
-//! `backup` and `cluster verify` of an app that is encrypted in the bucket
+//! `backup`, its restores and `cluster verify` of an app that is encrypted in the bucket
 //! (ADR 0051), as an operator runs them, and what they leave on this machine
 //! when they end, fail and are killed. Needs an S3 bucket
 //! (`scripts/s3-suites.sh`).
@@ -13,7 +13,10 @@ use futures_util::{StreamExt as _, TryStreamExt as _};
 use object_store::{ObjectStore, ObjectStoreExt as _, path::Path as Key};
 use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
-use wasmkeep_server::state_keys::Use;
+use wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE;
+use wasmkeep_server::sealed::{Form, peek};
+use wasmkeep_server::secrets::SecretsKey;
+use wasmkeep_server::state_keys::{StateKeys, Use};
 use wasmkeep_storage::{SqlValue, StateDir, Storage, StorageConfig};
 
 #[path = "support/sealed_app.rs"]
@@ -105,8 +108,74 @@ async fn write_app(store: &Arc<dyn ObjectStore>, prefix: &str, root: &StateRoot)
         txid: 1,
     });
     for n in 0..ACTORS {
-        let at = root.bucket_key(Family::History, &format!("cart/a{n}/{object}"));
+        // One is the actor that its database says it is.
+        let name = if n == 0 {
+            "alice".into()
+        } else {
+            format!("a{n}")
+        };
+        let at = root.bucket_key(Family::History, &format!("cart/{name}/{object}"));
         store.put(&Key::from(at), ltx.clone().into()).await.unwrap();
+    }
+}
+
+/// Restores the app of `<base>/live` from `<base>/archive`, into another prefix
+/// and in place, as the release that seals state does: the version of this one
+/// may still be the one before, whose own command refuses.
+async fn restored(
+    store: &Arc<dyn ObjectStore>,
+    bucket: &str,
+    base: &str,
+    (key, file): (&SecretsKey, &str),
+) {
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: wasmkeep_cli::backup::Command,
+    }
+    let (live, archive, copy) = (
+        format!("{base}/live"),
+        format!("{base}/archive"),
+        format!("{base}/copy"),
+    );
+    let url = |prefix: &str| format!("s3://{bucket}/{prefix}");
+    let floor = Key::from(format!("{live}/formats/acme/shop/floor"));
+    let floored = wasmkeep_cluster::app_format::floor::encode(STATE_SEALING_RELEASE);
+    store.put(&floor, floored.into()).await.unwrap();
+    let run = async |args: &[&str], target: &str| {
+        let args = [&["wasmkeep"], args].concat();
+        let cli = <Cli as clap::Parser>::parse_from(args);
+        let command = cli.command.as_version(STATE_SEALING_RELEASE);
+        let late = std::time::Duration::ZERO;
+        wasmkeep_cli::backup::execute_with_stores(&command, store, &archive, store, target, late)
+            .await
+    };
+    for (target, in_place, number) in [(&copy, false, 1), (&live, true, 0)] {
+        let (from, to) = (url(&archive), url(target));
+        let mut args = vec!["restore", "--from", &from, "--bucket", &to];
+        args.extend(["--app", "acme/shop"]);
+        if in_place {
+            args.extend(["--in-place", "--deploy", "backup"]);
+        }
+        let refused = run(&args, target).await.unwrap_err();
+        let refused = format!("{refused:#}");
+        assert!(
+            refused.contains(key.id()) && refused.contains("--secrets-key"),
+            "{refused}"
+        );
+        args.extend(["--secrets-key", file]);
+        run(&args, target)
+            .await
+            .unwrap_or_else(|e| panic!("{target}: {e:#}"));
+        let keys = StateKeys::new(Arc::clone(store), target, "acme", "shop");
+        let read = keys.read_current(std::slice::from_ref(key)).await;
+        let (stands, _) = read.unwrap().unwrap();
+        assert_eq!((stands.number, stands.used), (number, Use::SealedOnly));
+        let history = keys.history(None).await.unwrap();
+        assert_eq!((history.plain, history.total()), (0, ACTORS as u64));
+        for (at, body) in objects(store, target).await {
+            assert!(!shows(&body), "{at}");
+        }
     }
 }
 
@@ -218,15 +287,16 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
     // It ends.
     let (code, text) = given(&create, &["--secrets-key", file]);
     assert_eq!(code, Some(0), "{text}");
-    assert!(text.contains("NOT its data keys"), "{text}");
+    assert!(text.contains("carries its data keys"), "{text}");
+    assert!(text.contains(key.id()), "{text}");
     assert!(shown_under(&cache).is_empty() && std::fs::read_dir(&cache).unwrap().count() > 0);
-    let opened: &[&str] = &["--bucket", &live, "--secrets-key", file];
+    let opened: &[&str] = &["--secrets-key", file];
     let (code, text) = given(&verify, opened);
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("60/60 actors"), "{text}");
     assert!(text.contains("60 encrypted objects opened"), "{text}");
     for (more, wanted, said) in [
-        (&[][..], 2, "Error: no verdict: 60 actors"),
+        (&[][..], 2, "Error: no verdict: 60 actors are encrypted"),
         (&["--digests-only"][..], 0, "by digest only"),
     ] {
         let (code, text) = given(&verify, more);
@@ -239,11 +309,11 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
     let (code, text) = given(&verify, opened);
     assert_eq!(code, Some(0), "{text}");
     assert!(text.contains("a backup command that was killed"), "{text}");
-    // An actor of the live app from the run: not yet, and for that reason.
+    // An actor of the live app from the run: staged encrypted, with the key.
     let one = [
         "actor",
         "restore",
-        "cart/a0",
+        "cart/alice",
         "--app",
         "acme/shop",
         "--bucket",
@@ -254,15 +324,24 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
         "1",
         "--no-wait",
     ];
+    let restores = format!("{prefix}/state/acme/shop/restores");
     let (code, text) = given(&one, &[]);
     assert_eq!(code, Some(1), "{text}");
     assert!(
-        text.contains("acme/shop is encrypted in this backup"),
+        text.contains(key.id()) && text.contains("--secrets-key"),
         "{text}"
     );
-    assert!(!text.contains("missing"), "{text}");
-    let asked = objects(&store, &format!("{prefix}/state/acme/shop/restores")).await;
-    assert!(asked.is_empty());
+    assert!(objects(&store, &restores).await.is_empty());
+    let (code, text) = given(&one, &["--secrets-key", file]);
+    assert_eq!(code, Some(0), "{text}");
+    let staged = objects(&store, &restores).await;
+    assert_eq!(staged.len(), 2);
+    for (at, body) in staged {
+        let sealed = matches!(peek(&body), Ok(Form::Sealed { number: 0, .. }));
+        assert_eq!(sealed, at.as_ref().ends_with(".ltx"), "{at}");
+        assert!(!shows(&body), "{at}");
+        store.delete(&at).await.unwrap();
+    }
     let (code, text) = given(&deep, &["--secrets-key", file]);
     assert_eq!(code, Some(0), "{text}");
     assert!(
@@ -273,7 +352,7 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
     nothing_plain("after success").await;
 
     // Another key, and none: named, and never the key itself.
-    let otherwise: &[&str] = &["--bucket", &live, "--secrets-key", other];
+    let otherwise: &[&str] = &["--secrets-key", other];
     for (args, more, code) in [
         (&create[..], &["--secrets-key", other][..], 1),
         (&create[..], &[][..], 1),
@@ -291,6 +370,8 @@ async fn s3_a_backup_of_an_encrypted_app_leaves_nothing_plain() {
             assert!(secret.len() >= 32 && !text.contains(secret));
         }
     }
+
+    restored(&store, &bucket, &base, (&key, file)).await;
 
     // It fails.
     let (at, mut body) = objects(&store, &format!("{prefix}/state")).await.remove(0);

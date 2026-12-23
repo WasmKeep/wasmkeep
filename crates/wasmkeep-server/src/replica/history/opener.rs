@@ -103,6 +103,18 @@ impl Opener {
         }
     }
 
+    /// For the app of `root`, its data keys at `keys` and not where its history
+    /// is: those that a backup run carries.
+    #[must_use]
+    pub fn with_keys(keys: StateKeys, root: &StateRoot, secrets: Vec<SecretsKey>) -> Self {
+        Self {
+            keys,
+            root: root.clone(),
+            secrets,
+            seen: Mutex::new(None),
+        }
+    }
+
     pub(super) const fn root(&self) -> &StateRoot {
         &self.root
     }
@@ -318,7 +330,7 @@ impl Opener {
         ))
     }
 
-    /// Opens a history object that was read whole from a backup: `object`
+    /// Opens a history object that was read whole, at `place`: `object`
     /// (`wal/...` or `snapshot/...`) of the actor of `class` whose encoded
     /// name is `encoded`. What is returned is an LTX file of at most `limit`
     /// bytes, its pages not checked yet.
@@ -327,39 +339,37 @@ impl Opener {
     /// [`Error::Corrupt`] for the object alone; [`Error::Refused`],
     /// [`Error::Denied`], [`Error::NeedsKey`] and [`Error::Bucket`] for the
     /// app and its keys.
-    pub async fn open_archived(
+    pub async fn open_read(
         &self,
         (class, encoded, object): (&str, &str, &str),
         bytes: Bytes,
         limit: u64,
+        place: Place,
     ) -> Result<Bytes, Error> {
         let name = ObjectName::history(&self.root, class, encoded, object);
         let path = self.history_key(class, encoded, object);
-        let opened = self
-            .open(&name, &path, bytes, limit, Place::Archive)
-            .await?;
+        let opened = self.open(&name, &path, bytes, limit, place).await?;
         Ok(match opened {
             Opened::Plain(ltx) | Opened::Sealed { ltx, .. } => ltx.into(),
         })
     }
 
-    /// Whether the object that starts with `first` (its first
-    /// [`PEEK_LEN`](sealed::PEEK_LEN) bytes) is sealed, for one that is not
-    /// read whole again because a backup holds it already. One whose data key
-    /// is not there, or does not open with what was given, is an error, as
-    /// when the object is opened.
+    /// Whether an object is sealed, for one that is not read again because a
+    /// backup holds it already, and says that its form is `form`. One whose
+    /// data key is not there, or does not open with what was given, is an
+    /// error, as when the object is opened.
     ///
     /// # Errors
-    /// As [`Self::open_archived`].
+    /// As [`Self::open_read`].
     pub async fn account(
         &self,
         (class, encoded, object): (&str, &str, &str),
-        first: &[u8],
+        form: Form,
         place: Place,
     ) -> Result<bool, Error> {
         let path = self.history_key(class, encoded, object);
         let corrupt = |e: SealedError| Error::Corrupt(format!("{path}: {e}"));
-        let Form::Sealed { number, id } = sealed::peek(first).map_err(corrupt)? else {
+        let Form::Sealed { number, id } = form else {
             let taken = match place {
                 Place::Live => self.taken(&path, false).await?,
                 Place::Archive => Accept::PlainToo,

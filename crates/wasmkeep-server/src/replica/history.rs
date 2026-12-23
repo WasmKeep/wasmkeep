@@ -225,6 +225,26 @@ pub async fn export_raw(
     .await
 }
 
+/// [`export_raw`] of the app of `opener`, which may be sealed.
+///
+/// # Errors
+/// Those of [`export`].
+pub async fn export_raw_with(
+    store: &Arc<dyn ObjectStore>,
+    opener: &Opener,
+    actor: &ActorAddress,
+    point: Point,
+    output: &Path,
+    max_bytes: u64,
+) -> Result<Export, Error> {
+    let options = Options {
+        max_bytes,
+        opener: Some(opener),
+        ..Default::default()
+    };
+    export_mode(store, opener.root(), actor, point, output, options, true).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn export_mode(
     store: &Arc<dyn ObjectStore>,

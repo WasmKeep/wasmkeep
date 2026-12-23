@@ -44,6 +44,12 @@ pub(crate) struct RestoreArgs {
     /// Restore a shard, the keeper or the directory of a sharded map though the map is not held, or to a moment in the middle of a split or a merge: acknowledged writes can be lost, and two shards can serve one range.
     #[arg(long)]
     accept_lost_writes: bool,
+    #[command(flatten)]
+    secrets: wasmkeep_cli::SecretsKeyArgs,
+    /// With --from: the secrets key file that the backup's app had, when it is
+    /// not the live one's. Repeatable.
+    #[arg(long = "from-secrets-key", value_name = "FILE", requires_all = ["from", "files"])]
+    from_secrets: Vec<std::path::PathBuf>,
 }
 
 /// The largest database the command reads.
@@ -157,8 +163,15 @@ async fn execute(
     );
     let path = storage.db_path(&class, &name);
     std::fs::create_dir_all(path.parent().context("scratch path has no parent")?)?;
+    // How the app stands, before anything is read of it: what is staged for an
+    // encrypted app is encrypted.
+    let secrets = args.secrets.load()?;
+    let opener = wasmkeep_cli::history_opener(&store, &root, secrets.clone()).await?;
+    let encrypted = opener.look().await?;
     let (export, source) = if let Some(archive) = &archive {
-        let (export, id) = wasmkeep_cli::backup::export_actor(
+        let mut opens = secrets.clone();
+        opens.extend(wasmkeep_cli::load_secrets_keys(&args.from_secrets)?);
+        let from = wasmkeep_cli::backup::export_actor(
             archive,
             args.run.as_deref(),
             &tenant,
@@ -167,12 +180,22 @@ async fn execute(
             &name,
             point,
             &path,
+            &opens,
+            (&store, &prefix),
         )
         .await?;
-        (export, format!("backup {id}"))
+        ensure!(
+            encrypted || !from.encrypted,
+            "{served} is encrypted in backup {}, and the live app is not: the actor would be \
+             written to the bucket in the clear. Restore the whole app, which is encrypted then \
+             (`wasmkeep backup restore`). Nothing was changed",
+            from.run
+        );
+        (from.export, format!("backup {}", from.run))
     } else {
+        wasmkeep_cli::print_warning(&opener).await;
         (
-            history::export_raw(&store, &root, &address, point, &path, LARGEST).await?,
+            history::export_raw_with(&store, &opener, &address, point, &path, LARGEST).await?,
             "live".to_owned(),
         )
     };
@@ -203,7 +226,7 @@ async fn execute(
         Ok(Some(member)) => Ok(Some(member)),
         // What it is now; not whether a change ran at the moment asked for.
         then => {
-            let now = read_at(&store, &root, &address, Point::Head, of()).await;
+            let now = read_at(&store, &opener, &address, Point::Head, of()).await;
             match now {
                 Ok(Some(mut m)) => {
                     m.changing = false;
@@ -224,7 +247,7 @@ async fn execute(
         let (class, map) = member.keeper();
         let keeper = wasmkeep_runtime::ActorAddress::new(&tenant, class, map)?;
         let list = restore_guard::Changes::of;
-        let changes = read_at(&store, &root, &keeper, Point::Head, list).await;
+        let changes = read_at(&store, &opener, &keeper, Point::Head, list).await;
         let moment = restore_guard::Moment {
             ms: match point {
                 Point::At(ms) => ms,
@@ -240,7 +263,7 @@ async fn execute(
                 *other = None;
                 continue;
             };
-            let then = read_at(&store, &root, &address, Point::At(ms), of()).await;
+            let then = read_at(&store, &opener, &address, Point::At(ms), of()).await;
             if !matches!(then, Ok(Some(m)) if !m.changing) {
                 *other = None;
             }
@@ -258,6 +281,12 @@ async fn execute(
     }
     let id = control::new_request_id();
     let key = control::checked_restore_key(&root, address.class(), address.name(), &id)?;
+    let staged = format!("{key}.ltx");
+    let bytes = if encrypted {
+        seal_staged(&store, &root, &secrets, &staged, bytes).await?
+    } else {
+        bytes
+    };
     let request = wasmkeep_cluster::actor_restore::Request {
         source: format!(
             "{source} {}:{}",
@@ -269,7 +298,6 @@ async fn execute(
         if_head,
     };
     // The database first: a node may read the request as soon as it is there.
-    let staged = format!("{key}.ltx");
     let filed = async {
         keys.put_large(&staged, bytes)
             .await
@@ -295,10 +323,37 @@ async fn execute(
     wait(args, &keys, &key, &id, Some(export.position)).await
 }
 
+/// The staged database of an app that is encrypted, sealed as the object
+/// `staged` under the app's current data key.
+async fn seal_staged(
+    store: &std::sync::Arc<dyn object_store::ObjectStore>,
+    root: &StateRoot,
+    secrets: &[wasmkeep_server::secrets::SecretsKey],
+    staged: &str,
+    ltx: Vec<u8>,
+) -> anyhow::Result<Vec<u8>> {
+    use wasmkeep_server::{sealed, state_keys::StateKeys};
+    let keys = StateKeys::new(store.clone(), root.prefix(), root.tenant(), root.app());
+    let current = keys.read_current(secrets).await?;
+    let (_, key) = current.context("the app's data keys are gone since they were read")?;
+    let folder = format!(
+        "{}/",
+        root.base(wasmkeep_cluster::state_root::Family::Restores)
+    );
+    let tail = staged
+        .strip_prefix(&folder)
+        .context("a restore request outside of the app")?;
+    Ok(sealed::seal(
+        &key,
+        &sealed::ObjectName::staged(root, tail),
+        ltx,
+    )?)
+}
+
 /// What `read` finds in an actor's database as it was at `point`.
 async fn read_at<T: Send + 'static>(
     store: &std::sync::Arc<dyn object_store::ObjectStore>,
-    root: &StateRoot,
+    opener: &history::Opener,
     address: &wasmkeep_runtime::ActorAddress,
     point: Point,
     read: impl FnOnce(&mut wasmkeep_storage::ActorDb) -> anyhow::Result<T> + Send + 'static,
@@ -315,7 +370,7 @@ async fn read_at<T: Send + 'static>(
     let (class, name) = (address.class().to_owned(), address.name().to_owned());
     let path = storage.db_path(&class, &name);
     std::fs::create_dir_all(path.parent().context("scratch path has no parent")?)?;
-    history::export_raw(store, root, address, point, &path, LARGEST).await?;
+    history::export_raw_with(store, opener, address, point, &path, LARGEST).await?;
     tokio::task::spawn_blocking(move || read(&mut storage.open(&class, &name)?)).await?
 }
 
@@ -393,7 +448,203 @@ async fn wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sealed_app;
     use clap::Parser;
+
+    type Store = std::sync::Arc<dyn object_store::ObjectStore>;
+
+    /// App `t/a` with an actor of one transaction, `c/n`, that holds 42.
+    async fn small_app() -> Store {
+        use object_store::{ObjectStoreExt as _, path::Path};
+        let store: Store = std::sync::Arc::new(object_store::memory::InMemory::new());
+        let temp = tempfile::tempdir().unwrap();
+        let state = wasmkeep_storage::StateDir {
+            dir: "actors".into(),
+            scratch: "scratch".into(),
+            tenant: "t".into(),
+        };
+        let config = wasmkeep_storage::StorageConfig::new(temp.path());
+        let storage = wasmkeep_storage::Storage::new(config, state);
+        let mut db = storage.open("c", "n").unwrap();
+        db.exec("CREATE TABLE data (n INTEGER)", &[]).unwrap();
+        db.exec("INSERT INTO data VALUES (42)", &[]).unwrap();
+        db.start_capture().unwrap();
+        let ltx = db.snapshot().unwrap().to_ltx(1, 1, 1).unwrap();
+        for (at, body) in [
+            ("apps/t/a/current", b"v1 1 3\n".to_vec()),
+            ("apps/t/a/v1/manifest", b"wasmkeep-manifest 1\n".to_vec()),
+            (
+                "state/t/a/actors/c/n/snapshot/0000000000000001-0000000000000001.ltx",
+                ltx,
+            ),
+        ] {
+            store.put(&Path::from(at), body.into()).await.unwrap();
+        }
+        store
+    }
+
+    /// Backs `t/a` up, as the command does.
+    async fn back_up(source: &Store, archive: &Store, key: Option<&std::path::Path>) {
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: wasmkeep_cli::backup::Command,
+        }
+        let mut args = vec![
+            "b",
+            "create",
+            "--bucket",
+            "s3://live",
+            "--to",
+            "s3://archive",
+        ];
+        args.extend(["--app", "t/a"]);
+        if let Some(key) = key {
+            args.extend(["--secrets-key", key.to_str().unwrap()]);
+        }
+        let cli = Cli::parse_from(args);
+        let late = std::time::Duration::ZERO;
+        wasmkeep_cli::backup::execute_with_stores(&cli.command, source, "", archive, "", late)
+            .await
+            .unwrap();
+    }
+
+    /// `actor restore c/n --from`, or of the live history.
+    async fn restore_actor(
+        live: &Store,
+        archive: Option<&Store>,
+        keys: &[&str],
+    ) -> anyhow::Result<()> {
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: RestoreArgs,
+        }
+        let mut args = vec!["restore", "c/n", "--bucket", "s3://live", "--no-wait"];
+        args.extend(match archive {
+            Some(_) => ["--from", "s3://archive"],
+            None => ["--txid", "1"],
+        });
+        args.extend(keys);
+        let cli = Cli::parse_from(args);
+        let archive = archive.map(|store| wasmkeep_cli::backup::ActorArchive {
+            store: store.clone(),
+            prefix: String::new(),
+            settle: wasmkeep_server::settle::Settle::new(),
+        });
+        let names = ["t", "a", "c", "n"].map(String::from);
+        let [t, a, c, n] = names;
+        let (live, none) = (live.clone(), String::new());
+        execute(
+            &cli.args,
+            archive,
+            live,
+            none,
+            t,
+            a,
+            c,
+            n,
+            Point::Head,
+            None,
+        )
+        .await
+    }
+
+    /// The staged databases of `t/a`: each key, relative to the app's
+    /// `restores/`, the object, and the size its request states.
+    async fn staged(live: &Store) -> Vec<(String, Vec<u8>, u64)> {
+        let keys = wasmkeep_cluster::object_store::ObjectStoreBucket::new(live.clone(), "");
+        let folder = "state/t/a/restores/";
+        let mut found = Vec::new();
+        for (key, _) in keys.list_keys(folder).await.unwrap() {
+            let Some(request) = key.strip_suffix(".ltx") else {
+                continue;
+            };
+            let body = keys.get_body(&key).await.unwrap().unwrap();
+            let request = keys.get_body(request).await.unwrap().unwrap();
+            let request = wasmkeep_cluster::actor_restore::Request::decode(&request).unwrap();
+            let tail = key.strip_prefix(folder).unwrap().to_owned();
+            found.push((tail, body, request.size));
+        }
+        found
+    }
+
+    /// What is staged for an app that is encrypted is encrypted, under its
+    /// current data key and as the object it is, from a run that is or from one
+    /// that is not, and from its own history. Without the key nothing is
+    /// staged; and nothing of an encrypted run goes, in the clear, into an app
+    /// that is not encrypted.
+    #[tokio::test]
+    async fn an_actor_of_an_encrypted_app_is_staged_encrypted() {
+        use wasmkeep_server::sealed::{Accept, ObjectName, Opened, open};
+        use wasmkeep_server::state_keys::Use;
+        let root = StateRoot::new("", "t", "a");
+        let dir = tempfile::tempdir().unwrap();
+        let (key, file) = sealed_app::secrets_key(dir.path(), "key");
+        let (_, other) = sealed_app::secrets_key(dir.path(), "other");
+        let [file, other] = [&file, &other].map(|file| file.to_str().unwrap());
+        let live = small_app().await;
+        let [plain, sealed]: [Store; 2] =
+            [(); 2].map(|()| std::sync::Arc::new(object_store::memory::InMemory::new()) as Store);
+        back_up(&live, &plain, None).await;
+        let keys = sealed_app::seal_app(&live, &root, &key, Use::SealedOnly).await;
+        back_up(&live, &sealed, Some(std::path::Path::new(file))).await;
+        // Later than the run: what is staged is under the newer key.
+        let own = std::slice::from_ref(&key);
+        keys.rotate(own, 0).await.unwrap();
+
+        for archive in [Some(&plain), Some(&sealed), None] {
+            for (given, word) in [
+                (&[][..], "none was given"),
+                (&["--secrets-key", other], "not with"),
+            ] {
+                let refused = restore_actor(&live, archive, given).await.unwrap_err();
+                let refused = format!("{refused:#}");
+                assert!(
+                    refused.contains(word) && refused.contains(key.id()),
+                    "{refused}"
+                );
+                assert!(staged(&live).await.is_empty());
+            }
+            restore_actor(&live, archive, &["--secrets-key", file])
+                .await
+                .unwrap();
+            let filed = staged(&live).await;
+            let [(tail, object, size)] = filed.as_slice() else {
+                panic!("{} staged", filed.len())
+            };
+            assert_eq!(object.len() as u64, *size);
+            let current = keys.read(own, 1).await.unwrap();
+            let name = ObjectName::staged(&root, tail);
+            let only = Accept::SealedOnly;
+            let opened = open([&current], &name, object.clone(), LARGEST, only);
+            let Opened::Sealed { number: 1, ltx } = opened.unwrap() else {
+                panic!("under another key")
+            };
+            assert!(wasmkeep_storage::ltx::decode(&ltx).is_ok());
+            // As no other object.
+            let name = ObjectName::staged(&root, &tail.replace("/6e/", "/6f/"));
+            assert!(open([&current], &name, object.clone(), LARGEST, only).is_err());
+            let bucket = wasmkeep_cluster::object_store::ObjectStoreBucket::new(live.clone(), "");
+            let request = tail.strip_suffix(".ltx").unwrap();
+            for tail in [request, tail] {
+                bucket
+                    .delete(&format!("state/t/a/restores/{tail}"))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let clear = small_app().await;
+        let refused = restore_actor(&clear, Some(&sealed), &["--secrets-key", file]).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("in the clear"), "{refused}");
+        assert!(staged(&clear).await.is_empty());
+        // From one that is not, as before.
+        restore_actor(&clear, Some(&plain), &[]).await.unwrap();
+        let filed = staged(&clear).await;
+        assert!(wasmkeep_storage::ltx::decode(&filed[0].1).is_ok());
+    }
 
     /// The time the command waits by default leaves room for the owner's
     /// own wait, for the listing that finds the last node (ten periods),
@@ -452,6 +703,8 @@ mod tests {
             wait: 0,
             no_wait: true,
             accept_lost_writes: false,
+            secrets: Default::default(),
+            from_secrets: Vec::new(),
         };
         let old = Path::from("nodes/old");
         store.put(&old, b"wasmkeep-node 3\nlive test\n0\nold\nhttp://old\n0.4.2\nt/a\n\n\nserving\n\ntake ends restore\n".to_vec().into()).await.unwrap();
@@ -564,6 +817,8 @@ mod tests {
             wait: 0,
             no_wait: true,
             accept_lost_writes: false,
+            secrets: Default::default(),
+            from_secrets: Vec::new(),
         };
         let restore = async || {
             let (kv, name) = ("kv".into(), "users.1".into());
@@ -636,6 +891,8 @@ mod tests {
                 wait: 0,
                 no_wait: true,
                 accept_lost_writes: false,
+                secrets: Default::default(),
+                from_secrets: Vec::new(),
             };
             let (t, a, none) = ("t".into(), "a".into(), String::new());
             let (class, actor) = ("notes".into(), "a".into());
@@ -685,6 +942,8 @@ mod tests {
             wait: 0,
             no_wait: false,
             accept_lost_writes: false,
+            secrets: Default::default(),
+            from_secrets: Vec::new(),
         };
         let run = || {
             execute(
@@ -787,6 +1046,8 @@ mod tests {
             wait: 5,
             no_wait: false,
             accept_lost_writes: false,
+            secrets: Default::default(),
+            from_secrets: Vec::new(),
         };
         wait(&args, &keys, &request, "0123456789abcdef", None)
             .await
@@ -813,6 +1074,8 @@ mod tests {
             wait: 5,
             no_wait: false,
             accept_lost_writes: false,
+            secrets: Default::default(),
+            from_secrets: Vec::new(),
         };
         let error = wait(
             &args,
@@ -848,6 +1111,8 @@ mod tests {
             wait: 0,
             no_wait: true,
             accept_lost_writes: false,
+            secrets: Default::default(),
+            from_secrets: Vec::new(),
         };
         assert!(
             execute(
