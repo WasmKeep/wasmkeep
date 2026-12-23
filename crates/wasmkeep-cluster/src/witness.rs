@@ -115,7 +115,10 @@ pub fn actor_valid(actor: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    Disk,
+    /// The disk refused: what was done, to which path, and the system's
+    /// error, for this node's own log. A call is answered `Failed`, never
+    /// with this text.
+    Disk(String),
     Poisoned,
     Corrupt,
     Invalid,
@@ -123,6 +126,21 @@ pub enum Error {
     Sealed,
     Conflict,
     Gap,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Disk(why) => why,
+            Self::Poisoned => "an earlier disk error left it refusing work until it is reopened",
+            Self::Corrupt => "it holds something this version cannot read",
+            Self::Invalid => "an invalid request",
+            Self::WrongStore => "another store was asked for",
+            Self::Sealed => "the tenure is sealed",
+            Self::Conflict => "it holds other bytes there",
+            Self::Gap => "the position does not follow what it holds",
+        })
+    }
 }
 
 /// A serialized adapter for one directory. `stage` creates a replacement

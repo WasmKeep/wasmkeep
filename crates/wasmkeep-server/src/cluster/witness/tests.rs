@@ -1253,3 +1253,62 @@ async fn a_call_between_two_steps_stops_the_sweep() {
     assert_eq!(w.sweep_with(age, read).await, SweepPass::default());
     assert_eq!(w.node.state().store.bytes(), left);
 }
+
+/// A store that cannot be opened says what was tried, on which path, and
+/// what the system answered: `Disk` alone stood for all of these.
+#[test]
+fn an_error_opening_the_store_names_its_cause() {
+    let why = |data: &Path, epoch: Option<&crate::apps::WitnessEpoch>| {
+        Witness::open_at(data, "t/shop", epoch)
+            .unwrap_err()
+            .to_string()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(dir.path()).unwrap();
+    let said = why(&data.join("gone"), None);
+    assert!(
+        said.contains("resolving") && said.contains("os error"),
+        "{said}"
+    );
+    // A file where the store's directory goes.
+    fs::write(data.join("witness"), b"").unwrap();
+    let said = why(&data, None);
+    let lock = data.join("witness/.lock");
+    let lock = lock.display().to_string();
+    assert!(
+        said.contains(&format!("opening {lock}: ")) && said.contains("os error"),
+        "{said}"
+    );
+    fs::remove_file(data.join("witness")).unwrap();
+    // A directory where the app's epoch goes.
+    let record = data.join("witness-apps/t/shop.epoch");
+    fs::create_dir_all(&record).unwrap();
+    let said = why(&data, Some(&epoch("first")));
+    assert!(
+        said.contains(&format!("reading {}: ", record.display())),
+        "{said}"
+    );
+}
+
+/// Another process on the same data directory: refused at once, and said.
+/// (A lock is held by an open file: a second one here is another's.)
+#[test]
+fn a_store_another_process_holds_is_refused_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("witness")).unwrap();
+    let theirs = File::create(dir.path().join("witness/.lock")).unwrap();
+    theirs.try_lock().unwrap();
+    let started = std::time::Instant::now();
+    let said = Witness::open(dir.path(), "t/shop").unwrap_err().to_string();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        said.contains("another process uses this data directory"),
+        "{said}"
+    );
+    drop(theirs);
+    Witness::open(dir.path(), "t/shop").unwrap();
+}
