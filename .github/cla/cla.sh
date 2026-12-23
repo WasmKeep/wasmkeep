@@ -222,9 +222,13 @@ collect() { # pr head
 # unmapped: co-author trailers that map to no account;
 # bots: bot accounts not exempt (they cannot sign);
 # unsigned: people neither exempt nor in the store, matched by account id.
+# The names are for the summary, which is Markdown: a trailer's text is its
+# author's, so all but an account's own form is shown as code, cut short.
 judge() {
   jq -n --slurpfile c "$work/contributors.jsonl" --slurpfile cla "$work/cla.json" \
     --arg exempt "${EXEMPT_IDS:-}" '
+    def code: gsub("[`\\p{C}]"; "?") | .[0:80] | if . == "" then "(no name)" else "`\(.)`" end;
+    def account: if test("\\A[A-Za-z0-9_-]+(\\[bot\\])?\\z") then "@\(.)" else code end;
     ($exempt | split(" ") | map(select(. != "") | tonumber)) as $exempt
     | ([$cla[0].signedContributors[].id]) as $signed
     | ([$c[] | select(.id != null)] | unique_by(.id)
@@ -232,10 +236,10 @@ judge() {
     | {
         unlinked: [$c[] | select(.kind == "author" and .id == null) | .sha[0:12]] | unique,
         unmapped: [$c[] | select(.kind == "coauthor" and .id == null)
-                   | "\(.name) (commit \(.sha[0:12]))"] | unique,
-        bots: [$rest[] | select(.type == "Bot") | .login],
+                   | "\(.name | code) (commit \(.sha[0:12]))"] | unique,
+        bots: [$rest[] | select(.type == "Bot") | .login | account],
         unsigned: [$rest[] | select(.type != "Bot")
-                   | select(.id as $i | $signed | index([$i]) | not) | .login]
+                   | select(.id as $i | $signed | index([$i]) | not) | .login | account]
       }' > "$work/result.json"
 }
 
@@ -345,8 +349,8 @@ report() { # pr head
   {
     echo "## Contributor License Agreement (#$pr)"
     echo
-    jq -r '.unsigned[] | "- @\(.) has not signed the CLA yet."' "$work/result.json"
-    jq -r '.bots[] | "- @\(.) is a bot that is not exempt; bots cannot sign, so a maintainer has to exempt it."' "$work/result.json"
+    jq -r '.unsigned[] | "- \(.) has not signed the CLA yet."' "$work/result.json"
+    jq -r '.bots[] | "- \(.) is a bot that is not exempt; bots cannot sign, so a maintainer has to exempt it."' "$work/result.json"
     jq -r '.unlinked[] | "- Commit \(.) has an author email linked to no GitHub account, so its author cannot be checked."' "$work/result.json"
     jq -r '.unmapped[] | "- The Co-authored-by trailer of \(.) does not name a GitHub account through its no-reply address, so the co-author cannot be checked."' "$work/result.json"
     echo
