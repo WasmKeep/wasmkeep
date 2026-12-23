@@ -374,7 +374,11 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   without a cluster listener are not used (their actors get a 503 from
   this node), and TLS peers are never reached in plaintext. The forwarded
   header gives no privilege on any port: it only stops a request being
-  forwarded again.
+  forwarded again. On the public port of a node that refuses plaintext, and
+  of a node without a cluster, where no node forwards anything, what a
+  client sends under the forward's names is removed first: the request is
+  routed, counted by the ingress limits and seen by the actor as if it had
+  none.
 - An app is two prefixes, `apps/<tenant>/<app>/` (deploys and secrets)
   and `state/<tenant>/<app>/` (its actors' state), so several apps of one
   tenant can share a bucket prefix without sharing an actor

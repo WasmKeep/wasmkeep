@@ -69,6 +69,19 @@ async fn node_with(
     mode: Mode,
     plaintext: ClusterPlaintext,
 ) -> Node {
+    let limits = wasmkeep_server::apps::limits::Policies::new();
+    node_limited(id, data, store, mode, plaintext, limits).await
+}
+
+/// [`node_with`], with the app's ingress limits.
+async fn node_limited(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    mode: Mode,
+    plaintext: ClusterPlaintext,
+    limits: wasmkeep_server::apps::limits::Policies,
+) -> Node {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let runtime = Runtime::new(&RuntimeConfig {
@@ -82,6 +95,7 @@ async fn node_with(
     let mut rules = wasmkeep_server::AccessRules::default();
     rules.set("u", wasmkeep_server::Access::Internal);
     config.access = rules;
+    config.limits = limits;
     let plain = if mode == Mode::TlsOnly {
         "http://127.0.0.1:9".to_owned()
     } else {
@@ -708,8 +722,8 @@ async fn refuse_mode_honours_node_calls_on_the_cluster_port_only() {
 
     // A request with the forwarded header (as a client could send, or a
     // plain node forwarding) is any client's request on the public port:
-    // the internal class stays closed, an open one is served, and it is
-    // not forwarded again (b does not own on-a: 503).
+    // the internal class stays closed, an open one is served, and an actor
+    // another node holds is reached there.
     let forwarded = |path: &str| {
         format!(
             "POST {path} HTTP/1.1\r\nHost: n\r\nContent-Length: 0\r\nx-wasmkeep-forwarded: 1\r\n\
@@ -722,8 +736,89 @@ async fn refuse_mode_honours_node_calls_on_the_cluster_port_only() {
     assert_eq!(r, (200, "none".to_owned()));
     place(a.addr, "on-a").await;
     let r = public(b.addr, forwarded("/actor/t/on-a/fired")).await;
-    assert_eq!(r.0, 503, "{}", r.1);
+    assert_eq!(r, (200, "0".to_owned()));
     alive.store(false, Ordering::SeqCst);
+}
+
+/// This process's bucket reads of ownership records so far.
+fn owner_reads() -> u64 {
+    wasmkeep_server::metrics::render(wasmkeep_server::metrics::Gauges::default())
+        .lines()
+        .filter(|l| {
+            l.starts_with("wasmkeep_bucket_requests_total{")
+                && l.contains("operation=\"get\"")
+                && l.contains("family=\"owners\"")
+        })
+        .map(|l| l.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+        .sum()
+}
+
+/// In refuse mode the marks a node puts on a forward mean nothing on the
+/// public port: the app's ingress limits count the request, the actor's
+/// owner is not read again for each one, and the actor sees none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn forward_marks_on_the_public_port_are_a_clients_text() {
+    use wasmkeep_server::apps::limits::{Policies, Policy};
+    let limits: Policies = [(
+        "ingress".to_owned(),
+        Policy::parse("/actor/t/on-a/*", "ip", None, "1/h", 1).unwrap(),
+    )]
+    .into();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let refuse = ClusterPlaintext::Refuse;
+    let a = node_limited("a", da.path(), &store, Mode::Both, refuse, limits.clone()).await;
+    let b = node_limited("b", db.path(), &store, Mode::Both, refuse, limits).await;
+    settle().await;
+    let marked = |addr: SocketAddr, path: &'static str| async move {
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: n\r\nx-wasmkeep-forwarded: mine\r\n\
+             x-wasmkeep-app: default/default\r\nx-wasmkeep-admitted: v4 1 a b c\r\n\
+             Connection: close\r\n\r\n"
+        );
+        exchange(TcpStream::connect(addr).await.unwrap(), &request).await
+    };
+
+    // The actor sees nothing of the client's mark: none where the client
+    // reaches its node, the one b set on a real hop.
+    place(a.addr, "free").await;
+    let seen = "/actor/t/free/header?name=x-wasmkeep-forwarded";
+    assert_eq!(marked(a.addr, seen).await, (200, "none".to_owned()));
+    assert_eq!(marked(b.addr, seen).await, (200, "1".to_owned()));
+
+    // One request an hour, spent here: every marked one is counted.
+    place(a.addr, "on-a").await;
+    let before = owner_reads();
+    for _ in 0..30 {
+        let r = marked(b.addr, "/actor/t/on-a/fired").await;
+        assert_eq!(r.0, 429, "{}", r.1);
+    }
+    let reads = owner_reads() - before;
+    assert!(reads < 15, "{reads} reads of the owner for 30 requests");
+}
+
+/// The same without a cluster: the actor does not see the client's mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_alone_gives_an_actor_no_forwarded_mark() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(&RuntimeConfig {
+        max_instances: 4,
+        ..RuntimeConfig::default()
+    })
+    .unwrap();
+    let component = runtime.compile(test_actor_wasm()).unwrap();
+    let classes = vec![("t".into(), component, test_actor_wasm().to_vec())];
+    let service = ActorService::new(runtime, ActorConfig::new(dir.path()), classes).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(wasmkeep_server::serve(listener, service, async {
+        let _ = stopped.await;
+    }));
+    let request = "GET /actor/t/x/header?name=x-wasmkeep-forwarded HTTP/1.1\r\nHost: n\r\n\
+                   x-wasmkeep-forwarded: mine\r\nConnection: close\r\n\r\n";
+    let r = exchange(TcpStream::connect(addr).await.unwrap(), request).await;
+    assert_eq!(r, (200, "none".to_owned()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

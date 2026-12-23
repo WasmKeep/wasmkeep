@@ -399,7 +399,9 @@ updated afterwards. `undrain` returns it to `serving`.
 **Found while reviewing, left as is:**
 
 - A client can send `x-wasmkeep-forwarded` itself on the public port. Only
-  that client's own request is affected (it can get a 503).
+  that client's own request is affected (it can get a 503). Since 0.18.0 it
+  is removed there, unless the node takes plain HTTP from other nodes
+  (`--cluster-plaintext accept`).
 
 ## Tests
 
