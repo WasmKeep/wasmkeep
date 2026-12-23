@@ -251,6 +251,9 @@ async fn idle_actors_hibernate_and_wake_on_the_next_event() {
 async fn no_event_is_lost_when_it_races_hibernation() {
     // A 1 ms idle timeout makes actors hibernate constantly while events
     // keep arriving at about that interval: every event must still run.
+    // Every 500 events the submitter waits for all of them to go: on a slow
+    // machine the next event can always be queued before an actor is idle,
+    // and none would ever hibernate.
     let f = fixture(MailboxConfig {
         idle_timeout: Duration::from_millis(1),
         ..MailboxConfig::default()
@@ -260,7 +263,12 @@ async fn no_event_is_lost_when_it_races_hibernation() {
         let a = addr(&format!("a{}", i % 3));
         f.mailboxes.submit(&a, increment).await.unwrap();
         ok += 1;
-        if i % 7 == 0 {
+        if i % 500 == 499 {
+            assert!(
+                f.mailboxes.drained(Duration::from_secs(10)).await,
+                "the actors never hibernated while idle"
+            );
+        } else if i % 7 == 0 {
             tokio::time::sleep(Duration::from_micros(900 + (i % 5) * 100)).await;
         }
     }
@@ -1236,6 +1244,9 @@ async fn a_waiter_held_back_for_an_older_one_still_asks_for_a_slot() {
             .submit(&addr(name), |_| Box::pin(async {}))
             .await
             .unwrap();
+        // It answers before it counts as idle. `first` is not polled, so
+        // it asks only once, now: both must be idle by then, `held` first.
+        wait_until_idle(&mailboxes, &addr(name)).await;
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let busy = Arc::new(Notify::new());
@@ -1692,7 +1703,7 @@ fn an_actor_spawned_while_the_runtime_shuts_down_does_not_deadlock() {
     assert_eq!(resident, 0, "the dropped actor stayed registered");
 }
 
-async fn wait_until_idle(mailboxes: &Mailboxes<Counter>, address: &ActorAddress) {
+async fn wait_until_idle<S: Send + 'static>(mailboxes: &Mailboxes<S>, address: &ActorAddress) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while mailboxes.busy(address) {
             tokio::task::yield_now().await;
@@ -1726,6 +1737,36 @@ async fn a_job_reply_precedes_the_mailbox_becoming_idle() {
     assert!(busy_after_reply, "the Finished observer still runs");
     wait_until_idle(&f.mailboxes, &a).await;
     assert!(!f.mailboxes.busy(&a));
+}
+
+/// A caller that waits for a slot, refused after the only resident answered
+/// its own caller and before it counts as idle: nobody could be asked to go
+/// then, so the resident going idle must wake the caller, which asks again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiter_refused_between_the_reply_and_idle_is_woken() {
+    let f = fixture(MailboxConfig {
+        max_resident: 1,
+        ..MailboxConfig::default()
+    });
+    let a = addr("finishing");
+    let (release, wait) = std::sync::mpsc::channel();
+    let gate = std::sync::Mutex::new(Some(wait));
+    f.mailboxes.observe_jobs(move |_, _, timing| {
+        if matches!(timing, wasmkeep_runtime::JobTiming::Finished { .. })
+            && let Some(wait) = gate.lock().unwrap().take()
+        {
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    });
+    assert_eq!(f.mailboxes.submit(&a, increment).await.unwrap(), 1);
+    // Its first try is made here, before it is polled.
+    let waiting = f
+        .mailboxes
+        .submit_wait(&addr("b"), Duration::from_secs(5), increment);
+    assert_eq!(f.mailboxes.leaving(), 0, "asked while still busy");
+    release.send(()).unwrap();
+    assert_eq!(waiting.await.expect("sat out its wait"), 1);
+    assert!(!f.mailboxes.contains(&a));
 }
 
 /// ADR 0057: what a pass of moves by load reads of an actor. Busy while a
