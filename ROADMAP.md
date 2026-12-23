@@ -58,6 +58,9 @@ In no fixed order, and with no date:
 - **Actor state encrypted in the bucket**, per app and opt-in
   ([ADR 0051](docs/adr/0051-actor-state-encrypted-in-the-bucket.md), proposed).
   Its first pieces are in the sources; no release encrypts anything yet.
+- **An app's files encrypted too**, after its actor state
+  ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
+  Until then, files stay readable in the bucket.
 - **A limit on the computation of a single SQL row,** which no budget stops today
   ([security](docs/security.md)).
 - **Alerts:** a node that tells you when something needs you. This needs a design
