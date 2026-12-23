@@ -60,6 +60,11 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 
 ### Fixed
 
+- **`wasmkeep backup restore --abort` no longer opens the app while one of its
+  deletions can still land.** One the bucket did not answer, then sent again,
+  could remove a key that a node started right after had written again. The
+  command now waits first, up to 40 seconds, and only after a request without
+  an answer ([#944](https://github.com/WasmKeep/wasmkeep/pull/944)).
 - **A drain ends however long an actor's queue is.** With 30 s or more of
   events always waiting, a node could try to hand an actor over again and
   again and never report `drained`. The hand-over now keeps its place in the

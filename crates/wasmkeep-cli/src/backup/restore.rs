@@ -924,6 +924,15 @@ async fn execute_in(
                 }
                 nodes(args, target, tp).await?;
             }
+            // Once the fence is gone a node may start in the emptied root: no
+            // deletion of this command may land after it, on a key written
+            // again since.
+            wait_settled(
+                &settle,
+                late_ms,
+                "A write of this abort got no answer: removing the restore's fence in",
+            )
+            .await;
             target.delete(&Key::from(fence.as_str())).await?;
             announce_done(target, tp, &args.app).await;
             Ok::<_, anyhow::Error>(())

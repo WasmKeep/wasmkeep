@@ -490,7 +490,9 @@ ended. A restore that ends this way says so on stderr.
 A restore into an empty root of a stopped cluster therefore runs for as long
 as its copy and verification take.
 A restore right after the app's nodes stopped still waits up to 41 seconds
-after the bucket stored their last lease write. `--abort` keeps its two fixed 40 second waits, below.
+after the bucket stored their last lease write. `--abort` keeps its two fixed 40
+second waits, below, and from 0.18.0 settles before it removes `restoring`, as
+a restore does.
 
 ### How long a restore takes
 
@@ -628,7 +630,8 @@ opens. Abort uses the mode recorded in the journal, regardless of the supplied
 checks for live nodes again before deleting the selected `state/<tenant>/<app>/`
 contents and, for `--deploy backup`, its deploy and secrets. `--deploy keep`
 preserves the existing deploy and secrets. The `restored` cache invalidation
-marker and app lifecycle markers remain. It removes `restoring` last and holds
+marker and app lifecycle markers remain. It removes `restoring` last, once no
+deletion it sent can land late on what a node writes next, and holds
 the lock for another 40 seconds before release. No archive access is needed.
 After the fence opens, abort is no longer available. Never expose
 partly copied state by deleting `restoring`. If an in-place undo archive is
