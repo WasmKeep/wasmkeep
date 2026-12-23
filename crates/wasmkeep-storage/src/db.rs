@@ -458,6 +458,10 @@ pub struct ActorDb {
 
 impl Drop for ActorDb {
     fn drop(&mut self) {
+        // SQLite rolls back what is still open as the last step of a close,
+        // after it freed what the hook owns: without this, it would call
+        // the hook on freed memory.
+        let _ = self.conn.rollback_hook(None::<fn()>);
         // Do not double-panic during unwinding. NO_CKPT_ON_CLOSE still keeps
         // the WAL in place; a failed hold must be restored from its head.
         if !std::thread::panicking() {
@@ -2953,6 +2957,29 @@ mod tests {
         db.end_event().unwrap();
         let left = db.query("SELECT x FROM t", &[]).unwrap();
         assert_eq!(left.values, vec![vec![SqlValue::Integer(1)]]);
+    }
+
+    /// As at a crash, or a guest cut off: the last thing SQLite does with
+    /// the connection is to roll back, past what the rollback hook owned.
+    #[test]
+    fn a_database_closes_with_a_transaction_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::StorageConfig::new(dir.path());
+        let mut db = open(config.clone());
+        db.exec("CREATE TABLE t (x)", &[]).unwrap();
+        db.end_event().unwrap();
+        for begin in ["BEGIN", "BEGIN IMMEDIATE", "SAVEPOINT s"] {
+            db.exec(begin, &[]).unwrap();
+            db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+            assert!(db.in_transaction());
+            let stops = Arc::clone(&db.guest_stops);
+            drop(db);
+            assert!(!stops.rolled_back.load(Ordering::Relaxed), "{begin}");
+            assert_eq!(Arc::strong_count(&stops), 1, "{begin}");
+            db = open(config.clone());
+            let left = db.query("SELECT count(*) FROM t", &[]).unwrap();
+            assert_eq!(left.values, vec![vec![SqlValue::Integer(0)]], "{begin}");
+        }
     }
 
     /// A statement that fails outside a transaction leaves none open, which
