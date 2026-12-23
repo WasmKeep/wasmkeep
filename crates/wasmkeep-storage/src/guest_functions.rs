@@ -1,5 +1,5 @@
-//! The host's `instr`, `replace`, two-argument `trim`, `ltrim` and
-//! `rtrim`, and `like` and `glob` (the `LIKE` and `GLOB` operators), in
+//! The host's `instr`, `replace`, two-argument `trim`, `ltrim`, `rtrim` and
+//! `unhex`, and `like` and `glob` (the `LIKE` and `GLOB` operators), in
 //! place of SQLite's own, on every connection that runs a guest's SQL or
 //! schema: guest connections, and the offline ones of [`crate::readonly`]
 //! (whose `integrity_check` recomputes a guest's indexes).
@@ -636,6 +636,83 @@ fn like(
     let matched = pattern_compare(c_str(&p), c_str(&s), w, escape, &mut meter)?;
     Ok(Some(i64::from(matched)))
 }
+/// A set of characters to skip this long or shorter is read for each one.
+const SHORT_SET: usize = 64;
+
+/// The characters of `unhex`'s second argument.
+struct SkipSet<'a> {
+    text: &'a [u8],
+    /// A bit for each character of Unicode that is in `text`, made when one
+    /// is first looked for in a long set.
+    bits: Vec<u64>,
+}
+
+impl SkipSet<'_> {
+    const LAST: u32 = 0x0010_FFFF;
+
+    fn contains(&mut self, c: u32, meter: &mut Meter<'_>) -> Result<bool> {
+        // SQLite also reads characters past the last of Unicode from
+        // malformed text: they have no bit.
+        if self.text.len() > SHORT_SET && c <= Self::LAST {
+            if self.bits.is_empty() {
+                self.bits = vec![0; (Self::LAST as usize + 1).div_ceil(64)];
+                let mut i = 0;
+                while i < self.text.len() {
+                    let c = utf8_read(self.text, &mut i, meter)?;
+                    if c <= Self::LAST {
+                        self.bits[c as usize / 64] |= 1 << (c % 64);
+                    }
+                }
+            }
+            return Ok(self.bits[c as usize / 64] >> (c % 64) & 1 == 1);
+        }
+        let mut i = 0;
+        while i < self.text.len() {
+            if utf8_read(self.text, &mut i, meter)? == c {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// `unhex(x, skip)`: SQLite's `unhexFunc` with two arguments, which looks
+/// for each character that is not a digit in all of `skip`.
+fn unhex(ctx: &Context<'_>, budget: &Budget) -> Result<Option<Vec<u8>>> {
+    let (Some((hex, _)), Some((skip, _))) = (text_arg(ctx, 0)?, text_arg(ctx, 1)?) else {
+        return Ok(None);
+    };
+    let hex = c_str(&hex);
+    let mut skip = SkipSet {
+        text: &skip,
+        bits: Vec::new(),
+    };
+    let digit = |b: u8| {
+        char::from(b)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut meter = Meter { budget, work: 0 };
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let mut i = 0;
+    while let Some(&b) = hex.get(i) {
+        let Some(high) = digit(b) else {
+            let c = utf8_read(hex, &mut i, &mut meter)?;
+            if !skip.contains(c, &mut meter)? {
+                return Ok(None);
+            }
+            continue;
+        };
+        // The pair's second digit follows at once.
+        let Some(low) = hex.get(i + 1).and_then(|&b| digit(b)) else {
+            return Ok(None);
+        };
+        out.push(high << 4 | low);
+        i += 2;
+    }
+    Ok(Some(out))
+}
+
 /// Installs the functions on a guest connection. `max_len` and
 /// `max_pattern` are its `SQLITE_LIMIT_LENGTH` and
 /// `SQLITE_LIMIT_LIKE_PATTERN_LENGTH`.
@@ -658,6 +735,8 @@ pub(crate) fn register(
         let b = budget.clone();
         conn.create_scalar_function(name, 2, flags, move |ctx| trim(ctx, &b, Sides(sides)))?;
     }
+    let b = budget.clone();
+    conn.create_scalar_function("unhex", 2, flags, move |ctx| unhex(ctx, &b))?;
     // The `LIKE` and `GLOB` operators call these. `PRAGMA
     // case_sensitive_like` would put SQLite's own back: the guest
     // connection's authorizer refuses it, and the offline connections run

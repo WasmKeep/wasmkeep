@@ -585,6 +585,63 @@ fn is_reserved(name: &str) -> bool {
         .is_some_and(|p| p.eq_ignore_ascii_case(RESERVED_PREFIX))
 }
 
+/// Whether `stmt` writes and returns rows (`RETURNING`). SQLite makes all
+/// of its changes before it gives the first row, and keeps them if the
+/// statement is then dropped.
+fn returning(stmt: &rusqlite::Statement<'_>) -> bool {
+    stmt.column_count() != 0 && !stmt.readonly()
+}
+
+/// Undoes a [`returning`] statement whose rows the host gives up on.
+/// Inside the guest's transaction, with a savepoint around it. By itself it
+/// needs none: interrupted between two rows, SQLite rolls it back.
+struct Savepoint<'c>(Option<&'c Connection>);
+
+impl<'c> Savepoint<'c> {
+    fn before(conn: &'c Connection, writes: bool) -> Result<Self, SqlError> {
+        if !writes || conn.is_autocommit() {
+            return Ok(Self(None));
+        }
+        conn.prepare_cached("SAVEPOINT _wasmkeep_returning")?
+            .execute([])?;
+        Ok(Self(Some(conn)))
+    }
+
+    /// The statement ended by itself. Its transaction may have too, with
+    /// the savepoint.
+    fn keep(self) -> Result<(), SqlError> {
+        if let Some(conn) = self.0.filter(|conn| !conn.is_autocommit()) {
+            conn.prepare_cached("RELEASE _wasmkeep_returning")?
+                .execute([])?;
+        }
+        Ok(())
+    }
+
+    /// `rows` gave at least one row and is not read further.
+    fn undo(self, conn: &Connection, mut rows: rusqlite::Rows<'_>) -> Result<(), SqlError> {
+        let undone = match self.0 {
+            Some(conn) => {
+                drop(rows);
+                conn.execute_batch("ROLLBACK TO _wasmkeep_returning; RELEASE _wasmkeep_returning")?;
+                true
+            }
+            // The flag is for statements that run: it stops this one's next
+            // step, and SQLite clears it before the next statement.
+            None => {
+                conn.get_interrupt_handle().interrupt();
+                rows.next().is_err()
+            }
+        };
+        if undone {
+            return Ok(());
+        }
+        Err(SqlError::new(
+            crate::SqlErrorKind::Internal,
+            "the statement's result is too large, and its writes could not be undone",
+        ))
+    }
+}
+
 /// Has the progress handler watch the WAL while `stmt` runs, if it may
 /// write and the WAL is capped; [`ActorDb::guest`] clears it afterwards.
 fn watch_wal(stmt: &rusqlite::Statement<'_>, limit: Option<&(Arc<Path>, u64)>, cap: &AtomicU64) {
@@ -1320,6 +1377,11 @@ impl ActorDb {
         self.guest(|conn| {
             let stmt = prepare_guest(conn, sql, &ddl_seen)?;
             let mut stmt = refuse_writes_if(|| wal_over(wal.as_ref()), why, stmt)?;
+            // Before its first step: by then it has made every change, and
+            // the error for its rows would leave them made.
+            if returning(&stmt) {
+                return Err(rusqlite::Error::ExecuteReturnedResults.into());
+            }
             watch_wal(&stmt, wal.as_ref(), &wal_cap);
             let changed = stmt.execute(bind(params))?;
             Ok(u64::try_from(changed).unwrap_or(u64::MAX))
@@ -1635,7 +1697,9 @@ impl ActorDb {
         }
     }
 
-    /// Runs one statement and returns its rows.
+    /// Runs one statement and returns its rows. A write (`RETURNING`) whose
+    /// rows are more than the result may hold writes nothing; inside the
+    /// guest's transaction, that statement alone is undone.
     pub fn query(&mut self, sql: &str, params: &[SqlValue]) -> Result<Rows, SqlError> {
         self.check_call(sql, params)?;
         let max = self.max_result_bytes;
@@ -1667,9 +1731,11 @@ impl ActorDb {
             let width = stmt.column_count();
             let mut columns = Vec::with_capacity(width);
             columns.extend(stmt.column_names().map(String::from));
+            let writes = returning(&stmt);
+            let undo = Savepoint::before(conn, writes)?;
             let mut rows = stmt.query(bind(params))?;
             let mut values = Vec::new();
-            while let Some(row) = rows.next()? {
+            let mut read = |row: &rusqlite::Row<'_>| {
                 charge(RESULT_ROW_OVERHEAD)?;
                 for _ in 0..width {
                     charge(RESULT_CELL_OVERHEAD)?;
@@ -1707,6 +1773,28 @@ impl ActorDb {
                     };
                     out.push(value);
                 }
+                Ok::<_, SqlError>(out)
+            };
+            loop {
+                let out = match rows.next() {
+                    Ok(None) => break,
+                    Ok(Some(row)) => read(row),
+                    // SQLite undid the statement, or the transaction.
+                    Err(e) => {
+                        drop(rows);
+                        undo.keep()?;
+                        return Err(e.into());
+                    }
+                };
+                let out = match out {
+                    Ok(out) => out,
+                    Err(e) => {
+                        if writes {
+                            undo.undo(conn, rows)?;
+                        }
+                        return Err(e);
+                    }
+                };
                 // Avoid Vec's minimum initial capacity of four; explicit
                 // doubling keeps spare row slots within RESULT_ROW_OVERHEAD.
                 if values.len() == values.capacity() {
@@ -1714,6 +1802,8 @@ impl ActorDb {
                 }
                 values.push(out);
             }
+            drop(rows);
+            undo.keep()?;
             Ok(Rows { columns, values })
         })
     }
