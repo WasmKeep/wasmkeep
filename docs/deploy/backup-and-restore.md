@@ -151,7 +151,7 @@ runs from complete runs and reports failed actors. A partial run exits nonzero,
 and verification refuses it. A missing object, invalid chunk, corrupted LTX
 or mismatched head/checksum also causes verification to fail. `--run ID`
 selects an older run; `--sample N` checks a random subset and explicitly
-records partial verification. Use full verification before a restore drill.
+records partial verification (of files too, below). Use full verification before a restore drill.
 
 Threat model: verify detects corruption and inconsistent edits. Protected
 chunk and app records bind expected actor membership and copied/failed status.
@@ -192,11 +192,27 @@ names. A file unchanged since the last run (same key, size and ETag) is
 carried over without a read; a file larger than 16 MiB is spooled to
 `--cache` (or the system's temporary directory) while its digest is
 computed. A file deleted between the listing and its read is left out;
-any other failure to read one fails the run. `backup verify` checks
-that every file's and every asset's object is in the archive, and
-`backup prune` keeps every digest a kept run names. The sweep records
-and the hourly count of the running cluster are never copied, nor the
-markers a deploy of assets leaves.
+any other failure to read one fails the run. `backup prune` keeps every
+digest a kept run names. The sweep records and the hourly count of the
+running cluster are never copied, nor the markers a deploy of assets
+leaves.
+
+**`backup verify` downloads every file** (from 0.18.0) and compares its
+content with the digest `backup create` took as it copied it, a part of
+at most 16 MiB in memory at a time. That costs the bucket's egress for all of
+them: with `--skip-file-bodies` it only checks that each file is there, with
+its size, which finds neither a damaged byte nor two files of one size put in
+each other's place. `--sample N` reads the content of N files of each app, and
+checks the others by size. The last line and the report
+(`runs/<id>/verified`: `files`, `file_bodies`) say how many were read.
+Up to 0.17 `verify` never read a file: run it again on an archive you
+count on. Assets, whose content it always read, are not concerned.
+
+**A restore refuses a damaged file, but late.** It compares each file with its
+digest as it copies it, and never writes a damaged one. That is after the
+actors' histories, and in place after the old state was removed: the app stays
+fenced until the file is repaired in the archive, or the undo run restored.
+Run a full `backup verify` before a restore in place.
 
 `backup restore` writes the files back after the actors' history and
 before the app is opened, under the restored app's new file epoch
@@ -650,7 +666,8 @@ preserves the existing deploy and secrets. The `restored` cache invalidation
 marker and app lifecycle markers remain. It removes `restoring` last, once no
 deletion it sent can land late on what a node writes next, and holds
 the lock for another 40 seconds before release. No archive access is needed.
-After the fence opens, abort is no longer available. Never expose
+After the fence opens, abort is no longer available: it says that no
+restore is in progress, and changes nothing. Never expose
 partly copied state by deleting `restoring`. If an in-place undo archive is
 unavailable after clearing, restore its access or recover the missing archive
 objects first; neither `--abort` nor `--force` can reconstruct missing data.

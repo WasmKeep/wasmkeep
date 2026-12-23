@@ -122,8 +122,12 @@ pub struct Verify {
     from: String,
     #[arg(long)]
     run: Option<String>,
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    /// Verify only N actors, and the content of N files of each app, at random.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     sample: Option<u64>,
+    /// Do not download the files' content: only check that each is there, with its size. The report says so.
+    #[arg(long)]
+    skip_file_bodies: bool,
 }
 mod files;
 mod lanes;
@@ -626,9 +630,34 @@ struct RestoreSides {
     target: Store,
     tp: String,
 }
+/// The archive `actor restore --from` reads, with what its client saw: the
+/// reads slow down when the bucket asks for it ([`export_actor`]).
+#[derive(Debug)]
+pub struct ActorArchive {
+    /// The archive's store.
+    pub store: Store,
+    /// Its prefix in the bucket.
+    pub prefix: String,
+    /// What [`Observed`] records of its requests.
+    pub settle: Arc<wasmkeep_server::settle::Settle>,
+}
+/// The archive of `actor restore --from`, under the environment's settings.
+/// Sends no request.
+///
+/// # Errors
+/// An invalid URL or setting.
+pub fn open_actor_archive(from: &str) -> anyhow::Result<ActorArchive> {
+    let settle = wasmkeep_server::settle::Settle::new();
+    let (store, prefix) = open_observed(from, &settle)?;
+    Ok(ActorArchive {
+        store,
+        prefix,
+        settle,
+    })
+}
 /// The two sides of `actor restore --from ARCHIVE --from-env FILE`, opened
-/// and checked as `backup restore`'s are: the archive's store and prefix,
-/// then the live bucket's. Sends no request.
+/// and checked as `backup restore`'s are: the archive, then the live bucket's
+/// store and prefix. Sends no request.
 ///
 /// # Errors
 /// What `backup restore --from-env` refuses.
@@ -636,10 +665,16 @@ pub fn open_actor_restore(
     from: &str,
     from_env: &std::path::Path,
     bucket: &str,
-) -> anyhow::Result<((Store, String), (Store, String))> {
+) -> anyhow::Result<(ActorArchive, (Store, String))> {
     let environment = Settings::environment();
-    let sides = restore_sides(from, Some(from_env), bucket, &environment, None)?;
-    Ok(((sides.archive, sides.ap), (sides.target, sides.tp)))
+    let settle = wasmkeep_server::settle::Settle::new();
+    let sides = restore_sides(from, Some(from_env), bucket, &environment, Some(&settle))?;
+    let archive = ActorArchive {
+        store: sides.archive,
+        prefix: sides.ap,
+        settle,
+    };
+    Ok((archive, (sides.target, sides.tp)))
 }
 /// Opens the two sides of a restore: the archive, under
 /// `from_env`'s settings alone when it is given, then the target, always
@@ -743,7 +778,14 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                 };
                 let lanes = Lanes::many(settle);
                 lanes
-                    .watched(verify(&store, &prefix, id.trim(), args.sample, &lanes))
+                    .watched(verify(
+                        &store,
+                        &prefix,
+                        id.trim(),
+                        args.sample,
+                        args.skip_file_bodies,
+                        &lanes,
+                    ))
                     .await
             }
         }
@@ -1319,10 +1361,16 @@ async fn verify(
     prefix: &str,
     id: &str,
     sample: Option<u64>,
+    skip_file_bodies: bool,
     lanes: &Lanes,
 ) -> anyhow::Result<()> {
     let run = load_in(store, prefix, id, lanes).await?;
-    verify_mode(store, prefix, id, run, sample, false, true, lanes)
+    let bodies = match sample {
+        _ if skip_file_bodies => files::Bodies::Unread,
+        Some(n) => files::Bodies::Sample(n),
+        None => files::Bodies::All,
+    };
+    verify_mode(store, prefix, id, run, sample, bodies, false, true, lanes)
         .await
         .map(drop)
 }
@@ -1367,6 +1415,22 @@ async fn verify_actor_in(
     verify_actor(&near, prefix, actor).await
 }
 
+/// What the last line says of a run's files, if it has any.
+fn file_note(files: files::Checked, verifying: bool) -> String {
+    let files::Checked { files, read } = files;
+    if files == 0 {
+        String::new()
+    } else if verifying && read == files {
+        format!("; content of {files} files checked")
+    } else if verifying && read > 0 {
+        format!("; content of {read}/{files} files checked, the others by size only")
+    } else if verifying {
+        format!("; {files} files checked by size only, their content NOT read")
+    } else {
+        format!("; {files} files are there, each one's content is checked as it is copied")
+    }
+}
+
 /// Verifies a loaded run, and gives it back.
 #[allow(clippy::too_many_arguments)]
 async fn verify_mode(
@@ -1375,6 +1439,7 @@ async fn verify_mode(
     id: &str,
     run: Run,
     sample: Option<u64>,
+    bodies: files::Bodies,
     partial: bool,
     record: bool,
     lanes: &Lanes,
@@ -1386,6 +1451,7 @@ async fn verify_mode(
     let (_, source_prefix) = crate::parse_bucket(text(&run.complete, "source")?)?;
     let mut covered = BTreeSet::new();
     let mut objects = 0;
+    let mut files = files::Checked::default();
     for app in &run.apps {
         let app_name = text(app, "app")?;
         crate::parse_app(app_name).map_err(anyhow::Error::msg)?;
@@ -1411,7 +1477,9 @@ async fn verify_mode(
             members.len() as u64 == number(app, "actors")?,
             "app actor count mismatch"
         );
-        verify_app(store, prefix, source_prefix, app, lanes).await?;
+        let checked = verify_app(store, prefix, source_prefix, app, bodies, lanes).await?;
+        files.files += checked.files;
+        files.read += checked.read;
     }
     ensure!(
         covered.len() == run.actors.len(),
@@ -1452,19 +1520,21 @@ async fn verify_mode(
         json_put(
             store,
             &key(prefix, &format!("runs/{id}/verified")),
-            &json!({"checked":count,"total":run.actors.len(),"sample":sample,"at_ms":now_ms()?}),
+            &json!({"checked":count,"total":run.actors.len(),"sample":sample,"at_ms":now_ms()?,
+                "files":files.files,"file_bodies":files.read}),
             true,
         )
         .await?;
     }
     println!(
-        "Verified {count}/{} actors in {id}{}",
+        "Verified {count}/{} actors in {id}{}{}",
         run.actors.len(),
         if sample.is_some() {
             " (sample only)"
         } else {
             ""
-        }
+        },
+        file_note(files, record)
     );
     Ok(run)
 }
@@ -2613,8 +2683,9 @@ async fn verify_app(
     dp: &str,
     sp: &str,
     app: &Value,
+    bodies: files::Bodies,
     lanes: &Lanes,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<files::Checked> {
     use wasmkeep_server::apps::{Current, Manifest};
     let base = key(sp, &format!("apps/{}", text(app, "app")?));
     let mut objects = BTreeMap::new();
@@ -2744,8 +2815,7 @@ async fn verify_app(
             "sealed secrets missing"
         );
     }
-    files::verify(store, dp, app, lanes).await?;
-    Ok(())
+    files::verify(store, dp, app, bodies, lanes).await
 }
 
 #[cfg(test)]
@@ -2776,12 +2846,10 @@ pub async fn execute_with_stores(
 /// Writes the run's pin to the archive, and nothing else.
 ///
 /// The run's whole index is read, several requests at once: nothing in it
-/// says which part names an actor. The stores are the caller's, so a 503
-/// lowers the pace only once a read gave up; it is then made again alone.
+/// says which part names an actor.
 #[allow(clippy::too_many_arguments)]
 pub async fn export_actor(
-    store: &Store,
-    prefix: &str,
+    archive: &ActorArchive,
     run_id: Option<&str>,
     tenant: &str,
     app: &str,
@@ -2790,7 +2858,8 @@ pub async fn export_actor(
     point: history::Point,
     output: &std::path::Path,
 ) -> anyhow::Result<(history::Export, String)> {
-    let lanes = Lanes::many(wasmkeep_server::settle::Settle::new());
+    let lanes = Lanes::many(Arc::clone(&archive.settle));
+    let (store, prefix) = (&archive.store, &archive.prefix);
     lanes
         .watched(export_actor_in(
             store, prefix, run_id, tenant, app, class, name, point, output, &lanes,

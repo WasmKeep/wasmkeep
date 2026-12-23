@@ -543,7 +543,18 @@ async fn verify_undo(
         );
         eprintln!("WARNING: {warning}; these actors cannot be recovered by undo (--force)");
     }
-    verify_mode(archive, ap, id, run, None, force, false, lanes).await
+    verify_mode(
+        archive,
+        ap,
+        id,
+        run,
+        None,
+        files::Bodies::Unread,
+        force,
+        false,
+        lanes,
+    )
+    .await
 }
 
 /// Waits until no write of this command that got no answer can still land.
@@ -891,15 +902,20 @@ async fn execute_in(
         println!("Operation ID: {id}");
     }
     if args.abort {
+        // Over, by its restore or by an earlier abort, or never begun.
+        ensure!(
+            existing.is_some(),
+            "no restore of {name} is in progress in {}: nothing to abort, and nothing changed",
+            args.bucket
+        );
         // Trust the persisted mode, never the invocation's --in-place flag.
         let empty_root = journal["binding"]["in_place"] == false;
         ensure!(
-            existing.is_some()
-                && (journal["phase"] == "prepare"
-                    || (empty_root
-                        && ["clear", "copy", "abort"]
-                            .iter()
-                            .any(|phase| journal["phase"] == *phase))),
+            journal["phase"] == "prepare"
+                || (empty_root
+                    && ["clear", "copy", "abort"]
+                        .iter()
+                        .any(|phase| journal["phase"] == *phase)),
             "--abort for in-place restores is only safe in prepare; clear/copy must restore the pinned before_restore run with --in-place --deploy backup"
         );
         nodes(args, target, tp).await?;
@@ -984,7 +1000,18 @@ async fn execute_in(
         verify_undo(archive, ap, &id, args.force, lanes).await?
     } else {
         let run = load_in(archive, ap, &id, lanes).await?;
-        verify_mode(archive, ap, &id, run, None, false, false, lanes).await?
+        verify_mode(
+            archive,
+            ap,
+            &id,
+            run,
+            None,
+            files::Bodies::Unread,
+            false,
+            false,
+            lanes,
+        )
+        .await?
     };
     ensure!(
         read(archive, &root_key, META_MAX).await? == root,

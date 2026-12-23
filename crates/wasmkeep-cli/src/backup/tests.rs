@@ -3,6 +3,7 @@ use object_store::ObjectStoreExt;
 use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_key};
 use wasmkeep_storage::{StateDir, Storage, StorageConfig};
 
+mod bodies;
 mod from_env;
 mod late;
 mod moved;
@@ -10,7 +11,7 @@ mod parallel;
 mod s3;
 mod state_keys;
 mod support;
-use support::{FailMutation, Fixture, ReadOnly, Unreadable, verify_now};
+use support::{FailMutation, Fixture, ReadOnly, Unreadable, actor_archive, verify_now};
 
 #[tokio::test]
 async fn incremental_archive_replays_and_verification_refuses_missing_data() {
@@ -3328,8 +3329,7 @@ async fn actor_restore_from_backup_replays_selected_position_and_rejects_tamperi
     let id = f.create().await;
     let output = f._dir.path().join("actor-restore.db");
     let (export, run) = export_actor(
-        &f.dest,
-        "",
+        &actor_archive(&f.dest, ""),
         Some(&id),
         "acme",
         "shop",
@@ -3363,8 +3363,7 @@ async fn actor_restore_from_backup_replays_selected_position_and_rejects_tamperi
     let refused = f._dir.path().join("refused.db");
     assert!(
         export_actor(
-            &f.dest,
-            "",
+            &actor_archive(&f.dest, ""),
             Some(&id),
             "acme",
             "shop",

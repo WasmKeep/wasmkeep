@@ -82,6 +82,15 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 
 ### Fixed
 
+- **`wasmkeep backup verify` reads the files too.** It passed a file damaged at
+  the same size, or two files of one size put in each other's place: until
+  now it checked only that each was there. **Run it again on an archive you count
+  on.** It now downloads every file; `--skip-file-bodies` leaves them out, and
+  the last line says so. A restore already refused such a file, but only as it
+  copied it ([#949](https://github.com/WasmKeep/wasmkeep/pull/949)).
+- **`backup restore --abort` with no restore in progress says that,** and no
+  longer that an abort is only safe in `prepare`
+  ([#949](https://github.com/WasmKeep/wasmkeep/pull/949)).
 - **`wasmkeep backup restore --abort` no longer opens the app while one of its
   deletions can still land.** One the bucket did not answer, then sent again,
   could remove a key that a node started right after had written again. The
