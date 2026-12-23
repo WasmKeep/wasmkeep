@@ -168,6 +168,7 @@ async fn execute(
     let secrets = args.secrets.load()?;
     let opener = wasmkeep_cli::history_opener(&store, &root, secrets.clone()).await?;
     let encrypted = opener.look().await?;
+    wasmkeep_cli::print_warning(&opener).await;
     let (export, source) = if let Some(archive) = &archive {
         let mut opens = secrets.clone();
         opens.extend(wasmkeep_cli::load_secrets_keys(&args.from_secrets)?);
@@ -193,7 +194,6 @@ async fn execute(
         );
         (from.export, format!("backup {}", from.run))
     } else {
-        wasmkeep_cli::print_warning(&opener).await;
         (
             history::export_raw_with(&store, &opener, &address, point, &path, LARGEST).await?,
             "live".to_owned(),

@@ -909,6 +909,31 @@ async fn a_request_that_fails_leaves_a_restore_to_resume() {
     }
 }
 
+/// Credentials that may not write the data keys: found out before anything of
+/// the state it replaces is removed, or of the run's history is there.
+#[tokio::test]
+async fn a_bucket_that_refuses_the_data_keys_loses_nothing() {
+    use super::sealed::{Failing, denied};
+    let app = App::new(Use::Sealed).await;
+    for in_place in [true, false] {
+        let live = if in_place {
+            dynamic(&app.plain)
+        } else {
+            empty()
+        };
+        let state = async || {
+            let mut state = everything(&live).await;
+            state.retain(|(key, _)| key.starts_with("state/"));
+            state
+        };
+        let before = state().await;
+        let target = Failing::of_writes(&live, "state-keys/", denied);
+        let refused = app.restore(&app.args(&app.run, in_place), &target).await;
+        why(refused, &["permission denied", "state-keys"]);
+        assert_eq!(state().await, before);
+    }
+}
+
 /// The lost key of a number that the target's line names is an error, not a
 /// line to write over.
 #[tokio::test]

@@ -220,6 +220,28 @@ async fn a_run_whose_parts_do_not_agree_is_refused() {
     }
 }
 
+/// The key that is missing is not the current one: found by whoever has no key
+/// too.
+#[tokio::test]
+async fn a_run_without_an_older_data_key_is_refused() {
+    let app = App::plain().await;
+    let keys = app.seal(Use::Sealed).await;
+    keys.rotate(std::slice::from_ref(&app.key), 0)
+        .await
+        .unwrap();
+    let id = app.create(&[&app.file]).await.unwrap();
+    edited(&app, &id, |record, _| {
+        let keys = record["state_keys"].as_object_mut().unwrap();
+        keys.retain(|name, _| !name.starts_with("0000000000000000.") || name.ends_with(".id"));
+    })
+    .await;
+    for given in [&[][..], &[app.file.as_path()]] {
+        let refused = app.verify(&id, given).await.unwrap_err();
+        assert_eq!(exit_code(&refused), 1);
+        why::<()>(Err(refused), &["data key 0, and not that key"]);
+    }
+}
+
 /// Draws the next data key right after the first object of the history was
 /// read, and writes the next transaction under it.
 #[derive(Debug)]
@@ -441,11 +463,11 @@ async fn a_run_cut_short_is_no_run() {
 async fn a_backup_that_cannot_read_the_data_keys_completes_no_run() {
     let app = App::sealed(Use::Sealed).await;
     // The line is read first at the look, and again at the end.
-    let once = Arc::new(Once {
+    let source: Store = Arc::new(Once {
         inner: app.f.source.clone(),
         lines: Default::default(),
+        then: None,
     });
-    let source: Store = once;
     let made = app.create_from(&source, History::Head, &[&app.file]).await;
     why(made, &["data keys of acme/shop", "completed no run"]);
     assert!(app.runs().await.is_empty());
@@ -456,11 +478,34 @@ async fn a_backup_that_cannot_read_the_data_keys_completes_no_run() {
     why(made, &["state-keys"]);
 }
 
-/// Answers for `state-keys/current` once.
+/// An older line is put back while the backup runs: authentic, and seen.
+#[tokio::test]
+async fn a_line_that_goes_back_while_a_backup_runs_ends_it() {
+    let app = App::plain().await;
+    let keys = app.seal(Use::Sealed).await;
+    let line = Key::from(format!("{KEYS}current"));
+    let old = body(&app.f.source, &line).await;
+    put(&app.f.source, "old-line", old, false).await.unwrap();
+    keys.rotate(std::slice::from_ref(&app.key), 0)
+        .await
+        .unwrap();
+    let source: Store = Arc::new(Once {
+        inner: app.f.source.clone(),
+        lines: Default::default(),
+        then: Some(Key::from("old-line")),
+    });
+    let made = app.create_from(&source, History::Head, &[&app.file]).await;
+    why(made, &["went back", "completed no run"]);
+    assert!(app.runs().await.is_empty());
+}
+
+/// Answers for `state-keys/current` once, and then as told.
 #[derive(Debug)]
 struct Once {
     inner: Store,
     lines: std::sync::atomic::AtomicUsize,
+    /// What is read in its place; `None`: nothing answers.
+    then: Option<Key>,
 }
 impl std::fmt::Display for Once {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -491,7 +536,8 @@ impl ObjectStore for Once {
     ) -> object_store::Result<object_store::GetResult> {
         use std::sync::atomic::Ordering::SeqCst;
         if path.as_ref().ends_with("state-keys/current") && self.lines.fetch_add(1, SeqCst) > 0 {
-            return Err(unavailable());
+            let then = self.then.as_ref().ok_or_else(unavailable)?;
+            return self.inner.get_opts(then, options).await;
         }
         self.inner.get_opts(path, options).await
     }
@@ -535,6 +581,23 @@ async fn lost_keys_are_found_though_nothing_changed() {
         why(app.create(given).await, &["completed no run", ACTOR]);
         assert_eq!(app.runs().await.len(), 1);
     }
+}
+
+/// A prune that keeps a run keeps what opens it, and needs no key.
+#[tokio::test]
+async fn a_run_that_a_prune_keeps_still_opens() {
+    let mut app = App::sealed(Use::Sealed).await;
+    app.create(&[&app.file]).await.unwrap();
+    app.increment(3).await;
+    super::sealed::reseal(&app, 3, 0).await;
+    let last = app.create(&[&app.file]).await.unwrap();
+    // The latest alone.
+    prune::execute(&app.f.dest, "", 0, prune_time())
+        .await
+        .unwrap();
+    assert_eq!(app.runs().await, [format!("{last}/complete")]);
+    delete_under(&app.f.source, "").await;
+    app.verify(&last, &[&app.file]).await.unwrap();
 }
 
 /// The files of an encrypted app are not encrypted, and `create` says so where

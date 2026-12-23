@@ -288,6 +288,17 @@ async fn a_key_that_nothing_needs_may_be_lost() {
     let run = StateKeys::carried("prod", "acme", "shop", &carried).await;
     let run = run.unwrap();
     let (_, app) = new_app();
+    // One that an object to restore is sealed under may not.
+    let both = needs(&[0, 1]);
+    let lost = Bring {
+        run: &run,
+        opens: &keys,
+        needed: &both,
+        copy: false,
+    };
+    let refused = app.adopt(&keys, lost).await.map(drop);
+    assert_eq!(refused, Err(StateKeyError::Unwrapped(1)));
+    assert!(!app.any().await.unwrap());
     let needed = needs(&[0]);
     let bring = Bring {
         run: &run,

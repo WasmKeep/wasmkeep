@@ -209,17 +209,32 @@ pub(super) struct Failing {
     /// Requests for a key that contains this.
     at: &'static str,
     error: fn() -> object_store::Error,
+    /// Its writes, and not its reads.
+    writes: bool,
 }
 impl Failing {
+    pub(super) fn of_writes(
+        inner: &Store,
+        at: &'static str,
+        error: fn() -> object_store::Error,
+    ) -> Store {
+        Arc::new(Self {
+            inner: inner.clone(),
+            at,
+            error,
+            writes: true,
+        })
+    }
     pub(super) fn of(inner: &Store, at: &'static str, error: fn() -> object_store::Error) -> Store {
         Arc::new(Self {
             inner: inner.clone(),
             at,
             error,
+            writes: false,
         })
     }
-    fn check(&self, key: &str) -> object_store::Result<()> {
-        if key.contains(self.at) {
+    fn check(&self, key: &str, write: bool) -> object_store::Result<()> {
+        if write == self.writes && key.contains(self.at) {
             Err((self.error)())
         } else {
             Ok(())
@@ -239,6 +254,7 @@ impl ObjectStore for Failing {
         payload: object_store::PutPayload,
         options: PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        self.check(path.as_ref(), true)?;
         self.inner.put_opts(path, payload, options).await
     }
     async fn put_multipart_opts(
@@ -253,7 +269,7 @@ impl ObjectStore for Failing {
         path: &Key,
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        self.check(path.as_ref())?;
+        self.check(path.as_ref(), false)?;
         self.inner.get_opts(path, options).await
     }
     fn delete_stream(
@@ -263,7 +279,7 @@ impl ObjectStore for Failing {
         self.inner.delete_stream(paths)
     }
     fn list(&self, prefix: Option<&Key>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        match self.check(prefix.map_or("", |p| p.as_ref())) {
+        match self.check(prefix.map_or("", |p| p.as_ref()), false) {
             Err(e) => futures_util::stream::iter([Err(e)]).boxed(),
             Ok(()) => self.inner.list(prefix),
         }

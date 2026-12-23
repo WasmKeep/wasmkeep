@@ -63,8 +63,9 @@ message names no version). On an archive that holds one:
 
 **Format 3**, from 0.19, is a run in which an app is encrypted in the bucket
 ([below](#an-app-that-is-encrypted-in-the-bucket)). What is said here of 0.8 and
-format 2 is true of 0.9 to 0.18 and format 3, with the same message. Every
-other run is written as before.
+format 2 is true of 0.9 to 0.18 and format 3, with the same message; `verify` of
+0.18 also puts that refusal in the place of the run's report, until a later
+version verifies it again. Every other run is written as before.
 
 The `create` that writes an archive's first format 2 run after a format 1 one
 says so: `this archive now needs wasmkeep 0.9 or later`. An in-place restore
@@ -334,6 +335,9 @@ has files.
 
 **Restoring one:**
 
+- **The credentials for the target** need GET, LIST and PUT on
+  `formats/<tenant>/<app>/`, for any app: a restore that cannot read there whether
+  the app is encrypted is refused.
 - **The app comes back encrypted**, whatever `--deploy` says. Its data keys are
   written before any of its history, wrapped under the key given with
   `--secrets-key`: the one that the target's nodes hold.
