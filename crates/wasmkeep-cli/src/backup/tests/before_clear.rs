@@ -108,6 +108,44 @@ async fn a_damaged_backup_is_refused_before_anything_is_removed() {
     }
 }
 
+/// Found by a command that goes on with a restore begun: it says that the
+/// fence stands and what to do, and the abort it names works.
+#[tokio::test(start_paused = true)]
+async fn a_damaged_backup_found_on_a_resume_says_the_restore_was_begun() {
+    let live = Live::new().await;
+    let whole = contents(&dynamic(&live.target)).await;
+    for stop in 0.. {
+        let (archive, target) = live.forks();
+        let traffic = Traffic::new(2, Some(stop), None, false);
+        assert!(
+            killed(&live.args(), &archive, &target, &traffic)
+                .await
+                .unwrap()
+        );
+        if journal(&target).await.is_none() {
+            continue;
+        }
+        clear_locks(&archive, &target).await;
+        damage(&archive, b"b").await;
+        let why = restore_now(&live.args(), &archive, &target)
+            .await
+            .unwrap_err();
+        let why = format!("{why:#}");
+        assert!(why.contains("_front/main/0/b"), "{why}");
+        assert!(
+            why.contains("this restore was begun") && !why.contains("removed or written"),
+            "{why}"
+        );
+        assert_eq!(journal(&target).await.unwrap()["phase"], "prepare");
+        let mut abort = live.args();
+        abort.run = None;
+        abort.abort = true;
+        restore_now(&abort, &archive, &target).await.unwrap();
+        assert_eq!(contents(&target).await, whole);
+        return;
+    }
+}
+
 /// The archive's copy of a live file is damaged or gone: the undo run writes
 /// it again from the live app, and the undo brings it back.
 #[tokio::test(start_paused = true)]

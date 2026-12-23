@@ -574,25 +574,26 @@ fn state_root(tp: &str, name: &str) -> String {
     format!("{}/", key(tp, &format!("state/{name}")))
 }
 
-/// Gives the app the `restored` marker it had before the restore an abort
-/// cancels. Its files are kept under an epoch that comes from this marker:
-/// with the cancelled restore's own, the app would start without a single
-/// one, and its hourly pass would delete them all as another epoch's.
-async fn put_marker_back(
+/// The `restored` marker an abort of a restore in place gives the app back:
+/// the one it had, or none; `None` to leave the one there. The app's files
+/// are kept under an epoch that comes from this marker: with the cancelled
+/// restore's own, the app would start without a single one, and its hourly
+/// pass would delete them all as another epoch's. Refused if what to put back
+/// is not known and files would be lost.
+async fn marker_before(
     target: &Store,
     base: &str,
     name: &str,
     state: &str,
     journal: &Value,
-) -> anyhow::Result<()> {
-    let path = key(base, "restored");
+) -> anyhow::Result<Option<Option<String>>> {
     let recreated = optional(target, &key(base, "recreated")).await?;
     let none = wasmkeep_server::blobs::epoch(recreated.as_deref(), None);
-    let before = match journal.get("restored_before") {
-        Some(before) => before.as_str(),
+    match journal.get("restored_before") {
+        Some(before) => Ok(Some(before.as_str().map(str::to_owned))),
         // A journal of before 0.18 has the epoch alone, which says if there
         // was no marker, and else not which.
-        None if journal["files_epoch"] == none => None,
+        None if journal["files_epoch"] == none => Ok(Some(None)),
         None => {
             let files = list_bounded(target, &format!("{state}blobs/")).await?;
             ensure!(
@@ -600,12 +601,8 @@ async fn put_marker_back(
                 "this restore was begun by a wasmkeep older than 0.18, which did not record what an abort must put back: aborted, {name} would lose its {} files. Finish the restore, then undo it with its before_restore run; nothing changed",
                 files.len()
             );
-            return Ok(());
+            Ok(None)
         }
-    };
-    match before {
-        Some(before) => replace_conditional(target, &path, before.as_bytes().to_vec()).await,
-        None => Ok(target.delete(&Key::from(path)).await?),
     }
 }
 
@@ -970,6 +967,10 @@ async fn execute_in(
                         .any(|phase| journal["phase"] == *phase)),
             "--abort for in-place restores is only safe in prepare; clear/copy must restore the pinned before_restore run with --in-place --deploy backup"
         );
+        if !empty_root {
+            // Refused before the lock and its wait, if it is.
+            marker_before(target, &base, &name, &state_root(tp, &name), &journal).await?;
+        }
         nodes(args, target, tp).await?;
         let lock = key(&base, "restore-lock");
         let (version, nonce) = acquire_lock(target, &lock, &journal["binding"]).await?;
@@ -993,7 +994,14 @@ async fn execute_in(
                 nodes(args, target, tp).await?;
             }
             if !empty_root {
-                put_marker_back(target, &base, &name, &state_root(tp, &name), &journal).await?;
+                let path = key(&base, "restored");
+                match marker_before(target, &base, &name, &state_root(tp, &name), &journal).await? {
+                    Some(Some(before)) => {
+                        replace_conditional(target, &path, before.into_bytes()).await?;
+                    }
+                    Some(None) => target.delete(&Key::from(path)).await?,
+                    None => {}
+                }
             }
             // Once the fence is gone a node may start in the emptied root: no
             // deletion of this command may land after it, on a key written
@@ -1260,7 +1268,7 @@ async fn execute_in(
         && (existing.is_none() || journal["phase"] == "prepare")
     {
         let wanted = blob_namespaces(&run, &source_root)?;
-        Some(files::check_first(archive, ap, app, wanted, lanes).await?)
+        Some(files::check_first(archive, ap, app, wanted, existing.is_some(), lanes).await?)
     } else {
         None
     };

@@ -594,12 +594,14 @@ impl std::fmt::Display for Damaged {
 impl std::error::Error for Damaged {}
 
 /// Reads, before a restore in place removes anything, every file it will
-/// copy, and refuses the restore if one is not what was backed up.
+/// copy, and refuses the restore if one is not what was backed up. `begun`:
+/// an earlier command wrote its fence, which stands.
 pub(super) async fn check_first(
     archive: &Store,
     ap: &str,
     app: &Value,
     wanted: BTreeSet<String>,
+    begun: bool,
     lanes: &Lanes,
 ) -> anyhow::Result<Known> {
     let known = Known::default();
@@ -615,7 +617,11 @@ pub(super) async fn check_first(
     );
     verify_entries(archive, ap, &entries, Bodies::All, &known, lanes)
         .await
-        .context("a file of the backup cannot be restored; nothing was removed or written")?;
+        .context(if begun {
+            "a file of the backup cannot be restored; nothing of the app was removed, but this restore was begun: no node of the app starts until it is run again, with the file repaired in the archive, or cancelled with --abort"
+        } else {
+            "a file of the backup cannot be restored; nothing was removed or written"
+        })?;
     Ok(known)
 }
 

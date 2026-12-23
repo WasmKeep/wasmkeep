@@ -220,10 +220,18 @@ async fn an_aborted_restore_in_place_leaves_the_app_its_files() {
         json_put(&f.source, "apps/acme/shop/restoring", &old, true)
             .await
             .unwrap();
+        let lock = async || {
+            optional(&f.source, "apps/acme/shop/restore-lock")
+                .await
+                .unwrap()
+        };
+        let unlocked = lock().await;
         let aborted = restore::execute(&abort, &f.dest, "", &f.source, "", late).await;
         if restored_before {
             let why = format!("{:#}", aborted.unwrap_err());
             assert!(why.contains("would lose its 3 files"), "{why}");
+            // Before the lock, which an abort holds for 40 s and more.
+            assert_eq!(lock().await, unlocked);
             json_put(&f.source, "apps/acme/shop/restoring", &journal, true)
                 .await
                 .unwrap();
