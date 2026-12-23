@@ -892,6 +892,14 @@ impl<S> Mailboxes<S> {
             .map(|entry| Duration::from_millis(clock_ms().saturating_sub(entry.activity.since)))
     }
 
+    /// When `address`'s mailbox was registered here, on this process's clock
+    /// (ms): another value later means another mailbox.
+    pub fn resident_since(&self, address: &ActorAddress) -> Option<u64> {
+        lock(&self.inner)
+            .get(address)
+            .map(|entry| entry.activity.since)
+    }
+
     /// Whether this address has a registered mailbox that still accepts events.
     pub fn contains(&self, address: &ActorAddress) -> bool {
         lock(&self.inner)

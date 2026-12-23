@@ -17,8 +17,10 @@
 //!
 //! 2. Direction: every move started leaves a node above `m` and names a
 //!    target that, on a fresh load, stays at or under `m` and at 80 % of
-//!    the sender's fill with the actor, in the sender's view. Mutation:
-//!    freshness ignored.
+//!    the sender's fill with the actor, in the sender's view; and without
+//!    the actors whose moves are under way, the sender is still above `m`.
+//!    Mutations: freshness ignored; the actors under way counted as the
+//!    sender's, with moves of 10 to 20 s (two are then in flight at once).
 //! 3. Rest: no actor is moved by load again from the node a move by load
 //!    took it to within the rest time (it oscillates, or is handed on along
 //!    a chain). Mutation: the rest time removed: the actor oscillates.
@@ -87,6 +89,21 @@ enum Mutation {
     Stale,
     NoK,
     SuspicionPause,
+    /// The real rule, with moves that take 10 to 20 s.
+    SlowMoves,
+    /// The same moves, the actors under way counted as the sender's.
+    LeavingCounted,
+}
+
+impl Mutation {
+    /// The rule is the real one: nothing may fail.
+    fn real(self) -> bool {
+        matches!(self, Self::None | Self::SlowMoves)
+    }
+
+    fn slow(self) -> bool {
+        matches!(self, Self::NoK | Self::SlowMoves | Self::LeavingCounted)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -392,6 +409,11 @@ impl World {
                 pools: &[],
             });
         }
+        let moving = self
+            .actors
+            .iter()
+            .filter(|a| a.holder == Some(o) && a.moving)
+            .count() as u64;
         let local = Local {
             node: rebalance::Local {
                 node: NAMES[o],
@@ -403,6 +425,11 @@ impl World {
             },
             actors,
             actor_room: Some(CAP.saturating_sub(actors)),
+            leaving: if matches!(self.mutation, Mutation::NoK | Mutation::LeavingCounted) {
+                0
+            } else {
+                moving
+            },
             homing: false,
         };
         let budget = Budget {
@@ -496,6 +523,15 @@ impl World {
             .map_or(0, |(_, k)| *k);
         let g = m.min(s * 4 / 5);
         let ta = seen.write.actors;
+        if self.mutation != Mutation::NoK && fill(actors - moving, CAP) <= m {
+            self.violations.push((
+                2,
+                format!(
+                    "{now}: {} gives at {actors} residents, {moving} of them leaving (m {m})",
+                    NAMES[o]
+                ),
+            ));
+        }
         if s <= m || now - seen.first_seen >= FRESH || (ta + k + 1) * 1000 > g * CAP {
             self.violations.push((
                 2,
@@ -571,7 +607,7 @@ impl World {
             from: o,
             to: t,
             land_at: now
-                + if self.mutation == Mutation::NoK {
+                + if self.mutation.slow() {
                     10 + rng.below(11)
                 } else {
                     1 + rng.below(2)
@@ -1031,7 +1067,7 @@ fn run(mutation: Mutation, allowed: &[u8], must: u8) -> (usize, u64, u64, u64) {
     for seed in 0..seeds() {
         Runtime::with_seed_and_config(seed, Default::default()).block_on(async {
             let r = schedule(seed, mutation);
-            if mutation == Mutation::None {
+            if mutation.real() {
                 assert!(r.violations.is_empty(), "seed {seed}: {:?}", r.violations);
             }
             assert!(
@@ -1053,7 +1089,7 @@ fn run(mutation: Mutation, allowed: &[u8], must: u8) -> (usize, u64, u64, u64) {
          {over}, at the end a node at most {above_m} residents above m",
         seeds()
     );
-    if mutation != Mutation::None {
+    if !mutation.real() {
         assert!(failed > 0, "{mutation:?} never failed property {must}");
     }
     (failed, started, again, over)
@@ -1064,6 +1100,20 @@ fn moves_by_load_keep_direction_rest_pace_and_reach_the_band() {
     let (_, started, again, _) = run(Mutation::None, &[], 0);
     assert!(started > 0, "nothing ever moved");
     assert_eq!(again, 0);
+}
+
+/// The same with moves of 10 to 20 s, so that two are often in flight: a
+/// node gives only what it holds above `m` without them.
+#[test]
+fn slow_moves_by_load_never_take_a_sender_under_the_mean() {
+    let (_, started, again, _) = run(Mutation::SlowMoves, &[], 0);
+    assert!(started > 0, "nothing ever moved");
+    assert_eq!(again, 0);
+}
+
+#[test]
+fn counting_the_actors_under_way_gives_too_many() {
+    run(Mutation::LeavingCounted, &[2, 3, 7], 2);
 }
 
 /// The oscillating mutant: without the rest time, an actor a move brought

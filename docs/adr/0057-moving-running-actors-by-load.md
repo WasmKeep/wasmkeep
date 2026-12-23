@@ -791,6 +791,27 @@ difference, it is said here.
   node under `m` within `N - 1` of `t`), besides the `N - 2` slack. The
   record's "Not verified" item on small capacities is so confirmed;
   L1's band at 3,000 residents is unaffected.
+- **A sender does not count what it is giving away** (amended
+  2026-12-22, 0.18.0). An actor stays among a node's residents until its
+  move ends, and the pass counted it as the node's own. With two moves in
+  flight a node could so start a move from the fill or under it, against
+  section 3's "a node at or under the mean never gives", and end under it:
+  five, four and no actors of twelve ended two, one and six. The pass now
+  leaves the actors under way (and those released whose state is still
+  closing) out of the node's fill when it asks what it may still give, and
+  says `in_flight` when that takes it out of "above". They stay in `m` and
+  in the time above, so a move that fails restarts no count. It takes moves
+  that outlast a heartbeat, or a target that stalls: one start per 3 s
+  leaves one in flight otherwise. In the simulation, with moves of 10 to
+  20 s, the old count fails property 2 on 64 of 200 seeds and the new one
+  on none.
+- **How far from even a cluster can rest.** Every share is 0 once each
+  lighter node is within `N - 2` residents of `t`, so one node can stay up
+  to `(N - 1)(N - 2)` residents above `m`, a little more by rounding, for
+  as long as nothing else changes: five for a mean of three with `N = 3`,
+  37 for a mean of 25 with `N = 5`. That is twice the mean or more where
+  the mean is `(N - 1)(N - 2)` residents or less (`N = 4`: six), and
+  negligible at the hundreds this rule is meant for.
 - **What bounds the overshoot.** One start per pass, one per 3 s, and
   two in flight bound it before `k` and the share do: the simulation's
   largest overshoot with the real rule was 1 resident, far under

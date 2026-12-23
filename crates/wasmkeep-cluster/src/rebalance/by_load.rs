@@ -70,6 +70,9 @@ pub struct Local<'a> {
     /// This app's residents and their room here, read from memory.
     pub actors: u64,
     pub actor_room: Option<u64>,
+    /// How many of `actors` this node is giving away: their moves by load
+    /// are under way, or just ended and their state is still closing.
+    pub leaving: u64,
     /// The rebalance pass has a move home to start now, or one in flight.
     pub homing: bool,
 }
@@ -167,7 +170,7 @@ impl Pause {
 pub enum Kept {
     /// Less than [`Settings::start_every`] since the last start.
     Rate,
-    /// The moves in flight are used up.
+    /// The moves in flight are used up, or take the node out of above.
     InFlight,
     /// The period's sockets are used up, or the actor has more than
     /// [`MAX_SOCKETS`].
@@ -359,10 +362,12 @@ pub fn decide<'a>(
     trigger.unknown_since = None;
     let m = cluster_fill((local.actors, room), &loads);
     verdict.m = Some(m);
-    let fills = loads.iter().map(|(a, r)| {
-        u64::try_from(ratio(u128::from(*a), u128::from(*a) + u128::from(*r))).unwrap_or(1000)
-    });
-    if !above(s, m, fills) {
+    let fills = || {
+        loads.iter().map(|(a, r)| {
+            u64::try_from(ratio(u128::from(*a), u128::from(*a) + u128::from(*r))).unwrap_or(1000)
+        })
+    };
+    if !above(s, m, fills()) {
         trigger.above_since = None;
         return verdict;
     }
@@ -388,6 +393,19 @@ pub fn decide<'a>(
     };
     if let Some(why) = node_kept {
         verdict.kept.push(why);
+        return verdict;
+    }
+    // What the node keeps once its moves under way are done: those actors
+    // are given already, and only what it holds above without them may
+    // still go (section 3). They stay in `m`, resident here until then, and
+    // in the time above, so a move that fails loses neither.
+    let s = u64::try_from(ratio(
+        u128::from(local.actors.saturating_sub(local.leaving)),
+        u128::from(local.actors) + u128::from(room),
+    ))
+    .unwrap_or(1000);
+    if !above(s, m, fills()) {
+        verdict.kept.push(Kept::InFlight);
         return verdict;
     }
     let n = peers.len() as u64 + 1;

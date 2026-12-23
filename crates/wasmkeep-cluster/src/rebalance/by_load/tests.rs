@@ -19,6 +19,7 @@ fn local(actors: u64, cap: u64) -> Local<'static> {
         },
         actors,
         actor_room: Some(cap - actors),
+        leaving: 0,
         homing: false,
     }
 }
@@ -508,4 +509,25 @@ fn a_node_at_or_under_the_mean_never_gives() {
     let l = local(300, 1000);
     let v = run(l, &[peer("b", 900, 1000), peer("c", 0, 1000)], &[held("k")]);
     assert_eq!((v.above_for, v.start), (None, None));
+}
+
+/// Five, four and none of twelve each: three each at rest. The node of
+/// four has one to give, and once that move is under way it has none,
+/// though the actor is still among its residents; the node of five has two.
+#[test]
+fn an_actor_being_given_away_is_not_given_for() {
+    let start = |actors, leaving, peers: &[Peer<'static>]| {
+        let mut l = local(actors, 12);
+        l.leaving = leaving;
+        let v = run(l, peers, &[held("k")]);
+        // The time above does not depend on the moves under way.
+        assert_eq!(v.above_for, Some(MIN5));
+        (v.start.is_some(), v.kept)
+    };
+    let of_b = [peer("a", 5, 12), peer("c", 0, 12)];
+    assert_eq!(start(4, 0, &of_b), (true, vec![]));
+    assert_eq!(start(4, 1, &of_b), (false, vec![Kept::InFlight]));
+    let of_a = [peer("b", 4, 12), peer("c", 0, 12)];
+    assert_eq!(start(5, 1, &of_a), (true, vec![]));
+    assert_eq!(start(5, 2, &of_a), (false, vec![Kept::InFlight]));
 }
