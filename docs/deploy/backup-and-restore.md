@@ -710,13 +710,15 @@ lifted, call `Admin::auto` again: the policy stays stopped (`held`) until
 you do.
 
 **To restore one shard with `actor restore`, follow all of this, in this order.**
-Without it, 0.17 can lose acknowledged writes, or a range's only copy, in five
+**0.18.0 changes nothing here: what is said of 0.17 is true of its shards too.**
+Without this order, both can lose acknowledged writes, or a range's only copy, in five
 known ways, and `check` does not see all of them
 ([#919](https://github.com/WasmKeep/wasmkeep/issues/919),
 [#920](https://github.com/WasmKeep/wasmkeep/issues/920),
 [#922](https://github.com/WasmKeep/wasmkeep/issues/922),
 [#930](https://github.com/WasmKeep/wasmkeep/issues/930),
-[#932](https://github.com/WasmKeep/wasmkeep/issues/932); 0.18.0 is to fix them):
+[#932](https://github.com/WasmKeep/wasmkeep/issues/932); a later release is to
+fix them):
 
 - **Hold the map** (step 1).
 - **Wait 30 s.** A call already on its way can still arrive, and a held shard of

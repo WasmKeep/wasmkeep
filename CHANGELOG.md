@@ -60,8 +60,11 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   [#939](https://github.com/WasmKeep/wasmkeep/pull/939)).
 - **During the upgrade, use the 0.18 command for `actor restore`.** An older
   one still gets a restore done by an older node, uncounted. The restore
-  itself loses nothing; until a 0.18 node runs the actor, a restored shard of
-  a map behaves as on 0.17. An actor restored before the upgrade gets a new
+  itself loses nothing; until a 0.18 node runs the actor, its calls do not
+  say that it was restored. The shards of a map do not use that yet: restore one
+  as on 0.17
+  ([guide](docs/deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
+  An actor restored before the upgrade gets a new
   incarnation once, at its first event on 0.18
   ([#903](https://github.com/WasmKeep/wasmkeep/pull/903)).
 - **`--secrets-key` accepts root's file that its group can only read**
