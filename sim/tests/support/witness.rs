@@ -41,10 +41,14 @@ impl MemoryDisk {
         let fail = d.fail_at == Some(d.calls);
         d.events.push(name);
         if fail && !d.fail_after {
-            return Err(Error::Disk);
+            return Err(Error::Disk("injected".into()));
         }
         f(&mut d);
-        if fail { Err(Error::Disk) } else { Ok(()) }
+        if fail {
+            Err(Error::Disk("injected".into()))
+        } else {
+            Ok(())
+        }
     }
 }
 impl Disk for MemoryDisk {

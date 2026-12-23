@@ -117,6 +117,12 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 - **`--rebalance-by-load` (off by default): a node no longer gives away more
   actors than it holds above the cluster's fill** when its moves are slow
   ([#916](https://github.com/WasmKeep/wasmkeep/pull/916)).
+- **An app of a node file could fail to start with `cannot open witness store …:
+  Disk`,** rarely, when the last other app of the process was stopping at that
+  moment. It was tried again a second later, and nothing was lost. It now waits
+  for the store to be closed. The message names what failed, the path and the
+  system's error, and says when another process uses the data directory
+  ([#950](https://github.com/WasmKeep/wasmkeep/pull/950)).
 - **SQL stops closer to its CPU and time budgets.** They were looked at every
   10,000 steps of SQLite, so a statement of few slow steps, such as a function
   over a large value in each row, ran far past them. They are now checked

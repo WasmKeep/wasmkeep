@@ -143,7 +143,7 @@ fn disk_failure_at_every_append_barrier_poisons_until_restart() {
             let disk = MemoryDisk::default();
             let mut s = open(disk.clone());
             disk.fail(call, after);
-            assert_eq!(s.append(ID, append(1)), Err(Error::Disk));
+            assert_eq!(s.append(ID, append(1)), Err(Error::Disk("injected".into())));
             if call == 1 || call == 4 {
                 assert_eq!(s.append(ID, append(1)), Ok(Answer::Held));
                 assert_eq!(s.seal(ID, ACTOR, 1, position(0)).unwrap(), vec![append(1)]);
@@ -192,7 +192,10 @@ fn failed_seals_and_interrupted_deletion_recover_without_losing_tail() {
             let mut s = open(disk.clone());
             s.append(ID, append(1)).unwrap();
             disk.fail(call, after);
-            assert_eq!(s.seal(ID, ACTOR, 1, position(0)), Err(Error::Disk));
+            assert_eq!(
+                s.seal(ID, ACTOR, 1, position(0)),
+                Err(Error::Disk("injected".into()))
+            );
             if call == 1 {
                 // The seal's mark was not staged: nothing installed, and
                 // the seal asked again fences the tenure.
@@ -212,7 +215,10 @@ fn failed_seals_and_interrupted_deletion_recover_without_losing_tail() {
             s.append(ID, append(1)).unwrap();
             s.append(ID, append(2)).unwrap();
             disk.fail(call, after);
-            assert_eq!(s.landed(ID, ACTOR, 1, position(2)), Err(Error::Disk));
+            assert_eq!(
+                s.landed(ID, ACTOR, 1, position(2)),
+                Err(Error::Disk("injected".into()))
+            );
             drop(s);
             disk.crash();
             let mut s = open(disk.clone());

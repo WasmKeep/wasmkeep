@@ -1253,3 +1253,260 @@ async fn a_call_between_two_steps_stops_the_sweep() {
     assert_eq!(w.sweep_with(age, read).await, SweepPass::default());
     assert_eq!(w.node.state().store.bytes(), left);
 }
+
+/// A store that cannot be opened says what was tried, on which path, and
+/// what the system answered: `Disk` alone stood for all of these.
+#[test]
+fn an_error_opening_the_store_names_its_cause() {
+    let why = |data: &Path, epoch: Option<&crate::apps::WitnessEpoch>| {
+        Witness::open_at(data, "t/shop", epoch)
+            .unwrap_err()
+            .to_string()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let data = fs::canonicalize(dir.path()).unwrap();
+    let said = why(&data.join("gone"), None);
+    assert!(
+        said.contains("resolving") && said.contains("os error"),
+        "{said}"
+    );
+    // A file where the store's directory goes.
+    fs::write(data.join("witness"), b"").unwrap();
+    let said = why(&data, None);
+    let lock = data.join("witness/.lock");
+    let lock = lock.display().to_string();
+    assert!(
+        said.contains(&format!("opening {lock}: ")) && said.contains("os error"),
+        "{said}"
+    );
+    fs::remove_file(data.join("witness")).unwrap();
+    // A directory where the app's epoch goes.
+    let record = data.join("witness-apps/t/shop.epoch");
+    fs::create_dir_all(&record).unwrap();
+    let said = why(&data, Some(&epoch("first")));
+    assert!(
+        said.contains(&format!("reading {}: ", record.display())),
+        "{said}"
+    );
+}
+
+/// Another process on the same data directory: refused at once, and said.
+/// (A lock is held by an open file: a second one here is another's.)
+#[test]
+fn a_store_another_process_holds_is_refused_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("witness")).unwrap();
+    let theirs = File::create(dir.path().join("witness/.lock")).unwrap();
+    theirs.try_lock().unwrap();
+    let started = std::time::Instant::now();
+    let said = Witness::open(dir.path(), "t/shop").unwrap_err().to_string();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        said.contains("another process, or this one under another path"),
+        "{said}"
+    );
+    drop(theirs);
+    Witness::open(dir.path(), "t/shop").unwrap();
+}
+
+/// Holds the next closing of the store under `data`, until what this
+/// returns is dropped.
+fn hold_closing(data: &Path) -> std::sync::mpsc::Sender<()> {
+    let (hold, held) = std::sync::mpsc::channel();
+    let root = fs::canonicalize(data).unwrap().join("witness");
+    HELD_CLOSINGS.lock().unwrap().insert(root, held);
+    hold
+}
+
+/// Runs `f` on a thread; its answer, which must come within ten seconds.
+fn within<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx
+}
+const SOON: Duration = Duration::from_secs(10);
+
+/// An app that starts while the last one before it closes the store (its
+/// registry entry is gone, its lock file not closed yet) waits for that,
+/// and opens it. It was refused by this process's own lock, as if another
+/// process held it.
+#[test]
+fn an_app_starting_while_the_store_closes_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let w = Witness::open_at(&path, "t/a", Some(&epoch("a"))).unwrap();
+    let id = w.id();
+    w.apply(segment(id, "counter/a", 1, 1), None).unwrap();
+    let hold = hold_closing(&path);
+    let closed = within(move || drop(w));
+    let opened = within({
+        let path = path.clone();
+        move || Witness::open_at(&path, "t/b", Some(&epoch("b"))).map_err(|e| e.to_string())
+    });
+    // Not refused, and not open either, while the store is closing.
+    let early = opened.recv_timeout(Duration::from_millis(300));
+    assert!(early.is_err(), "{:?}", early.map(|w| w.map(|w| w.id())));
+    drop(hold);
+    closed.recv_timeout(SOON).unwrap();
+    let b = opened.recv_timeout(SOON).unwrap().unwrap();
+    assert_eq!(b.id(), id, "the same store");
+    let a = Witness::open_at(&path, "t/a", Some(&epoch("a"))).unwrap();
+    assert!(!a.empty(), "what it held is kept");
+}
+
+/// The last app closes the store, two start, and one of them cannot: the
+/// other opens it, whichever comes first, and the store closes and opens
+/// again after them. Nothing waits for anything that waits for it.
+#[test]
+fn starts_and_a_failed_start_while_the_store_closes_all_end() {
+    for round in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let w = Witness::open_at(&path, "t/a", Some(&epoch("a"))).unwrap();
+        // A directory where the record of `bad`'s epoch goes.
+        fs::create_dir_all(path.join("witness-apps/t/bad.epoch")).unwrap();
+        let hold = hold_closing(&path);
+        let closed = within(move || drop(w));
+        let start = |app: &'static str| {
+            let path = path.clone();
+            within(move || {
+                Witness::open_at(&path, &format!("t/{app}"), Some(&epoch(app)))
+                    .map_err(|e| e.to_string())
+            })
+        };
+        let (first, second) = if round % 2 == 0 {
+            ("bad", "b")
+        } else {
+            ("b", "bad")
+        };
+        let started = [(first, start(first)), (second, start(second))];
+        std::thread::sleep(Duration::from_millis(5));
+        drop(hold);
+        closed.recv_timeout(SOON).unwrap();
+        let mut open = Vec::new();
+        for (app, answer) in started {
+            match (app, answer.recv_timeout(SOON).unwrap()) {
+                ("b", Ok(w)) => open.push(w),
+                ("bad", Err(why)) => assert!(why.contains("bad.epoch"), "{why}"),
+                (app, other) => panic!("round {round}, {app}: {:?}", other.map(|w| w.id())),
+            }
+        }
+        let again = within(move || {
+            drop(open);
+            Witness::open_at(&path, "t/c", Some(&epoch("c"))).map(|w| w.id())
+        });
+        again.recv_timeout(SOON).unwrap().unwrap();
+    }
+}
+
+/// The wait ends: past its limit the start fails, and says what it waited
+/// for.
+#[test]
+fn a_store_that_does_not_finish_closing_fails_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let w = Witness::open(&path, "t/a").unwrap();
+    let hold = hold_closing(&path);
+    let closed = within(move || drop(w));
+    std::thread::sleep(Duration::from_millis(50));
+    let why = Witness::open_inner(&path, "t/b", Duration::from_millis(100)).unwrap_err();
+    let why = why.to_string();
+    assert!(
+        why.contains("waited 100ms for this process to close"),
+        "{why}"
+    );
+    assert!(why.contains("witness"), "{why}");
+    drop(hold);
+    closed.recv_timeout(SOON).unwrap();
+    Witness::open(&path, "t/b").unwrap();
+}
+
+/// Only the wait for the closing counts towards its limit: not the time a
+/// start is held up by the registry's lock, which another app's start
+/// keeps across its fsyncs.
+#[test]
+fn a_busy_registry_does_not_use_up_the_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let w = Witness::open(&path, "t/a").unwrap();
+    let id = w.id();
+    let hold = hold_closing(&path);
+    let closed = within(move || drop(w));
+    std::thread::sleep(Duration::from_millis(50));
+    let registry = STORES.lock().unwrap();
+    let opened = within(move || {
+        Witness::open_inner(&path, "t/b", Duration::from_secs(1))
+            .map(|w| w.id())
+            .map_err(|e| e.to_string())
+    });
+    std::thread::sleep(Duration::from_millis(1_200));
+    drop(registry);
+    let early = opened.recv_timeout(Duration::from_millis(100));
+    assert!(early.is_err(), "still closing: {early:?}");
+    drop(hold);
+    closed.recv_timeout(SOON).unwrap();
+    assert_eq!(opened.recv_timeout(SOON).unwrap(), Ok(id));
+}
+
+/// A call the disk fails says so in the log, once a minute for each kind
+/// of failure: with what was done, the path and the system's error for the
+/// one that failed, and that the store refuses work for those after it. An
+/// ordinary refusal says nothing.
+#[test]
+fn a_call_the_disk_fails_is_logged() {
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let dir = tempfile::tempdir().unwrap();
+    let w = Witness::open(dir.path(), "t/shop").unwrap();
+    let id = w.id();
+    let failed = Ok(Message::Failed { store: id });
+    tracing::subscriber::with_default(subscriber, || {
+        // Behind what the store knows: refused, and the disk is well.
+        assert_eq!(w.apply(segment(id, "counter/a", 1, 5), None), failed);
+        let said = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(!said.contains("WARN"), "{said}");
+        // A directory where a base goes: its installation fails, and the
+        // store refuses work from then on.
+        let base = "witness/tenures/t/shop/counter/b@0000000000000001/base";
+        fs::create_dir_all(dir.path().join(base).join("in-the-way")).unwrap();
+        for _ in 0..3 {
+            assert_eq!(w.apply(segment(id, "counter/b", 1, 1), None), failed);
+        }
+    });
+    let said = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = said.lines().filter(|l| l.contains("WARN")).collect();
+    assert_eq!(lines.len(), 2, "{said}");
+    assert!(
+        lines[0].contains("installing") && lines[0].contains("os error"),
+        "{said}"
+    );
+    assert!(lines[0].contains("b@0000000000000001/base"), "{said}");
+    assert!(
+        lines[0].contains("app=t/shop") && lines[0].contains("call=\"append\""),
+        "{said}"
+    );
+    assert!(lines[1].contains("until it is reopened"), "{said}");
+}

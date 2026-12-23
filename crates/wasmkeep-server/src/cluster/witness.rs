@@ -97,7 +97,66 @@ pub(crate) struct SweepRead {
     pub(crate) keys: std::collections::BTreeSet<String>,
 }
 
-type Stores = BTreeMap<PathBuf, Weak<NodeStore>>;
+/// How long an app's start waits for this process to finish closing the
+/// store it opens: closing its files is all that is left by then.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// A disk error of the store: `doing` to `path`, and what the system said.
+fn io(doing: &str, path: &Path) -> impl FnOnce(std::io::Error) -> Error {
+    move |e| Error::Disk(format!("{doing} {}: {e}", path.display()))
+}
+
+/// A path the store cannot have: a bug, not the disk's.
+fn odd(path: &Path) -> Error {
+    Error::Disk(format!("{} is not a path of the store", path.display()))
+}
+
+/// Closings a test holds, by the store's directory: each waits for the
+/// sender to go, before the store's lock file is closed.
+#[cfg(test)]
+static HELD_CLOSINGS: Mutex<BTreeMap<PathBuf, std::sync::mpsc::Receiver<()>>> =
+    Mutex::new(BTreeMap::new());
+
+/// Set once a store of this process is closed, its lock file included.
+#[derive(Debug, Default)]
+struct Closed {
+    done: Mutex<bool>,
+    told: std::sync::Condvar,
+}
+
+impl Closed {
+    fn is(&self) -> bool {
+        *self.done.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Waits for it, `left` at most, and takes the time waited from
+    /// `left`; whether it is closed.
+    fn wait(&self, left: &mut Duration) -> bool {
+        let started = std::time::Instant::now();
+        let done = self.done.lock().unwrap_or_else(|p| p.into_inner());
+        let waited = self.told.wait_timeout_while(done, *left, |done| !*done);
+        *left = left.saturating_sub(started.elapsed());
+        *waited.unwrap_or_else(|p| p.into_inner()).0
+    }
+}
+
+/// Tells it as it goes: the last field of a [`NodeStore`], so after the
+/// others, the disk's lock file among them, are gone.
+#[derive(Debug)]
+struct TellClosed(Arc<Closed>);
+
+impl Drop for TellClosed {
+    fn drop(&mut self) {
+        *self.0.done.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.0.told.notify_all();
+    }
+}
+
+/// The stores of this process, by directory. One no app serves any more
+/// is closed without this lock, by whoever drops it last: until `Closed`
+/// says it is, its entry stays, and its lock file may still be held.
+/// Nothing waits for that with this lock held.
+type Stores = BTreeMap<PathBuf, (Weak<NodeStore>, Arc<Closed>)>;
 static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
 
 /// One store per data directory, shared by its app runtimes. The OS lock
@@ -125,6 +184,10 @@ pub(crate) struct NodeStore {
     /// When this process opened the store: the start of the quiet of a
     /// tenure not called about since ([`SWEEP_AGE`]).
     opened: tokio::time::Instant,
+    /// One line a minute for each kind of failure of a call.
+    failed: Arc<crate::warn_limit::WarnLimit>,
+    /// Last: dropped after the store above.
+    _closed: TellClosed,
 }
 
 #[derive(Debug)]
@@ -184,7 +247,7 @@ impl NodeStore {
                 Err(error) => {
                     if !self.retire_failed.swap(true, Ordering::Relaxed) {
                         tracing::warn!(
-                            ?error,
+                            error = %crate::logging::text(&error),
                             "removing a finished tenure from the witness store failed: its files stay until this node's next start, and the store goes on (logged once)"
                         );
                     }
@@ -277,33 +340,52 @@ impl Witness {
         app: &str,
         epoch: Option<&crate::apps::WitnessEpoch>,
     ) -> Result<Self, crate::Error> {
-        let witness = Self::open_inner(data, app).and_then(|w| {
+        let witness = Self::open_inner(data, app, CLOSE_WAIT).and_then(|w| {
             if let Some(epoch) = epoch {
                 w.settle_epoch(data, epoch)?;
             }
             Ok(w)
         });
         witness.map_err(|e| {
-            crate::Error::Config(format!(
-                "cannot open witness store {}: {e:?}",
-                data.display()
-            ))
+            crate::Error::Config(format!("cannot open witness store {}: {e}", data.display()))
         })
     }
 
-    fn open_inner(data: &Path, app: &str) -> Result<Self, Error> {
-        let data = fs::canonicalize(data).map_err(|_| Error::Disk)?;
+    fn open_inner(data: &Path, app: &str, wait: Duration) -> Result<Self, Error> {
+        let data = fs::canonicalize(data).map_err(io("resolving", data))?;
         let root = data.join("witness");
+        // Only what is spent waiting for a closing counts, not the time
+        // the registry's lock takes.
+        let mut left = wait;
         let mut stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
-        stores.retain(|_, v| v.strong_count() != 0);
-        let node = match stores.get(&root).and_then(Weak::upgrade) {
+        let open = loop {
+            stores.retain(|_, (_, closed)| !closed.is());
+            let Some((node, closed)) = stores.get(&root) else {
+                break None;
+            };
+            if let Some(node) = node.upgrade() {
+                break Some(node);
+            }
+            // Its last app has let it go, and it is still closing: opened
+            // now, this process's own lock would refuse it.
+            let closed = Arc::clone(closed);
+            drop(stores);
+            if !closed.wait(&mut left) {
+                return Err(Error::Disk(format!(
+                    "waited {wait:?} for this process to close {}, which its last app let go",
+                    root.display()
+                )));
+            }
+            stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
+        };
+        let node = match open {
             Some(node) => node,
             None => {
                 let fsync_ns = Arc::new(AtomicU64::new(0));
                 let disk = RealDisk::open(root.clone(), Arc::clone(&fsync_ns))?;
                 let mut id = [0; 16];
                 ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id)
-                    .map_err(|_| Error::Disk)?;
+                    .map_err(|_| Error::Disk("the system gave no random store id".into()))?;
                 let store = Store::open(disk, StoreId(id), STORE_BYTES)?;
                 for (actor, generation) in store.landings_at_base() {
                     tracing::warn!(actor = %crate::logging::text(actor), generation, "the witness store held a landing at its tenure's base (written by 0.12.0): tolerated, nothing is lost");
@@ -314,6 +396,7 @@ impl Witness {
                     *used.entry(app.to_owned()).or_default() += a.bytes.len();
                 }
                 let over = store.retirable();
+                let closed = Arc::new(Closed::default());
                 let node = Arc::new(NodeStore {
                     id: store.id(),
                     shares: Mutex::new(Shares {
@@ -333,8 +416,10 @@ impl Witness {
                     changed: tokio::sync::Notify::new(),
                     unwaited_told: std::sync::atomic::AtomicBool::new(false),
                     opened: tokio::time::Instant::now(),
+                    failed: crate::warn_limit::WarnLimit::once("witness store call failed"),
+                    _closed: TellClosed(Arc::clone(&closed)),
                 });
-                stores.insert(root, Arc::downgrade(&node));
+                stores.insert(root, (Arc::downgrade(&node), closed));
                 if over > 0 {
                     tracing::info!(
                         tenures = over,
@@ -390,18 +475,21 @@ impl Witness {
     /// own.
     fn settle_epoch(&self, data: &Path, epoch: &crate::apps::WitnessEpoch) -> Result<(), Error> {
         let _one = STORES.lock().unwrap_or_else(|p| p.into_inner());
-        let data = fs::canonicalize(data).map_err(|_| Error::Disk)?;
+        let data = fs::canonicalize(data).map_err(io("resolving", data))?;
         let dir = data.join(EPOCHS);
         let file = dir.join(format!("{}.epoch", self.app));
         let known = match fs::read_to_string(&file) {
             Ok(known) => Some(known),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Err(Error::Disk),
+            Err(e) => return Err(io("reading", &file)(e)),
         };
         // The finding is acted on, or moot, once the epoch is on record.
-        let acted = || match epoch.evidence.as_deref().map(fs::remove_file) {
-            Some(Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::Disk),
-            _ => Ok(()),
+        let acted = || match epoch.evidence.as_deref() {
+            Some(path) => match fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io("removing", path)(e)),
+                _ => Ok(()),
+            },
+            None => Ok(()),
         };
         if known.as_deref() == Some(epoch.epoch.as_str()) {
             return acted();
@@ -414,12 +502,12 @@ impl Witness {
         }
         // The tenures first, the epoch after: cut between the two, the
         // next start under a recorded epoch removes them again.
-        let parent = file.parent().ok_or(Error::Disk)?;
-        fs::create_dir_all(parent).map_err(|_| Error::Disk)?;
+        let parent = file.parent().ok_or_else(|| odd(&file))?;
+        fs::create_dir_all(parent).map_err(io("creating", parent))?;
         let name = file
             .file_name()
             .and_then(|n| n.to_str())
-            .ok_or(Error::Disk)?;
+            .ok_or_else(|| odd(&file))?;
         let temp = parent.join(format!(".{name}.pending"));
         let sync = |dir: &Path| File::open(dir).and_then(|d| d.sync_all());
         let written = File::create(&temp)
@@ -433,7 +521,7 @@ impl Witness {
             .and_then(|()| sync(parent))
             .and_then(|()| sync(&dir))
             .and_then(|()| sync(&data));
-        written.map_err(|_| Error::Disk)?;
+        written.map_err(io("recording the app's epoch in", &file))?;
         acted()
     }
 
@@ -622,6 +710,12 @@ impl Witness {
     ) -> Result<Message, StatusCode> {
         use crate::metrics::{WitnessAnswer, witness_answered};
         let call = call_of(&message);
+        let called = match &call {
+            Some(crate::metrics::WitnessCall::Append) => "append",
+            Some(crate::metrics::WitnessCall::Landed) => "landed",
+            Some(crate::metrics::WitnessCall::Seal) => "seal",
+            None => "other",
+        };
         let answered = |answer| {
             if let Some(call) = call {
                 witness_answered(call, answer);
@@ -758,10 +852,18 @@ impl Witness {
                 .witness_fsync_seconds
                 .observe(Duration::from_nanos(fsync));
         }
-        let reply = result.unwrap_or_else(|_| {
+        // The store's own failures; a refusal of the call is not one.
+        let mut failure = None;
+        let reply = result.unwrap_or_else(|error| {
             if !drain_refused {
                 crate::metrics::inc(&crate::metrics::METRICS.witness_errors);
             }
+            failure = match error {
+                Error::Disk(_) => Some(("disk", error)),
+                Error::Poisoned => Some(("poisoned", error)),
+                Error::Corrupt => Some(("corrupt", error)),
+                _ => None,
+            };
             Message::Failed { store: id }
         });
         if matches!(reply, Message::NoRoom { .. }) {
@@ -779,6 +881,16 @@ impl Witness {
         }
         let over = s.store.retirable() > 0;
         drop(s);
+        if let Some((reason, error)) = failure
+            && self
+                .node
+                .failed
+                .allow(&Arc::from(self.app.as_str()), reason)
+        {
+            let app = crate::logging::named(&self.app);
+            let error = crate::logging::text(&error);
+            tracing::warn!(%app, call = called, reason, %error, "this node's witness store failed a call, answered as failed (one line a minute for each reason)");
+        }
         self.node.changed.notify_waiters();
         // After the answer is decided, never before it: a tenure this call
         // passed or emptied is removed off its path.
@@ -955,7 +1067,7 @@ impl Witness {
                     Ok(other) => break Ok(other),
                     Err(error) => {
                         tracing::warn!(
-                            ?error,
+                            error = %crate::logging::text(&error),
                             "the witness store's sweep failed on its disk: what it holds stays"
                         );
                         break Err("failed");
@@ -1095,7 +1207,7 @@ fn answer_of(result: &Result<Message, Error>) -> crate::metrics::WitnessAnswer {
         Ok(Message::Held { .. }) => WitnessAnswer::Held,
         Ok(Message::NoRoom { .. }) => WitnessAnswer::NoRoom,
         Ok(Message::LandedOk { .. } | Message::Tail { .. }) => WitnessAnswer::Ok,
-        Ok(Message::Failed { .. }) | Err(Error::Disk | Error::Poisoned | Error::Corrupt) => {
+        Ok(Message::Failed { .. }) | Err(Error::Disk(_) | Error::Poisoned | Error::Corrupt) => {
             WitnessAnswer::Failed
         }
         Err(Error::Gap) => WitnessAnswer::Behind,
@@ -1116,7 +1228,7 @@ fn app_of(actor: &str) -> Option<&str> {
 pub(crate) fn gauges() -> (usize, usize) {
     let stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
     let mut total = (0, 0);
-    for node in stores.values().filter_map(Weak::upgrade) {
+    for node in stores.values().filter_map(|(node, _)| node.upgrade()) {
         let s = node.shares();
         total.0 += s.bytes;
         total.1 += s
@@ -1132,7 +1244,7 @@ pub(crate) fn gauges() -> (usize, usize) {
 /// Each served app's part and usage, using the same units as uploads.
 pub(crate) fn each_share(mut f: impl FnMut(&str, usize, usize)) {
     let stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
-    for node in stores.values().filter_map(Weak::upgrade) {
+    for node in stores.values().filter_map(|(node, _)| node.upgrade()) {
         let s = node.shares();
         let part = STORE_BYTES / s.apps.len().max(1);
         for app in s.apps.keys() {
@@ -1385,6 +1497,18 @@ enum Pending {
     },
     Remove(PathBuf),
 }
+#[cfg(test)]
+impl Drop for RealDisk {
+    fn drop(&mut self) {
+        let held = HELD_CLOSINGS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.root);
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
+    }
+}
 impl RealDisk {
     fn open(root: PathBuf, fsync_ns: Arc<AtomicU64>) -> Result<Self, Error> {
         // A directory left without its id by an interrupted first start
@@ -1393,15 +1517,22 @@ impl RealDisk {
         match fs::create_dir(&root) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Err(Error::Disk),
+            Err(e) => return Err(io("creating", &root)(e)),
         }
+        let path = root.join(".lock");
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(root.join(".lock"))
-            .map_err(|_| Error::Disk)?;
-        lock.try_lock().map_err(|_| Error::Disk)?;
+            .open(&path)
+            .map_err(io("opening", &path))?;
+        lock.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => Error::Disk(format!(
+                "{} is locked: another process, or this one under another path, uses this data directory",
+                path.display()
+            )),
+            std::fs::TryLockError::Error(e) => io("locking", &path)(e),
+        })?;
         let mut disk = Self {
             root,
             _lock: lock,
@@ -1421,7 +1552,7 @@ impl RealDisk {
         self.directory_syncs += 1;
         File::open(dir)
             .and_then(|f| f.sync_all())
-            .map_err(|_| Error::Disk)
+            .map_err(io("syncing", dir))
     }
 
     /// Syncs `dir`, and the parent of every directory created since the
@@ -1480,12 +1611,12 @@ impl Disk for RealDisk {
             dirs: &mut Vec<PathBuf>,
         ) -> Result<bool, Error> {
             let mut any = false;
-            for entry in fs::read_dir(dir).map_err(|_| Error::Disk)? {
-                let entry = entry.map_err(|_| Error::Disk)?;
+            for entry in fs::read_dir(dir).map_err(io("listing", dir))? {
+                let entry = entry.map_err(io("listing", dir))?;
                 let path = entry.path();
                 let name = entry.file_name();
                 let name = name.to_str().ok_or(Error::Corrupt)?;
-                let kind = entry.file_type().map_err(|_| Error::Disk)?;
+                let kind = entry.file_type().map_err(io("looking at", &path))?;
                 if kind.is_file() && dir == root && name == ".lock" {
                     continue;
                 }
@@ -1509,7 +1640,7 @@ impl Disk for RealDisk {
                         .to_str()
                         .ok_or(Error::Corrupt)?
                         .to_owned();
-                    out.insert(key, fs::read(&path).map_err(|_| Error::Disk)?);
+                    out.insert(key, fs::read(&path).map_err(io("reading", &path))?);
                 } else {
                     return Err(Error::Corrupt);
                 }
@@ -1530,7 +1661,7 @@ impl Disk for RealDisk {
     }
     fn stage(&mut self, key: &str, bytes: &[u8]) -> Result<(), Error> {
         if self.pending.is_some() {
-            return Err(Error::Disk);
+            return Err(Error::Disk(format!("{key} while another file is staged")));
         }
         let key = self.root.join(key);
         let parent = key.parent().ok_or(Error::Invalid)?;
@@ -1539,13 +1670,13 @@ impl Disk for RealDisk {
         let mut dir = parent;
         while !dir.exists() {
             missing.push(dir.to_path_buf());
-            dir = dir.parent().ok_or(Error::Disk)?;
+            dir = dir.parent().ok_or_else(|| odd(&key))?;
         }
         for dir in missing.into_iter().rev() {
             match fs::create_dir(&dir) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(_) => return Err(Error::Disk),
+                Err(e) => return Err(io("creating", &dir)(e)),
             }
             self.unsynced.push(dir);
         }
@@ -1555,8 +1686,8 @@ impl Disk for RealDisk {
             .truncate(true)
             .write(true)
             .open(&temp)
-            .map_err(|_| Error::Disk)?;
-        file.write_all(bytes).map_err(|_| Error::Disk)?;
+            .map_err(io("opening", &temp))?;
+        file.write_all(bytes).map_err(io("writing", &temp))?;
         self.pending = Some(Pending::Write {
             key,
             temp,
@@ -1579,7 +1710,7 @@ impl Disk for RealDisk {
     }
     fn remove(&mut self, key: &str) -> Result<(), Error> {
         if self.pending.is_some() {
-            return Err(Error::Disk);
+            return Err(Error::Disk(format!("{key} while another file is staged")));
         }
         self.pending = Some(Pending::Remove(self.root.join(key)));
         Ok(())
@@ -1598,27 +1729,28 @@ impl RealDisk {
                 synced,
                 ..
             }) if *target == self.root.join(key) => {
-                file.sync_all().map_err(|_| Error::Disk)?;
+                file.sync_all().map_err(io("syncing", target))?;
                 *synced = true;
                 Ok(())
             }
-            _ => Err(Error::Disk),
+            _ => Err(Error::Disk(format!("{key} is not the file staged"))),
         }
     }
     fn sync_directory_timed(&mut self) -> Result<(), Error> {
-        let changed = match self.pending.take().ok_or(Error::Disk)? {
+        let nothing = || Error::Disk("no file is staged and synced".into());
+        let changed = match self.pending.take().ok_or_else(nothing)? {
             Pending::Write {
                 key,
                 temp,
                 synced: true,
                 ..
             } => {
-                fs::rename(temp, &key).map_err(|_| Error::Disk)?;
-                key.parent().ok_or(Error::Disk)?.to_path_buf()
+                fs::rename(temp, &key).map_err(io("installing", &key))?;
+                key.parent().ok_or_else(|| odd(&key))?.to_path_buf()
             }
             Pending::Remove(key) => {
-                fs::remove_file(&key).map_err(|_| Error::Disk)?;
-                let dir = key.parent().ok_or(Error::Disk)?;
+                fs::remove_file(&key).map_err(io("removing", &key))?;
+                let dir = key.parent().ok_or_else(|| odd(&key))?;
                 // A tenure's base is the last of its files to go
                 // (`Store::retire`): its directory goes with it.
                 if key.file_name().is_some_and(|name| name == "base") {
@@ -1627,7 +1759,7 @@ impl RealDisk {
                     dir.to_path_buf()
                 }
             }
-            _ => return Err(Error::Disk),
+            _ => return Err(nothing()),
         };
         self.sync_changed(&changed)
     }

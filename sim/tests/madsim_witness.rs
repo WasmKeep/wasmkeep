@@ -389,7 +389,7 @@ fn simulate(seed: u64, broken: Broken) -> Outcome {
                             ));
                             WitnessReply::NoRoom
                         }
-                        Err(Error::Disk | Error::Poisoned) => {
+                        Err(Error::Disk(_) | Error::Poisoned) => {
                             m.out.disk_failed = true;
                             WitnessReply::Failed
                         }

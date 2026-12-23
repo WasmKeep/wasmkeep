@@ -440,7 +440,7 @@ fn a_sweep_cut_short_at_any_step_leaves_one_chain() {
             disk.fail(call, after);
             assert_eq!(
                 sweep(&mut s, &judged, Some(&uploaded(2))),
-                Err(Error::Disk),
+                Err(Error::Disk("injected".into())),
                 "call {call}"
             );
             // A landing mark the disk could not stage fails that call
@@ -496,7 +496,11 @@ fn a_sweep_in_steps_cut_short_at_any_step_leaves_one_chain() {
                     other => panic!("call {call} after {after}: {other:?}"),
                 }
             };
-            assert_eq!(failed, Error::Disk, "call {call} after {after}");
+            assert_eq!(
+                failed,
+                Error::Disk("injected".into()),
+                "call {call} after {after}"
+            );
             drop(s);
             disk.crash();
             let mut s = open(&disk);

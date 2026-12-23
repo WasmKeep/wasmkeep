@@ -210,7 +210,11 @@ fn a_retirement_cut_short_at_any_step_is_finished_by_the_next_start() {
             s.landed(ID, ACTOR, 1, at(1, 1)).unwrap();
             s.append(ID, segment(2, 2, 1)).unwrap();
             disk.fail(call, after);
-            assert_eq!(s.retire(), Err(Error::Disk), "call {call}");
+            assert_eq!(
+                s.retire(),
+                Err(Error::Disk("injected".into())),
+                "call {call}"
+            );
             // Not tried again by this process, and nothing else is stopped.
             assert_eq!(s.retire(), Ok(None));
             assert_eq!(s.append(ID, segment(2, 3, 2)), Ok(Answer::Held));
@@ -302,7 +306,11 @@ fn forgetting_cut_short_at_any_step_is_finished_after_a_restart() {
             s.append(ID, segment(7, 2, 7)).unwrap();
             s.seal(ID, ACTOR, 7, at(0, 0)).unwrap();
             disk.fail(call, after);
-            assert_eq!(s.forget("tenant/app/"), Err(Error::Disk), "call {call}");
+            assert_eq!(
+                s.forget("tenant/app/"),
+                Err(Error::Disk("injected".into())),
+                "call {call}"
+            );
             drop(s);
             disk.crash();
             let mut s = open(&disk);
