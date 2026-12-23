@@ -434,6 +434,19 @@ async fn record(
     Ok((rel, Some(body.to_vec())))
 }
 
+/// The files' namespaces the restored databases name.
+fn blob_namespaces(run: &Run, source_root: &str) -> anyhow::Result<BTreeSet<String>> {
+    let mut namespaces = BTreeSet::new();
+    for path in &run.actors {
+        if let Some((_, actor)) = app_actor(disk_actor(path)?, source_root)?
+            && let Some(namespace) = actor["blob_namespace"].as_str()
+        {
+            namespaces.insert(namespace.to_owned());
+        }
+    }
+    Ok(namespaces)
+}
+
 fn plan_of(actor: &Value) -> anyhow::Result<Vec<&str>> {
     array(actor, "plan")?
         .iter()
@@ -555,6 +568,42 @@ async fn verify_undo(
         lanes,
     )
     .await
+}
+
+fn state_root(tp: &str, name: &str) -> String {
+    format!("{}/", key(tp, &format!("state/{name}")))
+}
+
+/// The `restored` marker an abort of a restore in place gives the app back:
+/// the one it had, or none; `None` to leave the one there. The app's files
+/// are kept under an epoch that comes from this marker: with the cancelled
+/// restore's own, the app would start without a single one, and its hourly
+/// pass would delete them all as another epoch's. Refused if what to put back
+/// is not known and files would be lost.
+async fn marker_before(
+    target: &Store,
+    base: &str,
+    name: &str,
+    state: &str,
+    journal: &Value,
+) -> anyhow::Result<Option<Option<String>>> {
+    let recreated = optional(target, &key(base, "recreated")).await?;
+    let none = wasmkeep_server::blobs::epoch(recreated.as_deref(), None);
+    match journal.get("restored_before") {
+        Some(before) => Ok(Some(before.as_str().map(str::to_owned))),
+        // A journal of before 0.18 has the epoch alone, which says if there
+        // was no marker, and else not which.
+        None if journal["files_epoch"] == none => Ok(Some(None)),
+        None => {
+            let files = list_bounded(target, &format!("{state}blobs/")).await?;
+            ensure!(
+                files.is_empty(),
+                "this restore was begun by a wasmkeep older than 0.18, which did not record what an abort must put back: aborted, {name} would lose its {} files. Finish the restore, then undo it with its before_restore run; nothing changed",
+                files.len()
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// Waits until no write of this command that got no answer can still land.
@@ -918,6 +967,10 @@ async fn execute_in(
                         .any(|phase| journal["phase"] == *phase)),
             "--abort for in-place restores is only safe in prepare; clear/copy must restore the pinned before_restore run with --in-place --deploy backup"
         );
+        if !empty_root {
+            // Refused before the lock and its wait, if it is.
+            marker_before(target, &base, &name, &state_root(tp, &name), &journal).await?;
+        }
         nodes(args, target, tp).await?;
         let lock = key(&base, "restore-lock");
         let (version, nonce) = acquire_lock(target, &lock, &journal["binding"]).await?;
@@ -939,6 +992,16 @@ async fn execute_in(
                     clear_deploy(target, &base, lanes).await?;
                 }
                 nodes(args, target, tp).await?;
+            }
+            if !empty_root {
+                let path = key(&base, "restored");
+                match marker_before(target, &base, &name, &state_root(tp, &name), &journal).await? {
+                    Some(Some(before)) => {
+                        replace_conditional(target, &path, before.into_bytes()).await?;
+                    }
+                    Some(None) => target.delete(&Key::from(path)).await?,
+                    None => {}
+                }
             }
             // Once the fence is gone a node may start in the emptied root: no
             // deletion of this command may land after it, on a key written
@@ -1197,6 +1260,18 @@ async fn execute_in(
             "non-empty app root requires --in-place"
         );
     }
+    // In place, the files too, while nothing has been removed and, unless a
+    // restore was begun, nothing written: what a stop here leaves is what was
+    // there. After the clear they are checked only as they are copied.
+    let known = if args.in_place
+        && !args.skip_file_bodies
+        && (existing.is_none() || journal["phase"] == "prepare")
+    {
+        let wanted = blob_namespaces(&run, &source_root)?;
+        Some(files::check_first(archive, ap, app, wanted, existing.is_some(), lanes).await?)
+    } else {
+        None
+    };
     let lock = key(&base, "restore-lock");
     let (lock_version, lock_nonce) = acquire_lock(target, &lock, &binding).await?;
     let result = async {
@@ -1219,7 +1294,10 @@ async fn execute_in(
         if existing.is_none() {
             // The epoch before this operation's `restored`: the undo run
             // copies the files there.
-            journal = json!({"run":id,"binding":binding,"phase":"prepare",
+            // Its marker too, which an abort puts back.
+            let before = optional(target, &key(&base, "restored")).await?;
+            let before = before.map(String::from_utf8).transpose().context("invalid restored marker")?;
+            journal = json!({"run":id,"binding":binding,"phase":"prepare","restored_before":before,
                 "nonce":wasmkeep_cluster::control::new_request_id(),"started_ms":now_ms()?,
                 "files_epoch":files::epoch_of(target, &base).await?});
             json_put(target, &fence, &journal, false).await?;
@@ -1273,14 +1351,22 @@ async fn execute_in(
                         require_continuous: Some(true), history_retention_secs: 3600, cache: None, to_env: None };
                     let fence_bytes = read(target, &fence, META_MAX).await?;
                     lanes.step("backing up the state it replaces", 0, 0);
-                    let undo = create_undo(&create_args, target, tp, archive, ap, Some(&fence_bytes), lanes).await?;
+                    let undo = create_undo(&create_args, target, tp, archive, ap, Some(&fence_bytes), known.as_ref(), lanes).await?;
                     verify_undo(archive, ap, &undo, args.force, lanes).await?;
                     journal["before_restore"] = json!(undo);
+                    if known.is_some() { journal["undo_files"] = json!("read"); }
                     // Persist before publishing the undo label: a retry must
                     // never replace the label with a different run.
                     save_journal(target, &fence, &journal).await?;
                 } else {
-                    verify_undo(archive, ap, text(&journal, "before_restore")?, args.force, lanes).await?;
+                    let undo = verify_undo(archive, ap, text(&journal, "before_restore")?, args.force, lanes).await?;
+                    // Made without reading what it carried over (an older
+                    // `wasmkeep`, or the flag): read now.
+                    if let Some(known) = &known && journal["undo_files"] != "read" {
+                        files::check_undo(archive, ap, &undo, &name, known, lanes).await?;
+                        journal["undo_files"] = json!("read");
+                        save_journal(target, &fence, &journal).await?;
+                    }
                 }
                 let undo = text(&journal, "before_restore")?;
                 same_or_create(archive, &key(ap, &format!("before-restore/{}", text(&journal, "nonce")?)),
@@ -1460,12 +1546,7 @@ async fn execute_in(
         }).await?;
         // Then the files of the incarnation each restored database names,
         // and the front's, under the epoch `restored` just gave the app.
-        let mut namespaces = BTreeSet::new();
-        for path in &run.actors {
-            let actor = disk_actor(path)?;
-            if actor["status"] == "failed" || !text(&actor, "prefix")?.starts_with(&source_root) { continue; }
-            if let Some(ns) = actor["blob_namespace"].as_str() { namespaces.insert(ns.to_owned()); }
-        }
+        let namespaces = blob_namespaces(&run, &source_root)?;
         let files = files::restore_app(archive, ap, app, namespaces, target, &base, &state, lanes).await?;
         if files > 0 { println!("Restored {files} files of {name}; each written after its actor's row, so a file may be newer than the rows that name it."); }
         nodes(args, target, tp).await?;

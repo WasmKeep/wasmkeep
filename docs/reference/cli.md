@@ -125,7 +125,7 @@ Usage: `wasmkeep backup verify [OPTIONS] --from <FROM>`
 |---|---|---|
 | `--from <FROM>` |  |  |
 | `--run <RUN>` |  |  |
-| `--sample <N>` |  | Verify only N actors, and the content of N files of each app, at random |
+| `--sample <N>` |  | Verify only N actors, and the content of N objects of each app's files, at random. |
 | `--skip-file-bodies` |  | Do not download the files' content: only check that each is there, with its size. |
 
 #### `wasmkeep backup restore`
@@ -143,6 +143,7 @@ Usage: `wasmkeep backup restore [OPTIONS] --from <FROM> --app <APP> --bucket <BU
 | `--in-place` |  |  |
 | `--abort` |  | Cancel an empty-root restore before opening; in-place restores only in prepare |
 | `--deploy <DEPLOY>` |  |  One of: backup, keep. |
+| `--skip-file-bodies` |  | With --in-place: do not read the content of the backup's files, nor of those the undo backup carries over, before the old state is removed. |
 | `--force` |  | Allow old nodes and a partial undo backup, with a warning; never live nodes |
 
 #### `wasmkeep backup prune`

@@ -3,6 +3,7 @@ use object_store::ObjectStoreExt;
 use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_key};
 use wasmkeep_storage::{StateDir, Storage, StorageConfig};
 
+mod before_clear;
 mod bodies;
 mod from_env;
 mod late;
@@ -1586,6 +1587,7 @@ fn restore_args(id: &str, in_place: bool) -> Restore {
         in_place,
         abort: false,
         deploy: None,
+        skip_file_bodies: false,
         force: false,
         writer: None,
     }

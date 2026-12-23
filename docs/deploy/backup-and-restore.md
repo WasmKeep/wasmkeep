@@ -202,17 +202,48 @@ content with the digest `backup create` took as it copied it, a part of
 at most 16 MiB in memory at a time. That costs the bucket's egress for all of
 them: with `--skip-file-bodies` it only checks that each file is there, with
 its size, which finds neither a damaged byte nor two files of one size put in
-each other's place. `--sample N` reads the content of N files of each app, and
-checks the others by size. The last line and the report
-(`runs/<id>/verified`: `files`, `file_bodies`) say how many were read.
+each other's place. `--sample N` reads N objects of each app's files, and
+checks the others by size; files of the same content share one object, so it
+may count more files than N. The last line and the report say how many were
+read.
+
+**The report, `runs/<id>/verified`, is of a full run when `sample` is `null` and
+`file_bodies` equals `files`**, with no `refused`. A run that is refused has its
+report replaced by one that says why (`refused`), so an earlier pass, with
+`--skip-file-bodies` for example, no longer stands. A verification that could
+not reach the archive, or was cut short, changes no report: `at_ms` says when
+the one there was made.
 Up to 0.17 `verify` never read a file: run it again on an archive you
 count on. Assets, whose content it always read, are not concerned.
 
-**A restore refuses a damaged file, but late.** It compares each file with its
-digest as it copies it, and never writes a damaged one. That is after the
-actors' histories, and in place after the old state was removed: the app stays
-fenced until the file is repaired in the archive, or the undo run restored.
-Run a full `backup verify` before a restore in place.
+**A restore never writes a damaged file.** It compares each with its digest as
+it copies it. Into an empty root it is refused there, and nothing is lost.
+**In place, it reads the files before it removes anything** (from 0.18.0): the
+state it replaces may be the only good copy left.
+
+- The files it will restore are read first, and a damaged or missing one is
+  refused, by its name, with nothing written or removed.
+- The undo run then takes no object of the archive at its name. A live file
+  whose copy in the archive was not just read, or is damaged, is written there
+  again, which also repairs it for the other runs that hold it.
+- The command says how many files and MiB it reads, and where it is every 10
+  seconds. `--skip-file-bodies` leaves this out: a damaged file is then found
+  only once the old state is gone.
+- What is left is an object of the backup damaged between this check and the
+  copy. Nothing in WasmKeep writes over one with other bytes: only something
+  else with a key to the archive could.
+
+It costs at most one more download of the backup's files: files × *t* / 32,
+then their size over your bandwidth ([*t*](#how-long-a-restore-takes)).
+Where the live files are still those of the backup, reading them spares the
+undo run as many uploads. Measured in that case, at 200 ms a request and with
+no limit of bandwidth
+([`2026-12-22-restore-in-place-files-moto-200ms.csv`](../../bench/results/2026-12-22-restore-in-place-files-moto-200ms.csv)):
+
+| Restored in place | With the check | `--skip-file-bodies` |
+| --- | --- | --- |
+| 10 actors, 1,000 files of 100 KiB | 82 s | 81 s |
+| 10 actors, 10 files of 100 MiB | 79 s | 72 s |
 
 `backup restore` writes the files back after the actors' history and
 before the app is opened, under the restored app's new file epoch
@@ -644,6 +675,17 @@ without any of its files, and its nodes later delete them
 instead, then restore its undo run, as below. If you have aborted one, stop the
 app's nodes and follow the issue: it has the ways to get the files back.
 
+**From 0.18.0 an abort leaves the app its files. Abort a restore in place with
+0.18.0 or later only:** an older command loses them even of a restore that
+0.18.0 began. 0.18.0 refuses to abort a restore that an older version began if
+files would be lost: finish it, then restore its undo run.
+
+After an older abort, putting the `restored` marker back, as the issue says, is
+the cheapest way and an exact one, until a node of the app has run for about an
+hour. A node that is already running keeps answering that the files are missing
+until it is started again, and what it wrote in the meantime goes at the next
+hourly deletion.
+
 Read `apps/<tenant>/<app>/restoring` to identify `phase`, `run` and
 `before_restore`. Keep nodes stopped. Resolve an orphaned lock as described
 above before any recovery command.
@@ -651,7 +693,7 @@ above before any recovery command.
 | Phase | Supported recovery |
 | --- | --- |
 | No journal | No restore is pending, or it finished. Inspect state before starting a new operation. Clear only an orphaned lock after stopping its holder and waiting 40 seconds. |
-| `prepare` | Original state has not been cleared. Retry the original options after fixing archive permissions/corrupt actors, optionally `--force` for explicitly accepted missing undo coverage. Or run `backup restore --abort --from ARCHIVE --bucket TARGET --app TENANT/APP`; it needs no archive reads or writes and keeps original bucket state, **except that an app loses its files if the restore is in place** (above). For an empty-root restore it instead cleans partial state and restored deploy/secrets, as in later phases. |
+| `prepare` | Original state has not been cleared. Retry the original options after fixing archive permissions/corrupt actors, optionally `--force` for explicitly accepted missing undo coverage. Or run `backup restore --abort --from ARCHIVE --bucket TARGET --app TENANT/APP`; it needs no archive reads or writes and keeps original bucket state, **except that, before 0.18.0, an app loses its files if the restore is in place** (above). For an empty-root restore it instead cleans partial state and restored deploy/secrets, as in later phases. |
 | `clear` | For an empty-root restore, run `backup restore --abort --from ARCHIVE --bucket TARGET --app TENANT/APP` to return to an empty state root. For an in-place restore, state may be partly deleted. Retry the original options, or restore the pinned `before_restore` run with `--in-place --deploy backup`. The fence stays closed. |
 | `copy` | State or deploy may be partial, including conflicting stray keys. An empty-root restore can always use `--abort`, even if its archive run is lost; it has no undo run. For an in-place restore, abort is refused. Retry after repairing a transient error, or select the pinned undo run as below. Undo returns the journal to `clear`, removes failed-copy state and deploy payloads, preserves generation floors, and copies the undo under the same fence. |
 | `abort` | Empty-root cleanup was interrupted. Rerun `--abort`; normal resume is refused. Cleanup is idempotent and the fence remains until it completes. |

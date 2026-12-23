@@ -122,7 +122,7 @@ pub struct Verify {
     from: String,
     #[arg(long)]
     run: Option<String>,
-    /// Verify only N actors, and the content of N files of each app, at random.
+    /// Verify only N actors, and the content of N objects of each app's files, at random. Files of the same content share one object.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
     sample: Option<u64>,
     /// Do not download the files' content: only check that each is there, with its size. The report says so.
@@ -165,6 +165,9 @@ pub struct Restore {
     abort: bool,
     #[arg(long, value_enum)]
     deploy: Option<DeployChoice>,
+    /// With --in-place: do not read the content of the backup's files, nor of those the undo backup carries over, before the old state is removed. A damaged one is then found only after.
+    #[arg(long, requires = "in_place")]
+    skip_file_bodies: bool,
     /// Allow old nodes and a partial undo backup, with a warning; never live nodes.
     #[arg(long)]
     force: bool,
@@ -1364,15 +1367,61 @@ async fn verify(
     skip_file_bodies: bool,
     lanes: &Lanes,
 ) -> anyhow::Result<()> {
-    let run = load_in(store, prefix, id, lanes).await?;
     let bodies = match sample {
         _ if skip_file_bodies => files::Bodies::Unread,
         Some(n) => files::Bodies::Sample(n),
         None => files::Bodies::All,
     };
-    verify_mode(store, prefix, id, run, sample, bodies, false, true, lanes)
-        .await
-        .map(drop)
+    let verified = async {
+        let run = load_in(store, prefix, id, lanes).await?;
+        verify_mode(store, prefix, id, run, sample, bodies, false, true, lanes).await
+    }
+    .await;
+    if let Err(refused) = &verified
+        && !bucket_failed(refused)
+        && let Err(e) = report_refusal(store, prefix, id, sample, refused).await
+    {
+        eprintln!("warning: writing the refusal to the run's report: {e:#}; an earlier one stands");
+    }
+    verified.map(drop)
+}
+
+/// Whether a verification ended on its way to the archive and not on what
+/// the archive holds: it says nothing of the run, whose report stands.
+fn bucket_failed(e: &anyhow::Error) -> bool {
+    use object_store::Error as E;
+    e.chain().any(|cause| {
+        cause.is::<tokio::time::error::Elapsed>()
+            || cause.is::<std::io::Error>()
+            || matches!(
+                cause.downcast_ref(),
+                Some(history::Error::Bucket(_) | history::Error::Io(_))
+            )
+            || cause
+                .downcast_ref::<E>()
+                .is_some_and(|e| !matches!(e, E::NotFound { .. }))
+    })
+}
+
+/// Writes that a run was refused over its last report: an earlier "verified"
+/// is not true of it any more. Only for a run that is there.
+async fn report_refusal(
+    store: &Store,
+    prefix: &str,
+    id: &str,
+    sample: Option<u64>,
+    refused: &anyhow::Error,
+) -> anyhow::Result<()> {
+    safe_id(id)?;
+    let run = key(prefix, &format!("runs/{id}"));
+    let report = key(&run, "verified");
+    if optional(store, &key(&run, "root")).await?.is_none()
+        && optional(store, &report).await?.is_none()
+    {
+        return Ok(());
+    }
+    let report_body = json!({"refused":format!("{refused:#}"),"sample":sample,"at_ms":now_ms()?});
+    json_put(store, &report, &report_body, true).await.map(drop)
 }
 /// Replays one actor of a run, and checks every object the run holds of it.
 async fn verify_actor(store: &Store, prefix: &str, actor: &Value) -> anyhow::Result<()> {
@@ -2304,9 +2353,10 @@ async fn create(
     dest: &Store,
     dp: &str,
 ) -> anyhow::Result<String> {
-    create_undo(args, source, sp, dest, dp, None, &Lanes::one()).await
+    create_undo(args, source, sp, dest, dp, None, None, &Lanes::one()).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_undo(
     args: &Create,
     source: &Store,
@@ -2314,6 +2364,8 @@ async fn create_undo(
     dest: &Store,
     dp: &str,
     undo_fence: Option<&[u8]>,
+    // The archive's files already read; `None`: those carried over are not.
+    known: Option<&files::Known>,
     lanes: &Lanes,
 ) -> anyhow::Result<String> {
     let started_at = now_ms()?;
@@ -2532,6 +2584,7 @@ async fn create_undo(
             &previous_files,
             args.cache.as_deref(),
             files_epoch.as_deref(),
+            known,
             lanes,
         )
         .await?;

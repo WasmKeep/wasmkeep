@@ -45,6 +45,11 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   small objects 15 to 70 times faster,** the same way: up to 32 requests in
   flight, and progress on stderr every 10 seconds
   ([#944](https://github.com/WasmKeep/wasmkeep/pull/944)).
+- **`wasmkeep backup restore --in-place` reads the backup's files before it
+  removes anything,** and refuses a damaged one while the app is still whole.
+  Its undo run no longer counts on an archived copy that nobody has read.
+  `--skip-file-bodies` leaves the check out
+  ([#955](https://github.com/WasmKeep/wasmkeep/pull/955)).
 - **`wasmkeep actor restore` needs every node of the app at 0.18,** stopped
   ones included (`wasmkeep cluster forget` removes one that is not coming
   back). Just after an upgrade or a node's start it first waits about 45
@@ -85,12 +90,19 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 
 ### Fixed
 
+- **`wasmkeep backup restore --abort` of a restore in place no longer loses the
+  app's files.** The app came back without a single one, and its nodes deleted
+  them within about an hour. An abort by an older command still does, even of a
+  restore that 0.18 began. If you aborted one, stop the app's nodes and see
+  [#961](https://github.com/WasmKeep/wasmkeep/issues/961): it has the ways to get
+  the files back ([#955](https://github.com/WasmKeep/wasmkeep/pull/955)).
 - **`wasmkeep backup verify` reads the files too.** It passed a file damaged at
   the same size, or two files of one size put in each other's place: until
   now it checked only that each was there. **Run it again on an archive you count
   on.** It now downloads every file; `--skip-file-bodies` leaves them out, and
-  the last line says so. A restore already refused such a file, but only as it
-  copied it ([#949](https://github.com/WasmKeep/wasmkeep/pull/949)).
+  the last line says so. A run it refuses no longer keeps the report of an
+  earlier pass. A restore already refused such a file, but only as it copied
+  it ([#949](https://github.com/WasmKeep/wasmkeep/pull/949)).
 - **`backup restore --abort` with no restore in progress says that,** and no
   longer that an abort is only safe in `prepare`
   ([#949](https://github.com/WasmKeep/wasmkeep/pull/949)).

@@ -144,6 +144,13 @@ fn namespace(rel: &str) -> String {
 /// whose size, `ETag` and version match `previous` (the last compatible
 /// run's entries, by source key) is carried over without a read; one gone
 /// between listing and read is left out. Returns the record's fields.
+///
+/// With `known`, for a restore's undo run, no object of the archive is taken
+/// at its name unless this command has read or written it. What is copied is
+/// written over any other the archive holds under that digest. What is carried
+/// over is read, and copied again if it is damaged: an undo run seldom carries
+/// over, since its restore's marker makes the app another incarnation, but
+/// does from an earlier one of the same restore, stopped before it was noted.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn copy_app(
     source: &Store,
@@ -156,6 +163,7 @@ pub(super) async fn copy_app(
     previous: &BTreeMap<String, Value>,
     cache: Option<&std::path::Path>,
     epoch: Option<&str>,
+    known: Option<&Known>,
     lanes: &Lanes,
 ) -> anyhow::Result<Value> {
     // A restore's undo run copies the epoch from before that restore wrote
@@ -169,20 +177,26 @@ pub(super) async fn copy_app(
         key(sp, &format!("state/{tenant}/{app}/blobs/{epoch}"))
     );
     let listed = list_bounded(source, &root).await?;
+    lanes.step("backing up the files", 0, listed.len() as u64);
     let mut copying = futures_util::stream::iter(listed.into_iter().map(|(rel, meta)| {
         let old = previous.get(meta.location.as_ref()).cloned();
         async move {
             if check_rel(&rel).is_err() {
                 return Ok::<_, anyhow::Error>(None);
             }
-            if let Some(old) = old.filter(|old| same(&meta, old)) {
+            if let Some(old) = old.filter(|old| same(&meta, old))
+                && carried_over(dest, dp, &old, known, lanes).await?
+            {
+                lanes.did(0, 1);
                 return Ok(Some(old));
             }
             let copied = lanes
                 .carry(held(meta.size), async || {
-                    copy_in(source, &meta, dest, dp, cache).await
+                    copy_in(source, &meta, dest, dp, cache, known).await
                 })
-                .await?;
+                .await
+                .with_context(|| format!("backing up the file {rel}"))?;
+            lanes.did(0, 1);
             let Some(mut entry) = copied else {
                 return Ok(None);
             };
@@ -191,7 +205,7 @@ pub(super) async fn copy_app(
             Ok(Some(entry))
         }
     }))
-    .buffered(8);
+    .buffered(lanes.width().max(8));
     let mut chunk = Vec::new();
     let mut chunks = Vec::new();
     let mut count = 0u64;
@@ -207,6 +221,33 @@ pub(super) async fn copy_app(
         chunks.push(flush(dest, run_base, tenant, app, chunks.len(), &mut chunk).await?);
     }
     Ok(json!({"blob_epoch":epoch,"files":chunks,"file_count":count}))
+}
+
+/// Whether the archive's object of a file unchanged since `old` stands: with
+/// `known`, only once it was read. A damaged one is said, and copied again.
+async fn carried_over(
+    dest: &Store,
+    dp: &str,
+    old: &Value,
+    known: Option<&Known>,
+    lanes: &Lanes,
+) -> anyhow::Result<bool> {
+    let (hash, rel) = (text(old, "sha256")?, text(old, "rel")?);
+    let Some(known) = known.filter(|known| !known.has(hash)) else {
+        return Ok(true);
+    };
+    let path = Key::from(key(dp, &format!("data/{hash}")));
+    match verify_body(dest, &path, hash, number(old, "size")?, lanes).await {
+        Ok(()) => {
+            known.add(hash);
+            Ok(true)
+        }
+        Err(e) if e.is::<Damaged>() => {
+            eprintln!("{rel}: {e}, from an earlier backup; copying the file again");
+            Ok(false)
+        }
+        Err(e) => Err(e.context(format!("checking the archive's copy of the file {rel}"))),
+    }
 }
 
 /// What a file on its way holds in memory: all of it, or of a larger one a
@@ -229,13 +270,18 @@ async fn flush(
     Ok(json!({"key":path,"sha256":hash}))
 }
 
-/// Read one file into the archive. `None` if it is gone.
+/// Read one file into the archive. `None` if it is gone. An object the
+/// archive has under its digest already is taken for the same; with `known`,
+/// only one this command has read is, and any other, which may be damaged, is
+/// written over: its name is the digest of what is written, so any run that
+/// names it is repaired too.
 async fn copy_in(
     source: &Store,
     meta: &ObjectMeta,
     dest: &Store,
     dp: &str,
     cache: Option<&std::path::Path>,
+    known: Option<&Known>,
 ) -> anyhow::Result<Option<Value>> {
     let got = match source.get_opts(&meta.location, GetOptions::default()).await {
         Ok(got) => got,
@@ -284,9 +330,14 @@ async fn copy_in(
     }
     let hash = format!("{:x}", hasher.finalize());
     let path = key(dp, &format!("data/{hash}"));
+    let replace = known.is_some();
     match spool {
-        None => put(dest, &path, memory, false).await?,
-        Some(file) => upload_spooled(dest, &path, file).await?,
+        _ if known.is_some_and(|known| known.has(&hash)) => {}
+        None => put(dest, &path, memory, replace).await?,
+        Some(file) => upload_spooled(dest, &path, file, replace).await?,
+    }
+    if let Some(known) = known {
+        known.add(&hash);
     }
     Ok(Some(json!({
         "sha256": hash,
@@ -301,12 +352,15 @@ async fn upload_spooled(
     dest: &Store,
     path: &str,
     file: tempfile::NamedTempFile,
+    replace: bool,
 ) -> anyhow::Result<()> {
     let location = Key::from(path);
-    match dest.head(&location).await {
-        Ok(_) => return Ok(()),
-        Err(object_store::Error::NotFound { .. }) => {}
-        Err(e) => return Err(e.into()),
+    if !replace {
+        match dest.head(&location).await {
+            Ok(_) => return Ok(()),
+            Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     let mut reader = std::io::BufReader::new(file.reopen()?);
     let mut upload = dest
@@ -362,8 +416,35 @@ pub(super) async fn verify(
     lanes: &Lanes,
 ) -> anyhow::Result<Checked> {
     let entries = entries(store, dp, app).await?;
+    let known = Known::default();
+    verify_entries(store, dp, &entries, bodies, &known, lanes).await
+}
+
+/// The objects this command has read, whose content is what their names say:
+/// once is enough.
+#[derive(Default)]
+pub(super) struct Known(std::sync::Mutex<BTreeSet<String>>);
+impl Known {
+    fn has(&self, hash: &str) -> bool {
+        let known = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        known.contains(hash)
+    }
+    fn add(&self, hash: &str) {
+        let mut known = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        known.insert(hash.to_owned());
+    }
+}
+
+async fn verify_entries(
+    store: &Store,
+    dp: &str,
+    entries: &[Value],
+    bodies: Bodies,
+    known: &Known,
+    lanes: &Lanes,
+) -> anyhow::Result<Checked> {
     let mut objects = BTreeMap::new();
-    for entry in &entries {
+    for entry in entries {
         let (hash, size) = (text(entry, "sha256")?, number(entry, "size")?);
         ensure!(
             hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -377,6 +458,7 @@ pub(super) async fn verify(
     }
     let read = drawn(&objects, bodies)?;
     lanes.step("verifying the backup's files", 0, objects.len() as u64);
+    lanes.step_bytes(read.iter().map(|hash| objects[hash].0).sum());
     lanes
         .each(&objects, |(hash, (size, files, rel))| {
             let read = &read;
@@ -390,6 +472,7 @@ pub(super) async fn verify(
                     verify_body(store, &path, hash, *size, lanes)
                         .await
                         .with_context(named)?;
+                    known.add(hash);
                 } else {
                     let meta = lanes
                         .carry(0, async || Ok(store.head(&path).await?))
@@ -433,6 +516,9 @@ fn drawn<'a>(
 /// Reads one file's object and compares its digest, a part of at most
 /// [`SPOOL_FROM`] in memory at a time. Each part is a request of its own, so
 /// one given up is read again alone, and not the file from its start.
+///
+/// An object that is not what its name says, or not there, is a [`Damaged`];
+/// any other error says nothing of it.
 async fn verify_body(
     store: &Store,
     path: &Key,
@@ -441,6 +527,21 @@ async fn verify_body(
     lanes: &Lanes,
 ) -> anyhow::Result<()> {
     let reading = || format!("reading file object {hash}");
+    let damaged = |why: &str| anyhow::Error::from(Damaged(format!("{why} file object {hash}")));
+    if size > SPOOL_FROM as u64 {
+        // A range past the end of a shorter object is an error of its own.
+        let head = lanes
+            .carry(0, async || match store.head(path).await {
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                head => Ok(Some(head.with_context(reading)?.size)),
+            })
+            .await?;
+        match head {
+            None => return Err(damaged("missing")),
+            Some(held) if held != size => return Err(damaged("corrupt")),
+            Some(_) => {}
+        }
+    }
     let mut hasher = Sha256::new();
     let mut at = 0;
     loop {
@@ -455,30 +556,110 @@ async fn verify_body(
                     ..Default::default()
                 };
                 let got = match store.get_opts(path, options).await {
-                    Err(e @ object_store::Error::NotFound { .. }) => {
-                        return Err(
-                            anyhow::Error::from(e).context(format!("missing file object {hash}"))
-                        );
-                    }
+                    Err(object_store::Error::NotFound { .. }) => return Err(damaged("missing")),
                     got => got.with_context(reading)?,
                 };
                 // Before the body: it may be of any size.
-                ensure!(got.meta.size == size, "corrupt file object {hash}");
+                if got.meta.size != size {
+                    return Err(damaged("corrupt"));
+                }
                 got.bytes().await.with_context(reading)
             })
             .await?;
-        ensure!(part.len() as u64 == end - at, "corrupt file object {hash}");
+        if part.len() as u64 != end - at {
+            return Err(damaged("corrupt"));
+        }
         hasher.update(&part);
+        lanes.did_bytes(end - at);
         at = end;
         if at == size {
             break;
         }
     }
-    ensure!(
-        format!("{:x}", hasher.finalize()) == hash,
-        "corrupt file object {hash}: its content is not what was backed up"
+    if format!("{:x}", hasher.finalize()) == hash {
+        return Ok(());
+    }
+    let why = "its content is not what was backed up";
+    Err(Damaged(format!("corrupt file object {hash}: {why}")).into())
+}
+
+/// An archived object that is missing, or not what its name says.
+#[derive(Debug)]
+struct Damaged(String);
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Damaged {}
+
+/// Reads, before a restore in place removes anything, every file it will
+/// copy, and refuses the restore if one is not what was backed up. `begun`:
+/// an earlier command wrote its fence, which stands.
+pub(super) async fn check_first(
+    archive: &Store,
+    ap: &str,
+    app: &Value,
+    wanted: BTreeSet<String>,
+    begun: bool,
+    lanes: &Lanes,
+) -> anyhow::Result<Known> {
+    let known = Known::default();
+    let entries = wanted_entries(archive, ap, app, wanted).await?;
+    if entries.is_empty() {
+        return Ok(known);
+    }
+    let sizes = entries.iter().filter_map(|entry| entry["size"].as_u64());
+    println!(
+        "Reading the {} files of the backup, {} MiB, before anything is removed; --skip-file-bodies leaves this out.",
+        entries.len(),
+        sizes.fold(0, u64::saturating_add).div_ceil(1 << 20)
     );
-    Ok(())
+    verify_entries(archive, ap, &entries, Bodies::All, &known, lanes)
+        .await
+        .context(if begun {
+            "a file of the backup cannot be restored; nothing of the app was removed, but this restore was begun: no node of the app starts until it is run again, with the file repaired in the archive, or cancelled with --abort"
+        } else {
+            "a file of the backup cannot be restored; nothing was removed or written"
+        })?;
+    Ok(known)
+}
+
+/// Reads the files of an undo run that this command did not make, those
+/// `known` already has apart.
+pub(super) async fn check_undo(
+    archive: &Store,
+    ap: &str,
+    undo: &Run,
+    name: &str,
+    known: &Known,
+    lanes: &Lanes,
+) -> anyhow::Result<()> {
+    let app = undo.apps.iter().find(|app| app["app"] == name);
+    let mut entries = entries(archive, ap, app.context("app absent from the undo run")?).await?;
+    entries.retain(|entry| entry["sha256"].as_str().is_none_or(|hash| !known.has(hash)));
+    verify_entries(archive, ap, &entries, Bodies::All, known, lanes)
+        .await
+        .context("the backup of the state to replace is damaged; nothing was removed: --abort, then restore again, which makes another")
+        .map(drop)
+}
+
+/// The files a restore writes: those of the namespaces in `wanted` (each
+/// restored actor's), and the front's.
+async fn wanted_entries(
+    archive: &Store,
+    ap: &str,
+    app: &Value,
+    mut wanted: BTreeSet<String>,
+) -> anyhow::Result<Vec<Value>> {
+    wanted.insert(FRONT.to_owned());
+    let mut entries = entries(archive, ap, app).await?;
+    entries.retain(|entry| {
+        entry["rel"]
+            .as_str()
+            .is_some_and(|rel| wanted.contains(&namespace(rel)))
+    });
+    Ok(entries)
 }
 
 /// Write, several at once, the files of the namespaces in `wanted` (each restored actor's,
@@ -489,20 +670,14 @@ pub(super) async fn restore_app(
     archive: &Store,
     ap: &str,
     app: &Value,
-    mut wanted: BTreeSet<String>,
+    wanted: BTreeSet<String>,
     target: &Store,
     app_base: &str,
     state: &str,
     lanes: &Lanes,
 ) -> anyhow::Result<u64> {
-    wanted.insert(FRONT.to_owned());
     let epoch = epoch_of(target, app_base).await?;
-    let mut entries = entries(archive, ap, app).await?;
-    entries.retain(|entry| {
-        entry["rel"]
-            .as_str()
-            .is_some_and(|rel| wanted.contains(&namespace(rel)))
-    });
+    let entries = wanted_entries(archive, ap, app, wanted).await?;
     let written = entries.len() as u64;
     lanes.step("copying the files", 0, written);
     let epoch = &epoch;

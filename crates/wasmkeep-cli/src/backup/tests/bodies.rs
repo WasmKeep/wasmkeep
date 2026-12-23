@@ -169,3 +169,203 @@ async fn an_abort_without_a_restore_says_there_is_none() {
         assert_eq!(keys_of(&target).await, before);
     }
 }
+
+/// An in-place restore cancelled while nothing is removed leaves the app its
+/// files: they are kept under an epoch that the restore's marker moves.
+#[tokio::test]
+async fn an_aborted_restore_in_place_leaves_the_app_its_files() {
+    let late = std::time::Duration::ZERO;
+    // Never restored before, then once: no marker to put back, then one.
+    for restored_before in [false, true] {
+        let (f, id, bodies) = three_files().await;
+        let args = restore_args(&id, true);
+        if restored_before {
+            restore::execute(&args, &f.dest, "", &f.source, "", late)
+                .await
+                .unwrap();
+        }
+        let marker = optional(&f.source, "apps/acme/shop/restored")
+            .await
+            .unwrap();
+        assert_eq!(marker.is_some(), restored_before);
+        let epoch = restored_epoch(&f.source).await;
+        let before = keys_of(&f.source).await;
+        // Refused in prepare: a per-actor lease no version reads any more.
+        let bad = "state/acme/shop/leases/counter/absent";
+        put(
+            &f.source,
+            bad,
+            b"wasmkeep-lease 1\na\n42\n0\n".to_vec(),
+            false,
+        )
+        .await
+        .unwrap();
+        restore::execute(&args, &f.dest, "", &f.source, "", late)
+            .await
+            .unwrap_err();
+        f.source.delete(&Key::from(bad)).await.unwrap();
+        let journal = read(&f.source, "apps/acme/shop/restoring", MAX)
+            .await
+            .unwrap();
+        let journal: Value = serde_json::from_slice(&journal).unwrap();
+        let mut abort = restore_args(&id, true);
+        abort.run = None;
+        abort.abort = true;
+        // A journal of 0.17: put back if there was no marker, else refused.
+        let mut old = journal.clone();
+        old.as_object_mut()
+            .unwrap()
+            .remove("restored_before")
+            .unwrap();
+        json_put(&f.source, "apps/acme/shop/restoring", &old, true)
+            .await
+            .unwrap();
+        let lock = async || {
+            optional(&f.source, "apps/acme/shop/restore-lock")
+                .await
+                .unwrap()
+        };
+        let unlocked = lock().await;
+        let aborted = restore::execute(&abort, &f.dest, "", &f.source, "", late).await;
+        if restored_before {
+            let why = format!("{:#}", aborted.unwrap_err());
+            assert!(why.contains("would lose its 3 files"), "{why}");
+            // Before the lock, which an abort holds for 40 s and more.
+            assert_eq!(lock().await, unlocked);
+            json_put(&f.source, "apps/acme/shop/restoring", &journal, true)
+                .await
+                .unwrap();
+            restore::execute(&abort, &f.dest, "", &f.source, "", late)
+                .await
+                .unwrap();
+        } else {
+            aborted.unwrap();
+        }
+        assert_eq!(
+            optional(&f.source, "apps/acme/shop/restored")
+                .await
+                .unwrap(),
+            marker
+        );
+        assert_eq!(restored_epoch(&f.source).await, epoch);
+        for (name, body) in ["a", "m", "z"].into_iter().zip(&bodies) {
+            let path = format!("state/acme/shop/blobs/{epoch}/_front/main/0/{name}");
+            assert_eq!(&read(&f.source, &path, MAX).await.unwrap(), body);
+        }
+        let own = |keys: Vec<String>| -> Vec<String> {
+            keys.into_iter()
+                .filter(|k| !k.ends_with("/restore-lock") && !k.ends_with("/changed"))
+                .collect()
+        };
+        assert_eq!(own(keys_of(&f.source).await), own(before));
+    }
+}
+
+/// The report of a run says the last thing known of it: a refusal takes the
+/// place of an earlier pass, a bucket that does not answer changes nothing.
+#[tokio::test]
+async fn a_refused_run_no_longer_has_the_report_of_a_pass() {
+    let (f, id, bodies) = three_files().await;
+    let path = format!("runs/{id}/verified");
+    let body = async || read(&f.dest, &path, MAX).await.unwrap();
+    verify_with(&f.dest, &id, None, true).await.unwrap();
+    let passed = body().await;
+    // The archive stops answering: every read of a file fails.
+    let silent: Store = Arc::new(Unanswered(f.dest.clone()));
+    verify_with(&silent, &id, None, false).await.unwrap_err();
+    assert_eq!(body().await, passed);
+    let damaged = Key::from(format!("data/{}", digest(&bodies[0])));
+    f.dest
+        .put(&damaged, b"FIRST".to_vec().into())
+        .await
+        .unwrap();
+    let why = verify_with(&f.dest, &id, None, false).await.unwrap_err();
+    let refused: Value = serde_json::from_slice(&body().await).unwrap();
+    assert_eq!(refused["refused"], format!("{why:#}"));
+    assert!(refused.get("checked").is_none() && refused.get("files").is_none());
+    // Repaired: a full pass, as the guide says to tell one.
+    f.dest
+        .put(&damaged, bodies[0].clone().into())
+        .await
+        .unwrap();
+    verify_with(&f.dest, &id, None, false).await.unwrap();
+    let full: Value = serde_json::from_slice(&body().await).unwrap();
+    assert!(full["sample"].is_null() && full["file_bodies"] == full["files"]);
+    assert!(full.get("refused").is_none());
+    // A run that is not there gets no report.
+    verify_with(&f.dest, "20260101T000000Z-00000000", None, false)
+        .await
+        .unwrap_err();
+    assert!(
+        !keys_of(&f.dest)
+            .await
+            .iter()
+            .any(|k| k.contains("20260101T"))
+    );
+}
+
+/// An archive whose files' objects cannot be read.
+#[derive(Debug)]
+struct Unanswered(Store);
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("archive that does not answer")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for Unanswered {
+    async fn put_opts(
+        &self,
+        key: &Key,
+        payload: object_store::PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.0.put_opts(key, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        key: &Key,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.0.put_multipart_opts(key, opts).await
+    }
+    async fn get_opts(
+        &self,
+        key: &Key,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        if key.as_ref().starts_with("data/") {
+            return Err(object_store::Error::Generic {
+                store: "test",
+                source: "no answer".into(),
+            });
+        }
+        self.0.get_opts(key, opts).await
+    }
+    fn list(
+        &self,
+        prefix: Option<&Key>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+    fn delete_stream(
+        &self,
+        keys: futures_util::stream::BoxStream<'static, object_store::Result<Key>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Key>> {
+        self.0.delete_stream(keys)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Key>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Key,
+        to: &Key,
+        opts: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.0.copy_opts(from, to, opts).await
+    }
+}

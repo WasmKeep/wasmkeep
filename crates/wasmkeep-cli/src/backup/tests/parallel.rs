@@ -27,7 +27,7 @@ pub(super) struct Traffic {
     /// Requests that began once one had failed.
     after: AtomicUsize,
     now: AtomicUsize,
-    peak: AtomicUsize,
+    pub(super) peak: AtomicUsize,
 }
 
 impl Traffic {
@@ -253,7 +253,7 @@ pub(super) struct App {
     storage: Storage,
     pub(super) source: Arc<InMemory>,
     pub(super) archive: Arc<InMemory>,
-    run: String,
+    pub(super) run: String,
 }
 
 pub(super) fn dynamic(store: &Arc<InMemory>) -> Store {
@@ -394,7 +394,7 @@ pub(super) async fn clear_locks(archive: &Store, target: &Store) {
     }
 }
 
-async fn journal(target: &Store) -> Option<Value> {
+pub(super) async fn journal(target: &Store) -> Option<Value> {
     optional(target, "apps/acme/shop/restoring")
         .await
         .unwrap()

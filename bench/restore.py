@@ -139,6 +139,17 @@ def bucket(moto, name):
         after = token.text
 
 
+def put_files(moto, count, kib):
+    """Files of the front, in the epoch of an app never restored."""
+    epoch = hashlib.sha256(b"\0").hexdigest()[:16]
+    for n in range(count):
+        body = os.urandom(1024) * kib
+        path = f"source/state/{APP}/blobs/{epoch}/_front/main/0/f{n:06}"
+        headers = SIGNED | {"Content-Type": "application/octet-stream"}
+        put = urllib.request.Request(f"http://127.0.0.1:{moto}/{path}", body, headers, method="PUT")
+        urllib.request.urlopen(put).close()
+
+
 def same(one, two):
     """The buckets but for each operation's ID, its lock and its change marker."""
 
@@ -194,6 +205,8 @@ async def main():
     parse.add_argument("--shape", action="append", required=True, metavar="ACTORSxSEGMENTS[xMIB]")
     parse.add_argument("--delay-ms", type=float, default=200)
     parse.add_argument("--command", choices=["restore", "verify", "actor-restore"], default="restore")
+    parse.add_argument("--files", default="0x0", metavar="COUNTxKIB", help="files of the front, each of its own content")
+    parse.add_argument("--skip-file-bodies", action="store_true", help="pass that flag to the command")
     parse.add_argument("--in-place", action="store_true", help="restore over the source itself")
     parse.add_argument("--compare", action="store_true")
     parse.add_argument("--port", type=int, default=5066)
@@ -238,6 +251,7 @@ async def main():
             fresh("source")
             fresh("archive")
             await run(env, fixture, "source", *shape)
+            await asyncio.to_thread(put_files, args.port, *map(int, args.files.split("x")))
             await run(env, builds[-1][1], "backup", "create", "--bucket", "s3://source", "--to", "s3://archive",
                       "--app", APP)
 
@@ -258,7 +272,7 @@ async def main():
                     "actor-restore": ["actor", "restore", "counter/a", "--app", APP, "--bucket", f"s3://{target}",
                                       "--txid", segments, "--no-wait"],
                 }[args.command]
-                into = ["--in-place"] if args.in_place else []
+                into = ["--in-place"] * args.in_place + ["--skip-file-bodies"] * args.skip_file_bodies
                 took, peak = await run(env, path, *command, "--from", "s3://archive", *into)
                 proxy.delay = 0
                 row = {
@@ -267,6 +281,8 @@ async def main():
                     "actors": actors,
                     "objects": actors * segments,
                     "mib_each": mib,
+                    "files": args.files,
+                    "skip_file_bodies": args.skip_file_bodies,
                     "in_place": args.in_place,
                     "delay_ms": args.delay_ms,
                     "seconds": round(took, 1),
