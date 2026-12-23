@@ -772,10 +772,18 @@ async fn raced_drop_releases_waiter(capacity: bool) {
     hooks.hold_drops_of("a");
     let pin = m.pin(&peer).unwrap();
     if capacity {
-        assert!(matches!(
-            m.submit(&new, noop).await,
-            Err(MailboxError::Capacity(_))
-        ));
+        // a answers before it counts as idle: until then there is nobody
+        // to evict, and a refusal asks nobody to go. Asked again until it
+        // does; held in its drop, a keeps its slot meanwhile.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while m.leaving() == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "never: a asked");
+            assert!(matches!(
+                m.submit(&new, noop).await,
+                Err(MailboxError::Capacity(_))
+            ));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     } else {
         m.hibernate(&a);
     }
