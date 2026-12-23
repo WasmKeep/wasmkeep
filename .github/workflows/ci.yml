@@ -506,6 +506,8 @@ jobs:
         run: |
           ./scripts/build-test-guests.sh "$RUNNER_TEMP/test-guests"
           echo "WASMKEEP_TEST_GUESTS=$RUNNER_TEMP/test-guests" >> "$GITHUB_ENV"
+      - name: Network namespaces without privileges (tests/support/namespace.rs)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: ./scripts/next-release-suites.sh --no-tests=pass --no-fail-fast --partition hash:${{ matrix.shard }}/3 ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && '--profile pr' || '' }}
 
   # Not on pull requests or pushes, and not part of "full suite": macOS is
