@@ -104,7 +104,8 @@ under `crates/`). Per-node and per-app limits are local to a node's process.
 - `x-wasmkeep-*` headers from clients are stripped or ignored: only the host
   sets who is calling. None reaches the front, none the front sets reaches
   the client, and none a guest sets on `actors.call` reaches the callee (but the
-  SDKs' four key-value and queue headers, which the host gives no meaning).
+  SDKs' five headers for key-value stores, queues and sharded maps, which the
+  host gives no meaning).
 
 **Who may create an actor** (ADR 0010): per class, `open` (default),
 `existing` (outside requests reach only existing actors; nothing is created
@@ -409,7 +410,8 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
 `--env CLASS=FILE` (`NAME=value` files, readable only by the server: on
 Unix a file is refused at start if other users can open it, if its group
 can write it, or if its group can read it while it is the server's user's
-own. So `0600` the server's user's, or `0640` another user's (root's)
+own (a server running as root does read root's file that its group can
+read). So `0600` the server's user's, or `0640` another user's (root's)
 with the server's group, which the service cannot rewrite. The same holds for `--front-env`
 files and for `wasmkeep dev`'s local values, which are read with a
 warning on a filesystem that keeps no file modes). A `--connection` or

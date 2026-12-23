@@ -558,8 +558,9 @@ started over at the back of the queue. So an actor with a backlog of about
 30 s or more could be tried again for as long as events came, and its node
 never reported `drained` (#856, #923).
 
-Neither wait has an end of its own any more. No later event passes the look
-or the job, and the queue before each is finite, so each one's turn comes.
+Neither wait has an end of its own any more. Once queued, no later event
+passes the look or the job, and the queue before each is finite, so each
+one's turn comes.
 The rest is as before: the job does all its checks when it runs, one whose
 attempt was given up does nothing, and one that started is waited for.
 
@@ -581,6 +582,14 @@ attempt was given up does nothing, and one that started is waited for.
   drain, with how many events wait.
 - A mailbox that stays full refuses the look, which is tried again on each
   pass: that actor is handed over only once a pass finds room.
+- **What is left:** the job joins the queue on its own, after the sockets
+  closed. If the mailbox is full at that moment, the attempt ends there and
+  the next pass begins with a new look, behind the events that came
+  meanwhile; sockets opened since then are closed again. So an actor whose
+  mailbox is full each time can still be tried again and again, and its node
+  does not report `drained` until one attempt finds room, the drain is
+  withdrawn or the node stops. Queuing the job from inside the look's turn,
+  or keeping it a slot then, would end that; not done in 0.18.0.
 - An operator's move keeps its 30 s waits.
 
 A refusal of new events by the draining node, so that the queue empties,

@@ -69,6 +69,14 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
   Kubernetes. Whoever is in that group can read the key ([#918](https://github.com/WasmKeep/wasmkeep/pull/918)).
 - **`backup --to-env`, `--from-env` and `actor restore --from-env`** warn about
   a file others can open, and refuse one over 1 MiB ([#914](https://github.com/WasmKeep/wasmkeep/pull/914)).
+- **The name `_wasmkeep` is reserved,** as names starting with `_wasmkeep_`
+  are: an actor cannot give it to a table, view, index, trigger or virtual
+  table, nor rename one onto it. A database that has such a table opens as
+  before, but a `CREATE TABLE IF NOT EXISTS _wasmkeep` is now refused
+  ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
+- **`secrets set --file` and `secrets reset --from`** warn about a file
+  others can open, and still read it
+  ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
 
 ### Fixed
 
@@ -98,6 +106,18 @@ there. [Upgrading to 0.18](docs/deploy/upgrading-to-0.18.md) says how to find ou
 - **`--rebalance-by-load` (off by default): a node no longer gives away more
   actors than it holds above the cluster's fill** when its moves are slow
   ([#916](https://github.com/WasmKeep/wasmkeep/pull/916)).
+- **SQL stops closer to its CPU and time budgets.** They were looked at every
+  10,000 steps of SQLite, so a statement of few slow steps, such as a function
+  over a large value in each row, ran far past them. They are now checked
+  every millisecond. What computes a single row is still not interrupted
+  ([limits](docs/security.md))
+  ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
+- **A client's `x-wasmkeep-forwarded` header changes nothing** on a node's
+  public port, unless the node takes plain HTTP from other nodes: the request
+  is routed and counted by the ingress limits as any other, and the actor does
+  not see the header ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
+- **A `%` escape in an actor's name takes two hex digits:** `%+4` is now a bad
+  path (400) ([#947](https://github.com/WasmKeep/wasmkeep/pull/947)).
 
 ## 0.17.6 (2026-12-22)
 
