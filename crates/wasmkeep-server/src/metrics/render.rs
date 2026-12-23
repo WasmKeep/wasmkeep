@@ -894,6 +894,12 @@ pub(super) fn render_page(
     );
     counter(
         &mut out,
+        "wasmkeep_slow_routes_cut_total",
+        "Requests, calls, sockets and alarms that no longer waited for a slow read of an ownership record, too many waiting already.",
+        m.slow_routes_cut.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
         "wasmkeep_parked_wakes_total",
         "Wakes of an actor whose record was parked here, on this node.",
         m.parked_wakes.load(Ordering::Relaxed),

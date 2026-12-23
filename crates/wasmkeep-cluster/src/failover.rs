@@ -438,6 +438,11 @@ impl Waiter {
         self.held_since_ms
     }
 
+    /// When the wait ends, whatever its tries do.
+    pub fn deadline_ms(&self) -> u64 {
+        self.deadline_ms
+    }
+
     /// A try ended at `now_ms` with the same holder still named.
     pub fn refused(&mut self, now_ms: u64) {
         self.last_try_ms = now_ms;

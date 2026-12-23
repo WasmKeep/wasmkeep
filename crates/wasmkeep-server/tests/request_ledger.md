@@ -32,6 +32,7 @@ lines below it.
 | write, strict, plain | 0 | - | 1 PUT wal |
 | write, strict, durable | 1 | 1 PUT wal | - |
 | write, batched, plain | 0 | - | 1 PUT wal |
+| read, forwarded, the first, bucket 400 ms away | 1 | 1 GET owners | - |
 | sleep, after a write | 3 | 1 LIST history, 1 PUT owners, 1 PUT snapshot | - |
 | wake, released, same node | 4 | 2 GET owners, 1 LIST history, 1 PUT owners | - |
 | sleep, nothing written | 1 | 1 PUT owners | - |

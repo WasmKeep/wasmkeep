@@ -50,7 +50,7 @@ pub(crate) use hello::HELLO_PATH;
 pub(crate) use witness_client::{SEAL_WAIT as WITNESS_SEAL_WAIT, witness_actor};
 
 pub use failover_wait::failover_wait_default;
-pub(crate) use failover_wait::{FailoverWait, Kept, Ticket, Waited};
+pub(crate) use failover_wait::{FailoverWait, HandedBack, Kept, Ticket, Waited, handed_back};
 pub(crate) use forwarding::*;
 pub(crate) use handoff::*;
 pub(crate) use identity::*;

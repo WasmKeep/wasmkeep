@@ -406,3 +406,194 @@ async fn a_node_restarted_under_its_id_is_read_by_key_whatever_the_listing() {
         drop(b2);
     }
 }
+
+/// A bucket that takes 400 ms to answer the read of an ownership record: a
+/// request for an actor nobody holds is still placed. The routing path used
+/// to give the read up at 250 ms and go on as if it had failed: the actor
+/// was taken where the request landed, a full node, by a second read of the
+/// same record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_up_is_placed_though_its_record_is_slow_to_read() {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky_a = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    let seen_by_a: Arc<dyn ObjectStore> = Arc::clone(&flaky_a) as Arc<dyn ObjectStore>;
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let placing = |resident: usize| {
+        move |config: &mut ActorConfig| {
+            config.mailbox.max_resident = resident;
+            let cluster = config.cluster.as_mut().unwrap();
+            // A read may take a third of the ttl less the margin: 1.67 s.
+            cluster.lease = LeaseConfig::new(6_000, 500, 1_000, 100).unwrap();
+            cluster.placement = true;
+        }
+    };
+    let (idle, wall) = (Duration::from_secs(600), Duration::from_secs(30));
+    let wasm = test_actor_wasm();
+    let (a, b) = tokio::join!(
+        node_configured(
+            "a",
+            dirs.0.path(),
+            &seen_by_a,
+            idle,
+            &["t"],
+            wasm,
+            wall,
+            "",
+            placing(1)
+        ),
+        node_configured(
+            "b",
+            dirs.1.path(),
+            &shared,
+            idle,
+            &["t"],
+            wasm,
+            wall,
+            "",
+            placing(100)
+        ),
+    );
+    settle().await;
+    // a's only slot.
+    let r = send(a.addr, "GET", "/actor/t/w/plain", "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    settle().await;
+
+    flaky_a.delay_lease_get_ms.store(400, Ordering::SeqCst);
+    let reads = flaky_a.lease_gets.load(Ordering::SeqCst);
+    let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("b")),
+        "{}",
+        r.body
+    );
+    let reads = flaky_a.lease_gets.load(Ordering::SeqCst) - reads;
+    assert_eq!(reads, 1, "one read of the record on a");
+
+    // One that has no answer at all is given up after a lease attempt, and
+    // the actor is taken where the request landed.
+    flaky_a.delay_lease_get_ms.store(0, Ordering::SeqCst);
+    let (_never, held) = oneshot::channel();
+    *flaky_a.lease_get_release.lock().unwrap() = Some(held);
+    let reads = flaky_a.lease_gets.load(Ordering::SeqCst);
+    flaky_a.hold_lease_get_at.store(reads + 1, Ordering::SeqCst);
+    let asked = std::time::Instant::now();
+    let r = send(a.addr, "GET", "/actor/t/y/plain", "").await;
+    let took = asked.elapsed();
+    assert_eq!(
+        (r.status, r.node.as_deref()),
+        (200, Some("a")),
+        "{}",
+        r.body
+    );
+    assert!(
+        took >= Duration::from_millis(1_600) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+    assert!(flaky_a.lease_gets.load(Ordering::SeqCst) >= reads + 2);
+    drop((a, b));
+}
+
+/// One load of [`relayed_on_a_slow_bucket`].
+#[derive(Debug)]
+struct Relayed {
+    requests: usize,
+    /// Reads of the actor's record by the node that relays.
+    reads: u32,
+}
+
+/// Requests for `t/x`, which a holds, sent to b for five seconds: one every
+/// `every`, or each once the one before is answered. The bucket takes 400 ms
+/// to answer b's reads of ownership records and of node leases.
+async fn relayed_on_a_slow_bucket(every: Option<Duration>) -> Relayed {
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky_b = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    let seen_by_b: Arc<dyn ObjectStore> = Arc::clone(&flaky_b) as Arc<dyn ObjectStore>;
+    let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let lease = |config: &mut ActorConfig| {
+        let cluster = config.cluster.as_mut().unwrap();
+        // A peer is trusted for three periods: well past a read of its lease.
+        cluster.heartbeat = Duration::from_secs(1);
+        cluster.lease = LeaseConfig::new(6_000, 500, 1_000, 100).unwrap();
+    };
+    let (idle, wall) = (Duration::from_secs(600), Duration::from_secs(30));
+    let wasm = test_actor_wasm();
+    let (a, b) = tokio::join!(
+        node_configured(
+            "a",
+            dirs.0.path(),
+            &shared,
+            idle,
+            &["t"],
+            wasm,
+            wall,
+            "",
+            lease
+        ),
+        node_configured(
+            "b",
+            dirs.1.path(),
+            &seen_by_b,
+            idle,
+            &["t"],
+            wasm,
+            wall,
+            "",
+            lease
+        ),
+    );
+    settle().await;
+    let r = send(a.addr, "GET", "/actor/t/x/plain", "").await;
+    assert_eq!((r.status, r.node.as_deref()), (200, Some("a")));
+    flaky_b.delay_lease_get_ms.store(400, Ordering::SeqCst);
+    flaky_b.delay_node_gets_ms.store(400, Ordering::SeqCst);
+
+    let before = flaky_b.lease_gets.load(Ordering::SeqCst);
+    let addr = b.addr;
+    let ask = move || async move {
+        let r = send(addr, "GET", "/actor/t/x/plain", "").await;
+        let got = (r.status, r.node.as_deref());
+        assert_eq!(got, (200, Some("a")), "{}", r.body);
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let mut requests = 0;
+    if let Some(every) = every {
+        let mut tick = tokio::time::interval(every);
+        let mut asked = Vec::new();
+        while std::time::Instant::now() < end {
+            tick.tick().await;
+            asked.push(tokio::spawn(ask()));
+        }
+        for one in asked {
+            one.await.unwrap();
+            requests += 1;
+        }
+    } else {
+        while std::time::Instant::now() < end {
+            ask().await;
+            requests += 1;
+        }
+    }
+    Relayed {
+        requests,
+        reads: flaky_b.lease_gets.load(Ordering::SeqCst) - before,
+    }
+}
+
+/// A busy actor relayed to while the bucket takes 400 ms for each request:
+/// its owner's name is remembered between two reads of its record, so most
+/// requests read nothing. The reads are the proof, not the times, which a
+/// loaded machine stretches (what one relay costs is a line of the request
+/// ledger).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_actor_is_relayed_to_by_a_name_remembered_on_a_slow_bucket() {
+    let one = relayed_on_a_slow_bucket(None).await;
+    assert!(one.reads as usize * 4 < one.requests, "{one:?}");
+    // Those that come during a read make one of their own.
+    let steady = relayed_on_a_slow_bucket(Some(Duration::from_millis(50))).await;
+    assert!(
+        steady.reads as usize * 4 < steady.requests * 3,
+        "{steady:?}"
+    );
+}

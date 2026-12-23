@@ -184,14 +184,36 @@ impl ServiceInner {
             return Cold::Owner(owner);
         }
         use wasmkeep_cluster::node_lease::Route;
-        match tokio::time::timeout(ADMISSION_WAIT, cluster.route(address)).await {
-            Ok(Ok(Route::Owner(owner))) => {
-                self.remember_owner(address, &owner);
+        let asked_ms = now_ms();
+        match self.read_record(cluster, address).await {
+            Some(Route::Owner(owner)) => {
+                self.remember_owner_asked_at(address, &owner, asked_ms);
                 Cold::Owner(owner)
             }
-            Ok(Ok(Route::Nobody)) => Cold::Nobody,
-            _ => Cold::Here,
+            Some(Route::Nobody) => Cold::Nobody,
+            Some(Route::Named) | None => Cold::Here,
         }
+    }
+
+    /// What a read of `address`'s record that begins now shows, for its
+    /// route; `None` if it failed or had no answer within a lease attempt
+    /// (2.67 s with the defaults). Not less: what follows a read given up is
+    /// an acquisition, which asks for the record again from the start, so on
+    /// a slow bucket giving up early costs the wait twice, and places no
+    /// wake-up. No slot is held meanwhile, and long waits are bounded
+    /// ([`slow_routes`]).
+    async fn read_record(
+        &self,
+        cluster: &Cluster,
+        address: &ActorAddress,
+    ) -> Option<wasmkeep_cluster::node_lease::Route> {
+        let read = async {
+            tokio::time::timeout(cluster.lease_attempt, cluster.route(address))
+                .await
+                .ok()?
+                .ok()
+        };
+        self.slow_routes.wait(address, read).await
     }
 
     /// Where an event another node sent for `address` goes once this node saw
@@ -206,8 +228,8 @@ impl ServiceInner {
         let Some(cluster) = self.cluster.as_ref() else {
             return Cold::Here;
         };
-        match tokio::time::timeout(ADMISSION_WAIT, cluster.route(address)).await {
-            Ok(Ok(Route::Owner(owner))) => Cold::Owner(owner),
+        match self.read_record(cluster, address).await {
+            Some(Route::Owner(owner)) => Cold::Owner(owner),
             _ => Cold::Reread,
         }
     }
@@ -320,7 +342,19 @@ impl ServiceInner {
 
     /// Records that `owner` (another node) holds `address`'s lease.
     pub(super) fn remember_owner(&self, address: &ActorAddress, owner: &str) {
+        self.remember_owner_asked_at(address, owner, now_ms());
+    }
+
+    /// [`Self::remember_owner`], by an answer to what was asked at
+    /// `asked_ms`: for [`HINT_MS`] from then, not from the answer, so that a
+    /// name is never used longer after it was true because the bucket is
+    /// slow. One that took all of that time is not remembered.
+    fn remember_owner_asked_at(&self, address: &ActorAddress, owner: &str, asked_ms: u64) {
         let now = now_ms();
+        let until = asked_ms.saturating_add(HINT_MS);
+        if until <= now {
+            return;
+        }
         let mut hints = self.owner_hints();
         if hints.len() >= MAX_OWNER_HINTS {
             hints.retain(|_, (_, until)| now < *until);
@@ -328,10 +362,7 @@ impl ServiceInner {
                 hints.clear();
             }
         }
-        hints.insert(
-            address.clone(),
-            (owner.to_owned(), now.saturating_add(HINT_MS)),
-        );
+        hints.insert(address.clone(), (owner.to_owned(), until));
     }
 
     /// Drops the hint for `address` (a relay to it failed).
