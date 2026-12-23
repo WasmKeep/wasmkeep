@@ -1312,3 +1312,119 @@ fn a_store_another_process_holds_is_refused_at_once() {
     drop(theirs);
     Witness::open(dir.path(), "t/shop").unwrap();
 }
+
+/// Holds the next closing of the store under `data`, until what this
+/// returns is dropped.
+fn hold_closing(data: &Path) -> std::sync::mpsc::Sender<()> {
+    let (hold, held) = std::sync::mpsc::channel();
+    let root = fs::canonicalize(data).unwrap().join("witness");
+    HELD_CLOSINGS.lock().unwrap().insert(root, held);
+    hold
+}
+
+/// Runs `f` on a thread; its answer, which must come within ten seconds.
+fn within<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::sync::mpsc::Receiver<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx
+}
+const SOON: Duration = Duration::from_secs(10);
+
+/// An app that starts while the last one before it closes the store (its
+/// registry entry is gone, its lock file not closed yet) waits for that,
+/// and opens it. It was refused by this process's own lock, as if another
+/// process held it.
+#[test]
+fn an_app_starting_while_the_store_closes_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let w = Witness::open_at(&path, "t/a", Some(&epoch("a"))).unwrap();
+    let id = w.id();
+    w.apply(segment(id, "counter/a", 1, 1), None).unwrap();
+    let hold = hold_closing(&path);
+    let closed = within(move || drop(w));
+    let opened = within({
+        let path = path.clone();
+        move || Witness::open_at(&path, "t/b", Some(&epoch("b"))).map_err(|e| e.to_string())
+    });
+    // Not refused, and not open either, while the store is closing.
+    let early = opened.recv_timeout(Duration::from_millis(300));
+    assert!(early.is_err(), "{:?}", early.map(|w| w.map(|w| w.id())));
+    drop(hold);
+    closed.recv_timeout(SOON).unwrap();
+    let b = opened.recv_timeout(SOON).unwrap().unwrap();
+    assert_eq!(b.id(), id, "the same store");
+    let a = Witness::open_at(&path, "t/a", Some(&epoch("a"))).unwrap();
+    assert!(!a.empty(), "what it held is kept");
+}
+
+/// The last app closes the store, two start, and one of them cannot: the
+/// other opens it, whichever comes first, and the store closes and opens
+/// again after them. Nothing waits for anything that waits for it.
+#[test]
+fn starts_and_a_failed_start_while_the_store_closes_all_end() {
+    for round in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let w = Witness::open_at(&path, "t/a", Some(&epoch("a"))).unwrap();
+        // A directory where the record of `bad`'s epoch goes.
+        fs::create_dir_all(path.join("witness-apps/t/bad.epoch")).unwrap();
+        let hold = hold_closing(&path);
+        let closed = within(move || drop(w));
+        let start = |app: &'static str| {
+            let path = path.clone();
+            within(move || {
+                Witness::open_at(&path, &format!("t/{app}"), Some(&epoch(app)))
+                    .map_err(|e| e.to_string())
+            })
+        };
+        let (first, second) = if round % 2 == 0 {
+            ("bad", "b")
+        } else {
+            ("b", "bad")
+        };
+        let started = [(first, start(first)), (second, start(second))];
+        std::thread::sleep(Duration::from_millis(5));
+        drop(hold);
+        closed.recv_timeout(SOON).unwrap();
+        let mut open = Vec::new();
+        for (app, answer) in started {
+            match (app, answer.recv_timeout(SOON).unwrap()) {
+                ("b", Ok(w)) => open.push(w),
+                ("bad", Err(why)) => assert!(why.contains("bad.epoch"), "{why}"),
+                (app, other) => panic!("round {round}, {app}: {:?}", other.map(|w| w.id())),
+            }
+        }
+        let again = within(move || {
+            drop(open);
+            Witness::open_at(&path, "t/c", Some(&epoch("c"))).map(|w| w.id())
+        });
+        again.recv_timeout(SOON).unwrap().unwrap();
+    }
+}
+
+/// The wait ends: past its limit the start fails, and says what it waited
+/// for.
+#[test]
+fn a_store_that_does_not_finish_closing_fails_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let w = Witness::open(&path, "t/a").unwrap();
+    let hold = hold_closing(&path);
+    let closed = within(move || drop(w));
+    std::thread::sleep(Duration::from_millis(50));
+    let why = Witness::open_inner(&path, "t/b", Duration::from_millis(100)).unwrap_err();
+    let why = why.to_string();
+    assert!(
+        why.contains("waited 100ms for this process to close"),
+        "{why}"
+    );
+    assert!(why.contains("witness"), "{why}");
+    drop(hold);
+    closed.recv_timeout(SOON).unwrap();
+    Witness::open(&path, "t/b").unwrap();
+}

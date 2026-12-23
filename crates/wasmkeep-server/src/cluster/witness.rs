@@ -97,6 +97,10 @@ pub(crate) struct SweepRead {
     pub(crate) keys: std::collections::BTreeSet<String>,
 }
 
+/// How long an app's start waits for this process to finish closing the
+/// store it opens: closing its files is all that is left by then.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
 /// A disk error of the store: `doing` to `path`, and what the system said.
 fn io(doing: &str, path: &Path) -> impl FnOnce(std::io::Error) -> Error {
     move |e| Error::Disk(format!("{doing} {}: {e}", path.display()))
@@ -107,7 +111,50 @@ fn odd(path: &Path) -> Error {
     Error::Disk(format!("{} is not a path of the store", path.display()))
 }
 
-type Stores = BTreeMap<PathBuf, Weak<NodeStore>>;
+/// Closings a test holds, by the store's directory: each waits for the
+/// sender to go, before the store's lock file is closed.
+#[cfg(test)]
+static HELD_CLOSINGS: Mutex<BTreeMap<PathBuf, std::sync::mpsc::Receiver<()>>> =
+    Mutex::new(BTreeMap::new());
+
+/// Set once a store of this process is closed, its lock file included.
+#[derive(Debug, Default)]
+struct Closed {
+    done: Mutex<bool>,
+    told: std::sync::Condvar,
+}
+
+impl Closed {
+    fn is(&self) -> bool {
+        *self.done.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Waits until then, `until` at the latest; whether it is closed.
+    fn wait_until(&self, until: std::time::Instant) -> bool {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        let done = self.done.lock().unwrap_or_else(|p| p.into_inner());
+        let waited = self.told.wait_timeout_while(done, left, |done| !*done);
+        *waited.unwrap_or_else(|p| p.into_inner()).0
+    }
+}
+
+/// Tells it as it goes: the last field of a [`NodeStore`], so after the
+/// others, the disk's lock file among them, are gone.
+#[derive(Debug)]
+struct TellClosed(Arc<Closed>);
+
+impl Drop for TellClosed {
+    fn drop(&mut self) {
+        *self.0.done.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.0.told.notify_all();
+    }
+}
+
+/// The stores of this process, by directory. One no app serves any more
+/// is closed without this lock, by whoever drops it last: until `Closed`
+/// says it is, its entry stays, and its lock file may still be held.
+/// Nothing waits for that with this lock held.
+type Stores = BTreeMap<PathBuf, (Weak<NodeStore>, Arc<Closed>)>;
 static STORES: LazyLock<Mutex<Stores>> = LazyLock::new(Mutex::default);
 
 /// One store per data directory, shared by its app runtimes. The OS lock
@@ -135,6 +182,8 @@ pub(crate) struct NodeStore {
     /// When this process opened the store: the start of the quiet of a
     /// tenure not called about since ([`SWEEP_AGE`]).
     opened: tokio::time::Instant,
+    /// Last: dropped after the store above.
+    _closed: TellClosed,
 }
 
 #[derive(Debug)]
@@ -287,7 +336,7 @@ impl Witness {
         app: &str,
         epoch: Option<&crate::apps::WitnessEpoch>,
     ) -> Result<Self, crate::Error> {
-        let witness = Self::open_inner(data, app).and_then(|w| {
+        let witness = Self::open_inner(data, app, CLOSE_WAIT).and_then(|w| {
             if let Some(epoch) = epoch {
                 w.settle_epoch(data, epoch)?;
             }
@@ -298,12 +347,32 @@ impl Witness {
         })
     }
 
-    fn open_inner(data: &Path, app: &str) -> Result<Self, Error> {
+    fn open_inner(data: &Path, app: &str, wait: Duration) -> Result<Self, Error> {
         let data = fs::canonicalize(data).map_err(io("resolving", data))?;
         let root = data.join("witness");
+        let until = std::time::Instant::now() + wait;
         let mut stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
-        stores.retain(|_, v| v.strong_count() != 0);
-        let node = match stores.get(&root).and_then(Weak::upgrade) {
+        let open = loop {
+            stores.retain(|_, (_, closed)| !closed.is());
+            let Some((node, closed)) = stores.get(&root) else {
+                break None;
+            };
+            if let Some(node) = node.upgrade() {
+                break Some(node);
+            }
+            // Its last app has let it go, and it is still closing: opened
+            // now, this process's own lock would refuse it.
+            let closed = Arc::clone(closed);
+            drop(stores);
+            if !closed.wait_until(until) {
+                return Err(Error::Disk(format!(
+                    "waited {wait:?} for this process to close {}, which its last app let go",
+                    root.display()
+                )));
+            }
+            stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
+        };
+        let node = match open {
             Some(node) => node,
             None => {
                 let fsync_ns = Arc::new(AtomicU64::new(0));
@@ -321,6 +390,7 @@ impl Witness {
                     *used.entry(app.to_owned()).or_default() += a.bytes.len();
                 }
                 let over = store.retirable();
+                let closed = Arc::new(Closed::default());
                 let node = Arc::new(NodeStore {
                     id: store.id(),
                     shares: Mutex::new(Shares {
@@ -340,8 +410,9 @@ impl Witness {
                     changed: tokio::sync::Notify::new(),
                     unwaited_told: std::sync::atomic::AtomicBool::new(false),
                     opened: tokio::time::Instant::now(),
+                    _closed: TellClosed(Arc::clone(&closed)),
                 });
-                stores.insert(root, Arc::downgrade(&node));
+                stores.insert(root, (Arc::downgrade(&node), closed));
                 if over > 0 {
                     tracing::info!(
                         tenures = over,
@@ -1126,7 +1197,7 @@ fn app_of(actor: &str) -> Option<&str> {
 pub(crate) fn gauges() -> (usize, usize) {
     let stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
     let mut total = (0, 0);
-    for node in stores.values().filter_map(Weak::upgrade) {
+    for node in stores.values().filter_map(|(node, _)| node.upgrade()) {
         let s = node.shares();
         total.0 += s.bytes;
         total.1 += s
@@ -1142,7 +1213,7 @@ pub(crate) fn gauges() -> (usize, usize) {
 /// Each served app's part and usage, using the same units as uploads.
 pub(crate) fn each_share(mut f: impl FnMut(&str, usize, usize)) {
     let stores = STORES.lock().unwrap_or_else(|p| p.into_inner());
-    for node in stores.values().filter_map(Weak::upgrade) {
+    for node in stores.values().filter_map(|(node, _)| node.upgrade()) {
         let s = node.shares();
         let part = STORE_BYTES / s.apps.len().max(1);
         for app in s.apps.keys() {
@@ -1394,6 +1465,18 @@ enum Pending {
         synced: bool,
     },
     Remove(PathBuf),
+}
+#[cfg(test)]
+impl Drop for RealDisk {
+    fn drop(&mut self) {
+        let held = HELD_CLOSINGS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.root);
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
+    }
 }
 impl RealDisk {
     fn open(root: PathBuf, fsync_ns: Arc<AtomicU64>) -> Result<Self, Error> {
