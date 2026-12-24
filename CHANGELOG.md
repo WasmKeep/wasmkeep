@@ -8,6 +8,14 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/unreleased.md)
 
+## 0.18.5 (2026-12-24)
+
+- Upgrade soon if a class has `writes = "peer-held"`: since 0.13, an actor that one node held for over an hour could answer `503` for good after that node was lost. No write was lost, and an actor that is stuck answers again once a node runs this version.
+- `wasmkeep cluster verify` says it of such an actor. It called it whole.
+- A `wasmkeep actor restore` asked for before an actor deleted itself can no longer bring the deleted data back.
+
+[Full notes](docs/changelog/0.18.5.md)
+
 ## 0.18.4 (2026-12-24)
 
 - Act now if a class of an aggregation tree or of a large room has `expire-after-idle`: that limit deletes their parts one by one, and with them totals and messages. Take the limit off with a deploy, then upgrade.
@@ -164,17 +172,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.13.1.md)
 
-## 0.13.0 (2026-12-08)
-
-- **Breaking:** an outbound HTTP request ends with the event that sent it, and in Go, `Body()` and `Text()` panic when a request's body was cut short.
-- Apps can connect to PostgreSQL through a pool the node keeps, without seeing the database's URL.
-- A deploy refuses to publish the local files of `[dev] env` and `[dev] connections`. Before, an env file inside your assets folder was published.
-- A node that 0.12.0 left unable to open its witness store starts again.
-
-[Full notes](docs/changelog/0.13.0.md)
-
 ## Older versions
 
+- [0.13.0](docs/changelog/0.13.0.md) (2026-12-08, breaking): An outbound HTTP request ends with the event that sent it, and in Go, `Body()` and `Text()` panic when a request's body was cut short. Apps can connect to PostgreSQL through a pool the node keeps, without seeing the database's URL.
 - [0.12.0](docs/changelog/0.12.0.md) (2026-12-07, breaking): The data that waits for slow WebSocket clients is limited per client address, app and node. Behind a load balancer, raise `--max-queued-bytes-per-node`. A write can be confirmed as soon as a second node holds it (you choose this per class).
 - [0.11.0](docs/changelog/0.11.0.md) (2026-12-01, breaking): Run `wasmkeep cluster markers clean` for every app before you upgrade a node. A 0.11 node does not start without it. Apps can count and sum across many actors (preview).
 - [0.10.1](docs/changelog/0.10.1.md) (2026-11-30): An actor is less likely to run on two nodes at once when the bucket returns out-of-date data.

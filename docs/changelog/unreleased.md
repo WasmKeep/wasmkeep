@@ -19,8 +19,6 @@
 
 ### Added
 
-- The [Watch example](../../examples/watch/README.md) has a private board behind a log-in, and
-  a probe that checks web, certificates, mail, SSH, DNS, ports and ping from your servers.
 - **One shard, the keeper or the directory of a sharded map can be put back**
   (Rust classes, preview). A restored shard notices it, serves only what the map
   gives it now, and keeps the rest aside. Before, two shards could serve one range
@@ -249,11 +247,6 @@
   the other is refused, and can be asked again.
 - `wasmkeep actor restore` no longer asks for `--accept-old-rows` because of a split or a
   merge that was cancelled and shut out by the directory.
-- **A restore asked for before an actor deleted itself can no longer bring the deleted data
-  back.** It took a `wasmkeep actor restore` that had to wait, a clean-up of the actor's old
-  history held up by the bucket, and an actor that wrote again at once after its delete. In
-  the same case the history of the actor's new life was deleted at once instead of after the
-  retention window, so that no restore could go back to a moment in it.
 - **A write over a file can no longer be undone by an earlier one.** A PUT that got no answer
   could reach the bucket after a later one of the same file had been acknowledged, and put the
   older content back without a word. A write now says which version it replaces
@@ -351,13 +344,3 @@
   Two moves within about 3 s could leave it on the first target
   ([moving one actor](../cluster-operations.md#moving-one-actor),
   [#1019](https://github.com/WasmKeep/wasmkeep/pull/1019)).
-- **An actor of a `peer-held` class could answer `503` for good after its node was
-  lost.** It could happen once a node had held the actor for longer than the history
-  retention, an hour by default. No write was lost, and an actor that is stuck answers
-  again as soon as a node of this version takes it: there is nothing to do by hand.
-  In every version since 0.13. While some nodes still run an older one, those go on
-  refusing it
-  ([ADR 0035](../adr/0035-a-recorded-head-on-hand-over.md)).
-- **`wasmkeep cluster verify` says it of an actor whose recorded head the bucket does not
-  show as an older node wants it.** It called such an actor whole. That only nodes of
-  this version serve it is a note, with exit code 0.
