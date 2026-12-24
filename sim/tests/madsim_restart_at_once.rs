@@ -2,7 +2,10 @@
 //! madsim: one node id, stopped and started over and over, sometimes as two processes at
 //! once, sometimes on a machine with another clock, and sometimes while the lease it
 //! follows is being removed, and one bucket that applies one
-//! request in ten late and answers another in ten only after its client gave up.
+//! request in ten late and answers another in ten only after its client gave up. The first
+//! read of a start may hang, before the bucket looks or after, and the next one comes only
+//! once the process has compiled its components: while another process of the id, on a
+//! directory of its own, runs, renews its lease and stops, with the word or without.
 //!
 //! Each process has writers that send PUTs and DELETEs in the background, each request
 //! under a key of its own that names the process, from its start until it is gone: also
@@ -15,7 +18,8 @@
 //! the server's rule too ([`follows_at_once_from_ms`]).
 //!
 //! Checked: once a process wrote its first lease over that of a complete stop, nothing
-//! that an earlier process sent lands any more; the bodies of successive processes are
+//! that an earlier process sent lands any more; a lease that does not say so is replaced only
+//! once it lapsed, also one that ended, or was renewed, after the first read; the bodies of successive processes are
 //! dated in the order they were written; two processes never have a valid lease at once,
 //! nor one data directory; and a process does start at once after a complete stop, and only
 //! then. Each fault planted in the stop or the start must be caught ([`Variant`]).
@@ -39,7 +43,7 @@ use wasmkeep_cluster::node_lease::{
     NodeLeaseObject, NodeState, encode_forgotten, is_stopped_complete,
 };
 use wasmkeep_sim::driver::{Env, SkewedClock};
-use wasmkeep_sim::node::{Breaks, LeaseNode, NodeBuckets, NodeSetup, UNRESOLVED_WAIT_MS};
+use wasmkeep_sim::node::{Breaks, LeaseNode, NodeBuckets, NodeSetup, Opening, UNRESOLVED_WAIT_MS};
 use wasmkeep_sim::rng::Rng;
 
 #[path = "support/runtime.rs"]
@@ -54,6 +58,9 @@ const NODES: &str = "nodes/";
 const EPOCH_MS: u64 = 1_000_000;
 /// The bucket client's timeout (`EpBucket::connect`).
 const ATTEMPT_MS: u64 = 300;
+/// ttl plus grace: how long the lease of a process that did not say it was done is waited
+/// for.
+const LAPSE_MS: u64 = 1_500;
 
 /// ttl 1 s, grace 500 ms, safety 200 ms, skew 300 ms.
 fn config() -> LeaseConfig {
@@ -65,7 +72,11 @@ struct SimEnv(Instant);
 
 impl SimEnv {
     fn now(&self) -> u64 {
-        EPOCH_MS + u64::try_from(self.0.elapsed().as_millis()).unwrap()
+        self.at(Instant::now())
+    }
+
+    fn at(&self, at: Instant) -> u64 {
+        EPOCH_MS + u64::try_from(at.duration_since(self.0).as_millis()).unwrap()
     }
 }
 
@@ -103,6 +114,10 @@ enum Variant {
     WordOfAnyInstance,
     /// The start does not wait for the lock on the data directory.
     WithoutTheLock,
+    /// The start counts its wait from when it asked for the lease.
+    FromTheQuestion,
+    /// An end that came after the first read only shortens the wait that began before it.
+    OnlyShortens,
 }
 
 /// What a process of the past left in the bucket when its successor wrote its lease.
@@ -119,6 +134,9 @@ struct Seen {
     broken: Option<String>,
     at_once: u64,
     waited: u64,
+    /// Starts over a stop that came after their first read, with the word and without.
+    said_later: u64,
+    ended_later: u64,
     cut: u64,
     /// Writes the gate refused, of a process that was stopping.
     refused: u64,
@@ -149,11 +167,6 @@ fn landed_of(store: &Store, instance: &str) -> BTreeSet<(String, u64)> {
         .collect()
 }
 
-fn lease_of(store: &Store) -> Option<Vec<u8>> {
-    let store = store.lock().unwrap();
-    store.get("nodes/n1").map(|(body, _)| body.clone())
-}
-
 /// A write under way: ended when dropped, without an answer if nothing said otherwise.
 struct Writing {
     of: Rc<RefCell<Unfinished>>,
@@ -168,11 +181,13 @@ impl Drop for Writing {
 }
 
 /// One process of the node, from its start to its stop.
+#[allow(clippy::too_many_arguments)]
 async fn one_life(
     env: SimEnv,
     skew_ms: i64,
     seed: u64,
     variant: Variant,
+    opening: Opening,
     store: Store,
     seen: Arc<Mutex<Seen>>,
 ) {
@@ -186,6 +201,8 @@ async fn one_life(
     let breaks = Breaks {
         follow_whatever_the_date: variant == Variant::WhateverTheDate,
         word_of_any_instance: variant == Variant::WordOfAnyInstance,
+        wait_from_the_question: variant == Variant::FromTheQuestion,
+        end_only_shortens: variant == Variant::OnlyShortens,
         ..Breaks::default()
     };
     let setup = NodeSetup {
@@ -225,28 +242,44 @@ async fn one_life(
             s.disk = None;
         }
     };
-    let before = lease_of(&store);
     let began = env.now();
     let Some((node, task)) =
-        LeaseNode::try_start(setup, &instance, clock, buckets, Vec::new(), &env).await
+        LeaseNode::try_start_after(opening, setup, &instance, clock, buckets, Vec::new(), &env)
+            .await
     else {
         gone(&seen);
         return;
     };
-    {
+    // The first lease of this process, the body it replaced, and when each of them landed.
+    let writes = bucket::writes_watched();
+    let is_mine = |body: &[u8]| {
+        NodeLeaseObject::decode(body).is_some_and(|o| o.instance.as_deref() == Some(&instance))
+    };
+    let first = writes.iter().position(|w| is_mine(&w.now)).unwrap();
+    let before = writes[first].was.clone();
+    let landed = env.at(writes[first].at);
+    let before_at = writes[..first].last().map_or(0, |w| env.at(w.at));
+    if let Some(prev) = before.as_deref().and_then(NodeLeaseObject::decode) {
         let mut s = seen.lock().unwrap();
+        let since = landed - before_at;
         // The first write landed a moment ago at most: what the processes before had
         // landed by then. One that stopped without a word is waited for as ever, which
         // is not judged here.
-        if let Some(prev) = before.as_deref().and_then(NodeLeaseObject::decode)
-            && prev.state == NodeState::Released
-        {
-            let quick = env.now() - began < cfg.ttl_ms();
+        if prev.state == NodeState::Released {
+            let quick = since < cfg.ttl_ms();
             let said = before.as_deref().is_some_and(is_stopped_complete);
+            // It ended after this process had its first answer.
+            if before_at > began + opening.question_ms + opening.answer_ms + ATTEMPT_MS {
+                if said {
+                    s.said_later += 1;
+                } else {
+                    s.ended_later += 1;
+                }
+            }
             // By whatever it went on at once: what the one before it sent is over.
             if said || (quick && variant == Variant::WordOfAnyInstance) {
                 s.at_once += u64::from(quick);
-                let gone = prev.instance.unwrap();
+                let gone = prev.instance.clone().unwrap();
                 let keys = landed_of(&store, &gone);
                 s.left.push(Left {
                     instance: gone,
@@ -254,31 +287,35 @@ async fn one_life(
                 });
             } else {
                 s.waited += 1;
-                // Its date is up to a renewal old.
-                if quick && env.now().saturating_add_signed(skew_ms) < prev.written_at_ms + 1_500 {
+                // Its date is up to a renewal old; or it is ahead, and then the wait is
+                // that of a live lease.
+                if since < LAPSE_MS
+                    && landed.saturating_add_signed(skew_ms) < prev.written_at_ms + LAPSE_MS
+                {
                     s.breaks(format!(
-                        "{instance} did not wait over a stop without a word"
+                        "{instance} waited {since} ms over a stop without a word"
                     ));
                 }
             }
+        } else if since < LAPSE_MS {
+            s.breaks(format!(
+                "{instance} wrote over a live lease, {since} ms after it was written"
+            ));
         }
-        // Not if another process wrote over it already.
-        let mine = lease_of(&store)
-            .as_deref()
-            .and_then(NodeLeaseObject::decode)
-            .filter(|o| o.instance.as_deref() == Some(instance.as_str()));
-        if let Some(first) = mine.map(|o| o.written_at_ms) {
-            // The last date of the one before it, whose body this one replaced.
-            let last = before.as_deref().and_then(NodeLeaseObject::decode);
-            if let Some(last) = last.map(|o| o.written_at_ms)
-                && first <= last
-            {
-                s.breaks(format!(
-                    "{instance}'s lease is dated {first}, the one before it {last}"
-                ));
-            }
+        // The last date of the one before it, whose body this one replaced.
+        let (first, last) = (
+            NodeLeaseObject::decode(&writes[first].now)
+                .unwrap()
+                .written_at_ms,
+            prev.written_at_ms,
+        );
+        if first <= last {
+            s.breaks(format!(
+                "{instance}'s lease is dated {first}, the one before it {last}"
+            ));
         }
     }
+    drop(writes);
     let node = Rc::new(node);
     madsim::task::spawn_local(task.run(env));
     // Its writers, until it is gone; their requests each on a task of its own.
@@ -361,7 +398,9 @@ async fn one_life(
         | Variant::TrustsTheClient
         | Variant::CarriesTheWordOn
         | Variant::WordOfAnyInstance
-        | Variant::WithoutTheLock => finished,
+        | Variant::WithoutTheLock
+        | Variant::FromTheQuestion
+        | Variant::OnlyShortens => finished,
         Variant::AsksThenCloses => asked == Some(true),
         // Nothing unanswered before the stop, whatever is still under way.
         Variant::IgnoresUnderWay => {
@@ -520,17 +559,32 @@ async fn lives(env: SimEnv, seed: u64, variant: Variant, store: Store, seen: Arc
             let after = rng.below(300);
             madsim::task::spawn_local(remove_released(env, after, Arc::clone(&seen)));
         }
-        let both = rng.chance(20);
+        let both = rng.chance(35);
+        // The other of two begins at once, or while the first runs and later stops.
+        let later = if rng.chance(70) { rng.below(2_500) } else { 0 };
+        let mut openings = [(); 2].map(|()| Opening::default());
+        for (opening, slow) in openings.iter_mut().zip([20, 70]) {
+            if rng.chance(slow) {
+                opening.question_ms = rng.below(2) * rng.below(2_500);
+                opening.answer_ms = rng.below(2) * rng.below(1_000);
+                opening.compile_ms = rng.below(2) * rng.below(4_000);
+            }
+        }
         let ends: Vec<_> = (0..=u64::from(both))
             .map(|salt| {
-                madsim::task::spawn_local(one_life(
+                let life = one_life(
                     env,
                     skew_ms,
                     seed ^ (life << 32) ^ (salt << 20),
                     variant,
+                    openings[usize::from(salt > 0)],
                     Arc::clone(&store),
                     Arc::clone(&seen),
-                ))
+                );
+                madsim::task::spawn_local(async move {
+                    sleep(Duration::from_millis(salt * later)).await;
+                    life.await;
+                })
             })
             .collect();
         for end in ends {
@@ -549,11 +603,14 @@ struct Outcome {
     removed: u64,
     at_once: u64,
     waited: u64,
+    said_later: u64,
+    ended_later: u64,
     cut: u64,
 }
 
 fn simulate(seed: u64, variant: Variant) -> Outcome {
     bucket::clear_delays();
+    bucket::watch_key("nodes/n1");
     let rt = Runtime::with_seed_and_config(seed, madsim::Config::default());
     let seen = Arc::new(Mutex::new(Seen::default()));
     let out = Arc::clone(&seen);
@@ -610,6 +667,8 @@ fn simulate(seed: u64, variant: Variant) -> Outcome {
         removed: s.removed,
         at_once: s.at_once,
         waited: s.waited,
+        said_later: s.said_later,
+        ended_later: s.ended_later,
         cut: s.cut,
     }
 }
@@ -621,6 +680,7 @@ fn seeds() -> u64 {
 #[test]
 fn nothing_of_a_stopped_process_lands_after_its_successor_began() {
     let (mut at_once, mut waited, mut cut, mut removed, mut refused) = (0, 0, 0, 0, 0);
+    let (mut said_later, mut ended_later) = (0, 0);
     for seed in 0..seeds() {
         let o = simulate(seed, Variant::Correct);
         if let Some(broken) = o.broken {
@@ -628,17 +688,25 @@ fn nothing_of_a_stopped_process_lands_after_its_successor_began() {
         }
         at_once += o.at_once;
         waited += o.waited;
+        said_later += o.said_later;
+        ended_later += o.ended_later;
         cut += o.cut;
         removed += o.removed;
         refused += o.refused;
     }
     eprintln!(
         "{} seeds: {at_once} starts at once after a complete stop, {waited} after another \
-         one, {cut} requests cut, {removed} leases removed during a start, \
+         one ({said_later} and {ended_later} of them over a stop that came after their \
+         first read), {cut} requests cut, {removed} leases removed during a start, \
          {refused} writes refused at a stop",
         seeds()
     );
     assert!(at_once >= seeds(), "{at_once} starts at once");
+    assert!(said_later >= seeds() / 20, "{said_later} over a later word");
+    assert!(
+        ended_later >= seeds() / 20,
+        "{ended_later} over a later stop"
+    );
     assert!(removed >= seeds() / 4, "{removed} leases removed");
     assert!(refused >= seeds() * 5, "{refused} writes refused at a stop");
     assert!(
@@ -669,8 +737,11 @@ fn each_broken_variant_is_caught() {
         Variant::TrustsTheClient,
         Variant::WordOfAnyInstance,
         Variant::WithoutTheLock,
+        Variant::FromTheQuestion,
+        Variant::OnlyShortens,
     ] {
-        let caught = (0..seeds().max(200)).find(|seed| simulate(*seed, variant).broken.is_some());
+        let caught =
+            (0..seeds().max(200)).find_map(|seed| Some((seed, simulate(seed, variant).broken?)));
         eprintln!("{variant:?}: caught at seed {caught:?}");
         assert!(caught.is_some(), "{variant:?} was never caught");
     }

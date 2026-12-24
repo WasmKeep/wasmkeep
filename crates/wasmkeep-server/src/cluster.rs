@@ -261,7 +261,8 @@ pub struct ClusterConfig {
     pub data_dir_held: bool,
     /// Every HTTP attempt of [`Self::store`]'s client, if it is watched
     /// ([`crate::settle::observe`]): one without an answer may still land even when the
-    /// client sent it again and that succeeded, and then a stop is not complete.
+    /// client sent it again and that succeeded, and then a stop is not complete. `None`:
+    /// nobody can tell, so no stop says that it was, and the next start waits.
     pub attempts: Option<Arc<crate::settle::Settle>>,
     /// The first read of this node id's lease, made before the app's components were
     /// compiled ([`identity::first_lease_read`]): the start check counts its wait from there.
@@ -1736,7 +1737,7 @@ impl Cluster {
             && self
                 .attempts
                 .as_ref()
-                .is_none_or(|attempts| attempts.answered_within(may_land));
+                .is_some_and(|attempts| attempts.answered_within(may_land));
         self.stopped_complete
             .store(ended && finished, std::sync::atomic::Ordering::Release);
         if !(ended && finished) {

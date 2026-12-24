@@ -3,7 +3,8 @@
 //! A mutating request that got an answer (a success, or a definite refusal
 //! such as a failed precondition) was applied or refused; it cannot land
 //! later. One that ended without an answer (a timeout, a transport error, a
-//! 5xx, 408 or 429 status, or a future dropped in flight) may still land.
+//! 5xx, 408 or 429 status, a 200 with an error in its body, or a future dropped in flight)
+//! may still land.
 //! [`Settle`] records when the latest such request ended, so a command such
 //! as `backup restore` holds its exclusive lock only as long as a request of
 //! its own may still land
@@ -23,7 +24,7 @@ use bytes::Bytes;
 use futures_util::StreamExt as _;
 use futures_util::stream::BoxStream;
 use object_store::client::{
-    HttpClient, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+    HttpClient, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpResponseBody, HttpService,
 };
 use object_store::path::Path;
 use object_store::{
@@ -355,9 +356,28 @@ impl HttpService for Observed {
             self.settle.saw(&result);
             return result;
         }
+        // The completion of an upload, a copy and a DeleteObjects are answered with 200
+        // before the bucket knows how they end: the body says so, and the store sends them
+        // again by itself.
+        let body_says = *req.method() == Method::POST
+            || (*req.method() == Method::PUT && req.headers().contains_key("x-amz-copy-source"));
         let attempt = self.settle.begin();
         let result = self.inner.execute(req).await;
         self.settle.saw(&result);
+        if body_says && result.as_ref().is_ok_and(|r| r.status().is_success()) {
+            let (head, body) = result?.into_parts();
+            let body = match body.bytes().await {
+                Ok(body) => {
+                    attempt.answered(!says_error(&body));
+                    body.into()
+                }
+                Err(e) => {
+                    attempt.answered(false);
+                    HttpResponseBody::new(BrokenOff(Some(e)))
+                }
+            };
+            return Ok(HttpResponse::from_parts(head, body));
+        }
         attempt.answered(matches!(&result, Ok(response) if {
             let status = response.status();
             !(status.is_server_error()
@@ -365,6 +385,32 @@ impl HttpService for Observed {
                 || status == StatusCode::TOO_MANY_REQUESTS)
         }));
         result
+    }
+}
+
+/// Whether the body of a 200 names an error, of the request or of one of its keys: any at
+/// all, whatever its code, and so whatever the store sends again. (One too many costs a
+/// wait.)
+fn says_error(body: &[u8]) -> bool {
+    let body = String::from_utf8_lossy(body);
+    ["<Error", "InternalError", "SlowDown"]
+        .iter()
+        .any(|word| body.contains(word))
+}
+
+/// The rest of a body whose reading ended in this error, for the store to find it too.
+#[derive(Debug)]
+struct BrokenOff(Option<HttpError>);
+
+impl http_body::Body for BrokenOff {
+    type Data = Bytes;
+    type Error = HttpError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<http_body::Frame<Bytes>, HttpError>>> {
+        std::task::Poll::Ready(self.0.take().map(Err))
     }
 }
 
@@ -488,6 +534,61 @@ mod tests {
             client.execute(request(method)).await.unwrap();
             assert!(fresh.unsettled_ms().is_some(), "{method}");
         }
+    }
+
+    /// Answers every request with 200 and this body; `None` is one that breaks off.
+    #[derive(Debug)]
+    struct Says(Option<&'static str>);
+
+    #[async_trait]
+    impl HttpService for Says {
+        async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+            Ok(HttpResponse::new(match self.0 {
+                Some(body) => body.to_owned().into(),
+                None => HttpResponseBody::new(BrokenOff(Some(HttpError::new(
+                    HttpErrorKind::Interrupted,
+                    std::io::Error::other("connection lost"),
+                )))),
+            }))
+        }
+    }
+
+    /// S3 answers a complete, a copy or a DeleteObjects with 200 before it knows how that
+    /// ends, and says so in the body: the client sends such a request again by itself.
+    #[tokio::test]
+    async fn an_error_in_the_body_of_a_200_is_no_answer() {
+        let sent = async |method: &str, copy: bool, says: Option<&'static str>| {
+            let mut request = http::Request::builder()
+                .method(method)
+                .uri("http://bucket/key?uploadId=1");
+            if copy {
+                request = request.header("x-amz-copy-source", "bucket/other");
+            }
+            let request = request
+                .body(object_store::client::HttpRequestBody::from(Vec::new()))
+                .unwrap();
+            let settle = Settle::new();
+            let client = observe(HttpClient::new(Says(says)), Arc::clone(&settle));
+            let body = client.execute(request).await.unwrap().into_body();
+            // The store reads the same body, or finds the same break in it.
+            match (body.bytes().await, says) {
+                (Ok(read), Some(said)) => assert_eq!(read, said.as_bytes()),
+                (Err(e), None) => assert_eq!(e.kind(), HttpErrorKind::Interrupted),
+                (other, _) => panic!("{other:?}"),
+            }
+            settle.unsettled_ms().is_none()
+        };
+        let slow = "<?xml version=\"1.0\"?>\n<Error><Code>SlowDown</Code></Error>";
+        let one_key = "<DeleteResult><Error><Code>InternalError</Code></Error></DeleteResult>";
+        let done = "<CompleteMultipartUploadResult/>";
+        assert!(sent("POST", false, Some(done)).await);
+        assert!(sent("PUT", true, Some("<CopyObjectResult/>")).await);
+        for says in [Some(slow), Some(one_key), None] {
+            assert!(!sent("POST", false, says).await, "{says:?}");
+            assert!(!sent("PUT", true, says).await, "a copy: {says:?}");
+        }
+        // The answer to a plain PUT is its headers, whatever follows.
+        assert!(sent("PUT", false, None).await);
     }
 
     #[tokio::test]

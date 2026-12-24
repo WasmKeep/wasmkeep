@@ -61,6 +61,7 @@ pub(super) enum FloorRead {
 #[derive(Debug, Clone)]
 pub struct FirstRead {
     found: Option<(Vec<u8>, Version)>,
+    /// When its answer was there.
     at: tokio::time::Instant,
 }
 
@@ -73,8 +74,10 @@ pub async fn first_lease_read(
     node: String,
 ) -> Option<Arc<FirstRead>> {
     let keys = ObjectStoreBucket::new(crate::counted_store::counted(store), prefix);
-    let at = tokio::time::Instant::now();
     let found = keys.get(&format!("{NODES_PREFIX}{node}")).await.ok()?;
+    // From the answer, not from the question: the bucket may have looked at any moment in
+    // between, and found a lease that was renewed right then.
+    let at = tokio::time::Instant::now();
     Some(Arc::new(FirstRead { found, at }))
 }
 
@@ -975,9 +978,10 @@ impl Cluster {
         };
         let window = wasmkeep_cluster::node_lease::fence_window_ms(&self.lease_config);
         let own = self.membership.instance();
-        // The wait counts from the first read, also one made before this check was ready
-        // to run: a process that writes the lease since shows at the next read, as one
-        // that writes it between two reads here.
+        // The wait counts from the answer to the first read, also of one made before this
+        // check was ready to run: a process that writes the lease since shows at the next
+        // read, as one that writes it between two reads here, and what it wrote then has a
+        // wait of its own.
         let early = self
             .first_read
             .lock()
@@ -1101,15 +1105,26 @@ impl Cluster {
                     });
                 if let Some(o) = ended {
                     // It lapsed once its kept `written_at` is ttl plus grace
-                    // old: the check goes on then, without the rest of its
-                    // wait (ADR 0020, section 1). Any later change is
-                    // another writer.
+                    // old: the check goes on then (ADR 0020, section 1),
+                    // and no sooner. The wait that began with the first read
+                    // is over: that process may have renewed its lease since,
+                    // unseen, up to its end. Ttl plus grace from now at most,
+                    // whatever its clock said. Any later change is another
+                    // writer.
                     // At once if it says that its stop was complete.
                     let at_once = now
                         .as_ref()
                         .and_then(|(body, _)| self.follows_at_once_from(body));
-                    deadline =
-                        deadline.min(at_once.map_or_else(|| lapsed_at(o.written_at_ms), at_ms));
+                    let own_wait = at_once
+                        .map_or_else(|| lapsed_at(o.written_at_ms), at_ms)
+                        .min(tokio::time::Instant::now() + self.alarm_overdue);
+                    // An operator's fence ends nothing more than the absence
+                    // did, whose wait goes on.
+                    deadline = if o.instance.is_none() {
+                        deadline.max(own_wait)
+                    } else {
+                        own_wait
+                    };
                     // An operator's fence over no object: the first write
                     // lands no earlier than its `written_at` plus twice the
                     // skew, as for one read first.

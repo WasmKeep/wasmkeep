@@ -892,6 +892,8 @@ async fn run_node(
         start_over_own_end: variant == Variant::StartOverOwnEnd,
         follow_whatever_the_date: false,
         word_of_any_instance: false,
+        wait_from_the_question: false,
+        end_only_shortens: false,
     };
     loop {
         let instance = format!("{:08x}", madsim::rand::random::<u32>());

@@ -8798,6 +8798,116 @@ async fn a_start_over_a_lease_which_was_released_long_ago_does_not_wait() {
     assert!(a.node_lease_valid());
 }
 
+/// One start of node a under a lease of 2.5 s (ttl plus grace), with the first read `early`
+/// made before: how long after `since` it had its own lease.
+async fn started_after(
+    store: &Arc<dyn ObjectStore>,
+    early: Option<Arc<super::identity::FirstRead>>,
+    since: tokio::time::Instant,
+) -> Duration {
+    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(store));
+    config.heartbeat = Duration::from_millis(600);
+    config.lease = LeaseConfig::new(2_000, 500, 200, 100).unwrap();
+    config.first_read = early;
+    config.data_dir_held = true;
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let mut identity = a.identity.subscribe();
+    let unique = identity.wait_for(|s| *s != super::identity::Identity::Checking);
+    let verdict = tokio::time::timeout(Duration::from_secs(20), unique)
+        .await
+        .expect("still waiting")
+        .unwrap()
+        .clone();
+    assert_eq!(verdict, super::identity::Identity::Unique);
+    since.elapsed()
+}
+
+const A_LAPSE: Duration = Duration::from_millis(2_500);
+
+/// A first read that hangs, and then finds a lease renewed just now: the wait begins when
+/// the answer is there, not when the question was sent.
+#[tokio::test]
+async fn a_first_read_that_hangs_shortens_no_wait() {
+    let slow = Arc::new(SlowNodeReads::default());
+    let store: Arc<dyn ObjectStore> = Arc::clone(&slow) as _;
+    let key = StorePath::from("nodes/a");
+    let live = |at| node_lease_body("a", "live", "beef", at).into_bytes();
+    store.put(&key, live(now_ms()).into()).await.unwrap();
+    slow.delay_ms
+        .store(2_700, std::sync::atomic::Ordering::SeqCst);
+    let read = tokio::spawn(super::identity::first_lease_read(
+        Arc::clone(&store),
+        String::new(),
+        "a".to_owned(),
+    ));
+    // Its process renews it once more before the bucket looks.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    store.put(&key, live(now_ms()).into()).await.unwrap();
+    let renewed = tokio::time::Instant::now();
+    let early = read.await.unwrap();
+    assert!(early.is_some());
+    slow.delay_ms.store(0, std::sync::atomic::Ordering::SeqCst);
+    let took = started_after(&store, early, renewed).await;
+    assert!(took >= A_LAPSE, "over a live lease after {took:?}");
+}
+
+/// How long a start of node a waits over `end`, which the process before wrote `ended_ms`
+/// after the first read found it live, unseen: the check itself begins `compiled_ms` after
+/// that read.
+async fn over_an_end_after_the_first_read(
+    end: String,
+    (ended_ms, compiled_ms): (u64, u64),
+) -> Duration {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let key = StorePath::from("nodes/a");
+    let live = node_lease_body("a", "live", "beef", now_ms());
+    store.put(&key, live.into_bytes().into()).await.unwrap();
+    let early =
+        super::identity::first_lease_read(Arc::clone(&store), String::new(), "a".to_owned()).await;
+    let read = tokio::time::Instant::now();
+    assert!(early.is_some());
+    let ended = read + Duration::from_millis(ended_ms);
+    let write = async {
+        tokio::time::sleep_until(ended).await;
+        store.put(&key, end.into_bytes().into()).await.unwrap();
+    };
+    let start = async {
+        tokio::time::sleep_until(read + Duration::from_millis(compiled_ms)).await;
+        started_after(&store, early, ended).await
+    };
+    tokio::join!(write, start).1
+}
+
+/// A process that renewed its lease and ended after the first read is waited for as if its
+/// end had been read first: the wait that began earlier is over with what it watched.
+#[tokio::test]
+async fn an_end_that_came_after_the_first_read_has_a_wait_of_its_own() {
+    // While the components were compiled, and between two reads of the check.
+    for times in [(2_200, 3_000), (2_200, 0)] {
+        let at = now_ms() + times.0;
+        let ends = [
+            node_lease_body("a", "released", "beef", at),
+            node_lease_body("a", "fenced", "beef", at),
+            // A clock an hour ahead: the wait of a live one, from when it is seen.
+            node_lease_body("a", "released", "beef", at + 3_600_000),
+            node_lease_body("a", "released", "beef", at)
+                .replace("\ntake\n", "\ntake complete=beef\n"),
+        ];
+        assert!(wasmkeep_cluster::node_lease::is_stopped_complete(
+            ends[3].as_bytes()
+        ));
+        let [released, fenced, ahead, complete] =
+            ends.map(|end| over_an_end_after_the_first_read(end, times));
+        let (released, fenced, ahead, complete) = tokio::join!(released, fenced, ahead, complete);
+        let least = A_LAPSE - Duration::from_millis(50);
+        assert!(released >= least, "{times:?}: released {released:?}");
+        assert!(fenced >= least, "{times:?}: fenced {fenced:?}");
+        assert!(ahead >= least, "{times:?}: a clock ahead {ahead:?}");
+        assert!(ahead < A_LAPSE * 3, "{times:?}: a clock ahead {ahead:?}");
+        assert!(complete < least, "{times:?}: a complete stop {complete:?}");
+    }
+}
+
 /// The word of a complete stop is not earned while an attempt that the bucket client hid
 /// behind its own retry may still land, nor when what the stop waited for did not end.
 #[tokio::test(start_paused = true)]
@@ -8822,6 +8932,20 @@ async fn a_hidden_attempt_without_an_answer_costs_the_word() {
     assert!(!says(true).await);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(says(true).await);
+}
+
+/// Without a record of the attempts nobody can tell what the client's own retries hid: a
+/// server embedded in another program that gives none never says the word.
+#[tokio::test]
+async fn without_a_record_of_the_attempts_no_stop_is_complete() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let config = ClusterConfig::new("a", "http://a", store);
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    a.stop_writing(true, tokio::time::Instant::now()).await;
+    let says = a
+        .stopped_complete
+        .load(std::sync::atomic::Ordering::Acquire);
+    assert!(!says);
 }
 
 /// A runtime that starts in a process that already read the nodes (a

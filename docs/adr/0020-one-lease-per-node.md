@@ -3478,7 +3478,9 @@ write under the app's state (`state/<tenant>/<app>/`) any more. Two conditions, 
    timed out, a connection lost) in the last 40 s of the process's monotonic clock: as long as a
    removal and a restore wait for such a request (`LATE_REQUEST_MS`). The attempts below the
    client's own retries count too (`settle`): one without an answer may still land although it was
-   sent again and that succeeded, over a key that is written in place.
+   sent again and that succeeded, over a key that is written in place. So does a 200 whose body
+  names an error, as S3 may answer the completion of an upload, a copy or a DeleteObjects. A
+  server embedded in another program that gives no record of the attempts never says the word.
 
 What is outside the wrapper writes nothing under the app's state: presigned links are for
 downloads only, a node that follows its app and its secrets only reads them (deploys, assets and
@@ -3542,9 +3544,16 @@ But an app's check began only once its components were compiled, and the ports o
 last app had started.
 
 - **The check's reads run beside the download and the compile.** The first lease write comes after
-  both, so no node is seen live before it can serve. The first read is made before them, the
-  wait counts from it, and the lease is read again after them: whoever wrote it meanwhile shows
-  there, and the write is still conditional on the version read last.
+  both, so no node is seen live before it can serve. The first read is made before them, and the
+  lease is read again after them: whoever wrote it meanwhile shows there, and the write is still
+  conditional on the version read last. The wait counts **from the answer** to the first read:
+  the question may hang for longer than a lease lasts, and then find one renewed just now.
+- **An end seen later has a wait of its own.** Between those two reads the earlier process may
+  renew its lease and stop, unseen. The wait that began with the first read is then over. The new
+  one lasts until that process's last write is 15 s old, or is as short as after a complete stop
+  if the lease says so, and never longer than 15 s from when the end was seen. Up to 0.18 the
+  shorter of the two waits counted, which a renewal and a release between two reads, 1.5 s apart,
+  could shorten in the same way.
 - **The ports open with the first app that is ready.** Another answers 503 until it is, as while
   its runtime restarts.
 
@@ -3568,9 +3577,12 @@ In a cluster of three with a bucket 90 ms away, the start takes 4.1 s and took 1
 
 `sim/tests/madsim_restart_at_once.rs`: stops and starts of one id in a row, clocks up to twice
 the skew apart, two starts over one lease, a lease removed while its successor starts, stops
-without the word, and uploads and DELETEs that land after `released`. Nothing a stopped process
+without the word, uploads and DELETEs that land after `released`, first reads that hang before
+the bucket looks or after, and a process that renews its lease and stops while another one, on a
+directory of its own, compiles. Nothing a stopped process
 sent lands after its successor's first write over the word. Caught: the word written with a
-request under way, written after one was cut, or written whatever the stop did; and a first write
-that does not wait for the date. On real nodes: `tests/cluster/restart_at_once.rs`, with a stop
+request under way, written after one was cut, or written whatever the stop did; a first write
+that does not wait for the date; a wait counted from the question; and one that a later end only
+shortens. On real nodes: `tests/cluster/restart_at_once.rs`, with a stop
 whose upload hangs, which leaves no word. With the published binaries: 0.18.3 and 0.17.6 read the
 lease as released, and a node of 0.18.3 stopped, this version started, waits as before.

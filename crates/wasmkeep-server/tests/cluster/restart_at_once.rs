@@ -1,12 +1,25 @@
 //! A node started again right after a complete stop waits for nothing (ADR 0020,
 //! amendment of 2026-12-24); after any other stop it waits as before.
 use super::*;
+use wasmkeep_server::{FirstRead, first_lease_read};
 
 /// The lease's ttl plus grace here: long enough to tell on a loaded machine.
 const LAPSE: Duration = Duration::from_millis(6_500);
 
 async fn paced(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> Node {
-    let n = node_configured(
+    let n = started(id, data, store, || None).await;
+    n.service.node_id_checked().await.unwrap();
+    n
+}
+
+/// A node whose start check may still run, after the first read that `early` gives.
+async fn started(
+    id: &str,
+    data: &Path,
+    store: &Arc<dyn ObjectStore>,
+    early: impl FnOnce() -> Option<Arc<FirstRead>>,
+) -> Node {
+    node_configured(
         id,
         data,
         store,
@@ -19,11 +32,19 @@ async fn paced(id: &str, data: &Path, store: &Arc<dyn ObjectStore>) -> Node {
             let cluster = config.cluster.as_mut().unwrap();
             cluster.heartbeat = Duration::from_secs(2);
             cluster.lease = LeaseConfig::new(6_000, 500, 500, 100).unwrap();
+            // These stores send nothing again by themselves.
+            cluster.attempts = Some(wasmkeep_server::settle::Settle::new());
+            cluster.first_read = early();
         },
     )
-    .await;
-    n.service.node_id_checked().await.unwrap();
-    n
+    .await
+}
+
+/// Reads the lease of node id `a` ahead of its start, as `serve` does while it compiles.
+async fn read_ahead(store: &Arc<dyn ObjectStore>) -> Option<Arc<FirstRead>> {
+    let early = first_lease_read(Arc::clone(store), String::new(), "a".to_owned()).await;
+    assert!(early.is_some());
+    early
 }
 
 async fn lease(store: &Arc<dyn ObjectStore>, id: &str) -> String {
@@ -121,11 +142,23 @@ async fn without_a_lock_on_its_directory_a_node_waits_as_before() {
     assert!(took > LAPSE - Duration::from_millis(2_500), "{took:?}");
 }
 
-/// A bucket whose writes of segments hang while `hang` is set.
+/// A bucket whose writes of segments hang while `hang` is set, and which looks for what is
+/// read only `reads_after` ms after it was asked.
 #[derive(Debug)]
 struct Hangs {
     inner: Arc<dyn ObjectStore>,
     hang: std::sync::atomic::AtomicBool,
+    reads_after: std::sync::atomic::AtomicU64,
+}
+
+impl Hangs {
+    fn over(store: &Arc<dyn ObjectStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(store),
+            hang: false.into(),
+            reads_after: 0.into(),
+        })
+    }
 }
 
 impl std::fmt::Display for Hangs {
@@ -159,6 +192,8 @@ impl ObjectStore for Hangs {
         p: &object_store::path::Path,
         o: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
+        let after = self.reads_after.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(after)).await;
         self.inner.get_opts(p, o).await
     }
     fn delete_stream(
@@ -196,10 +231,7 @@ impl ObjectStore for Hangs {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_with_an_upload_under_way_does_not_say_it_was_complete() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let hangs = Arc::new(Hangs {
-        inner: Arc::clone(&store),
-        hang: false.into(),
-    });
+    let hangs = Hangs::over(&store);
     let bucket: Arc<dyn ObjectStore> = Arc::clone(&hangs) as _;
     let dir = tempfile::tempdir().unwrap();
     let a = paced("a", dir.path(), &bucket).await;
@@ -214,4 +246,64 @@ async fn a_stop_with_an_upload_under_way_does_not_say_it_was_complete() {
     let body = lease(&store, "a").await;
     assert!(body.starts_with("wasmkeep-node 3\nreleased "), "{body}");
     assert!(!body.contains("complete="), "{body}");
+}
+
+/// Another process under the id of a running node, on a directory of its own, whose first
+/// read hangs for longer than a lease lasts: it finds a lease renewed a moment ago, and
+/// takes nothing from the node that runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_read_that_hangs_takes_no_running_nodes_lease() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let a = paced("a", dirs[0].path(), &store).await;
+    let slow = Hangs::over(&store);
+    let ms = u64::try_from(LAPSE.as_millis()).unwrap() + 500;
+    slow.reads_after
+        .store(ms, std::sync::atomic::Ordering::SeqCst);
+    let slow: Arc<dyn ObjectStore> = slow;
+    let other = started("a", dirs[1].path(), &store, || {
+        // Right before the check begins, not before what the test's start compiles.
+        let now = tokio::runtime::Handle::current();
+        tokio::task::block_in_place(|| now.block_on(read_ahead(&slow)))
+    })
+    .await;
+    let refused = other.service.node_id_checked().await.unwrap_err();
+    assert!(refused.contains("another writer"), "{refused}");
+    let r = send_runnable(a.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+}
+
+/// A node that is started while the one before still runs, and only compiles while that one
+/// renews its lease and stops: it waits for what a stop that was not complete left, and for
+/// nothing after a complete one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_after_the_first_read_is_waited_for_as_one_before_it() {
+    for complete in [true, false] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let hangs = Hangs::over(&store);
+        let bucket: Arc<dyn ObjectStore> = Arc::clone(&hangs) as _;
+        let dir = tempfile::tempdir().unwrap();
+        let a = paced("a", dir.path(), &bucket).await;
+        let early = read_ahead(&store).await;
+        // As long as the whole wait of that first read.
+        tokio::time::sleep(LAPSE).await;
+        let addr = a.addr;
+        hangs
+            .hang
+            .store(!complete, std::sync::atomic::Ordering::SeqCst);
+        let write = tokio::spawn(async move { send(addr, "POST", "/actor/t/x/durable", "").await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        stop_listening(a).await;
+        after_stopped(dir.path()).await;
+        let body = lease(&store, "a").await;
+        assert!(body.starts_with("wasmkeep-node 3\nreleased "), "{body}");
+        assert_eq!(body.contains(" complete="), complete, "{body}");
+        let written: u64 = body.lines().nth(2).unwrap().parse().unwrap();
+        let a = started("a", dir.path(), &store, || early).await;
+        a.service.node_id_checked().await.unwrap();
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap();
+        let since = now.saturating_sub(Duration::from_millis(written));
+        assert_eq!(since < LAPSE, complete, "{since:?}");
+        write.abort();
+    }
 }
