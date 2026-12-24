@@ -155,6 +155,8 @@ mod prefixed;
 mod project_file;
 #[path = "readiness.rs"]
 mod readiness;
+#[path = "ready_early.rs"]
+mod ready_early;
 #[path = "recorded_head.rs"]
 mod recorded_head;
 #[path = "removal.rs"]

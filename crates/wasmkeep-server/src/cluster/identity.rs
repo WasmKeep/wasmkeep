@@ -885,7 +885,7 @@ impl Cluster {
     /// or the released lease read before is gone, and nothing was judged
     /// ([`Self::check_identity`] begins again).
     ///
-    /// The object is read (a versioned GET) every half period for at least
+    /// The object is read (a versioned GET) every half period, and at the end, for at least
     /// a lease's ttl plus grace from the first read in every case, even
     /// when there is none (ADR 0020, section 1): a process whose object was
     /// deleted while it still ran is given time to show itself. A running
@@ -1005,7 +1005,11 @@ impl Cluster {
             checking_message(&self.node_id, wait)
         );
         loop {
-            tokio::time::sleep(period / 2).await;
+            // No longer than what is left: a predecessor that lapsed long ago is
+            // read again at once. A write in between makes this one's first lease
+            // write fail, which is conditional on the version read last.
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::sleep((period / 2).min(left)).await;
             let now = read().await;
             if forgotten(&now) {
                 return (Identity::Checking, None, None);

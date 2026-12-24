@@ -1460,6 +1460,67 @@ async fn after_a_heartbeat_outage_the_identity_counts_as_published_anew() {
     assert_eq!(published(), late);
 }
 
+/// ADR 0011, amendment of 2026-12-24: which answers make a node ready early.
+#[tokio::test]
+async fn only_every_live_peers_answer_since_the_publication_counts() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let mut config = ClusterConfig::new("a", "http://a", Arc::clone(&store));
+    config.heartbeat = Duration::from_secs(3_600);
+    config.lease = LeaseConfig::new(10_800_000, 5_000, 2_000, 1_000).unwrap();
+    config.cluster_tls = Some(ClusterTlsConfig::new("https://a.test:7443"));
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let publish = |id: &'static str, app: &'static str, process: &'static str| {
+        let store = Arc::clone(&store);
+        async move {
+            let body = format!(
+                "wasmkeep-node 3\nlive {process}\n{}\n{id}\nhttp://{id}\n0\n{app}\nhttps://{id}.test:7443\n{}\n",
+                now_ms(),
+                "01".repeat(32)
+            );
+            let key = StorePath::from(format!("nodes/{id}"));
+            store.put(&key, body.into_bytes().into()).await.unwrap();
+        }
+    };
+    let took = |id: &str, process: &str, publication: u64| {
+        a.trusted_by(id, Some(process.to_owned()), publication);
+    };
+    publish("b", "t/default", "one").await;
+    // Another app's node calls nobody here.
+    publish("z", "u/default", "one").await;
+    // Listed before this node's own heartbeat landed: a peer that started in
+    // between may be missing.
+    a.refresh_view(true).await;
+    a.heartbeat_reached_bucket(1_000);
+    took("b", "one", 1_000);
+    assert!(!a.peers_know(), "by a listing from before");
+    a.refresh_view(false).await;
+    assert!(!a.peers_know(), "reads of the nodes known are no listing");
+    a.refresh_view(true).await;
+    assert!(a.peers_know());
+
+    // Published anew after an outage: earlier answers and listings are void.
+    let late = 1_000 + 3 * a.heartbeat_window_ms();
+    a.heartbeat_reached_bucket(late);
+    assert!(!a.peers_know());
+    a.refresh_view(true).await;
+    assert!(!a.peers_know(), "by an answer from before");
+    // Nor another process under the peer's id.
+    took("b", "one", late);
+    publish("b", "t/default", "two").await;
+    a.refresh_view(true).await;
+    assert!(!a.peers_know(), "by the answer of an earlier process");
+    took("b", "two", late);
+    publish("c", "t/default", "one").await;
+    a.refresh_view(true).await;
+    assert!(!a.peers_know(), "without c's answer");
+    took("c", "one", late);
+    assert!(a.peers_know());
+    // Once ready, one that joins later changes nothing.
+    publish("d", "t/default", "one").await;
+    a.refresh_view(true).await;
+    assert!(a.peers_know());
+}
+
 #[tokio::test]
 async fn refuse_mode_never_reaches_a_peer_in_plaintext() {
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
