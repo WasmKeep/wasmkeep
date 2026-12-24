@@ -1245,6 +1245,18 @@ pub(super) fn render_page(
             "Files of an app at its last hourly count.",
             &m.blob_stored_files,
         ),
+        (
+            "wasmkeep_local_copies",
+            "gauge",
+            "Older databases of an app's actors that restores set aside on this node's disk, at the last hourly count.",
+            &m.local_copies,
+        ),
+        (
+            "wasmkeep_local_copies_bytes",
+            "gauge",
+            "Bytes of the databases restores set aside on this node's disk, at the last hourly count.",
+            &m.local_copies_bytes,
+        ),
     ] {
         head(&mut out, name, kind, help);
         family.each(|labels, value| {

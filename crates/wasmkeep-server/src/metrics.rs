@@ -762,6 +762,10 @@ pub(crate) struct Metrics {
     /// amendment 25), and the bytes those files held.
     pub(crate) local_reclaimed: AtomicU64,
     pub(crate) local_reclaimed_bytes: AtomicU64,
+    /// The copies restores set aside on this node's disk, and their bytes,
+    /// at the last hourly count (ADR 0054, amendment 33).
+    pub(crate) local_copies: Family<AtomicU64>,
+    pub(crate) local_copies_bytes: Family<AtomicU64>,
     /// Ownership records the WebSocket owner sweep read.
     pub(crate) websocket_sweep_reads: AtomicU64,
     /// Ownership records the WebSocket owner sweep could not decode and
@@ -1376,6 +1380,17 @@ pub(crate) fn local_reclaimed(bytes: u64) {
     METRICS
         .local_reclaimed_bytes
         .fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// The copies of `app` restores set aside on this node's disk, as counted
+/// last (ADR 0054, amendment 33).
+pub(crate) fn local_copies(app: &str, held: wasmkeep_storage::files::CopiesHeld) {
+    for (gauge, value) in [
+        (&METRICS.local_copies, held.copies),
+        (&METRICS.local_copies_bytes, held.bytes),
+    ] {
+        gauge.get_in(app, &[]).store(value, Ordering::Relaxed);
+    }
 }
 
 /// Counts an actor delete that failed to be recorded, by `how`.

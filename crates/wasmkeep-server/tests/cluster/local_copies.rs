@@ -111,3 +111,28 @@ async fn rolling_upgrades_leave_no_copy_of_an_actor_that_comes_back() {
     let nothing = ["a", "b", "c"].map(|id| (id.to_owned(), Vec::<String>::new()));
     assert_eq!(after_upgrades().await, nothing);
 }
+
+/// A node counts the copies on its disk as it starts, whatever version left
+/// them, and leaves them there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_counts_the_copies_on_its_disk() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let data = tempfile::tempdir().unwrap();
+    let class = data.path().join(test_dir("t"));
+    std::fs::create_dir_all(&class).unwrap();
+    std::fs::write(class.join("x.db.replaced"), "older").unwrap();
+    std::fs::write(class.join("x.db.replaced.2"), "later").unwrap();
+    std::fs::write(class.join("x.db.replaced.2-wal"), "its wal").unwrap();
+    let _node = upgraded("a", data.path(), &store).await;
+    let app = "{tenant=\"default\",app=\"default\"}";
+    let counted = [
+        format!("wasmkeep_local_copies{app} 2\n"),
+        format!("wasmkeep_local_copies_bytes{app} 17\n"),
+    ];
+    eventually("the copies are counted", async || {
+        let page = super::snapshots::metrics_page().await;
+        counted.iter().all(|line| page.contains(line.as_str()))
+    })
+    .await;
+    assert_eq!(beside_its_database(data.path()).len(), 3);
+}

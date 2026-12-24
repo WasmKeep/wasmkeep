@@ -413,6 +413,37 @@ struct Sweep {
     passes: u64,
 }
 
+/// Between two counts of the copies restores set aside.
+const COUNT_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Counts the copies restores set aside in the app's folder at `dir` (ADR
+/// 0054, amendment 33), at the start and then every hour: a listing of the
+/// disk, no request. Runs until the service is dropped or stops.
+pub(super) async fn count_copies_loop(service: std::sync::Weak<ServiceInner>, dir: PathBuf) {
+    loop {
+        let counted = {
+            let dir = dir.clone();
+            tokio::task::spawn_blocking(move || wasmkeep_storage::files::copies_in(&dir)).await
+        };
+        {
+            let Some(inner) = service.upgrade() else {
+                return;
+            };
+            if inner.mailboxes.is_closed() {
+                return;
+            }
+            match counted {
+                Ok(Ok(held)) => crate::metrics::local_copies(&inner.app_labels, held),
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "counting the copies restores set aside failed");
+                }
+                Err(_) => {}
+            }
+        }
+        tokio::time::sleep(COUNT_EVERY).await;
+    }
+}
+
 /// Every pass period: one pass. Runs until the service is dropped or
 /// stops.
 pub(super) async fn reclaim_loop(

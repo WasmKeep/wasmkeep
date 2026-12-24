@@ -1423,6 +1423,44 @@ fn a_copy_set_aside_never_replaces_another() {
     assert_eq!(left, ["a.db.replaced.1.db"]);
 }
 
+/// The copies of an app are counted once each, with their WALs' bytes, and
+/// nothing else is taken for one.
+#[test]
+fn the_copies_of_an_app_are_counted() {
+    use wasmkeep_storage::files::{CopiesHeld, copies_in};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    assert_eq!(copies_in(&root).unwrap(), CopiesHeld::default());
+    std::fs::create_dir_all(root.join("c")).unwrap();
+    std::fs::create_dir_all(root.join("d")).unwrap();
+    for (file, bytes) in [
+        ("c/a.db", 100),
+        ("c/a.db-wal", 100),
+        ("c/a.db.replica", 100),
+        ("c/a.db.restore", 100),
+        // Actors whose names look like a copy's.
+        ("c/a.db.replaced.1.db", 100),
+        ("c/b.replaced.db", 100),
+        ("c/a.db.replaced.x", 100),
+        ("c/a.db.replaced", 1),
+        ("c/a.db.replaced-wal", 2),
+        ("c/a.db.replaced.1798114061826", 4),
+        ("c/a.db.replaced.1798114061826-wal", 8),
+        ("c/a.db.replaced.1.db.replaced.3", 16),
+        ("d/a.db.replaced", 32),
+        (".reclaim", 100),
+    ] {
+        std::fs::write(root.join(file), vec![0; bytes]).unwrap();
+    }
+    assert_eq!(
+        copies_in(&root).unwrap(),
+        CopiesHeld {
+            copies: 4,
+            bytes: 63
+        }
+    );
+}
+
 /// The names beside `a.db` in `dir`, sorted, the database's own included.
 #[cfg(feature = "fault-injection")]
 fn names_in(dir: &tempfile::TempDir) -> Vec<String> {

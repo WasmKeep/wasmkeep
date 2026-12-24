@@ -560,7 +560,9 @@ then put back on 0.18, can leave two: the first is the database without its
 latest writes, the second, with a `-wal` beside it, has them all. Take the one
 with the `-wal`.
 
-See how many there are, and how much they take, on each node:
+Each node counts them, and the bytes they take, as `wasmkeep_local_copies`
+and `wasmkeep_local_copies_bytes` ([monitoring](monitoring.md)). To count
+them on its disk:
 
 ```bash
 find "$DATA_DIR/state" -type f -regextype posix-extended \

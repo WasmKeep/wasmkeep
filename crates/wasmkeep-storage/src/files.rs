@@ -73,6 +73,67 @@ fn copy_suffix(n: u64) -> String {
     }
 }
 
+/// The copies restores set aside in an app's folder, and the bytes their
+/// files take ([`copies_in`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CopiesHeld {
+    /// Copies, each a database and its WAL if it had one.
+    pub copies: u64,
+    /// The bytes of their files.
+    pub bytes: u64,
+}
+
+/// Counts the copies of every actor under `root` (`<class>/<name>.db…`), by
+/// one listing of each class's folder; only a copy's files are looked at.
+pub fn copies_in(root: &Path) -> std::io::Result<CopiesHeld> {
+    let read = |dir: &Path| match std::fs::read_dir(dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
+    let mut held = CopiesHeld::default();
+    for class in read(root)?.into_iter().flatten() {
+        let class = class?;
+        if !class.file_type()?.is_dir() {
+            continue;
+        }
+        let mut copies = std::collections::HashSet::new();
+        for file in read(&class.path())?.into_iter().flatten() {
+            let file = file?;
+            let name = file.file_name();
+            let Some(copy) = name.to_str().and_then(copy_named) else {
+                continue;
+            };
+            // Gone since the listing: an operator, or the actor's delete.
+            let Ok(meta) = file.metadata() else {
+                continue;
+            };
+            held.bytes += meta.len();
+            if !copies.contains(copy) {
+                copies.insert(copy.to_owned());
+            }
+        }
+        held.copies += copies.len() as u64;
+    }
+    Ok(held)
+}
+
+/// The copy that the file `name` is part of, by its database's name; `None`
+/// for any other file, a live database whose actor's name looks like a copy's
+/// included (its file ends in `.db`).
+fn copy_named(name: &str) -> Option<&str> {
+    let copy = name
+        .strip_suffix(WAL)
+        .or_else(|| name.strip_suffix(SHM))
+        .unwrap_or(name);
+    let (db, number) = copy.rsplit_once(REPLACED)?;
+    let numbered = || {
+        let digits = number.strip_prefix('.')?;
+        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(())
+    };
+    (db.ends_with(".db") && (number.is_empty() || numbered().is_some())).then_some(copy)
+}
+
 /// What [`ActorFiles::make_way`] did with the database in place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MadeWay {
