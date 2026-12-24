@@ -5,6 +5,9 @@
 use anyhow::bail;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use object_store::{ObjectStore, path::Path as Key};
+use wasmkeep_cluster::control::pending_restores;
+use wasmkeep_cluster::expiry::{delete_position, deleted_at_head};
+use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::replication::{Listing, plan_restore};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_runtime::ActorAddress;
@@ -47,16 +50,7 @@ pub(crate) async fn check(
     actor: &ActorAddress,
 ) -> anyhow::Result<()> {
     let shown = format!("{}/{}", actor.class(), actor.name());
-    let looked = async {
-        let opener = wasmkeep_cli::history_opener(store, root, secrets.load()?).await?;
-        let bucket = Bucket {
-            store,
-            root,
-            opener,
-        };
-        bucket.lost_without(actor).await
-    };
-    let (what, named) = match looked.await {
+    let (what, found) = match look(store, root, secrets, actor).await {
         Ok(None) => return Ok(()),
         Ok(Some(found)) => found,
         Err(e) => {
@@ -68,15 +62,32 @@ pub(crate) async fn check(
         }
     };
     bail!(
-        "{shown} is {what}, and {named} is still there: without {shown} nobody finds it any more, \
+        "{shown} is {what}, and {found}: without {shown} nobody finds it any more, \
          and its rows stay in the bucket. Delete the actors it names first (`wasmkeep actor list \
          --map` lists a map's shards), or the whole app (`wasmkeep app delete`). Nothing was \
          changed. --accept-orphans deletes it all the same"
     );
 }
 
+/// [`Bucket::lost_without`], with what opens the app's history.
+async fn look(
+    store: &Store,
+    root: &StateRoot,
+    secrets: &wasmkeep_cli::SecretsKeyArgs,
+    actor: &ActorAddress,
+) -> anyhow::Result<Option<(&'static str, String)>> {
+    let opener = wasmkeep_cli::history_opener(store, root, secrets.load()?).await?;
+    let bucket = Bucket {
+        store,
+        root,
+        opener,
+    };
+    bucket.lost_without(actor).await
+}
+
 impl Bucket<'_> {
-    /// What `actor` is, and one that is found by it and still there.
+    /// What `actor` is, and what it is needed for: one that is found by it and still
+    /// there, or that a restore brings back.
     async fn lost_without(
         &self,
         actor: &ActorAddress,
@@ -84,11 +95,17 @@ impl Bucket<'_> {
         let Some((_, finds)) = self.read(actor, finds).await? else {
             return Ok(None);
         };
+        let shards = matches!(finds, Some(Finds::Shards));
         let (what, named) = match finds {
             None => return Ok(None),
             Some(Finds::Shards) => ("the keeper of a sharded map", self.shards(actor).await?),
             Some(Finds::Named(named)) => ("a directory", named),
         };
+        // Before the history: a restore that ends in between shows there.
+        if let Some(name) = self.brought_back(actor, shards, &named).await? {
+            let waits = format!("a restore that brings back {name} has not ended yet");
+            return Ok(Some((what, waits)));
+        }
         let there = futures_util::stream::iter(named)
             .map(|name| async move {
                 let there = self.is_there(actor.tenant(), &name).await?;
@@ -97,7 +114,39 @@ impl Bucket<'_> {
             .buffered(TOGETHER)
             .try_filter_map(|name| async { Ok(name) });
         futures_util::pin_mut!(there);
-        Ok(there.try_next().await?.map(|name| (what, name)))
+        let there = there.try_next().await?;
+        Ok(there.map(|name| (what, format!("{name} is still there"))))
+    }
+
+    /// One with a pending restore, of the shards of the keeper `actor`, also one whose
+    /// history is all gone, or of the actors `named` by a directory.
+    async fn brought_back(
+        &self,
+        actor: &ActorAddress,
+        shards: bool,
+        named: &[String],
+    ) -> anyhow::Result<Option<String>> {
+        let keys = ObjectStoreBucket::new(self.store.clone(), self.root.prefix().to_owned());
+        if shards {
+            let class = actor.class();
+            let names: Vec<_> = pending_restores(&keys, self.root, class)
+                .await?
+                .into_iter()
+                .collect();
+            let shards = crate::actor_list::shards_of(&names, actor.name()).0;
+            return Ok(shards.first().map(|(_, name)| format!("{class}/{name}")));
+        }
+        let classes = named.iter().filter_map(|name| name.split_once('/'));
+        let classes: std::collections::BTreeSet<_> = classes.map(|(class, _)| class).collect();
+        for class in classes {
+            for name in pending_restores(&keys, self.root, class).await? {
+                let name = format!("{class}/{name}");
+                if named.contains(&name) {
+                    return Ok(Some(name));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// The actors named as the shards of the map `keeper`.
@@ -189,12 +238,16 @@ impl Bucket<'_> {
         let export =
             history::export_raw_with(self.store, &self.opener, actor, point, &path, DATABASE)
                 .await?;
-        let deleted = wasmkeep_cluster::expiry::deleted_at_head(
-            export.verification.replaced.as_deref(),
-            export.position,
-        );
-        let opened = tokio::task::spawn_blocking(move || read(&mut storage.open(&class, &name)?));
-        Ok(Some((deleted, opened.await??)))
+        let opened = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let mut db = storage.open(&class, &name)?;
+            let (label, head) = (export.verification.replaced.as_deref(), export.position);
+            // A node that found the delete done, or a restore after it overtaken,
+            // wrote a fence above it. However many: the actor has nothing.
+            let deleted = deleted_at_head(label, head)
+                || (delete_position(label).is_some() && db.only_delete_fence(head.generation)?);
+            Ok((deleted, read(&mut db)?))
+        });
+        Ok(Some(opened.await??))
     }
 }
 
@@ -228,7 +281,7 @@ fn finds(db: &mut ActorDb) -> anyhow::Result<Option<Finds>> {
 mod tests {
     use super::*;
     use object_store::{ObjectStoreExt as _, memory::InMemory};
-    use wasmkeep_cluster::replication::{SegmentId, snapshot_key};
+    use wasmkeep_cluster::replication::{Segment, SegmentId, segment_key, snapshot_key};
 
     const KEEPER: &str = "CREATE TABLE wasmkeep_shard_keeper (id INTEGER)";
     const KEEPER_ROW: &str = "INSERT INTO wasmkeep_shard_keeper VALUES (1)";
@@ -240,9 +293,25 @@ mod tests {
         StateRoot::new("p", "t", "a")
     }
 
+    /// What the host notes of a delete at `1:1`.
+    const DELETED: [(&str, &str); 2] = [
+        ("replaced", "delete 1 100 1"),
+        ("operator_delete", "100 0123456789abcdef"),
+    ];
+
+    fn at(name: &str, object: &str) -> Key {
+        let folder = wasmkeep_server::history_folder(&root(), "kv", name);
+        Key::from(root().whole(&format!("{folder}{object}")))
+    }
+
     /// Writes the actor `kv/<name>`'s only snapshot, its database made by `sql`; as
-    /// a delete leaves it if `deleted`.
-    async fn put(store: &Store, name: &str, sql: &[&str], deleted: bool) {
+    /// a delete leaves it if `deleted`. The database, for what comes after.
+    async fn put(
+        store: &Store,
+        name: &str,
+        sql: &[&str],
+        deleted: bool,
+    ) -> (ActorDb, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let state = wasmkeep_storage::StateDir {
             dir: "actors".into(),
@@ -257,22 +326,26 @@ mod tests {
             db.exec(sql, &[]).unwrap();
         }
         if deleted {
-            db.set_meta("replaced", "delete 1 100 1").unwrap();
+            db.set_metas(&DELETED).unwrap();
         }
         db.start_capture().unwrap();
         let ltx = db.snapshot().unwrap().to_ltx(1, 1, 100).unwrap();
-        let folder = wasmkeep_server::history_folder(&root(), "kv", name);
         let id = SegmentId {
             generation: 1,
             txid: 1,
         };
-        let at = Key::from(root().whole(&format!("{folder}{}", snapshot_key(id))));
-        store.put(&at, ltx.into()).await.unwrap();
+        store
+            .put(&at(name, &snapshot_key(id)), ltx.into())
+            .await
+            .unwrap();
+        (db, dir)
     }
 
+    /// What is said of an actor that is refused. That it was not checked fails.
     async fn refused(store: &Store, name: &str) -> Option<String> {
         let actor = ActorAddress::new("t", "kv", name).unwrap();
         let none = wasmkeep_cli::SecretsKeyArgs::default();
+        look(store, &root(), &none, &actor).await.unwrap();
         let checked = check(store, &root(), &none, &actor).await;
         checked.err().map(|e| e.to_string())
     }
@@ -315,6 +388,71 @@ mod tests {
         );
     }
 
+    /// A node that finds a delete done writes a fence above it, and so does one that
+    /// finds a restore after it overtaken. The shard is no more there for that; once
+    /// it has a table of its own, it is.
+    #[tokio::test]
+    async fn a_shard_deleted_under_a_fence_is_not_there() {
+        let store: Store = std::sync::Arc::new(InMemory::new());
+        put(&store, "users", &[KEEPER, KEEPER_ROW], false).await;
+        let (mut db, _dir) = put(&store, "users.0", &[], true).await;
+        assert_eq!(refused(&store, "users").await, None);
+        for generation in 2..=4 {
+            if generation == 4 {
+                db.exec("CREATE TABLE t (a)", &[]).unwrap();
+            }
+            db.set_meta("owner_fence", &generation.to_string()).unwrap();
+            let changes = db.take_changes().unwrap().unwrap();
+            let ltx = changes.to_ltx(generation, generation, 100).unwrap();
+            let segment = segment_key(&Segment {
+                id: SegmentId {
+                    generation,
+                    txid: generation,
+                },
+                parent_generation: generation - 1,
+            });
+            let put = store.put(&at("users.0", &segment), ltx.into()).await;
+            put.unwrap();
+            let there = refused(&store, "users").await;
+            assert_eq!(there.is_some(), generation == 4, "{generation}: {there:?}");
+        }
+    }
+
+    /// Every actor deleted, and a restore of one asked for and not carried out: it
+    /// would come back to a map without its keeper, or its directory.
+    #[tokio::test]
+    async fn a_pending_restore_keeps_the_keeper_and_the_directory() {
+        let store: Store = std::sync::Arc::new(InMemory::new());
+        let named = "INSERT INTO wasmkeep_directory_entries VALUES ('kv/users.0'), ('kv/users.1')";
+        put(&store, "users", &[KEEPER, KEEPER_ROW], false).await;
+        let sql = [MAP, MAP_ROW, ENTRIES, named];
+        put(&store, "shard:users", &sql, false).await;
+        put(&store, "users.0", &[], true).await;
+        let request = |name: &str| {
+            let id = "0123456789abcdef";
+            let relative = StateRoot::new("", "t", "a");
+            let key = wasmkeep_cluster::control::checked_restore_key(&relative, "kv", name, id);
+            root().whole(&key.unwrap())
+        };
+        let ask = async |key: String| store.put(&Key::from(key), "".into()).await.unwrap();
+        // Of another map, and one that has ended but whose key is still there.
+        ask(request("carts.1")).await;
+        ask(request("users.0")).await;
+        ask(format!("{}.refused", request("users.0"))).await;
+        for of in ["users", "shard:users"] {
+            assert_eq!(refused(&store, of).await, None, "{of}");
+        }
+        // Its history went with its record a day after its delete.
+        ask(request("users.1")).await;
+        for of in ["users", "shard:users"] {
+            let why = refused(&store, of).await.unwrap();
+            assert!(
+                why.contains("brings back kv/users.1 has not ended"),
+                "{why}"
+            );
+        }
+    }
+
     /// An older snapshot counts for nothing: it is not read.
     #[tokio::test]
     async fn only_what_a_restore_reads_counts() {
@@ -346,9 +484,11 @@ mod tests {
         put(&store, "user", &["CREATE TABLE t (a)", KEEPER], false).await;
         put(&store, "user.42", &["CREATE TABLE t (a)"], false).await;
         assert_eq!(refused(&store, "user").await, None);
-        let folder = wasmkeep_server::history_folder(&root(), "kv", "broken");
-        let at = Key::from(root().whole(&format!("{folder}wal/1-1-0.ltx")));
-        store.put(&at, "x".into()).await.unwrap();
-        assert_eq!(refused(&store, "broken").await, None);
+        let broken = at("broken", "wal/1-1-0.ltx");
+        store.put(&broken, "x".into()).await.unwrap();
+        let broken = ActorAddress::new("t", "kv", "broken").unwrap();
+        let none = wasmkeep_cli::SecretsKeyArgs::default();
+        assert!(look(&store, &root(), &none, &broken).await.is_err());
+        check(&store, &root(), &none, &broken).await.unwrap();
     }
 }
