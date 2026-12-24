@@ -3396,6 +3396,7 @@ async fn actor_restore_from_backup_replays_selected_position_and_rejects_tamperi
     assert_eq!(from.export.position.txid, 1);
     assert_eq!(&std::fs::read(&output).unwrap()[18..20], &[2, 2]);
     let loaded = load(&f.dest, "", &id).await.unwrap();
+    assert_eq!(json!(from.began_ms), loaded.complete["began_ms"]);
     let actor = disk_actor(&loaded.actors[0]).unwrap();
     let object = actor["objects"]
         .as_object()
@@ -6596,4 +6597,94 @@ async fn a_marker_write_after_an_aborts_fence_removal_does_not_fail_the_abort() 
             .unwrap()
             .is_none()
     );
+}
+
+/// A bucket whose clock is ten minutes behind that of the machine that makes the
+/// backup, or a machine whose own is ahead.
+#[derive(Debug)]
+struct Behind(Store);
+const BEHIND_MS: i64 = 600_000;
+impl std::fmt::Display for Behind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("behind")
+    }
+}
+#[async_trait::async_trait]
+impl ObjectStore for Behind {
+    async fn put_opts(
+        &self,
+        key: &Key,
+        payload: object_store::PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.0.put_opts(key, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        key: &Key,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.0.put_multipart_opts(key, opts).await
+    }
+    async fn get_opts(
+        &self,
+        key: &Key,
+        opts: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        let mut got = self.0.get_opts(key, opts).await?;
+        got.meta.last_modified -= chrono::Duration::milliseconds(BEHIND_MS);
+        Ok(got)
+    }
+    fn delete_stream(
+        &self,
+        keys: futures_util::stream::BoxStream<'static, object_store::Result<Key>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<Key>> {
+        self.0.delete_stream(keys)
+    }
+    fn list(
+        &self,
+        prefix: Option<&Key>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&Key>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.0.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Key,
+        to: &Key,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.0.copy_opts(from, to, options).await
+    }
+}
+
+/// A run began when the bucket says: the clock of the machine that makes it may be
+/// wrong. A run of an older version has its id alone.
+#[tokio::test]
+async fn a_run_says_when_it_began_by_the_clock_of_the_bucket() {
+    let mut f = Fixture::new().await;
+    f.dest = Arc::new(Behind(Arc::clone(&f.dest)));
+    let now = || i64::try_from(now_ms().unwrap()).unwrap() - BEHIND_MS;
+    let before = now();
+    let id = f.create().await;
+    let complete = load(&f.dest, "", &id).await.unwrap().complete;
+    let began = complete["began_ms"].as_i64().unwrap();
+    assert!(before <= began && began <= now(), "{before} {began}");
+
+    let id = "20261220T030000Z-1f0c2d3e";
+    let by_its_id = Some(1_797_735_600_000);
+    let said = |value| json!({ "began_ms": value });
+    assert_eq!(began_ms(id, &said(json!(7))), Some(7));
+    for not_one in [json!(null), json!("7"), json!(-7), json!(0), json!(7.5)] {
+        assert_eq!(began_ms(id, &said(not_one)), by_its_id);
+    }
+    assert_eq!(began_ms(id, &json!({})), by_its_id);
+    for not_one in ["", "20261220", "x0261220T030000Z-1f0c2d3e"] {
+        assert_eq!(began_ms(not_one, &json!({})), None);
+    }
 }

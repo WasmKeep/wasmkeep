@@ -1000,10 +1000,10 @@ back since, the command says that the change **may** have moved rows, and refuse
 It does so too where the directory's class has `writes = "peer-held"`: leave that
 class `strict`, the default.
 
-**Keep the clock of the machine that runs `wasmkeep backup` right** (NTP). With
-`actor restore --from`, the moment is the one at which the backup began, by that clock.
-More than 30 s fast, it can place a backup after a split or a merge that it does not
-hold.
+With `actor restore --from`, the moment is the one at which the backup began, by the
+clock of the archive's bucket. **Of a backup made before 0.19 it is by the clock of the
+machine that made it:** if that was more than 30 s fast, the command can place the
+backup after a split or a merge that it does not hold.
 
 It knows such an actor by the tables in its database, and the changes by the
 actor's own state and the keeper's list. For the keeper and the directory, it says so

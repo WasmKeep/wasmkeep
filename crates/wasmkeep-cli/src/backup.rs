@@ -922,9 +922,20 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
         }
     })
 }
+/// The field of a run's `complete` that says when it began, by the clock of the
+/// bucket of the archive, since 0.19: no earlier than what any actor of it shows.
+/// An older version passes over it.
+const BEGAN_MS: &str = "began_ms";
+/// When the run `id` began. One without [`BEGAN_MS`] says it by its id alone, on the
+/// clock of the machine that made it.
+fn began_ms(id: &str, complete: &Value) -> Option<i64> {
+    complete[BEGAN_MS]
+        .as_i64()
+        .filter(|ms| *ms > 0)
+        .or_else(|| run_began_ms(id))
+}
 /// When a run began, by its id: `backup create` gives it one of its time.
-#[must_use]
-pub fn run_began_ms(id: &str) -> Option<i64> {
+fn run_began_ms(id: &str) -> Option<i64> {
     let (time, _) = id.split_once('-')?;
     let time = chrono::NaiveDateTime::parse_from_str(time, "%Y%m%dT%H%M%SZ").ok()?;
     Some(time.and_utc().timestamp_millis())
@@ -2686,13 +2697,19 @@ async fn create_undo(
         None => None,
     };
     let prunes = prune::markers(dest, dp).await?;
+    let started = key(&base, "started");
     let started_hash = json_put(
         dest,
-        &key(&base, "started"),
+        &started,
         &json!({"source":args.bucket,"started_ms":now_ms()?,"run":id,"incarnations":starts}),
         false,
     )
     .await?;
+    // Before any actor is listed. `actor restore` judges the run by this time, and a
+    // clock of this machine that is ahead would place a split of a map before it.
+    let written = object_store::ObjectStoreExt::head(dest, &Key::parse(&started)?).await;
+    let written = written.context("reading back when the run began")?;
+    let began = written.last_modified.timestamp_millis();
     let previous = match optional(dest, &key(dp, "latest")).await? {
         Some(_) => Some(
             load_in(
@@ -2956,6 +2973,7 @@ async fn create_undo(
     }
     let mut complete = json!({"format":format,"started_sha256":started_hash,"run":id,"source":args.bucket,"incarnations":starts,"actors":actor_count,"chunks":chunks,"apps":app_records,"failed":failures,"history":if args.history==History::All{"all"}else{"head"}});
     complete[WRITTEN_BY] = json!(wasmkeep_cluster::VERSION);
+    complete[BEGAN_MS] = json!(began);
     // Which of two buckets of one name: a restore into the other makes a copy,
     // which draws a data key of its own. Only format 3 has it.
     if format == RUN_FORMAT_SEALED && let Some(endpoint) = &args.endpoint {
@@ -3286,6 +3304,9 @@ pub struct ActorExport {
     pub export: history::Export,
     /// The run.
     pub run: String,
+    /// When the run began: whatever it holds of the actor was so then, or was
+    /// written since.
+    pub began_ms: Option<i64>,
     /// Whether its app is encrypted in the run: what was exported is not, and
     /// goes nowhere that an encrypted app would not put it.
     pub encrypted: bool,
@@ -3410,6 +3431,7 @@ async fn export_actor_in(
         let encrypted = reading.held(&of).is_some();
         return Ok(ActorExport {
             export,
+            began_ms: began_ms(&id, &run.complete),
             run: id,
             encrypted,
         });
