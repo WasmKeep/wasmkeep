@@ -8557,6 +8557,29 @@ async fn only_live_peers_of_this_app_count_as_found_for_the_hellos() {
     assert!(a.found_peers());
 }
 
+/// A start over a lease which was released long ago has nothing to wait for: the
+/// second read of the start check comes at once, not half a period later.
+#[tokio::test]
+async fn a_start_over_a_lease_which_was_released_long_ago_does_not_wait() {
+    let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let body = node_lease_body("a", "released", "beef", now_ms() - 3_600_000);
+    let key = StorePath::from("nodes/a");
+    store.put(&key, body.into_bytes().into()).await.unwrap();
+    let mut config = ClusterConfig::new("a", "http://a", store);
+    config.heartbeat = Duration::from_secs(60);
+    config.lease = LeaseConfig::new(180_000, 5_000, 2_000, 1_000).unwrap();
+    let a = Cluster::new(&config, &StateRoot::new("", "t", "default")).unwrap();
+    let mut identity = a.identity.subscribe();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        identity.wait_for(|s| *s == super::identity::Identity::Unique),
+    )
+    .await
+    .expect("still waiting")
+    .unwrap();
+    assert!(a.node_lease_valid());
+}
+
 /// A runtime that starts in a process that already read the nodes (a
 /// second app, or a runtime restarted in place) reads them by key in its
 /// first round, and leaves the listing to the listing task: a slow LIST
