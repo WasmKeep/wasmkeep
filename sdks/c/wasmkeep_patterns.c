@@ -2456,6 +2456,11 @@ bool wk_shard_repair_plan(const wk_shard_names *names, const wk_shard_report *r,
       else if (opened || (named && !ended && (knows || !holds))) how = "commit";
       else if (serves) how = forget;
       else if (ungranted || behind) how = "cancel";
+      /* Its target has ended the change and keeps rows aside: a repair was
+       * cut off between the two. Left so, a shard before 0.19 would commit
+       * once the hold is lifted, take "ended" for opened, and delete the only
+       * rows that anybody serves. */
+      else if (ended && !knows) how = strcmp(forget, "forget") == 0 ? "cancel" : "forget-aside";
     } else if (strcmp(step, "copying") == 0) {
       /* Ungranted, or its target holding a copy (#835): a source put back
        * inside its copy, the keeper still granting, would find that copy

@@ -82,6 +82,12 @@
 # off before it told the source, which would copy to nobody
 1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;@6 8000000000000000-max:aside|0-max:0|6:0/5|raise op=6 shard=2;adopt 0 6 cancel
 1|0-8000000000000000:serving,8000000000000000-max:serving/src:6:copying:8000000000000000-max:1;@6 -|0-max:0|6:0/5|raise op=6 shard=2;adopt 0 6 cancel
+# ... the same past its fence: sealed, it would commit, and one before 0.19
+# would delete its rows on the word that the change has ended. Set aside where
+# the map gives it none of the range
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:closed:8000000000000000-max:1;@6 8000000000000000-max:aside|0-max:0|6:0/5|raise op=6 shard=2;adopt 0 6 cancel
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:sealed:8000000000000000-max:1;@6 8000000000000000-max:aside|0-max:0|6:0/5|raise op=6 shard=2;adopt 0 6 cancel
+1|0-8000000000000000:serving,8000000000000000-max:closed/src:6:sealed:8000000000000000-max:1;@6 8000000000000000-max:aside|0-8000000000000000:0,8000000000000000-max:1|6:0/5|raise op=6 shard=2;adopt 0 6 forget-aside
 # (#835) a source asking again for its grant, the keeper granting it to a
 # target that holds a copy of that op: the copy set aside, the ask
 # forgotten (the grant, with no source, is ended next round)

@@ -326,6 +326,9 @@
   ending it.** The shard tried again for an hour, or for ever with `give_up_after_ms` at 0, and
   the map could start no other change. It served all along, and no row was lost. The shard
   now cancels the change itself (Rust), and `repair` run again ends it (every SDK that has it).
+  If the shard had sent all its rows, lifting the hold after such a second `repair` made it delete
+  them, with a class in TypeScript or an SDK before 0.19. `repair` now ends that change too. If a
+  repair stops half way, keep the map held and run it again.
 - **`wasmkeep actor restore` of a shard offers the moment after a split or a
   merge also if the shard's node stopped just as it ended.** Since 0.18.0 it then
   offered only the moment before, and refused the one after as too close to a

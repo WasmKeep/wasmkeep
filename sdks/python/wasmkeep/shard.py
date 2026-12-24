@@ -1563,6 +1563,12 @@ def repair_plan(names: Names, report: Report) -> List[Step]:
                 how = forget
             elif ungranted or behind:
                 how = "cancel"
+            elif ended and not knows:
+                # Its target has ended the change and keeps rows aside: a
+                # repair was cut off between the two. Left so, a shard before
+                # 0.19 would commit once the hold is lifted, take "ended" for
+                # opened, and delete the only rows that anybody serves.
+                how = "cancel" if named_here else "forget-aside"
         elif c.step == "copying":
             # Ungranted, or its target holding a copy (#835): a source put
             # back inside its copy, the keeper still granting, would find

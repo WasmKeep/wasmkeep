@@ -328,6 +328,14 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 				how = forget
 			case ungranted || behind:
 				how = "cancel"
+			// Its target has ended the change and keeps rows aside: a repair
+			// was cut off between the two. Left so, a shard before 0.19 would
+			// commit once the hold is lifted, take "ended" for opened, and
+			// delete the only rows that anybody serves.
+			case ended && !knows && forget == "forget":
+				how = "cancel"
+			case ended && !knows:
+				how = "forget-aside"
 			}
 		case "copying":
 			switch {

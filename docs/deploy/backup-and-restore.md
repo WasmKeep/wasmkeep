@@ -892,7 +892,9 @@ depends on the classes that the map's shards and directory are built with:**
 The app that calls `Admin` needs an SDK of 0.19 too, Rust or TypeScript. The calls below are Rust's; in
 TypeScript they are `admin.check(7n)`, `admin.advice(report)`, `admin.repair(7n)`. The Go, Python, C and
 Zig SDKs have no `advice`, and their `repair` does not confirm a keeper of 0.19 that was put back: from 0.19
-their `check` says `unconfirmed`, and their `repair` refuses with a sentence that names the other two.
+their `check` says `unconfirmed`, and their `repair` refuses with a sentence that names the other two. They have no
+`clear_aside` either: where `check` says `blocked`, their `repair` can end nothing while the rows are there. Use the Rust
+or the TypeScript `Admin` for that map.
 
 #### With the Rust classes of 0.19
 
@@ -1167,6 +1169,9 @@ protocol, and nothing is deleted outside it.
 - An `incoming` range no change brings is never dropped: it can be the
   only copy left. Sealed by its last page and named by the directory,
   it is opened; otherwise it is set aside.
+- **If a repair stops half way, keep the map held and run it again until it ends.** It ends a change at the target
+  first, then at the source. Between the two, `check` says `blocked` and `change`. Lift the hold there with a class in
+  TypeScript, or in Rust before 0.19, and a source that had sent all its rows deletes them, while no shard serves the copy.
 - The keeper's grant whose source has no change is ended; a change the
   keeper does not hold is cancelled, or, past its commit, finished; the
   keeper's counters are raised past every operation and shard number

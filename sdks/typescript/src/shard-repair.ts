@@ -332,7 +332,12 @@ export function repairPlan(names: Names, report: Checked): RepairStep[] {
                 how = opened || (named && !ended && (knows || !holds)) ? 'commit' : serves ? forget
                     // So is one whose range the map gives to a third shard: it
                     // was put back since, and refuses the commit.
-                    : ungranted || behind || astray ? 'cancel' : undefined;
+                    : ungranted || behind || astray ? 'cancel'
+                    // Its target has ended the change and keeps rows aside: a
+                    // repair was cut off between the two. Left so, a shard before
+                    // 0.19 would commit once the hold is lifted, take "ended" for
+                    // opened, and delete the only rows that anybody serves.
+                    : ended && !knows ? (namedHere ? 'cancel' : 'forget-aside') : undefined;
                 break;
             case 'copying':
                 // Ungranted, or its target holding a copy (#835): a source

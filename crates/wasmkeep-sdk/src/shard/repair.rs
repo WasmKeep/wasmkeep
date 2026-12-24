@@ -462,6 +462,15 @@ pub fn plan(names: &Names, report: &Report) -> Result<Vec<RepairStep>, Error> {
             // first (below). So is one whose range the map gives to a third
             // shard: it was put back since, and refuses the commit.
             "closed" | "sealed" if ungranted || behind || astray => Some(Adopt::Cancel),
+            // Its target has ended the change and keeps rows aside: a repair was
+            // cut off between the two. Left so, one before 0.19 would commit
+            // once the hold is lifted, take "ended" for opened, and delete the
+            // only rows that anybody serves.
+            "closed" | "sealed" if ended && !knows => Some(if named_here {
+                Adopt::Cancel
+            } else {
+                Adopt::ForgetAside
+            }),
             "copying" if opened || serves => Some(forget),
             // Ungranted, or its target holding a copy (#835): a source put
             // back inside its copy, the keeper still granting, would find

@@ -563,8 +563,10 @@ copy at the target first, then the change at the source, and it can be cut off b
 
 - A source that still copies, or is closed without a seal of that round, **cancels its change** when it hears
   that. Nothing was committed, and it asks the map before a closed range serves again.
-- `repair`, run again, cancels a change that still copies beside such a target. That also ends it for a class in
-  TypeScript or of an SDK before 0.19.
+- `repair`, run again, cancels a change that still copies, or is fenced and not committed, beside such a target; if
+  the map gives this shard none of the range, its rows go aside. That also ends it for a class in TypeScript or of an
+  SDK before 0.19. **One that is `sealed` loses rows otherwise**: once the hold is lifted it commits, takes "ended" for
+  opened, and deletes the only rows that a shard could serve. The target's copy is aside, and need not be whole.
 
 Without this the source tried again until it gave up: after an hour by default, never with `give_up_after_ms`
 at 0. It served all along and no row was lost, but no other change of the map could begin. A longer run of the

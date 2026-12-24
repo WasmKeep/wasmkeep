@@ -478,6 +478,78 @@ test('repair: a source behind a target of a later round is cancelled, not commit
         w.close();
     }
 });
+/** A repair ends the target's copy first, then the change at the source. Cut
+ * off between the two, it leaves a source whose target takes nothing any
+ * more: not sealed yet, its range has no server until it reopens; sealed, it
+ * would commit once the hold is lifted, take the target's "ended" for opened,
+ * and delete the only rows. The repair, run again, cancels it. */
+for (const step of ['closed', 'sealed'] as const)
+    test(`repair: cut off between the target and a ${step} source, it ends the change when it is run again`, () => {
+        const w0 = new World(77, 16), s0 = names.shard(0), s1 = names.shard(1);
+        w0.config = { ...w0.config, pageRows: 1 };
+        let back: Frame | undefined, ahead: Frame | undefined;
+        const until = (what: string, done: () => boolean) => {
+            for (let i = 0; i < 300 && !done(); i++)
+                w0.step();
+            assert(done(), what);
+        };
+        const at = (n: string) => loadChange(w0.env(n));
+        try {
+            const first = frame(w0);
+            w0.start(split);
+            // Its last page lost, the source stays closed; its commit, sealed.
+            w0.script = (_f, _t, op, b) => op === 'page' && step === 'closed' && decodePage(b).last > 0n || op === 'commit' ? 'before' : 'deliver';
+            until(step, () => at(s0)?.step === step);
+            back = frame(w0);
+            w0.script = (_f, _t, op, b) => op === 'page' && decodePage(b).last > 0n ? 'before' : 'deliver';
+            // The next round: after the close budget, or for a target put back.
+            if (step === 'closed') {
+                w0.now += w0.config.closeBudgetMs + 1000n;
+                until('reopened', () => at(s0)?.step === 'copying' && at(s0)!.round === 2n);
+                for (const k of upperKeys().slice(0, 4))
+                    w0.put(k, toBytes('newer'));
+            }
+            else
+                w0.putBack(s1, first.buckets.get(s1)!);
+            until('a copy of the second round', () => at(s1)?.step === 'incoming' && at(s1)!.round === 2n && (at(s1)!.have ?? 0n) >= 1n && at(s1)!.sealed === 0n);
+            ahead = frame(w0);
+        }
+        finally {
+            w0.close();
+        }
+        const w = restored(77, ahead, [[s0, back]]);
+        w.config = { ...w.config, pageRows: 1 };
+        try {
+            w.hold = 'm';
+            assert.throws(() => repairRun(names, {
+                report: () => report(w),
+                apply: (s: RepairStep) => {
+                    if (s.kind === 'adopt')
+                        throw new Error('cut off');
+                    const r = s.kind === 'raise' ? w.deliver(DRIVER, KEEPER, 'raise', encodeRaise(s.op, s.shard)) : w.deliver(DRIVER, names.shard(stepShard(s)!), 'repair', encodeStep(s)!);
+                    assert.equal(r.status, 200, `${stepText(s)}: ${new TextDecoder().decode(r.body)}`);
+                },
+                wait: () => false,
+            }), /cut off/);
+            assert.equal(loadChange(w.env(s1)), undefined, 'ended at the target');
+            assert.equal(loadChange(w.env(s0))?.step, step);
+            assert(report(w).lines.some(l => l.kind === 'blocked'), `${report(w).lines.map(lineText)}`);
+            const [, steps] = repairHeld(w, false);
+            // Past the commit, the map gives the range to the target: the rows
+            // stay aside, on both.
+            const how = step === 'closed' ? ' cancel' : ' forget-aside';
+            assert(steps.some(s => s.startsWith('adopt 0 ') && s.endsWith(how)), `${steps}`);
+            if (step === 'closed')
+                return lifted(w, 'cut off, closed');
+            const before = rows(w);
+            w.hold = undefined;
+            for (let i = 0; i < 2000 && w.step(); i++) { /* settle */ }
+            noWriteLost(w, before, 'after the lift');
+        }
+        finally {
+            w.close();
+        }
+    });
 /** Restores of each actor (the source, the target, the keeper and the
  * directory) to each earlier step of a split, of a merge and of a split
  * with one reopening, the others
