@@ -36,6 +36,11 @@ struct Log {
     slow_delete: bool,
     /// The next PUT under this prefix takes 3 s.
     slow_put: Option<String>,
+    /// Every PUT under this prefix waits to be let go.
+    hold: Option<String>,
+    /// How many wait, and how many times those that did were let go.
+    held: usize,
+    let_go: u64,
 }
 
 /// Where a multipart upload fails.
@@ -129,6 +134,26 @@ impl S3 {
     /// Takes 3 s, then answers, for the next PUT under `prefix`, once.
     pub fn stall_next_put(&self, prefix: &str) {
         self.log.lock().unwrap().slow_put = Some(prefix.to_owned());
+    }
+
+    /// Holds every PUT under `prefix` from now on: [`Self::held`],
+    /// [`Self::let_go`]. `None`: no longer, and those that wait are refused.
+    pub fn hold_puts(&self, prefix: Option<&str>) {
+        let mut log = self.log.lock().unwrap();
+        log.hold = prefix.map(str::to_owned);
+        log.held = 0;
+    }
+
+    /// How many PUTs wait.
+    pub fn held(&self) -> usize {
+        self.log.lock().unwrap().held
+    }
+
+    /// Lets the PUTs that wait go on.
+    pub fn let_go(&self) {
+        let mut log = self.log.lock().unwrap();
+        log.held = 0;
+        log.let_go += 1;
     }
 
     pub fn fail_upload(&self, fail: Option<FailUpload>) {
@@ -225,6 +250,7 @@ impl S3 {
         if stalled {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }
+        let failing = failing || method == "PUT" && self.refused_after_a_wait(key.as_deref()).await;
         if most == Some(false) {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -246,6 +272,32 @@ impl S3 {
             out.extend_from_slice(&reply);
         }
         let _ = sock.write_all(&out).await;
+    }
+
+    /// Waits while a PUT of `key` is held. Whether it is refused then.
+    async fn refused_after_a_wait(&self, key: Option<&str>) -> bool {
+        let names = |log: &Log| {
+            let hold = log.hold.as_ref().zip(key);
+            hold.is_some_and(|(prefix, key)| key.starts_with(prefix))
+        };
+        let turn = {
+            let mut log = self.log.lock().unwrap();
+            if !names(&log) {
+                return false;
+            }
+            log.held += 1;
+            log.let_go
+        };
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            let log = self.log.lock().unwrap();
+            if log.let_go != turn {
+                return false;
+            }
+            if !names(&log) {
+                return true;
+            }
+        }
     }
 
     async fn answer(
@@ -298,6 +350,22 @@ impl S3 {
                     }
                     Err(_) => error("404 Not Found", "NoSuchKey"),
                 }
+            }
+            // A copy inside the bucket, of a version that a deploy keeps.
+            "PUT" if headers.contains_key("x-amz-copy-source") => {
+                let from = decode(headers["x-amz-copy-source"].trim_start_matches('/'));
+                let from = from.strip_prefix(&format!("{}/", self.bucket)).unwrap();
+                let (from, to) = (Key::parse(from).unwrap(), Key::parse(key).unwrap());
+                if self.store.copy(&from, &to).await.is_err() {
+                    return error("404 Not Found", "NoSuchKey");
+                }
+                let meta = self.store.head(&to).await.unwrap();
+                let body = format!(
+                    "<CopyObjectResult><LastModified>{}</LastModified><ETag>{}</ETag></CopyObjectResult>",
+                    meta.last_modified.to_rfc3339(),
+                    meta.e_tag.unwrap()
+                );
+                ("200 OK", String::new(), body.into_bytes())
             }
             "PUT" => {
                 let mode = if headers.contains_key("if-none-match") {

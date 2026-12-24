@@ -28,6 +28,9 @@ pub(crate) struct Member {
     map: String,
     /// A split or a merge was running, by this database.
     pub(crate) changing: bool,
+    /// The number of that change, if all that is left of it here is to hear
+    /// that it is over: [`Moment::changing`].
+    ending: Option<i64>,
 }
 impl Member {
     /// The map's keeper, `(class, name)`: it lists the map's changes.
@@ -48,6 +51,8 @@ pub(crate) struct Changes {
     all: Vec<(i64, Option<i64>)>,
     /// No change since this time is missing (`None`: any may be).
     since: Option<i64>,
+    /// The numbers of those that ended.
+    over: Vec<i64>,
 }
 /// A moment against a map's changes.
 #[derive(Debug, PartialEq, Eq)]
@@ -84,7 +89,7 @@ impl Changes {
             "SELECT 1 FROM wasmkeep_shard_keeper",
         )?;
         let mut since = (rows.is_empty() && !keeper.is_empty()).then_some(i64::MIN);
-        let (mut all, mut next) = (Vec::new(), None);
+        let (mut all, mut over, mut next) = (Vec::new(), Vec::new(), None);
         for row in &rows {
             let (Some(seq), Some(begun)) = (int(row.first()), int(row.get(2))) else {
                 anyhow::bail!("a row of the keeper's list does not read");
@@ -98,8 +103,10 @@ impl Changes {
                     since = Some(begun);
                 }
             }
-            if granted {
-                all.push((begun, int(row.get(3))));
+            if let Some(op) = int(row.get(1)) {
+                let ended = int(row.get(3));
+                all.push((begun, ended));
+                over.extend(ended.map(|_| op));
             }
         }
         let restored = db.meta(wasmkeep_cluster::incarnation::RESTORES_KEY)?;
@@ -107,6 +114,7 @@ impl Changes {
         Ok(Self {
             since: since.filter(|_| !restored),
             all,
+            over,
         })
     }
     fn near(&self, ms: i64) -> impl Iterator<Item = &(i64, Option<i64>)> {
@@ -162,7 +170,7 @@ impl Moment {
     /// Whether a change of the map ran then, by the actor's own database or
     /// by the keeper's list.
     fn is(&self, member: &Member) -> (Near, String) {
-        if member.changing {
+        if self.changing(member) {
             return (Near::Busy, String::new());
         }
         match &self.changes {
@@ -172,6 +180,22 @@ impl Moment {
                 format!(": {e}"),
             ),
         }
+    }
+    /// Whether a change ran, by the actor's own database.
+    ///
+    /// The shard that gave a range away drops its record last, once the keeper
+    /// has written the end. Stopped between the two, it holds that record until
+    /// it runs again, so that every moment until then shows it. Nothing is left
+    /// to do in it: the range is given and cleaned, or the change was cancelled
+    /// and its copy dropped, and asked again, the other shard and the keeper
+    /// answer that it is over. The keeper's list then says alone which moments
+    /// are quiet.
+    pub(crate) fn changing(&self, member: &Member) -> bool {
+        let over = |changes: &Changes| {
+            // A keeper that was itself put back may give a number again.
+            changes.since.is_some() && member.ending.is_some_and(|op| changes.over.contains(&op))
+        };
+        member.changing && !self.changes.as_ref().is_ok_and(over)
     }
     /// The moments worth offering in its place, none after `now`: whoever
     /// offers one first sees that this actor's history has it, and that no
@@ -257,6 +281,7 @@ fn keeper(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Me
         class: class.to_owned(),
         map: name.to_owned(),
         changing: row.first().is_some_and(|v| *v != SqlValue::Null),
+        ending: None,
     }))
 }
 
@@ -282,11 +307,24 @@ fn shard(db: &mut ActorDb, class: &str, name: &str) -> anyhow::Result<Option<Mem
         "wasmkeep_shard_change",
         "SELECT 1 FROM wasmkeep_shard_change LIMIT 1",
     )?;
+    // Where this does not read, the change counts as any other.
+    let ending = db.query(
+        "SELECT op FROM wasmkeep_shard_change \
+         WHERE role = 'source' AND step IN ('finishing', 'cancelling')",
+        &[],
+    );
+    let ending = ending
+        .ok()
+        .and_then(|rows| match rows.values.first()?.first()? {
+            SqlValue::Integer(op) => Some(*op),
+            _ => None,
+        });
     Ok(Some(Member {
         part: Part::Shard,
         class: class.to_owned(),
         map: map.to_owned(),
         changing: !change.is_empty(),
+        ending,
     }))
 }
 
@@ -318,6 +356,7 @@ fn directory(db: &mut ActorDb, _: &str, _: &str) -> anyhow::Result<Option<Member
             class: class.to_owned(),
             map: map.to_owned(),
             changing: false,
+            ending: None,
         })
     }))
 }
@@ -523,7 +562,7 @@ mod tests {
 
     const META: &str = "CREATE TABLE wasmkeep_shard_meta (id INTEGER PRIMARY KEY)";
     const RANGES: &str = "CREATE TABLE wasmkeep_shard_ranges (lo BLOB PRIMARY KEY, state TEXT)";
-    const CHANGE: &str = "CREATE TABLE wasmkeep_shard_change (id INTEGER PRIMARY KEY, op INTEGER)";
+    const CHANGE: &str = "CREATE TABLE wasmkeep_shard_change (id INTEGER PRIMARY KEY, op INTEGER, role TEXT, step TEXT)";
     const KEEPER: &str =
         "CREATE TABLE wasmkeep_shard_keeper (id INTEGER PRIMARY KEY, current INTEGER)";
     const MAP: &str = "CREATE TABLE wasmkeep_directory_map (id INTEGER PRIMARY KEY, owner TEXT)";
@@ -561,6 +600,7 @@ mod tests {
             class: "kv".into(),
             map: "users".into(),
             changing,
+            ending: None,
         })
     }
 
@@ -576,9 +616,21 @@ mod tests {
         assert_eq!(of("kv", "users.3", &[]), None);
         assert_eq!(of("kv", "users.3", &[META, RANGES, CHANGE]), None);
         assert_eq!(of("kv", "users.03", &[META, row]), None);
-        let change = "INSERT INTO wasmkeep_shard_change VALUES (1, 4)";
-        let all = [META, row, CHANGE, change];
-        assert_eq!(of("kv", "users.3", &all), part(Part::Shard, true));
+        for (role, step, op, ending) in [
+            ("source", "copying", "4", None),
+            ("source", "cleaning", "4", None),
+            ("source", "finishing", "4", Some(4)),
+            ("source", "cancelling", "4", Some(4)),
+            ("source", "cancelling", "NULL", None),
+            ("target", "open", "4", None),
+        ] {
+            let change =
+                format!("INSERT INTO wasmkeep_shard_change VALUES (1, {op}, '{role}', '{step}')");
+            let mut want = part(Part::Shard, true).unwrap();
+            want.ending = ending;
+            let all = [META, row, CHANGE, &change];
+            assert_eq!(of("kv", "users.3", &all), Some(want), "{role} {step}");
+        }
 
         let keeper = |current: &str| {
             let row = format!("INSERT INTO wasmkeep_shard_keeper VALUES (1, {current})");
@@ -642,8 +694,8 @@ mod tests {
     }
 
     fn listed(all: &[(i64, Option<i64>)], since: Option<i64>) -> Changes {
-        let all = all.to_vec();
-        Changes { all, since }
+        let (all, over) = (all.to_vec(), Vec::new());
+        Changes { all, since, over }
     }
 
     /// Each moment is judged by the changes near it. Those offered in its
@@ -692,7 +744,9 @@ mod tests {
         // A change, one that runs, and a refused request, all numbered.
         let whole = grants("(1, 1, 10, 20), (2, 2, 30, NULL), (3, NULL, 40, NULL)", &[]);
         let all = [(30, None), (10, Some(20))];
-        assert_eq!(whole.unwrap(), listed(&all, Some(i64::MIN)));
+        let mut want = listed(&all, Some(i64::MIN));
+        want.over = vec![1];
+        assert_eq!(whole.unwrap(), want);
         // The oldest are gone: refusals took their room. One kept for its
         // caller stands before the gap, and vouches for nothing.
         let gap = grants(
@@ -741,7 +795,9 @@ mod tests {
                 Changes::of(db).unwrap()
             },
         );
-        assert_eq!(back, listed(&[(10, Some(20))], None));
+        let mut want = listed(&[(10, Some(20))], None);
+        want.over = vec![1];
+        assert_eq!(back, want);
         assert_eq!(back.quiet_around(15), [None, None]);
         // A table of that name that is the app's own.
         let other = ["CREATE TABLE wasmkeep_shard_grants (note TEXT)"];
@@ -772,6 +828,33 @@ mod tests {
         assert_eq!(busy.others(&shard(false), 1_041_000), both);
         // Not in the future.
         assert_eq!(busy.others(&shard(false), 1_040_999), [both[0], None]);
+    }
+
+    /// A shard that was stopped before it dropped its record of a change that
+    /// the keeper has ended says nothing against a moment that is quiet by the
+    /// keeper's list. Any other record does, and so does that one where the
+    /// list does not vouch for it.
+    #[test]
+    fn a_record_of_a_change_that_is_over_does_not_count() {
+        let list = |since| {
+            let mut list = listed(&[(1_000_000, Some(1_010_000)), (2_000_000, None)], since);
+            list.over = vec![4];
+            Ok(list)
+        };
+        let whole = Some(i64::MIN);
+        let is = |ending, ms, changes| {
+            let mut shard = part(Part::Shard, true).unwrap();
+            shard.ending = ending;
+            let moment = Moment { ms, changes };
+            moment.is(&shard).0
+        };
+        assert_eq!(is(Some(4), 1_041_000, list(whole)), Near::Quiet);
+        assert_eq!(is(Some(4), 1_005_000, list(whole)), Near::Busy);
+        assert_eq!(is(None, 1_041_000, list(whole)), Near::Busy);
+        assert_eq!(is(Some(5), 1_041_000, list(whole)), Near::Busy);
+        assert_eq!(is(Some(4), 1_041_000, list(None)), Near::Busy);
+        let unread = Err("no such actor".to_owned());
+        assert_eq!(is(Some(4), 1_041_000, unread), Near::Busy);
     }
 
     /// The file deployed replaces the one before: the maps held stay in it.
