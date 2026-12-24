@@ -1342,6 +1342,154 @@ async fn early_reads_list_a_few_actors_at_once_and_none_without_room() {
     assert_eq!(bucket.lists(), 16);
 }
 
+/// An actor read early is left alone for ten minutes, then may be read early again,
+/// also when no other actor was asked for in between.
+#[tokio::test(start_paused = true)]
+async fn an_actor_is_read_early_again_after_ten_minutes() {
+    let bucket = Scripted::new();
+    let early = crate::replica::EarlyReads::default();
+    let address = wasmkeep_runtime::ActorAddress::new("default", "t", "x").unwrap();
+    let ask = async || {
+        early.read(&address, &bucket.store(), "actors/t/x/".into());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        bucket.lists()
+    };
+    assert_eq!(ask().await, 1);
+    tokio::time::sleep(Duration::from_secs(590)).await;
+    assert_eq!(ask().await, 1);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(ask().await, 2);
+}
+
+/// What was read early keeps its room until it is applied, and the last segment,
+/// asked for first, is one of the reads ahead. And nothing is read early of an actor
+/// whose listing is too long.
+#[tokio::test]
+async fn a_restore_keeps_the_bounds_of_what_was_read_early() {
+    use crate::cluster::LeaseHold;
+    use crate::replica::early::{ACTOR_OBJECTS, room_taken};
+    use crate::replica::restore::READ_AHEAD;
+    use crate::replica::{Replica, SnapshotKind};
+    use wasmkeep_storage::{Storage, StorageConfig};
+    const SEGMENTS: usize = 24;
+    let scripted = Scripted::new();
+    *scripted.only.lock().unwrap() = Some("/actors/c/x");
+    let store = scripted.store();
+    let node = node(&store);
+    node.identity().await.unwrap();
+    let x = wasmkeep_runtime::ActorAddress::new("t", "c", "x").unwrap();
+    let hold = LeaseHold::acquire(&node, &x).await.unwrap();
+    let generation = hold.generation().unwrap();
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let storage_in = |dir: &std::path::Path| {
+        let root = wasmkeep_cluster::state_root::StateRoot::new("", "t", "default");
+        Storage::new(StorageConfig::new(dir), crate::state_dir(&root))
+    };
+    let storage = storage_in(first.path());
+    let path = storage.db_path("c", "x");
+    let mut replica = Replica::restore(&node, &x, hold.view(), generation, path, 1 << 30)
+        .await
+        .unwrap();
+    let mut db = storage.open("c", "x").unwrap();
+    db.exec("CREATE TABLE t(v)", &[]).unwrap();
+    db.start_capture().unwrap();
+    let all = db.snapshot().unwrap();
+    replica
+        .ship_snapshot(&all, SnapshotKind::First)
+        .await
+        .unwrap();
+    for _ in 0..SEGMENTS {
+        db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+        let changes = db.take_changes().unwrap().unwrap();
+        replica.ship(&changes).await.unwrap();
+    }
+    drop((db, replica));
+    let prefix = format!("{}/", node.history_key(&x));
+    let listed = async || {
+        let mut keys: Vec<StorePath> = scripted
+            .inner
+            .list(Some(&StorePath::from(prefix.as_str())))
+            .map(|m| m.unwrap().location)
+            .collect()
+            .await;
+        keys.sort();
+        keys
+    };
+    let read_early = async || {
+        scripted.next_gets([]);
+        node.early_reads.read(&x, &store, prefix.clone());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        scripted.gets()
+    };
+
+    // One object too many: nothing of it is read.
+    let real = listed().await;
+    assert_eq!(real.len(), SEGMENTS + 1, "{real:?}");
+    let extra = |n: usize| StorePath::from(format!("{prefix}extra/{n}"));
+    let extras = ACTOR_OBJECTS + 1 - real.len();
+    for n in 0..extras {
+        scripted.inner.put(&extra(n), "".into()).await.unwrap();
+    }
+    assert_eq!(read_early().await, 0);
+    drop(node.early_reads.take(&x));
+    for n in 0..extras {
+        scripted.inner.delete(&extra(n)).await.unwrap();
+    }
+
+    // All but the last segment, and each keeps its room.
+    assert_eq!(read_early().await, SEGMENTS);
+    assert!(room_taken() >= SEGMENTS, "{}", room_taken());
+    // Written again since, so another object: the snapshot, and the second half of
+    // the segments.
+    let again = |at: &&StorePath| {
+        let name = at.as_ref();
+        let mut place = real.iter().filter(|k| k.as_ref().contains("/wal/"));
+        let place = place.position(|k| *k == **at);
+        !name.contains("/wal/") || place.is_some_and(|n| n >= SEGMENTS / 2)
+    };
+    for at in real.iter().filter(again) {
+        let bytes = scripted.inner.get(at).await.unwrap().bytes().await.unwrap();
+        scripted.inner.put(at, bytes.into()).await.unwrap();
+    }
+    // The snapshot does not come: the first half waits behind it.
+    scripted.next_gets((0..SEGMENTS * 2).map(|_| Get::Hang));
+    let restore = {
+        let (node, x, view) = (Arc::clone(&node), x.clone(), hold.view());
+        let path = storage_in(second.path()).db_path("c", "x");
+        tokio::spawn(async move {
+            Replica::restore(&node, &x, view, generation, path, 1 << 30)
+                .await
+                .map(|_| ())
+        })
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        scripted.gets(),
+        READ_AHEAD,
+        "reads ahead, the last one included"
+    );
+    let taken = room_taken();
+    assert!(taken >= SEGMENTS / 2, "only {taken} KiB still counted");
+    restore.abort();
+    assert!(restore.await.unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(room_taken(), 0, "all given back");
+    // And a restore through a mix of both ends as the database was.
+    scripted.next_gets([]);
+    assert_eq!(read_early().await, SEGMENTS);
+    let path = storage_in(second.path()).db_path("c", "x");
+    Replica::restore(&node, &x, hold.view(), generation, path, 1 << 30)
+        .await
+        .unwrap();
+    let mut db = storage_in(second.path()).open("c", "x").unwrap();
+    let rows = db.query("SELECT count(*) FROM t", &[]).unwrap();
+    assert!(
+        format!("{rows:?}").contains(&SEGMENTS.to_string()),
+        "{rows:?}"
+    );
+    assert_eq!(room_taken(), 0);
+}
+
 /// An object whose answer says another second than the listing did is not what
 /// the listing showed.
 #[tokio::test]
