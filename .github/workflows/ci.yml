@@ -917,6 +917,7 @@ jobs:
           (cd examples/react-todos && npm ci && npm run build && npm test)
           for ex in examples/c-*/; do "$ex/build.sh"; done
           crates/wasmkeep-server/tests/guests/c-fetch/build.sh
+          crates/wasmkeep-server/tests/guests/c-stack/build.sh
           for ex in examples/zig-*/; do ZIG="python -m ziglang" "$ex/build.sh"; done
           ZIG="python -m ziglang" crates/wasmkeep-server/tests/guests/zig-fetch/build.sh
           for ex in examples/py-*/; do "$ex/build.sh"; done
@@ -965,6 +966,9 @@ jobs:
         run: |
           crates/wasmkeep-server/tests/guests/d-fetch/build.sh
           crates/wasmkeep-server/tests/guests/moonbit-fetch/build.sh
+      # A call stack that overflows traps, instead of damaging static data.
+      - name: C, D and Zig components keep their call stack below their data
+        run: python3 -I scripts/check-call-stack.py examples/{c,d,zig}-*/*.wasm crates/wasmkeep-server/tests/guests/{c,d,zig}-*/*.wasm
       # The Python SDK as a package: its unit tests, its WIT copy against the
       # host's, then the wheel built, checked and installed alone in a fresh
       # environment. The counter built from that installed wheel replaces the
