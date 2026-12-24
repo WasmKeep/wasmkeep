@@ -1460,3 +1460,30 @@ exclusive-lock recovery rules. With no journal, it answers done only if
 `apps/<tenant>/<app>/restored` holds that nonce. There are no durable completion
 receipts in this release; those move to 0.6.0.
 See [operation recovery](../operations.md).
+
+## Amendment of 2026-12-24: the order in which a backup reads the app's markers
+
+A backup looks at four objects of the app before it lists the actors, once they are
+copied, and again before it completes: `restoring` and `deleted`, which refuse it,
+and `restored` and `recreated`, which must not have changed. It read the first two
+before the others. A restore in place that began between two of those reads gave it
+the *new* `restored`. It then listed the actors while the restore replaced them, and
+if the restore ended before the next look, that one found no fence and the same
+marker. The run completed, verified, and lacked every actor that was not back yet.
+
+**The order now:** `deleted`, `recreated`, `restored`, `restoring`. The pairs go
+opposite ways, because their writers do:
+
+- a restore writes `restoring`, then `restored`, replaces the state, and removes
+  `restoring` last. So `restored` is read *before* the fence;
+- a new life writes `recreated` last, once nothing of the old state is left, then
+  removes `deleted`. So `recreated` is read *after* the tombstone. Reading both
+  markers first closes the case above and opens this one.
+
+An abort puts `restored` back, and is possible only before anything was replaced (in
+place), so the marker of before says the truth. A resumed restore keeps its fence.
+
+**Checked by** `backup/tests/beside_restore.rs`, which runs every order of the writes
+of a restore (whole, resumed, aborted, two in a row), of a new life, and of one after
+the other, against two looks with the listing between them. Each other order of the
+four reads that was tried fails it.
