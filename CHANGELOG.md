@@ -8,6 +8,15 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/unreleased.md)
 
+## 0.18.4 (2026-12-24)
+
+- Act now if a class of an aggregation tree or of a large room has `expire-after-idle`: that limit deletes their parts one by one, and with them totals and messages. Take the limit off with a deploy, then upgrade.
+- Act now if you back up a single server with the script from our guide: since 0.4.0, its copies hold no data. Take the new script, run it, and see that the copy has your `.db` files. Copies made in a bucket are not concerned.
+- `wasmkeep actor delete` can no longer delete an actor that was created after it answered "nothing was deleted". Since 0.15, that could lose writes already acknowledged.
+- Build your C and D actors again: with the command given until now, a call stack that overflows could damage the actor's own data without an error.
+
+[Full notes](docs/changelog/0.18.4.md)
+
 ## 0.18.3 (2026-12-24)
 
 - Act now if a class of a sharded map has `expire-after-idle`: since 0.12.0, that limit deletes parts of the map that nobody used for a while, with their rows and without an error. Take the limit off with a deploy, then upgrade.
@@ -164,17 +173,9 @@ each change and how to move. Before 1.0, any minor version (0.x) may change the
 
 [Full notes](docs/changelog/0.13.0.md)
 
-## 0.12.0 (2026-12-07)
-
-- **Breaking:** the data that waits for slow WebSocket clients is limited per client address, app and node. Behind a load balancer, raise `--max-queued-bytes-per-node`.
-- A write can be confirmed as soon as a second node holds it (you choose this per class).
-- One WebSocket can reach several actors.
-- A key-value store can be sharded, and split or merged while it serves (preview).
-
-[Full notes](docs/changelog/0.12.0.md)
-
 ## Older versions
 
+- [0.12.0](docs/changelog/0.12.0.md) (2026-12-07, breaking): The data that waits for slow WebSocket clients is limited per client address, app and node. Behind a load balancer, raise `--max-queued-bytes-per-node`. A write can be confirmed as soon as a second node holds it (you choose this per class).
 - [0.11.0](docs/changelog/0.11.0.md) (2026-12-01, breaking): Run `wasmkeep cluster markers clean` for every app before you upgrade a node. A 0.11 node does not start without it. Apps can count and sum across many actors (preview).
 - [0.10.1](docs/changelog/0.10.1.md) (2026-11-30): An actor is less likely to run on two nodes at once when the bucket returns out-of-date data.
 - [0.10.0](docs/changelog/0.10.0.md) (2026-11-30, breaking): An edge of a big room that you move by hand goes back to its home node after a minute. Start nodes with `--no-rebalance` to place edges yourself. One slow renewal no longer makes a node lose its actors, and a late `wasmkeep cluster fence` no longer frees those of a running node.
