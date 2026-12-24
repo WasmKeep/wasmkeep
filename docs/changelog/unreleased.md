@@ -360,8 +360,6 @@
 - **A backup made while a restore in place of the same app began could lack actors, and
   `backup verify` found nothing.** It is refused now. It took a restore that began within
   the few requests in which `backup create` looks at the app, and that ended while the
-  backup was still copying. If a backup of yours ran beside such a
-  restore, make a new one: the old one cannot be told by looking at it.
   backup was still copying. If a backup of yours ran beside such a restore, make a new
   one: the old one cannot be told by looking at it. **The fix is in the command that makes
   the backup:** a scheduled `backup create` stays exposed until the machine that runs it

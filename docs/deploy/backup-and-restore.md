@@ -780,9 +780,11 @@ In place, a verified backup of the old state is made first; `--force` may
 accept failed actors only in this undo backup. All successfully copied actors
 and the deploy metadata are still verified. Scheduled `backup create` refuses
 while `restoring` exists and detects changes to `restored` across its copy.
-**Do not restore from a backup that 0.18.5 or older made while a restore in place of
-the same app was beginning:** it can lack actors, and `backup verify` does not find it.
-Make a new one.
+**Do not restore from a backup that a `wasmkeep` of 0.18.5 or older made while a
+restore in place of the same app was beginning:** it can lack actors, and
+`backup verify` does not find it. Make a new one. What counts is the version of the
+command that *makes* the backup: upgrade the machine that runs a scheduled
+`backup create`, also when the nodes and the command that restores are newer.
 Only the internal undo creator may read through its own exact restore fence.
 The archive's `before-restore/<operation-id>` object names its run; the
 restore journal also records `before_restore`. Restore that run to undo.
