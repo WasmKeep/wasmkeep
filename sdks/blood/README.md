@@ -55,7 +55,8 @@ fn setup() needs { wasmkeep.Host } fails { wasmkeep.Error } {
 }
 
 fn handle(req: wasmkeep.Request) -> wasmkeep.Response needs { wasmkeep.Host } fails { wasmkeep.Error } {
-    let _ = wasmkeep.exec("INSERT INTO hits (at) VALUES (?)", [.Int(wasmkeep.now_ms())])?
+    // Durable: the caller gets an answer only once the write is safe.
+    let _ = wasmkeep.exec_durable("INSERT INTO hits (at) VALUES (?)", [.Int(wasmkeep.now_ms())])?
     let n = wasmkeep.query_int("SELECT count(*) FROM hits", [])?
     wasmkeep.reply(200, "$n hits on ${req.path()}\n")
 }
@@ -79,6 +80,7 @@ fail in Blood, and `try` turns the failure into a value that `finish` and `answe
 | `@export("actor_init")`, `@export("actor_alarm")` | End them with `finish(try f())`. A failure fails the event, which is tried again |
 | `@export("actor_fetch")` | `answer(try handle(request()))`. A failure is logged and answers 500 `actor error`, without its text |
 | `exec(sql, params)` | Rows changed; fails with `Error` (`kind`, `message`) |
+| `exec_durable(sql, params)` | `exec`, returning only once the write is durable: replicated to the cluster's bucket, or fsynced on a single node. Use it for the writes your answer promises: after a plain `exec`, the last ones can be lost with the node. Not inside a transaction |
 | `query(sql, params)` | `Rows`: `len()`, `columns()`, `is_null`, `int`, `real`, `text`, `blob`, each `(row, column)`. Valid until the event ends |
 | `query_int(sql, params)` | First column of the first row |
 | `.Null`, `.Int(i)`, `.Real(f)`, `.Text(s)`, `.Blob(bytes)` | Parameters |
@@ -90,8 +92,8 @@ fail in Blood, and `try` turns the failure into a value that `finish` and `answe
 | `fetch(Fetch { url, method, headers, body, timeout_ms, limit })` | One outbound HTTP request; only `url` is required. `Fetched`: `status()`, `text()`, `body()`, `header(name)`. Any status is an answer; no answer, or a body cut short, is an `Error` |
 | `log(line)`, `now_ms()` | The node's log; the clock |
 
-**Not there yet:** WebSockets, calls to other actors, several outbound requests at once, durable writes
-(`exec-durable`), and the key-value, queue and workflow clients. The C SDK has them all: add a function to
+**Not there yet:** WebSockets, calls to other actors, several outbound requests at once, and the
+key-value, queue and workflow clients. The C SDK has them all: add a function to
 [`flat.c`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/c/flat/flat.c) and its line to the `Host` service, as the others are.
 
 ## Traps
@@ -108,7 +110,7 @@ fail in Blood, and `try` turns the failure into a value that `finish` and `answe
 
 ## Size and memory
 
-The counter is 69 KB. A resident counter takes about what C's does: 162 to 244 KB with Blood and 148 to 198 KB
+The counter is 70 KB. A resident counter takes about what C's does: 162 to 244 KB with Blood and 148 to 198 KB
 with C, over five and seven runs of 1,000 actors on one busy workstation (the growth of the server's resident
 memory, wasmkeep 0.18.3). These are measured by hand, not by `bench/run.sh`: a scale, not a benchmark.
 

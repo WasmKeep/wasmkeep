@@ -140,15 +140,19 @@ void wk_flat_param_real(double v) { *param() = wk_real(v); }
 void wk_flat_param_text(const uint8_t *p, size_t n) { *param() = wk_text_n(text(p, n), n); }
 void wk_flat_param_blob(const uint8_t *p, size_t n) { *param() = wk_blob(text(p, n), n); }
 
-/* The parameters given since the last statement; -1: failed. */
-int64_t wk_flat_exec(const uint8_t *sql, size_t n) {
+typedef int64_t statement(const char *sql, const wk_value *params, size_t n);
+static int64_t run(statement *f, const uint8_t *sql, size_t n) {
   size_t count = param_count;
   param_count = 0;
   if (has_nul(sql, n)) return own_error("syntax", "a NUL byte in the statement"), -1;
-  int64_t changed = wk_exec_v(text(sql, n), params, count);
+  int64_t changed = f(text(sql, n), params, count);
   if (changed < 0) sdk_error();
   return changed;
 }
+
+/* With the parameters given since the last statement; -1: failed. */
+int64_t wk_flat_exec(const uint8_t *sql, size_t n) { return run(wk_exec_v, sql, n); }
+int64_t wk_flat_exec_durable(const uint8_t *sql, size_t n) { return run(wk_exec_durable_v, sql, n); }
 
 /* The result's number, for the calls below; -1: failed. */
 int32_t wk_flat_query(const uint8_t *sql, size_t n) {

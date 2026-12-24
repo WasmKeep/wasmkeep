@@ -11,13 +11,12 @@ export fn actor_init() {
 
 export fn actor_fetch() {
     let method = wasmkeep::method();
-    if method == "GET" {
-        let value = wasmkeep::query_int("SELECT value FROM counter WHERE id = 1");
-        wasmkeep::reply(200, str(value, "\n"));
-    } else if method == "POST" {
-        let value = wasmkeep::query_int("UPDATE counter SET value = value + 1 WHERE id = 1 RETURNING value");
-        wasmkeep::reply(200, str(value, "\n"));
-    } else {
+    if method == "POST" {
+        // Durable: the caller gets an answer only once the write is safe.
+        wasmkeep::exec_durable("UPDATE counter SET value = value + 1 WHERE id = 1");
+    } else if method != "GET" {
         wasmkeep::reply(405, "use GET or POST\n");
+        return;
     }
+    wasmkeep::reply(200, str(wasmkeep::query_int("SELECT value FROM counter WHERE id = 1"), "\n"));
 }

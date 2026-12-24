@@ -43,6 +43,7 @@ fn bind(v: Blob) { bind_blob(v.bytes); }
 fn bind(v: Null) { bind_null(); }
 
 extern fn exec_raw(sql: const u8[:]) -> i64 = "gwk_exec";
+extern fn exec_durable_raw(sql: const u8[:]) -> i64 = "gwk_exec_durable";
 extern fn query_raw(sql: const u8[:]) -> i32 = "gwk_query";
 
 // The rows changed, or -1.
@@ -57,6 +58,21 @@ fn exec(sql: const u8[:], a) -> i64 { bind(a); return exec(sql); }
 fn exec(sql: const u8[:], a, b) -> i64 { bind(a); bind(b); return exec(sql); }
 fn exec(sql: const u8[:], a, b, c) -> i64 { bind(a); bind(b); bind(c); return exec(sql); }
 fn exec(sql: const u8[:], a, b, c, d) -> i64 { bind(a); bind(b); bind(c); bind(d); return exec(sql); }
+
+// exec, returning only once the write is durable: replicated to the cluster's
+// bucket, or fsynced on a single node. For what an answer promises. Not inside
+// a transaction. After try_exec_durable gave -1, answer a failure: the write
+// may not be safe.
+fn try_exec_durable(sql: const u8[:]) -> i64 { return exec_durable_raw(sql); }
+fn exec_durable(sql: const u8[:]) -> i64 {
+    let changed = exec_durable_raw(sql);
+    must(changed >= 0, "exec_durable");
+    return changed;
+}
+fn exec_durable(sql: const u8[:], a) -> i64 { bind(a); return exec_durable(sql); }
+fn exec_durable(sql: const u8[:], a, b) -> i64 { bind(a); bind(b); return exec_durable(sql); }
+fn exec_durable(sql: const u8[:], a, b, c) -> i64 { bind(a); bind(b); bind(c); return exec_durable(sql); }
+fn exec_durable(sql: const u8[:], a, b, c, d) -> i64 { bind(a); bind(b); bind(c); bind(d); return exec_durable(sql); }
 
 // A query's rows, held until the event ends.
 struct Rows { set: i32 }

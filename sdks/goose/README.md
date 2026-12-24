@@ -43,7 +43,8 @@ export fn actor_init() {
 
 // One request at a time, in arrival order: no locks needed.
 export fn actor_fetch() {
-    wasmkeep::exec("INSERT INTO hits (at) VALUES (?)", wasmkeep::now_ms());
+    // Durable: the caller gets an answer only once the write is safe.
+    wasmkeep::exec_durable("INSERT INTO hits (at) VALUES (?)", wasmkeep::now_ms());
     let n = wasmkeep::query_int("SELECT count(*) FROM hits");
     wasmkeep::reply(200, str(n, " hits on ", wasmkeep::path(), "\n"));
 }
@@ -58,9 +59,10 @@ event ends in an error. What must last goes in the database.
 | | |
 | --- | --- |
 | `exec(sql, a, b, ...)` | Rows changed. Up to 4 parameters: integers, floats, text (`u8` slices), `blob(bytes)`, `null_value()`; call `bind(v)` first for each one before those |
+| `exec_durable(sql, a, b, ...)` | `exec`, returning only once the write is durable: replicated to the cluster's bucket, or fsynced on a single node. Use it for the writes your answer promises: after a plain `exec`, the last ones can be lost with the node. Not inside a transaction |
 | `query(sql, a, b, ...)` | `Rows`: `rows()`, `columns()`, then `int`, `real`, `bytes` (text and blobs), `is_null`, each `(row, column)`. Valid until the event ends |
 | `query_int(sql, a, b)` | First column of the first row |
-| `try_exec(sql)`, `try_query(sql)` | The same after `bind`, for a failure you handle: -1, or `!rows.ok()`; then `error_kind()` and `error()` |
+| `try_exec(sql)`, `try_exec_durable(sql)`, `try_query(sql)` | The same after `bind`, for a failure you handle: -1, or `!rows.ok()`; then `error_kind()` and `error()` |
 | `fail(message)` | Fails an `actor_init` or `actor_alarm` that ends normally: it is tried again |
 | `set_alarm(ms)`, `alarm()`, `clear_alarm()` | The actor's single alarm, ms since the Unix epoch; -1 without one |
 | `self_tenant()`, `self_class()`, `self_name()` | The actor's address |
@@ -70,12 +72,12 @@ event ends in an error. What must last goes in the database.
 | `try_fetch(url, method, body, timeout_ms, limit)` | One outbound HTTP request; only `url` is required, and `fetch_header(name, value)` comes before it. `ok()`, `status()`, `bytes()`, `header(name, out)`. Any status is an answer; no answer, or a body cut short, is not `ok()`, and `error()` says why |
 | `now_ms()`, `print(...)` | The clock; a line in the node's log |
 
-**A failure ends the event.** `exec`, `query` and `body` do not return when they fail: the reason goes to the node's log
+**A failure ends the event.** `exec`, `exec_durable`, `query` and `body` do not return when they fail: the reason goes to the node's log
 and the caller gets a 500, as with Goose's own `abort` and its failed checks. The statements that ran before it stay.
 Use the `try_` form for a failure you expect.
 
-**Not there yet:** WebSockets, calls to other actors, several outbound requests at once, durable writes
-(`exec-durable`), and the key-value, queue and workflow clients. The C SDK has them all: add a function to
+**Not there yet:** WebSockets, calls to other actors, several outbound requests at once, and the
+key-value, queue and workflow clients. The C SDK has them all: add a function to
 [`flat.c`](https://github.com/WasmKeep/wasmkeep/blob/main/sdks/c/flat/flat.c), and its line to `adapter.h` and
 `wasmkeep.goose`, as the others are.
 

@@ -14,6 +14,7 @@ pub extern service Host {
     fn param_text(v: [u8]) = "wk_flat_param_text"
     fn param_blob(v: [u8]) = "wk_flat_param_blob"
     fn exec(sql: [u8]) -> i64 = "wk_flat_exec"
+    fn exec_durable(sql: [u8]) -> i64 = "wk_flat_exec_durable"
     fn query(sql: [u8]) -> i32 = "wk_flat_query"
     fn row_count(set: u32) -> u32 = "wk_flat_row_count"
     fn column_count(set: u32) -> u32 = "wk_flat_column_count"
@@ -94,6 +95,16 @@ fn bind(params: [Value]) needs { Host } {
 pub fn exec(sql: str, params: [Value]) -> u64 needs { Host } fails { Error } {
     bind(params)
     let changed = Host.exec(std.bytes.of_str(sql))
+    if changed < 0 { fail last_error() }
+    changed.to_u64()
+}
+
+// exec, returning only once the write is durable: replicated to the cluster's
+// bucket, or fsynced on a single node. For what an answer promises. Not inside
+// a transaction. On a failure, answer one: the write may not be safe.
+pub fn exec_durable(sql: str, params: [Value]) -> u64 needs { Host } fails { Error } {
+    bind(params)
+    let changed = Host.exec_durable(std.bytes.of_str(sql))
     if changed < 0 { fail last_error() }
     changed.to_u64()
 }

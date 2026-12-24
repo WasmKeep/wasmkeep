@@ -16,6 +16,7 @@ void wk_flat_param_real(double v);
 void wk_flat_param_text(const uint8_t *p, size_t n);
 void wk_flat_param_blob(const uint8_t *p, size_t n);
 int64_t wk_flat_exec(const uint8_t *sql, size_t n);
+int64_t wk_flat_exec_durable(const uint8_t *sql, size_t n);
 int32_t wk_flat_query(const uint8_t *sql, size_t n);
 uint32_t wk_flat_row_count(uint32_t set);
 uint32_t wk_flat_column_count(uint32_t set);
@@ -60,6 +61,7 @@ static inline void gwk_error(gs_rref out) { gwk_take(out, wk_flat_error()); }
 static inline void gwk_param_text(sl_u8 v) { wk_flat_param_text(GWK_IN(v)); }
 static inline void gwk_param_blob(sl_u8 v) { wk_flat_param_blob(GWK_IN(v)); }
 static inline int64_t gwk_exec(sl_u8 sql) { return wk_flat_exec(GWK_IN(sql)); }
+static inline int64_t gwk_exec_durable(sl_u8 sql) { return wk_flat_exec_durable(GWK_IN(sql)); }
 static inline int32_t gwk_query(sl_u8 sql) { return wk_flat_query(GWK_IN(sql)); }
 static inline void gwk_cell(uint32_t set, uint32_t row, uint32_t column, gs_rref out) {
   gwk_take(out, wk_flat_cell_bytes(set, row, column));

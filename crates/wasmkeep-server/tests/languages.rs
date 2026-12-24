@@ -173,6 +173,7 @@ async fn small_sdk_contract(lang: &str, wasm: &[u8]) {
             "1 5 true -9007199254740993 1.5 d\u{e9}j\u{e0} vu, plus long que vingt-trois octets 3:255",
         ),
         ("syntax", "syntax"),
+        ("durable", "1 refused"),
         ("who", "default/counter/a"),
         ("env", "none"),
         ("many", "2000000"),

@@ -135,6 +135,12 @@ export fn actor_fetch() {
     else if path == "/syntax" {
         if wasmkeep::try_exec("NOT SQL") < 0 { wasmkeep::reply(200, wasmkeep::error_kind()); }
     }
+    // exec accepts BEGIN, exec_durable refuses it: which of them ran shows.
+    else if path == "/durable" {
+        let n = wasmkeep::exec_durable("INSERT INTO t VALUES ('durable', ?)", 1);
+        let began = wasmkeep::try_exec_durable("BEGIN") >= 0;
+        wasmkeep::reply(200, str(n, if began { " began" } else { " refused" }));
+    }
     // Two rows with one key: exec ends the event.
     else if path == "/fails" {
         wasmkeep::exec("INSERT INTO t VALUES ('sdk-test-secret', 1), ('sdk-test-secret', 2)");
