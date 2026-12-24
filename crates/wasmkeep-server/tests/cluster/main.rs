@@ -1380,6 +1380,8 @@ struct HeldAlarmDelete {
 struct Flaky {
     /// History objects aged past retention in collection regressions.
     aged_history: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The object of this key is listed as last modified this long ago.
+    listed_aged: Arc<std::sync::Mutex<Option<(String, Duration)>>>,
     inner: Arc<dyn ObjectStore>,
     down: Arc<AtomicBool>,
     /// Heartbeats (`nodes/`) are written without the capability word
@@ -1615,6 +1617,7 @@ impl Flaky {
             owner_lists_taken: Arc::default(),
             owner_lists_done: Arc::default(),
             aged_history: Arc::default(),
+            listed_aged: Arc::default(),
             inner,
             down,
             fail_wal: Arc::default(),
@@ -2371,6 +2374,7 @@ impl ObjectStore for Flaky {
         }
         let hidden = self.hide_delete_requests.load(Ordering::SeqCst);
         let aged = self.aged_history.clone();
+        let listed_aged = self.listed_aged.clone();
         self.inner
             .list(prefix)
             .filter(move |meta| {
@@ -2383,6 +2387,11 @@ impl ObjectStore for Flaky {
             })
             .map(move |meta| {
                 meta.map(|mut meta| {
+                    if let Some((key, age)) = &*listed_aged.lock().unwrap()
+                        && key == meta.location.as_ref()
+                    {
+                        meta.last_modified = (std::time::SystemTime::now() - *age).into();
+                    }
                     if aged.lock().unwrap().contains(meta.location.as_ref()) {
                         meta.last_modified =
                             (std::time::SystemTime::now() - Duration::from_secs(7200)).into();

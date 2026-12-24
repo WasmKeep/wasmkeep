@@ -174,6 +174,10 @@ impl ActorState {
             }
             return Deleted::Done;
         }
+        let ttl = wasmkeep_cluster::control::DELETE_TTL_MS;
+        if !wasmkeep_cluster::control::still_lives(at_ms, now_ms(), ttl) {
+            return Deleted::Ended;
+        }
         // Not known to be pending: nothing is deleted on a doubt.
         if let Err(e) = ended {
             return Deleted::Refused(format!("listing the request: {e}"));

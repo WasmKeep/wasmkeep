@@ -1705,6 +1705,42 @@ async fn a_refusal_that_lands_late_is_not_read_of_a_restore() {
 /// Where a node writes that a request was refused.
 const REFUSED_AT: &str = "state";
 
+/// A node stalls while it reads the staged database, until the request is older than
+/// one may live: what became of it may be swept by then. Nothing is replaced.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_request_older_than_it_may_live_restores_nothing() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(30);
+    let a = node_with("a", dir.path(), &seen, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "aged", 1).await;
+    let stage = actor_restore_stage(&store, "aged").await;
+    let r = send(a.addr, "POST", "/actor/t/aged/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"));
+    let id = "00000000000000c1";
+    let key = restore_request_key("aged", id);
+    let ttl = Duration::from_millis(wasmkeep_cluster::control::RESTORE_TTL_MS);
+    let left = Duration::from_secs(5);
+    *flaky.listed_aged.lock().unwrap() = Some((key.clone(), ttl - left));
+    let (entered, held) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *flaky.hold_next_get_of.lock().unwrap() = Some(HeldRequest {
+        key: format!("{key}.ltx"),
+        entered,
+        release: released,
+    });
+    actor_restore_submit(&store, "aged", id, &stage).await;
+    let held = tokio::time::timeout(left, held).await;
+    held.expect("a never read it").unwrap();
+    tokio::time::sleep(left + Duration::from_secs(1)).await;
+    release.send(()).unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(restore_ended(&store, &key).await, None);
+    assert_eq!(read(a.addr, "aged").await, "2", "restored");
+}
+
 /// A request is carried out, and nobody can say so; the client that filed it had no
 /// answer and writes it again, which gives it a later time. It is the same request:
 /// what the actor wrote since stays.

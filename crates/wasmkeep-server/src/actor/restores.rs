@@ -253,6 +253,10 @@ const SHUT_OUT_KEY: &str = "restore_shut_out";
 /// Whether the request has ended meanwhile, or that cannot be read; `None`: it
 /// goes on.
 async fn request_ends(cluster: &Cluster, intent: &RestoreIntent) -> Option<Restored> {
+    use wasmkeep_cluster::control::{RESTORE_TTL_MS, still_lives};
+    if !still_lives(intent.written_at_ms, now_ms(), RESTORE_TTL_MS) {
+        return Some(Restored::Ended);
+    }
     match cluster.restore_request_ended(&intent.key()).await {
         Ok(false) => None,
         Ok(true) => Some(Restored::Ended),
