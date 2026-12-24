@@ -1011,6 +1011,11 @@ back since, the command says that the change **may** have moved rows, and refuse
 It does so too where the directory's class has `writes = "peer-held"`: leave that
 class `strict`, the default.
 
+**Keep the clock of the machine that runs `wasmkeep backup` right** (NTP). With
+`actor restore --from`, the moment is the one at which the backup began, by that clock.
+More than 30 s fast, it can place a backup after a split or a merge that it does not
+hold.
+
 It knows such an actor by the tables in its database, and the changes by the
 actor's own state and the keeper's list. For the keeper and the directory, it says so
 when it cannot tell whether a change ran at the moment, and goes on. **It does not see a node's own `--env`, nor a secret:** a

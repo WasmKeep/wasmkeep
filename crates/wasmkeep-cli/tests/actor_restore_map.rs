@@ -446,6 +446,20 @@ async fn a_shard_is_not_put_back_to_before_a_change_it_was_in() {
         let output = wasmkeep(&live, &[&args[..], &point, more].concat());
         (output.status.success(), text(&output))
     };
+    // From a backup made in this quiet time: the last writes of the directory and
+    // of the keeper are of the last merge, and the backup is not.
+    let archive = "s3://live/archive";
+    let run = ["backup", "create", "--app", "acme/shop", "--to", archive];
+    let run = wasmkeep(&live, &run);
+    assert!(run.status.success(), "{}", text(&run));
+    for actor in ["directory/shard:users", "kv/users"] {
+        let args = ["actor", "restore", actor, "--app", "acme/shop"];
+        let from = ["--no-wait", "--from", archive];
+        let output = wasmkeep(&live, &[&args[..], &from].concat());
+        let text = text(&output);
+        assert!(output.status.success(), "{actor}: {text}");
+        assert!(text.contains("Operation ID: "), "{actor}: {text}");
+    }
     let map = wasmkeep(
         &live,
         &[
