@@ -19,6 +19,8 @@
 
 ### Added
 
+- `wasmkeep_local_copies` and `wasmkeep_local_copies_bytes`: the copies set aside on a
+  node's disk, and the bytes they take.
 - **`wasmkeep serve --project PATH` puts a project on one server without a bucket.**
   Copy `wasmkeep.toml` and the built components, and start it. The app's rules are the
   file's, so a class without `access` is closed. The data goes on when you add a bucket
@@ -79,6 +81,8 @@
 
 ### Changed
 
+- A database that a restore sets aside is named `<name>.db.replaced.<n>`, `n` being the
+  time in milliseconds.
 - **`wasmkeep actor delete` refuses the keeper of a sharded map, and a directory,
   while an actor that they name is still there.** Without them nobody finds that actor
   any more, though its rows stay in the bucket. Delete the actors they name first, or
@@ -160,6 +164,11 @@
 
 ### Fixed
 
+- **An actor that comes back to a node, as in a rolling upgrade, no longer leaves a
+  full copy of its old database there,** as long as the bucket still lists the position
+  that file is at (one hour by default). In an encrypted app, a copy is still left if
+  the bucket's object at that position is larger than 8 MiB. Copies already there stay:
+  [which may be removed](../cluster.md#copies-a-restore-set-aside).
 - **The pusher of a large room that everyone has left no longer wakes every few
   seconds for ever** on a node with `--idle-timeout-secs` under 5 (the default is 30).
   It cost requests to the bucket, and no data. Build the class that runs the pusher
