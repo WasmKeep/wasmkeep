@@ -368,6 +368,8 @@ pub(crate) struct Sealing {
     attempt: Duration,
     /// The lines that live nodes of the app say they saw, as last read.
     peers: std::sync::OnceLock<PeersSeen>,
+    /// See [`Self::keeps`].
+    keeps: std::sync::OnceLock<(Duration, bool)>,
     /// Where [`Known::furthest`] is kept, and this node's folder of the app.
     seen: std::sync::OnceLock<(PathBuf, PathBuf)>,
     known: Mutex<Known>,
@@ -405,6 +407,7 @@ impl Sealing {
             blocked: AtomicBool::new(false),
             attempt,
             peers: std::sync::OnceLock::new(),
+            keeps: std::sync::OnceLock::new(),
             seen: std::sync::OnceLock::new(),
             known: Mutex::default(),
             reads: tokio::sync::Mutex::default(),
@@ -606,6 +609,13 @@ impl Sealing {
         let _ = self.peers.set(peers);
     }
 
+    /// The node's own settings, which its heartbeat says to whoever encrypts an
+    /// app: for how long it keeps old history, and whether it keeps all of an idle
+    /// actor's.
+    pub(crate) fn keeps(&self, window: Duration, idle: bool) {
+        let _ = self.keeps.set((window, idle));
+    }
+
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
         self.known.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -667,6 +677,8 @@ impl Sealing {
                 .unwrap_or_default(),
             refused: known.block.as_ref().map(|block| block.word.into()),
             unread: known.denied.map(|_| "denied".into()),
+            window: self.keeps.get().map(|(window, _)| window.as_secs()),
+            keeps_idle: self.keeps.get().is_some_and(|(_, idle)| *idle),
         };
         (word, Some(line))
     }

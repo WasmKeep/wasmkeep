@@ -208,6 +208,48 @@ pub struct RestoreCheck {
     pub left_behind: Option<String>,
 }
 
+/// Reads components of either world, and only compiles to read imports: one
+/// instance slot, not the default pool's 1,000 (a large virtual reservation
+/// beside the node's own engine, #374).
+fn import_runtime() -> Result<Runtime, DeployError> {
+    Runtime::new(&wasmkeep_runtime::RuntimeConfig {
+        experimental_wasi_0_3: true,
+        max_instances: 1,
+        ..wasmkeep_runtime::RuntimeConfig::default()
+    })
+    .map_err(|e| DeployError::Bucket(format!("checking imports: {e:#}")))
+}
+
+impl AppRef {
+    /// Whether a component of the app's deployed version imports files
+    /// (`wasmkeep:actor/blobs`): one in TypeScript or Python does whether it calls
+    /// them or not. `None` if the app has no deployed version.
+    ///
+    /// # Errors
+    /// The bucket's, or an object of the version that is missing or damaged.
+    pub async fn deployed_files(&self) -> Result<Option<bool>, DeployError> {
+        let Some(current) = self.current().await? else {
+            return Ok(None);
+        };
+        let manifest = self.manifest(&current.version).await?;
+        let classes = manifest.classes.keys().map(String::as_str);
+        let runtime = import_runtime()?;
+        for class in classes.chain(manifest.front.as_ref().map(|_| FRONT)) {
+            let key = format!("{}/{class}.wasm", current.version);
+            let found = self.get(&key).await?;
+            let (wasm, _) =
+                found.ok_or_else(|| DeployError::Corrupt(format!("{key} (missing)")))?;
+            let component = runtime
+                .compile(&wasm)
+                .map_err(|e| DeployError::Invalid(class.to_owned(), format!("{e:#}")))?;
+            if StorageImports::of(&runtime, &component).blobs {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
+    }
+}
+
 /// Now, and how long a heartbeat is live, as `cluster status` counts it.
 fn now_and_horizon() -> (u64, u64) {
     let horizon = crate::heartbeat_horizon_ms(
@@ -694,16 +736,7 @@ impl AppRef {
             let runtime = match runtime {
                 Some(r) => r,
                 None => {
-                    // Reads components of either world, and only compiles
-                    // to read imports: one instance slot, not the default
-                    // pool's 1,000 (a large virtual reservation beside the
-                    // node's own engine, #374).
-                    own = Runtime::new(&wasmkeep_runtime::RuntimeConfig {
-                        experimental_wasi_0_3: true,
-                        max_instances: 1,
-                        ..wasmkeep_runtime::RuntimeConfig::default()
-                    })
-                    .map_err(|e| DeployError::Bucket(format!("checking imports: {e:#}")))?;
+                    own = import_runtime()?;
                     &own
                 }
             };
