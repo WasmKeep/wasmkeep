@@ -466,10 +466,11 @@ impl ActorState {
     /// ([`Self::index_first_alarm`]). A record that names nobody at the
     /// entry's generation or above was written after that hold's lease ended.
     /// Its uploads were begun before, but may go on for long after:
-    /// [`crate::cluster::ALARM_LEFTOVER_AGE`] is past them all.
+    /// [`crate::cluster::ALARM_LEFTOVER_AGE`] is past them all. A node whose own
+    /// lease is not valid removes nothing, and does not acquire either: at its
+    /// start it would write the record of every leftover once.
     ///
     /// **Any doubt is `false`, the ordinary delivery:**
-    /// - this node's own lease is not valid (it deletes nothing);
     /// - the actor is held, open or parked here;
     /// - this node has a database of it, which may hold the alarm;
     /// - the record is absent, unreadable or a removal's mark, names a holder,
@@ -483,8 +484,7 @@ impl ActorState {
         let Some(cluster) = self.cluster.clone() else {
             return false;
         };
-        if !cluster.node_lease_valid()
-            || self.held.is_some()
+        if self.held.is_some()
             || self.live.is_some()
             || self.db.is_some()
             || cluster.is_parked(&self.address)
@@ -517,8 +517,9 @@ impl ActorState {
         let age = cluster.unchanged_for(&self.address, &listed.version);
         // Read before the listing: a whole-app restore or delete under way
         // may have put the index back before the history.
-        let settled =
-            age >= cluster.alarm_leftover_age && cluster.removal_app_epoch_ok().await.is_ok();
+        let settled = age >= cluster.alarm_leftover_age
+            && cluster.node_lease_valid()
+            && cluster.removal_app_epoch_ok().await.is_ok();
         if !cluster.no_history(&self.address).await {
             return false;
         }

@@ -684,11 +684,12 @@ try wrote the ownership record, which so never grew old enough to be removed.
   seconds. A node started since begins again.
 - **A swept delivery reads before it acquires.** The record names nobody, points
   at no witness and names no position in a history, the bucket has no history of
-  the actor, this node has no database of it and its own lease is valid: then
-  nothing is acquired or written. The entries due then, of generations up to the
+  the actor and this node has no database of it: then nothing is acquired or
+  written. The entries due then, of generations up to the
   record's, are removed after the hour; until then they are tried again after
   the longest backoff. Anything else is delivered as before, a read that fails
-  included. A whole-app restore or delete under way removes nothing: it is asked
+  included. A node whose own lease is not valid removes nothing. Nor does one
+  beside a whole-app restore or delete under way: it is asked
   for before the history is listed, since a restore may put the index back
   first.
 - **An absent record is delivered as before, once.** That writes one, and the
