@@ -19,6 +19,20 @@
 
 ### Added
 
+- **`wasmkeep serve --project PATH` puts a project on one server without a bucket.**
+  Copy `wasmkeep.toml` and the built components, and start it. The app's rules are the
+  file's, so a class without `access` is closed. The data goes on when you add a bucket
+  later ([One server](../deploy/single-node.md)).
+- **[Your first hour](../tutorials/first-actor.md)** replaces "Your first actor": one
+  page from the download to a restored backup, in Rust or TypeScript, with nothing to
+  clone. Every command on it is run nightly.
+- New page: [What it costs to run](../deploy/cost.md).
+- **Actors in Goose (experimental)**: the [Goose SDK](../../sdks/goose/README.md), a
+  counter and a pinned installer, for Goose v2026.6. Storage, alarms and outbound HTTP;
+  no WebSockets, actor calls or pattern clients yet. A growing array holds up to 4 MB
+  unless `GOOSE_STACK` says otherwise; one that outgrows it ends the event with a 500.
+- The Blood and Goose SDKs have `exec_durable`, for the writes an answer promises, and
+  their counters use it.
 - **Actors in Blood (experimental)**: the [Blood SDK](../../sdks/blood/README.md), a
   counter and a pinned installer, for Blood 0.0.22. Storage, alarms and outbound HTTP;
   no WebSockets, actor calls or pattern clients yet. Its counter passes the shared
@@ -65,6 +79,13 @@
 
 ### Changed
 
+- Every option of `wasmkeep --help` says what it does. About 30 of them, in `backup`,
+  `feed`, `actor` and `deploy`, said nothing.
+- `wasmkeep new --lang rust` pins the SDK to its exact version (`=`). In a project you
+  already have, write `wasmkeep-sdk = "=VERSION"`.
+- When a port is taken, `serve` and `dev` name it and the option that chooses another.
+- The toolchain image's page says how to use it on macOS, and its Docker command for
+  `wasmkeep dev` publishes the port.
 - **An actor that waits for a lost witness is no longer called whole.** `cluster
   verify` names each one, and `actor where` says for which node it waits, when that
   node was last heard of, and which command ends the wait. Exit codes are as before
@@ -132,6 +153,20 @@
 
 ### Fixed
 
+- **Build your C and D actors again.** The build command given for C since 0.1.0, in the
+  C SDK's archive too, and the one for D let a call stack that overflows run over the
+  actor's own static data without an error, with wasi-sdk 29 and other linkers that put
+  the stack above the data. Use the command of this release, or add
+  `-Wl,--stack-first -Wl,-z,stack-size=1048576` to yours: an overflow then ends the
+  event with a 500, and the stack is 1 MiB instead of 64 KiB. To see whether a component
+  has the fault: `python3 -I scripts/check-call-stack.py actor.wasm`. Only that actor's
+  memory was ever at risk, not another actor's nor the node's. Actors in Rust and Zig
+  need nothing.
+- **After an error rolled an event's transaction back, its next statements are refused at
+  once.** Before, SQLite prepared each of them first, and the time it took did not count
+  in the event's SQL CPU budget.
+- **The snapshot script of "One server" stops with an error** when it finds no database or
+  cannot copy one, and copies the actors' files too.
 - **An idle limit no longer deletes the parts of an aggregation tree or of a large
   room.** If a class of one has `expire-after-idle`, **first take the limit off with a
   deploy**, then upgrade. Before, a leaf that expired lost everything added to it

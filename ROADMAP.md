@@ -109,7 +109,6 @@ In no fixed order, and with no date:
   restores and checks of an encrypted app are in the sources, and so are its keys;
   the nodes' part is being built. No release encrypts anything yet, and 0.19 serves no
   encrypted app.
-  No release encrypts anything yet.
 - **An app's files encrypted too**, after its actor state
   ([#967](https://github.com/WasmKeep/wasmkeep/issues/967)).
   Until then, files stay readable in the bucket.
