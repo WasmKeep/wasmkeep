@@ -207,6 +207,118 @@ async fn a_stopping_witness_is_not_taken_for_one_that_left() {
     assert_eq!(record(&t.shared).await.unwrap(), before);
 }
 
+/// Three nodes, `x` on `a`, whose tenure has written its record again: the head
+/// it recorded is in the tenure's own generation, and its later snapshots let
+/// its collections delete the object there. With the witness, the other node, and
+/// how many writes `a` acknowledged.
+async fn owned_by_a_past_its_recorded_head() -> (Trio, &'static str, &'static str, u32) {
+    use wasmkeep_cluster::recorded_head::Position;
+    // What a snapshot replaces goes at once, not an hour later.
+    let t = trio_adjusted(None, None, |config| {
+        config.cluster.as_mut().unwrap().history_retention = Duration::ZERO;
+    })
+    .await;
+    let (witness, other) = owned_by_a(&t).await;
+    // Written again to name its witness, a moment after it began.
+    let rec = record(&t.shared).await.unwrap();
+    let recorded = rec.recorded.as_ref().map(|r| (r.head, r.set_at));
+    let Some((Position::Known { txid, .. }, set_at)) = recorded else {
+        panic!("no recorded head: {rec:?}");
+    };
+    assert_eq!(set_at, rec.generation, "set in the tenure that goes on");
+    let mut n = 1;
+    let started = std::time::Instant::now();
+    while history_of(&t.shared, "x").await.1.contains(&txid) {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "the recorded head {txid} was never collected"
+        );
+        for _ in 0..16 {
+            n += 1;
+            write_on_a(&t, n).await;
+        }
+    }
+    (t, witness, other, n)
+}
+
+/// The owner of such an actor is killed: the history names neither the recorded
+/// head nor a later generation, and starts from the snapshot that the owner left
+/// past it. Another node serves the actor.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_whose_recorded_head_was_collected_is_taken_over() {
+    if !over_tls() || !tends() {
+        return;
+    }
+    let (t, _witness, _other, n) = owned_by_a_past_its_recorded_head().await;
+    t.kill("a");
+    let started = std::time::Instant::now();
+    let served = loop {
+        let mut served = None;
+        for node in ["b", "c"] {
+            let r = poll_get(t.node(node).addr, PATH).await;
+            if r.status == 200 && r.node.as_deref() == Some(node) {
+                served = Some(r);
+            }
+        }
+        if let Some(r) = served {
+            break r;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(40),
+            "nobody serves x: {:?}",
+            logged(&["the recorded head is not visible"])
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        served.body.trim(),
+        n.to_string(),
+        "every acknowledged write"
+    );
+}
+
+/// The same actor, and its last writes acknowledged on the witness only: that
+/// snapshot proves the recorded head, and nothing of what the witness holds. With
+/// both lost, nobody serves the actor.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collected_head_does_not_stand_for_the_witnesss_tail() {
+    if !over_tls() || !tends() {
+        return;
+    }
+    let (t, witness, other, n) = owned_by_a_past_its_recorded_head().await;
+    t.flaky[0].hold_wal_puts.send_replace(true);
+    for more in 1..=3 {
+        write_on_a(&t, n + more).await;
+    }
+    t.kill("a");
+    t.kill(witness);
+    // It is acquired, and waits for the store that its record names.
+    let started = std::time::Instant::now();
+    let mut waited = 0;
+    while waited < 3 {
+        let r = poll_get(t.node(other).addr, PATH).await;
+        // `a` may still serve until its lease runs out; never the taker.
+        assert!(
+            !(r.status == 200 && r.node.as_deref() == Some(other)),
+            "served without its witness: {}",
+            r.body
+        );
+        let rec = record(&t.shared).await.unwrap();
+        if r.status == 503 && rec.holder.is_none() && rec.generation >= 2 + waited {
+            let tail = rec.tail().map(|t| t.node.as_str().to_owned());
+            assert_eq!(tail.as_deref(), Some(witness), "{rec:?}");
+            waited += 1;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "never waited for the witness: {} {} {rec:?}",
+            r.status,
+            r.body
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_witness_store_is_renamed_and_the_owner_killed() {
     if !over_tls() || !tends() {
