@@ -120,6 +120,18 @@ impl Changes {
         max_txid: u64,
         timestamp_ms: i64,
     ) -> Result<Vec<u8>, crate::ltx::LtxError> {
+        self.to_ltx_with_room(min_txid, max_txid, timestamp_ms, 0)
+    }
+
+    /// [`Self::to_ltx`], the buffer having room for `room` bytes more: for a
+    /// caller that adds as many and must not hold a large file twice.
+    pub fn to_ltx_with_room(
+        &self,
+        min_txid: u64,
+        max_txid: u64,
+        timestamp_ms: i64,
+        room: usize,
+    ) -> Result<Vec<u8>, crate::ltx::LtxError> {
         let header = crate::ltx::Header {
             page_size: self.page_size,
             commit: self.commit,
@@ -137,7 +149,7 @@ impl Changes {
         for (pgno, data) in &self.pages {
             enc.add_page(*pgno, data)?;
         }
-        enc.finish(self.post_apply)
+        enc.finish_with_room(self.post_apply, room)
     }
 }
 

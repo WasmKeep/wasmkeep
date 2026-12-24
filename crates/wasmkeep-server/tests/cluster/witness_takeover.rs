@@ -153,12 +153,21 @@ async fn trio_adjusted(
     sweep_age: Option<Duration>,
     adjust: fn(&mut ActorConfig),
 ) -> Trio {
+    trio_on(Arc::new(InMemory::new()), withheld, sweep_age, &adjust).await
+}
+
+/// [`trio_adjusted`], on a bucket that may hold something already.
+async fn trio_on(
+    shared: Arc<dyn ObjectStore>,
+    withheld: Option<&str>,
+    sweep_age: Option<Duration>,
+    adjust: &dyn Fn(&mut ActorConfig),
+) -> Trio {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("wasmkeep_server=info")
         .with_writer(|| Logs)
         .with_ansi(false)
         .try_init();
-    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     use object_store::ObjectStoreExt as _;
     shared
         .put(
@@ -841,6 +850,71 @@ async fn a_withheld_word_closes_the_gate() {
     let rec = record(&t.shared).await.unwrap();
     assert_eq!(rec.witness(), None, "the gate is closed: {rec:?}");
     assert!(!rec.carries(), "{rec:?}");
+}
+
+/// The owner of an actor of a sealed app killed under writes (ADR 0051): what
+/// its witness held is sealed on the witness's disk, goes to the bucket as it is
+/// and opens there, and no acknowledged write is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_killed_in_a_sealed_app_loses_nothing_acknowledged() {
+    use futures_util::TryStreamExt as _;
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_server::state_keys::Use;
+    if !over_tls() {
+        return;
+    }
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let key = wasmkeep_server::secrets::SecretsKey::generate().unwrap();
+    let app: Arc<dyn ObjectStore> = Arc::new(super::prefixed::Prefixed(Arc::clone(&shared)));
+    let root = StateRoot::new(
+        &format!("{}/", super::prefixed::PREFIX),
+        "default",
+        "default",
+    );
+    super::sealed_app::seal_app(&app, &root, &key, Use::SealedOnly).await;
+    let sealing = wasmkeep_server::SealingConfig {
+        secrets: vec![key],
+        on: true,
+        ..Default::default()
+    };
+    let adjust =
+        |config: &mut ActorConfig| config.cluster.as_mut().unwrap().sealing = sealing.clone();
+    let t = trio_on(shared, None, None, &adjust).await;
+    let (witness, other) = owned_by_a(&t).await;
+    backlog_on_a(&t, 4).await;
+    let held = held_bodies(t._dirs[t.index(witness)].path());
+    assert!(!held.is_empty());
+    let sealed = |body: &[u8]| body.windows(8).any(|w| w == b"WKSEAL\0\x01");
+    assert!(held.iter().all(|body| sealed(body)));
+    t.kill("a");
+    let r = served_by(&t, other, Duration::from_secs(15)).await;
+    assert_eq!(r.body.trim(), "4", "every acknowledged write survived");
+    let wrote = t.node(other).service.wrote_sealed();
+    assert!(wrote.contains(&"witness tail"), "{wrote:?}");
+    let folder = StorePath::from(test_key(Family::History, "t/x"));
+    let listed: Vec<_> = t.shared.list(Some(&folder)).try_collect().await.unwrap();
+    for one in listed {
+        let body = t.shared.get(&one.location).await.unwrap();
+        let body = body.bytes().await.unwrap();
+        assert!(body.starts_with(b"WKSEAL"), "{}", one.location);
+    }
+}
+
+/// What a node's witness store holds of segments, file by file.
+fn held_bodies(dir: &std::path::Path) -> Vec<Vec<u8>> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let of = |path: std::path::PathBuf| {
+        if path.is_dir() {
+            held_bodies(&path)
+        } else if path.extension().is_some_and(|e| e == "ltx") {
+            vec![std::fs::read(path).unwrap()]
+        } else {
+            Vec::new()
+        }
+    };
+    entries.flat_map(|e| of(e.unwrap().path())).collect()
 }
 
 /// The segments under a node's witness store.

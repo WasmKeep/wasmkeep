@@ -64,6 +64,9 @@ pub fn bucket_family_for_tests(key: &str) -> &'static str {
     counted_store::key_family(key)
 }
 pub use actor::{ActorConfig, ActorService, Starting};
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub use cluster::sealing::history_writers;
 pub use cluster::{
     ClusterConfig, ClusterPlaintext, ClusterTlsConfig, DEFAULT_HEARTBEAT, IMPLICIT_APP_NAME,
     NodeProcess, actor_restore_settle, failover_wait_default, heartbeat_horizon_ms,

@@ -1011,6 +1011,8 @@ pub(crate) struct Peer {
     /// Its witness store takes landings told outside the level (heartbeat
     /// line 11, `witness-landings`).
     pub(crate) can_witness_landings: bool,
+    /// The furthest `state-keys/current` it says it checked (ADR 0051).
+    pub(crate) sealed_seen: Option<wasmkeep_cluster::sealed_state::Seen>,
     /// Its witness store answers `landed` at a position of an earlier
     /// generation than the tenure's (heartbeat line 11, `witness-open`).
     pub(crate) can_witness_open: bool,
@@ -1112,6 +1114,7 @@ impl Peer {
             version: node.version.clone(),
             can_witness: node.can_witness,
             can_witness_landings: node.can_witness_landings,
+            sealed_seen: node.sealed_state.as_ref().and_then(|s| s.seen.clone()),
             can_witness_open: node.can_witness_open,
             witness_store: node.witness_store,
             serving_since: (node.drain == Some(DrainState::Serving))
@@ -1457,6 +1460,10 @@ impl Cluster {
             ended_restores: Mutex::new(Vec::new()),
             multi_app_missing: Mutex::new(Vec::new()),
         });
+        let peers = Arc::downgrade(&cluster);
+        cluster.sealing.ask_peers(Box::new(move || {
+            peers.upgrade().map_or_else(Vec::new, |c| c.seen_by_peers())
+        }));
         if refuse_plaintext {
             tracing::info!(
                 "plain HTTP between nodes refused: node calls only on the cluster port, peers without a cluster listener not used"
@@ -2733,6 +2740,7 @@ impl Cluster {
             version: String::new(),
             can_witness: false,
             can_witness_landings: false,
+            sealed_seen: None,
             can_witness_open: false,
             witness_store: None,
             serving_since: None,

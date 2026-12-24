@@ -15,6 +15,7 @@ use wasmkeep_storage::wal::Changes;
 
 use super::{PutFaults, faulty};
 use crate::cluster::LeaseView;
+use crate::replica::WitnessAppend;
 use crate::replica::{
     EMPTY, Outcome, PeerLevel, Replica, ReplicaError, Rewrite, Standing, UPLOAD_IDLE, Why,
     WitnessCalls,
@@ -139,9 +140,10 @@ impl WitnessCalls for Arc<Witness> {
     fn append(
         &self,
         _: rh::Witness,
-        a: wire::Append,
+        a: WitnessAppend,
     ) -> BoxFuture<'static, Result<Answer, String>> {
         let me = Arc::clone(self);
+        let a = a.into_wire();
         Box::pin(async move {
             me.appends.fetch_add(1, SeqCst);
             if let Some(f) = me.on_append.lock().unwrap().as_ref() {

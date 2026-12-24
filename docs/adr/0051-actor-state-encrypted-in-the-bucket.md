@@ -6,9 +6,8 @@
   readers without a lease (section 4, "Commands that read without a lease";
   `cluster verify`, `backup create` and `backup verify`), backups that can be
   restored and `actor restore`'s command (section 7) are in the sources. No
-  command seals an app that is not. A node knows how an app stands and opens
-  its history (sections 4, 8 and 9), and seals nothing yet, so it serves no
-  sealed app.
+  command seals an app that is not. A node knows how an app stands, opens its
+  history and seals what it writes (sections 4, 5, 8 and 9).
 - Milestone: `0.14.0` for this record; the build comes after `0.15.0`.
   The [roadmap](../../ROADMAP.md) says which release builds it; this
   record calls it "the release that builds it".
@@ -555,7 +554,39 @@ witness held, and the CLI's staged object.
 
 A type holds this, not a search of the sources: the two functions that PUT
 history (`replica/upload.rs`) and the witness's append take a value that
-only the sealer builds, sealed for a sealed app and as it is for another.
+only the sealer builds, sealed for a sealed app and as it is for another
+(`cluster/sealing/object.rs`). It carries the key it was sealed as, so it goes
+nowhere else. Every request of an actor's history is made in one place, which
+refuses an object whose bytes are not what it was made to be, or that the app
+takes no more. The gate does not compile open in a build where that place would
+let one through. Each writer has a name, and a test runs them all in a
+`sealed-only` app and finds nothing in the clear.
+
+**The number is chosen as the object is made, and counted until it is sent.** A
+node that reads a later number may still be sending under an earlier one for
+long: an upload has 20 s and a second for each megabyte, and a backlog waits its
+turn. So what a node says it seals under (section 9) is the lowest number of all
+that it has not sent, and nothing while some of that is in the clear.
+
+**A node that may not write.** When an app turns out to be sealed under a key
+that a node holding its actors cannot open, or what says how it stands is wrong,
+that node writes nothing more for it: in the clear is the one way it must not. A
+strict write gets an error. A batched class loses the writes it was not told
+were kept, as when a hold is given up; a metric counts them, and the log names
+the app. A node that did know the app as sealed goes on under its last good key
+while it hands its actors over, so that nothing is lost.
+
+**A takeover** uploads what the witness held as it is if that is sealed under the
+data key in use. Otherwise it opens it and seals it again under that one. A tail
+may be all that is left of an actor's last writes, under a number from before a
+rotation, or plain from before a conversion: when that ended, nothing in the
+bucket showed the tail, and an owner that is dead and whose lease is gone reported
+nothing. Sent as it is, it would be the end of a history that nobody can open.
+The rule on the oldest number (section 8) does not hold for it: it is for what is
+in the bucket, where a leaked key could put objects, and a tail comes from a node
+of the app over an authenticated call. The object is then not the owner's, byte
+for byte. So a taker that finds the name taken compares the files, not the
+objects: the owner's upload may have landed, or a taker's before it.
 
 ### 6. The node's disk and the witness
 
@@ -566,9 +597,12 @@ only the sealer builds, sealed for a sealed app and as it is for another.
   replicas and its backups, not a node's disk.
 - **The witness holds sealed bytes.** The owner sends the witness the
   sealed object it will upload; the witness store keeps them on its disk
-  and the takeover uploads them unchanged under the same name, so the
-  associated data still matches. A witness never needs the key, and a
-  witness's disk holds nothing readable: its store checks no LTX content.
+  and the takeover uploads them under the same name: as they are, or sealed
+  again if they are not under the data key in use (section 5). A witness never
+  needs the key to hold them, and a
+  witness's disk holds nothing readable: its store checks no LTX content. Its
+  sweep, which drops what the bucket shows to have landed, counts no object that
+  the app takes no more: the bytes may be the same, and nobody opens them there.
 - **CLI caches** (`actor sql`'s cached database, `actor export`'s output,
   the feed's local files) are plain: they are outputs, protected like the
   bucket credentials that produced them, as the feed's docs already say. For
@@ -669,11 +703,20 @@ hand; what is stored has what that needs (section 2).
    the app announces the secrets key id that wraps it (heartbeat,
    [section 9](#9-the-gate-and-mixed-versions)).
 2. Nodes seal new objects under `n+1` once they have read `current`. The
-   command waits until every live node reports `n+1` on its heartbeat,
-   then records **T**: that moment plus `LATE_WRITES` (40 s). T only
-   orders the pass; it proves nothing about what is in the bucket, because
-   a witness can hold bytes sealed under `n` for as long as its tenure is
-   unresolved, and a takeover uploads them later, unchanged (ADR 0046).
+   command waits until **every node lease of the app** says that its node
+   seals under `n+1` or later (section 9), live or not, but one that was
+   released; then it records **T**: that moment plus `LATE_WRITES` (40 s).
+   A node that is paused or cut off is not live, and may still go on with an
+   upload when it wakes, since its HTTP client looks at no lease. Its lease
+   object keeps the last thing it said, and is not removed before it is a day
+   old (ADR 0020). The command names such a node: it comes back and says so, or
+   the operator who knows that it is gone forgets it, or its lease is removed.
+   **Not covered:** a process that is paused while another takes its node id,
+   whose lease object replaces the first. T only
+   orders the pass; it proves nothing about what is in the bucket. A witness
+   may hold bytes sealed under `n` for as long as its tenure is unresolved,
+   and that holds nothing up: whoever takes the actor over seals them again
+   (section 5).
 3. **Re-sealing.** A pass on the collecting node, bounded per pass as
    idle expiry is, picks actors by **what their objects need**, not by
    snapshot age: it lists the actor's prefix and reads the first 32 bytes
@@ -698,8 +741,7 @@ hand; what is stored has what that needs (section 2).
 4. `wasmkeep state rotate-key --finish` repeats the pass's check on every
    object under the app's `actors/` and `restores/` keys and reports what
    still needs `n` or older. It refuses, as `state seal --finish` does,
-   while there is any, while an ownership record last written before T
-   names a witness, or while a restore request is pending. Then it raises
+   while there is any, or while a restore request is pending. Then it raises
    the oldest number accepted to `n+1` (section 8). From then, a node that
    has seen the raised line takes no object sealed under the leaked key `n`.
    One that never saw it can still be given an older line, or one that the
@@ -707,7 +749,17 @@ hand; what is stored has what that needs (section 2).
    line carries it on, unless a live node reports a later one (section 8). It
    **deletes no data key.** Old wrapped data keys stay for good: an
    attacker who has key `n` gains nothing from its wrapped copy, and a
-   backup taken before still needs it.
+   backup taken before still needs it. So may a witness: whatever it holds under
+   `n` can only be sealed again by who can still open it. A later command that
+   removes data keys would first have to know that no witness of the app holds
+   anything below the oldest number, which nothing says today.
+
+**An object that lands below the oldest number all the same** makes its actor
+answer 500, and that object is what the operator moves aside, and keeps, since it
+may hold an acknowledged write: nothing else may go because of it. Collection plans from names. So in a sealed app, a holder that
+relies on a snapshot it did not make itself (an idle pass, or an upload that
+finds its name taken) looks at the snapshot's first bytes, and does not count
+one that the app takes no more.
 
 The pass visits every actor the app has a record for, so its cost
 follows records, which today are never removed (#483); the record on
@@ -995,14 +1047,12 @@ it seals a run again.
   - any object under the app's `actors/` or `restores/` keys is plain,
     judged by its first bytes (the pass's ranged read), never by its
     last-modified time;
-  - any ownership record of the app last written before T names a witness
-    (record version 3,
-    ADR 0046): that tenure may have plain bytes on a witness that a
-    takeover would upload after the check. The re-sealing pass acquires
-    such actors, which resolves the tail;
   - any `actor restore` request of the app is pending: its staged object
     may be plain (written by a CLI of before the build) or still being
     uploaded.
+
+  A witness that holds plain bytes of a tenure from before does not hold it up:
+  a takeover seals them again (section 5).
 
   An actor whose objects
   [ADR 0054](0054-ownership-records-that-are-removed.md) removes is not
@@ -1120,7 +1170,21 @@ requests that build the parts they concern:
    secrets key. So whoever can write both an older `current`
    and that marker gets past the mark, as they do with a fresh node.
 
-   A node that never saw the app cannot tell. So whoever meets a **sealed
+   A node that never saw the app has no mark. It holds the line against the
+   furthest one that live nodes of the app say in their heartbeats that they
+   checked, as last read before it asked the bucket, and refuses the app if the
+   line is behind that, or gone. This matters most for a line that says
+   `unused`: whoever has no key for the number it names cannot check its MAC,
+   and goes on, so anybody who can write to the bucket can write one.
+
+   Whom each protects against:
+
+   | | Someone who can write `formats/` | who can also write heartbeats (`nodes/`) |
+   |---|---|---|
+   | The mark: a node that saw the app | Yes, in the process and after a restart | Yes; a heartbeat does not touch it. Not with the marker `restored` (`apps/`) |
+   | The heartbeats: a node that never did | Yes, while a node that saw the app is live and this one has read its heartbeat | No: it is taken away or written over like any object |
+
+   With no mark and no such node, nothing tells. So whoever meets a **sealed
    object while `current` is absent, `none` or `unused`** treats the app as
    broken, not that object alone: it refuses the app, names the object, says
    that the app's data keys or its `current` are missing, that they were
@@ -1174,8 +1238,9 @@ Three rows in the gate table (ADR 0043, section 2):
 - **The heartbeat** gains appended lines, under the table's "extend"
   rule (no gate): the secrets key ids this node holds (ids only), and per
   app the data key numbers it opened, the furthest `current` it saw (its
-  number, oldest number and use), and, if it refuses the app, why and which
-  secrets key it lacks. The number it seals under joins them with the writers.
+  number, oldest number and use), the number it seals under (`seals`: the lowest
+  of all it has not sent, section 5), and, if it refuses the app, why and which
+  secrets key it lacks.
   A node writes the line, and the word, only once its version seals state, or
   after it met a sealed object. ADR 0016 had no such line; the
   commands of sections 7 and 8 need it to refuse instead of turning a
@@ -1326,6 +1391,15 @@ name. They can:
   loses the keys.
 - **Lower the oldest number accepted**, by putting an older `current` back,
   in the same way.
+- **Add to the end of an actor's history, by a tail of their own.** An ownership
+  record is plain, and names the witness that a takeover asks for the actor's last
+  writes. Whoever can write the bucket can name another, and answer for it, if they
+  can also reach the cluster port and sign as a node, for which the cluster's
+  secret, kept in the bucket, is enough. The same goes for whoever can write on a witness's disk. The
+  taker cannot tell a plain tail of before a conversion from one that was made up:
+  it seals it, and from then on it is authentic. Refusing plain tails would lose
+  the real ones. The chain of the tail is checked against the history before it, so
+  this adds to the end and changes nothing below.
 
 **What stays open** when an authentic `unused` line is put back, or all of
 `state-keys/` is deleted and the line `state-sealed` taken out of the app's floor
@@ -1358,13 +1432,13 @@ does not add.
 | A node has not read `sealed` yet and writes a plain object | Accepted until `--finish`, and converted by the re-sealing pass. `state seal` waits for every live node to say that it seals |
 | An upload is retried after an ambiguous failure | The same sealed bytes are sent; a landed first attempt is recognized as this upload's. Never sealed again |
 | Two holders race for one snapshot name | Different salts, different ciphertexts; one lands, the other gets 412, as today |
-| A takeover uploads what a witness held | The witness's bytes are the sealed object; same name, same associated data; opens |
+| A takeover uploads what a witness held | Under the data key in use, they are the sealed object: same name, same associated data. Otherwise the taker seals the same file again (section 5) |
 | A segment copied to another actor, position or app; a byte flipped | The tag fails: corrupt object, the restore stops, nothing deleted, `cluster verify --deep` names it |
 | A sealed object read from a bucket whose LIST and GET report different ETags | Opening it proves what was read; one that does not open is corrupt, never missing (section 4) |
 | The app is deleted, or an interrupted in-place restore is undone | The data keys and `current` stay: they are under `formats/` (section 2) |
 | The secrets key is rotated and a sealed app has no secrets | Its data keys are wrapped again all the same; `--finish` refuses while one is not (section 7) |
 | A plain object written into a sealed-only app | Refused as corrupt |
-| A witness holds bytes sealed under an older data key, or plain bytes, and a takeover uploads them late | They open: `seal --finish` and `rotate-key --finish` refuse while a tenure begun before T is unresolved, and until then no number is refused |
+| A witness holds bytes sealed under an older data key, or plain bytes, and a takeover uploads them late | The takeover opens them and seals them again under the data key in use (section 5) |
 | A CLI of before the build stages a plain `actor restore` object | Accepted until sealed-only; afterwards the node refuses the request and writes the refusal (ADR 0033's outcome), nothing applied |
 | Two rotations race for one data key number | One creates the reservation; the other waits for it, and finds that `current` moved |
 | A restore of an older plain run into a sealed-only app | Refused before anything is written |

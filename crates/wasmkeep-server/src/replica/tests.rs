@@ -3,6 +3,7 @@
 mod batched;
 mod one_reader;
 mod peer;
+mod sealed;
 
 use std::collections::BTreeMap;
 
@@ -78,6 +79,7 @@ async fn replica(dir: &Path) -> Replica {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     Replica {
         store,
+        sealing: Sealing::off(),
         prefix: "actors/t/c/a/".into(),
         generation: 1,
         lease: LeaseView::always_valid(1),
@@ -655,6 +657,7 @@ async fn an_idle_collection_deletes_below_the_released_snapshot_and_stops_at_a_l
         prefix: prefix.into(),
         generation: 2,
         lease: view.clone(),
+        sealing: Sealing::off(),
     };
     // Generation 3 released nothing it snapshotted: nothing to do.
     let other = Collector {

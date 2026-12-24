@@ -1197,6 +1197,66 @@ async fn a_sweep_lists_and_reads_the_history_where_its_uploaders_wrote_it() {
     }
 }
 
+/// An app whose state is encrypted (ADR 0051): a segment that landed after a
+/// conversion had ended has the bytes that this node holds, and nobody opens it
+/// there. The sweep does not take it for landed, or the only good copy would go.
+#[tokio::test]
+async fn a_sweep_does_not_count_what_the_app_takes_no_more() {
+    use crate::state_keys::{Current, StateKeys, Use};
+    use object_store::ObjectStoreExt as _;
+    let store: Arc<dyn object_store::ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+    let secrets = [crate::secrets::SecretsKey::generate().unwrap()];
+    let keys = StateKeys::new(Arc::clone(&store), "", "acme", "blog");
+    let keys = keys.with_floor().await;
+    keys.first(&secrets).await.unwrap();
+    let line = |used| Current {
+        number: 0,
+        oldest: 0,
+        used,
+    };
+    let sealed = line(Use::Sealed);
+    keys.advance(&secrets, line(Use::Unused), sealed)
+        .await
+        .unwrap();
+    let mut config = super::super::ClusterConfig::new("n1", "http://n1", Arc::clone(&store));
+    config.sealing = crate::cluster::sealing::SealingConfig {
+        secrets: secrets.to_vec(),
+        on: true,
+        ..Default::default()
+    };
+    let root = wasmkeep_cluster::state_root::StateRoot::new("", "acme", "blog");
+    let c = Cluster::new(&config, &root).unwrap();
+    let address = wasmkeep_runtime::ActorAddress::new("acme", "chat", "room-1").unwrap();
+    let wire = super::super::witness_actor(&address).unwrap();
+    let tail = super::super::witness_client::history_tail(&wire).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let w = Witness::open(dir.path(), "acme/blog").unwrap();
+    w.apply(held_segment(w.id(), &wire, 2, 5), None).unwrap();
+    let held = w.node.state().store.held().next().unwrap();
+    let at = c.witness_sweep_location(tail, &held.key());
+    store
+        .put(&super::super::StorePath::from(at), vec![5; 32].into())
+        .await
+        .unwrap();
+    let last = async || {
+        let removed = Removed::default();
+        let read = c.witness_sweep_read(Some(tail), &held, &removed);
+        read.await.unwrap().last
+    };
+    assert_eq!(last().await, None, "how the app stands is not known yet");
+    c.sealing().gate(1).await.unwrap();
+    assert_eq!(last().await.as_deref(), Some(&[5; 32][..]), "plain is read");
+    keys.advance(&secrets, sealed, line(Use::SealedOnly))
+        .await
+        .unwrap();
+    c.sealing().gate(2).await.unwrap();
+    assert_eq!(
+        last().await,
+        None,
+        "the same bytes, and no reader takes them"
+    );
+}
+
 /// #622: a sweep's read of the actor's ownership record, under every node
 /// prefix. Tenure 1 wrote segments its store was never told had landed, a
 /// later tenure went on writing, and its compaction collected them: the

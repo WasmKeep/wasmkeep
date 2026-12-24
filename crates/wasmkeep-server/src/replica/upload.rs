@@ -1,6 +1,7 @@
 //! Uploading segments: the bounded, retried put and its read-back.
 
 use super::*;
+use crate::sealed;
 
 /// A segment upload (one transaction, usually a few pages) is bounded too:
 /// an attempt the bucket has not answered within this, plus a second per
@@ -40,11 +41,18 @@ pub(super) const UPLOAD_ATTEMPTS: u32 = 3;
 /// a megabyte a second still fails, as it did under the client's 30 s.
 pub(super) const UPLOAD_BUDGET_IDLES: u32 = 4;
 
+/// A file longer than this is sealed on a blocking thread: at this size it
+/// takes about a tenth of a millisecond.
+const SEAL_INLINE: usize = 256 << 10;
+
 /// What [`Replica::put_bounded`] uploads with: the bucket, the actor's
-/// history prefix, the hold's validity and the attempt's base bound.
+/// history prefix, the hold's validity and the attempt's base bound; and what
+/// the actor's history is sealed with.
 #[derive(Debug, Clone)]
 pub(super) struct UploadTarget {
     store: Arc<dyn ObjectStore>,
+    sealing: Arc<Sealing>,
+    address: ActorAddress,
     pub(super) prefix: String,
     pub(super) lease: LeaseView,
     pub(super) upload_idle: std::time::Duration,
@@ -53,12 +61,166 @@ pub(super) struct UploadTarget {
 impl UploadTarget {
     /// Uploads to `store` under `prefix` while `lease` is valid, with the
     /// base bound [`UPLOAD_IDLE`]: a takeover's uploads of a tail (ADR 0046).
-    pub(super) fn new(store: Arc<dyn ObjectStore>, prefix: String, lease: LeaseView) -> Self {
+    pub(super) fn new(
+        cluster: &Cluster,
+        address: &ActorAddress,
+        prefix: String,
+        lease: LeaseView,
+    ) -> Self {
         Self {
-            store,
+            store: Arc::clone(&cluster.store),
+            sealing: Arc::clone(cluster.sealing()),
+            address: address.clone(),
             prefix,
             lease,
             upload_idle: UPLOAD_IDLE,
+        }
+    }
+
+    /// The bytes that an encoder of this history leaves free at its end:
+    /// [`Changes::to_ltx_with_room`].
+    pub(super) fn room(&self) -> usize {
+        self.sealing.room()
+    }
+
+    /// The object `key` of the LTX file `ltx`: what an upload takes. Made once:
+    /// see [`HistoryObject`].
+    pub(super) fn seal_now(
+        &self,
+        writer: Writer,
+        key: String,
+        ltx: Vec<u8>,
+    ) -> Result<HistoryObject, ReplicaError> {
+        Ok(self.sealing.seal(writer, |key| self.name(key), key, ltx)?)
+    }
+
+    /// [`Self::seal_now`], for an async thread.
+    pub(super) async fn seal(
+        &self,
+        writer: Writer,
+        key: String,
+        ltx: Vec<u8>,
+    ) -> Result<HistoryObject, ReplicaError> {
+        if ltx.len() <= SEAL_INLINE || self.room() == 0 {
+            return self.seal_now(writer, key, ltx);
+        }
+        let target = self.clone();
+        tokio::task::spawn_blocking(move || target.seal_now(writer, key, ltx))
+            .await
+            .map_err(|e| ReplicaError::Local(format!("sealing: {e}")))?
+    }
+
+    /// One segment of a tail to the bucket, `held` being what its witness held of
+    /// it: as its owner made it, or, in an app whose state is encrypted, sealed
+    /// again under the data key in use if that is another, or none. What the
+    /// owner sealed may be under a number that nobody takes by now: it was not in
+    /// the bucket when a rotation or a conversion ended there, and its owner, dead
+    /// since, reported nothing.
+    ///
+    /// The owner, or a taker before this one, may have landed the same segment
+    /// with other bytes: it counts if it holds the same file.
+    ///
+    /// # Errors
+    /// As [`Self::put_bounded`]; or neither can be opened here.
+    pub(super) async fn put_tail(&self, key: String, held: Vec<u8>) -> Result<(), ReplicaError> {
+        let location = StorePath::from(format!("{}{key}", self.prefix));
+        let held = bytes::Bytes::from(held);
+        let name = || self.name(&key);
+        let under = Sealing::number_of(&held);
+        let mut ltx = None;
+        if under != self.sealing.number() {
+            let opened = self.sealing.open_held(name, &location, held.clone());
+            ltx = Some(opened.await?);
+        }
+        let object = match ltx {
+            // Opening it may have taught this node a line that it had not read.
+            Some(ltx) if under != self.sealing.number() => {
+                let key = key.clone();
+                self.seal(Writer::WitnessTail, key, ltx.into()).await?
+            }
+            _ => self.pass_on(key.clone(), held.to_vec())?,
+        };
+        let sent = self.put_bounded(object, "witness tail", None).await;
+        if !matches!(sent, Err(ReplicaError::Exists)) || self.sealing.number().is_none() {
+            return sent;
+        }
+        // One may be sealed and the other not.
+        let most = (held.len() + sealed::OVERHEAD) as u64;
+        let head = tokio::time::timeout(self.upload_idle, self.store.head(&location));
+        let size = match head.await {
+            Ok(Ok(meta)) => meta.size,
+            Ok(Err(e)) => return Err(ReplicaError::Bucket(e.to_string())),
+            Err(_) => return Err(ReplicaError::Bucket(format!("{location}: no answer"))),
+        };
+        if size > most {
+            return sent;
+        }
+        let there = get_expected(&self.store, &location, size).await?;
+        // From the bucket: by the bucket's rules, whatever was looked at before.
+        let there = self
+            .sealing
+            .open_stored(name, &location, there, most)
+            .await?;
+        let ours = self.sealing.open_held(name, &location, held).await?;
+        if there == ours {
+            tracing::info!(object = %location, "a segment of the tail was in the bucket already, sealed otherwise");
+            return self.acknowledged(None);
+        }
+        sent
+    }
+
+    fn name(&self, key: &str) -> sealed::ObjectName {
+        self.sealing.name_of(&self.address, key)
+    }
+
+    /// The object `key`, of the bytes a witness held.
+    pub(super) fn pass_on(
+        &self,
+        key: String,
+        bytes: Vec<u8>,
+    ) -> Result<HistoryObject, ReplicaError> {
+        Ok(self.sealing.pass_on(key, bytes)?)
+    }
+
+    /// One request of `object`, to `location`: a create. **Every request of an
+    /// actor's history is made here**, and none for an object that its app does
+    /// not take ([`Sealing::sends`]).
+    fn create<'a>(
+        &'a self,
+        location: &'a StorePath,
+        object: &HistoryObject,
+    ) -> Result<
+        impl Future<Output = object_store::Result<object_store::PutResult>> + Send + use<'a>,
+        ReplicaError,
+    > {
+        self.sealing.sends(object)?;
+        let opts = PutOptions {
+            mode: PutMode::Create,
+            ..PutOptions::default()
+        };
+        let payload = PutPayload::from(object.bytes().clone());
+        Ok(self.store.put_opts(location, payload, opts))
+    }
+
+    /// Another object is at `location`: that it exists, if it is one that the
+    /// app takes. One that it takes no more is not "already there": relied on,
+    /// what it stands for would be deleted.
+    async fn other(&self, location: &StorePath, until: tokio::time::Instant) -> Result<(), String> {
+        let looked = async {
+            if self.sealing.looks_first() {
+                self.sealing.takes(self.store.as_ref(), location).await
+            } else {
+                self.store.head(location).await.map(|_| true)
+            }
+        };
+        match tokio::time::timeout_at(until, looked).await {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => {
+                tracing::error!(object = %location, "an object that the app takes no more has this name: it landed after the end of a key rotation or of a conversion. Move it aside, under a name of its own outside of the app's state, and keep it: it may hold a write that was acknowledged");
+                Err("an object that the app takes no more has its name".into())
+            }
+            Ok(Err(e)) => Err(format!("refused as existing, then: {e}")),
+            Err(_) => Err("refused as existing, then no answer in time".into()),
         }
     }
 
@@ -73,8 +235,7 @@ impl UploadTarget {
     /// object is seen within the same bound.
     pub(super) async fn put_once(
         &self,
-        key: &str,
-        bytes: Vec<u8>,
+        object: HistoryObject,
         bound: std::time::Duration,
     ) -> Result<(), ReplicaError> {
         use tokio::time::timeout_at;
@@ -82,23 +243,16 @@ impl UploadTarget {
         if !self.lease.is_valid() {
             return Err(ReplicaError::Late);
         }
-        let location = StorePath::from(format!("{}{key}", self.prefix));
+        let location = StorePath::from(format!("{}{}", self.prefix, object.key()));
         let until = tokio::time::Instant::now() + bound;
-        let opts = PutOptions {
-            mode: PutMode::Create,
-            ..PutOptions::default()
-        };
-        let sent = self
-            .store
-            .put_opts(&location, PutPayload::from(bytes), opts);
+        let sent = self.create(&location, &object)?;
         let reason = match timeout_at(until, sent).await {
             // A snapshot at the head: a check, never an advance.
             Ok(Ok(_)) => return self.acknowledged(None),
             Ok(Err(object_store::Error::AlreadyExists { .. })) => {
-                match timeout_at(until, self.store.head(&location)).await {
-                    Ok(Ok(_)) => return Err(ReplicaError::Exists),
-                    Ok(Err(e)) => format!("refused as existing, then: {e}"),
-                    Err(_) => "refused as existing, then no answer in time".into(),
+                match self.other(&location, until).await {
+                    Ok(()) => return Err(ReplicaError::Exists),
+                    Err(why) => why,
                 }
             }
             Ok(Err(e)) => e.to_string(),
@@ -111,12 +265,11 @@ impl UploadTarget {
     /// See [`Replica::put_bounded`].
     pub(super) async fn put_bounded(
         &self,
-        key: &str,
-        bytes: Vec<u8>,
+        object: HistoryObject,
         what: &'static str,
         advance: Option<Position>,
     ) -> Result<(), ReplicaError> {
-        self.put_bounded_by(key, bytes, what, advance, None).await
+        self.put_bounded_by(object, what, advance, None).await
     }
 
     /// The upload's budget for `len` bytes: its base idle bounds plus a
@@ -133,8 +286,7 @@ impl UploadTarget {
     /// 0034, section 9).
     pub(super) async fn put_bounded_by(
         &self,
-        key: &str,
-        bytes: Vec<u8>,
+        object: HistoryObject,
         what: &'static str,
         advance: Option<Position>,
         cap: Option<tokio::time::Instant>,
@@ -142,7 +294,7 @@ impl UploadTarget {
         let started = std::time::Instant::now();
         let mut resends = 0u64;
         let result = self
-            .put_bounded_attempts(key, bytes, what, advance, cap, &mut resends)
+            .put_bounded_attempts(&object, what, advance, cap, &mut resends)
             .await;
         if what == "segment" {
             crate::metrics::segment_upload(started.elapsed(), resends, result.is_ok());
@@ -154,8 +306,7 @@ impl UploadTarget {
     /// again after the first.
     async fn put_bounded_attempts(
         &self,
-        key: &str,
-        bytes: Vec<u8>,
+        object: &HistoryObject,
         what: &'static str,
         advance: Option<Position>,
         cap: Option<tokio::time::Instant>,
@@ -171,9 +322,9 @@ impl UploadTarget {
         if !self.lease.is_valid() {
             return Err(ReplicaError::Late);
         }
-        let location = StorePath::from(format!("{}{key}", self.prefix));
+        let location = StorePath::from(format!("{}{}", self.prefix, object.key()));
         // Shared, not copied, by each attempt.
-        let bytes = bytes::Bytes::from(bytes);
+        let bytes = object.bytes();
         let megabytes = started_mib(bytes.len());
         let per_size = std::time::Duration::from_secs(1).saturating_mul(megabytes);
         let first = self.upload_idle.saturating_add(per_size);
@@ -195,20 +346,23 @@ impl UploadTarget {
             } else {
                 deadline.min(Instant::now() + first.saturating_mul(1 << stalled))
             };
-            let opts = PutOptions {
-                mode: PutMode::Create,
-                ..PutOptions::default()
-            };
-            let sent = self
-                .store
-                .put_opts(&location, PutPayload::from(bytes.clone()), opts);
+            let sent = self.create(&location, object)?;
             match timeout_at(until, sent).await {
                 Ok(Ok(_)) => return self.acknowledged(advance),
                 Ok(Err(object_store::Error::AlreadyExists { .. })) => {
-                    match self.read_back(&location, &bytes, deadline).await {
+                    match self.read_back(&location, bytes, deadline).await {
                         ReadBack::Ours => {
                             tracing::info!(object = %location, what, "an upload had landed unanswered; acknowledged");
                             return self.acknowledged(advance);
+                        }
+                        // As it says, whoever sent it: but of one that
+                        // the app takes no more, that it is there says
+                        // nothing.
+                        ReadBack::Other if self.sealing.looks_first() => {
+                            return Err(match self.other(&location, deadline).await {
+                                Ok(()) => ReplicaError::Exists,
+                                Err(why) => ReplicaError::Bucket(format!("{location}: {why}")),
+                            });
                         }
                         ReadBack::Other => return Err(ReplicaError::Exists),
                         ReadBack::Refused(e) => return Err(e),
@@ -394,13 +548,13 @@ impl Replica {
         self.ship_inline(changes).await
     }
 
-    /// The next segment for `changes`, and its bytes: refused after a
+    /// The next segment for `changes`, and its object: refused after a
     /// failure, beside a segment in flight, or when the changes do not
     /// follow the head.
     pub(super) async fn segment_for(
         &mut self,
         changes: &Changes,
-    ) -> Result<(Segment, Vec<u8>), ReplicaError> {
+    ) -> Result<(Segment, HistoryObject), ReplicaError> {
         self.finish_sidecar().await?;
         self.settle_peer();
         if let Some(reason) = &self.failed {
@@ -431,16 +585,26 @@ impl Replica {
             },
             parent_generation: self.head.generation,
         };
-        let bytes = changes
-            .to_ltx(segment.id.txid, segment.id.txid, crate::alarm::now_ms_i64())
-            .map_err(|e| ReplicaError::Local(e.to_string()))?;
-        Ok((segment, bytes))
+        let target = self.target();
+        let (txid, now) = (segment.id.txid, crate::alarm::now_ms_i64());
+        let made = match changes.to_ltx_with_room(txid, txid, now, target.room()) {
+            Ok(ltx) => {
+                let key = segment_key(&segment);
+                target.seal(Writer::Segment, key, ltx).await
+            }
+            Err(e) => Err(ReplicaError::Local(e.to_string())),
+        };
+        // Committed locally, and nothing of it will ever be sent: as an upload
+        // that failed, or this hold would answer reads with what the bucket
+        // lacks.
+        let object = made.inspect_err(|e| self.fail(e.to_string()))?;
+        Ok((segment, object))
     }
 
     /// One transaction uploaded inline, acknowledged when the bucket
     /// answers: a strict class's every write, and a reset.
     async fn ship_inline(&mut self, changes: &Changes) -> Result<(), ReplicaError> {
-        let (segment, bytes) = self.segment_for(changes).await?;
+        let (segment, object) = self.segment_for(changes).await?;
         // Marked failed until the upload is known to have succeeded, so a
         // cancelled upload (the event was cut mid-way) stops replication;
         // and in flight until it ends, which a cancelled one never does.
@@ -448,8 +612,7 @@ impl Replica {
         self.in_flight = Some(segment.id);
         let sent = self
             .put_bounded(
-                &segment_key(&segment),
-                bytes,
+                object,
                 "segment",
                 Some(position_of(segment.id, changes.post_apply)),
             )
@@ -569,11 +732,10 @@ impl Replica {
     /// See [`UploadTarget::put_once`].
     pub(super) async fn put_once(
         &self,
-        key: &str,
-        bytes: Vec<u8>,
+        object: HistoryObject,
         bound: std::time::Duration,
     ) -> Result<(), ReplicaError> {
-        self.target().put_once(key, bytes, bound).await
+        self.target().put_once(object, bound).await
     }
 
     pub(super) async fn record(&mut self, sum: DbChecksum) -> Result<(), ReplicaError> {
@@ -606,12 +768,11 @@ impl Replica {
     /// the head (ADR 0035, section 2).
     pub(super) async fn put_bounded(
         &self,
-        key: &str,
-        bytes: Vec<u8>,
+        object: HistoryObject,
         what: &'static str,
         advance: Option<Position>,
     ) -> Result<(), ReplicaError> {
-        self.target().put_bounded(key, bytes, what, advance).await
+        self.target().put_bounded(object, what, advance).await
     }
 
     /// What an upload needs of this replica, owned: a batched segment's
@@ -620,9 +781,20 @@ impl Replica {
     pub(super) fn target(&self) -> UploadTarget {
         UploadTarget {
             store: Arc::clone(&self.store),
+            sealing: Arc::clone(&self.sealing),
+            address: self.address.clone(),
             prefix: self.prefix.clone(),
             lease: self.lease.clone(),
             upload_idle: self.upload_idle,
+        }
+    }
+}
+
+impl From<NotSealed> for ReplicaError {
+    fn from(e: NotSealed) -> Self {
+        match e {
+            NotSealed::Refused(why) => Self::Keys(why),
+            NotSealed::Failed(_) => Self::Local(e.to_string()),
         }
     }
 }

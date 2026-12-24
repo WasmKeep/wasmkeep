@@ -376,8 +376,13 @@ impl PeriodicSnapshot {
         } else {
             "a periodic snapshot"
         };
+        let sealer = target.clone();
         let encoded = tokio::task::spawn_blocking(move || {
-            all.to_ltx(1, position.txid.max(1), crate::alarm::now_ms_i64())
+            let (last, now) = (position.txid.max(1), crate::alarm::now_ms_i64());
+            let ltx = all
+                .to_ltx_with_room(1, last, now, sealer.room())
+                .map_err(|e| ReplicaError::Local(e.to_string()))?;
+            sealer.seal_now(Writer::SnapshotAside, snapshot_key(position), ltx)
         })
         .await;
         #[cfg(test)]
@@ -387,9 +392,9 @@ impl PeriodicSnapshot {
             Ok(Ok(_)) if cancelled.load(std::sync::atomic::Ordering::SeqCst) => {
                 PeriodicOutcome::Failed
             }
-            Ok(Ok(bytes)) => {
-                let bound = periodic_snapshot_bound(target.upload_idle, bytes.len());
-                match target.put_once(&snapshot_key(position), bytes, bound).await {
+            Ok(Ok(object)) => {
+                let bound = periodic_snapshot_bound(target.upload_idle, object.len());
+                match target.put_once(object, bound).await {
                     Ok(()) => PeriodicOutcome::Created,
                     Err(ReplicaError::Exists) => PeriodicOutcome::Existed,
                     Err(e) => {
@@ -505,10 +510,14 @@ impl Replica {
         // Before anything is counted or uploaded, so a refusal leaves the
         // periodic snapshot's schedule as it was.
         self.refuse_unless_at_head(all, kind)?;
-        let bytes = all
-            .to_ltx(1, position.txid.max(1), crate::alarm::now_ms_i64())
+        let target = self.target();
+        let (last, now) = (position.txid.max(1), crate::alarm::now_ms_i64());
+        let ltx = all
+            .to_ltx_with_room(1, last, now, target.room())
             .map_err(|e| ReplicaError::Local(e.to_string()))?;
-        let key = snapshot_key(position);
+        let object = target
+            .seal(Writer::Snapshot, snapshot_key(position), ltx)
+            .await?;
         if kind != SnapshotKind::First {
             let sent = if matches!(
                 kind,
@@ -520,12 +529,12 @@ impl Replica {
                 if kind == SnapshotKind::Periodic {
                     self.snapshot_failed();
                 }
-                let bound = periodic_snapshot_bound(self.upload_idle, bytes.len());
-                self.put_once(&key, bytes, bound).await
+                let bound = periodic_snapshot_bound(self.upload_idle, object.len());
+                self.put_once(object, bound).await
             } else {
                 // After a delete: it confirms the reset position, which
                 // the reset segment's acknowledgement recorded.
-                self.put_bounded(&key, bytes, "snapshot", None).await
+                self.put_bounded(object, "snapshot", None).await
             };
             return match sent {
                 Ok(()) => {
@@ -545,7 +554,7 @@ impl Replica {
         }
         self.fail(INTERRUPTED);
         let advance = Some(position_of(position, all.post_apply));
-        if let Err(e) = self.put_bounded(&key, bytes, "snapshot", advance).await {
+        if let Err(e) = self.put_bounded(object, "snapshot", advance).await {
             if !matches!(e, ReplicaError::Exists) {
                 crate::metrics::inc(&crate::metrics::METRICS.snapshot_upload_failures);
             }

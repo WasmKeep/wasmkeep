@@ -50,7 +50,7 @@ use wasmkeep_storage::ActorDb;
 use wasmkeep_storage::ltx::DbChecksum;
 use wasmkeep_storage::wal::{BoundaryPlan, DEFAULT_SEGMENT_BYTES, WalBoundary};
 
-use super::{Replica, ReplicaError, UploadTarget};
+use super::{Replica, ReplicaError, UploadTarget, Writer};
 use wasmkeep_cluster::alarm_index::{self, Entry};
 
 /// One request to the bucket's alarm index, for an entry.
@@ -1171,12 +1171,19 @@ impl Ticket {
         if changes.pre_apply != self.acknowledged {
             return Err(self.fail("local changes do not follow the acknowledged head".into()));
         }
-        let bytes = match changes.to_ltx(id.txid, id.txid, crate::alarm::now_ms_i64()) {
-            Ok(bytes) => bytes,
+        let (now, room) = (crate::alarm::now_ms_i64(), self.target.room());
+        let ltx = match changes.to_ltx_with_room(id.txid, id.txid, now, room) {
+            Ok(ltx) => ltx,
             Err(e) => return Err(self.fail(format!("encode: {e}"))),
         };
+        // On the database's worker, as the encoding.
+        let key = segment_key(&self.segment);
+        let object = match self.target.seal_now(Writer::BatchedSegment, key, ltx) {
+            Ok(object) => object,
+            Err(e) => return Err(self.fail(e.to_string())),
+        };
         self.shared.in_flight_bytes.store(
-            u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            u64::try_from(object.len()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
         let post_apply = changes.post_apply;
@@ -1184,11 +1191,10 @@ impl Ticket {
         m.segment_events
             .observe(u64::try_from(got.boundaries).unwrap_or(u64::MAX));
         m.segment_bytes
-            .observe(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            .observe(u64::try_from(object.len()).unwrap_or(u64::MAX));
         let Some(permit) = self.permit.take() else {
             return Err(self.fail("a ticket without its budget permit".into()));
         };
-        let key = segment_key(&self.segment);
         let target = self.target.clone();
         // Moved into the task: dropped without an outcome (the task
         // panicked, or the runtime dropped it unrun), it fails the replica.
@@ -1206,7 +1212,7 @@ impl Ticket {
         let context = crate::traces::current();
         self.runtime.spawn(crate::traces::scope(context, async move {
             // One budget for the entry and the segment (ADR 0034, section 9).
-            let until = tokio::time::Instant::now() + target.budget_for(bytes.len());
+            let until = tokio::time::Instant::now() + target.budget_for(object.len());
             if let Some(entry) = alarm.as_ref().and_then(|a| a.publish.clone().map(|e| (a, e))) {
                 let (a, entry) = entry;
                 let listed = tokio::time::timeout_at(until, (a.index.put)(entry)).await;
@@ -1224,8 +1230,7 @@ impl Ticket {
             }
             let sent = target
                 .put_bounded_by(
-                    &key,
-                    bytes,
+                    object,
                     "segment",
                     Some(super::position_of(id, post_apply)),
                     Some(until),

@@ -1076,6 +1076,7 @@ impl Replica {
         }
         let mut replica = Self {
             store,
+            sealing: Arc::clone(cluster.sealing()),
             prefix,
             generation,
             lease,
@@ -1412,11 +1413,7 @@ impl Replica {
             // here, for a key.
             let path = StorePath::from(format!("{}{key}", self.prefix));
             let sealing = cluster.sealing();
-            let name = || {
-                let actor = wasmkeep_storage::encode_segment(self.address.name());
-                let class = self.address.class();
-                crate::sealed::ObjectName::history(cluster.state_root(), class, &actor, &key)
-            };
+            let name = || sealing.name_of(&self.address, &key);
             let opening = sealing
                 .prepare(cluster.lease_epoch(), name, &path, &bytes, max_object)
                 .await?;

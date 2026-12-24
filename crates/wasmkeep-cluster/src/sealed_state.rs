@@ -3,8 +3,11 @@
 //! encrypted app writes.
 //!
 //! ```text
-//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> lacks=<id>,<id> refused=<word> unread=<word>
+//! sealed-state secrets=<id>,<id> keys=<n>,<n> seen=<n>:<oldest>:<use> seals=<n> lacks=<id>,<id> refused=<word> unread=<word>
 //! ```
+//!
+//! `seals=<n>` is what the end of a rotation, or of a conversion, waits for:
+//! see [`Writing`].
 //!
 //! Ids and numbers only, never a key. Like the rest of a heartbeat's own
 //! fields it is advisory: whoever can write to the bucket can write one.
@@ -13,7 +16,10 @@
 //!
 //! [ADR 0051]: ../../../docs/adr/0051-actor-state-encrypted-in-the-bucket.md
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+
+use crate::node_lease::NodeState;
 
 /// The capability word of a node that opens and seals the history of an
 /// encrypted app, and has a secrets key to do it with. Also the first word of
@@ -44,6 +50,8 @@ pub struct SealedState {
     pub keys: Vec<u64>,
     /// The furthest `current` whose MAC it checked.
     pub seen: Option<Seen>,
+    /// [`Writing::seals`].
+    pub seals: Option<u64>,
     /// The ids of the secrets keys, any one of which would do, that it lacks.
     pub lacks: Vec<String>,
     /// Why it refuses the app, in one word; `None`: it does not.
@@ -72,6 +80,10 @@ impl SealedState {
                     .map(|s| format!("{}:{}:{}", s.number, s.oldest, s.used))
                     .unwrap_or_default(),
             ),
+            (
+                "seals",
+                self.seals.map(|n| n.to_string()).unwrap_or_default(),
+            ),
             ("lacks", ids(&self.lacks)),
             ("refused", self.refused.clone().unwrap_or_default()),
             ("unread", self.unread.clone().unwrap_or_default()),
@@ -98,6 +110,7 @@ impl SealedState {
                 "secrets" => out.secrets = ids(value)?,
                 "keys" => out.keys = value.split(',').map(number).collect::<Option<_>>()?,
                 "seen" => out.seen = Some(seen(value)?),
+                "seals" => out.seals = Some(number(value)?),
                 "lacks" => out.lacks = ids(value)?,
                 "refused" => out.refused = Some(word(value)?),
                 "unread" => out.unread = Some(word(value)?),
@@ -110,6 +123,81 @@ impl SealedState {
         }
         (out.keys.len() <= MOST).then_some(out)
     }
+}
+
+/// What a node writes an app's history under, and what of it is not sent yet.
+///
+/// A number, or that the app is not sealed, is chosen for each object as it is
+/// made ([`Self::begin`]), and stays that object's however long it is on its
+/// way: its attempts send the same bytes, a large one takes minutes, and a
+/// backlog waits its turn. So that a node reads a later number says nothing of
+/// what may still land under an earlier one. [`Self::seals`] does: whoever
+/// waits until every node seals under `n` or later, and then as long as a
+/// request that was given up may still land, meets no late object below `n`
+/// but one that a witness holds.
+#[derive(Debug, Clone, Default)]
+pub struct Writing {
+    /// `None`: in the clear.
+    now: Option<u64>,
+    unsent: BTreeMap<Option<u64>, usize>,
+}
+
+impl Writing {
+    /// What objects are made under from now on: a data key number, or in the
+    /// clear.
+    pub fn set(&mut self, now: Option<u64>) {
+        self.now = now;
+    }
+
+    /// An object is about to be made, under what this returns, for
+    /// [`Self::end`].
+    pub fn begin(&mut self) -> Option<u64> {
+        self.pass_on(self.now)
+    }
+
+    /// The same for an object that was made before, under `under`: one that a
+    /// witness held.
+    pub fn pass_on(&mut self, under: Option<u64>) -> Option<u64> {
+        *self.unsent.entry(under).or_default() += 1;
+        under
+    }
+
+    /// An object begun under `under` is sent, or given up: no request of it
+    /// starts any more.
+    pub fn end(&mut self, under: Option<u64>) {
+        if let Some(n) = self.unsent.get_mut(&under) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.unsent.remove(&under);
+            }
+        }
+    }
+
+    /// The number that everything the node still has to send, or makes from now
+    /// on, is sealed under, or a later one. `None`: some of it is in the clear.
+    #[must_use]
+    pub fn seals(&self) -> Option<u64> {
+        // `None` is below every number.
+        let unsent = self.unsent.keys().next().copied();
+        unsent.map_or(self.now, |lowest| lowest.min(self.now))
+    }
+}
+
+/// Whether the node whose lease object is in `state`, with `said` as its line,
+/// has nothing more to send under a number below `number`, nor in the clear, but
+/// requests already on the wire: what the end of a rotation asks of **every**
+/// node lease of the app, live or not.
+///
+/// A lease outlives its node's lapse, fenced by a takeover or not, by a day at
+/// least ([`crate::lease_removal`]), with the last thing the node said. A node
+/// that is paused, or cut off, may go on with an upload once it wakes, whatever
+/// its lease says by then: so it counts until it said that it sends nothing
+/// older, or until its lease is gone. A released lease is that of a process that
+/// ended.
+#[must_use]
+pub fn seals_from(state: Option<NodeState>, said: Option<&SealedState>, number: u64) -> bool {
+    state == Some(NodeState::Released)
+        || said.is_some_and(|said| said.seals.is_some_and(|seals| seals >= number))
 }
 
 fn seen(value: &str) -> Option<Seen> {
@@ -156,6 +244,7 @@ mod tests {
                 oldest: 1,
                 used: "sealed-only".into(),
             }),
+            seals: Some(2),
             lacks: vec!["0123456789abcdef".into()],
             refused: Some("no-key".into()),
             unread: Some("denied".into()),
@@ -165,11 +254,11 @@ mod tests {
     #[test]
     fn a_line_reads_back_and_later_fields_are_passed_over() {
         let line = "sealed-state secrets=00112233445566aa,ffeeddccbbaa9988 keys=0,3 \
-                    seen=3:1:sealed-only lacks=0123456789abcdef refused=no-key unread=denied";
+                    seen=3:1:sealed-only seals=2 lacks=0123456789abcdef refused=no-key unread=denied";
         assert_eq!(whole().line(), line);
         assert_eq!(SealedState::parse(line), Some(whole()));
         assert_eq!(
-            SealedState::parse(&format!("{line} seals=3 later")),
+            SealedState::parse(&format!("{line} later=3 word")),
             Some(whole())
         );
         assert_eq!(SealedState::default().line(), WORD);
@@ -192,9 +281,55 @@ mod tests {
             "sealed-state seen=2:1:sealed:0",
             "sealed-state seen=2:1:SEALED",
             "sealed-state refused=",
+            "sealed-state seals=",
+            "sealed-state seals=1,2",
         ] {
             assert_eq!(SealedState::parse(bad), None, "{bad}");
         }
+    }
+
+    /// A node reads a later number while objects are on their way: it says so
+    /// once the last of them is sent, whichever ends first.
+    #[test]
+    fn a_node_seals_under_a_number_once_nothing_older_is_unsent() {
+        let mut writing = Writing::default();
+        let plain = [writing.begin(), writing.begin()];
+        assert_eq!((plain, writing.seals()), ([None, None], None));
+        writing.set(Some(0));
+        assert_eq!(writing.seals(), None, "two are on their way in the clear");
+        let first = writing.begin();
+        writing.end(plain[0]);
+        assert_eq!(writing.seals(), None);
+        writing.end(plain[1]);
+        assert_eq!((first, writing.seals()), (Some(0), Some(0)));
+        writing.set(Some(1));
+        let second = writing.begin();
+        assert_eq!(writing.seals(), Some(0));
+        writing.end(second);
+        assert_eq!(writing.seals(), Some(0));
+        writing.end(first);
+        assert_eq!(writing.seals(), Some(1));
+        // What a witness held is as old as it was made.
+        let held = writing.pass_on(Some(0));
+        assert_eq!(writing.seals(), Some(0));
+        writing.end(held);
+        assert_eq!(writing.seals(), Some(1));
+    }
+
+    #[test]
+    fn a_node_counts_until_it_said_so_or_stopped() {
+        let said = |seals| SealedState {
+            seals,
+            ..SealedState::default()
+        };
+        for state in [NodeState::Live, NodeState::Fenced] {
+            assert!(seals_from(Some(state), Some(&said(Some(2))), 2));
+            assert!(!seals_from(Some(state), Some(&said(Some(1))), 2));
+            assert!(!seals_from(Some(state), Some(&said(None)), 0));
+            assert!(!seals_from(Some(state), None, 0));
+        }
+        assert!(seals_from(Some(NodeState::Released), None, 2));
+        assert!(!seals_from(None, None, 0));
     }
 
     /// However many keys a node opened, its line stays small, and names the

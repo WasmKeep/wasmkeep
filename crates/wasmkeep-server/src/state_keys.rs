@@ -621,6 +621,16 @@ impl Current {
         self.number < seen.number || self.oldest < seen.oldest || self.used < seen.used
     }
 
+    /// What another node says it checked. `None`: a use that this version does
+    /// not know.
+    pub(crate) fn seen(seen: &wasmkeep_cluster::sealed_state::Seen) -> Option<Self> {
+        Some(Self {
+            number: seen.number,
+            oldest: seen.oldest,
+            used: Use::ALL.into_iter().find(|used| used.word() == seen.used)?,
+        })
+    }
+
     /// The line without its MAC.
     pub(crate) fn shown(self) -> String {
         self.text()

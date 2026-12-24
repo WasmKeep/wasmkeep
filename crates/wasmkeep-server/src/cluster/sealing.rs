@@ -24,6 +24,9 @@
 //! node reads that record at its start too, and refuses an app that it says is
 //! encrypted while nothing at all is under `state-keys/`.
 //!
+//! **What it writes** goes through [`HistoryObject`]: sealed under the number in
+//! use as it is made, for an app that is sealed.
+//!
 //! **An app that is not sealed pays nothing until the gate opens.** Until
 //! [`STATE_SEALING_BUILT`] no command seals an app, so nothing here asks the
 //! bucket anything, unless a restore meets a sealed object all the same.
@@ -33,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::time::Instant;
-use wasmkeep_cluster::sealed_state::{SealedState, Seen};
+use wasmkeep_cluster::sealed_state::{SealedState, Seen, Writing};
 use wasmkeep_cluster::upgrade::STATE_SEALING_BUILT;
 
 use super::*;
@@ -43,13 +46,15 @@ use crate::state_keys::{
     Current, Glance, Marked, NoAnswer, Stand, StateKeyError, StateKeys, Use, denied_warning, within,
 };
 
-/// Whether this version seals the history it writes: every writer of history
-/// on a node does, or none. Until then a sealed app is refused ([`Block`]):
-/// this node would write its history in the clear and, once the app takes
-/// sealed objects only, acknowledge writes that nobody can read.
-const SEALS_HISTORY: bool = false;
+mod object;
+use object::SEALS_HISTORY;
+#[cfg(feature = "test-hooks")]
+pub use object::history_writers;
+pub(crate) use object::{HistoryObject, NotSealed, WitnessAppend, Writer};
 
-// The gate cannot open before the writers seal: this does not compile.
+// [`SEALS_HISTORY`]: whether nothing of a sealed app leaves a node in the clear.
+// While something may, a sealed app is refused ([`Block`]), and the gate cannot
+// open: this does not compile.
 const _: () = assert!(
     !STATE_SEALING_BUILT || SEALS_HISTORY,
     "a build that lets an app be sealed must seal what its nodes write"
@@ -85,8 +90,8 @@ pub struct SealingConfig {
     /// a build that is not finished does not.
     #[doc(hidden)]
     pub on: bool,
-    /// Whether a sealed app is served. For tests, as a version whose writers
-    /// seal: this one writes in the clear whatever this says.
+    /// Whether a sealed app is served: not by a version that may send some of its
+    /// history in the clear. Tests turn it off to be one.
     #[doc(hidden)]
     pub serves: bool,
     /// How long the app is still served once its current data key cannot be
@@ -178,6 +183,15 @@ struct Known {
     denied: Option<Marked>,
     /// When the last read without an answer ended, and what is known of why.
     failed: Option<(Instant, String)>,
+    /// What history is written under, and what is not sent yet.
+    writing: Writing,
+    /// Objects not made for a refused app since a line of the log said so, and
+    /// when it did.
+    refused: u64,
+    refused_said: Option<Instant>,
+    /// Who made a sealed object, for the test that asks for every writer.
+    #[cfg(feature = "test-hooks")]
+    wrote: std::collections::BTreeSet<Writer>,
 }
 
 /// What an answer that another asker got is good for.
@@ -218,6 +232,8 @@ enum Verdict {
     /// It is refused now.
     Refuse(Block),
     /// It is refused if this lasts, and at once by a node that begins an epoch.
+    /// Until then the node goes on as it knew the app: it seals under the last
+    /// number whose key it opened, and says that one in its heartbeat.
     RefuseIfItLasts(Block),
     /// Nothing changes.
     Keep,
@@ -244,7 +260,8 @@ pub(crate) enum Opening {
     AsItIs,
     Sealed {
         name: ObjectName,
-        path: StorePath,
+        /// Where it is, for messages.
+        at: String,
         key: Arc<DataKey>,
         limit: u64,
         /// Its number is above the one that `current` names.
@@ -266,7 +283,7 @@ impl Opening {
     pub(crate) fn open(self, object: bytes::Bytes) -> Result<(bytes::Bytes, bool), NotOpened> {
         let Self::Sealed {
             name,
-            path,
+            at,
             key,
             limit,
             above,
@@ -277,18 +294,31 @@ impl Opening {
         // A sealed object, or nothing: the caller looked at the same bytes.
         match sealed::open([&*key], &name, object.into(), limit, Accept::SealedOnly) {
             Ok(sealed::Opened::Sealed { ltx, .. }) => Ok((ltx.into(), above)),
-            Ok(sealed::Opened::Plain(_)) => Err(corrupt(&path, SealedError::NotSealed)),
-            Err(e) => Err(corrupt(&path, e)),
+            Ok(sealed::Opened::Plain(_)) => Err(corrupt(&at, SealedError::NotSealed)),
+            Err(e) => Err(corrupt(&at, e)),
         }
     }
 }
 
-fn corrupt(path: &StorePath, why: impl std::fmt::Display) -> NotOpened {
-    NotOpened::Corrupt(format!("{path}: {why}"))
+fn corrupt(at: impl std::fmt::Display, why: impl std::fmt::Display) -> NotOpened {
+    NotOpened::Corrupt(format!("{at}: {why}"))
 }
+
+/// [`Opening::open`], for an async thread.
+async fn open_aside(
+    opening: Opening,
+    object: bytes::Bytes,
+) -> Result<(bytes::Bytes, bool), NotOpened> {
+    let opened = tokio::task::spawn_blocking(move || opening.open(object)).await;
+    opened.map_err(|e| NotOpened::Bucket(e.to_string()))?
+}
+
+/// See [`Cluster::seen_by_peers`].
+type PeersSeen = Box<dyn Fn() -> Vec<(Current, String)> + Send + Sync>;
 
 /// See the module documentation.
 pub(crate) struct Sealing {
+    root: StateRoot,
     app: String,
     /// The app's labels on the metrics page.
     labels: Arc<str>,
@@ -307,6 +337,8 @@ pub(crate) struct Sealing {
     blocked: AtomicBool,
     /// How long one request may take.
     attempt: Duration,
+    /// The lines that live nodes of the app say they saw, as last read.
+    peers: std::sync::OnceLock<PeersSeen>,
     /// Where [`Known::furthest`] is kept, and this node's folder of the app.
     seen: std::sync::OnceLock<(PathBuf, PathBuf)>,
     known: Mutex<Known>,
@@ -324,7 +356,7 @@ impl std::fmt::Debug for Sealing {
 }
 
 impl Sealing {
-    pub(super) fn new(
+    pub(crate) fn new(
         store: &Arc<dyn ObjectStore>,
         root: &StateRoot,
         config: SealingConfig,
@@ -335,6 +367,7 @@ impl Sealing {
             folder: format!("{}formats/{app}/state-keys/", root.prefix()),
             prefix: root.prefix().to_owned(),
             labels: crate::metrics::app_labels(root.tenant(), root.app()),
+            root: root.clone(),
             app,
             store: Arc::clone(store),
             keys: StateKeys::new(Arc::clone(store), root.prefix(), root.tenant(), root.app()),
@@ -342,11 +375,157 @@ impl Sealing {
             marked: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
             attempt,
+            peers: std::sync::OnceLock::new(),
             seen: std::sync::OnceLock::new(),
             known: Mutex::default(),
             reads: tokio::sync::Mutex::default(),
             config,
         }
+    }
+
+    /// Of an app that is not sealed, in a bucket of its own: what a replica that
+    /// a test makes by hand writes with.
+    #[cfg(test)]
+    pub(crate) fn off() -> Arc<Self> {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let root = StateRoot::new("", "t", "default");
+        let config = SealingConfig {
+            on: false,
+            ..SealingConfig::default()
+        };
+        Arc::new(Self::new(&store, &root, config, Duration::from_secs(1)))
+    }
+
+    /// Another read of the same epoch, as the follower's.
+    #[cfg(test)]
+    pub(crate) async fn read_again(&self, epoch: u64) {
+        self.read(epoch, Need::Since).await.unwrap();
+    }
+
+    /// What `key`, an object of `address`'s history, is sealed as.
+    pub(crate) fn name_of(&self, address: &ActorAddress, key: &str) -> ObjectName {
+        let actor = wasmkeep_storage::encode_segment(address.name());
+        ObjectName::history(&self.root, address.class(), &actor, key)
+    }
+
+    /// The data key number in use; `None`: the app is not known to be sealed.
+    pub(crate) fn number(&self) -> Option<u64> {
+        self.current().map(|line| line.number)
+    }
+
+    /// The one that `object` says it is sealed under, if any.
+    pub(crate) fn number_of(object: &[u8]) -> Option<u64> {
+        match sealed::peek(object) {
+            Ok(Form::Sealed { number, .. }) => Some(number),
+            _ => None,
+        }
+    }
+
+    /// The LTX file in `object`, read at `path` in the bucket, as [`Self::prepare`]
+    /// takes it. `limit` is the longest file.
+    ///
+    /// # Errors
+    /// As [`Self::prepare`] and [`Opening::open`].
+    pub(crate) async fn open_stored(
+        &self,
+        name: impl Fn() -> ObjectName,
+        path: &StorePath,
+        object: bytes::Bytes,
+        limit: u64,
+    ) -> Result<bytes::Bytes, NotOpened> {
+        let epoch = self.known().epoch.unwrap_or_default();
+        let opening = self.prepare(epoch, name, path, &object, limit).await?;
+        let number = opening.number();
+        match open_aside(opening, object).await? {
+            (ltx, false) => Ok(ltx),
+            (_, true) => Err(self.put_back(path, number)),
+        }
+    }
+
+    /// The LTX file in `object`, which a witness held as the object `name`: sealed
+    /// under any number up to the one in use, also one that the app takes no more.
+    /// It comes from a node of the app over a call that is authenticated, not from
+    /// the bucket, where that rule is for objects made with a key that leaked. So
+    /// what is in the bucket is for [`Self::open_stored`]. One that is not sealed is
+    /// itself. `path`: where it would go.
+    ///
+    /// # Errors
+    /// As [`Self::open_stored`], naming the witness's copy.
+    pub(crate) async fn open_held(
+        &self,
+        name: impl Fn() -> ObjectName,
+        path: &StorePath,
+        object: bytes::Bytes,
+    ) -> Result<bytes::Bytes, NotOpened> {
+        let Some(number) = Self::number_of(&object) else {
+            return Ok(object);
+        };
+        // Its file is the shorter of the two.
+        let limit = object.len() as u64;
+        // A number that is not known yet: how the app stands is read.
+        if self.number().is_none_or(|now| number > now) {
+            let opened = self.open_stored(&name, path, object.clone(), limit).await;
+            let refused = self.current().is_some_and(|line| number < line.oldest);
+            if opened.is_ok() || !refused {
+                return opened;
+            }
+        }
+        let Some(line) = self.current() else {
+            return Err(NotOpened::Bucket(self.unread("it changed meanwhile")));
+        };
+        let at = format!("the witness's copy of {}", path.filename().unwrap_or("it"));
+        let opening = Opening::Sealed {
+            name: name(),
+            key: self.key(&at, number, line).await?,
+            at,
+            limit,
+            above: false,
+        };
+        open_aside(opening, object).await.map(|(ltx, _)| ltx)
+    }
+
+    /// Whether the bytes under a segment's name in the bucket count as that segment:
+    /// not in an app that takes such an object no more, though they are those that
+    /// were to land, nor while this node cannot tell. Whoever drops a copy because
+    /// of them asks.
+    pub(crate) fn counts(&self, object: &[u8]) -> bool {
+        if !self.on() {
+            return true;
+        }
+        if self.blocked() {
+            return false;
+        }
+        match self.known().stands {
+            Stands::Plain => Self::number_of(object).is_none(),
+            Stands::Sealed(line) => object::refuses(&line, Self::number_of(object)).is_none(),
+            Stands::Unread => false,
+        }
+    }
+
+    /// Whether a name that is taken says nothing yet: in a sealed app, what is
+    /// there may be an object the app takes no more, sent by a node that was
+    /// paused across the end of a rotation. Whoever relies on it asks
+    /// [`Self::takes`] first.
+    pub(crate) fn looks_first(&self) -> bool {
+        self.on() && self.current().is_some()
+    }
+
+    /// Whether the app takes the object at `location`, by its first bytes. They
+    /// prove nothing: only that it is not one that no reader would open.
+    pub(crate) async fn takes(
+        &self,
+        store: &dyn ObjectStore,
+        location: &StorePath,
+    ) -> object_store::Result<bool> {
+        let range = 0..sealed::PEEK_LEN as u64;
+        let first = store.get_range(location, range).await?;
+        let under = match sealed::peek(&first) {
+            Ok(Form::Sealed { number, .. }) => Some(number),
+            Ok(Form::Plain) => None,
+            Err(_) => return Ok(false),
+        };
+        let line = self.current();
+        Ok(line.is_none_or(|line| object::refuses(&line, under).is_none()))
     }
 
     /// Keeps the furthest line seen in the data directory, `app_folder` being
@@ -358,6 +537,11 @@ impl Sealing {
             .join(encode(root.tenant()))
             .join(encode(root.app()));
         let _ = self.seen.set((file, app_folder.to_owned()));
+    }
+
+    /// Asks `peers` for the lines that live nodes saw.
+    pub(super) fn ask_peers(&self, peers: PeersSeen) {
+        let _ = self.peers.set(peers);
     }
 
     fn known(&self) -> std::sync::MutexGuard<'_, Known> {
@@ -394,7 +578,7 @@ impl Sealing {
 
     /// What a heartbeat says: whether the node announces the word, and its
     /// line. Nothing, as before there was one, while an app cannot be sealed.
-    pub(super) fn said(&self) -> (bool, Option<SealedState>) {
+    pub(crate) fn said(&self) -> (bool, Option<SealedState>) {
         if !self.on() {
             return (false, None);
         }
@@ -411,6 +595,8 @@ impl Sealing {
                 oldest: line.oldest,
                 used: line.used.word().into(),
             }),
+            // Counted only while an app can be sealed.
+            seals: known.writing.seals().filter(|_| self.config.on),
             lacks: known
                 .block
                 .as_ref()
@@ -431,7 +617,7 @@ impl Sealing {
     /// in that epoch. What a node knew before a lapse does not count: it may
     /// have missed the end of a rotation or of a conversion, and would
     /// acknowledge what is refused by then.
-    pub(super) async fn gate(&self, epoch: u64) -> Result<(), OwnershipError> {
+    pub(crate) async fn gate(&self, epoch: u64) -> Result<(), OwnershipError> {
         if !self.on() {
             return Ok(());
         }
@@ -483,6 +669,9 @@ impl Sealing {
             self.settle(epoch, began, false, (Verdict::Refuse(block), denied), false);
             return Ok(true);
         }
+        // Before the bucket is asked: a line that another node had seen by then
+        // is not ahead of the one that the bucket has now.
+        let peers = self.peers.get().map_or_else(Vec::new, |peers| peers());
         let asked = tokio::time::timeout(self.attempt * ATTEMPTS, self.ask(whole, met)).await;
         let (found, floor, there) = match asked {
             Ok(Ok(answers)) => answers,
@@ -490,7 +679,7 @@ impl Sealing {
             Err(_) => return self.no_answer("no answer in the time that the lease leaves"),
         };
         let denied = floor.filter(|_| matches!(found, Err(StateKeyError::Bucket(_))));
-        let verdict = self.judge(epoch, found, floor);
+        let verdict = self.judge(epoch, found, floor, peers);
         if let Verdict::Fine(_, Some((line, _))) = &verdict {
             self.write_seen(*line).await;
         }
@@ -563,27 +752,34 @@ impl Sealing {
     }
 
     /// What an answer of the bucket means, given what is known. `floor`: what
-    /// the app's upgrade floor says, if that was asked ([`Self::floor`]).
+    /// the app's upgrade floor says, if that was asked ([`Self::floor`]). `peers`:
+    /// the lines that live nodes say they saw, with their ids.
     fn judge(
         &self,
         epoch: u64,
         found: Result<Option<Stand>, StateKeyError>,
         floor: Option<Marked>,
+        peers: Vec<(Current, String)>,
     ) -> Verdict {
         let known = self.known();
         let (line, key) = match found {
             Ok(Some(found)) => found,
             // Not sealed, unless it was: `current` never goes away.
             Ok(None) => {
+                // Its own first: of the two, it is the one that nobody else wrote.
                 return match known.furthest {
-                    Some(seen) => Verdict::Refuse(self.behind(None, seen)),
+                    Some(seen) => Verdict::Refuse(self.behind(None, seen, &[])),
+                    None if !peers.is_empty() => {
+                        Verdict::Refuse(self.behind(None, furthest(&peers), &peers))
+                    }
                     None if floor == Some(Marked::Sealed) => Verdict::Refuse(self.gone()),
                     None => Verdict::Fine(Stands::Plain, None),
                 };
             }
             Err(StateKeyError::Bucket(e)) => {
                 let block = Block::new("denied", format!("{} is not served: {e}", self.app));
-                let seen = known.furthest.filter(|seen| seen.used > Use::Unused);
+                let mut saw = known.furthest.iter().chain(peers.iter().map(|(l, _)| l));
+                let saw = saw.any(|line| line.used > Use::Unused);
                 let sealed = matches!(known.stands, Stands::Sealed(_));
                 match floor {
                     Some(Marked::Never) => {
@@ -592,7 +788,7 @@ impl Sealing {
                         if let Some(block) = known.of_the_line() {
                             return Verdict::RefuseIfItLasts(block.clone());
                         }
-                        if seen.is_none() {
+                        if !saw {
                             return Verdict::NeverSealed(denied_warning(&self.app, &e));
                         }
                     }
@@ -623,7 +819,12 @@ impl Sealing {
         // Checked or not: whoever lacks its key cannot tell a real one from
         // another, and neither goes back.
         if let Some(seen) = known.furthest.filter(|seen| line.is_behind(seen)) {
-            return Verdict::Refuse(self.behind(Some(line), seen));
+            return Verdict::Refuse(self.behind(Some(line), seen, &[]));
+        }
+        let mut peers = peers;
+        peers.retain(|(seen, _)| line.is_behind(seen));
+        if !peers.is_empty() {
+            return Verdict::Refuse(self.behind(Some(line), furthest(&peers), &peers));
         }
         let sealed = line.used > Use::Unused;
         let key = match key {
@@ -712,7 +913,7 @@ impl Sealing {
                             "version",
                             format!(
                                 "{} is encrypted in the bucket, and this version ({}) reads such \
-                                 history but does not write it: the app needs {} or later",
+                                 history but does not write all of it: the app needs {} or later",
                                 self.app,
                                 crate::VERSION,
                                 wasmkeep_cluster::upgrade::STATE_SEALING_RELEASE
@@ -733,6 +934,12 @@ impl Sealing {
                 known.waiting = Some((since, block));
             }
         }
+        // Whatever the verdict was.
+        let number = match known.stands {
+            Stands::Sealed(line) => Some(line.number),
+            Stands::Plain | Stands::Unread => None,
+        };
+        known.writing.set(number);
         known.epoch = Some(epoch);
         known.began = Some(began);
         known.whole = whole;
@@ -790,22 +997,44 @@ impl Sealing {
         )
     }
 
-    fn behind(&self, line: Option<Current>, seen: Current) -> Block {
+    /// `peers`: the live nodes that saw a later line, `seen` being the furthest;
+    /// none if this node did.
+    fn behind(&self, line: Option<Current>, seen: Current, peers: &[(Current, String)]) -> Block {
         let line = line.map_or_else(
             || "is not there, or is `none`".into(),
             |l| format!("says `{}`", l.shown()),
         );
-        let file = self.seen.get().map_or_else(String::new, |(file, _)| {
-            format!(
-                ". If it was written again on purpose, and is right, stop this node, remove {} \
-                 and start it",
-                file.display()
-            )
-        });
+        let right = ". If it was written again on purpose, and is right,";
+        let (by, file) = if peers.is_empty() {
+            let file = self.seen.get().map_or_else(String::new, |(file, _)| {
+                format!(
+                    "{right} stop this node, remove {} and start it",
+                    file.display()
+                )
+            });
+            ("this node".to_owned(), file)
+        } else {
+            // It is their memory that stands against the line.
+            let mut nodes: Vec<_> = peers.iter().map(|(_, node)| node.as_str()).collect();
+            nodes.sort_unstable();
+            let nodes = nodes.join(", ");
+            let encode = wasmkeep_storage::encode_segment;
+            let file = format!(
+                "{SEEN_FOLDER}/{}/{}",
+                encode(self.root.tenant()),
+                encode(self.root.app())
+            );
+            let advice = format!(
+                "{right} do this on each of the live nodes that saw a later one ({nodes}): stop \
+                 it, remove {file} under its data directory and start it. This node then goes on \
+                 by itself"
+            );
+            (format!("live node {nodes}"), advice)
+        };
         Block::new(
             "went-back",
             format!(
-                "{} is not served: its {}current {line}, and this node saw `{}` before. It only \
+                "{} is not served: its {}current {line}, and {by} saw `{}` before. It only \
                  moves forward, so an older one was put back or it was deleted{file}",
                 self.app,
                 self.folder,
@@ -884,18 +1113,12 @@ impl Sealing {
             );
             return Err(self.met("keys-gone", path, number, why));
         };
-        if number < line.oldest {
-            return Err(corrupt(
-                path,
-                format!(
-                    "sealed under data key {number}, and the app takes none below {}",
-                    line.oldest
-                ),
-            ));
+        if let Some(why) = object::refuses(&line, Some(number)) {
+            return Err(corrupt(path, format!("it {why}")));
         }
         Ok(Opening::Sealed {
             name: name(),
-            path: path.clone(),
+            at: path.to_string(),
             key: self.key(path, number, line).await?,
             limit,
             above: number > line.number,
@@ -912,7 +1135,7 @@ impl Sealing {
     /// The data key of the number that the object at `path` names.
     async fn key(
         &self,
-        path: &StorePath,
+        path: &(impl std::fmt::Display + Sync),
         number: u64,
         line: Current,
     ) -> Result<Arc<DataKey>, NotOpened> {
@@ -1054,6 +1277,14 @@ impl Sealing {
     }
 }
 
+/// The furthest of `seen`, which is not empty: fields only go up, and a line that
+/// is not behind another is as good to name.
+fn furthest(seen: &[(Current, String)]) -> Current {
+    let first = seen[0].0;
+    seen.iter()
+        .fold(first, |a, (b, _)| if a.is_behind(b) { *b } else { a })
+}
+
 /// What a kept line is about: the bucket prefix, and the last restore of the
 /// whole app that this node knows of. A run made before a rotation, restored
 /// where the app was lost, starts from an earlier line, and what was seen of the
@@ -1128,8 +1359,25 @@ fn write_file(path: &Path, body: &[u8]) -> std::io::Result<()> {
 }
 
 impl Cluster {
+    /// The lines that other live nodes of this app say they checked, by the
+    /// heartbeats read last: what a node that never saw the app has to judge a line
+    /// by whose MAC it cannot check, or that is gone. It asks for nothing, and is
+    /// worth what the heartbeats are.
+    pub(super) fn seen_by_peers(&self) -> Vec<(Current, String)> {
+        let now = now_ms();
+        let peers = self.peers.read().unwrap_or_else(|p| p.into_inner());
+        let live = peers
+            .iter()
+            .filter(|(_, peer)| peer.app == self.serves && peer.believed_until_ms > now);
+        let seen = live.filter_map(|(id, peer)| {
+            let line = Current::seen(peer.sealed_seen.as_ref()?)?;
+            Some((line, id.clone()))
+        });
+        seen.collect()
+    }
+
     /// How this app's state is encrypted.
-    pub(crate) fn sealing(&self) -> &Sealing {
+    pub(crate) fn sealing(&self) -> &Arc<Sealing> {
         &self.sealing
     }
 

@@ -97,7 +97,7 @@ pub(crate) trait WitnessCalls: Send + Sync + std::fmt::Debug {
     fn append(
         &self,
         witness: Witness,
-        append: wire::Append,
+        append: WitnessAppend,
     ) -> BoxFuture<'static, Result<Answer, String>>;
     /// Tells `witness` the bucket holds `actor`'s tenure `generation` up
     /// to `at`.
@@ -287,19 +287,17 @@ pub(crate) struct PeerLevel {
     pub(crate) calls: Arc<dyn WitnessCalls>,
 }
 
-/// What a segment of the backlog keeps until it lands: its key and bytes,
-/// and its charge on the node's upload budget.
+/// What a segment of the backlog keeps until it lands: its object, the one the
+/// witness was asked to hold, and its charge on the node's upload budget.
 struct Queued {
-    key: String,
-    bytes: Vec<u8>,
+    object: HistoryObject,
     _permit: BudgetPermit,
 }
 
 impl std::fmt::Debug for Queued {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Queued")
-            .field("key", &self.key)
-            .field("bytes", &self.bytes.len())
+            .field("object", &self.object)
             .finish_non_exhaustive()
     }
 }
@@ -731,33 +729,30 @@ impl Peer {
         &self,
         lease: &LeaseView,
         segment: Segment,
-        key: String,
-        bytes: Vec<u8>,
+        object: HistoryObject,
         position: Position,
         permit: BudgetPermit,
     ) -> Result<(), ReplicaError> {
         let txid = segment.id.txid;
-        let append = wire::Append {
-            actor: self.actor.clone(),
-            generation: segment.id.generation,
-            segment: wire_position(segment.id),
-            parent: wire::Position {
+        let append = object.append(
+            self.actor.clone(),
+            wire_position(segment.id),
+            wire::Position {
                 generation: segment.parent_generation,
                 txid: txid.saturating_sub(1),
             },
-            bytes: bytes.clone(),
-        };
+        );
         // Subscribed before anything can change: no landing is missed.
         let mut changes = self.shared.changed.subscribe();
         // A segment the witness could never hold within the level is not
         // sent: it waits for the bucket, as after "no room".
-        let fits = bytes.len() <= wire::ACTOR_BYTES;
+        let fits = object.len() <= wire::ACTOR_BYTES;
         let (ended, owed, late, naming, witness) = {
             let mut queue = self.shared.queue();
             if let Some(reason) = queue.stopped() {
                 return Err(ReplicaError::Bucket(reason.to_owned()));
             }
-            let len = bytes.len();
+            let len = object.len();
             let now = self.shared.now_ms();
             queue.push(
                 txid,
@@ -765,8 +760,7 @@ impl Peer {
                 len,
                 now,
                 Queued {
-                    key,
-                    bytes,
+                    object,
                     _permit: permit,
                 },
             );
@@ -933,11 +927,9 @@ async fn upload(
             if queue.stopped().is_some() {
                 return;
             }
-            queue
-                .front()
-                .map(|(txid, q)| (txid, q.key.clone(), q.bytes.clone()))
+            queue.front().map(|(txid, q)| (txid, q.object.clone()))
         };
-        let Some((txid, key, bytes)) = next else {
+        let Some((txid, object)) = next else {
             if changes.changed().await.is_err() {
                 return;
             }
@@ -945,7 +937,7 @@ async fn upload(
         };
         // A check, not an advance: the backlog decides what the landing
         // acknowledges, under its own lock.
-        let sent = target.put_bounded(&key, bytes, "segment", None).await;
+        let sent = target.put_bounded(object, "segment", None).await;
         let outcome = match sent {
             Err(e) => Err(e.to_string()),
             Ok(()) => {
@@ -1513,8 +1505,8 @@ impl Replica {
     /// [`Self::ship`] at this level: the segment queued for the bucket and
     /// appended to the witness, acknowledged as the module says.
     pub(super) async fn ship_peer(&mut self, changes: &Changes) -> Result<(), ReplicaError> {
-        let (segment, bytes) = self.segment_for(changes).await?;
-        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let (segment, object) = self.segment_for(changes).await?;
+        let len = u64::try_from(object.len()).unwrap_or(u64::MAX);
         let permit = crate::actor::reserve_upload(&self.app, len).await?;
         let position = position_of(segment.id, changes.post_apply);
         // As an inline upload: failed until acknowledged, so a write cut
@@ -1525,14 +1517,7 @@ impl Replica {
             return Err(ReplicaError::Local("no witness".into()));
         };
         let held = peer
-            .hold(
-                &self.lease,
-                segment,
-                segment_key(&segment),
-                bytes,
-                position,
-                permit,
-            )
+            .hold(&self.lease, segment, object, position, permit)
             .await;
         self.in_flight = None;
         if let Err(e) = held {
