@@ -2,6 +2,11 @@
 
 [All versions](../../CHANGELOG.md)
 
+**Upgrade soon if you restored a shard of a sharded key-value map, or if you run
+`wasmkeep feed` with `--secrets-key`.** The first fix is in the SDKs: build and
+deploy your app again with the new one. No format changes: move one node at a
+time, from 0.18.1 or 0.17.6.
+
 ### Breaking changes
 
 ### Added
@@ -49,12 +54,20 @@
 - **`wasmkeep backup create --cache` creates its directory for your account
   alone.** Its files already were
   ([#1001](https://github.com/WasmKeep/wasmkeep/pull/1001)).
+- **A client that opens a WebSocket just as its actor moves to another node, or as
+  its node drains or loses its lease, is told to try again** (`503` with
+  `Retry-After`). Before, its socket could open and close at once with 1008,
+  `unavailable`, which some client libraries take as final
+  ([#1000](https://github.com/WasmKeep/wasmkeep/pull/1000)).
+- **A channel is always reported closed with the code its actor gave.** Rarely, on
+  a loaded node, a client got 1006 and no reason instead, for example for a grant
+  that was revoked (4403) ([#1003](https://github.com/WasmKeep/wasmkeep/pull/1003)).
+- **A move no longer closes an actor's sockets for a node that may be dead:** it
+  waits while the target's heartbeat has expired in the view of the node that
+  holds the actor ([#993](https://github.com/WasmKeep/wasmkeep/pull/993)).
 - **On a bucket slower than 250 ms, a request that reaches another node than its
   actor's no longer waits twice,** and a new actor can again wake on a lighter
   node ([#987](https://github.com/WasmKeep/wasmkeep/pull/987)).
 - **A request kept for a takeover gets its `503` when its wait ends,** also while
   a slow bucket holds a read. Before, it could wait longer, or be sent on by a
   node that was stopping ([#987](https://github.com/WasmKeep/wasmkeep/pull/987)).
-- **A move no longer closes an actor's sockets for a node that may be dead:** it
-  waits while the target's heartbeat has expired in the view of the node that
-  holds the actor ([#993](https://github.com/WasmKeep/wasmkeep/pull/993)).
