@@ -1,165 +1,381 @@
-# Your first actor in 10 minutes
+# Your first hour
 
-You will write a small actor in Rust, build it into a WebAssembly component,
-serve it with WasmKeep, and see its state survive a restart.
+You will install WasmKeep, write a small app, run it, change it and restart
+it. Then you will run it on three nodes, kill the one that holds your data, see
+the data come back, and restore a backup somewhere else. One binary and one app
+from start to end, and nothing to clone.
 
-Commands assume Linux; on macOS, build the server from source (step 1).
+You need Linux (x86_64 or aarch64, glibc 2.28 or newer) and `curl`, then:
 
-**The fast path:** `wasmkeep new` writes a
-project that builds and runs as it is, with its `wasmkeep.toml`, a README,
-a `.gitignore` and an `.env.local` example
-([starting a project](#starting-a-project-with-wasmkeep-new) below):
+- for an app in Rust, [rustup](https://rustup.rs) with Rust 1.97 or later;
+- for an app in TypeScript, Node.js 22 or later;
+- from step 6, [uv](https://docs.astral.sh/uv/) or `pip`, for a local bucket.
 
+On macOS there is no binary yet: do steps 2 to 5 with [the toolchain
+image](../deploy/toolchain.md#on-macos), or [build from
+source](#building-from-source). On Windows, use Linux in WSL 2; we have not
+tested it.
+
+## 1. Install and verify
+
+<!-- test: download -->
 ```bash
-wasmkeep new hits --lang rust && cd hits
-rustup target add wasm32-wasip2
-wasmkeep dev
+v=0.18.3
+f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
+for file in "$f" SHA256SUMS; do
+  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$file"
+done
 ```
 
-This page builds an actor by hand instead, to show every part.
-
-## 1. Get WasmKeep
-
-Install the `wasmkeep` binary from a release, as in
-[Install](../../README.md#install) (Linux, x86_64 or aarch64), and check it
-answers:
-
+<!-- test: install -->
 ```bash
+grep "  $f\$" SHA256SUMS | sha256sum -c - && tar xzf "$f"
+mkdir -p ~/.local/bin && install -m 755 "${f%.tar.gz}/wasmkeep" ~/.local/bin/
+export PATH="$HOME/.local/bin:$PATH"
 wasmkeep --version
 ```
 
-On macOS, or to run the server from source: `git clone
-https://github.com/wasmkeep/wasmkeep`, then `cargo build --release -p
-wasmkeep-cli` in it writes `target/release/wasmkeep`.
+You should see `OK` after the file's name, then the version. The checksum finds
+a damaged download. To check who built the file, [verify its
+signature](../deploy/single-node.md#1-install-the-binary) too.
 
-To build the actor you need [rustup](https://rustup.rs) with Rust 1.97 or
-later, and the WebAssembly target:
+## 2. Make an app
 
+In Rust:
+
+<!-- test: new-rust -->
 ```bash
+wasmkeep new hits --lang rust && cd hits
 rustup target add wasm32-wasip2
 ```
 
-## 2. Create the actor
+Or in TypeScript:
 
-An actor is a Rust library compiled to a component. Create it anywhere
-outside a clone of WasmKeep, and add the SDK from crates.io:
-
+<!-- test: new-typescript -->
 ```bash
-cargo new --lib visits && cd visits
-cargo add wasmkeep-sdk
+wasmkeep new hits --lang typescript && cd hits
+npm install
 ```
 
-`cargo add` takes the newest version: the SDK carries the version of the
-server it is released with, so keep the two the same
-(`cargo add wasmkeep-sdk@VERSION`, with the number `wasmkeep --version`
-prints). Add to `Cargo.toml`:
+The app is `my-team/hits` (`wasmkeep.toml` says so). It has one class,
+`counter`. A class is a program; each name you give it is an **actor**, with
+its own SQLite database, that handles one request at a time.
 
-```toml
-[lib]
-crate-type = ["cdylib"]
+## 3. Run it
 
-# Keeps the component small, as in every example.
-[profile.release]
-opt-level = "s"
-strip = true
-lto = true
-codegen-units = 1
+<!-- test: dev -->
+```bash
+wasmkeep dev
 ```
 
-Replace `src/lib.rs` with:
+It builds the app and serves it on port 8080. The first build takes a minute or
+so. Leave it running, and open a **second terminal** in the same directory (run
+the `export PATH` line of step 1 there too, if it does not find `wasmkeep`):
 
-```rust
-use wasmkeep_sdk::http::{self, IncomingRequest, ResponseOutparam};
-use wasmkeep_sdk::{Actor, Value, params, storage};
+<!-- test: try -->
+```bash
+curl -X POST localhost:8080/actor/counter/alice   # 1
+curl -X POST localhost:8080/actor/counter/alice   # 2
+curl localhost:8080/actor/counter/bob             # 0, another actor
+```
 
-struct Visits;
+If port 8080 is taken, run `wasmkeep dev --listen 127.0.0.1:8090` and use that
+port.
 
-impl Actor for Visits {
-    // Runs once per actor (and again after you deploy a new version):
-    // create your tables here.
+## 4. Change the handler
+
+This counter counts requests. If an answer gets lost and the client asks again,
+the same hit counts twice. Give each hit an id, and it counts once however often
+it is sent. Replace the class; `wasmkeep dev` rebuilds it when the file is saved.
+In Rust:
+
+<!-- test: change-rust -->
+```bash
+cat > counter/src/lib.rs <<'END'
+use wasmkeep_sdk::http::{self, IncomingRequest, Method, ResponseOutparam};
+use wasmkeep_sdk::{Actor, SqlError, Value, params, storage};
+
+struct Counter;
+
+impl Actor for Counter {
+    /// Runs before an actor's first request, once for each version of the code.
     fn on_init() -> Result<(), String> {
-        storage::exec(
-            "CREATE TABLE IF NOT EXISTS visits (who TEXT NOT NULL)",
-            &[],
-        )
-        .map(drop)
-        .map_err(|e| e.to_string())
+        storage::exec("CREATE TABLE IF NOT EXISTS hits (id TEXT PRIMARY KEY)", &[])
+            .map(drop)
+            .map_err(|e| e.to_string())
     }
 }
 
-impl http::Guest for Visits {
-    fn handle(request: IncomingRequest, out: ResponseOutparam) {
-        // `/?who=alice` records a visit by alice.
-        let path = request.path_with_query().unwrap_or_default();
-        let who = path.split_once("who=").map_or("someone", |(_, w)| w);
+/// How many hits, and their ids.
+fn hits() -> Result<String, SqlError> {
+    let rows = storage::query("SELECT id FROM hits ORDER BY rowid", &[])?;
+    let ids: Vec<&str> = rows
+        .values
+        .iter()
+        .filter_map(|row| row.first().and_then(Value::as_str))
+        .collect();
+    Ok(format!("{}: {}\n", ids.len(), ids.join(", ")))
+}
 
-        // Durable: the caller gets an answer only once the visit is safe.
-        let result = storage::exec_durable("INSERT INTO visits (who) VALUES (?1)", &params![who])
-            .and_then(|_| storage::query("SELECT count(*) AS n FROM visits", &[]));
-        match result {
-            Ok(rows) => {
-                let n = rows.get(0, "n").and_then(Value::as_i64).unwrap_or(0);
-                let body = format!("hello {who}, you are visitor number {n}\n");
-                http::respond(out, 200, "text/plain", body.as_bytes());
+impl http::Guest for Counter {
+    fn handle(request: IncomingRequest, out: ResponseOutparam) {
+        let answer = match request.method() {
+            Method::Get => hits(),
+            Method::Post => {
+                let id = http::read_body(&request, 100)
+                    .and_then(|body| String::from_utf8(body).ok())
+                    .unwrap_or_default();
+                if id.is_empty() {
+                    return http::respond(out, 400, "text/plain", b"send an id\n");
+                }
+                // Durable: answered only once the write is safe. An id that is
+                // already there changes nothing, so a retry is safe too.
+                storage::exec_durable("INSERT OR IGNORE INTO hits (id) VALUES (?1)", &params![id])
+                    .and_then(|_| hits())
             }
-            Err(e) => http::respond(out, 500, "text/plain", e.to_string().as_bytes()),
+            _ => return http::respond(out, 405, "text/plain", b"use GET or POST\n"),
+        };
+        match answer {
+            Ok(text) => http::respond(out, 200, "text/plain", text.as_bytes()),
+            Err(e) => {
+                eprintln!("storage: {e}");
+                http::respond(out, 500, "text/plain", b"internal error\n");
+            }
         }
     }
 }
 
-wasmkeep_sdk::export!(Visits);
+wasmkeep_sdk::export!(Counter);
+END
 ```
 
-Two traits, one macro:
+In TypeScript:
 
-- `Actor` holds the lifecycle hooks (`on_init`, `on_alarm`, and
-  `on_websocket_open`, `on_websocket_message`, `on_websocket_close`). All
-  are optional; by default an actor refuses WebSockets.
-- `http::Guest` is the request handler (standard `wasi:http`).
-- `export!` wires both into the component.
-
-## 3. Build it
-
+<!-- test: change-typescript -->
 ```bash
-cargo build --release --target wasm32-wasip2
+cat > src/counter.ts <<'END'
+import { defineActor, storage } from "@wasmkeep/sdk";
+
+/** How many hits, and their ids. */
+function hits(): string {
+  const ids = storage.query("SELECT id FROM hits ORDER BY rowid").map((row) => row.id);
+  return `${ids.length}: ${ids.join(", ")}\n`;
+}
+
+export default defineActor({
+  // Runs before an actor's first request, once for each version of the code.
+  init() {
+    storage.exec("CREATE TABLE IF NOT EXISTS hits (id TEXT PRIMARY KEY)");
+  },
+
+  fetch(req) {
+    if (req.method === "POST") {
+      const id = req.text();
+      if (!id || id.length > 100) return { status: 400, body: "send an id\n" };
+      // Durable: answered only once the write is safe. An id that is already
+      // there changes nothing, so a retry is safe too.
+      storage.execDurable("INSERT OR IGNORE INTO hits (id) VALUES (?)", id);
+    } else if (req.method !== "GET") {
+      return { status: 405, body: "use GET or POST\n" };
+    }
+    return hits();
+  },
+});
+END
 ```
 
-The component is `target/wasm32-wasip2/release/visits.wasm`, about
-100 KB, as the Rust counter, which uses the same release profile.
+The first terminal says `reloaded` when the new version runs. Then:
 
-## 4. Serve it
-
+<!-- test: ids -->
 ```bash
-wasmkeep serve --actor visits=target/wasm32-wasip2/release/visits.wasm
+curl -d hit-1 localhost:8080/actor/counter/alice   # 1: hit-1
+curl -d hit-2 localhost:8080/actor/counter/alice   # 2: hit-1, hit-2
+curl -d hit-2 localhost:8080/actor/counter/alice   # 2: hit-1, hit-2 (counted once)
 ```
 
-Every actor lives at `/actor/<class>/<name>/...`. The class is `visits`; the
-name is anything you like, and each name is a separate actor. In another
-terminal:
-
-```bash
-curl 'localhost:8080/actor/visits/home?who=alice'
-# hello alice, you are visitor number 1
-curl 'localhost:8080/actor/visits/home?who=bob'
-# hello bob, you are visitor number 2
-curl 'localhost:8080/actor/visits/about?who=carol'
-# hello carol, you are visitor number 1
-```
-
-`home` and `about` are two actors, each with its own SQLite database under
-`.wasmkeep/data/state/default/default/actors/visits/`, in the directory the server
-started in.
+The durable call (`exec_durable`, `execDurable`) is what lets the caller rely on
+the answer. A plain `exec` does not wait, and the last ones can be lost when a
+machine dies: [what saved means](../what-saved-means.md).
 
 ## 5. Restart it
 
-Stop the server with Ctrl-C, start it again with the same command, and:
+Stop `wasmkeep dev` with Ctrl-C in the first terminal, start it again, and read
+the actor from the second:
 
+<!-- test: after-restart -->
 ```bash
-curl 'localhost:8080/actor/visits/home?who=dave'
-# hello dave, you are visitor number 3
+curl localhost:8080/actor/counter/alice   # 2: hit-1, hit-2
 ```
 
-The count survived because it lives in the actor's database, not in memory.
+The hits are in the actor's database, under `.wasmkeep/dev`. Stop `wasmkeep dev`
+again: the rest uses the second terminal alone.
+
+This is enough to put the app on [one server](../deploy/single-node.md). The
+next steps are for an app that must outlive its server.
+
+## 6. Run it on three nodes
+
+A node is one `wasmkeep serve`. Nodes share a bucket, any store that speaks the
+S3 API [well enough](../deploy/buckets.md). Here it is
+[moto](https://github.com/getmoto/moto), a test server that keeps its buckets in
+memory. With uv:
+
+<!-- test: moto-uvx -->
+```bash
+mkdir -p .wasmkeep/cluster
+uvx --from 'moto[server]==5.2.5' moto_server -p 9000 > .wasmkeep/cluster/moto.log 2>&1 &
+echo $! > .wasmkeep/cluster/moto.pid
+```
+
+Or with pip, install it once (`pip install 'moto[server]==5.2.5'`), then:
+
+<!-- test: moto-pip -->
+```bash
+mkdir -p .wasmkeep/cluster
+moto_server -p 9000 > .wasmkeep/cluster/moto.log 2>&1 &
+echo $! > .wasmkeep/cluster/moto.pid
+```
+
+Make three buckets (one for the cluster, two for step 8), say where they are,
+and deploy the app to the first:
+
+<!-- test: deploy -->
+```bash
+curl -fs --retry 60 --retry-delay 1 --retry-connrefused -o /dev/null localhost:9000/moto-api/
+for bucket in hits hits-backup hits-restored; do
+  curl -X PUT -H 'Content-Length: 0' localhost:9000/$bucket
+done
+export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1 \
+  AWS_ENDPOINT=http://127.0.0.1:9000 AWS_ALLOW_HTTP=true
+wasmkeep deploy --bucket s3://hits
+```
+
+Start three nodes. Each has a name, a port for clients and a port for the other
+nodes:
+
+<!-- test: nodes -->
+```bash
+node() {  # node NAME PORT CLUSTER_PORT BUCKET
+  wasmkeep serve --app my-team/hits --bucket "s3://$4" --node-id "$1" \
+    --data-dir ".wasmkeep/cluster/$1" --listen "127.0.0.1:$2" --advertise "http://127.0.0.1:$2" \
+    --cluster-listen "127.0.0.1:$3" --cluster-advertise "https://127.0.0.1:$3" \
+    > ".wasmkeep/cluster/$1.log" 2>&1 &
+  echo $! > ".wasmkeep/cluster/$1.pid"
+}
+node a 8081 7481 hits
+node b 8082 7482 hits
+node c 8083 7483 hits
+for port in 8081 8082 8083; do
+  curl -fs --retry 60 --retry-delay 1 --retry-connrefused localhost:$port/_wasmkeep/ready
+done
+```
+
+You should see `ready` three times, after about 15 seconds: a node first checks
+that no other one uses its name. If you do not, the reason is at the end of
+`.wasmkeep/cluster/a.log`. The cluster starts empty: `wasmkeep dev` keeps its
+own data.
+
+Any node answers for any actor. `x-wasmkeep-node` names the one that runs it:
+
+<!-- test: cluster-ids -->
+```bash
+curl -d hit-1 localhost:8081/actor/counter/alice      # 1: hit-1
+curl -i -d hit-2 localhost:8082/actor/counter/alice   # x-wasmkeep-node: a, then 2: hit-1, hit-2
+```
+
+## 7. Kill the node that holds it
+
+Kill node `a` with no warning, and send a hit through node `b` at once:
+
+<!-- test: kill -->
+```bash
+kill -9 $(cat .wasmkeep/cluster/a.pid)
+curl -i -d hit-3 localhost:8082/actor/counter/alice
+```
+
+```text
+HTTP/1.1 503 Service Unavailable
+x-wasmkeep-outcome: unknown
+...
+
+the actor's node did not answer; the request may have run
+```
+
+This is the interruption: no other node may run `alice` until it is certain that
+`a` no longer does. Did `hit-3` count? Node `b` cannot know: `a` died with the
+request. (If it was not sent yet, the answer ends with `retry` instead.) The id
+settles it: send the same hit again until it is taken.
+
+<!-- test: retry -->
+```bash
+time curl -fs --retry 60 --retry-delay 1 -d hit-3 localhost:8082/actor/counter/alice
+```
+
+```text
+3: hit-1, hit-2, hit-3
+```
+
+It takes 15 to about 21 seconds after the node's last sign of life, then the time
+to restore the database from the bucket. Both hits that were answered are there,
+and `hit-3` counts once, however often `curl` sent it.
+
+## 8. Back up, and restore somewhere else
+
+The nodes keep running while a backup is made:
+
+<!-- test: backup -->
+```bash
+wasmkeep backup create --app my-team/hits --bucket s3://hits --to s3://hits-backup
+wasmkeep backup verify --from s3://hits-backup
+```
+
+Restore it into a bucket that has never seen this app, and start a node there:
+
+<!-- test: restore -->
+```bash
+wasmkeep backup restore --from s3://hits-backup --app my-team/hits --bucket s3://hits-restored
+node restored 8084 7484 hits-restored
+curl -fs --retry 60 --retry-delay 1 --retry-connrefused localhost:8084/_wasmkeep/ready
+curl localhost:8084/actor/counter/alice   # 3: hit-1, hit-2, hit-3
+```
+
+The backup holds the deployed code with the data, so the app runs at once. For
+real, put it in another account: [back up and
+restore](../deploy/backup-and-restore.md).
+
+## 9. Clean up
+
+<!-- test: cleanup -->
+```bash
+for name in b c restored moto; do kill $(cat .wasmkeep/cluster/$name.pid); done
+wait
+rm -rf .wasmkeep/cluster
+```
+
+moto kept the buckets in memory, so they are gone too.
+
+## What just happened
+
+- **One request at a time.** Requests to `alice` run one after another, so you
+  write no locks. Requests to other actors run in parallel.
+- **One owner.** Each actor runs on one node, and the others forward to it. The
+  bucket says which, and holds every actor's data.
+- **Idle actors leave memory.** After 30 s without a request an actor is put to
+  sleep; its next request wakes it.
+- **Limits.** The code runs in a sandbox: its own database, no files, no raw
+  sockets, 50 ms of CPU per request by default.
+
+## Next
+
+- [Your first app](first-app.md): a page and an API in front of a class that
+  clients cannot reach, with sign-in, secrets and a rollback.
+- [From one node to three](one-node-to-three.md): the cluster again, slower: its
+  status, a restart, a drain.
+- [One server](../deploy/single-node.md) and [three
+  nodes](../deploy/three-nodes.md): the same on real machines.
+- [Going to production](going-to-production.md): the checklist.
+- [Concepts](../concepts.md): alarms, WebSockets, calls between actors.
+- [Languages](../languages.md): Python, Go, C and Zig have SDKs too.
 
 ## Starting a project with `wasmkeep new`
 
@@ -168,20 +384,34 @@ wasmkeep new DIR --lang rust|typescript [--front] [--app TENANT/APP]
 ```
 
 It writes into `DIR` (created, or empty: anything else is refused) a class
-`counter`, one durable counter per actor, and with `--front` a front over
-it: a page and an API, the class then `internal`. Without a front the
-class is `open`, at `/actor/counter/<name>`. `[app]` is `--app`, or the
-tenant `my-team` and the directory's name: choose both before the first
-deploy. The templates are in the binary, so it needs no network; the
-README it writes has the commands (`rustup target add wasm32-wasip2` or
-`npm install`, then `wasmkeep dev`, then `wasmkeep deploy`), checked by
-`crates/wasmkeep-cli/tests/new_project.rs` for every variant.
+`counter`, a `wasmkeep.toml`, a README, a `.gitignore` and an
+`.env.local.example`.
 
-The SDK is pinned to the version of the `wasmkeep` that wrote the project:
-every release publishes the SDKs at its own version. A `wasmkeep` built from a clone pins
-the clone's version: until that version is on crates.io and npm, build
-against the clone's SDK instead (`<clone>` its absolute path), without
-editing the project:
+- Without `--front`, the class is `open`: any client reaches it at
+  `/actor/counter/<name>`. This page does that.
+- With `--front`, the project also has a **front**, a page and an API at `/`
+  that call the class. The class is then `internal`, and
+  `/actor/counter/<name>` answers 403.
+- `--app` names the app. The default is the tenant `my-team` and the
+  directory's name. Choose both before the first real deploy: nodes find the
+  app by them.
+
+The templates are in the binary, so it needs no network. The SDK is pinned to
+the version of the `wasmkeep` that wrote the project: upgrade the two together.
+
+### Building from source
+
+You need `git` and rustup:
+
+```bash
+git clone https://github.com/wasmkeep/wasmkeep && cd wasmkeep
+cargo build --release -p wasmkeep-cli
+mkdir -p ~/.local/bin && install -m 755 target/release/wasmkeep ~/.local/bin/
+```
+
+A `wasmkeep` built from a clone pins the clone's version of the SDK. Until that
+version is on crates.io and npm, build your project against the clone's SDK,
+without editing the project (`<clone>` is its absolute path):
 
 ```toml
 # .cargo/config.toml, in the project or any directory above it
@@ -189,43 +419,5 @@ editing the project:
 wasmkeep-sdk = { path = "<clone>/crates/wasmkeep-sdk" }
 ```
 
-and for TypeScript, `npm install <clone>/sdks/typescript` in
-place of `npm install` (run `npm ci` in the clone's `sdks/typescript`
-first). Other languages come later ([Languages](../languages.md)).
-
-## What just happened
-
-- **One event at a time.** Requests to `home` run one after another, in
-  arrival order, so `INSERT` then `SELECT` can never interleave with another
-  request to `home`. You write no locks. Requests to different actors run in
-  parallel.
-- **Hibernation.** After 30 s without events an actor is dropped from memory;
-  the next request brings it back in about a millisecond. Its database stays
-  on disk.
-- **Sandboxed.** The component can reach its own database, alarms, calls to
-  other actors, WebSockets, outbound HTTP, clocks, randomness and its
-  configuration (the `env` interface; the WASI environment stays empty),
-  and nothing else: no files, no sockets. What it prints (`println!`) goes
-  to the node's log.
-- **Limits.** Each event gets 50 ms of CPU (and 30 s of wall time), and each
-  of an actor's linear memories (at most two) is capped at 128 MiB, by
-  default. A guest that loops forever is
-  stopped and gets a 500; the server and other actors carry on.
-
-## Next
-
-- [Your first app](first-app.md): a front that
-  serves a page and an API over an internal class, run with `wasmkeep
-  dev`, deployed to a local bucket and rolled back.
-- [From one node to three](one-node-to-three.md): run three nodes on
-  your machine, kill one and watch its actors carry on.
-- `wasmkeep dev .` rebuilds and reloads your actor every time you save,
-  keeping its data.
-- [`examples/rate-limiter`](../../examples/rate-limiter) uses **alarms**:
-  code that runs later, at least once, even across restarts.
-- The release carries more to try without building:
-  [key-value and queues](../kv-and-queues.md) and
-  [workflows](../workflows.md), as classes your actor calls.
-- `wasmkeep_sdk::actors::call` lets one actor call another.
-- The design and its guarantees are in [Concepts](../concepts.md), with an
-  [overview](../overview.md) of the architecture.
+For TypeScript, run `npm install <clone>/sdks/typescript` in place of
+`npm install` (and first `npm ci` in the clone's `sdks/typescript`).

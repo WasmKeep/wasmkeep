@@ -22,7 +22,7 @@ git checkout reports the release it follows and its commit, such as
 
 Every command on this page that runs against the cluster can be tried on
 your machine first, against the local bucket of the previous tutorial.
-Do its steps 1 to 3 (the server, the counter and the bucket, with the
+Do its steps 1 to 3 (the clone, the counter and the bucket, with the
 `AWS_*` variables set), stopping before the deploy. Then, from the
 clone's directory, make a working directory with the counter, a secrets
 key and a first deploy:

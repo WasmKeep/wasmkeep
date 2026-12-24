@@ -100,6 +100,14 @@ need() {
   done
 }
 
+# The `wasmkeep` a page asks the reader to have installed: this checkout's,
+# first on PATH.
+build_wasmkeep() {
+  cargo build --release --locked -p wasmkeep-cli
+  export PATH="$PWD/target/release:$PATH"
+  [ "$(command -v wasmkeep)" = "$PWD/target/release/wasmkeep" ] || fail "wasmkeep is not the one just built"
+}
+
 # Fail unless nothing listens on these TCP ports on 127.0.0.1.
 ports_free() {
   local port

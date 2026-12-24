@@ -83,7 +83,7 @@ root's: run it as yourself, with a home and a Cargo directory it can
 write:
 
 ```bash
-docker run --rm -v "$PWD:/src" -w /src --user "$(id -u):$(id -g)" \
+docker run --rm -it -v "$PWD:/src" -w /src -p 8080:8080 --user "$(id -u):$(id -g)" \
   -e HOME=/tmp -e CARGO_HOME=/tmp/cargo \
   ghcr.io/wasmkeep/toolchain:$v wasmkeep dev --listen 0.0.0.0:8080
 ```
@@ -93,6 +93,27 @@ the commands above: `-v wasmkeep-cargo:/usr/local/cargo/registry` (Podman)
 or `-v wasmkeep-cargo:/tmp/cargo` (Docker, with the `CARGO_HOME` above),
 and `-v wasmkeep-npm:/root/.npm` (Podman) or `-v wasmkeep-npm:/tmp/.npm`
 (Docker).
+
+## On macOS
+
+There is no macOS binary yet. With Docker Desktop or Podman, one function gives
+you the same commands, in the current directory:
+
+```bash
+wasmkeep() {
+  docker run --rm -it -v "$PWD:/src" -w /src -p 8080:8080 \
+    -v wasmkeep-cargo:/usr/local/cargo/registry \
+    ghcr.io/wasmkeep/toolchain:$v wasmkeep "$@"
+}
+wasmkeep new hits --lang rust && cd hits
+wasmkeep dev --listen 0.0.0.0:8080
+```
+
+Only one of these can hold port 8080 at a time. This follows steps 2 to 5 of
+[your first hour](../tutorials/first-actor.md) (in TypeScript, run `npm install`
+the same way first). The project is the same as on Linux: deploy it to a Linux
+server. We have not run this on a Mac. On Windows, use WSL 2 with the Linux
+binary; that is not tested either.
 
 ## Or as the project's build commands
 

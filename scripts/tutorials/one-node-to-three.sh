@@ -37,11 +37,8 @@ trap stop_all EXIT
 trap 'exit 143' TERM
 on_fail show_logs
 
-# 1. The server (`clone` is this checkout).
-run build-server
-expect_status 0
-expect '^wasmkeep [0-9]'
-[ "$(command -v wasmkeep)" = "$PWD/target/release/wasmkeep" ] || fail "wasmkeep is not the one just built"
+# 1. The server, installed (`clone` is this checkout).
+build_wasmkeep
 
 # 2. The counter. (Checked after the first cargo command, which installs
 # the toolchain rust-toolchain.toml names, with its targets.)

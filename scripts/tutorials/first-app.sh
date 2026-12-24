@@ -46,10 +46,7 @@ trap 'exit 143' TERM
 on_fail show_logs
 
 # 1. The server.
-run build-server
-expect_status 0
-expect '^wasmkeep [0-9]'
-[ "$(command -v wasmkeep)" = "$root/target/release/wasmkeep" ] || fail "wasmkeep is not the one just built"
+build_wasmkeep
 rustup target list --installed 2>/dev/null | grep -qx wasm32-wasip2 \
   || skip "the wasm32-wasip2 Rust target is not installed (rustup target add wasm32-wasip2)"
 

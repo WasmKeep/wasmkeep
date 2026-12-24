@@ -165,7 +165,7 @@ repository rules, not elapsed time:
   before the upload (`scripts/filter-sarif.py`).
 - **Nightly only**: every simulation for 20,000 seeds, the toolchain image,
   and the tutorials, run as written. `./scripts/test-tutorials.sh`
-  runs each page in `docs/tutorials/` that has a test in
+  runs each page in `docs/tutorials/`, `docs/build/` or `docs/deploy/` that has a test in
   `scripts/tutorials/` (the blocks marked `<!-- test: ID -->`, as a reader
   pastes them) and checks the output the page promises. Run it when you
   change a tutorial or the commands it uses; it skips a tutorial whose
@@ -199,7 +199,9 @@ repository rules, not elapsed time:
 
 ## Pull requests
 
-- Branch from `main`, keep the change small, and expect a squash merge.
+- Branch from `main`, keep the change small, and expect a squash merge. The
+  maintainers' own changes land in batches: several reviewed changes, tested
+  together, in one pull request.
 - Use [Conventional Commits](https://www.conventionalcommits.org) for the title,
   e.g. `feat(runtime): pre-compile components to the cache`.
 - A change that users notice has an entry in `docs/changelog/unreleased.md`, one

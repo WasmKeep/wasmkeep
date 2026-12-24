@@ -7,7 +7,7 @@
 
 # Getting started
 
-- [Your first actor](tutorials/first-actor.md)
+- [Your first hour](tutorials/first-actor.md)
 - [Your first app](tutorials/first-app.md)
 - [A React app](build/react.md)
 - [From one node to three](tutorials/one-node-to-three.md)
@@ -52,6 +52,7 @@
 - [Before you encrypt an app's state](deploy/encrypted-state.md)
 - [Load balancer, WAF and routing](deploy/front-door.md)
 - [Back up and restore the bucket](deploy/backup-and-restore.md)
+- [What it costs to run](deploy/cost.md)
 - [The toolchain image](deploy/toolchain.md)
 - [Upgrade a cluster to 0.15.0](deploy/upgrading-to-0.15.md)
 - [Upgrade a cluster to 0.16.0](deploy/upgrading-to-0.16.md)

@@ -6,12 +6,68 @@ toolchains support WasmKeep's WASI 0.2 component interfaces.**
 WasmKeep is a self-hosted platform for *actors*: small programs that each own a
 piece of state (a chat room, a user's session, a game lobby, a rate limit, a
 device) and handle one event at a time. Each actor is a WebAssembly component
-with its own SQLite database. Actors that are idle leave memory and come back in
-about a millisecond when the next request arrives, so a single server can keep
-far more of them than fit in memory.
+with its own SQLite database. Think **Cloudflare Durable Objects, but for
+standard Wasm components, on your own machines.**
 
-Think **Cloudflare Durable Objects, but for standard Wasm components, on your
-own machines.**
+[Documentation](https://docs.wasmkeep.dev) ·
+[Your first hour](docs/tutorials/first-actor.md) ·
+[What it is good for today](#what-it-is-good-for-today) (alpha) ·
+[Changelog](CHANGELOG.md)
+
+## Start here
+
+On Linux, x86_64 or aarch64 (glibc 2.28 or newer). Get the binary:
+
+<!-- test: download -->
+```bash
+v=0.18.3
+f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
+for file in "$f" SHA256SUMS; do
+  curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$file"
+done
+```
+
+<!-- test: install -->
+```bash
+grep "  $f\$" SHA256SUMS | sha256sum -c - && tar xzf "$f"
+mkdir -p ~/.local/bin && install -m 755 "${f%.tar.gz}/wasmkeep" ~/.local/bin/
+export PATH="$HOME/.local/bin:$PATH"
+wasmkeep --version
+```
+
+Make an app in Rust ([in TypeScript](docs/tutorials/first-actor.md#2-make-an-app)
+too) and run it:
+
+<!-- test: new-rust -->
+```bash
+wasmkeep new hits --lang rust && cd hits
+rustup target add wasm32-wasip2
+```
+
+<!-- test: dev -->
+```bash
+wasmkeep dev
+```
+
+In a second terminal:
+
+<!-- test: try -->
+```bash
+curl -X POST localhost:8080/actor/counter/alice   # 1
+curl -X POST localhost:8080/actor/counter/alice   # 2
+curl localhost:8080/actor/counter/bob             # 0, another actor
+```
+
+**[Your first hour](docs/tutorials/first-actor.md)** goes on from here, with the
+same app and nothing to clone: change the code, restart it, run it on three
+nodes, kill the one that holds your data and see the data come back, then
+restore a backup somewhere else. Then put the app on
+[one server](docs/deploy/single-node.md): no account, and from 0.19 no bucket.
+
+On macOS and Windows there is no binary yet:
+[what to do there](docs/deploy/toolchain.md#on-macos). Every file of a release
+is signed: [check the signature](docs/deploy/single-node.md#1-install-the-binary).
+Other ways to install, and an SDK for each language: [below](#install).
 
 > **Status: alpha.** What works today: actors with their own SQLite
 > database, one-event-at-a-time execution, hibernation, alarms that fire at
@@ -49,8 +105,10 @@ own machines.**
   to it. No separate database to run, size or connect to.
 - **Cheap when idle.** An idle actor's Wasm instance is released: it costs
   disk, plus a little host state for any open WebSocket. It wakes in about
-  a millisecond, with its data, its pending alarm and even its open
-  WebSockets.
+  a millisecond on the node that holds its data (measured before 0.1.0), with
+  its pending alarm and even its open WebSockets. In a cluster, a wake first
+  takes the actor's ownership in the bucket: 116 ms at the median on three
+  servers ([measured](docs/benchmarks.md#durable-counter-writes-and-wake-from-idle)).
 - **Languages with WASI 0.2 component toolchains.** Actors implement
   WasmKeep's component interfaces; an app can be polyglot, its actors in
   different languages calling each other. SDK capabilities and runtime
@@ -102,10 +160,11 @@ own machines.**
 - **Companies that need on-premises or sovereign deployments**: everything
   runs on your hardware, and replication goes to any S3-compatible bucket
   (AWS S3, Cloudflare R2, MinIO, Ceph...).
-- **SaaS products that run customer code**: plugins and automations, each
-  with its own state and resource limits. Alpha: run code you trust; the
-  sandbox protects the host from buggy actors but is not yet a promise
-  against a determined, hostile tenant ([security model](docs/security.md)).
+- **SaaS products with a state for each customer**: automations, limits,
+  sessions, each with its own database and resource limits, in code you wrote.
+  Code your customers write is not for today: the sandbox protects the host
+  from buggy actors, and is not yet a promise against a hostile one
+  ([security model](docs/security.md)).
 - **Edge and IoT deployments**: a single small binary per site.
 
 It is not a replacement for Postgres and stateless servers: it is for the
@@ -118,7 +177,7 @@ two and walks through each pattern.
 
 | | Language of your code | Stateful actors | Self-hosted, with failover | Wake / cold start |
 | --- | --- | --- | --- | --- |
-| **WasmKeep** | Any WASI 0.2 component (Rust, TypeScript, Python, C, Zig, Go today) | Yes, SQLite per actor | Yes: nodes on one S3 bucket, actors free on another node 15 to about 21 s after a node dies, then the restore | ~1 ms wake, ~20 µs instantiate (measured before 0.1.0) |
+| **WasmKeep** | Any WASI 0.2 component (Rust, TypeScript, Python, C, Zig, Go today) | Yes, SQLite per actor | Yes: nodes on one S3 bucket, actors free on another node 15 to about 21 s after a node dies, then the restore | ~1 ms wake on one node, 116 ms in a three-server cluster (median); ~20 µs instantiate |
 | Cloudflare Workers + Durable Objects | JS/TS; Rust, Python and others via Wasm inside a JavaScript isolate | Yes | The managed platform: no. `workerd`: yes since December 2026, on one bucket ([experimental](https://workerd.dev/docs/cluster/)) | ms |
 | [celld](https://daily.dev/posts/celld-self-hosted-distributed-durable-objects-sxggesxkd.md) | JavaScript | Yes, SQLite per cell | Yes (alpha), S3 as coordinator | ~4 ms wake |
 | [Rivet](https://rivet.dev) | Mostly JS/TS | Yes | Yes | ms |
@@ -145,91 +204,40 @@ We want this comparison measured independently too: see the
 
 ## Install
 
-On Linux, x86_64 or aarch64 (glibc 2.28 or newer), download a release. Name
-the version: releases are pre-releases for now, so there is no `latest`.
+- **The binary**, for Linux: [Start here](#start-here).
+- **The container image**, for linux/amd64 and linux/arm64:
+  `ghcr.io/wasmkeep/wasmkeep:0.18.3`
+  ([running it](deploy/compose/README.md#the-image-on-its-own)). It serves apps;
+  it does not build them.
+- **The toolchain image**, `ghcr.io/wasmkeep/toolchain:0.18.3`, with `wasmkeep`
+  and the build tools of the languages: for macOS, or to install nothing else
+  ([how](docs/deploy/toolchain.md)).
+- **From source**: `git clone https://github.com/wasmkeep/wasmkeep && cd wasmkeep
+  && cargo build --release -p wasmkeep-cli`, with [rustup](https://rustup.rs).
+
+To try an actor with no toolchain at all, a release carries the counter example
+already built, signed like its other files:
 
 ```bash
-v=0.18.3
-f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
-curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
-tar xzf "$f" && sudo install -m 755 "${f%.tar.gz}/wasmkeep" /usr/local/bin/wasmkeep
-wasmkeep --version
-```
-
-Every file of a release is signed:
-[check a download](docs/deploy/single-node.md#1-install-the-binary) before
-you trust it. Or use the container image, `ghcr.io/wasmkeep/wasmkeep:0.18.3`,
-for linux/amd64 and linux/arm64
-([running it](deploy/compose/README.md#the-image-on-its-own)). On macOS and Windows,
-use the image or build from source (below).
-
-## Quickstart
-
-A node serves components. A release carries the counter example already
-built, `counter.wasm`, signed like its other files: download it and serve
-it, with no toolchain.
-
-```bash
-# $v as in Install
+# $v as in "Start here"
 curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/counter.wasm"
 wasmkeep serve --actor counter=counter.wasm
 ```
 
-In another terminal:
+It answers at `localhost:8080/actor/counter/<name>`, and keeps its data under
+`.wasmkeep/data/`. The same counter comes in five other languages:
+`counter-typescript.wasm`, `counter-python.wasm`, `counter-go.wasm` (TinyGo),
+`counter-c.wasm` and `counter-zig.wasm`. `THIRD_PARTY_NOTICES-components.txt`
+holds the notices of what is compiled into them.
 
-```bash
-curl -X POST localhost:8080/actor/counter/alice   # 1
-curl -X POST localhost:8080/actor/counter/alice   # 2
-curl localhost:8080/actor/counter/bob             # 0, a separate actor
-```
-
-Each name is its own actor with its own SQLite database under `.wasmkeep/data/`.
-Restart the server and the counts are still there.
-
-The same counter comes prebuilt in five other languages too, each signed the same way: `counter-typescript.wasm`,
-`counter-python.wasm`, `counter-go.wasm` (TinyGo), `counter-c.wasm` and
-`counter-zig.wasm`. Serve any of them in place of `counter.wasm`; they
-answer the same requests. The release's
-`THIRD_PARTY_NOTICES-components.txt` holds the notices of the libraries
-and language runtimes compiled into `counter.wasm`, the other counters and
-the other example components.
-
-Or build the counter yourself, from a clone. You need
-[rustup](https://rustup.rs); the pinned toolchain and the `wasm32-wasip2`
-target install automatically.
-
-```bash
-git clone https://github.com/wasmkeep/wasmkeep && cd wasmkeep
-(cd examples/counter && cargo build --release --target wasm32-wasip2)
-wasmkeep serve --actor counter=examples/counter/target/wasm32-wasip2/release/counter.wasm
-```
-
-Without the release binary, build the server from the same clone:
-`cargo run -p wasmkeep-cli -- serve --actor counter=...`.
-
-To develop with hot reload (rebuilds and swaps on every save, keeping data;
-`dev` keeps it under `.wasmkeep/dev`, not the `.wasmkeep/data` of `serve`):
-
-```bash
-wasmkeep dev examples/counter   # from a clone
-```
-
-To start a project of your own, `wasmkeep new` writes one that builds and runs as it is, in Rust or
-TypeScript, with a front or without:
-
-```bash
-wasmkeep new hits --lang rust --front && cd hits
-rustup target add wasm32-wasip2   # or, with --lang typescript: npm install
-wasmkeep dev                      # then: wasmkeep deploy --bucket s3://...
-```
-
-[Starting a project](docs/tutorials/first-actor.md#starting-a-project-with-wasmkeep-new)
-says what it writes. Or install the SDK of your language, at the version
-of your server:
+`wasmkeep new` writes a project in Rust or TypeScript, with a front (a page and
+an API) or without:
+[what it writes](docs/tutorials/first-actor.md#starting-a-project-with-wasmkeep-new).
+For the other languages, install the SDK, at the version of your server:
 
 | Language | Install | Start from |
 | --- | --- | --- |
-| Rust | `cargo add wasmkeep-sdk` | [Your first actor in 10 minutes](docs/tutorials/first-actor.md) |
+| Rust | `cargo add wasmkeep-sdk` | [Your first hour](docs/tutorials/first-actor.md) |
 | TypeScript | `npm install @wasmkeep/sdk` | [its README](sdks/typescript/README.md) |
 | Python | `pip install wasmkeep` | [its README](sdks/python/README.md) |
 | Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.18.3` | [its README](sdks/go/README.md) |
@@ -239,6 +247,8 @@ of your server:
 
 ## See it survive a kill
 
+[Your first hour](docs/tutorials/first-actor.md#7-kill-the-node-that-holds-it)
+does it with the binary alone. With containers instead,
 [`deploy/compose/`](deploy/compose/README.md) runs three nodes on one
 machine, sharing a MinIO bucket, with mutual TLS between them, serving the
 same counter. Kill the node that runs an actor, and another node restores
@@ -270,14 +280,14 @@ deploy, and Prometheus and Grafana on the same cluster;
 ## Learn more
 
 - [What is WasmKeep?](docs/overview.md): the model, use cases, and when *not* to use it
-- [Your first actor in 10 minutes](docs/tutorials/first-actor.md) (Rust)
+- [Your first hour](docs/tutorials/first-actor.md), in Rust or TypeScript
 - [Languages](docs/languages.md): which languages work today and how
 - [Language support policy](docs/language-support.md): the tiers, what each promises, and how a language moves
 - [Concepts](docs/concepts.md): addresses, events, life cycle, storage, alarms, calls, WebSockets
 - [API reference](docs/reference/api.md): every host function and hook, with its name in the Rust, TypeScript, Python, C and Zig SDKs
 - [CLI reference](docs/reference/cli.md) and [metrics reference](docs/reference/metrics.md): every command, flag and metric
 - [Troubleshooting](docs/troubleshooting.md): what a 503, 421, 403, 431, 408 or 409 means, a node that is not ready or will not start, and what to do; and a [glossary](docs/glossary.md)
-- Deploying: [one server (VPS)](docs/deploy/single-node.md), [three nodes](docs/deploy/three-nodes.md), [back up and restore the bucket](docs/deploy/backup-and-restore.md)
+- Deploying: [one server (VPS)](docs/deploy/single-node.md), [three nodes](docs/deploy/three-nodes.md), [back up and restore the bucket](docs/deploy/backup-and-restore.md), [what it costs](docs/deploy/cost.md)
 - Examples: [counter](examples/counter), [chat room](examples/chat-room) (WebSockets),
   [rate limiter](examples/rate-limiter) (alarms), [AI agent](examples/agent) (a model over
   HTTP, a reminder tool on an alarm), [jobs](examples/jobs) (the SDK's
@@ -403,14 +413,14 @@ docs.
 What keeps that honest is the same as for any codebase, applied
 strictly:
 
-- **Every change goes through a pull request.** The final change passes
-  affected local checks and the light `./scripts/check.sh`, then the required
-  hosted checks on its latest commit and merge-queue entry. Related code,
-  tests and docs stay together; validation follows the changed surface.
-  Full CI runs after a merge and on release branches, adding the other Linux
-  architecture, S3, PostgreSQL and language suites; macOS runs nightly.
-  A release requires the full-suite gate on its selected commit. See
-  [the validation flow](CONTRIBUTING.md#building-and-testing). Some tests
+- **Finished changes land in batches.** Several reviewed changes are tested
+  together and go to `main` as one pull request, with the required hosted checks
+  on its last commit; each change keeps its own tests and docs. Full CI runs
+  after the merge and on release branches, adding the other Linux architecture,
+  S3, PostgreSQL and language suites; macOS runs nightly. A release requires the
+  full-suite gate on its selected commit, or on its parent when the release
+  commit changes only version numbers and notes
+  ([the validation flow](CONTRIBUTING.md#building-and-testing)). Some tests
   remain sensitive to timing on shared runners; a passing subset is not
   presented as a full run.
 - **A bug fix starts with a failing test**; anything about ordering,

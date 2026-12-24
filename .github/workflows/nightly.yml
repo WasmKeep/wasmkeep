@@ -30,12 +30,13 @@ jobs:
       - run: cargo test -p wasmkeep-sim --locked --release --target-dir target/madsim
 
   # The tutorials run as written (scripts/test-tutorials.sh): three nodes
-  # against moto, a kill -9, a drain. Minutes of real time, so not on pull
+  # against moto, a kill -9, a drain; the first hour and one server too, from
+  # files packed as a release has them. Minutes of real time, so not on pull
   # requests; a tutorial skipped for a missing tool fails here.
   tutorials:
     name: tutorials (as written)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       WASMKEEP_TUTORIALS_NO_SKIP: "1"
     steps:

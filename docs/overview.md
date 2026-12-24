@@ -53,7 +53,7 @@ servers, Postgres and Valkey, and walks through each pattern):
 | Shopping carts, sessions, workflows | user or order | durable state, alarms for reminders |
 | Per-user AI agents | user or conversation | durable memory, outbound HTTP |
 | Device twins (IoT) | device | latest state, alarms for missed heartbeats |
-| Customer plugins in a SaaS | customer or plugin | sandboxing, limits per actor |
+| Automations of a SaaS, one per customer (your code; [not theirs yet](security.md)) | customer | a database and limits per actor |
 
 ## When not to use it
 
@@ -77,7 +77,7 @@ servers, Postgres and Valkey, and walks through each pattern):
 two in more detail: where each is the better choice, and why.
 
 Next: [Concepts](concepts.md) for how actors behave, or
-[your first actor](tutorials/first-actor.md) to try it.
+[your first hour](tutorials/first-actor.md) to try it.
 
 ## How it works, briefly
 
