@@ -965,6 +965,16 @@ impl Connection {
 }
 
 impl Manifest {
+    /// How `class` writes in this version.
+    pub(super) fn writes(&self, class: &str) -> Writes {
+        if self.batched.contains(class) {
+            Writes::Batched
+        } else if self.peer_held.contains(class) {
+            Writes::PeerHeld
+        } else {
+            Writes::Strict
+        }
+    }
     fn table(classes: &BTreeMap<String, String>) -> String {
         classes
             .iter()

@@ -396,9 +396,13 @@ async fn a_mode_switch_waits_for_a_flushed_barrier() {
         writes: vec![("t".into(), writes)],
         ..Changes::default()
     };
+    assert_eq!(app.deployed_writes("t").await.unwrap(), None);
     app.deploy_changes(&rt, deploy(Writes::Batched))
         .await
         .unwrap();
+    let mode = app.deployed_writes("t").await.unwrap();
+    assert_eq!(mode, Some(Writes::Batched));
+    assert_eq!(app.deployed_writes("other").await.unwrap(), None);
     let dir = tempfile::tempdir().unwrap();
     let (node, service) = node_app_leased(
         "a",

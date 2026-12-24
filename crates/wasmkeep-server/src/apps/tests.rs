@@ -623,6 +623,8 @@ fn a_peer_held_class_makes_format_9_and_reads_back() {
     assert_eq!(Manifest::parse(&text), Some(m.clone()));
     // Beside every line formats 2 to 8 carry.
     m.batched.insert("chat".into());
+    let modes = ["counter", "chat", "other"].map(|class| m.writes(class));
+    assert_eq!(modes, [Writes::PeerHeld, Writes::Batched, Writes::Strict]);
     m.expire.insert("chat".into(), 7 * 86_400);
     m.placing.apart.insert("chat".into(), "counter".into());
     let text = m.format();

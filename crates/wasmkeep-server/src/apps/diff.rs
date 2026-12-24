@@ -207,16 +207,7 @@ impl Diff {
                     |s| wasmkeep_cluster::expiry::format_idle(*s),
                 )
             };
-            let mode = |m: &Manifest| {
-                if m.batched.contains(class) {
-                    Writes::Batched
-                } else if m.peer_held.contains(class) {
-                    Writes::PeerHeld
-                } else {
-                    Writes::Strict
-                }
-            };
-            let (wb, wa) = (mode(bm), mode(am));
+            let (wb, wa) = (bm.writes(class), am.writes(class));
             if class != FRONT
                 && (wb != wa || (wa != Writes::Strict && !bm.classes.contains_key(class)))
             {
