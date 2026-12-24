@@ -521,6 +521,61 @@ async fn the_taker_killed_before_its_upload_keeps_the_tail() {
     assert_eq!(r.body.trim(), "4", "every acknowledged write survived");
 }
 
+/// The owner's own upload of a segment that its witness holds too, sent before it
+/// was lost, lands while the taker is uploading the tail: one key, one content.
+/// The taker finds its own segment there, and the tail counts as uploaded.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owners_late_upload_beside_the_tails_is_the_same_segment() {
+    if !over_tls() {
+        return;
+    }
+    let t = trio().await;
+    let (_witness, other) = owned_by_a(&t).await;
+    // Sent, and on its way for as long as the test says.
+    let owner = &t.flaky[0];
+    owner.strand_wal_puts.store(1, Ordering::SeqCst);
+    for expected in 2..=4u32 {
+        let r = send(t.node("a").addr, "POST", PATH, "").await;
+        assert_eq!((r.status, r.body.trim()), (200, &*expected.to_string()));
+    }
+    assert_eq!(owner.strand_wal_puts.load(Ordering::SeqCst), 0, "sent");
+    let before = history_of(&t.shared, "x").await;
+    t.kill("a");
+    let taker = &t.flaky[t.index(other)];
+    taker.hold_wal_puts.send_replace(true);
+    let addr = t.node(other).addr;
+    let asking = tokio::spawn(async move {
+        loop {
+            let _ = poll_get(addr, PATH).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let started = std::time::Instant::now();
+    while taker.held_wal_puts.load(Ordering::SeqCst) == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "the taker never started its uploads"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    asking.abort();
+    assert_eq!(history_of(&t.shared, "x").await, before, "nothing landed");
+    owner.land_stranded.send_replace(true);
+    while owner.stranded_landed.load(Ordering::SeqCst) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(20), "never landed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_ne!(history_of(&t.shared, "x").await, before, "the owner's");
+    taker.hold_wal_puts.send_replace(false);
+    let r = served_by(&t, other, Duration::from_secs(15)).await;
+    assert_eq!(r.body.trim(), "4", "every acknowledged write survived");
+    let page = metrics_page().await;
+    let uploaded = "wasmkeep_witness_tails_total{outcome=\"uploaded\"}";
+    assert_eq!(value(&page, uploaded), 1);
+    // At its first try: not refused, then resolved by a second takeover.
+    assert_eq!(value(&page, "wasmkeep_witness_tails_started_total"), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn both_killed_the_actor_waits_until_the_loss_is_accepted() {
     if !over_tls() {

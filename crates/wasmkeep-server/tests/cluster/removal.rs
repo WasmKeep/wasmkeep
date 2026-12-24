@@ -1354,6 +1354,48 @@ async fn raise_floor(store: &Arc<dyn ObjectStore>, generation: u64) {
     assert_eq!(gf::raise(&bucket, &gf::key(&root), to).await.unwrap(), to);
 }
 
+/// An actor deleted and removed, then created again: its generations begin above
+/// every one that it had. Objects of its first life that land only then, with
+/// transactions far past its new head, prove nothing and restore nothing: another
+/// node serves the new life.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_actor_created_again_ignores_what_its_first_life_left() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = removing("a", da.path(), &store, unplaced).await;
+    let b = removing("b", db.path(), &store, unplaced).await;
+    settle().await;
+    create_at(&a, "x").await;
+    for n in 2..=70u32 {
+        let r = send(a.addr, "POST", "/actor/t/x/durable", "").await;
+        assert_eq!((r.status, r.body.trim()), (200, &*n.to_string()));
+    }
+    let history = format!("{}/", test_key(Family::History, "t/x"));
+    let mut first = Vec::new();
+    for key in keys_under(&store, &history).await {
+        let body = store.get(&key.as_str().into()).await.unwrap();
+        first.push((key, body.bytes().await.unwrap()));
+    }
+    assert!(first.iter().any(|(key, _)| key.contains("/snapshot/")));
+    let before = record_generation(&store, "x").await.unwrap();
+    delete_at(&a, "x").await;
+    within("t/x removed", Duration::from_secs(40), async || {
+        owners_key(&store, "t", "x").await.is_none()
+            && keys_under(&store, &history).await.is_empty()
+    })
+    .await;
+    create_at(&a, "x").await;
+    let again = record_generation(&store, "x").await.unwrap();
+    assert!(again > before, "generation {again} after {before}");
+    released(&store, "x").await;
+    for (key, body) in first {
+        store.put(&key.as_str().into(), body.into()).await.unwrap();
+    }
+    let r = send(b.addr, "POST", "/actor/t/x/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "2"), "{}", r.body);
+    assert!(keeps_files_of(db.path(), "x"), "b did not wake t/x");
+}
+
 /// #732: an app whose generation floor is far above any history (many
 /// removals raise it: 311 after a 24 h soak) gives a new actor its first
 /// record just above the floor, and the actor wakes on another node above

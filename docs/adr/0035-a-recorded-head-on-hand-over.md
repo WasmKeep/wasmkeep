@@ -1147,12 +1147,14 @@ segment at it is listed** (`local_heads::collected_by_its_holder`).
    (`UploadTarget::read_back`, `put_tail`; the store refuses another segment at a
    position it holds). Tests: `other_bytes_at_the_segment_key_stay_a_conflict`,
    `a_segment_that_landed_unanswered_is_acknowledged_once`,
-   `a_tail_that_landed_in_other_bytes_is_known_by_its_file`.
+   `a_tail_that_landed_in_other_bytes_is_known_by_its_file`,
+   `an_owners_late_upload_beside_the_tails_is_the_same_segment`.
 4. *A generation is never given twice for one address.* A removal raises the
    app's generation floor before it deletes a key (ADR 0054, section 4), idle
    expiry removes through the same steps, and a whole-app restore writes the
    floor above all it restored before a node may start (ADR 0045); a first
-   record goes above the floor and above every key.
+   record goes above the floor and above every key. Test:
+   `an_actor_created_again_ignores_what_its_first_life_left`.
 
 **Nothing else changes.** No format, no request, nothing written differently:
 the rule is the reader's. So an actor already stuck is served at the next try of a
@@ -1161,9 +1163,13 @@ released the actor, which records a new head, or has written to it.
 
 **Not taken.** *Keeping the object at the recorded head from collection:* alone it
 proves nothing to an older node, which asks for the links from the base down to it
-as well; and it frees no actor that is stuck. *Moving the record's head up before
-each collection:* one more write of the record each time, for the days of a
-rolling upgrade.
+as well; and it frees no actor that is stuck. *Moving the record's head up to the
+snapshot before each collection,* so that no reader needs this proof for a new
+history: nothing writes the record at that moment. A lease is renewed for the
+whole node, never per actor, and a tenure rewrites its record only when its
+witness changes. So it would be one more conditional write per collection, for
+each actor that writes, and the proof would have to stay for the histories that
+are there.
 
 **The local file is judged as before.** Where *H* is on the chain, and the chain
 ends in a generation above the stamp, a local file at that end is taken without
@@ -1181,8 +1187,11 @@ a lower bound. Such a bucket is not supported.
 `sim/tests/madsim_floor_proof.rs`, where half the holders go on after their
 floor and collect with the real rule. It catches a node that does not ask this
 proof, a snapshot at or below the floor, one below the stamp, one listed off the
-chain, and a second writer in the stamp's generation. Also on a copy of the bucket
+chain, a second writer in the stamp's generation, and a generation given again
+after a removal. In `sim/tests/madsim_witness.rs` a taker that takes this proof
+for the tail is caught. Also on a copy of the bucket
 of the test that found it: two actors refused by three nodes of 0.18.4 were
 served by the first node with this rule, with every acknowledged write.
 `cluster verify` judges an actor that no live node holds by the same rule, also
-when it waits for a witness, and says which nodes would serve it.
+when it waits for a witness, and says which nodes would serve it. That is a note.
+An actor that waits for a witness that is gone is down: exit code 1.

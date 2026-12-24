@@ -26,7 +26,16 @@
 //! last proof: not asking it, taking a snapshot of the stamp's generation at or
 //! below H, one of a generation below the stamp, or one that is listed but not on
 //! the chain. It rests on one line per generation: a second writer in the stamp's
-//! must break it.
+//! must break it, and so must a generation given again to an actor created anew
+//! after its removal, of whose first life a late upload was left.
+//!
+//! On some seeds the object at H is damaged: a chain that reads it is never
+//! proven. A last proof that asked for less, any object of the stamp's generation
+//! past H, must be caught where it is asked over that conflict, or before the
+//! replay that finds it. As built it cannot be: a base past H leaves H off the
+//! chain. That the segment at the base is listed changes no verdict here (a
+//! snapshot of the stamp's holder past H is on the true history with or without
+//! it); a unit test of `local_heads` holds it.
 //!
 //! `RUSTFLAGS="--cfg madsim" cargo test -p wasmkeep-sim --target-dir target/madsim`
 
@@ -66,8 +75,16 @@ enum Breaks {
     BelowStamp,
     /// It takes any listed snapshot, on the chain or not.
     OffChain,
+    /// It takes any object of the stamp's generation past the floor, also when
+    /// the chain is in conflict with it.
+    OverConflict,
+    /// The same, asked before the replay, which then checks no floor.
+    BeforeReplay,
     /// The rule is right, and the stamp's generation has a second writer.
     SecondWriter,
+    /// The rule is right, and the actor was removed and created again in
+    /// generations that it had before.
+    GenerationReused,
 }
 
 /// The last proof, or a broken one.
@@ -96,7 +113,10 @@ fn judge(breaks: Breaks, floor: &Requirement, chain: &[(SegmentId, Option<u64>)]
         | Breaks::AtOrBelow
         | Breaks::BelowStamp
         | Breaks::OffChain
-        | Breaks::SecondWriter => prove(Some(floor), chain),
+        | Breaks::OverConflict
+        | Breaks::BeforeReplay
+        | Breaks::SecondWriter
+        | Breaks::GenerationReused => prove(Some(floor), chain),
         Breaks::HeadGeneration => {
             let Position::Known { generation, .. } = floor.head else {
                 return Proof::Proven;
@@ -128,9 +148,17 @@ struct World {
     floor: Requirement,
     /// True objects above the stamp (descendants of H).
     above: Vec<SegmentId>,
+    /// The object at H does not hold what was written.
+    damaged: bool,
 }
 
-fn world(rng: &mut Rng, second_writer: bool) -> World {
+fn world(rng: &mut Rng, more: &mut Rng, breaks: Breaks) -> World {
+    let second_writer = breaks == Breaks::SecondWriter;
+    let reused = breaks == Breaks::GenerationReused;
+    // The actor had an earlier life, of generation 1, then removed: the app's
+    // generation floor makes this one begin above it.
+    let again = reused || more.chance(25);
+    let before = u64::from(again);
     let mut keys = BTreeMap::new();
     let mut truth = BTreeMap::new();
     let mut txid = 0u64;
@@ -138,17 +166,17 @@ fn world(rng: &mut Rng, second_writer: bool) -> World {
     let gens = 2 + rng.below(4);
     let mut floor = None;
     let mut above = Vec::new();
-    let h_hold = 1 + rng.below(gens);
+    let h_hold = before + 1 + rng.below(gens);
     // Often the last holds up to H's wrote nothing: H is of an older generation
     // than its stamp.
     let wrote = if rng.chance(50) {
-        1 + rng.below(h_hold)
+        before + 1 + rng.below(h_hold - before)
     } else {
-        gens
+        before + gens
     };
-    for g in 1..=gens {
+    for g in before + 1..=before + gens {
         // A hold that may write nothing (it froze its inherited head).
-        let writes = if g == 1 {
+        let writes = if g == before + 1 {
             1 + rng.below(4)
         } else if g > wrote && g <= h_hold {
             0
@@ -244,12 +272,12 @@ fn world(rng: &mut Rng, second_writer: bool) -> World {
         // stale branch from a descendant.
         let g = if second_writer {
             set_at
-        } else if set_at == 1 {
+        } else if set_at == before + 1 {
             break; // nothing below it
         } else if rng.chance(60) && set_at > head.generation {
             head.generation + rng.below(set_at - head.generation)
         } else {
-            1 + rng.below(set_at - 1)
+            before + 1 + rng.below(set_at - before - 1)
         };
         let from = rng.below(head.txid);
         let mut pg = truth
@@ -278,7 +306,22 @@ fn world(rng: &mut Rng, second_writer: bool) -> World {
             pg = g;
         }
     }
+    // What landed late of the earlier life, once its keys were deleted: a
+    // segment and the snapshot at it, past H by their transaction.
+    let left = SegmentId {
+        generation: if reused { set_at } else { 1 },
+        txid: head.txid + 1 + more.below(8),
+    };
+    if again && !truth.contains_key(&left) {
+        let segment = Segment {
+            id: left,
+            parent_generation: left.generation,
+        };
+        keys.insert(segment_key(&segment), 1);
+        keys.insert(snapshot_key(left), 1);
+    }
     World {
+        damaged: more.chance(15),
         keys,
         truth,
         floor: Requirement {
@@ -298,7 +341,7 @@ fn world(rng: &mut Rng, second_writer: bool) -> World {
 /// reach H, or refused a complete listing.
 fn run(seed: u64, breaks: Breaks) -> Option<String> {
     let mut rng = Rng::new(seed ^ 0x0008);
-    let w = world(&mut rng, breaks == Breaks::SecondWriter);
+    let w = world(&mut rng, &mut Rng::new(seed ^ 0x0054_0035), breaks);
     let Position::Known {
         generation: hg,
         txid: ht,
@@ -319,7 +362,8 @@ fn run(seed: u64, breaks: Breaks) -> Option<String> {
         };
         let ids: Vec<SegmentId> = plan.snapshot.into_iter().chain(plan.segments).collect();
         // A replay finds each object's own checksum.
-        let branch_of = |id: &SegmentId| u64::from(!w.truth.contains_key(id));
+        let branch_of =
+            |id: &SegmentId| u64::from(!w.truth.contains_key(id) || (w.damaged && *id == h));
         let replayed: Vec<(SegmentId, Option<u64>)> = ids
             .iter()
             .map(|id| (*id, Some(sum(*id, branch_of(id)))))
@@ -329,9 +373,26 @@ fn run(seed: u64, breaks: Breaks) -> Option<String> {
         let base_past_h = plan
             .snapshot
             .is_some_and(|b| w.truth.contains_key(&b) && b.txid > h.txid);
+        let conflict = w.damaged && ids.contains(&h);
         let reaches = on_truth
+            && !conflict
             && (ids.contains(&h) || ids.iter().any(|id| w.above.contains(id)) || base_past_h);
         let mut verdict = judge(breaks, &w.floor, &replayed);
+        if conflict && verdict == Proof::Conflict {
+            CONFLICTS.with(|n| n.set(n.get() + 1));
+        }
+        let past = |id: &SegmentId| id.generation == w.floor.set_at && id.txid > h.txid;
+        let asked = match breaks {
+            Breaks::OverConflict => verdict == Proof::Conflict,
+            Breaks::BeforeReplay => {
+                let listed: Vec<_> = ids.iter().map(|id| (*id, None)).collect();
+                prove(Some(&w.floor), &listed) == Proof::NeedsReplay
+            }
+            _ => false,
+        };
+        if asked && ids.iter().any(past) {
+            verdict = Proof::Proven;
+        }
         // The server's fallback (replica.rs): the base links back to a
         // listed floor.
         if verdict == Proof::Missing
@@ -349,7 +410,7 @@ fn run(seed: u64, breaks: Breaks) -> Option<String> {
             return Some(format!("proved {h:?} from {ids:?} (hidden: {hide})"));
         }
         let refuses = matches!(breaks, Breaks::None | Breaks::NotCollected);
-        if !hide && refuses && verdict != Proof::Proven && on_truth {
+        if !hide && refuses && verdict != Proof::Proven && on_truth && !conflict {
             // A complete listing whose chain is the true one always proves.
             return Some(format!("refused a complete listing {ids:?}"));
         }
@@ -362,6 +423,8 @@ thread_local! {
     static LINKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Floors proven by what their own holder left of them.
     static COLLECTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Chains refused for a damaged object at H.
+    static CONFLICTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[test]
@@ -381,6 +444,9 @@ fn only_exact_ancestry_or_a_later_generation_proves_the_floor() {
     let collected = COLLECTED.with(std::cell::Cell::get);
     eprintln!("{collected} through the snapshot their holder left");
     assert!(collected >= (seeds() / 20).max(1), "collected {collected}");
+    let conflicts = CONFLICTS.with(std::cell::Cell::get);
+    eprintln!("{conflicts} chains refused at a damaged head");
+    assert!(conflicts >= (seeds() / 40).max(1), "conflicts {conflicts}");
 }
 
 #[test]
@@ -396,7 +462,10 @@ fn broken_floor_rules_are_caught() {
         Breaks::AtOrBelow,
         Breaks::BelowStamp,
         Breaks::OffChain,
+        Breaks::OverConflict,
+        Breaks::BeforeReplay,
         Breaks::SecondWriter,
+        Breaks::GenerationReused,
     ] {
         let caught = (0..seeds).filter(|&s| run(s, breaks).is_some()).count() as u64;
         eprintln!("{breaks:?}: caught on {caught} of {seeds} seeds");
