@@ -842,6 +842,11 @@ of a map in three cases, says why, and writes nothing:
 - a split or a merge ran less than 30 s from the moment you chose, held or not. It
   then offers a moment before and one after, if this actor's history has them.
 
+**Keep the clock of the machine that runs `wasmkeep backup` right** (NTP). With
+`actor restore --from`, the moment is the one at which the backup began, by that clock.
+More than 30 s fast, it can place a backup after a split or a merge that it does not
+hold.
+
 It knows such an actor by the tables in its database, and the changes by the
 actor's own state and the keeper's list. It says so when it cannot tell: a moment
 older than that list, a keeper that was itself put back (known since 0.18 only), a

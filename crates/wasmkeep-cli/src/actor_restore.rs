@@ -157,7 +157,7 @@ async fn execute(
     );
     let path = storage.db_path(&class, &name);
     std::fs::create_dir_all(path.parent().context("scratch path has no parent")?)?;
-    let (export, source) = if let Some(archive) = &archive {
+    let (export, source, run_id) = if let Some(archive) = &archive {
         let (export, id) = wasmkeep_cli::backup::export_actor(
             archive,
             args.run.as_deref(),
@@ -169,11 +169,12 @@ async fn execute(
             &path,
         )
         .await?;
-        (export, format!("backup {id}"))
+        (export, format!("backup {id}"), Some(id))
     } else {
         (
             history::export_raw(&store, &root, &address, point, &path, LARGEST).await?,
             "live".to_owned(),
+            None,
         )
     };
     let (bytes, page_size, checksum, member) =
@@ -226,10 +227,7 @@ async fn execute(
         let list = restore_guard::Changes::of;
         let changes = read_at(&store, &root, &keeper, Point::Head, list).await;
         let moment = restore_guard::Moment {
-            ms: match point {
-                Point::At(ms) => ms,
-                _ => export.timestamp_ms,
-            },
+            ms: moment_of(point, export.timestamp_ms, run_id.as_deref()),
             changes: changes.map_err(|e| e.to_string()),
         };
         // Offered only if this actor's history has it, and by its database
@@ -319,6 +317,20 @@ async fn read_at<T: Send + 'static>(
     tokio::task::spawn_blocking(move || read(&mut storage.open(&class, &name)?)).await?
 }
 
+/// The moment that a restore goes back to. The last state of a backup is that of
+/// the run, however long ago the actor wrote: a directory's last write is a split
+/// or a merge itself, so its own time is always in one. `written`: of the last
+/// write that is put back; `run`: the backup's id, which begins with its time.
+fn moment_of(point: Point, written: i64, run: Option<&str>) -> i64 {
+    match point {
+        Point::At(ms) => ms,
+        Point::Txid(_) => written,
+        Point::Head => run
+            .and_then(wasmkeep_cli::backup::run_began_ms)
+            .map_or(written, |began| began.max(written)),
+    }
+}
+
 /// What the command says while a restore has not started.
 fn waiting() -> String {
     format!(
@@ -393,6 +405,22 @@ async fn wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A backup is of the time of its run, or of a write after it began.
+    #[test]
+    fn the_last_state_of_a_backup_is_of_its_run() {
+        let run = Some("20261220T030000Z-1f0c2d3e");
+        let began = 1_797_735_600_000;
+        let earlier = began - 86_400_000;
+        assert_eq!(moment_of(Point::Head, earlier, run), began);
+        assert_eq!(moment_of(Point::Head, began + 5, run), began + 5);
+        assert_eq!(moment_of(Point::Txid(4), earlier, run), earlier);
+        assert_eq!(moment_of(Point::At(7), earlier, run), 7);
+        assert_eq!(moment_of(Point::Head, earlier, None), earlier);
+        for not_one in ["", "20261220", "x0261220T030000Z-1f0c2d3e"] {
+            assert_eq!(moment_of(Point::Head, earlier, Some(not_one)), earlier);
+        }
+    }
     use clap::Parser;
 
     /// The time the command waits by default leaves room for the owner's

@@ -794,6 +794,13 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
         }
     })
 }
+/// When a run began, by its id: `backup create` gives it one of its time.
+#[must_use]
+pub fn run_began_ms(id: &str) -> Option<i64> {
+    let (time, _) = id.split_once('-')?;
+    let time = chrono::NaiveDateTime::parse_from_str(time, "%Y%m%dT%H%M%SZ").ok()?;
+    Some(time.and_utc().timestamp_millis())
+}
 async fn latest(store: &Store, prefix: &str) -> anyhow::Result<Option<String>> {
     let Some(bytes) = optional(store, &key(prefix, "latest")).await? else {
         return Ok(None);

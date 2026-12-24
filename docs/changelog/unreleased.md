@@ -26,6 +26,13 @@
   has such a name (`shard:MAP`). The backups hold these actors: run the command again
   with this version. `backup verify` and `backup restore` were never concerned
   ([#1023](https://github.com/WasmKeep/wasmkeep/pull/1023)).
+- **`wasmkeep actor restore --from` puts back the directory and the keeper of a
+  sharded map.** They were refused as too close to a split or a merge, from any
+  backup: the command took the time of the actor's last write for the moment, and
+  their last write is most often the split or the merge itself. The moment is now that
+  of the backup, by the clock of the machine that made it: keep that clock right
+  ([restoring a sharded store](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
+  [#1024](https://github.com/WasmKeep/wasmkeep/pull/1024)).
 - **`Admin::clear_aside` no longer deletes more rows than you say.** To drop a
   range that a `repair` set aside on a sharded map, you give the number of rows that
   `check` showed. Since 0.17.0 that number was ignored: if the range held more rows
