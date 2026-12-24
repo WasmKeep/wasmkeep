@@ -111,6 +111,11 @@
   has such a name (`shard:MAP`). The backups hold these actors: run the command again
   with this version. `backup verify` and `backup restore` were never concerned
   ([#1023](https://github.com/WasmKeep/wasmkeep/pull/1023)).
+- **`wasmkeep actor restore --from` puts back the directory of a sharded map.** It was
+  refused as too close to a split or a merge, from any backup: the command took the
+  time of the actor's last write for the moment, and a directory's last write is the
+  split or the merge itself. The moment is now that of the backup
+  ([#1024](https://github.com/WasmKeep/wasmkeep/pull/1024)).
 - **`wasmkeep actor restore` of a shard offers the moment after a split or a
   merge also if the shard's node stopped just as it ended.** Since 0.18.0 it then
   offered only the moment before, and refused the one after as too close to a
