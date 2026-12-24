@@ -146,7 +146,7 @@ On Linux, x86_64 or aarch64 (glibc 2.28 or newer), download a release. Name
 the version: releases are pre-releases for now, so there is no `latest`.
 
 ```bash
-v=0.18.3
+v=0.18.4
 f=wasmkeep-$v-$(uname -m)-unknown-linux-gnu.tar.gz
 curl -fsSLO "https://github.com/WasmKeep/wasmkeep/releases/download/v$v/$f"
 tar xzf "$f" && sudo install -m 755 "${f%.tar.gz}/wasmkeep" /usr/local/bin/wasmkeep
@@ -155,7 +155,7 @@ wasmkeep --version
 
 Every file of a release is signed:
 [check a download](docs/deploy/single-node.md#1-install-the-binary) before
-you trust it. Or use the container image, `ghcr.io/wasmkeep/wasmkeep:0.18.3`,
+you trust it. Or use the container image, `ghcr.io/wasmkeep/wasmkeep:0.18.4`,
 for linux/amd64 and linux/arm64
 ([running it](deploy/compose/README.md#the-image-on-its-own)). On macOS and Windows,
 use the image or build from source (below).
@@ -231,8 +231,8 @@ of your server:
 | Rust | `cargo add wasmkeep-sdk` | [Your first actor in 10 minutes](docs/tutorials/first-actor.md) |
 | TypeScript | `npm install @wasmkeep/sdk` | [its README](sdks/typescript/README.md) |
 | Python | `pip install wasmkeep` | [its README](sdks/python/README.md) |
-| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.18.3` | [its README](sdks/go/README.md) |
-| C, Zig | `wasmkeep-c-sdk-0.18.3.tar.gz`, `wasmkeep-zig-sdk-0.18.3.tar.gz` from the release | the README in each archive |
+| Go (TinyGo) | `go get github.com/wasmkeep/wasmkeep/sdks/go@v0.18.4` | [its README](sdks/go/README.md) |
+| C, Zig | `wasmkeep-c-sdk-0.18.4.tar.gz`, `wasmkeep-zig-sdk-0.18.4.tar.gz` from the release | the README in each archive |
 
 [Languages](docs/languages.md) has the trade-offs of each, with numbers.
 
