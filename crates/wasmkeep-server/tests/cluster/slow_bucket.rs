@@ -513,9 +513,21 @@ async fn relayed_on_a_slow_bucket(every: Option<Duration>, read_ms: u64) -> Rela
     let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let lease = |config: &mut ActorConfig| {
         let cluster = config.cluster.as_mut().unwrap();
-        // A peer is trusted for three periods: well past a read of its lease.
-        cluster.heartbeat = Duration::from_secs(1);
-        cluster.lease = LeaseConfig::new(6_000, 500, 1_000, 100).unwrap();
+        if read_ms < 1_000 {
+            // A peer is trusted for three periods: well past a read of its
+            // lease.
+            cluster.heartbeat = Duration::from_secs(1);
+            cluster.lease = LeaseConfig::new(6_000, 500, 1_000, 100).unwrap();
+        } else {
+            // The defaults: a read of a lease is given up after a heartbeat
+            // period, or after a second if that is longer. With a period of
+            // a second none of these would ever land, and b would trust a
+            // only by the listings: not half of the time. With the defaults
+            // a read has 2.67 s, and trust 10 s from a write that is at most
+            // 3 s (the write's period), 3 s (the round's) and this read old.
+            cluster.heartbeat = wasmkeep_server::DEFAULT_HEARTBEAT;
+            cluster.lease = LeaseConfig::default_safe();
+        }
     };
     let (idle, wall) = (Duration::from_secs(600), Duration::from_secs(30));
     let wasm = test_actor_wasm();
@@ -575,6 +587,7 @@ async fn relayed_on_a_slow_bucket(every: Option<Duration>, read_ms: u64) -> Rela
             requests += 1;
         }
     }
+    assert!(b.service.reaches_node("a"), "b no longer trusts a");
     Relayed {
         requests,
         reads: flaky_b.lease_gets.load(Ordering::SeqCst) - before,
