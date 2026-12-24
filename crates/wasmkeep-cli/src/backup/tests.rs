@@ -5081,6 +5081,97 @@ async fn keys_of(store: &Store) -> Vec<String> {
     list_bounded(store, "").await.unwrap().into_keys().collect()
 }
 
+/// Every run says which version of `wasmkeep` wrote it, in its `complete`, which
+/// `root` and `latest` name by digest. It is information: a run without it, or
+/// with something else there, is read as any other, and nothing of it is printed.
+#[tokio::test]
+async fn a_run_says_which_version_wrote_it() {
+    let f = Fixture::new().await;
+    let plain = f.create().await;
+    set_floor(&f.source, NINE).await;
+    let floor = f.create().await;
+    let says = format!("written by {}", wasmkeep_cluster::VERSION);
+    for (id, format) in [(&plain, 1), (&floor, 2)] {
+        let run = load(&f.dest, "", id).await.unwrap();
+        assert_eq!(run.complete["format"], format);
+        assert_eq!(run.complete["written_by"], wasmkeep_cluster::VERSION);
+        assert_eq!(written_by(&run.complete), says);
+    }
+
+    let whole = load(&f.dest, "", &floor).await.unwrap().complete;
+    for (value, says) in [
+        (None, "written by a version before 0.19"),
+        (Some(json!("0.19.0")), "written by 0.19.0"),
+        (Some(json!("1.20.3-rc.1+b5")), "written by 1.20.3-rc.1+b5"),
+        (
+            Some(json!("0.19")),
+            "written by a version that is not known",
+        ),
+        (Some(json!("")), "written by a version that is not known"),
+        (Some(json!(19)), "written by a version that is not known"),
+        (Some(json!(null)), "written by a version that is not known"),
+        (
+            Some(json!("0.19.0\u{1b}[2J")),
+            "written by a version that is not known",
+        ),
+        (
+            Some(json!(format!("0.19.{}", "0".repeat(100)))),
+            "written by a version that is not known",
+        ),
+    ] {
+        let mut complete = whole.clone();
+        match value {
+            Some(value) => complete["written_by"] = value,
+            None => drop(complete.as_object_mut().unwrap().remove("written_by")),
+        }
+        assert_eq!(written_by(&complete), says);
+        let hash = json_put(&f.dest, &format!("runs/{floor}/complete"), &complete, true)
+            .await
+            .unwrap();
+        let root = json!({"run":floor,"sha256":hash});
+        for path in [format!("runs/{floor}/root"), "latest".to_owned()] {
+            json_put(&f.dest, &path, &root, true).await.unwrap();
+        }
+        verify_now(&f.dest, "", &floor, None).await.unwrap();
+        // The next run is made on top of it.
+        f.create().await;
+    }
+}
+
+/// `verify` says who wrote a run also when it refuses it: of a part that is
+/// damaged, and of a format it does not know. Of a run whose `complete` is not
+/// what its root names, or that has none, it says nothing.
+#[tokio::test]
+async fn who_wrote_a_run_is_known_though_it_is_refused() {
+    let f = Fixture::new().await;
+    let id = f.create().await;
+    let run = load(&f.dest, "", &id).await.unwrap();
+    let says = Some(format!("written by {}", wasmkeep_cluster::VERSION));
+    let chunk = text(&run.complete["chunks"][0], "key").unwrap().to_owned();
+    put(&f.dest, &chunk, b"[]".to_vec(), true).await.unwrap();
+    assert!(verify_now(&f.dest, "", &id, None).await.is_err());
+    assert_eq!(writer_of(&f.dest, "", &id).await, says);
+
+    let write = async |complete: &Value| {
+        let at = format!("runs/{id}/complete");
+        json_put(&f.dest, &at, complete, true).await.unwrap()
+    };
+    let mut later = run.complete.clone();
+    later["format"] = json!(4);
+    let hash = write(&later).await;
+    // Not yet what the root names.
+    assert_eq!(writer_of(&f.dest, "", &id).await, None);
+    let root = json!({"run":id,"sha256":hash});
+    let at = format!("runs/{id}/root");
+    json_put(&f.dest, &at, &root, true).await.unwrap();
+    assert!(verify_now(&f.dest, "", &id, None).await.is_err());
+    assert_eq!(writer_of(&f.dest, "", &id).await, says);
+
+    f.dest.delete(&Key::from(at)).await.unwrap();
+    assert_eq!(writer_of(&f.dest, "", &id).await, None);
+    assert_eq!(writer_of(&f.dest, "", "../other").await, None);
+}
+
 /// A run carries the floor of an app that has one, and only then is format
 /// 2: a `wasmkeep` of 0.8 reads every other run, and refuses this one
 /// instead of restoring the app without its floor.

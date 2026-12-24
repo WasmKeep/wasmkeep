@@ -733,8 +733,8 @@ because it records each actor's head and checksum by replaying. `backup
 verify` checks content with the key. Without it, it checks digests, and gives no
 verdict (exit code 2) unless `--digests-only` says that this is enough.
 
-**Format 3** adds two things to format 2, and changes nothing of a run in
-which no app is sealed, which stays format 1 or 2, byte for byte:
+**Format 3** adds this to format 2, and nothing to a run in which no app is
+sealed, which stays format 1 or 2:
 
 - the app's record has `state_keys`: the objects under the app's
   `state-keys/`, by name, each with its body as it is in the bucket. A key
@@ -746,6 +746,10 @@ which no app is sealed, which stays format 1 or 2, byte for byte:
   reads the object compares the two, and refuses the run if they differ;
 - `complete` has `source_endpoint`: where the bucket is, beside its name. It is
   the endpoint's address, or one name for all of AWS's, and holds no credential.
+
+From 0.19, `complete` of a run in any format has `written_by`: the version of
+`wasmkeep` that wrote it. It is information. Nothing is refused by it, and an
+older CLI passes over it.
 
 The number is 3 if and only if an app's record has `state_keys`; a floor, which
 such an app has, goes with it. `backup create` reads the run's keys back from

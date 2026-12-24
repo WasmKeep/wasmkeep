@@ -55,6 +55,30 @@ fn run_format<'a>(apps: impl IntoIterator<Item = &'a Value>) -> anyhow::Result<u
     }
     Ok(format)
 }
+/// The field of a run's `complete` that says which `wasmkeep` wrote it, in every
+/// format since 0.19: an older one passes over it. For whoever reads it; nothing
+/// is refused by it, and no format follows from it.
+const WRITTEN_BY: &str = "written_by";
+/// Which version wrote the run, for people. What is no version is not printed:
+/// an archive may come from anywhere.
+fn written_by(complete: &Value) -> String {
+    let Some(value) = complete.get(WRITTEN_BY) else {
+        return "written by a version before 0.19".into();
+    };
+    let version = value.as_str().filter(|v| {
+        let core = v.split(['-', '+']).next().unwrap_or_default();
+        let numbers: Vec<_> = core.split('.').collect();
+        v.len() <= 64
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+            && numbers.len() == 3
+            && numbers.iter().all(|n| n.parse::<u32>().is_ok())
+    });
+    format!(
+        "written by {}",
+        version.unwrap_or("a version that is not known")
+    )
+}
 /// Said once, by the `create` that writes an archive's first run of a format
 /// that older versions refuse.
 fn needs_newer_note(format: u64, before: Option<&Value>) -> Option<&'static str> {
@@ -835,9 +859,10 @@ pub fn run(command: &Command) -> anyhow::Result<()> {
                     safe_id(id)?;
                     match load(&store, &prefix, id).await {
                         Ok(run) => println!(
-                            "{id}: complete ({} actors, {} failed)",
+                            "{id}: complete ({} actors, {} failed), {}",
                             run.actors.len(),
-                            array(&run.complete, "failed")?.len()
+                            array(&run.complete, "failed")?.len(),
+                            written_by(&run.complete)
                         ),
                         Err(e) => println!("{id}: incomplete or invalid ({e})"),
                     }
@@ -1445,6 +1470,10 @@ async fn verify(
         Some(n) => files::Bodies::Sample(n),
         None => files::Bodies::All,
     };
+    // First, so that it is said of a run that is refused below, too.
+    if let Some(writer) = writer_of(store, prefix, id).await {
+        println!("{id}: {writer}");
+    }
     let verified = async {
         let run = load_in(store, prefix, id, lanes).await?;
         let (_, source_prefix) = crate::parse_bucket(text(&run.complete, "source")?)?;
@@ -1470,6 +1499,17 @@ async fn verify(
         eprintln!("warning: writing the refusal to the run's report: {e:#}; an earlier one stands");
     }
     verified.map(drop)
+}
+/// [`written_by`] of a run whose `complete` is as its `root` says, whatever else
+/// is wrong with it. `None`: it has none that can be believed.
+async fn writer_of(store: &Store, prefix: &str, id: &str) -> Option<String> {
+    safe_id(id).ok()?;
+    let run = key(prefix, &format!("runs/{id}"));
+    let root = read(store, &key(&run, "root"), META_MAX).await.ok()?;
+    let root: Value = serde_json::from_slice(&root).ok()?;
+    let hash = text(&root, "sha256").ok()?;
+    let complete = checked_json(store, &key(&run, "complete"), hash).await;
+    Some(written_by(&complete.ok()?))
 }
 
 /// Whether a verification ended on its way to the archive and not on what
@@ -2884,8 +2924,9 @@ async fn create_undo(
         );
     }
     let mut complete = json!({"format":format,"started_sha256":started_hash,"run":id,"source":args.bucket,"incarnations":starts,"actors":actor_count,"chunks":chunks,"apps":app_records,"failed":failures,"history":if args.history==History::All{"all"}else{"head"}});
+    complete[WRITTEN_BY] = json!(wasmkeep_cluster::VERSION);
     // Which of two buckets of one name: a restore into the other makes a copy,
-    // which draws a data key of its own. Any other run stays as it was.
+    // which draws a data key of its own. Only format 3 has it.
     if format == RUN_FORMAT_SEALED && let Some(endpoint) = &args.endpoint {
         complete[reading::SOURCE_ENDPOINT] = json!(endpoint);
     }

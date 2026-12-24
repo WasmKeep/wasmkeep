@@ -38,9 +38,14 @@
   `--secrets-key`, and `--from-secrets-key` where the backup has another. It comes
   back encrypted. A backup of one carries its data keys, wrapped, and needs the
   secrets key alone. It is backup format 3, which a `wasmkeep` before 0.19 refuses;
-  every other backup is written as before
+  it reads every other backup as before
   ([restoring one](../deploy/backup-and-restore.md#an-app-that-is-encrypted-in-the-bucket),
   [#986](https://github.com/WasmKeep/wasmkeep/pull/986)).
+- **A backup says which version wrote it:** `backup list` and `backup verify` show it.
+  Look there for a backup job that still runs an older version before you encrypt an
+  app. An older `wasmkeep` reads such a backup as before
+  ([more](../deploy/backup-and-restore.md#online-archives),
+  [#1013](https://github.com/WasmKeep/wasmkeep/pull/1013)).
 
 ### Changed
 
@@ -71,6 +76,11 @@
   256 places: a restore to an older moment will often need `--accept-old-rows`
   ([restoring a sharded store](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
   [#1008](https://github.com/WasmKeep/wasmkeep/pull/1008)).
+- **`backup list` and `backup verify` print more:** each complete run in the list
+  ends with `, written by VERSION`, and `verify` begins with a line `RUN: written by
+  VERSION`. Change a script that matches the end of a line of `list`, or takes the
+  first line of `verify`
+  ([#1013](https://github.com/WasmKeep/wasmkeep/pull/1013)).
 
 ### Fixed
 
