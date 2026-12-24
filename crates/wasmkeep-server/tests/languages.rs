@@ -5,8 +5,9 @@
 //! Rust always runs (it is built here). Other languages run when their
 //! component has been built (`examples/<lang>-counter`, see each README);
 //! with `WASMKEEP_REQUIRE_LANGS=1` (CI) a missing one fails instead of being
-//! skipped. Blood is ignored here and runs in its own nightly job
-//! (.github/workflows/nightly.yml), where a missing component fails too.
+//! skipped. Blood and Goose are ignored here and run in nightly jobs of
+//! their own (.github/workflows/nightly.yml), where a missing component
+//! fails too.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test code
 
@@ -159,8 +160,9 @@ async fn counter_contract(lang: &str, wasm: &[u8]) {
     );
 }
 
-/// What the small SDKs (sdks/blood) offer beside the counter: a guest of
-/// theirs answers the same routes (tests/guests/blood-sdk).
+/// What the small SDKs (sdks/blood, sdks/goose) offer beside the counter: a
+/// guest of each answers the same routes (tests/guests/blood-sdk and
+/// goose-sdk).
 async fn small_sdk_contract(lang: &str, wasm: &[u8]) {
     let data = tempfile::tempdir().unwrap();
     let server = start(data.path(), wasm).await;
@@ -318,6 +320,58 @@ async fn d() {
     }
 }
 
+/// A Goose data stack that outgrows its reservation ends the event, however
+/// it does: WebAssembly has no protected page to stop it (sdks/goose/guard.h).
+/// The guest's stacks are 1 MiB.
+async fn goose_stack_contract(wasm: &[u8]) {
+    let data = tempfile::tempdir().unwrap();
+    let server = start(data.path(), wasm).await;
+    let addr = server.addr;
+    let outgrow = |how: &str, n: u64| format!("/actor/counter/a/outgrow?how={how}&n={n}");
+    let too_much = [
+        // One element after the other: just past the end, and far past it.
+        ("grow", 1_500_000),
+        ("grow", 40_000_000),
+        // A capacity that is reserved and never written, which steps over
+        // any gap; the last one is 2^32 bytes, 0 in a 32-bit address.
+        ("reserve", 3_000_000),
+        ("reserve", 4_294_967_295),
+        ("wide", 536_870_912),
+        ("steps", 100),
+        ("fixed", 0),
+        // Whole slices, and bytes the host gives.
+        ("copies", 2),
+        ("copies", 100),
+        ("given", 1_500_000),
+    ];
+    for (how, n) in too_much {
+        assert_eq!(
+            send(addr, "GET", &outgrow(how, n)).await,
+            (500, "actor error".into()),
+            "{how} {n}"
+        );
+        // The next event has a new instance and the same database.
+        assert_eq!(
+            send(addr, "GET", "/actor/counter/a/who").await,
+            (200, "default/counter/a".into()),
+            "after {how} {n}"
+        );
+    }
+    // What fits passes, close to the end.
+    for (how, n, want) in [
+        ("grow", 1_000_000, "1000000"),
+        ("reserve", 1_000_000, "1"),
+        ("wide", 130_000, "1"),
+        ("steps", 17, "17"),
+        ("copies", 1, "700000"),
+        ("given", 1_000_000, "1000000"),
+    ] {
+        let got = send(addr, "GET", &outgrow(how, n)).await;
+        assert_eq!(got, (200, want.into()), "{how} {n}");
+    }
+    server.stop().await;
+}
+
 /// A component a nightly job of its own has built: it must be there.
 fn built(relative: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -337,6 +391,35 @@ async fn blood() {
 async fn blood_sdk() {
     let wasm = built("crates/wasmkeep-server/tests/guests/blood-sdk/blood_sdk.wasm");
     small_sdk_contract("blood", &wasm).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Goose compiler: examples/goose-counter/build.sh first; the nightly's Goose job runs it"]
+async fn goose() {
+    counter_contract("goose", &built("examples/goose-counter/counter.wasm")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Goose compiler: its guest's build.sh first; the nightly's Goose job runs it"]
+async fn goose_sdk() {
+    let wasm = built("crates/wasmkeep-server/tests/guests/goose-sdk/goose_sdk.wasm");
+    small_sdk_contract("goose", &wasm).await;
+    // The program's main runs once per instance, before its first hook: also
+    // at a wake, where on-init does not run.
+    let data = tempfile::tempdir().unwrap();
+    for _ in 0..2 {
+        let server = start(data.path(), &wasm).await;
+        let starts = send(server.addr, "GET", "/actor/counter/a/starts").await;
+        assert_eq!(starts, (200, "1".into()));
+        server.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Goose compiler: its guest's build.sh first; the nightly's Goose job runs it"]
+async fn goose_stack() {
+    let wasm = built("crates/wasmkeep-server/tests/guests/goose-sdk/goose_sdk.wasm");
+    goose_stack_contract(&wasm).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,0 +1,12 @@
+WasmKeep Goose SDK
+Copyright 2026 Julien Turbide
+
+This SDK is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It contains no third-party files. A build compiles the C SDK (sdks/c) and
+the C bindings wit-bindgen generates from the WIT in crates/wasmkeep-wit/wit
+of the WasmKeep repository; the WASI interface files in its deps/ directory
+are Copyright the Contributors to the WASI Specification, published by the
+WebAssembly Community Group under the W3C Community Contributor License
+Agreement. A component also contains parts of Goose's runtime and standard
+library (Apache License, Version 2.0) and of wasi-libc.

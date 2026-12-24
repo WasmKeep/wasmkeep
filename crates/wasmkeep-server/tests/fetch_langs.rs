@@ -929,6 +929,21 @@ async fn blood() {
     assert_eq!(blood[..3], rust[..3]);
 }
 
+/// The Goose SDK's `try_fetch` (tests/guests/goose-sdk, built by its
+/// `build.sh`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the Goose compiler: its guest's build.sh first; the nightly's Goose job runs it"]
+async fn goose() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/guests/goose-sdk/goose_sdk.wasm");
+    let wasm = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("{}: {e} (run its build.sh)", path.display()));
+    let goose = answers(&wasm).await;
+    check("goose", &goose);
+    let rust = answers(&rust_guest()).await;
+    assert_eq!(goose[..3], rust[..3]);
+}
+
 /// The MoonBit SDK's `fetch_url` (tests/guests/moonbit-fetch, built by its
 /// `build.sh`): the same answers as Rust's. It has no batch helper.
 #[tokio::test(flavor = "multi_thread")]
