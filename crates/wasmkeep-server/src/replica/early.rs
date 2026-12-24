@@ -8,14 +8,15 @@
 //! costs reads.
 
 use std::sync::PoisonError;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::time::Instant;
 use wasmkeep_cluster::early_reads::{EarlyObjects, Shown};
 
 use super::restore::{
-    AbortOnDrop, RESTORE_READ_SLOTS, RESTORE_READS, ReadTime, early_get, list_listed, plan_keys,
+    AbortOnDrop, RESTORE_READ_SLOTS, RESTORE_READS, ReadTime, early_get, list_at_most, plan_keys,
 };
 use super::*;
 
@@ -23,6 +24,10 @@ use super::*;
 const NODE_KIB: usize = 64 << 10;
 /// What it keeps of one actor at most.
 const ACTOR_BYTES: u64 = 8 << 20;
+/// Most objects an actor's listing may show for any of them to be read: what a
+/// listing says is held in memory too, beside the room above, for [`AT_ONCE`]
+/// actors at a time.
+pub(super) const ACTOR_OBJECTS: usize = 4_096;
 /// Early reads under way at once on the node: 1,600 small objects at 90 ms
 /// take 9 s, of the 15 s and more that a dead node's lease takes to run out.
 const AT_ONCE: usize = 16;
@@ -46,12 +51,20 @@ static READERS: Semaphore = Semaphore::const_new(AT_ONCE);
 /// The requests under way, listings included.
 static SLOTS: Semaphore = Semaphore::const_new(AT_ONCE);
 
-/// An object read early, and its room. Counted as used or as dropped once.
+/// An object read early, and its room, given back when this goes: its bytes are
+/// not needed any more, or were applied. Counted as used or as dropped once.
 #[derive(Debug)]
-struct Kept {
+pub(super) struct Kept {
     bytes: bytes::Bytes,
     used: bool,
     _room: SemaphorePermit<'static>,
+}
+
+impl Kept {
+    /// The bytes, for the one who applies them and then lets the rest go.
+    pub(super) fn bytes(&mut self) -> bytes::Bytes {
+        std::mem::take(&mut self.bytes)
+    }
 }
 
 impl Drop for Kept {
@@ -83,16 +96,12 @@ pub(crate) struct EarlyReads {
 pub(super) struct Early(EarlyObjects<Kept>);
 
 impl Early {
-    /// The bytes of the object at `key`, if they are those of the object the
-    /// restore's own listing shows as `meta`.
-    pub(super) fn take(
-        &mut self,
-        key: &str,
-        meta: &object_store::ObjectMeta,
-    ) -> Option<bytes::Bytes> {
+    /// The object at `key`, if it is the one the restore's own listing shows as
+    /// `meta`.
+    pub(super) fn take(&mut self, key: &str, meta: &object_store::ObjectMeta) -> Option<Kept> {
         let mut kept = self.0.take(key, &shown(meta))?;
         kept.used = true;
-        Some(std::mem::take(&mut kept.bytes))
+        Some(kept)
     }
 }
 
@@ -126,10 +135,12 @@ impl EarlyReads {
         prefix: String,
     ) {
         let mut actors = self.lock();
-        if actors.contains_key(address) || full() {
+        let lately = |a: &Actor| a.begun.elapsed() < NOT_AGAIN_FOR;
+        if actors.get(address).is_some_and(lately) || full() {
             return;
         }
-        actors.retain(|_, a| a.begun.elapsed() < NOT_AGAIN_FOR);
+        // This actor's own old entry too.
+        actors.retain(|_, a| lately(a));
         if actors.len() >= MOST_ACTORS {
             return;
         }
@@ -179,32 +190,24 @@ async fn read(
         if full() {
             return Ok(());
         }
-        list_listed(store, prefix, Some(READ_IDLE)).await?
+        list_at_most(store, prefix, Some(READ_IDLE), Some(ACTOR_OBJECTS)).await?
     };
     let keys: Vec<String> = listed.iter().map(|(k, _)| k.clone()).collect();
     let plan = plan_restore(&Listing::from_keys(keys.iter().map(String::as_str)))
         .map_err(|e| ReplicaError::Restore(e.to_string()))?;
     let metas: std::collections::HashMap<String, object_store::ObjectMeta> =
         listed.into_iter().collect();
-    let mut room = ACTOR_BYTES;
-    // In the order they are applied; one too large leaves its place to others.
     // Not the last segment, which the restore reads itself.
     let mut in_order = plan_keys(&plan, &keys)?;
     if !plan.segments.is_empty() {
         in_order.pop();
     }
-    let wanted: Vec<(String, object_store::ObjectMeta)> = in_order
-        .into_iter()
-        .filter_map(|key| {
-            let meta = metas.get(&key)?.clone();
-            room = room.checked_sub(meta.size)?;
-            Some((key, meta))
-        })
-        .collect();
-    let mut reads = futures_util::stream::iter(wanted.into_iter().map(async |(key, meta)| {
-        let kept = read_one(store, prefix, &key, &meta).await?;
-        Ok::<_, ReplicaError>(kept.map(|kept| (key, meta, kept)))
-    }))
+    let mut reads = futures_util::stream::iter(worth_reading(in_order, &metas).into_iter().map(
+        async |(key, meta)| {
+            let kept = read_one(store, prefix, &key, &meta).await?;
+            Ok::<_, ReplicaError>(kept.map(|kept| (key, meta, kept)))
+        },
+    ))
     .buffer_unordered(READ_AHEAD);
     let mut failures = 0;
     while let Some(read) = reads.next().await {
@@ -232,6 +235,25 @@ async fn read(
             .insert(key, shown(&meta), kept);
     }
     Ok(())
+}
+
+/// Those of `in_order`, the keys as they are applied, that are read: what one actor
+/// may take, one too large leaving its place to others, and none that nothing names
+/// (no `ETag`), which no restore could use.
+fn worth_reading(
+    in_order: Vec<String>,
+    metas: &std::collections::HashMap<String, object_store::ObjectMeta>,
+) -> Vec<(String, object_store::ObjectMeta)> {
+    let mut room = ACTOR_BYTES;
+    in_order
+        .into_iter()
+        .filter_map(|key| {
+            let meta = metas.get(&key)?;
+            shown(meta).etag?;
+            room = room.checked_sub(meta.size)?;
+            Some((key, meta.clone()))
+        })
+        .collect()
 }
 
 /// Whether the node has no room left for more.
@@ -283,10 +305,37 @@ pub(super) fn take_all_room() -> SemaphorePermit<'static> {
         .expect("nobody has any")
 }
 
+/// How much of the node's room is taken, in KiB.
+#[cfg(test)]
+pub(super) fn room_taken() -> usize {
+    NODE_KIB - ROOM.available_permits()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// No request for an object that no restore could use.
+    #[test]
+    fn an_object_without_an_etag_is_not_read() {
+        let meta = |tag: Option<&str>, size: u64| object_store::ObjectMeta {
+            location: StorePath::from("k"),
+            last_modified: Default::default(),
+            size,
+            e_tag: tag.map(str::to_owned),
+            version: None,
+        };
+        let metas = std::collections::HashMap::from([
+            ("none".to_owned(), meta(None, 1)),
+            ("empty".to_owned(), meta(Some(""), 1)),
+            ("large".to_owned(), meta(Some("a"), ACTOR_BYTES + 1)),
+            ("named".to_owned(), meta(Some("b"), 1)),
+        ]);
+        let keys = ["none", "empty", "large", "named"].map(str::to_owned);
+        let read = worth_reading(keys.to_vec(), &metas);
+        assert_eq!(read, [("named".to_owned(), metas["named"].clone())]);
+    }
 
     /// A store that answers an empty `ETag` names no object with it.
     #[test]
