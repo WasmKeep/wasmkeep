@@ -1083,6 +1083,39 @@ async fn actor_restore_predating_delete_is_superseded_after_app_gate_opens() {
     assert!(store.head(&Key::from(format!("{key}.ltx"))).await.is_err());
 }
 
+/// The node that carries a conditional restore out may first have to take the
+/// actor over: nothing that a client wrote has moved the head then.
+#[tokio::test(flavor = "multi_thread")]
+async fn actor_restore_if_head_holds_on_a_node_that_takes_the_actor_over() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let lease = Duration::from_secs(30);
+    let a = node_with("a", dirs[0].path(), &store, lease, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "cold", 1).await;
+    drop(a);
+    let mut stage = actor_restore_stage(&store, "cold").await;
+    let folder = "state/default/default/actors/t/cold/";
+    let objects = wasmkeep_server::history::list_objects(&store, folder)
+        .await
+        .unwrap();
+    let listing =
+        wasmkeep_cluster::replication::Listing::from_keys(objects.keys().map(String::as_str));
+    let plan = wasmkeep_cluster::replication::plan_restore(&listing).unwrap();
+    stage.1.if_head = Some(plan.head());
+    let key = actor_restore_submit(&store, "cold", "7777777777777777", &stage).await;
+    let b = node_with("b", dirs[1].path(), &store, lease, "t", test_actor_wasm()).await;
+    let ended = async |how: &str| {
+        let outcome = Key::from(format!("{key}.{how}"));
+        store.head(&outcome).await.is_ok()
+    };
+    eventually("restore ended", async || {
+        ended("done").await || ended("conflict").await
+    })
+    .await;
+    assert!(ended("done").await, "a conflict, and nobody wrote");
+    assert_eq!(read(b.addr, "cold").await, "1");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn actor_restore_retries_on_a_new_owner_after_upload_failure_and_moves() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());

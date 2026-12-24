@@ -304,12 +304,24 @@ impl ActorState {
             Err(_) => return Restored::Retry,
         };
         let head = slot.lock().await.head();
-        if request.if_head.is_some_and(|expected| expected != head) {
+        // An earlier pass here compared it, and has kept the head it left.
+        let compared = admission.checked_head.get().is_some();
+        if !compared && request.if_head.is_some_and(|expected| expected != head) {
             return Restored::End("conflict", format!("{}:{}", head.generation, head.txid));
         }
-        if request.if_head.is_some() {
-            let _ = admission.checked_head.set(head);
-        }
+        let head = if request.if_head.is_some() {
+            // A node that has just taken the actor over writes its fence. That is
+            // its own write, and the only one since the comparison: from here on
+            // any other is a conflict.
+            if self.delete_marks().await.is_err() || !self.fence().await {
+                return Restored::Retry;
+            }
+            let fenced = slot.lock().await.head();
+            let _ = admission.checked_head.set(fenced);
+            fenced
+        } else {
+            head
+        };
         let cap = self.storage.config().max_db_bytes;
         if request.size > cap.saturating_mul(2) {
             return Restored::End("refused", "staged object exceeds limit".into());
