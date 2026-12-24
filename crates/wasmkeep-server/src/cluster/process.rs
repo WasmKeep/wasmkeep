@@ -816,6 +816,15 @@ impl Transport {
             .map(|(app, _)| app.clone())
     }
 
+    /// Tests: node `id` of `app` live for good ([`Self::live_app`]).
+    #[cfg(test)]
+    pub(super) fn live_for_tests(&self, id: &str, app: &str) {
+        self.live
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id.to_owned(), (app.to_owned(), u64::MAX));
+    }
+
     /// Every readable heartbeat under `nodes/`, live or not, sorted by id:
     /// one listing.
     pub(super) async fn list_nodes(&self) -> Result<Vec<NodeInfo>, BucketError> {

@@ -577,8 +577,7 @@ fn launch_file_has_the_url_and_is_removed_on_drop() {
     }
 }
 
-#[path = "../../tests/support/sealed_app.rs"]
-mod sealed_app;
+use crate::sealed_app;
 
 /// An app that is encrypted in the bucket (ADR 0051): a query takes its key,
 /// the lists do not.

@@ -7,6 +7,8 @@ use wasmkeep_cluster::node_lease::{NodeState, OwnerRecord};
 use wasmkeep_cluster::recorded_head::{Completeness, RecordedHead};
 use wasmkeep_storage::ltx;
 
+mod sealed;
+
 const PAGE: usize = 512;
 
 /// The bucket prefix every test's cluster is under.
@@ -193,12 +195,13 @@ async fn a_whole_bucket_under_a_prefix_passes_and_is_counted() {
     assert_eq!((a.files, a.file_bytes, a.sweep_records), (1, 5, 1));
     assert_eq!(a.usage.as_ref().map(|u| (u.1, u.2)), Some((5, 1)));
     assert_eq!(shallow.nodes, 1);
-    // The record, the node lease, the count and the sweep record.
-    assert_eq!(shallow.objects_read, 4, "{}", shallow.to_text());
+    // The record, the node lease, the count, the sweep record, and the start
+    // of one history object.
+    assert_eq!(shallow.objects_read, 5, "{}", shallow.to_text());
     let deep = check(&store, true).await;
     assert!(deep.whole(), "{}", deep.to_text());
     // And the chain: the snapshot and the two segments after it.
-    assert_eq!(deep.objects_read, 7, "{}", deep.to_text());
+    assert_eq!(deep.objects_read, 8, "{}", deep.to_text());
     assert_eq!(deep.apps[0].deep_checked, 1);
     assert!(deep.requests > deep.objects_read && deep.keys_listed >= 10);
     assert!(deep.to_text().ends_with("The bucket is whole.\n"));
@@ -218,14 +221,20 @@ async fn a_whole_bucket_under_a_prefix_passes_and_is_counted() {
     assert!(other.to_text().contains("stopped: nothing of a cluster"));
 }
 
-/// An app's data keys (ADR 0051) are neither a
-/// problem nor another app to a `cluster verify` that knows nothing of them.
+/// The data keys of an app that is not encrypted yet (ADR 0051) are neither a
+/// problem nor another app.
 #[tokio::test]
 async fn data_keys_change_nothing_in_a_report() {
     let store = whole_bucket().await;
     let before = check(&store, true).await;
+    let line = "0000000000000000 0000000000000000 unused 00\n";
+    put(
+        &store,
+        "p/q/formats/acme/shop/state-keys/current",
+        line.as_bytes().to_vec(),
+    )
+    .await;
     for name in [
-        "state-keys/current",
         "state-keys/0000000000000000.id",
         "state-keys/0000000000000000.0123456789abcdef",
         "state-keys-retired/0123456789abcdef",
@@ -652,6 +661,7 @@ async fn the_store_refuses_and_counts_every_write() {
 async fn problems_are_kept_once_and_up_to_the_cap() {
     let (store, _) = store::ReadOnly::wrap(Arc::new(InMemory::new()));
     let run = Run {
+        secrets: Vec::new(),
         store,
         prefix: String::new(),
         deep: false,

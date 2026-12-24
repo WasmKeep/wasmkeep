@@ -10,6 +10,9 @@ mod late;
 mod moved;
 mod parallel;
 mod s3;
+mod sealed;
+mod sealed_restore;
+mod sealed_run;
 mod state_keys;
 mod support;
 use support::{FailMutation, Fixture, ReadOnly, Unreadable, actor_archive, verify_now};
@@ -94,7 +97,7 @@ async fn a_run_of_a_later_format_is_refused() {
         json_put(&f.dest, &root_key, &root, true).await.unwrap();
     };
     let mut later = run.complete.clone();
-    later["format"] = json!(3);
+    later["format"] = json!(4);
     write(&later).await;
     let refused = load(&f.dest, "", &id).await.map(drop).unwrap_err();
     assert!(
@@ -230,6 +233,7 @@ async fn a_listed_key_that_keeps_missing_is_retried_then_a_gap() {
     });
     let source: Store = unreadable.clone();
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &f.dest,
         dp: "",
@@ -266,6 +270,7 @@ async fn source_is_list_get_only_and_idle_actor_costs_no_gets() {
     let source: Store = readonly.clone();
     let dest = f.dest.clone();
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &dest,
         dp: "",
@@ -358,12 +363,17 @@ async fn corrupt_raw_cache_falls_back_and_deleted_boundary_replays_empty() {
             .contains(&json!(segment_key(&reset)))
     );
     assert!(
-        replay(&f.dest, "", &disk_actor(&run.actors[0]).unwrap())
-            .await
-            .unwrap()
-            .verification
-            .tables
-            .is_empty()
+        replay(
+            &Reading::default(),
+            &f.dest,
+            "",
+            &disk_actor(&run.actors[0]).unwrap()
+        )
+        .await
+        .unwrap()
+        .verification
+        .tables
+        .is_empty()
     );
     verify_now(&f.dest, "", &first, None).await.unwrap();
     verify_now(&f.dest, "", &deleted, None).await.unwrap();
@@ -397,6 +407,7 @@ async fn collector_between_listing_and_get_forces_a_fresh_plan() {
         fail_collect: false,
     });
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &f.dest,
         dp: "",
@@ -420,7 +431,9 @@ async fn collector_between_listing_and_get_forces_a_fresh_plan() {
             txid: 2
         })
     );
-    replay(&f.dest, "", &actor).await.unwrap();
+    replay(&Reading::default(), &f.dest, "", &actor)
+        .await
+        .unwrap();
 }
 #[tokio::test]
 async fn corrupt_ltx_records_partial_and_never_verifies() {
@@ -467,6 +480,7 @@ async fn snapshot_must_match_its_boundary_even_when_both_ltx_files_are_valid() {
     .unwrap();
     for cache in [None, f.args().cache] {
         let copier = Copier {
+            reading: &support::reading(),
             source: &f.source,
             dest: &f.dest,
             dp: "",
@@ -563,6 +577,7 @@ async fn history_all_reports_listed_get_miss() {
         fail_collect: false,
     });
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &f.dest,
         dp: "",
@@ -1021,6 +1036,7 @@ async fn newer_snapshot_cannot_hide_a_broken_historical_chain() {
     .await
     .unwrap();
     let copier = Copier {
+        reading: &support::reading(),
         source: &f.source,
         dest: &f.dest,
         dp: "",
@@ -1229,6 +1245,7 @@ async fn rereview_retry_observations_include_vanished_non_head() {
         },
     )]);
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &f.dest,
         dp: "",
@@ -1415,6 +1432,7 @@ async fn fix4_retry_preserves_copied_reference_after_expiry() {
         ))),
     });
     let copier = Copier {
+        reading: &support::reading(),
         source: &source,
         dest: &f.dest,
         dp: "",
@@ -1467,7 +1485,9 @@ async fn fix4_range_reads_are_linear() {
         fail_collect: false,
     });
     let store: Store = counted.clone();
-    verify_ranges(&store, "", &actor).await.unwrap();
+    verify_ranges(&Reading::default(), &store, "", &actor)
+        .await
+        .unwrap();
     let reads = counted.gets.load(std::sync::atomic::Ordering::SeqCst);
     assert!(reads <= 50, "24 positions needed {reads} reads");
 }
@@ -1512,6 +1532,7 @@ async fn fix4_retry_references_require_current_size_etag_and_version() {
         });
         let source: Store = counted.clone();
         let copier = Copier {
+            reading: &support::reading(),
             source: &source,
             dest: &f.dest,
             dp: "",
@@ -1573,7 +1594,9 @@ async fn fix4_range_verification_follows_generation_branches() {
         actor["ranges"],
         json!([{"generation":1,"start":1,"end":2},{"generation":2,"start":2,"end":2}])
     );
-    verify_ranges(&f.dest, "", &actor).await.unwrap();
+    verify_ranges(&Reading::default(), &f.dest, "", &actor)
+        .await
+        .unwrap();
 }
 
 fn restore_args(id: &str, in_place: bool) -> Restore {
@@ -1589,7 +1612,10 @@ fn restore_args(id: &str, in_place: bool) -> Restore {
         deploy: None,
         skip_file_bodies: false,
         force: false,
+        secrets: Default::default(),
+        from_secrets: Vec::new(),
         writer: None,
+        endpoint: None,
     }
 }
 
@@ -3330,7 +3356,7 @@ async fn actor_restore_from_backup_replays_selected_position_and_rejects_tamperi
     f.increment().await;
     let id = f.create().await;
     let output = f._dir.path().join("actor-restore.db");
-    let (export, run) = export_actor(
+    let from = export_actor(
         &actor_archive(&f.dest, ""),
         Some(&id),
         "acme",
@@ -3339,11 +3365,14 @@ async fn actor_restore_from_backup_replays_selected_position_and_rejects_tamperi
         "alice",
         history::Point::Txid(1),
         &output,
+        &[],
+        (&f.source, ""),
+        &ActorScratch::new().unwrap(),
     )
     .await
     .unwrap();
-    assert_eq!(run, id);
-    assert_eq!(export.position.txid, 1);
+    assert_eq!((&from.run, from.encrypted), (&id, false));
+    assert_eq!(from.export.position.txid, 1);
     assert_eq!(&std::fs::read(&output).unwrap()[18..20], &[2, 2]);
     let loaded = load(&f.dest, "", &id).await.unwrap();
     let actor = disk_actor(&loaded.actors[0]).unwrap();
@@ -3372,7 +3401,10 @@ async fn actor_restore_from_backup_replays_selected_position_and_rejects_tamperi
             "counter",
             "alice",
             history::Point::Head,
-            &refused
+            &refused,
+            &[],
+            (&f.source, ""),
+            &ActorScratch::new().unwrap(),
         )
         .await
         .is_err()

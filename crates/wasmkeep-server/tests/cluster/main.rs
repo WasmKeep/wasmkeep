@@ -1969,11 +1969,12 @@ impl ObjectStore for Flaky {
             }
         }
         if location.as_ref().starts_with(&test_key(Family::Owners, "")) {
+            // Counted as it is sent: one given up during the delay is too.
+            let n = self.lease_gets.fetch_add(1, Ordering::SeqCst) + 1;
             let delay = self.delay_lease_get_ms.load(Ordering::SeqCst);
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
-            let n = self.lease_gets.fetch_add(1, Ordering::SeqCst) + 1;
             if n == self.hold_lease_get_at.load(Ordering::SeqCst) {
                 self.lease_held.store(true, Ordering::SeqCst);
                 let release = self.lease_get_release.lock().unwrap().take();

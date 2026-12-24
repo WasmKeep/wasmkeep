@@ -4592,6 +4592,184 @@ async fn a_kept_request_gives_up_at_its_deadline_at_shutdown_and_when_the_lease_
     );
 }
 
+/// A kept request's try begins with a read of the record, which a slow
+/// bucket can hold past all that ends the wait: the try is then over at that
+/// moment, and what the read finds is not used.
+#[tokio::test]
+async fn a_try_whose_read_outlasts_the_wait_is_given_up() {
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let limit = Duration::from_secs(5);
+    let never = std::future::pending::<()>;
+
+    // Its deadline.
+    let b = waiting_node(10, Duration::from_secs(30));
+    let mut kept = b.keep("a", &x, now_ms() + 900, Kept::Request).unwrap();
+    assert_eq!(kept.route(async { 7 }).await, Some(7), "in time");
+    let tried = tokio::time::timeout(limit, kept.route(never())).await;
+    assert_eq!(tried.unwrap(), None);
+    assert!(kept.over());
+    assert_eq!(kept.route(async { 7 }).await, None, "an answer too late");
+    drop(kept);
+
+    // This node's lease.
+    let deadline = b.failover.deadline_ms().unwrap();
+    let mut kept = b.keep("a", &x, deadline, Kept::Request).unwrap();
+    let lapse = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        b.validity.set_until(None);
+    };
+    let tried = tokio::time::timeout(limit, async { tokio::join!(kept.route(never()), lapse).0 });
+    assert_eq!(tried.await.unwrap(), None);
+    drop(kept);
+
+    // Its stop.
+    let b = waiting_node(10, Duration::from_secs(30));
+    let deadline = b.failover.deadline_ms().unwrap();
+    let mut kept = b.keep("a", &x, deadline, Kept::WebSocket).unwrap();
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        b.failover.close();
+    };
+    let tried = tokio::time::timeout(limit, async { tokio::join!(kept.route(never()), stop).0 });
+    assert_eq!(tried.await.unwrap(), None);
+    drop(kept);
+
+    // Ended by the very moment the read answers.
+    let b = waiting_node(10, Duration::from_secs(30));
+    let deadline = b.failover.deadline_ms().unwrap();
+    let mut kept = b.keep("a", &x, deadline, Kept::Request).unwrap();
+    let answers_too_late = async {
+        b.failover.close();
+        7
+    };
+    assert_eq!(kept.route(answers_too_late).await, None);
+}
+
+/// Whether a try's request may be sent to the node it was handed back for,
+/// the same for a request and an upgrade: never once its wait is over,
+/// whether that node owns the actor or is one this node hands it to.
+#[tokio::test]
+async fn a_kept_request_handed_back_after_its_wait_is_sent_nowhere() {
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    type End = fn(&Cluster);
+    let ends: [(&str, End); 3] = [
+        // A stop shows in what the mailbox answers before it closes waits.
+        ("stopping", |b| b.begin_stop()),
+        ("shutdown", |b| b.failover.close()),
+        ("lease_lost", |b| b.validity.invalidate()),
+    ];
+    for kind in [Kept::Request, Kept::WebSocket] {
+        // Another owner; a node it is handed to; the owner it waited for,
+        // as the node it is handed to.
+        for (node, elsewhere) in [("c", false), ("c", true), ("a", true)] {
+            let case = format!("{kind:?} {node} {elsewhere}");
+            for (why, end) in ends {
+                let b = waiting_node(10, Duration::from_secs(30));
+                let deadline = b.failover.deadline_ms().unwrap();
+                let mut ticket = b.keep("a", &x, deadline, kind);
+                assert!(ticket.is_some());
+                end(&b);
+                let next = handed_back(&mut ticket, node, elsewhere);
+                assert_eq!(next, HandedBack::TooLate, "{case} {why}");
+                assert!(ticket.is_none());
+            }
+            // Its deadline.
+            let b = waiting_node(10, Duration::from_secs(30));
+            let mut ticket = b.keep("a", &x, now_ms() + 900, kind);
+            assert!(ticket.is_some());
+            tokio::time::sleep(Duration::from_millis(950)).await;
+            let next = handed_back(&mut ticket, node, elsewhere);
+            assert_eq!(next, HandedBack::TooLate, "{case} expired");
+
+            // In time.
+            let deadline = b.failover.deadline_ms().unwrap();
+            let mut ticket = b.keep("a", &x, deadline, kind);
+            assert!(ticket.is_some());
+            let next = handed_back(&mut ticket, node, elsewhere);
+            assert_eq!(next, HandedBack::Send, "{case} in time");
+            assert!(ticket.is_none());
+        }
+        // The owner it waits for: it waits on, with its place.
+        let b = waiting_node(10, Duration::from_secs(30));
+        let deadline = b.failover.deadline_ms().unwrap();
+        let mut ticket = b.keep("a", &x, deadline, kind);
+        assert_eq!(handed_back(&mut ticket, "a", false), HandedBack::Wait);
+        assert!(ticket.is_some());
+    }
+    // Never kept: an owner may be waited for, a hand-over is sent.
+    assert_eq!(handed_back(&mut None, "a", false), HandedBack::Wait);
+    assert_eq!(handed_back(&mut None, "a", true), HandedBack::Send);
+}
+
+/// The owner is seen alive, but by the time the waiting request learns it
+/// this node's lease has lapsed: it is not sent. The lapse falls between the
+/// check that begins its look and what it finds, here while it waits for the
+/// lock of what is known of the owners.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_request_is_not_sent_to_an_owner_found_alive_after_its_wait() {
+    use wasmkeep_cluster::failover::Seen;
+    use wasmkeep_cluster::node_lease::NodeState;
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    for lapses in [false, true] {
+        let b = waiting_node(10, Duration::from_secs(30));
+        let deadline = b.failover.deadline_ms().unwrap();
+        let mut kept = b.keep("a", &x, deadline, Kept::Request).unwrap();
+        let mut watch = b.failover.watch();
+        let waited = std::thread::scope(|threads| {
+            let waits = threads.spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(kept.wait())
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            if lapses {
+                b.validity.bump_epoch();
+            }
+            let alive = listed("a", NodeState::Live, Duration::ZERO);
+            watch.observe([Seen::from(&alive)], now_ms());
+            drop(watch);
+            waits.join().unwrap()
+        });
+        let expected = if lapses {
+            Waited::GiveUp
+        } else {
+            Waited::Leave
+        };
+        assert_eq!(waited, expected, "lapses: {lapses}");
+    }
+}
+
+/// A lease that runs out ends the wait with nobody telling it, and one that
+/// ran out and was renewed before anybody looked ends it too.
+#[tokio::test]
+async fn a_lapse_ends_a_wait_whether_or_not_a_renewal_followed() {
+    let x = ActorAddress::new("t", "c", "x").unwrap();
+    let limit = Duration::from_secs(5);
+
+    let b = waiting_node(10, Duration::from_secs(30));
+    let deadline = b.failover.deadline_ms().unwrap();
+    b.validity.set_until(Some(now_ms() + 300));
+    let mut kept = b.keep("a", &x, deadline, Kept::Request).unwrap();
+    let tried = tokio::time::timeout(limit, kept.route(std::future::pending::<()>())).await;
+    assert_eq!(tried.unwrap(), None, "no change was published");
+    drop(kept);
+
+    let b = waiting_node(10, Duration::from_secs(30));
+    let mut kept = b.keep("a", &x, deadline, Kept::Request).unwrap();
+    // Renewed in time: the same epoch.
+    b.validity.publish(Some(now_ms() + 60_000));
+    assert!(!kept.over());
+    // Its lapse found by the write that renews it.
+    b.validity.set_until(Some(now_ms() - 1));
+    assert!(b.validity.publish(Some(now_ms() + 60_000)), "a lapse");
+    assert!(b.validity.valid());
+    assert!(kept.over());
+    let waited = tokio::time::timeout(limit, kept.wait()).await;
+    assert_eq!(waited.unwrap(), Waited::GiveUp);
+}
+
 #[tokio::test]
 async fn a_fence_or_a_listing_wakes_a_kept_request_and_a_renewal_releases_it() {
     use wasmkeep_cluster::node_lease::NodeState;

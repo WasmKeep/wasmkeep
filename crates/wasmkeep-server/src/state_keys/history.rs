@@ -10,15 +10,18 @@ use std::sync::Arc;
 use futures_util::{StreamExt as _, TryFutureExt as _, TryStreamExt as _};
 use object_store::path::Path as StorePath;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt as _};
+use wasmkeep_cluster::replication::{Listing, segment_key, snapshot_key};
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 
 use super::{StateKeyError, StateKeys, bucket};
-use crate::sealed::{Form, PEEK_LEN, peek};
+use crate::sealed::{Form, PEEK_LEN, SealedError, peek};
 
 /// Ranged GETs under way at once.
 const AT_ONCE: usize = 32;
 /// Unreadable objects named, of all that were counted.
 const NAMED: usize = 5;
+/// The keys one page of a listing holds on S3.
+const PAGE: usize = 1_000;
 
 /// The objects of an app's history sealed under one data key number.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -122,6 +125,62 @@ impl StateKeys {
             }
         }
         Ok(found)
+    }
+}
+
+impl StateKeys {
+    /// One object of the app's history, by its first bytes, for an app that
+    /// nothing says is sealed: the newest of the first actor listed, as far as
+    /// one page of the listing goes. The newest, since an app is sealed from
+    /// some moment on, and its older objects stay plain until they are
+    /// converted. `None` without any history. It shows an app that is sealed;
+    /// a plain object does not show one that is not.
+    ///
+    /// # Errors
+    /// The bucket's.
+    pub async fn sample(
+        &self,
+    ) -> Result<Option<(String, Result<Form, SealedError>)>, StateKeyError> {
+        let root = StateRoot::new(&self.prefix, &self.tenant, &self.app);
+        let base = StorePath::from(root.bucket_base(Family::History));
+        let folder = format!("{base}/");
+        // S3's paginated stream must not be polled again after its end.
+        let mut listed = self.store.list(Some(&base)).fuse().take(PAGE);
+        let mut actor = None;
+        let mut objects: BTreeMap<String, ObjectMeta> = BTreeMap::new();
+        while let Some(meta) = listed.try_next().await.map_err(bucket("list", &folder))? {
+            let key = meta.location.as_ref().strip_prefix(&folder);
+            // `<class>/<name>/<object>`; anything else is no actor's.
+            let Some((at, object)) = key.and_then(|key| {
+                let (class, rest) = key.split_once('/')?;
+                let (name, object) = rest.split_once('/')?;
+                Some((format!("{class}/{name}"), object.to_owned()))
+            }) else {
+                continue;
+            };
+            if *actor.get_or_insert_with(|| at.clone()) != at {
+                break;
+            }
+            // An empty one says nothing of its form.
+            if meta.size > 0 {
+                objects.insert(object, meta);
+            }
+        }
+        let names = Listing::from_keys(objects.keys().map(String::as_str));
+        let segments = names.segments.iter().map(|s| (s.id, segment_key(s)));
+        let snapshots = names.snapshots.iter().map(|id| (*id, snapshot_key(*id)));
+        let newest = segments
+            .chain(snapshots)
+            .max_by_key(|(id, _)| (id.txid, id.generation))
+            .and_then(|(_, key)| objects.remove(&key));
+        let Some(meta) = newest else { return Ok(None) };
+        let range = 0..meta.size.min(PEEK_LEN as u64);
+        match self.store.get_range(&meta.location, range).await {
+            Ok(first) => Ok(Some((meta.location.to_string(), peek(&first)))),
+            // Collected since.
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(bucket("read", &folder)(e)),
+        }
     }
 }
 

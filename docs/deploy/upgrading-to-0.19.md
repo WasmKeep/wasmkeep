@@ -37,6 +37,14 @@ from the bucket, every deploy and rollback was refused, and `app delete` was the
 --replace-lost-version` now replaces that version and keeps the app's actors and
 files ([how](../cluster-deploying.md#when-the-current-version-is-lost)).
 
+## Restores read whether the app is encrypted
+
+`wasmkeep backup restore` and `actor restore` now read
+`formats/<tenant>/<app>/state-keys/` in the bucket they write to, for any app, and
+are refused where the credentials may not. If yours are limited by prefix, allow
+GET and LIST there. No release encrypts an app yet, so nothing else changes for a
+restore, and backups are written as by 0.18.
+
 ## While both versions run
 
 Nodes and commands of 0.18 read these versions as any other. While commands of

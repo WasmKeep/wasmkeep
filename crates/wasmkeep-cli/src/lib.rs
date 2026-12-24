@@ -33,7 +33,7 @@ pub fn open_bucket_unchecked(
 }
 
 /// `--secrets-key`, for a command that reads actors' history.
-#[derive(Debug, Default, clap::Args)]
+#[derive(Debug, Default, Clone, clap::Args)]
 #[command(about = None, long_about = None)]
 pub struct SecretsKeyArgs {
     /// The app's secrets key file (`wasmkeep secrets new-key`): needed once
@@ -50,7 +50,8 @@ impl SecretsKeyArgs {
     }
 }
 
-fn load_secrets_keys(
+/// The keys in `files`.
+pub fn load_secrets_keys(
     files: &[std::path::PathBuf],
 ) -> anyhow::Result<Vec<wasmkeep_server::secrets::SecretsKey>> {
     let load = wasmkeep_server::secrets::SecretsKey::load;
@@ -230,6 +231,10 @@ fn private_builder() -> tempfile::Builder<'static, 'static> {
     }
     builder
 }
+
+#[cfg(test)]
+#[path = "../tests/support/sealed_app.rs"]
+mod sealed_app;
 
 #[cfg(test)]
 mod late_landing_tests {

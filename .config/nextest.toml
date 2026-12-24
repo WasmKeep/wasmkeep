@@ -56,7 +56,8 @@ slow-timeout = { period = "60s", terminate-after = 4 }
 
 [[profile.default.overrides]]
 # A restore by the real binary, whose node waits 41 s before the first.
-filter = 'binary(=actor_restore_large) | binary(=actor_restore_map)'
+# So does a backup that ends with a failed actor.
+filter = 'binary(=actor_restore_large) | binary(=actor_restore_map) | binary(=sealed_backup)'
 slow-timeout = { period = "60s", terminate-after = 4 }
 
 [[profile.default.overrides]]

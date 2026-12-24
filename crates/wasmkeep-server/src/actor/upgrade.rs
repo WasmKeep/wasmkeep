@@ -326,7 +326,7 @@ impl ActorService {
             .and_then(|cluster| cluster.failover.deadline_ms())
             .filter(|_| !crate::cluster::never_forward(&req));
         let kind = crate::cluster::Kept::WebSocket;
-        let mut ticket = None;
+        let mut ticket: Option<crate::cluster::Ticket<'_>> = None;
         // A spread actor's home is asked to take it once per upgrade.
         let mut home_asked = false;
         // Relayed here, and another owner seen: maybe from this node's own
@@ -342,14 +342,24 @@ impl ActorService {
         loop {
             let route = match routed.take() {
                 Some(route) => route,
-                None => self.inner.upgrade_route(&address).await,
+                None => {
+                    let route = self.inner.upgrade_route(&address);
+                    match ticket.as_mut() {
+                        // As a kept request's: over with its wait.
+                        Some(kept) => match kept.route(route).await {
+                            Some(route) => route,
+                            None => return super::requests::waited_in_vain(),
+                        },
+                        None => route.await,
+                    }
+                }
             };
-            let past_hints = route == super::routing::Cold::Reread;
+            let past_hints = matches!(route, super::routing::Cold::Reread { .. });
             let remote = match &route {
                 super::routing::Cold::Owner(owner) => Some(owner.clone()),
                 super::routing::Cold::Nobody
                 | super::routing::Cold::Here
-                | super::routing::Cold::Reread => None,
+                | super::routing::Cold::Reread { .. } => None,
             };
             if let Some(owner) = remote
                 && let Some(cluster) = &self.inner.cluster
@@ -362,12 +372,19 @@ impl ActorService {
                     continue;
                 }
                 match self
-                    .hold(cluster, &mut ticket, &owner, &address, deadline, kind)
+                    .hold(
+                        cluster,
+                        &mut ticket,
+                        (&owner, false),
+                        &address,
+                        deadline,
+                        kind,
+                    )
                     .await
                 {
                     Held::Retry => continue,
                     Held::Answer(response) => return response,
-                    Held::Forward => {}
+                    Held::Forward { .. } => {}
                 }
                 let Some(permit) = self.session_for(&req) else {
                     crate::metrics::refused(crate::metrics::Refusal::Capacity);
@@ -493,12 +510,19 @@ impl ActorService {
                         }
                         self.inner.remember_owner(&address, &owner);
                         match self
-                            .hold(cluster, &mut ticket, &owner, &address, deadline, kind)
+                            .hold(
+                                cluster,
+                                &mut ticket,
+                                (&owner, false),
+                                &address,
+                                deadline,
+                                kind,
+                            )
                             .await
                         {
                             Held::Retry => continue,
                             Held::Answer(response) => return response,
-                            Held::Forward => {}
+                            Held::Forward { .. } => {}
                         }
                         let Some(permit) = self.session_for(&req) else {
                             crate::metrics::refused(crate::metrics::Refusal::Capacity);
@@ -514,8 +538,20 @@ impl ActorService {
                     }
                     Ok(Err(Some((peer, true)))) => {
                         self.inner.mailboxes.hibernate(&address);
-                        if let Some(ticket) = ticket.take() {
-                            ticket.end("forwarded");
+                        match self
+                            .hold(
+                                cluster,
+                                &mut ticket,
+                                (&peer, true),
+                                &address,
+                                deadline,
+                                kind,
+                            )
+                            .await
+                        {
+                            Held::Retry => continue,
+                            Held::Answer(response) => return response,
+                            Held::Forward { .. } => {}
                         }
                         // A hand-off this node does not send (the peer is
                         // of an older version) says nothing of the peer.

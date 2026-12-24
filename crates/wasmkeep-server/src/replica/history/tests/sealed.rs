@@ -303,7 +303,7 @@ fn corrupt(read: Result<i64, Error>, words: &[&str]) {
 /// The app refused, saying each of `words` and where its keys belong.
 #[track_caller]
 fn refused(read: Result<i64, Error>, words: &[&str]) {
-    let Err(Error::Refused(why)) = read else {
+    let Err(Error::Refused(why) | Error::Denied(why)) = read else {
         panic!("not refused: {read:?}")
     };
     for word in words
@@ -873,4 +873,71 @@ async fn an_export_is_for_its_owner_alone() {
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&out), 0o600);
     assert_eq!(mode(scratch_in(dir.path()).unwrap().path()), 0o700);
+}
+
+/// Objects a backup holds already, by what it says of them: what they are sealed
+/// under must open, as if they were read again; in the live app a plain one,
+/// or one below the oldest number, is refused as it is when it is read.
+#[tokio::test]
+async fn an_object_is_accounted_for_by_what_a_backup_says_of_it() {
+    let app = App::sealed(Use::SealedOnly).await;
+    let object = segment(3);
+    let of = ("c", ENCODED, object.as_str());
+    let form = async || sealed::peek(&app.body(&object).await).unwrap();
+    let first = form().await;
+    let opener = |keys| Opener::new(&app.f.store, &app.f.root, keys);
+    for place in [Place::Live, Place::Archive] {
+        let sealed = opener(app.own()).account(of, first, place).await;
+        assert!(sealed.unwrap());
+        let without = opener(Vec::new()).account(of, first, place).await;
+        assert!(matches!(without, Err(Error::NeedsKey { .. })));
+        // Another data key id.
+        let sealed::Form::Sealed { number, .. } = first else {
+            panic!("plain")
+        };
+        let id = sealed::DataKeyId::new([7; 16]);
+        let other = sealed::Form::Sealed { number, id };
+        let other = opener(app.own()).account(of, other, place).await;
+        corrupt(other.map(i64::from), &["with id", &object]);
+    }
+    let plain = opener(app.own())
+        .account(of, sealed::Form::Plain, Place::Live)
+        .await;
+    corrupt(plain.map(i64::from), &["plain", &object]);
+    let plain = opener(app.own())
+        .account(of, sealed::Form::Plain, Place::Archive)
+        .await;
+    assert!(!plain.unwrap());
+
+    // A number retired since, which an archive may still name.
+    let line = app.line().await;
+    app.keys.rotate(&app.own(), 0).await.unwrap();
+    app.unseal(&object).await;
+    app.seal(&object, 1).await;
+    app.advance(1, 1, Use::SealedOnly).await;
+    let live = opener(app.own()).account(of, first, Place::Live).await;
+    corrupt(live.map(i64::from), &["takes none below 1"]);
+    let archived = opener(app.own()).account(of, first, Place::Archive).await;
+    assert!(archived.unwrap());
+    // The line of before, put back.
+    app.put_line(line).await;
+    let later = form().await;
+    let later = opener(app.own()).account(of, later, Place::Archive).await;
+    refused(later.map(i64::from), &["an older one was put back"]);
+}
+
+/// A denied read is not what a missing key is: nothing says that anything is
+/// wrong with the app.
+#[tokio::test]
+async fn a_denied_read_is_an_error_of_its_own() {
+    let app = App::sealed(Use::Sealed).await;
+    let both: &'static [&'static str] = &["GET", "LIST"];
+    let (store, _) = Log::refusing(&app.f.store, Some((both, denied)));
+    for given in [vec![], app.own()] {
+        let read = app.read_from(&store, &given, Point::Head).await;
+        assert!(matches!(read, Err(Error::Denied(_))), "{read:?}");
+    }
+    app.forget("current").await;
+    let read = app.head(&app.own()).await;
+    assert!(matches!(read, Err(Error::Refused(_))), "{read:?}");
 }

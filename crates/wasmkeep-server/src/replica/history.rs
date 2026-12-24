@@ -24,7 +24,7 @@ use wasmkeep_storage::{ltx, readonly, wal};
 use crate::sealed::{ObjectName, Opened};
 
 mod opener;
-pub use opener::Opener;
+pub use opener::{Opener, Place};
 
 /// Requested boundary on the current ancestry, never an abandoned branch.
 #[derive(Debug, Clone, Copy, Default)]
@@ -113,6 +113,10 @@ pub enum Error {
     /// key, is missing or damaged. Terminal, for every object of it.
     #[error("{0}")]
     Refused(String),
+    /// The credentials may not read what says how the app stands, so nothing
+    /// is known of it. Terminal too, and no sign that anything is wrong.
+    #[error("{0}")]
+    Denied(String),
 }
 
 /// Exports one actor without acquiring ownership, contacting nodes, or writing
@@ -219,6 +223,26 @@ pub async fn export_raw(
         true,
     )
     .await
+}
+
+/// [`export_raw`] of the app of `opener`, which may be sealed.
+///
+/// # Errors
+/// Those of [`export`].
+pub async fn export_raw_with(
+    store: &Arc<dyn ObjectStore>,
+    opener: &Opener,
+    actor: &ActorAddress,
+    point: Point,
+    output: &Path,
+    max_bytes: u64,
+) -> Result<Export, Error> {
+    let options = Options {
+        max_bytes,
+        opener: Some(opener),
+        ..Default::default()
+    };
+    export_mode(store, opener.root(), actor, point, output, options, true).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -786,7 +810,9 @@ impl Reader<'_> {
         let path = StorePath::from(format!("{}{key}", self.prefix));
         let (listed, cap) = (self.objects.get(key), self.max_object);
         match self.sealed {
-            Some(sealed) => get_opened(self.store, sealed, key, &path, listed, cap).await,
+            Some(sealed) => get_opened(self.store, sealed, key, &path, listed, cap, false)
+                .await
+                .map(|read| read.ltx),
             None => get(self.store, &path, listed, cap).await,
         }
     }
@@ -947,7 +973,7 @@ pub async fn get(
 ///
 /// # Errors
 /// Those of [`get`], [`Error::Corrupt`] for an object that does not open, and
-/// [`Error::NeedsKey`] and [`Error::Refused`] for the app.
+/// [`Error::NeedsKey`], [`Error::Refused`] and [`Error::Denied`] for the app.
 pub async fn read_object(
     store: &Arc<dyn ObjectStore>,
     opener: &Opener,
@@ -960,14 +986,71 @@ pub async fn read_object(
         class,
         encoded,
     };
-    get_opened(store, sealed, object, &listed.location, Some(listed), cap).await
+    let (path, listed) = (&listed.location, Some(listed));
+    let read = get_opened(store, sealed, object, path, listed, cap, false);
+    read.await.map(|read| read.ltx)
+}
+
+/// A history object, as the bucket holds it and opened. `Debug` shows no
+/// contents.
+#[derive(Clone)]
+pub struct Stored {
+    /// The object's bytes in the bucket, if it is sealed and they were asked
+    /// for: a plain one is its LTX file.
+    sealed: Option<bytes::Bytes>,
+    /// The LTX file, its pages not checked yet.
+    pub ltx: bytes::Bytes,
+}
+
+impl Stored {
+    /// Whether it is sealed in the bucket.
+    #[must_use]
+    pub const fn is_sealed(&self) -> bool {
+        self.sealed.is_some()
+    }
+
+    /// The object's bytes in the bucket, which is what a backup keeps.
+    #[must_use]
+    pub fn into_object(self) -> bytes::Bytes {
+        self.sealed.unwrap_or(self.ltx)
+    }
+}
+
+impl std::fmt::Debug for Stored {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stored")
+            .field("sealed", &self.is_sealed())
+            .field("len", &self.ltx.len())
+            .finish()
+    }
+}
+
+/// [`read_object`], with the bytes the bucket holds too.
+///
+/// # Errors
+/// Those of [`read_object`].
+pub async fn read_stored(
+    store: &Arc<dyn ObjectStore>,
+    opener: &Opener,
+    (class, encoded, object): (&str, &str, &str),
+    listed: &ObjectMeta,
+    cap: u64,
+) -> Result<Stored, Error> {
+    let sealed = Sealed {
+        opener,
+        class,
+        encoded,
+    };
+    let (path, listed) = (&listed.location, Some(listed));
+    get_opened(store, sealed, object, path, listed, cap, true).await
 }
 
 /// [`get`], for an object that may be sealed. Where the listed and the read
 /// ETags differ, opening it takes the place of decoding it as the proof that
 /// it was read whole. One that does not open, or decode, and that a new
 /// listing still reports as the listed one, is corrupt: it is not missing,
-/// and reading it again would change nothing.
+/// and reading it again would change nothing. `keep`: the sealed bytes too,
+/// which takes a second copy, since an object is opened in its own buffer.
 async fn get_opened(
     store: &Arc<dyn ObjectStore>,
     sealed: Sealed<'_>,
@@ -975,7 +1058,8 @@ async fn get_opened(
     path: &StorePath,
     listed: Option<&ObjectMeta>,
     cap: u64,
-) -> Result<bytes::Bytes, Error> {
+    keep: bool,
+) -> Result<Stored, Error> {
     let Sealed {
         opener,
         class,
@@ -994,10 +1078,16 @@ async fn get_opened(
         read => (read?, None),
     };
     let name = ObjectName::history(opener.root(), class, encoded, object);
-    let opened = opener.open(&name, path, bytes, cap).await;
+    let plain = matches!(crate::sealed::peek(&bytes), Ok(crate::sealed::Form::Plain));
+    let kept = (keep && !plain).then(|| bytes.clone());
+    let stored = |ltx: Vec<u8>| Stored {
+        sealed: kept,
+        ltx: ltx.into(),
+    };
+    let opened = opener.open(&name, path, bytes, cap, Place::Live).await;
     let Some(listed) = copied else {
         return Ok(match opened? {
-            Opened::Plain(ltx) | Opened::Sealed { ltx, .. } => ltx.into(),
+            Opened::Plain(ltx) | Opened::Sealed { ltx, .. } => stored(ltx),
         });
     };
     let proven = match opened {
@@ -1013,7 +1103,7 @@ async fn get_opened(
     still_listed(store, path, listed).await?;
     let ltx = proven?;
     tracing::debug!(object = %path, "listed and read ETags differ; identity proven by size, time, opening it and a new listing");
-    Ok(ltx.into())
+    Ok(stored(ltx))
 }
 
 /// Whether `bytes` are a whole LTX file with its checksum.

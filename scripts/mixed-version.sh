@@ -201,6 +201,8 @@ declare -A PINNED_SHA256=(
   [v0.17.4]=4a3ae5a23e7bfc7d67c2631dae6ccecb5cef54aa07250b4d0da5497e8e3caabf
   [v0.17.5]=4106bef1fb1cfac9601b58f9cca5549157715cbd75dc9dc0b183d0c709a11a98
   [v0.17.6]=7ca1fd0a9c7ce7a33d96b3b231715f32943d808713acc881cf13bdd06d945877
+  [v0.18.0]=87d07f09d78c9c4689b88cff705bbd0bd687dad28c30617377e79ba6ca076d2a
+  [v0.18.1]=750463b8b1448c17e4d0c4d7050d769535f6daae9aca18507b3c5d5f0c8bda3d
 )
 OLD_VERSION=${1:-${OLD_VERSION:-v0.17.6}}
 [[ $OLD_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "OLD_VERSION '$OLD_VERSION' is not vX.Y.Z" >&2; exit 2; }

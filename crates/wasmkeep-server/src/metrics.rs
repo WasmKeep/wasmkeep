@@ -759,6 +759,9 @@ pub(crate) struct Metrics {
     /// Ownership records the WebSocket owner sweep could not decode and
     /// passed over, by `read` (`owner`, `parked`).
     pub(crate) websocket_sweep_unreadable: Family<AtomicU64>,
+    /// Waits for a slow read of an ownership record that were cut short, too
+    /// many waiting for one ([`crate::actor`]'s `slow_routes`).
+    pub(crate) slow_routes_cut: AtomicU64,
     /// Connections closed because the peer took nothing of a waiting write
     /// for the write-idle limit, on any port.
     pub(crate) write_idle_cuts: AtomicU64,

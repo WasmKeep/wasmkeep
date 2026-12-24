@@ -29,7 +29,7 @@
 //!   one before it is: a secrets key that is about to be the only one left
 //!   opens them all.
 //!
-//! Modules: `report` says what is there (`wasmkeep state status`), `history`
+//! Modules: `carry` is for a backup and a restore, `report` says what is there (`wasmkeep state status`), `history`
 //! what an app's objects are sealed under, `retire` ends a change of secrets
 //! key, `operate` is `wasmkeep state seal` and `rotate-key`, which refuse until
 //! the release that seals state. No node uses this yet.
@@ -54,11 +54,13 @@ use crate::sealed::{DataKey, DataKeyId, KEY_LEN};
 use crate::secret_store::{bucket_description, is_denied_delete};
 use crate::secrets::{Place, SecretsKey, hex, object_name, parse_object_name, push_field, unhex};
 
+mod carry;
 mod history;
 mod operate;
 mod report;
 mod retire;
 
+pub use carry::{Adoption, Bring, Carried};
 pub use history::{History, Under};
 pub use operate::{Lost, OperateError, Operator, Rewrite, Rotated, Sealed};
 pub use report::{Copy, Number, Report, Standing};
@@ -208,9 +210,21 @@ pub enum StateKeyError {
     /// The last number there is, is taken.
     #[error("no number is left for a data key: something is named state-keys/{0}.*")]
     LastNumber(String),
+    /// Another command drew a data key under a number that a restore brings.
+    #[error("data key {0} was drawn by another command meanwhile")]
+    Taken(u64),
     /// The secrets key to keep is one that another run gives up, or gave up.
     #[error("secrets key {0} was given up by another `secrets rotate-key --finish`")]
     Retired(String),
+    /// The same, found once data keys had been wrapped under it. What was
+    /// written stays: a delete could take a copy that another command made since.
+    #[error(
+        "secrets key {0} was given up by a `secrets rotate-key --finish` that ran at the same \
+         time, and copies of data keys under it may have been written since. Run `wasmkeep \
+         secrets rotate-key` and then its `--finish` once more: they wrap those data keys under \
+         the key that is kept, and remove these copies"
+    )]
+    RetiredMeanwhile(String),
     /// The end of a change of secrets key stopped after it wrote that the
     /// other secrets keys are given up, which stays.
     #[error(
@@ -292,7 +306,9 @@ impl StateKeyError {
             | Self::Moved(_)
             | Self::Uncovered { .. }
             | Self::LastNumber(_)
+            | Self::Taken(_)
             | Self::Retired(_)
+            | Self::RetiredMeanwhile(_)
             | Self::StillThere(_)
             | Self::NoSecretsKey
             | Self::Busy
@@ -326,6 +342,17 @@ fn created_ms(plain: &Plain) -> u64 {
     let mut time = [0; TIME_LEN];
     time.copy_from_slice(&plain[KEY_LEN + ID_LEN..]);
     u64::from_be_bytes(time)
+}
+
+/// A data key that nobody has yet, drawn now.
+fn new_key() -> Result<Plain, StateKeyError> {
+    let mut plain: Plain = Zeroizing::new([0; PLAIN_LEN]);
+    SystemRandom::new()
+        .fill(plain.as_mut_slice())
+        .map_err(|_| StateKeyError::Random)?;
+    let now = crate::alarm::now_ms().to_be_bytes();
+    plain[KEY_LEN + ID_LEN..].copy_from_slice(&now);
+    Ok(plain)
 }
 
 /// The age at `now_ms` of a data key drawn at `created_ms`, by the clocks of
@@ -978,12 +1005,7 @@ impl StateKeys {
                     .checked_add(1)
                     .ok_or_else(|| StateKeyError::LastNumber(object_name(n)))?,
             };
-            let mut plain: Plain = Zeroizing::new([0; PLAIN_LEN]);
-            SystemRandom::new()
-                .fill(plain.as_mut_slice())
-                .map_err(|_| StateKeyError::Random)?;
-            let now = crate::alarm::now_ms().to_be_bytes();
-            plain[KEY_LEN + ID_LEN..].copy_from_slice(&now);
+            let plain = new_key()?;
             let reservation = format!("{}\n", id_of(&plain)).into_bytes();
             let name = copy_name(number, RESERVATION);
             if !self.create(&name, &reservation).await? {

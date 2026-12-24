@@ -45,12 +45,18 @@ status`, `cluster verify`, draining, moving and deleting) and
   when it gives it up (hibernation, a drain, a move, a clean stop): there
   are no renewals while the actor stays in memory. A request that reaches
   a node not holding the actor is forwarded **once** to the node the
-  record names, if that node is live. Responses carry `x-wasmkeep-node:
+  record names, if that node is live. (A node remembers that name for a
+  second, prolonged by the owner's answers up to about ten seconds after the
+  last read. So just after the actor moved it can ask the former holder, which
+  refuses without running it: a request with no body, and a call, then go
+  once to the new one. The 503 goes to a request with a body, to one that was
+  kept for a takeover, to an upgrade, and to whatever arrives while the move is
+  still ending.) Responses carry `x-wasmkeep-node:
   <id>`. If no connection to that node can be opened, or the connection
   fails before an answer, the client gets a 503 ("the actor's node did
-  not answer; retry") and the request is not sent again: whether or not
-  it was written, since a request that was written may have run there,
-  and the 503 does not say which it was. Only a connection kept open
+  not answer; retry") and the request is not sent again, unlike one refused
+  as above: whether or not it was written, since a request that was written
+  may have run there, and the 503 does not say which it was. Only a connection kept open
   that the node had already closed costs nothing: it is replaced before
   the request is written. (One exception: a WebSocket upgrade that node
   provably never read, because it refused the TLS handshake or the
@@ -220,7 +226,11 @@ A kept request ends in one of these ways:
   wrote its lease again, or restarted);
 - 503 "the actor's node is not reachable; retry" with `Retry-After: 1`
   when the wait runs out, when this node begins to stop, or when its own
-  lease runs out. Never a 504 from the wait itself;
+  lease runs out. Never a 504 from the wait itself. The request then asks for
+  nothing more and is sent to no other node, also when a slow bucket still
+  holds the read that says who has the actor. One already handed to its
+  actor here goes on as any other request and gets the real answer, which can
+  come later than the wait;
 - dropped, and never run, when its client closes the connection first.
 
 `--failover-wait-secs` sets how long a request is kept at most. The

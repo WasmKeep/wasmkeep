@@ -68,6 +68,7 @@ mod removal;
 mod requests;
 mod restores;
 mod routing;
+mod slow_routes;
 mod socket_owners;
 mod sockets;
 mod start;
@@ -104,7 +105,9 @@ pub(crate) const MAX_UNSENT_AGE: Duration = Duration::from_secs(5);
 /// bucket again.
 pub(crate) const HINT_MS: u64 = 1_000;
 
-/// Let ordinary hibernation finish before refusing a cold activation.
+/// Let ordinary hibernation finish before refusing a cold activation. Also
+/// how long a routing read is waited for once too many wait for longer
+/// ones ([`slow_routes`]).
 const ADMISSION_WAIT: Duration = Duration::from_millis(250);
 
 /// Meta key holding the component version `on-init` last succeeded for.
@@ -597,7 +600,9 @@ struct ServiceInner {
     /// Other nodes that own actors this node relays to, until when (ms):
     /// learned from the bucket or from an event that found it was not the
     /// owner, so relaying does not read the bucket for every request.
-    owner_hints: std::sync::Mutex<HashMap<ActorAddress, (String, u64)>>,
+    owner_hints: std::sync::Mutex<HashMap<ActorAddress, routing::OwnerHint>>,
+    /// Those that wait for a slow read to be routed.
+    slow_routes: slow_routes::SlowRoutes,
     /// Actors a draining node handed this node an alarm for, until when
     /// (ms): their record may still name that node, its release pending.
     handed: std::sync::Mutex<HashMap<ActorAddress, u64>>,
@@ -1249,7 +1254,17 @@ impl ActorService {
         let address = ActorAddress::new(&self.inner.tenant, class, name).ok()?;
         let hint = (owner.to_owned(), now_ms().saturating_add(600_000));
         if !in_state {
-            self.inner.owner_hints().insert(address, hint);
+            let (owner, until) = hint;
+            let (served_until, learned) = (0, now_ms());
+            self.inner.owner_hints().insert(
+                address,
+                routing::OwnerHint {
+                    owner,
+                    until,
+                    served_until,
+                    learned,
+                },
+            );
             return None;
         }
         self.inner.forget_owner(&address);
