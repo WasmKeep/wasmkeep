@@ -9,7 +9,7 @@ use crate::wal::{WalCapture, db_page_size};
 
 /// Reuse only a sidecar at the authoritative head, an empty/absent WAL,
 /// and a main file whose checksum matches that sidecar. The sidecar format
-/// is `generation txid checksum`. No SQLite connection is opened here.
+/// is [`sidecar`]'s. No SQLite connection is opened here.
 pub fn local_is_at(path: &Path, generation: u64, txid: u64) -> Option<DbChecksum> {
     exact_copy(&ActorFiles::new(path), |at| {
         (at.generation, at.txid) == (generation, txid)

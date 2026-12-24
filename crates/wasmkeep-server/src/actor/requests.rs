@@ -1003,8 +1003,14 @@ impl ActorService {
                 if let Some(left) = refused.after {
                     return Ok(super::restore_wait::waiting_response(left, hop));
                 }
+                let waits =
+                    |cluster: &Arc<crate::cluster::Cluster>| cluster.waits_for_witness(&address);
                 Ok(not_run(crate::cluster::unavailable(
-                    "this node cannot run the actor now; retry\n",
+                    if self.inner.cluster.as_ref().is_some_and(waits) {
+                        "the actor waits for a node that may have its last writes; retry\n"
+                    } else {
+                        "this node cannot run the actor now; retry\n"
+                    },
                 )))
             }
             Ok(Outcome::Missing) => {

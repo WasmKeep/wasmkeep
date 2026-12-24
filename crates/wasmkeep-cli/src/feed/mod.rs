@@ -807,6 +807,30 @@ fn recover(out: &std::path::Path, committed: u64) -> anyhow::Result<()> {
     sweep(&out.join("_wk_states"), out, committed)
 }
 
+/// The name of an actor as the bucket lists it, which is how the recorded heads
+/// have it: a node writes it encoded, and the store encodes its `%` again.
+fn as_listed(name: &str) -> String {
+    Key::from(encode_segment(name)).to_string()
+}
+
+/// Forgets the heads whose name no listing has. An earlier release recorded an
+/// actor a second time under such a name when a poll had stopped before it noted
+/// what it had written; the actor is recorded under its own too.
+fn forget_unlisted(db: &mut Connection) -> anyhow::Result<()> {
+    let tx = db.transaction()?;
+    let names = tx
+        .prepare("SELECT DISTINCT name FROM heads WHERE instr(name, '%') > 0")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for name in names {
+        let written = crate::backup::object_segment(&name).ok();
+        if written.and_then(|name| decode_segment(&name)).is_none() {
+            tx.execute("DELETE FROM heads WHERE name=?1", [name])?;
+        }
+    }
+    Ok(tx.commit()?)
+}
+
 /// Restore bookkeeping from reader-visible batches whose progress transaction
 /// rolled back. Empty identities force verification against the current bucket.
 fn recover_visible(
@@ -819,6 +843,7 @@ fn recover_visible(
         file::reader::{FileReader, SerializedFileReader},
         record::RowAccessor,
     };
+    forget_unlisted(db)?;
     let dir = out.join("_wk_states");
     if !dir.exists() {
         return Ok(());
@@ -847,7 +872,7 @@ fn recover_visible(
         for row in reader.get_row_iter(None)? {
             let row = row?;
             let class = row.get_string(2)?;
-            let name = encode_segment(row.get_string(3)?);
+            let name = as_listed(row.get_string(3)?);
             tx.execute(
                 "INSERT INTO heads (class,name,generation,txid,identity,seq,label,kind,incarnation) VALUES(?1,?2,?3,?4,'',?5,NULL,?6,(SELECT incarnation FROM feed WHERE id=1)) ON CONFLICT(class,name) DO UPDATE SET kind=excluded.kind WHERE heads.kind='deleted' AND excluded.kind!='deleted'",
                 params![class, name, row.get_ulong(7)? as i64, row.get_ulong(8)? as i64, seq as i64, row.get_string(5)?],

@@ -9,6 +9,7 @@ pub mod blob_links;
 pub mod feed;
 pub mod records;
 pub mod verify;
+pub mod waiting;
 
 /// Parses `TENANT/APP`.
 pub fn parse_app(s: &str) -> Result<(String, String), String> {

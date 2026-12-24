@@ -195,13 +195,26 @@ impl std::fmt::Debug for Replica {
     }
 }
 
+/// What acknowledged a position, or gave it to this node: said by whoever
+/// got the answer, and written in the sidecar
+/// ([`wasmkeep_storage::files::sidecar::Sidecar::in_bucket`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AckedBy {
+    /// The bucket, under a valid hold; or a chain replayed from it.
+    Bucket,
+    /// A witness (ADR 0046): the bucket may never have it.
+    Witness,
+}
+
 /// Records, beside the database, that the local file is at `head` with
-/// checksum `sum` ([`wasmkeep_storage::files::sidecar::write`]).
+/// checksum `sum`, and what acknowledged that position (`by`)
+/// ([`wasmkeep_storage::files::sidecar::write`]).
 /// `durable` fsyncs it before the rename (a restore's install).
 fn write_sidecar(
     db_path: &Path,
     head: SegmentId,
     sum: DbChecksum,
+    by: AckedBy,
     durable: bool,
 ) -> Result<(), ReplicaError> {
     use wasmkeep_storage::files::sidecar;
@@ -211,6 +224,7 @@ fn write_sidecar(
             generation: head.generation,
             txid: head.txid,
             checksum: sum.value(),
+            in_bucket: by == AckedBy::Bucket,
         },
         durable,
     )

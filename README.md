@@ -246,17 +246,21 @@ it from the bucket:
 
 ```bash
 git clone https://github.com/wasmkeep/wasmkeep && cd wasmkeep/deploy/compose
-docker compose up -d --build                                # the first build takes a few minutes; then wait a few seconds for the nodes
-curl -i -X POST http://127.0.0.1:8082/actor/counter/alice   # 1, x-wasmkeep-node: b (placement at wake-up picks the node, so yours may be a or c: kill that one below)
-docker compose kill b                                       # kill the node that runs alice
-curl -i -X POST http://127.0.0.1:8081/actor/counter/alice   # through node a, 15 to about 21 s later: 2, from another node
+docker compose up -d --build     # the first build takes a few minutes; then wait a few seconds for the nodes
+alice=actor/counter/alice
+curl -X POST http://127.0.0.1:8081/$alice                                      # 1
+node=$(curl -si -X POST http://127.0.0.1:8081/$alice | tr -d '\r' | sed -n 's/^x-wasmkeep-node: //p')
+docker compose kill "$node"      # the node that just answered 2: a, b or c
+[ "$node" = a ] && port=8082 || port=8081                                      # a node still up
+curl -fsS --retry 40 --retry-delay 1 http://127.0.0.1:$port/$alice             # 2, after the wait
 ```
 
 The actor is free 15 to about 21 s after the killed node's last heartbeat;
-then another node restores it from the bucket and answers. The count goes
-on from what the bucket holds: the
-counter's writes are uploaded as each request ends, and a write made with
-`exec-durable` is acknowledged only once it is there. This was tried with
+then another node restores it from the bucket and answers. Meanwhile a
+request waits, or gets a `503` that `--retry` asks again. The `2` is there
+because this counter answers a `POST` only once its write is in the bucket
+(`exec-durable`); with a plain write, the last one could be lost
+([what saved means](docs/what-saved-means.md)). This was tried with
 Podman (`podman compose`); with Docker, the kill is not tested yet. The
 [example's README](deploy/compose/README.md) has the clean stop, a new
 deploy, and Prometheus and Grafana on the same cluster;

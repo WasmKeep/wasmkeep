@@ -1577,7 +1577,7 @@ impl Replica {
             // no file for it to vouch for, and one after leaves the new
             // file vouched for (an exact copy of the history), which the
             // next restore can remove rather than keep as a copy.
-            write_sidecar(&path, head, sum, true)?;
+            write_sidecar(&path, head, sum, super::AckedBy::Bucket, true)?;
             std::fs::rename(&tmp, &path).map_err(|e| ReplicaError::Local(e.to_string()))?;
             wasmkeep_storage::files::sync_parent(&path)
                 .map_err(|e| ReplicaError::Local(e.to_string()))?;
@@ -1592,7 +1592,7 @@ impl Replica {
                 tracing::info!(prefix = %crate::logging::text(&self.prefix), "removed an earlier copy of the bucket's history from local disk")
             }
             MadeWay::SetAside => {
-                tracing::info!(prefix = %crate::logging::text(&self.prefix), "set aside the local database it replaced, as it may hold data the bucket does not")
+                tracing::info!(prefix = %crate::logging::text(&self.prefix), file = %self.db_path.display(), "set aside the local database it replaced, as it may hold data the bucket does not: beside it, its name ending in .replaced")
             }
         }
         tracing::info!(prefix = %crate::logging::text(&self.prefix), head = ?plan.head(), segments = plan.segments.len(), "restored from the bucket");
@@ -1618,7 +1618,7 @@ impl From<NotOpened> for ReplicaError {
         match e {
             // As an LTX file whose checksum is wrong: never "no object".
             NotOpened::Corrupt(why) => Self::Restore(why),
-            NotOpened::Refused(why) => Self::Keys(why),
+            NotOpened::NoKey(why) | NotOpened::Refused(why) => Self::Keys(why),
             NotOpened::Bucket(why) => Self::Bucket(why),
         }
     }

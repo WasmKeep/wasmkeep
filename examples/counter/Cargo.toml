@@ -1,6 +1,6 @@
 [package]
 name = "counter"
-description = "Smallest WasmKeep actor: a durable counter in the actor's own SQLite database."
+description = "Smallest WasmKeep actor: a counter in the actor's own SQLite database."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"

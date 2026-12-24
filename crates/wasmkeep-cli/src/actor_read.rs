@@ -185,7 +185,7 @@ pub(crate) fn finish(result: anyhow::Result<()>) -> anyhow::Result<()> {
 fn failure_code(error: &anyhow::Error) -> i32 {
     if matches!(
         error.downcast_ref::<history::Error>(),
-        Some(history::Error::OwnerMismatch)
+        Some(history::Error::OwnerMismatch { .. })
     ) {
         3
     } else {
@@ -594,7 +594,9 @@ mod tests {
     #[test]
     fn owner_mismatch_has_a_distinct_exit_code() {
         assert_eq!(
-            failure_code(&anyhow::Error::new(history::Error::OwnerMismatch)),
+            failure_code(&anyhow::Error::new(history::Error::OwnerMismatch {
+                why: "another generation".into()
+            })),
             3
         );
         assert_eq!(failure_code(&anyhow::anyhow!("ordinary error")), 1);

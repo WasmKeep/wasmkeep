@@ -52,6 +52,7 @@ fn a_restore_removes_only_a_position_the_history_holds() {
         generation,
         txid,
         checksum,
+        in_bucket: true,
     };
     let id = |generation, txid| SegmentId { generation, txid };
     let chain = [

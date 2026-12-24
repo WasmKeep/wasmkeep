@@ -12,12 +12,16 @@ void wk_init(void) {
 }
 
 wk_response wk_fetch(wk_request *req) {
-  int64_t value;
+  const char *sql;
   if (strcmp(req->method, "GET") == 0)
-    value = wk_query_int("SELECT value FROM counter WHERE id = 1");
+    sql = "SELECT value FROM counter WHERE id = 1";
   else if (strcmp(req->method, "POST") == 0)
-    value = wk_query_int("UPDATE counter SET value = value + 1 WHERE id = 1 RETURNING value");
+    sql = "UPDATE counter SET value = value + 1 WHERE id = 1 RETURNING value";
   else
     return wk_reply(405, "use GET or POST\n");
+  wk_rows rows;
+  if (!wk_query(&rows, sql)) return wk_reply(500, "%s\n", wk_error());
+  int64_t value = wk_get_int(&rows, 0, 0);
+  wk_rows_free(&rows);
   return wk_reply(200, "%lld\n", (long long)value);
 }

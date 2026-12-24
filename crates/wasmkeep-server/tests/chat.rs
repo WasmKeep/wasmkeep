@@ -126,6 +126,7 @@ in_every_language!(
     rooms_are_isolated,
     a_room_knows_its_own_name,
     the_operator_s_motd_greets_each_newcomer,
+    a_message_that_cannot_be_stored_is_not_sent,
 );
 
 /// A body that breaks before its end is an error in every SDK: a broken
@@ -181,6 +182,46 @@ async fn a_body_cut_short_is_not_a_message(chat: Vec<u8>) {
         next_text(&mut ws).await,
         "* someone joined #lobby (1 online)"
     );
+}
+
+/// A room whose database refuses the insert says so, and shows the message
+/// to nobody, whether it came over HTTP or a socket.
+async fn a_message_that_cannot_be_stored_is_not_sent(chat: Vec<u8>) {
+    let data = tempfile::tempdir().unwrap();
+    let (addr, svc, _stop) = start(chat, data.path(), Duration::from_secs(1)).await;
+    assert_eq!(http_post(addr, "/actor/chat/lobby", "kept").await, 200);
+    // Let the room go, so its database file is ours to change.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while svc.resident() > 0 {
+        assert!(std::time::Instant::now() < deadline, "the room stays");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    {
+        let file = data
+            .path()
+            .join("state/default/default/actors/chat/lobby.db");
+        rusqlite::Connection::open(file)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON messages WHEN NEW.text LIKE 'lost%'
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+            )
+            .unwrap();
+    }
+    let mut ws = connect(addr, "lobby").await;
+    assert_eq!(next_text(&mut ws).await, "kept");
+    assert_eq!(
+        next_text(&mut ws).await,
+        "* someone joined #lobby (1 online)"
+    );
+    assert_eq!(
+        http_post(addr, "/actor/chat/lobby", "lost over HTTP").await,
+        500
+    );
+    say(&mut ws, "lost over a socket").await;
+    // The next thing anyone sees is the next message that was stored.
+    assert_eq!(http_post(addr, "/actor/chat/lobby", "after").await, 200);
+    assert_eq!(next_text(&mut ws).await, "after");
 }
 
 async fn start(

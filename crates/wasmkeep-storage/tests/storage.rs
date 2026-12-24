@@ -1104,8 +1104,28 @@ fn a_sidecar_is_read_in_the_format_nodes_write() {
             generation: 3,
             txid: 41,
             checksum: u64::MAX,
+            in_bucket: false,
         })
     );
+    // Flags follow the numbers, in any order; one this version does not
+    // know changes nothing.
+    for (flags, in_bucket) in [("b", true), ("later b 7", true), ("later bb", false)] {
+        std::fs::write(
+            dir.path().join("a.db.replica"),
+            format!("3 41 {} {flags}\n", u64::MAX),
+        )
+        .unwrap();
+        assert_eq!(
+            sidecar::read(&files),
+            Some(Sidecar {
+                generation: 3,
+                txid: 41,
+                checksum: u64::MAX,
+                in_bucket,
+            }),
+            "{flags}"
+        );
+    }
     std::fs::write(dir.path().join("a.db.replica"), "3 x 1\n").unwrap();
     assert_eq!(sidecar::read(&files), None);
 }
@@ -1119,6 +1139,7 @@ fn a_sidecar_is_written_whole_in_the_format_nodes_read() {
         generation: 3,
         txid: 41,
         checksum: u64::MAX,
+        in_bucket: true,
     };
     sidecar::write(&files, at, false).unwrap();
     #[cfg(feature = "fault-injection")]
@@ -1128,10 +1149,20 @@ fn a_sidecar_is_written_whole_in_the_format_nodes_read() {
     assert_eq!(wasmkeep_storage::faults::sidecar_syncs(), before + 1);
     assert_eq!(
         std::fs::read_to_string(dir.path().join("a.db.replica")).unwrap(),
-        format!("3 41 {}\n", u64::MAX)
+        format!("3 41 {} b\n", u64::MAX)
     );
     assert!(!dir.path().join("a.db.replica.tmp").exists());
     assert_eq!(sidecar::read(&files), Some(at));
+    // Written whole: the flag of an earlier write does not stay.
+    let at = Sidecar {
+        in_bucket: false,
+        ..at
+    };
+    sidecar::write(&files, at, false).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.db.replica")).unwrap(),
+        format!("3 41 {}\n", u64::MAX)
+    );
 }
 
 /// A database whose sidecar vouches for it, `checksum` (the file's own
@@ -1157,6 +1188,7 @@ fn vouched_database(dir: &tempfile::TempDir, checksum: Option<u64>) -> ActorFile
             generation: 2,
             txid: 7,
             checksum: checksum.unwrap_or(sum),
+            in_bucket: true,
         },
         false,
     )

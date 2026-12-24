@@ -142,10 +142,11 @@ against the machine it runs on
 `--app` nodes serve whatever was last deployed for the app, so deploy
 before starting them (from any machine with the bucket credentials). This
 page uses the counter from `examples/counter` as the app's one actor
-class:
+class, with the `durable` feature: a `POST` answers only once its write is
+in the bucket, so the kill below loses nothing.
 
 ```bash
-cd examples/counter && cargo build --release --target wasm32-wasip2
+cd examples/counter && cargo build --release --target wasm32-wasip2 --features durable
 wasmkeep deploy --app acme/shop --bucket s3://acme-wasmkeep/prod \
   --actor counter=target/wasm32-wasip2/release/counter.wasm
 ```
@@ -273,9 +274,13 @@ it exits with 1 if no node is live. See
 - **Losing a node**: nothing to do. Its actors move on their next request;
   writes acknowledged by `exec-durable` are in the bucket, a plain `exec`'s
   last event may be lost (see [Running a cluster](../cluster.md#replication)).
+  With `peer-held` classes, keep the node's data directory until its actors
+  have been taken over: it can hold acknowledged writes that the bucket does
+  not have yet ([writes held by a peer](../what-saved-means.md#opt-in-to-writes-held-by-a-peer)).
 - **Logs**: each node logs to the journal; `RUST_LOG=wasmkeep_server=debug`
   shows leases, forwarding and replication decisions.
-- **Backups**: the bucket is the only durable copy. Copy it somewhere the
+- **Backups**: the bucket is the durable copy (with `peer-held` classes, the
+  newest writes can still be on another node's disk only). Copy it somewhere the
   nodes cannot write, and restore that copy once before you need it (see
   [Back up and restore a cluster's bucket](backup-and-restore.md)).
 - **Bucket growth**: each actor's history older than an hour

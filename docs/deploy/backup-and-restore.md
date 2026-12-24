@@ -1,8 +1,10 @@
 # Back up and restore a cluster's bucket
 
-The bucket is the cluster's only durable copy of everything: a node's
-disk is a cache of it ([replication](../cluster.md#replication)). This
-page says what is in the bucket, how to copy it so that the copy can be
+The bucket is the cluster's durable copy, and a node's disk is a cache of
+it ([replication](../cluster.md#replication)). One exception: a class with
+`writes = "peer-held"` acknowledges a write once a second node holds it, a
+moment before the bucket does ([writes held by a
+peer](../what-saved-means.md#opt-in-to-writes-held-by-a-peer)). This page says what is in the bucket, how to copy it so that the copy can be
 restored, how to restore it, and how to check that it works.
 
 ## Online archives
@@ -33,7 +35,9 @@ apps instead of requiring `--app`. An app still in the bucket layout from before
 Each copied actor is replayed with LTX trailer and chain checksums, an
 independent final database checksum, and SQLite `integrity_check`.
 Foreign-key violations are reported rather than treated as storage corruption.
-A copied head includes writes acknowledged before that actor's listing;
+A copied head includes writes acknowledged before that actor's listing,
+except those of a `peer-held` class that only its witness held at that moment
+([what it does not promise](../what-saved-means.md#opt-in-to-writes-held-by-a-peer));
 it may include unacknowledged tips. **There is no consistent point across
 actors.** Reconcile cross-actor business invariants after restoring.
 

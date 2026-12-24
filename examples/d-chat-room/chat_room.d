@@ -24,10 +24,14 @@ enum history = 20;
 enum keep = 100;
 enum recent = "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id";
 
-void say(const(char)[] text) {
-    exec("INSERT INTO messages (at, text) VALUES (?, ?)", nowMs(), text);
-    exec("DELETE FROM messages WHERE id <= (SELECT max(id) FROM messages) - ?", keep);
+/// Stores a message, then shows it to the room: nobody sees one that could
+/// not be stored (false; see lastError).
+bool say(const(char)[] text) {
+    if (exec("INSERT INTO messages (at, text) VALUES (?, ?)", nowMs(), text) < 0
+        || exec("DELETE FROM messages WHERE id <= (SELECT max(id) FROM messages) - ?", keep) < 0)
+        return false;
     broadcast(text);
+    return true;
 }
 
 /// "* someone joined #lobby (2 online)": the room is this actor's name.
@@ -95,7 +99,8 @@ struct Room {
             while (b.length && space(b[0])) b = b[1 .. $];
             while (b.length && space(b[$ - 1])) b = b[0 .. $ - 1];
             if (!b.length) return replyText(400, "send a UTF-8 text body\n");
-            say(cast(const(char)[]) b);
+            if (!say(cast(const(char)[]) b))
+                return reply(500, "%.*s\n", cast(int) lastError().length, lastError().ptr);
             return replyText(200, "sent\n");
         }
         if (req.method == "GET") {

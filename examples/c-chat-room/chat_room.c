@@ -24,10 +24,16 @@
 static const char RECENT[] =
     "SELECT text FROM (SELECT id, text FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id";
 
-static void say(const char *text, size_t len) {
-  wk_exec("INSERT INTO messages (at, text) VALUES (?, ?)", wk_int(wk_now_ms()), wk_text_n(text, len));
-  wk_exec("DELETE FROM messages WHERE id <= (SELECT max(id) FROM messages) - ?", wk_int(KEEP));
+/* Stores a message, then shows it to the room: nobody sees one that could not
+ * be stored (false). */
+static bool say(const char *text, size_t len) {
+  if (wk_exec("INSERT INTO messages (at, text) VALUES (?, ?)", wk_int(wk_now_ms()), wk_text_n(text, len)) < 0 ||
+      wk_exec("DELETE FROM messages WHERE id <= (SELECT max(id) FROM messages) - ?", wk_int(KEEP)) < 0) {
+    fprintf(stderr, "a message was not stored: %s\n", wk_error());
+    return false;
+  }
   wk_broadcast_n(text, len);
+  return true;
 }
 
 /* "* someone joined #lobby (2 online)": the room is this actor's name. */
@@ -105,7 +111,7 @@ wk_response wk_fetch(wk_request *req) {
     while (body.len && isspace((unsigned char)body.ptr[0])) body.ptr++, body.len--;
     while (body.len && isspace((unsigned char)body.ptr[body.len - 1])) body.len--;
     if (body.len == 0) return wk_reply(400, "send a UTF-8 text body\n");
-    say(body.ptr, body.len);
+    if (!say(body.ptr, body.len)) return wk_reply(500, "not sent\n");
     return wk_reply(200, "sent\n");
   }
   if (strcmp(req->method, "GET") == 0) {

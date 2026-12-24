@@ -19,7 +19,8 @@ use crate::StorageError;
 pub const WAL: &str = "-wal";
 /// SQLite's shared memory beside a database.
 pub const SHM: &str = "-shm";
-/// The replica sidecar: `generation txid checksum`.
+/// The replica sidecar: `generation txid checksum`, then flags
+/// ([`sidecar`]).
 pub const SIDECAR: &str = ".replica";
 /// The sidecar's temporary file, renamed over [`SIDECAR`].
 pub const SIDECAR_TMP: &str = ".replica.tmp";
@@ -471,9 +472,16 @@ impl ActorFiles {
     }
 }
 
-/// The replica sidecar: which bucket position the local file is at.
+/// The replica sidecar: which bucket position the local file is at. One
+/// line: three numbers, then flags, words in any order. A reader ignores the
+/// flags it does not know, and every version since 0.8 stops after the
+/// numbers. A sidecar is always written whole: a flag says something of the
+/// position beside it, never of an earlier one.
 pub mod sidecar {
     use super::{ActorFiles, SIDECAR, SIDECAR_TMP};
+
+    /// The flag of [`Sidecar::in_bucket`].
+    const IN_BUCKET: &str = "b";
 
     /// A sidecar's content.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -484,21 +492,25 @@ pub mod sidecar {
         pub txid: u64,
         /// The database checksum at that position.
         pub checksum: u64,
+        /// The bucket acknowledged this exact position to this node under a
+        /// valid hold, or this node installed it from a chain it replayed
+        /// from the bucket. Without it, only a witness may have held the
+        /// position (ADR 0046), or a version that wrote no flags wrote the
+        /// sidecar. Nothing reads it yet (ADR 0054, amendment 33).
+        pub in_bucket: bool,
     }
 
     /// The sidecar beside `files`' database, if there is one and it parses.
     pub fn read(files: &ActorFiles) -> Option<Sidecar> {
         let text = std::fs::read_to_string(files.with(SIDECAR)).ok()?;
-        let mut parts = text.split_whitespace().map(|s| s.parse::<u64>().ok());
-        let (Some(Some(generation)), Some(Some(txid)), Some(Some(checksum))) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            return None;
-        };
+        let mut words = text.split_whitespace();
+        let mut number = || words.next()?.parse::<u64>().ok();
+        let (generation, txid, checksum) = (number()?, number()?, number()?);
         Some(Sidecar {
             generation,
             txid,
             checksum,
+            in_bucket: words.any(|flag| flag == IN_BUCKET),
         })
     }
 
@@ -515,7 +527,12 @@ pub mod sidecar {
     /// file.
     pub fn write(files: &ActorFiles, at: Sidecar, durable: bool) -> std::io::Result<()> {
         let tmp = files.with(SIDECAR_TMP);
-        let text = format!("{} {} {}\n", at.generation, at.txid, at.checksum);
+        let mut text = format!("{} {} {}", at.generation, at.txid, at.checksum);
+        if at.in_bucket {
+            text.push(' ');
+            text.push_str(IN_BUCKET);
+        }
+        text.push('\n');
         if durable {
             let mut f = std::fs::File::create(&tmp)?;
             std::io::Write::write_all(&mut f, text.as_bytes())?;

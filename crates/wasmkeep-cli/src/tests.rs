@@ -2060,6 +2060,7 @@ fn actor_where_shows_the_owner_and_writes_nothing() {
         inner: std::sync::Arc::clone(&store),
         key: Path::from("none"),
         no_list: Some("wk/state/"),
+        once: None,
     });
     let super::Cli {
         command: super::Command::Actor(super::ActorCommand::Where(args)),
@@ -2352,6 +2353,194 @@ fn accept_loss_by_node_gives_up_only_that_nodes_pointers() {
     assert_eq!(again.len(), 1, "{again:?}");
 }
 
+/// `actor accept-loss` run by a script: `out` gets its lines, nobody is asked.
+fn unasked<'a>(
+    out: &'a mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> super::actor_cmd::Operator<'a> {
+    super::actor_cmd::Operator {
+        out,
+        say: Box::leak(Box::new(|_: &str| {})),
+        ask: None,
+    }
+}
+
+/// An actor whose node and witness are both gone: `actor where` says that it
+/// waits, for whom, since when and what ends it; `accept-loss` says what it
+/// gives up, writes nothing without a yes, and with one says what follows.
+#[test]
+fn an_actor_that_waits_for_a_lost_witness_is_said_to() {
+    use clap::Parser as _;
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
+    use wasmkeep_cluster::node_lease::{NodeLeaseObject, NodeState, OwnerRecord};
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    let store: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let key = Path::from("wk/state/acme/shop/owners/c/a");
+    let record = OwnerRecord {
+        holder: None,
+        generation: 5,
+        recorded: Some(RecordedHead {
+            tail: Some(Tail {
+                node: NodeName::new("n3").unwrap(),
+                store: StoreId([3; 16]),
+                generation: 4,
+            }),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    let lease = |state, ago: u64| NodeLeaseObject {
+        state,
+        instance: Some("i1".into()),
+        written_at_ms: super::status::now_ms() - ago,
+    };
+    let put = |key: &Path, body: Vec<u8>| {
+        rt.block_on(async { store.put(key, body.into()).await.unwrap() });
+    };
+    put(&key, record.encode());
+    let node = Path::from("wk/nodes/n3");
+    put(&node, lease(NodeState::Fenced, 240_000).encode());
+
+    let parsed = |args: &[&str]| {
+        let line = [&["wasmkeep", "actor"], args, &["--bucket", "s3://b/wk"]].concat();
+        let super::Command::Actor(actor) = super::Cli::try_parse_from(line).unwrap().command else {
+            unreachable!()
+        };
+        actor
+    };
+    let looked = || {
+        let super::ActorCommand::Where(args) = parsed(&["where", "--app", "acme/shop", "c/a"])
+        else {
+            unreachable!()
+        };
+        let open = || Ok((store.clone(), "wk".to_owned()));
+        super::actor_where::report_on(&args, None, open).unwrap()
+    };
+    let report = looked();
+    let text = report.to_text(super::status::now_ms());
+    for said in [
+        "not placed",
+        "c/a waits for its witness n3",
+        "its lease was fenced 4 min ago",
+        "wasmkeep actor accept-loss --app acme/shop c/a --bucket s3://b/wk",
+    ] {
+        assert!(text.contains(said), "{said}: {text}");
+    }
+    let json = report.to_json();
+    assert_eq!(json[0]["waits_for"]["witness"], "n3");
+    assert_eq!(json[0]["waits_for"]["witness_live"], false);
+    // The witness is back: said too, since the actor still waits for an event.
+    put(&node, lease(NodeState::Live, 0).encode());
+    let text = looked().to_text(super::status::now_ms());
+    assert!(text.contains("n3 is live: the next request"), "{text}");
+    put(&node, lease(NodeState::Fenced, 240_000).encode());
+
+    let super::ActorCommand::AcceptLoss(args) =
+        parsed(&["accept-loss", "--app", "acme/shop", "c/a"])
+    else {
+        unreachable!()
+    };
+    for answer in [false, true] {
+        let (mut lines, mut said) = (Vec::new(), String::new());
+        let result = rt.block_on(super::accept_loss_on(
+            &args,
+            store.clone(),
+            "wk",
+            &mut super::actor_cmd::Operator {
+                out: &mut |l| {
+                    lines.push(l.to_owned());
+                    Ok(())
+                },
+                say: &mut |l| said.push_str(l),
+                ask: Some(&mut || Ok(answer)),
+            },
+        ));
+        assert!(said.contains("c/a: writes of generation 4 on n3"), "{said}");
+        assert!(said.contains("cannot be known from here"), "{said}");
+        let now = rt.block_on(async { store.get(&key).await.unwrap().bytes().await.unwrap() });
+        let written = OwnerRecord::decode(&now).unwrap() != record;
+        assert_eq!((result.is_ok(), written), (answer, answer));
+        assert_eq!(lines.len(), usize::from(answer), "{lines:?}");
+        assert_eq!(said.contains("another 30 s"), answer, "{said}");
+    }
+}
+
+/// A record that could not be read while the others were shown, and reads at its
+/// turn, is not given up: nobody saw it, or was asked about it.
+#[test]
+fn accept_loss_gives_up_only_what_it_showed() {
+    use clap::Parser as _;
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
+    use wasmkeep_cluster::node_lease::OwnerRecord;
+    use wasmkeep_cluster::recorded_head::{NodeName, RecordedHead, StoreId, Tail};
+    let inner: std::sync::Arc<dyn ObjectStore> = std::sync::Arc::new(InMemory::new());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let key = |name: &str| Path::from(format!("wk/state/acme/shop/owners/c/{name}"));
+    let record = OwnerRecord {
+        holder: None,
+        generation: 5,
+        recorded: Some(RecordedHead {
+            tail: Some(Tail {
+                node: NodeName::new("n3").unwrap(),
+                store: StoreId([3; 16]),
+                generation: 4,
+            }),
+            ..RecordedHead::UNKNOWN
+        }),
+    };
+    rt.block_on(async {
+        for name in ["a", "b"] {
+            inner.put(&key(name), record.encode().into()).await.unwrap();
+        }
+    });
+    let super::Command::Actor(super::ActorCommand::AcceptLoss(args)) =
+        super::Cli::try_parse_from([
+            "wasmkeep",
+            "actor",
+            "accept-loss",
+            "--app",
+            "acme/shop",
+            "--node",
+            "n3",
+            "--bucket",
+            "s3://b/wk",
+        ])
+        .unwrap()
+        .command
+    else {
+        unreachable!()
+    };
+    let refuses = std::sync::Arc::new(FailingGet {
+        inner: inner.clone(),
+        key: key("b"),
+        no_list: None,
+        once: Some(std::sync::atomic::AtomicBool::new(true)),
+    });
+    let (mut lines, mut said) = (Vec::new(), String::new());
+    rt.block_on(super::accept_loss_on(
+        &args,
+        refuses,
+        "wk",
+        &mut super::actor_cmd::Operator {
+            out: &mut |l| {
+                lines.push(l.to_owned());
+                Ok(())
+            },
+            say: &mut |l| said.push_str(l),
+            ask: Some(&mut || Ok(true)),
+        },
+    ))
+    .unwrap();
+    assert!(said.contains("c/b: its record could not be read"), "{said}");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].contains("c/a: gave up"), "{lines:?}");
+    assert!(
+        lines[1].contains("c/b") && lines[1].contains("left alone"),
+        "{lines:?}"
+    );
+    let now = rt.block_on(async { inner.get(&key("b")).await.unwrap().bytes().await.unwrap() });
+    assert_eq!(OwnerRecord::decode(&now).unwrap(), record);
+}
+
 /// `actor accept-loss` on `store` (prefix `wk`), its lines collected.
 fn accept_loss_lines(
     rt: &tokio::runtime::Runtime,
@@ -2359,10 +2548,15 @@ fn accept_loss_lines(
     store: &std::sync::Arc<dyn object_store::ObjectStore>,
 ) -> anyhow::Result<Vec<String>> {
     let mut lines = Vec::new();
-    rt.block_on(super::accept_loss_on(args, store.clone(), "wk", &mut |l| {
-        lines.push(l.to_owned());
-        Ok(())
-    }))?;
+    rt.block_on(super::accept_loss_on(
+        args,
+        store.clone(),
+        "wk",
+        &mut unasked(&mut |l| {
+            lines.push(l.to_owned());
+            Ok(())
+        }),
+    ))?;
     Ok(lines)
 }
 
@@ -2373,6 +2567,8 @@ struct FailingGet {
     inner: std::sync::Arc<dyn object_store::ObjectStore>,
     key: object_store::path::Path,
     no_list: Option<&'static str>,
+    /// Set: only the first read fails.
+    once: Option<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Display for FailingGet {
@@ -2403,7 +2599,10 @@ impl object_store::ObjectStore for FailingGet {
         path: &object_store::path::Path,
         opts: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
-        if *path == self.key {
+        let fails = |once: &std::sync::atomic::AtomicBool| {
+            once.swap(false, std::sync::atomic::Ordering::SeqCst)
+        };
+        if *path == self.key && self.once.as_ref().is_none_or(fails) {
             return Err(object_store::Error::Generic {
                 store: "test",
                 source: "injected read failure".into(),
@@ -2479,6 +2678,7 @@ fn accept_loss_reports_each_change_before_a_later_error() {
         inner,
         key: key("b"),
         no_list: None,
+        once: None,
     });
     let super::Cli {
         command: super::Command::Actor(super::ActorCommand::AcceptLoss(args)),
@@ -2499,10 +2699,12 @@ fn accept_loss_reports_each_change_before_a_later_error() {
         unreachable!()
     };
     let mut lines = Vec::new();
-    let result = rt.block_on(super::accept_loss_on(&args, store, "wk", &mut |l| {
+    let mut out = |l: &str| {
         lines.push(l.to_owned());
         Ok(())
-    }));
+    };
+    let mut nobody = unasked(&mut out);
+    let result = rt.block_on(super::accept_loss_on(&args, store, "wk", &mut nobody));
     let error = result.unwrap_err().to_string();
     assert!(error.contains("c/b"), "{error}");
     assert_eq!(lines.len(), 1, "{lines:?}");
@@ -2564,10 +2766,10 @@ fn accept_loss_stops_at_a_failing_output() {
         &args,
         store.clone(),
         "wk",
-        &mut |_| {
+        &mut unasked(&mut |_| {
             calls += 1;
             Err(std::io::Error::other("disk full"))
-        },
+        }),
     ));
     let error = result.unwrap_err().to_string();
     assert_eq!(calls, 1, "{error}");

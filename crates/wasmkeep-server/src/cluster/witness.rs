@@ -65,6 +65,11 @@ const EPOCHS: &str = "witness-apps";
 /// does not rest on it: it drops only segments of a tenure the ownership
 /// record shows over, or that the bucket shows ([`Store::sweep`]).
 pub(crate) const SWEEP_AGE: Duration = Duration::from_secs(3600);
+/// How long after its start a node looks, once, for tenures it holds that were
+/// given up while it was away ([`Witness::say_given_up`]).
+const SAID_AFTER: Duration = Duration::from_secs(5);
+/// The tenures it looks at then, one GET of an ownership record each.
+const SAID_TENURES: usize = 100;
 /// The tenures one sweep pass asks the bucket about, at most: one GET of
 /// the actor's ownership record each and, unless that shows the tenure
 /// over, a listing of its history's segment keys from its first held one
@@ -692,7 +697,7 @@ impl Witness {
         if waited && whole_store {
             let (bytes, tenures) = self.held(None);
             if bytes > 0 && !self.node.unwaited_told.swap(true, Ordering::Relaxed) {
-                tracing::info!(bytes, tenures = %tenures, "bytes on this node's witness store were not waited for: no owner has called about their tenures for {QUIET:?} (a lost landing, an owner gone, or held before this process); they stay on disk, where a takeover that needs them seals them");
+                tracing::info!(bytes, tenures = %tenures, "bytes on this node's witness store were not waited for: no owner has called about their tenures for {QUIET:?} (a lost landing, an owner gone, or held before this process); they stay on disk for a takeover that still asks for them (none does once `wasmkeep actor accept-loss` gave them up)");
             }
         }
         waited
@@ -1024,6 +1029,35 @@ impl Witness {
             Ok(self.absent_twice(tail.is_some(), &held, read))
         })
         .await
+    }
+
+    /// Says, once after the store was opened, which of the tenures it held then
+    /// an operator gave up meanwhile (`wasmkeep actor accept-loss`): nobody will
+    /// ask for them, and the sweep drops them an `age` after the start, so this
+    /// is when a person can still do something. By the ownership record alone, of
+    /// the first [`SAID_TENURES`] whose name the store knows; once a later hold
+    /// was released, the record no longer tells a loss from a landing, and
+    /// nothing is said.
+    async fn say_given_up(&self, cluster: &Cluster, age: Duration) {
+        let prefix = format!("{}/", self.app);
+        let held: Vec<(Held, String)> = {
+            let s = self.node.state();
+            let held = s.store.held().filter_map(|held| {
+                let name = held.actor.strip_prefix(&prefix)?;
+                let tail = super::witness_client::history_tail(name)?.to_owned();
+                Some((held, tail))
+            });
+            held.take(SAID_TENURES).collect()
+        };
+        let removed = Removed::default();
+        for (held, tail) in held {
+            let over = cluster
+                .witness_sweep_over(Some(&tail), &held, &removed)
+                .await;
+            if over == Ok(Some(Over::LossAccepted)) {
+                tracing::warn!(app = %crate::logging::named(&self.app), actor = %crate::logging::text(&held.actor[prefix.len()..]), generation = held.generation, "this node's witness store has writes of an actor whose loss was accepted while the node was away: no takeover will ask for them, and they are dropped {age:?} after the start");
+            }
+        }
     }
 
     /// `read`, but an absent record by its key takes the tenure's actor for
@@ -1481,6 +1515,11 @@ pub(crate) async fn sweep_loop(witness: std::sync::Weak<Witness>, cluster: Weak<
         return;
     };
     let every = (age / 4).clamp(Duration::from_millis(200), Duration::from_secs(600));
+    tokio::time::sleep(every.min(SAID_AFTER)).await;
+    match (witness.upgrade(), cluster.upgrade()) {
+        (Some(witness), Some(cluster)) => witness.say_given_up(&cluster, age).await,
+        _ => return,
+    }
     loop {
         tokio::time::sleep(every).await;
         let (Some(witness), Some(cluster)) = (witness.upgrade(), cluster.upgrade()) else {

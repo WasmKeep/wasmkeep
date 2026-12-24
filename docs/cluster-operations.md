@@ -261,6 +261,15 @@ a pause, and then listed apart, as `not read:` lines and `unread` in
 holds (32 MiB of key names and ETags), which is not checked, and an app
 under restore.
 
+A `waiting:` line (`waiting` in `--json`) names an actor that
+[waits for its witness](#an-actor-that-waits-for-its-witness), or will at its next
+event: writes it acknowledged may be on that node and not in the bucket. The last
+line then says that what the bucket holds is whole, and how many actors wait; an
+actor asked for with `--actor` is not called whole. The exit code stays that of
+what the bucket holds, 0 if nothing else was found: a script that must know reads
+`waiting_total`. At most 20 are printed and 1,000 are in `--json`; all are
+counted. With `--sample`, only the actors sampled are looked at.
+
 A `note:` line (`notes` in `--json`) is neither: it changes neither the
 verdict nor the exit code. One is for the mark a `wasmkeep
 cluster forget` left at `nodes/<id>` more than 5 s ago: the command did
@@ -283,7 +292,9 @@ one small GET per actor plus the listings and the current components.
 
 The exit code:
 
-- **0**: the bucket is whole, and everything was read.
+- **0**: the bucket is whole, and everything was read. Every actor can be
+  restored; that is [not proof that no write is
+  missing](deploy/operating.md#2-a-cluster-verify).
 - **1**: a problem was found, whether or not the run was complete.
 - **2**: no problem was found, but there is no verdict, because
   something was not read or not checked: an object the bucket refused
@@ -746,17 +757,38 @@ actor, the witness and its store, and counts the wait in
 ([monitoring](monitoring.md)). Nothing is restored without the writes
 the witness may hold.
 
+The caller's 503 says that the actor waits for a node that may have its last
+writes, and names no node. `wasmkeep actor where` names it, when its lease was
+last written, and what ends the wait; `wasmkeep cluster verify` lists every actor
+that waits. `wasmkeep cluster status` reads no actor's record, and does not count
+them. All only read, with the rights they had. They cannot say when the
+wait began: the record is written again at every try. The date of the witness's
+lease is the nearest thing to it.
+
 Bringing the witness's node back with its data directory ends the wait:
 its store keeps its id across restarts, and the next try resolves.
 
 If that node is lost for good, together with the owner it witnessed,
 the writes acknowledged on it and not yet in the bucket are gone (at most
-4 MiB and 2 s of each actor's writes). Give them up with:
+4 MiB and 2 s of each actor's writes). The 2 s are how far an actor's
+acknowledged writes may run ahead of the bucket, not how old they are: if
+the upload hung before the nodes were lost, the last writes acknowledged,
+and so the ones lost, can be older than that. Give them up with:
 
 ```bash
 wasmkeep actor accept-loss --app acme/shop cart/u-1842 --bucket s3://acme-wasmkeep/prod
 wasmkeep actor accept-loss --app acme/shop --node n3 --bucket s3://acme-wasmkeep/prod
 ```
+
+**Do not hurry.** The command cannot be undone, and it cannot say how many writes
+go: only the two lost nodes know. It shows the actors, the node and the generation
+first. At a terminal it then asks, and without a `yes` gives nothing up and exits
+with 1; `--yes` goes on without the question. Run without a terminal it does not ask, as before it
+had a question, so that no script stops: write `--yes` in a new one, which says
+what is meant. Each record is written only if it is still as it was shown.
+
+Afterwards an actor can answer 503 for up to 30 s more: a node that waited for it
+asks again less and less often.
 
 The first names one actor (as for `actor move`). The second takes every
 actor of the app whose record names node `n3` as its witness, or as the
@@ -777,6 +809,30 @@ bucket not answering, say) still shows every change already made; run
 the command again for the rest. The actor's next event serves what the
 bucket holds. It cannot be undone: if the node comes back after all, its
 store drops the bytes given up about an hour later.
+
+A record that cannot be read while the actors are shown is named and left alone,
+also if it reads a moment later: run the command again.
+
+A witness that comes back after its writes were given up logs a warning a few
+seconds after its start, `… whose loss was accepted while the node was away`, for
+each actor it still has writes of. It cannot tell any more once the actor was
+released since.
+
+**The writes given up may still be in a file.** The node that ran the actor wrote
+them to its own database first. If its disk turns up later, take them out before
+that node starts:
+
+1. Copy `<data_dir>/state/TENANT/APP/actors/CLASS/NAME.db`, with `NAME.db-wal` and
+   `NAME.db-shm` if they are there, to another place.
+2. Open the copy with `sqlite3` and compare it with what the actor holds now
+   (`wasmkeep actor export`). No command puts the difference back: the actor went on
+   without those writes, and only its application knows what they mean now.
+
+Once the node runs, the actor may come back to it. Its restore then sets the old
+file aside, whole, as `NAME.db.replaced` (`.replaced.1` and so on if there is one
+already), and logs `set aside the local database it replaced` with the file's path.
+That line is not proof of a loss: an ordinary return leaves such copies too. Keep
+one of an actor whose loss was accepted until it was looked at.
 
 ### A tenure that gets its level back
 
@@ -989,16 +1045,27 @@ rollback restores the limit the version had.
   WebSocket open, message or close. An actor with a **pending alarm** is
   never expired (the alarm is activity to come), nor one with an **open
   WebSocket** (its node holds it, or keeps its record parked).
-- **A sharded map does not expire** (from 0.18.3): its shards, its keeper and its
-  directory are parts of one thing, and the limit of their class does not apply to
-  them. **Before 0.18.3 it does, and rows are lost without an error**: set no limit on
-  a class of a [sharded map](kv-and-queues.md#a-store-on-a-map-preview) there, and see
-  [whether it has happened](deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map).
-  A shard that a merge has emptied stays too, and so does a map that you no longer
-  use: `wasmkeep actor delete` removes its actors, the shards first. The collecting
+- **A part of something larger does not expire.** The limit of its class does not
+  apply to:
+
+  | Part | Kept from | What an earlier version loses |
+  | --- | --- | --- |
+  | A shard, the keeper or the directory of a [sharded map](kv-and-queues.md#a-store-on-a-map-preview) | 0.18.3 | Rows, without an error ([whether it has happened](deploy/backup-and-restore.md#when-an-idle-limit-deleted-parts-of-a-map)) |
+  | A leaf, a middle or the root of an aggregation tree | 0.18.4 | A deleted leaf: everything added to it afterwards, though each `add` is answered as done. A deleted root: the totals |
+  | An edge, the pusher or the directory of a large room | 0.18.4 | The room: without its directory or an edge nobody can join any more, and with a new pusher clients join and hear nothing. The directory goes even while people are connected |
+  | Any other directory that has a map | 0.18.4 | What its owner recorded there |
+
+  On an earlier version set no limit on a class of these. The room itself expires as
+  asked, with its history, and goes on. Parts that you no longer use stay, a shard
+  that a merge has emptied too: `wasmkeep actor delete` removes them, the shards of a
+  map before its keeper and its directory. The collecting
   node restores each part once to see what it is, and again after a restart. With more
   than 1,000 idle parts, its first passes are spent on them, and other idle actors
   wait.
+- **What waits is not in use.** An actor that waits without an alarm expires with
+  what it holds: a queue whose messages nobody pulls, a workflow that waits for an
+  event, one shard of a store with a fixed number of shards. Set no limit on their
+  class, or one longer than they ever wait.
 - **Who collects.** One node of the app: the live node with the lowest id
   that serves, once every 10 minutes. Per class with
   a limit, it lists a window of `owners/<class>/` (an actor's ownership

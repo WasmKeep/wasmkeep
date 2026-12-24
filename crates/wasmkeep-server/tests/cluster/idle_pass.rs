@@ -561,7 +561,7 @@ async fn an_idle_pass_leaves_the_snapshot_and_its_segment_and_the_same_database(
     )
     .await;
     assert!(
-        matches!(strict, Err(history::Error::OwnerMismatch)),
+        matches!(strict, Err(history::Error::OwnerMismatch { .. })),
         "{strict:?}"
     );
     // A restore on the other node.

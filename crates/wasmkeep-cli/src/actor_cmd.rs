@@ -99,6 +99,12 @@ pub(super) struct AcceptLossArgs {
     #[arg(long, value_parser = parse_app)]
     app: Option<(String, String)>,
 
+    /// Give the writes up without the question that the command asks at a
+    /// terminal (a script without one is never asked). What would be given up
+    /// is shown either way.
+    #[arg(long, short)]
+    yes: bool,
+
     /// Bucket shared by the cluster: s3://BUCKET[/PREFIX] (credentials from
     /// the AWS_* environment variables).
     #[arg(long)]
@@ -529,26 +535,62 @@ pub(super) fn actor_accept_loss(args: &AcceptLossArgs) -> anyhow::Result<()> {
     // Each change is printed as it is made: an error at a later actor must
     // not hide what was already given up, which cannot be undone. A line
     // that cannot be written stops the command before the next actor.
-    rt.block_on(accept_loss_on(args, store, &prefix, &mut |line| {
+    // Asked of a person only: a script that ran without a terminal before the
+    // question existed goes on as it did.
+    let person = std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let mut ask = || {
         use std::io::Write as _;
-        let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{line}")?;
-        stdout.flush()
-    }))
+        eprint!("Give them up? This cannot be undone. Type yes: ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        Ok(answer.trim() == "yes")
+    };
+    let mut operator = Operator {
+        out: &mut |line| {
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{line}")?;
+            stdout.flush()
+        },
+        // Beside what a script reads, as every warning is.
+        say: &mut |line| eprintln!("{line}"),
+        ask: if person && !args.yes {
+            Some(&mut ask)
+        } else {
+            None
+        },
+    };
+    rt.block_on(accept_loss_on(args, store, &prefix, &mut operator))
 }
 
+/// Who runs `actor accept-loss`.
+pub(super) struct Operator<'a> {
+    /// What was done, a line for each actor.
+    pub(super) out: &'a mut dyn FnMut(&str) -> std::io::Result<()>,
+    /// What to know before and after.
+    pub(super) say: &'a mut dyn FnMut(&str),
+    /// Whether to go on; `None`: nobody is asked.
+    pub(super) ask: Option<&'a mut dyn FnMut() -> std::io::Result<bool>>,
+}
+
+/// Records shown before they are given up; the rest are counted.
+const LOSSES_SHOWN: usize = 20;
+
 /// [`actor_accept_loss`] on `store`: what it did, one line per actor,
-/// given to `out` as each actor is done. An error from `out` stops it
+/// given to `operator.out` as each actor is done. An error from it stops it
 /// before the next actor, and the error carries the line it could not
 /// write: a loss already accepted cannot be read back from its record.
 pub(super) async fn accept_loss_on(
     args: &AcceptLossArgs,
     store: std::sync::Arc<dyn object_store::ObjectStore>,
     prefix: &str,
-    out: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    operator: &mut Operator<'_>,
 ) -> anyhow::Result<()> {
     use wasmkeep_cluster::state_root::{Family, StateRoot};
     use wasmkeep_cluster::takeover::{Loss, accept_loss, pointer};
+    let Operator { out, say, ask } = operator;
     let mut out = |line: String| {
         out(&line).map_err(|e| {
             anyhow::anyhow!(
@@ -602,14 +644,69 @@ pub(super) async fn accept_loss_on(
             .collect(),
     };
     let lease = wasmkeep_server::LeaseConfig::default_safe();
+    // What there is to give up, shown first: each record is written only as it
+    // was shown.
+    let named_by = |r: &wasmkeep_cluster::node_lease::OwnerRecord| {
+        pointer(r).filter(|(p, _, _)| args.node.as_deref().is_none_or(|n| p.as_str() == n))
+    };
+    let mut shown = std::collections::BTreeMap::new();
+    let mut unread = std::collections::BTreeSet::new();
+    for key in &keys {
+        let body = match wasmkeep_cluster::lease::Bucket::get(&bucket, key).await {
+            Ok(Some((body, _))) => body,
+            Ok(None) => continue,
+            // Read again at its turn, where a second failure stops the command
+            // after what was done for those before it.
+            Err(_) => {
+                unread.insert(key.clone());
+                continue;
+            }
+        };
+        let record = wasmkeep_cluster::node_lease::OwnerRecord::decode(&body);
+        if let Some(pointer) = record.as_ref().and_then(named_by) {
+            shown.insert(key.clone(), pointer);
+        }
+    }
+    if !shown.is_empty() {
+        say(&format!(
+            "These actors of {tenant}/{app} lose the writes that only the node named may have:"
+        ));
+        for (key, (node, _, generation)) in shown.iter().take(LOSSES_SHOWN) {
+            say(&format!(
+                "  {}: writes of generation {generation} on {}",
+                key.strip_prefix(&owners).unwrap_or(key),
+                node.as_str()
+            ));
+        }
+        if shown.len() > LOSSES_SHOWN {
+            say(&format!("  ... and {} more", shown.len() - LOSSES_SHOWN));
+        }
+        say(
+            "How many writes cannot be known from here: only that node, or the one that ran the \
+             actor, can tell. At most 4 MiB and 2 s of each actor's writes; none, if they had all \
+             reached the bucket. The 2 s are how far an actor's acknowledged writes may run ahead \
+             of the bucket, not how old they are. If the witness's data directory still exists, \
+             start that node instead.",
+        );
+        for key in &unread {
+            say(&format!(
+                "  {}: its record could not be read: left alone",
+                key.strip_prefix(&owners).unwrap_or(key)
+            ));
+        }
+        if let Some(ask) = ask
+            && !ask()?
+        {
+            anyhow::bail!("not confirmed: nothing given up");
+        }
+    }
     let mut named = 0;
+    let mut accepted = 0;
     for key in keys {
         let actor = key.strip_prefix(&owners).unwrap_or(&key).to_owned();
-        let node = args.node.clone();
-        let names = |r: &wasmkeep_cluster::node_lease::OwnerRecord| {
-            node.as_deref()
-                .is_none_or(|n| pointer(r).is_some_and(|(p, _, _)| p.as_str() == n))
-        };
+        let was = shown.get(&key).copied();
+        let names =
+            |r: &wasmkeep_cluster::node_lease::OwnerRecord| was.is_some() && pointer(r) == was;
         let outcome = accept_loss(&bucket, &key, names, async |holder, instance| {
             holder_free(&bucket, holder, instance, &lease).await
         })
@@ -618,6 +715,7 @@ pub(super) async fn accept_loss_on(
         match outcome {
             Loss::Accepted(given) => {
                 named += 1;
+                accepted += 1;
                 let store: String = given.store.0.iter().map(|b| format!("{b:02x}")).collect();
                 out(format!(
                     "{actor}: gave up the writes of generation {} that {} (store {store}) may hold; \
@@ -632,6 +730,20 @@ pub(super) async fn accept_loss_on(
                 out(format!(
                     "{actor}: left alone: its holder {node} is live (its takeover resolves the \
                      witness itself, or `wasmkeep cluster fence {node}` first)."
+                ))?;
+            }
+            // It reads now: given up only once it was shown, and asked about.
+            Loss::NotNamed if unread.contains(&key) => {
+                named += 1;
+                out(format!(
+                    "{actor}: its record could not be read when the others were shown: left alone; \
+                     run the command again."
+                ))?;
+            }
+            Loss::NotNamed if was.is_some() => {
+                named += 1;
+                out(format!(
+                    "{actor}: its record is not the one shown: left alone; run the command again."
                 ))?;
             }
             Loss::Changed => {
@@ -656,6 +768,14 @@ pub(super) async fn accept_loss_on(
         out(format!(
             "No record of {tenant}/{app} names {node} as its witness or tail: nothing to give up."
         ))?;
+    }
+    if accepted > 0 {
+        say(
+            "An actor given up can answer 503 for another 30 s: a node that waited for it asks \
+             again less and less often. The writes may still be in the actor's local file on the \
+             node that ran it. Before that node starts again, copy the file: see \"An actor that \
+             waits for its witness\" in docs/cluster-operations.md.",
+        );
     }
     Ok(())
 }

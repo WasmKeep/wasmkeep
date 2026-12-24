@@ -171,6 +171,15 @@ code says the same:
 | 1 | A problem was found | Read each `problem:` line: it names the key |
 | 2 | No problem found, but no verdict: something was not read | Read the `not read:` lines, fix access or wait, run it again |
 
+**"Whole" means that every actor can be restored, not that nothing is
+missing.** If the newest object of an actor's history is deleted, nothing in
+the bucket says it was there, unless the actor's ownership record [names
+it](../cluster-upgrades.md#the-recorded-head-ownership-format): the kill
+test of 0.18.2 [deleted one, and `--deep` did not see
+it](../../bench/results/2026-12-24-v0.18.2-kill-test/README.md#the-checks-can-fail).
+To know that no write is missing, compare with a list of the ids you
+acknowledged, kept elsewhere.
+
 The line before the verdict is what the run cost: objects read, keys
 listed, requests and time.
 

@@ -463,6 +463,41 @@ async fn a_failed_upload_after_an_acknowledgement_keeps_the_witness() {
     assert!(w.held_bytes() > 0);
 }
 
+/// The sidecar says the bucket has its position only when the bucket
+/// acknowledged it: a write acknowledged at the witness's answer writes one
+/// without the flag, over an earlier one that had it, and the segment's
+/// landing later adds none.
+#[tokio::test]
+async fn the_sidecar_says_who_acknowledged_the_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut r, store, w) = peer_held(dir.path(), LeaseView::always_valid(1)).await;
+    let files = wasmkeep_storage::ActorFiles::new(&r.db_path);
+    let sidecar = || {
+        let at = wasmkeep_storage::files::sidecar::read(&files).unwrap();
+        (at.txid, at.in_bucket)
+    };
+    // Too large for the witness: acknowledged at its landing.
+    r.ship(&step(0, 4_608)).await.unwrap();
+    assert_eq!(w.appends.load(SeqCst), 0, "never sent to the witness");
+    assert_eq!(sidecar(), (1, true));
+    // The bucket held still: acknowledged by the witness alone.
+    store.hold_segments(1);
+    r.ship(&step(1, 1)).await.unwrap();
+    assert_eq!(w.appends.load(SeqCst), 1);
+    assert_eq!(wal_keys(&store).await.len(), 1);
+    assert_eq!(sidecar(), (2, false));
+    store.open_gate();
+    assert!(r.drain_backlog(None).await.unwrap());
+    assert_eq!(sidecar(), (2, false));
+    // A reset waits for the bucket.
+    let all = Changes {
+        pre_apply: DbChecksum::from_value(0),
+        ..step(2, 1)
+    };
+    r.ship_reset(all).await.unwrap();
+    assert_eq!(sidecar(), (3, true));
+}
+
 /// A reset and a snapshot run only on an empty backlog, and a drained
 /// tenure releases no witness.
 #[tokio::test]

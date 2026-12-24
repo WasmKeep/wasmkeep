@@ -6871,7 +6871,7 @@ async fn a_conflicting_local_file_is_set_aside_and_downloaded() {
 async fn an_earlier_holders_file_on_the_history_is_removed_not_set_aside() {
     use crate::replica::{Replica, SnapshotKind};
     use wasmkeep_cluster::app_format;
-    use wasmkeep_storage::files::{REPLACED, SIDECAR};
+    use wasmkeep_storage::files::{REPLACED, sidecar};
     use wasmkeep_storage::{ActorFiles, Storage, StorageConfig};
     let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
     store
@@ -6925,7 +6925,10 @@ async fn an_earlier_holders_file_on_the_history_is_removed_not_set_aside() {
     drop((db, replica));
     assert_eq!(hold.release().await, LeaseReturn::Released);
     let files = ActorFiles::new(earlier.db_path("c", "x"));
-    assert!(files.with(SIDECAR).exists());
+    assert!(
+        sidecar::read(&files).unwrap().in_bucket,
+        "the bucket acknowledged the write"
+    );
 
     // Another node (another data directory) takes it and writes on.
     let other_dir = tempfile::tempdir().unwrap();
@@ -6948,6 +6951,10 @@ async fn an_earlier_holders_file_on_the_history_is_removed_not_set_aside() {
     assert!(
         wasmkeep_storage::faults::sidecar_syncs() > syncs,
         "the installed file's sidecar was not fsynced"
+    );
+    assert!(
+        sidecar::read(&files).unwrap().in_bucket,
+        "installed from a chain replayed from the bucket"
     );
     drop(replica);
     assert!(

@@ -45,12 +45,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && install -d -o 65532 -g 65532 /out/var/lib/wasmkeep /out/var/lib/wasmkeep/data /out/var/lib/wasmkeep/cache
 
 # The counter example, built for wasm32-wasip2 (used by the demo stage only;
-# rustup installed the target from rust-toolchain.toml above).
+# rustup installed the target from rust-toolchain.toml above). With `durable`,
+# a POST answers only once its write is in the bucket: the count it answered
+# survives a killed node.
 FROM builder AS counter
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/examples/counter/target \
     cd examples/counter \
- && cargo build --release --locked --target wasm32-wasip2 \
+ && cargo build --release --locked --target wasm32-wasip2 --features durable \
  && install -D -m 0644 target/wasm32-wasip2/release/counter.wasm /out/components/counter.wasm
 
 FROM ${RUNTIME_IMAGE} AS runtime
