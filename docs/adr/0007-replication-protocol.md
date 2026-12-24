@@ -281,8 +281,9 @@ time. In the two-hour kill test of 0.18.2 the median restore took about 6 s.
   the node restored it since. Each surviving node may read the same actor, and
   one of them does so for nothing.
 - **Measured** by `benches/takeover_load.rs`: 40 actors with 37 segments each, the
-  bucket 90 ms away, three runs. The median restore went from 4.2 s to 0.1 s, and
-  an actor took a write again 16.2 s after the death at the median, not 20.2 s. A
+  bucket 90 ms away, three runs. The median restore went from 4.2 s to 0.2 s, and
+  an actor took a write again some 16.3 s after the death at the median, not
+  20.2 s. A
   real bucket lists a long history in several pages, which this bench has not.
 - **What it does not help:** an actor nobody asked for during the wait, a database
   above the bounds in part, and a machine that goes silent instead of refusing

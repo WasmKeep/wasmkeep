@@ -1256,15 +1256,17 @@ of a strict class with a snapshot and 37 segments each, on a node that dies. The
 bucket is in memory, and answers every request 90 ms later. A client an actor
 writes to the other node every 100 ms until it is acknowledged. Three runs each.
 
-| | Before (`4bb1f98c`) | A survivor reads during the wait (`6c8e7290`) |
+| | Before (`4bb1f98c`) | A survivor reads during the wait (`f524e576`) |
 | --- | --- | --- |
-| Restore, median of 40 (each run) | 4.20, 4.23, 4.16 s | 0.10, 0.12, 0.10 s |
-| Restore, longest | 4.49, 4.56, 4.47 s | 0.11, 0.13, 0.11 s |
-| Actor takes a write again, median after the death | 20.2, 20.3, 20.1 s | 16.2, 16.3, 16.1 s |
+| Restore, median of 40 (each run) | 4.20, 4.23, 4.16 s | 0.19, 0.18, 0.18 s |
+| Restore, longest | 4.49, 4.56, 4.47 s | 0.26, 0.24, 0.26 s |
+| Actor takes a write again, median after the death | 20.2, 20.3, 20.1 s | 16.4, 16.3, 13.8 s |
 
-From [`2026-12-24-6c8e7290-takeover-load.csv`](../bench/results/2026-12-24-6c8e7290-takeover-load.csv)
-(the two commits were made one on the way to `main`). What is left of a restore
-here is one listing. A real bucket lists a long history in several pages and
+From [`2026-12-24-f524e576-takeover-load.csv`](../bench/results/2026-12-24-f524e576-takeover-load.csv)
+(the two commits were made one on the way to `main`). In the third run after the
+change, the node died some 2 s later after its last lease write, so its actors
+were free that much sooner. What is left of a restore here is one listing and one
+read. A real bucket lists a long history in several pages and
 answers slower under load, so its restores will take longer than this: the kill
 test above has not been run again yet.
 
