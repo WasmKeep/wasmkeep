@@ -60,12 +60,14 @@ mod history;
 mod operate;
 mod report;
 mod retire;
+mod rights;
 
 pub use carry::{Adoption, Bring, Carried};
 pub use history::{History, Under};
 pub use operate::{Lost, OperateError, Operator, Rewrite, Rotated, Sealed};
 pub use report::{Copy, Number, Report, Standing};
 pub use retire::{Kept, Retired, apps_with_data_keys};
+pub use rights::{Right, Rights};
 
 /// The first line of a wrapped key, and the start of its associated data
 /// and of the derivation's info.

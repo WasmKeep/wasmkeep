@@ -1,0 +1,154 @@
+# Before you encrypt an app's state
+
+`wasmkeep state seal` encrypts what an app's actors store in the bucket
+([ADR 0051](../adr/0051-actor-state-encrypted-in-the-bucket.md)). **It is your choice,
+app by app, and there is no way back.** This page is what must be true before you run
+it: rights, keys and jobs.
+
+**An upgrade alone changes nothing and stops nothing.** An app that you do not encrypt
+needs none of this: a node whose credentials do not reach the data keys serves it as
+before, and says so in its log. Once `state seal` has begun on an app, such a node
+refuses it (503) until it has the rights, also if the command stopped half way.
+**One exception:** `backup restore` and `actor restore` need [their
+rights](#1-rights-on-the-bucket) for any app, encrypted or not, since they could write
+in the clear into one that is.
+
+## Check it: `cluster diagnose --app`
+
+On **each node**, with the settings the node is started with:
+
+```bash
+wasmkeep cluster diagnose --bucket s3://live/prod --app acme/shop \
+  --secrets-key /etc/wasmkeep/secrets.key
+```
+
+```text
+App acme/shop in s3://live/prod, reading only
+
+pass   data-keys-rights  GET and LIST on s3://live/prod/formats/acme/shop/state-keys/
+pass   secrets-key       /etc/wasmkeep/secrets.key (key id 9f86d081884c7d65)
+pass   secrets           the key opens them
+pass   data-keys         none: the app is not encrypted
+pass   nodes             3 live, all ready
+skip   bucket-rules      not visible from here: see for yourself that no expiry rule matches formats/, and that versioning keeps what is deleted there
+
+nothing is missing on this machine, as far as these checks see. Run them on each node, and wherever a job reads the app's history
+```
+
+It writes nothing, and shows a key's id, never the key. `--json` prints the same for
+scripts.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Nothing is missing here. Read the `warn` lines: an older node, or one without a key |
+| 1 | Something is: the `FAIL` lines say what, and where |
+| 2 | The bucket did not answer: no verdict |
+
+A node looks for the rights by itself too. While they are missing it logs a warning,
+and `wasmkeep_state_keys_denied` is 1 for the app
+([metrics](../reference/metrics.md)). `state seal` refuses until then and names the
+nodes; run the check above there to see which right is missing.
+
+## 1. Rights on the bucket
+
+If your credentials may use the whole bucket, as the
+[three-node guide](three-nodes.md#connection-settings-by-provider) sets them up,
+nothing is to do. If a policy names prefixes, it needs these, under your prefix, for
+each app `T/A` that you want to encrypt (the two restores: for any app):
+
+| Who | Under `formats/T/A/` | Why |
+|---|---|---|
+| **A node** | GET and LIST. PUT of `floor` for a new app | It reads `state-keys/`, and never writes there |
+| **Backup, `cluster verify`, the feed, `actor export`, `sql` and `history`, `inspect`** | GET and LIST on `state-keys/` | They read what opens the history |
+| **`backup restore`** into the bucket | GET, LIST and PUT | It brings the app's data keys |
+| **`actor restore`** | GET and LIST on `state-keys/` | It encrypts what it writes if the app is |
+| **Whoever encrypts an app, or changes a key** (`state seal`, `state rotate-key`, `secrets rotate-key`) | GET, LIST and PUT; DELETE for `secrets rotate-key --finish` | They write the data keys |
+
+- **LIST is not optional.** On S3 it is `s3:ListBucket` on the *bucket*, with a
+  condition on the prefix if you use one. Without it S3 answers "denied" and not "not
+  there" for an object that does not exist, so nobody can tell an app that is not
+  encrypted.
+- **PUT and DELETE under `formats/` are best kept from the nodes** once your apps have
+  a floor: who can write there can put an older state of the keys back. Nodes need
+  them under the other prefixes.
+
+## 2. The secrets key, on every machine that reads
+
+It is the file of `wasmkeep secrets new-key`, the one that opens the app's
+[secrets](../cluster-deploying.md#secrets-in-the-bucket) today. An app without secrets
+may have none yet: make one, and give it to every node before you encrypt.
+
+**Every node** is started with `--secrets-key FILE` (`secrets-key` in a node file).
+A node with `--no-secrets`, or without the file, cannot serve an encrypted app:
+`cluster status` warns of one that runs beside others.
+
+**Every job that reads history** needs it too, as `--secrets-key FILE`. They fail the
+day the app is encrypted, not before, so look for them first, in your timers, CI and
+runbooks:
+
+| Job | Without the key |
+|---|---|
+| `backup create`, with `--all` too | Refused before it writes. With `--all`, one such app stops the run |
+| `backup verify`, `cluster verify --deep` | No verdict, exit code 2 |
+| `backup restore`, `actor restore` | Refused |
+| `feed` | Refused |
+| `actor export`, `actor sql`, `actor history`, `inspect` | Refused |
+
+The file holds the key to all that the app stores. Give it to the account that runs
+the job, `0600`, and to no other. The nodes refuse a file that others can read
+([a container's secret files](where-to-run.md#secret-files-in-a-container)).
+
+## 3. A copy of the key, and a try of it
+
+**Whoever loses the secrets key loses the state of every app encrypted under it, and
+every backup of it, for good.** Nothing in the bucket, in WasmKeep or with your
+provider opens it.
+
+1. Keep a copy away from the nodes, from the bucket and from the archive of your
+   backups: a password manager or a safe, not the same disk.
+2. **Try the copy, not the original.** Bring it back from where it is kept to a
+   machine with the bucket's settings, and run:
+
+   ```bash
+   wasmkeep cluster diagnose --bucket s3://live/prod --app acme/shop --secrets-key COPY
+   ```
+
+   `secrets: the key opens them` says that this copy is good now. For an app without
+   secrets, compare the key id with the one that your nodes' file shows. Once the app
+   is encrypted, `wasmkeep state status --secrets-key COPY` says it for each data key.
+3. Do it again after each change of the key, and keep the old key for as long as you
+   keep a backup made under it.
+
+## 4. The bucket's own rules
+
+- **No expiry rule may match `formats/`.** A rule for the whole bucket does. What it
+  deletes there is what opens the state
+  ([buckets](buckets.md#rules-of-the-bucket)).
+- **Turn versioning on**, if your provider has it: it is what brings a deleted key
+  back. An expiry rule for old versions should leave you the time to notice.
+- **A copy of the bucket made with another tool** holds encrypted objects before it
+  holds what says so. Start no node on it before the copy is complete
+  ([copying a bucket](backup-and-restore.md#what-a-restorable-copy-needs)).
+
+## 5. Versions
+
+- **Every node of the app at the release that encrypts, and the upgrade
+  [finalized](../cluster-upgrades.md#versions-the-upgrade-floor-and-finalize).** The
+  command refuses until then. There is no way back below that release afterwards.
+- **Every machine with a `wasmkeep` of its own**: backup servers, CI, laptops. Before
+  0.19, `backup verify` and `restore` refuse a backup of an encrypted app (`unknown or
+  inconsistent backup format`), and `backup create` refuses an archive whose last run
+  is one. Once `state seal` has begun on an app, an older `backup create` completes no
+  backup of any app that it covers. It writes nothing wrong; it stops. Upgrade
+  these first: `state seal` refuses without `--backups-are-upgraded`, by which you say
+  that every machine that runs `wasmkeep backup` for this bucket is at the release
+  that encrypts, or later. Nothing can check that for you.
+- **A key change is finished by the version that began it**: `secrets rotate-key
+  --finish` of 0.17.5 or before knows nothing of data keys
+  ([why](../cluster-deploying.md#secrets-in-the-bucket)).
+
+## What encryption will not hide
+
+Names of apps, classes and actors, sizes, times, ownership records, your components,
+static assets and [files](../files.md) stay as they are. The ADR has
+[the whole list](../adr/0051-actor-state-encrypted-in-the-bucket.md#10-what-stays-visible).

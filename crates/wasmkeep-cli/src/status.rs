@@ -865,6 +865,27 @@ impl Report {
                  starts under that id until then)"
             ));
         }
+        // ADR 0016, ADR 0051: a node run with --no-secrets beside others that
+        // read the app's secrets. It runs its actors without them now, and
+        // could not serve an encrypted app.
+        let mut readers: std::collections::BTreeMap<&str, [Vec<&str>; 2]> =
+            std::collections::BTreeMap::new();
+        for n in self.live() {
+            let sides = readers.entry(n.info.app.as_str()).or_default();
+            sides[usize::from(n.info.reads_secrets)].push(n.info.id.as_str());
+        }
+        for (app, [without, with]) in readers {
+            if !with.is_empty() && !without.is_empty() {
+                out.push(format!(
+                    "{app}: {} run with --no-secrets beside {}, which read the app's secrets: an \
+                     actor finds them or not by the node it runs on. Give every node of the app \
+                     the same --secrets-key. A node without one cannot serve the app once its \
+                     state is encrypted (ADR 0051)",
+                    without.join(", "),
+                    with.join(", ")
+                ));
+            }
+        }
         // ADR 0035: an app whose live nodes differ on `recorded-head`
         // cannot enable the format, and if it did, refuses service.
         let mut by_app: std::collections::BTreeMap<&str, (Vec<&str>, Vec<&str>)> =
@@ -2150,6 +2171,35 @@ mod tests {
         assert_eq!(j["nodes"][2]["age_ms"], HORIZON + 1);
     }
 
+    /// A node with --no-secrets beside others of its app is named; one alone, or
+    /// beside another app's, is somebody's choice.
+    #[test]
+    fn a_node_without_secrets_beside_others_is_flagged() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        block_on(async {
+            beat(&store, "a", NOW, true, "acme/shop").await;
+            beat(&store, "b", NOW, true, "acme/shop").await;
+            beat(&store, "c", NOW, true, "acme/blog").await;
+            // A heartbeat's line 10, as --no-secrets leaves it.
+            for id in ["b", "c"] {
+                let at = StorePath::from(format!("demo/nodes/{id}"));
+                let body = store.get(&at).await.unwrap().bytes().await.unwrap();
+                let body = String::from_utf8(body.to_vec()).unwrap();
+                assert_eq!(body.matches("\nsecrets\n").count(), 1, "{body}");
+                let body = body.replace("\nsecrets\n", "\n\n");
+                store.put(&at, PutPayload::from(body)).await.unwrap();
+            }
+        });
+        let warned = report(store).warnings();
+        let warned: Vec<_> = warned
+            .iter()
+            .filter(|w| w.contains("--no-secrets"))
+            .collect();
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        let says = "acme/shop: b run with --no-secrets beside a, which read";
+        assert!(warned[0].starts_with(says), "{}", warned[0]);
+    }
+
     #[test]
     fn a_mixed_plain_and_tls_cluster_is_flagged() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
@@ -2221,13 +2271,13 @@ mod tests {
                 &Value::Null
             ]
         );
-        // These hand-written heartbeats announce no capability words, so
-        // the recorded-head warning comes first (ADR 0035); the drain one
-        // is what this test checks.
+        // These hand-written heartbeats announce no capability words and no
+        // secrets, so two other warnings come first (ADR 0035, 0016); the
+        // drain one is what this test checks.
         let w: Vec<String> = r
             .warnings()
             .into_iter()
-            .filter(|w| !w.contains("recorded-head"))
+            .filter(|w| !w.contains("recorded-head") && !w.contains("--no-secrets"))
             .collect();
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].starts_with("draining but stuck: b "), "{}", w[0]);

@@ -35,6 +35,17 @@ until then it is spooled on the node's data disk, within 1 GiB per app
 and 4 GiB per process by default ([limits](../files.md#limits)), so leave
 that much free beside the databases.
 
+### Rules of the bucket
+
+- **No expiry rule may match `formats/`**, and so no rule for the whole bucket. That
+  is where an app's upgrade floor is, and the keys that open its state once it is
+  encrypted ([before you encrypt](encrypted-state.md)). Nothing brings an app's state
+  back without them. A rule under `state/*/*/blobs/`, as above, is another matter.
+- **Versioning is worth turning on**, where your provider has it: it brings back what
+  was deleted or written over by mistake. The bucket then grows until a rule removes
+  old versions; let that rule wait for as long as you need to notice
+  ([bucket versioning](backup-and-restore.md#bucket-versioning)).
+
 Every node also proves the first two at start, on a throwaway object
 under `probe/`, and refuses to run on a store that ignores them. `cluster
 diagnose` goes further, and measures what the start check cannot.
@@ -130,6 +141,13 @@ prints the same as one object: `checks` (`name`, `status`, `value`),
 `cleanup`, `verdict` (`safe` for exit 0, kept for scripts, `unsafe`,
 `incomplete`), `summary` and
 `exit_code`.
+
+### One app: `--app`
+
+`wasmkeep cluster diagnose --bucket URL --app TENANT/APP --secrets-key FILE` runs none
+of the checks above, and writes nothing. It says whether this machine's credentials
+and key file will do once the app's state is encrypted in the bucket. Run it on each
+node: [what it checks, and what each line means](encrypted-state.md#check-it-cluster-diagnose---app).
 
 ### Presigned-link checks
 

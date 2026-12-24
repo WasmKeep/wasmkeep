@@ -828,6 +828,13 @@ impl AppRef {
         Ok(stamp.saturating_add(u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)))
     }
 
+    /// The app's data keys (ADR 0051).
+    #[must_use]
+    pub fn state_keys(&self) -> crate::state_keys::StateKeys {
+        let store = Arc::clone(&self.store);
+        crate::state_keys::StateKeys::new(store, &self.prefix, &self.tenant, &self.app)
+    }
+
     /// Before a node serves the app (ADR 0028): refuses an app with a
     /// tombstone, removing this node's local files of it; and, after a
     /// `--recreate`, removes local files kept from before the delete
