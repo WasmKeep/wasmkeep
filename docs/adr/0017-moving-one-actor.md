@@ -21,6 +21,8 @@
 - Amended 2026-12-10 (0.14.0): a move request carries an id of its own in
   its key once the app's floor is at 0.14, so asking again after exit
   code 3 is safe; see "Amendment of 2026-12-10" at the end.
+- Amended 2026-12-23: a target is live by its heartbeat's own horizon,
+  not only in the owner's view ([below](#moving-a-resident-actor-the-owner-acts)).
 - Date: 2026-11-05
 - Milestone: [M4](../../ROADMAP.md#m4-operating-a-cluster) (the part [ADR 0014](0014-draining-a-node-and-moving-an-actor.md) left open)
 
@@ -130,6 +132,10 @@ counts and the others are deleted. For one key, to target T:
    must advertise `take`. Otherwise the key stays and is tried again on
    later passes until it expires: a target may be starting, or briefly
    suspect.
+   Live is judged by the target's heartbeat, within its horizon now
+   (amendment of 2026-12-23): the owner's view keeps a silent node for as
+   long as no read of the heartbeats lands, and the owner used to close
+   the actor's sockets and release it to such a node, perhaps dead.
 2. **Close the actor's sockets** with 1012 and wait (5 s), as a drain
    does. From before the sockets close until the release, the actor is
    marked closing on this node: an upgrade for it here, relayed back by a
