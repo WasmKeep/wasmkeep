@@ -98,19 +98,29 @@ struct Prepared {
     built: Option<(ActorDb, Scratch)>,
 }
 
-/// The head that a conditional restore was compared with, kept across its passes on
-/// this node; `None` for any other restore, and before the comparison.
-type Kept = Arc<std::sync::Mutex<Option<SegmentId>>>;
+/// What this node keeps of a request across its rounds, until it goes.
+#[derive(Debug, Default)]
+struct Kept {
+    /// The head that a conditional restore was compared with; `None` for any
+    /// other restore, and before the comparison.
+    head: std::sync::Mutex<Option<SegmentId>>,
+    /// How the request ends, decided and not in the bucket yet: later rounds
+    /// only write it. Judged anew, it would close the actor's sockets again.
+    decided: std::sync::Mutex<Option<(&'static str, String)>>,
+}
 
 struct Admission {
-    checked_head: Kept,
+    kept: Arc<Kept>,
     inner: Arc<ServiceInner>,
     address: ActorAddress,
     closed: std::sync::atomic::AtomicBool,
 }
 impl Admission {
     fn kept(&self) -> std::sync::MutexGuard<'_, Option<SegmentId>> {
-        self.checked_head.lock().unwrap_or_else(|p| p.into_inner())
+        self.kept.head.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn decided(&self) -> std::sync::MutexGuard<'_, Option<(&'static str, String)>> {
+        self.kept.decided.lock().unwrap_or_else(|p| p.into_inner())
     }
     fn close(&self) {
         if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -227,11 +237,14 @@ impl ActorState {
         prepared: Option<Box<Prepared>>,
         last: bool,
     ) -> Restored {
-        let (outcome, why) = match self.restore_pass(&intent, admission, prepared).await {
+        let pass = self.restore_pass(&intent, Arc::clone(&admission), prepared);
+        let now = match pass.await {
             Restored::End(outcome, why) => (outcome, why),
             Restored::Busy(_) if last => ("refused", "sockets did not close".into()),
             other => return other,
         };
+        // The first decision stands, whatever a later round came to.
+        let (outcome, why) = admission.decided().get_or_insert(now).clone();
         let Some(cluster) = self.cluster.clone() else {
             return Restored::Retry;
         };
@@ -366,6 +379,11 @@ impl ActorState {
                 return Restored::Retry;
             }
             return Restored::Ended;
+        }
+        // Decided in an earlier round here, whose write failed: under this hold
+        // the request still waits for it, and nobody carried it out.
+        if let Some((outcome, why)) = admission.decided().clone() {
+            return Restored::End(outcome, why);
         }
         if let Some(prepared) = prepared {
             return self.finish_restore(intent, prepared, admission).await;
@@ -810,7 +828,7 @@ impl ActorState {
 #[derive(Default)]
 struct RetryState {
     failures: u32,
-    checked_head: Kept,
+    kept: Arc<Kept>,
 }
 
 #[derive(Default)]
@@ -841,16 +859,16 @@ pub(super) fn restores_pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, a
             }
         }
         let failures = active.failures.clone();
-        let checked_head = failures
+        let kept = failures
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .entry(key.clone())
             .or_default()
-            .checked_head
+            .kept
             .clone();
         let (inner, cluster, active) = (inner.clone(), cluster.clone(), active.running.clone());
         tokio::spawn(async move {
-            if restore_one(&inner, &cluster, intent, checked_head).await {
+            if restore_one(&inner, &cluster, intent, kept).await {
                 let delay = {
                     let mut failures = failures.lock().unwrap_or_else(|p| p.into_inner());
                     let count = &mut failures.entry(key.clone()).or_default().failures;
@@ -862,7 +880,7 @@ pub(super) fn restores_pass(inner: &Arc<ServiceInner>, cluster: &Arc<Cluster>, a
                 // heartbeat passes cannot bypass its growing backoff.
                 tokio::time::sleep(delay).await;
             }
-            // Only pruning a finished/expired intent clears its checked head.
+            // Only pruning a finished/expired intent clears what is kept of it.
             // A pass skipped by an app fence or ownership check can return
             // without Retry, but must not forget an earlier precondition.
             active
@@ -876,7 +894,7 @@ async fn restore_one(
     inner: &Arc<ServiceInner>,
     cluster: &Arc<Cluster>,
     intent: RestoreIntent,
-    checked_head: Kept,
+    kept: Arc<Kept>,
 ) -> bool {
     let Ok(address) = ActorAddress::new(&intent.tenant, &intent.class, &intent.name) else {
         return false;
@@ -895,7 +913,7 @@ async fn restore_one(
         return false;
     }
     let admission = Arc::new(Admission {
-        checked_head,
+        kept,
         inner: inner.clone(),
         address: address.clone(),
         closed: Default::default(),

@@ -965,7 +965,12 @@ heartbeat read attempt; the request stays if it did not land. A refusal used to
 be written after the job had returned, with minutes of resends by the bucket's
 client: it could land after another node had taken the actor and restored it,
 and the operator read "refused" of an actor that was restored. What is left is
-one request already sent, held by the network until then.
+one request already sent, held by the network until then. A word that was
+decided and did not land is kept by the node: its next rounds write it, and do
+not judge the request again, which would close the actor's sockets each time.
+Another node judges for itself. So a request that ended `<id>.refused` and
+whose key was left can gain `<id>.absent` or `<id>.conflict` beside it: each of
+them, and any such pair, means that nothing was restored.
 
 Two requests that no later pass can carry out are refused at once, not tried
 until they expire: one whose staged database is not there (the request landed

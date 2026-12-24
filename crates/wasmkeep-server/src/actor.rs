@@ -1191,6 +1191,23 @@ impl ActorService {
         self.inner.rebalance.hold_opens(held);
     }
 
+    /// Tests: a socket slot of actor `class/name` of the default tenant that
+    /// no close frees, as one whose close event does not end; what is returned
+    /// frees it.
+    #[cfg(feature = "test-hooks")]
+    pub fn hold_socket_slot_for_tests(
+        &self,
+        class: &str,
+        name: &str,
+    ) -> Option<impl FnOnce() + use<>> {
+        let address = ActorAddress::new("default", class, name).ok()?;
+        let opener = crate::websocket::Opener::Outside;
+        let opened = self.inner.sockets.open_leg(address, opener, None, None);
+        let opened = opened.ok()?;
+        let sockets = Arc::clone(&self.inner.sockets);
+        Some(move || sockets.remove(opened.id))
+    }
+
     /// Tests: how many sockets waited so on this node.
     #[cfg(feature = "test-hooks")]
     pub fn opens_held_for_tests(&self) -> u64 {

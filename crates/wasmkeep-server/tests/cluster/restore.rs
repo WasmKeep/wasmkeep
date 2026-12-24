@@ -747,6 +747,62 @@ async fn a_restore_request_without_its_database_is_refused() {
     assert_eq!(super::deletes::read(a.addr, "lost").await, "2");
 }
 
+/// Sockets that stay open end a restore as refused. If the bucket does not take
+/// that word, the next round only writes it: it does not close the sockets that
+/// clients have opened since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_that_was_not_written_closes_no_socket_again() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let flaky = Arc::new(Flaky::new(store.clone(), Arc::new(AtomicBool::new(false))));
+    let seen: Arc<dyn ObjectStore> = flaky.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let idle = Duration::from_secs(60);
+    let a = node_with("a", dir.path(), &seen, idle, "t", test_actor_wasm()).await;
+    super::deletes::write(a.addr, "open", 2).await;
+    let stage = actor_restore_stage(&store, "open").await;
+    let r = send(a.addr, "POST", "/actor/t/open/durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "3"));
+    // One that does not end for as long as the job asks.
+    let free = a.service.hold_socket_slot_for_tests("t", "open").unwrap();
+    let id = "8888888888888888";
+    let refused = format!("{}.refused", restore_request_key("open", id));
+    let (entered, held) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    *flaky.hold_next_put_of.lock().unwrap() = Some(HeldRequest {
+        key: refused.clone(),
+        entered,
+        release: released,
+    });
+    *flaky.fail_puts_of.lock().unwrap() = Some(refused.clone());
+    let key = actor_restore_submit(&store, "open", id, &stage).await;
+    let held = tokio::time::timeout(Duration::from_secs(40), held).await;
+    held.expect("never refused").unwrap();
+    let _ = release.send(());
+    // Not written, and tried again some seconds later: the client is back.
+    free();
+    let url = format!("ws://{}/actor/t/open", a.addr);
+    let mut ws = loop {
+        match tokio_tungstenite::connect_async(url.clone()).await {
+            Ok((ws, _)) => break ws,
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    assert!(store.head(&Key::from(refused.clone())).await.is_err());
+    *flaky.fail_puts_of.lock().unwrap() = None;
+    // The next round, 3 s after the first.
+    let closed = tokio::time::timeout(Duration::from_secs(6), ws.next()).await;
+    assert!(closed.is_err(), "closed again: {closed:?}");
+    let why = actor_restore_outcome(&store, &key, "refused").await;
+    assert_eq!(why, "sockets did not close");
+    ws.send(Message::Text("still here".into())).await.unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+    let answer = answer.unwrap().unwrap().unwrap();
+    assert!(matches!(answer, Message::Text(_)), "closed: {answer:?}");
+    assert_eq!(super::deletes::read(a.addr, "open").await, "3");
+}
+
 /// The command takes its request back while the node reads the staged database,
 /// and says that nothing was restored: so it is.
 #[tokio::test(flavor = "multi_thread")]
