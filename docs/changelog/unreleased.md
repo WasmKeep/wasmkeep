@@ -164,6 +164,12 @@
 
 ### Fixed
 
+- **`wasmkeep actor restore --from` no longer trusts the clock of the machine that
+  made the backup.** If that clock was more than 30 s fast, the command could take a
+  backup for one made after a split or a merge of a sharded map that it does not hold,
+  and put a shard back to before its rows moved. A backup made by this version says
+  when it began by the bucket's clock; one made before is judged as before
+  ([restoring a sharded store](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check)).
 - **An actor that comes back to a node, as in a rolling upgrade, no longer leaves a
   full copy of its old database there,** as long as the bucket still lists the position
   that file is at (one hour by default). In an encrypted app, a copy is still left if
