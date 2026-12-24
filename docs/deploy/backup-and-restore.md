@@ -907,9 +907,9 @@ Without this order, it can lose acknowledged writes, or a range's only copy, and
 is to fix them):
 
 - **Hold the map** (step 1).
-- **Wait 30 s.** A call already on its way can still arrive, and a held shard
+- **Wait 31 s.** A call already on its way can still arrive, and a held shard
   obeys it.
-- **Restore to a moment when no split or merge was running,** at least 30 s away
+- **Restore to a moment when no split or merge was running,** at least 31 s away
   from any begin or end in the keeper's `status`, which lists the last 64: a shard
   finishes its part a little after the keeper has written the end. The hold alone does not protect a shard
   put back in the middle of a change that its other side has finished: `check` is
@@ -941,10 +941,10 @@ is to fix them):
 - **Run `check` once more after the lift.** After a restore of the directory, a
   change that had one step left can end then, and leave a range that no shard
   serves though `check` was clean: it now says `unnamed`. Nothing is lost. Hold
-  the map again, wait 30 s as above, and run `repair`.
+  the map again, wait 31 s as above, and run `repair`.
 
 **To restore several actors of one map, do it one at a time,** under the same
-hold: put one back, run `check` and `repair` until clean, **wait 30 s**, then the
+hold: put one back, run `check` and `repair` until clean, **wait 31 s**, then the
 next. A call that `repair` gave up on can still arrive that late, and a held shard
 obeys it. Wait as long before you put the same actor back again. With
 several put back before one `repair`, an old copy on one shard can hide that
@@ -980,8 +980,8 @@ From 0.18, `wasmkeep actor restore` refuses a shard, the keeper or the directory
 of a map in these cases, says why, and writes nothing:
 
 - the deployed configuration of the shards' class does not hold the map;
-- it does, but was deployed less than 30 s ago;
-- a split or a merge ran less than 30 s from the moment you chose, held or not. It
+- it does, but was deployed less than 31 s ago;
+- a split or a merge ran less than 31 s from the moment you chose, held or not. It
   then offers a moment before and one after, if this actor's history has them;
 - from 0.19: it is a shard, and a split, a merge or a move of `repair` has moved
   rows to or from it since the moment you chose, held or not. It then offers the
@@ -1023,7 +1023,7 @@ in between. Hold the map and ask again. It does not see a hold that a node's own
 
 With `actor restore --from`, the moment is the one at which the backup began, by the
 clock of the archive's bucket, also with an `--at` after it. **Of a backup made before
-0.19 it is by the clock of the machine that made it:** if that was more than 30 s fast,
+0.19 it is by the clock of the machine that made it:** if that was more than 31 s fast,
 the command can place the backup after a split or a merge that it does not hold. **A
 command before 0.19 judges a later `--at` as it stands,** though the rows are the
 backup's: a split that ran during the backup is then not seen. Give no `--at` later than
@@ -1039,7 +1039,7 @@ the map of that moment is of a later version than the one it has now. **It does 
 the rows of that moment, or gives them away, and `check` cannot tell: only if what
 was written to them since is of no value, or if you know that no change has moved
 them. For the directory it gives the older map described above. A moment within the
-30 s before such a change needs `--accept-lost-writes` too.
+31 s before such a change needs `--accept-lost-writes` too.
 
 `--accept-lost-writes` restores in the other cases. The only restores that need it with
 the map held are those of [what is left to you](#what-is-left-to-you).
@@ -1151,7 +1151,7 @@ is retained: `wasmkeep actor export` reads an earlier moment.
    other, so it can have the directory from just before a split or a merge was
    committed, and the shards from just after. Such a change ends once the hold is
    gone, and can leave a range that no shard serves. `check` then says `unnamed`.
-   Nothing is lost: hold the map again, wait 30 s, and run `repair`.
+   Nothing is lost: hold the map again, wait 31 s, and run `repair`.
 
 ### What is left to you
 

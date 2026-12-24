@@ -55,10 +55,16 @@ impl Member {
     }
 }
 
-/// How far from a change a moment must be: a shard finishes its part a
-/// little after the keeper has written the end. As long as a call may still
-/// arrive, too: the wait after a hold.
-const MARGIN_MS: i64 = 30_000;
+/// How far from a change a moment must be: a shard finishes its part a little after
+/// the keeper has written the end. As long as a call may still arrive, too: the wait
+/// after a hold. The node's own bound for that, by which a restored actor waits.
+fn margin_ms() -> i64 {
+    i64::try_from(wasmkeep_server::restored_actor_waits().as_millis()).unwrap_or(i64::MAX)
+}
+/// The same, as the command says it.
+fn margin() -> String {
+    format!("{} s", margin_ms() / 1_000)
+}
 
 /// How long after a keeper's mark of a restore or a delete its list may still
 /// lack a change: the longest a request lives before it is carried out, since
@@ -289,8 +295,8 @@ impl Changes {
     }
     fn near(&self, ms: i64) -> impl Iterator<Item = &(i64, Option<i64>)> {
         self.all.iter().filter(move |(begun, ended)| {
-            begun.saturating_sub(MARGIN_MS) <= ms
-                && ended.is_none_or(|e| ms <= e.saturating_add(MARGIN_MS))
+            begun.saturating_sub(margin_ms()) < ms
+                && ended.is_none_or(|e| ms < e.saturating_add(margin_ms()))
         })
     }
     fn at(&self, ms: i64) -> Near {
@@ -347,7 +353,7 @@ impl Changes {
         let whole = |ms: i64| ms - ms.rem_euclid(1_000);
         let mut before = whole(ms);
         while let Some(begun) = self.near(before).map(|c| c.0).min() {
-            before = whole(begun.saturating_sub(MARGIN_MS + 1));
+            before = whole(begun.saturating_sub(margin_ms()));
         }
         let mut after = Some(whole(ms) + 1_000);
         while let Some(at) = after {
@@ -358,7 +364,7 @@ impl Changes {
             else {
                 break;
             };
-            after = ends.map(|e| whole(e.saturating_add(MARGIN_MS)) + 1_000);
+            after = ends.map(|e| whole(e.saturating_add(margin_ms() + 999)));
         }
         [Some(before), after].map(|m| m.filter(|m| self.at(*m) == Near::Quiet))
     }
@@ -847,7 +853,7 @@ impl Asked<'_> {
         }
         text += &match self.others[1] {
             Some(ms) => format!(" --at {} is after it.", time(ms)),
-            None => " Choose a moment at least 30 s after its end.".to_owned(),
+            None => format!(" Choose a moment at least {} after its end.", margin()),
         };
         text + " To go back further, restore the whole map, or the app, to one moment. Only if the \
                 rows written since are of no value: --accept-old-rows."
@@ -877,8 +883,10 @@ impl Asked<'_> {
         }
         text += &match self.others[1] {
             Some(ms) => format!(" --at {} is after it, and loses nothing.", time(ms)),
-            None => " Choose a moment at least 30 s after its end: the latest one loses nothing."
-                .to_owned(),
+            None => format!(
+                " Choose a moment at least {} after its end: the latest one loses nothing.",
+                margin()
+            ),
         };
         text + " To go back further, restore the whole map, or the app, to one moment. Only to \
                 have the older map, knowingly: --accept-old-rows."
@@ -931,10 +939,11 @@ impl Asked<'_> {
     fn busy(&self, said: bool) -> String {
         let mut text = format!(
             "At the moment you chose ({}), a split or a merge of the map was running, or was less \
-             than 30 s away. The hold does not help there: this actor would be put back into a \
+             than {} away. The hold does not help there: this actor would be put back into a \
              change that another shard has finished since, repair can take it for one still \
              running, and writes are lost once the hold is lifted.",
-            time(self.moment.ms)
+            time(self.moment.ms),
+            margin()
         );
         let [before, after] = self.others;
         if let Some(ms) = before {
@@ -958,8 +967,10 @@ impl Asked<'_> {
             );
         }
         if before.is_none() && after.is_none() && !self.accepted && !self.no_way_before() {
-            text += " The keeper's status lists the last changes: choose a moment at least 30 s \
-                     from any.";
+            text += &format!(
+                " The keeper's status lists the last changes: choose a moment at least {} from any.",
+                margin()
+            );
         }
         if self.accepted {
             return text;
@@ -1047,9 +1058,10 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
     {
         eprintln!(
             "warning: could not check whether a split or a merge was running at the moment you \
-             chose ({}): {why}. If one was, or was less than 30 s away, writes can be lost, held \
+             chose ({}): {why}. If one was, or was less than {} away, writes can be lost, held \
              or not.",
-            time(asked.moment.ms)
+            time(asked.moment.ms),
+            margin()
         );
     }
     let list = format!(
@@ -1061,6 +1073,7 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
          from your app's code (the sharded-kv example: POST admin/check?highest=N, then \
          admin/repair?highest=N)."
     );
+    let margin = margin();
     let Some(why) = why else {
         if let Some(busy) = &busy {
             if !asked.accepted || refused.is_some() {
@@ -1073,15 +1086,16 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
         let taken = asked.app.deployed_at_ms().await.ok();
         let now = now_ms();
         let age = taken.map(|at| now.saturating_sub(at) / 1_000);
-        if let Some(age) = age.filter(|age| *age * 1_000 < MARGIN_MS)
+        if let Some(age) = age.filter(|age| *age * 1_000 < margin_ms())
             && !asked.accepted
         {
             bail!(
                 "{what}, which is held, by a configuration deployed {}. A call sent before \
-                 every node took it can still arrive. Wait until at least 30 s after the last \
+                 every node took it can still arrive. Wait until at least {} after the last \
                  node has taken it, then run this again. To restore without the wait, and lose \
                  what that can lose: --accept-lost-writes. Nothing was changed.",
-                ago(age)
+                ago(age),
+                margin
             );
         }
         let age = age.map_or_else(|| "at a time that could not be read".to_owned(), ago);
@@ -1113,7 +1127,7 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
          1. Hold the map: set {HOLD}={hold} in the configuration of {class} (the whole file: it \
          replaces the one deployed), and `wasmkeep deploy --app {app} --config {class}=FILE \
          --bucket {bucket}`.\n\
-         2. Wait until 30 s after the last node has taken it.\n\
+         2. Wait until {margin} after the last node has taken it.\n\
          3. Run this command again, {when}\n\
          4. {after}\n\
          5. Lift the hold only once check is clean. If it does not get clean, stay held, \
@@ -1124,10 +1138,12 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
         app = asked.app_name,
         bucket = asked.bucket,
         hold = with(value.as_deref(), map),
+        margin = margin,
         when = busy.map_or_else(
-            || "with a moment when no split or merge was running, at least 30 s away from any. \
-                The keeper's status lists the last ones."
-                .to_owned(),
+            || format!(
+                "with a moment when no split or merge was running, at least {margin} away from \
+                 any. The keeper's status lists the last ones."
+            ),
             |busy| format!("with another moment. {busy}"),
         ),
     )
@@ -1320,11 +1336,12 @@ mod tests {
         ];
         let changes = listed(&all, Some(i64::MIN));
         for (ms, busy) in [
-            (969_999, false),
-            (970_000, true),
+            (969_000, false),
+            (969_001, true),
             (1_040_000, true),
-            (1_100_500, true),
-            (1_100_501, false),
+            (1_101_499, true),
+            // As far as `check` says to go: 31 s after the end.
+            (1_101_500, false),
             (9_000_000, true),
         ] {
             assert_eq!(changes.at(ms) == Near::Busy, busy, "{ms}");
@@ -1333,12 +1350,12 @@ mod tests {
         let around = |ms| changes.quiet_around(ms);
         assert_eq!(around(9_000_000), [Some(1_969_000), None]);
         // The two first are too close to leave a moment between them.
-        assert_eq!(around(1_065_000), [Some(969_000), Some(1_101_000)]);
-        assert_eq!(around(1_005_000), [Some(969_000), Some(1_101_000)]);
+        assert_eq!(around(1_065_000), [Some(969_000), Some(1_102_000)]);
+        assert_eq!(around(1_005_000), [Some(969_000), Some(1_102_000)]);
         // Rounded, a moment can fall back into the change before.
         let tight = [(1_000_000, Some(1_000_200)), (1_060_900, Some(1_061_000))];
         let tight = listed(&tight, Some(i64::MIN));
-        assert_eq!(tight.at(1_030_899), Near::Quiet);
+        assert_eq!(tight.at(1_031_200), Near::Busy);
         assert_eq!(tight.quiet_around(1_060_900)[0], Some(969_000));
     }
 
