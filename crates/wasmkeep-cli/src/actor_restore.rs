@@ -136,6 +136,10 @@ async fn execute(
     if let Some(id) = &args.resume {
         let key = control::checked_restore_key(&root, &class, &name, id)?;
         println!("Operation ID: {id}");
+        // The command that asked for it may have failed before it told the nodes.
+        if keys.get_body(&key).await?.is_some() {
+            let _ = crate::announce_with_retry(&keys, crate::ANNOUNCE_RETRY).await;
+        }
         return wait(args, &keys, &key, id, None).await;
     }
     // Every registered node of the app, offline ones included, through
@@ -389,10 +393,13 @@ async fn execute(
         if_head,
     };
     // The database first: a node may read the request as soon as it is there.
+    if let Err(e) = keys.put_large(&staged, bytes).await {
+        let _ = keys.delete(&staged).await;
+        return Err(anyhow::Error::from(e).context("sending the staged database"));
+    }
+    // Before the request: whatever fails from here on, a node may carry it out.
+    println!("Operation ID: {id}");
     let filed = async {
-        keys.put_large(&staged, bytes)
-            .await
-            .context("sending the staged database")?;
         keys.put_body(&key, request.encode())
             .await
             .context("writing the restore request")?;
@@ -403,14 +410,15 @@ async fn execute(
             .map_err(|e| anyhow::anyhow!("announcing restore failed: {e}"))
     }
     .await;
-    if let Err(e) = filed {
-        // Whichever failed, a write without an answer may have landed. The
-        // request first, never left without its data.
-        let _ = keys.delete(&key).await;
-        let _ = keys.delete(&staged).await;
-        return Err(e);
-    }
-    println!("Operation ID: {id}");
+    // Not taken back: a node that has read it carries it out all the same.
+    filed.with_context(|| {
+        format!(
+            "this restore may have been asked for all the same, and may still be carried out. Do \
+             not ask for another: it could replace what is written after the first. Ask what \
+             became of it: `wasmkeep actor restore {} --app {served} --bucket {} --resume {id}`",
+            args.actor, args.bucket
+        )
+    })?;
     wait(args, &keys, &key, &id, Some(export.position)).await
 }
 
@@ -538,6 +546,15 @@ fn waiting() -> String {
     )
 }
 
+/// What the command says of a restore that was done some time before it asked.
+fn answered_again() -> String {
+    format!(
+        "After a restore the actor does not run for about {} seconds, and may already do so again. \
+         While it waits it answers 503, and Retry-After says for how long.",
+        wasmkeep_server::restored_actor_waits().as_secs()
+    )
+}
+
 /// What the command says once a restore is done.
 fn answers_again() -> String {
     format!(
@@ -572,17 +589,19 @@ async fn wait(
                 if suffix != "done" {
                     bail!("restore {suffix}: {}", String::from_utf8_lossy(&body));
                 }
-                if let Some(source) = source {
+                let after = if let Some(source) = source {
                     println!(
                         "Restored to txid {} of generation {}, now {}",
                         source.txid,
                         source.generation,
                         String::from_utf8_lossy(&body)
                     );
+                    answers_again()
                 } else {
                     println!("Restore {id} done: now {}", String::from_utf8_lossy(&body));
-                }
-                println!("{}", answers_again());
+                    answered_again()
+                };
+                println!("{after}");
                 return Ok(());
             }
         }
@@ -1239,6 +1258,88 @@ mod tests {
         assert_eq!(staged(&live).await.len(), 3);
     }
 
+    /// A bucket in which no node can be told of a request.
+    #[derive(Debug)]
+    struct Untold(Store);
+    impl std::fmt::Display for Untold {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bucket that takes no announcement")
+        }
+    }
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for Untold {
+        async fn put_opts(
+            &self,
+            at: &object_store::path::Path,
+            body: object_store::PutPayload,
+            options: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if at.as_ref() == control::CHANGED {
+                return Err(denied());
+            }
+            self.0.put_opts(at, body, options).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            at: &object_store::path::Path,
+            options: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(at, options).await
+        }
+        async fn get_opts(
+            &self,
+            at: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.0.get_opts(at, options).await
+        }
+        fn delete_stream(
+            &self,
+            all: Stream<object_store::path::Path>,
+        ) -> Stream<object_store::path::Path> {
+            self.0.delete_stream(all)
+        }
+        fn list(
+            &self,
+            under: Option<&object_store::path::Path>,
+        ) -> Stream<object_store::ObjectMeta> {
+            self.0.list(under)
+        }
+        async fn list_with_delimiter(
+            &self,
+            under: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.0.list_with_delimiter(under).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(from, to, options).await
+        }
+    }
+
+    /// A request that is in the bucket may be carried out, whatever fails after:
+    /// it stays whole, and the operator gets its number, not a reason to ask again.
+    #[tokio::test]
+    async fn a_request_that_may_be_there_is_named_and_kept() {
+        let live = small_app().await;
+        let untold: Store = std::sync::Arc::new(Untold(live.clone()));
+        let failed = restore_actor(&untold, None, &[]).await.unwrap_err();
+        let failed = format!("{failed:#}");
+        let kept = staged(&live).await;
+        let [(tail, object, size)] = kept.as_slice() else {
+            panic!("{} kept: {failed}", kept.len())
+        };
+        assert_eq!(object.len() as u64, *size);
+        let id = tail.strip_suffix(".ltx").unwrap();
+        let id = id.rsplit_once('/').unwrap().1;
+        assert!(failed.contains(&format!("--resume {id}")), "{failed}");
+        assert!(failed.contains("announcing restore failed"), "{failed}");
+    }
+
     /// The time the command waits by default leaves room for the owner's
     /// own wait, for the listing that finds the last node (ten periods),
     /// and for the restore.
@@ -1255,6 +1356,7 @@ mod tests {
         assert!(cli.args.wait >= (owner + listing).as_secs() + 30);
         assert!(waiting().contains(&format!("{} seconds", owner.as_secs())));
         assert!(answers_again().contains("about 31 seconds"));
+        assert!(answered_again().contains("may already do so again"));
     }
 
     #[tokio::test]
