@@ -72,6 +72,12 @@
 - **WasmKeep is alpha, no longer pre-alpha.** What that means and what it rests on:
   [what it is good for today](../../README.md#what-it-is-good-for-today) and
   [the way to 1.0](../../ROADMAP.md#the-way-to-10).
+- **The SQL CPU budget and the event's wall clock now stop a statement in the
+  computation of one row and in a sort.** Up to 0.18 those ran to their end first,
+  for hours in the worst case. A statement that relied on that now answers
+  `quota-exceeded`: raise `--sql-cpu-budget-ms`, or do less per event
+  ([current limits](../limitations.md),
+  [#994](https://github.com/WasmKeep/wasmkeep/pull/994)).
 - **An actor that sets its alarm again no longer makes its next event wait for the
   old index entry to be deleted** (classes with `strict` writes)
   ([#997](https://github.com/WasmKeep/wasmkeep/pull/997)).
@@ -115,6 +121,15 @@
   word.** An answer from an app, or from anything else at that node's address, no
   longer counts as "held" or "armed"
   ([#484](https://github.com/WasmKeep/wasmkeep/issues/484)).
+- **If you back up a single server with the script from our guide, your copies hold no
+  data.** From 0.4.0 (2026-11-14) to 0.18, the snapshot script in
+  [One server (VPS)](../deploy/single-node.md#4-back-up-the-data) looked in the
+  folder `actors`. Databases are under `state` since 0.4.0, so it copied none, and at
+  most said that `actors` does not exist. What such a backup holds is from before your
+  upgrade to 0.4.0, or nothing. Take the script from the guide again, run it, and see
+  that the `state` folder of your backup has your `.db` files. The databases
+  themselves are not touched. Copies made in a bucket (`--bucket`,
+  `wasmkeep backup`) are not concerned.
 - **An alarm entry left behind by a deleted actor is now removed.** A node killed
   at the wrong moment could leave one. Once the actor's record was gone too, it
   was tried every five minutes for ever, each time with a write to the bucket

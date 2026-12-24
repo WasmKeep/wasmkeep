@@ -88,7 +88,7 @@ Four states. A language (or, where they differ, one of its build paths) is in ex
 6. **Numbers**: component size, CPU per request and memory per resident actor, measured by `bench/run.sh` and published with the conditions to reproduce them. Measured and stated; **no threshold** (section 9).
 
 **What WasmKeep promises:**
-- CI on **every change** with pinned tool versions; a red language blocks the merge like any other test.
+- CI with pinned tool versions, in one job that builds every language and runs the shared tests against each. It runs on **every push to `main` and to a release branch, nightly, and by hand**, and a release is built only from a commit where it passed. **It does not run on a pull request**, nor in the merge queue: those run the Rust tests, the server's tests that build TypeScript guests, every Rust example, and the C SDK's unit tests. So a change that breaks another language is found after it is merged, and is fixed before the next release.
 - Examples and docs kept current, with the language's limits stated.
 - No breaking change to its SDK without a deprecation: the old form keeps working, with a note in the release notes, for at least one minor release before it is removed. From `1.0`, the `1.x` rules apply.
 - Bugs triaged like any other bug.
@@ -101,10 +101,10 @@ Four states. A language (or, where they differ, one of its build paths) is in ex
 
 ### Experimental
 
-**Entry:** a counter built with WasmKeep's SDK or bindings passes the shared counter test in WasmKeep's nightly CI, and the language does not meet every Supported criterion. The page says which criteria are missing.
+**Entry:** a counter built with WasmKeep's SDK or bindings passes the shared counter test in WasmKeep's CI, and the language does not meet every Supported criterion. The page says which criteria are missing.
 
 **What WasmKeep promises:**
-- CI **nightly**, not on every change; a red nightly is an issue, not a block.
+- The same CI job, so a red one holds the next release until it is fixed or the case is taken out.
 - Examples and the limits, stated with numbers where they exist.
 - **No compatibility promise**: the SDK may change in any release.
 
@@ -140,7 +140,7 @@ A Supported language may be 0.2-only. If the 1.0 decision record makes 0.3 the d
 | **Unlisted -> Experimental** | A counter passes the shared test in nightly CI | A pull request adding the SDK or example and the nightly case |
 | **Unlisted -> Partial** | A recipe's counter passes once and a maintainer is named | A pull request adding the recipe and the recorded version |
 | **Partial -> Experimental** | WasmKeep (or the maintainer, by pull request) adds the nightly case | As above |
-| **Experimental -> Supported** | Every Supported criterion holds | Stated in the release notes; the CI case moves to every change |
+| **Experimental -> Supported** | Every Supported criterion holds | Stated in the release notes |
 | **Supported -> Experimental** | A criterion stops holding and no exception is granted or its deadline passes | Announced in the release notes one minor release before it takes effect, with the reason |
 | **Experimental -> Partial or Unlisted** | The nightly case has been red for 30 days because of the language's toolchain or its SDK, with no fix in sight | Stated in the release notes; the example stays as a recipe (Partial) if it still builds and someone maintains it, otherwise it is removed with a watch note |
 | **Partial -> Unlisted** | The recipe no longer builds, or its maintainer has not answered for 60 days | Removed from the docs with a watch note |

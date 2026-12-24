@@ -21,8 +21,8 @@ The tiers, the build classes and the WASI 0.3 states are defined in the
 
 | Tier | What WasmKeep promises |
 | --- | --- |
-| **Supported** | A full SDK; the counter, chat room and jobs app pass the shared tests in CI on every change, with pinned tools; measured numbers; no breaking SDK change without a deprecation. One Supported language is **Recommended**: the one to pick when you have no preference. |
-| **Experimental** | A counter passes the shared tests in nightly CI, but something Supported requires is missing; the row says what. No compatibility promise. |
+| **Supported** | A full SDK; the counter, chat room and jobs app pass the shared tests in CI, with pinned tools, on every push to `main` and before every release ([when each runs](language-support.md#supported)); measured numbers; no breaking SDK change without a deprecation. One Supported language is **Recommended**: the one to pick when you have no preference. |
+| **Experimental** | A counter passes the shared tests in the same CI job, but something Supported requires is missing; the row says what. No compatibility promise. |
 | **Partial / community** | A recipe or community SDK that passed the counter test once, with a named maintainer. Not in WasmKeep's CI. None today. |
 | **Unlisted (watch)** | No working actor today; the entry says what blocks it. |
 
