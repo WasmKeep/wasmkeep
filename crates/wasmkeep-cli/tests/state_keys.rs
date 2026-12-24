@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use futures_util::TryStreamExt as _;
 use object_store::{ObjectStore, ObjectStoreExt as _};
+use wasmkeep_cluster::app_format::floor;
+use wasmkeep_cluster::object_store::ObjectStoreBucket;
 use wasmkeep_cluster::state_root::{Family, StateRoot};
 use wasmkeep_server::sealed::{ObjectName, seal};
 use wasmkeep_server::secret_store::SecretStore;
@@ -73,6 +75,11 @@ impl Cluster {
 
     /// An app sealed under `key`, as `state seal` will leave it.
     async fn sealed(&self, app: &str, key: &SecretsKey) -> StateKeys {
+        // Every app that is sealed has a floor by then.
+        let floors = ObjectStoreBucket::new(Arc::clone(&self.store), self.prefix.clone());
+        let floor = floor::relative_key("acme", app);
+        let raised = floor::raise(&floors, &floor, floor::ABSENT).await;
+        raised.unwrap();
         let app = self.app(app);
         let keys = std::slice::from_ref(key);
         app.first(keys).await.unwrap();
