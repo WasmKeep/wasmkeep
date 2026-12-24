@@ -1364,6 +1364,32 @@ async fn what_a_witness_held_is_opened_and_does_not_count_in_the_bucket() {
     assert_eq!(node.number(), Some(0));
 }
 
+/// A tail under a number above the one that the app's line names, whose data key
+/// is there: an older line was put back. It is not opened, the app stops, and
+/// nothing in the bucket counts by that line.
+#[tokio::test]
+async fn a_tail_above_the_line_is_not_opened() {
+    let app = App::sealed(Use::Sealed).await;
+    let (_, first) = app.seal(0, "wal").await;
+    let before = app.object("current").await;
+    app.keys.rotate(app.secrets(), 0).await.unwrap();
+    let (path, held) = app.seal(1, "wal").await;
+    app.put("current", before).await;
+    let node = app.node();
+    node.gate(1).await.unwrap();
+    assert!(node.counts(&first));
+    let opened = node.open_held(|| app.name("wal"), &path, held.into());
+    let opened = opened.await;
+    assert!(
+        matches!(opened, Err(NotOpened::Refused(_))),
+        "{:?}",
+        opened.is_ok()
+    );
+    assert!(node.blocked());
+    // The right line may say that nobody takes it.
+    assert!(!node.counts(&first));
+}
+
 /// What a restore takes is counted in the LTX file, sealed or not.
 #[tokio::test]
 async fn a_file_over_the_limit_is_refused_in_either_form() {

@@ -480,6 +480,31 @@ async fn a_tail_that_landed_in_other_bytes_is_known_by_its_file() {
     assert_eq!(objects(&store.inner, &r).await, before);
 }
 
+/// The same segment is in the bucket, but under a data key that the app takes no
+/// more: no reader would open it there, so the tail does not count as landed.
+#[tokio::test]
+async fn a_tail_in_the_bucket_under_a_number_nobody_takes_has_not_landed() {
+    let keys = Keys::new(Use::Sealed).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (r, store) = sealed(dir.path(), &keys, 0, 0).await;
+    let target = r.target();
+    let ltx = at_head(&r).to_ltx(1, 1, 1).unwrap();
+    let made = target.seal_now(Writer::Segment, "wal/x".into(), ltx);
+    let held = made.unwrap().bytes().to_vec();
+    target.put_tail("wal/x".into(), held.clone()).await.unwrap();
+    let before = objects(&store.inner, &r).await;
+    keys.keys.rotate(keys.secrets(), 0).await.unwrap();
+    let ended = line(1, 1, Use::Sealed);
+    keys.advance(line(1, 0, Use::Sealed), ended).await;
+    keys.epoch(2).await;
+    let sent = target.put_tail("wal/x".into(), held).await;
+    assert!(
+        sent.is_err(),
+        "acknowledged by an object that no reader takes"
+    );
+    assert_eq!(objects(&store.inner, &r).await, before);
+}
+
 /// Every request that writes history is made in `UploadTarget::create`, which
 /// refuses what the app does not take: nothing else here may send one. A search
 /// of the sources, for what no type can hold.
