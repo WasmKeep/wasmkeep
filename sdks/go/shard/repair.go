@@ -212,23 +212,24 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 		// The grant's target holding a copy of the grant's op (#835): the
 		// source, put back to before it learnt the op, would find that
 		// copy ahead of it once the hold is lifted, and the guard would
-		// empty it. The copy is set aside, its change ended, and the ask
-		// forgotten.
-		copied := false
+		// empty it. The ask is forgotten, then the copy set aside, its
+		// change ended.
+		copied, aside := false, Step{}
 		if grant != nil {
 			if t, ok := names.ShardNumber(grant.Target); ok {
 				if tv := shardView(grant.Target); tv != nil {
 					if tc := tv.Change; tc != nil && !tc.Source && tc.Op != nil && *tc.Op == grant.Op && tc.Step == "incoming" {
 						copied = true
-						if asking {
-							steps = append(steps, Step{Kind: SetAside, Shard: t, Span: tc.Span, Op: grant.Op})
-						}
+						aside = Step{Kind: SetAside, Shard: t, Span: tc.Span, Op: grant.Op}
 					}
 				}
 			}
 		}
 		if asking && (grant == nil || activated || copied) {
 			steps = append(steps, Step{Kind: Adopt, Shard: n, How: "forget", Version: m.Version})
+			if copied {
+				steps = append(steps, aside)
+			}
 		}
 	}
 	// A shard whose change holds part of s: nothing is set aside there
@@ -326,6 +327,14 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 				how = forget
 			case ungranted || behind:
 				how = "cancel"
+			// Its target has ended the change: a repair of an SDK before
+			// 0.18.6 was cut off between the two. Left so, a sealed one
+			// commits once the hold is lifted, takes "ended" for opened, and
+			// deletes the only rows that anybody serves.
+			case ended && !knows && forget == "forget":
+				how = "cancel"
+			case ended && !knows:
+				how = "forget-aside"
 			}
 		case "copying":
 			switch {
@@ -336,25 +345,28 @@ func RepairPlan(names Names, report Report) ([]Step, error) {
 			// that copy ahead of it once the hold is lifted, and the guard
 			// would empty it. Cancelled under the hold, the copy set aside
 			// first. One whose target holds nothing is left alone.
-			case ungranted || copied:
+			// One whose target has ended the change copies to nobody.
+			case ungranted || copied || (ended && !knows):
 				how = "cancel"
 			}
 		}
-		// A cancel drops the target's copy, which may hold rows newer than
-		// what the source serves (#830): a source put back, even inside its
-		// round, sent them from the history the restore took back, and no
-		// line of check tells that apart from a keeper put back. A copy it
-		// has not opened is set aside first, its change ended with it:
-		// kept, reported, the operator's (the source's drop then finds the
-		// op ended there and deletes nothing). One cancelling already sent
-		// its target nothing past what it holds.
-		if how == "cancel" && c.Step != "cancelling" && tc != nil && tc.Step == "incoming" {
-			if t, ok := names.ShardNumber(c.Peer); ok {
-				steps = append(steps, Step{Kind: SetAside, Shard: t, Span: tc.Span, Op: op})
-			}
+		// The source first, with `forget`: it asks the target nothing, so the copy
+		// stays, which may hold rows newer than what the source serves (#830; no
+		// line of `check` tells a source put back from a keeper put back). A cancel
+		// would drop it. Then the copy goes aside, its change ended with it: kept,
+		// reported, the operator's. The next round ends the grant that nobody is in.
+		// The target first, and a repair cut off between the two, a source of an SDK
+		// before 0.19 took "ended" for opened, and deleted its rows. One cancelling
+		// already sent its target nothing past what it holds.
+		parted := how == "cancel" && copied && c.Step != "cancelling"
+		if parted {
+			how = forget
 		}
 		if how != "" {
 			steps = append(steps, Step{Kind: Adopt, Shard: n, Op: op, How: how, Version: m.Version})
+		}
+		if t, ok := names.ShardNumber(c.Peer); ok && parted {
+			steps = append(steps, Step{Kind: SetAside, Shard: t, Span: tc.Span, Op: op})
 		}
 	}
 	// Incoming ranges no change brings: opened when sealed and the map names

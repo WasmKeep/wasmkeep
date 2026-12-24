@@ -787,7 +787,9 @@ fix them):
 - **Run `check`, then `repair`** (steps 2 to 4), until `check` is clean.
 - **If `repair` stops before its end,** by an error, a time-out or your own hand,
   keep the map held and run it again. Between two of its steps, two shards can
-  serve one range: only the hold keeps clients away from it.
+  serve one range: only the hold keeps clients away from it. Before 0.18.6 a repair
+  that stopped there could cost rows, also when it ran again: call `repair` from an app
+  built with the SDK of 0.18.6 or later.
 - **If three runs in a row say that `repair` is moving a range, and the lines of
   `check` stay the same, it does not end.** That takes two or more actors put back
   beside a split or merge that was running: their changes wait for each other. Do not
@@ -930,7 +932,7 @@ is retained: `wasmkeep actor export` reads an earlier moment.
      keeper's counters are raised past every operation and shard number
      the shards and the bucket know.
    - A change it cancels never drops its target's copy (0.17): the copy
-     the target has not opened is set `aside` first. If the source was
+     the target has not opened is set `aside`. If the source was
      put back, that copy can hold writes newer than the source's restore
      point, and `repair` cannot tell that from a keeper put back. Export
      the aside rows and compare them with what the source serves; the
@@ -939,7 +941,7 @@ is retained: `wasmkeep actor export` reads an earlier moment.
      `Admin::clear_aside`.
    - A change still copying, or still asking for its grant, whose target
      holds a copy of it is cancelled (or its ask forgotten) the same way,
-     the copy set aside first, though `check` reads it as a change in
+     the copy set aside too, though `check` reads it as a change in
      progress (0.17). Once the hold was lifted, the source would find that
      copy ahead of it and empty it. A change running when the map was
      held, with nothing restored, is cancelled too: rerun it after the

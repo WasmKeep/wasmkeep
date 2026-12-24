@@ -9,3 +9,20 @@
 ### Changed
 
 ### Fixed
+
+- **An `Admin::repair` of a sharded map that stops half way can no longer cost rows.** It ended a
+  change at the target first, then at the source. If it stopped between the two, a source that had
+  sent all its rows deleted them once the hold was lifted, also after a second `repair`, and also
+  when `check` was clean. No shard served the target's copy, which could lack rows. It took a
+  split or a merge that was running while its target, and then its source, were put back by
+  `wasmkeep actor restore` to moments in the middle of it, which needs `--accept-lost-writes`. In
+  every SDK since 0.17.0. `repair` now ends the source's side first, and ends such a change that an
+  older one left.
+
+  **What counts is the SDK of the app that calls `repair`:** build that app again. The shards'
+  class can stay as it is.
+
+  With an older one, look at `check` before you lift the hold, clean or not. If it says both
+  `aside` for a shard and `change ... sealed` or `change ... closed` for another, keep the map held.
+  Export both shards, put the keeper back to a moment before that change began, and run `repair` again. Then go
+  on as [the guide](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check) says for `none` after an `aside`.

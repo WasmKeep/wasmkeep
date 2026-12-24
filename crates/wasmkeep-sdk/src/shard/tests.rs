@@ -1712,8 +1712,8 @@ fn repair_loop_on_a_clean_report() {
         io.applied,
         [
             "raise op=6 shard=2",
-            "aside 1 8000000000000000-max end 6",
-            "adopt 0 6 cancel"
+            "adopt 0 6 forget",
+            "aside 1 8000000000000000-max end 6"
         ]
     );
     assert_eq!(last.shards, report(CLEAN_RAISE).shards);
