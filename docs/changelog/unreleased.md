@@ -40,6 +40,9 @@
   page from the download to a restored backup, in Rust or TypeScript, with nothing to
   clone. Every command on it is run nightly.
 - New page: [What it costs to run](../deploy/cost.md).
+- The [Watch example](../../examples/watch/README.md) has a second app: a private board
+  behind a log-in, and a probe that checks web pages, certificates, mail, SSH, DNS and
+  ping from several places. It reads Uptime Kuma's monitors.
 - **Actors in Goose (experimental)**: the [Goose SDK](../../sdks/goose/README.md), a
   counter and a pinned installer, for Goose v2026.6. Storage, alarms and outbound HTTP;
   no WebSockets, actor calls or pattern clients yet. A growing array holds up to 4 MB

@@ -1093,6 +1093,9 @@ jobs:
             examples/chat-room
             examples/watch/monitor
             examples/watch/hub
+            examples/watch/board
+            examples/watch/checks
+            examples/watch/probe
             examples/agent
             examples/jobs/kv
             examples/jobs/queue
@@ -1111,7 +1114,7 @@ jobs:
             examples/todo-front/front
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: wasm-tools@1.264.0
+          tool: cargo-nextest@0.9.151,wasm-tools@1.264.0
       - name: Format, lint, build and validate each example
         run: ./scripts/languages.sh --rust-examples
       # The Rust SDK as a registry would receive it, and a consumer built

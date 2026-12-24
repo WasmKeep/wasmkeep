@@ -78,7 +78,8 @@ leans on. Where the repository has a working example, it is linked.
 - **Why actors**: the schedule lives with the state it acts on; there is
   no cron, job table or lock to keep consistent.
 - **Example**: [Watch](../examples/watch), an uptime monitor with one actor
-  per URL and a hub that delivers alerts to a webhook. Workflows:
+  per URL and a hub that delivers alerts to a webhook; and a private board, one
+  actor for many checks that a small program makes. Workflows:
   [`examples/workflows`](../examples/workflows) and
   [`examples/ts-workflows`](../examples/ts-workflows).
 

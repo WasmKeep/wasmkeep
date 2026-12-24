@@ -1,0 +1,13 @@
+# Every minute, at the same second on every machine: the board gives each
+# check to one probe a minute, and the probe starts it at the check's own
+# moment, so all the clocks must agree (chrony or systemd-timesyncd).
+
+[Unit]
+Description=Watch probe, every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

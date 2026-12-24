@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex"><title>Watch</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f7f7;--card:#fff;--fg:#17211d;--muted:#5b6963;--line:#dde3e0;--up:#2c8a68;--uptext:#14604a;--down:#c2281f;--warn:#8a5a00;--none:#c9d1cd;--badbg:#fdeeec}
+@media (prefers-color-scheme:dark){:root{--bg:#101513;--card:#18201d;--fg:#e4ebe8;--muted:#9aa8a2;--line:#2b3632;--up:#4fae8c;--uptext:#7fd1b3;--down:#ff7d72;--warn:#e9b44c;--none:#3a4641;--badbg:#2c1a18}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,sans-serif}
+main,header{max-width:900px;margin:auto;padding:0 16px}
+header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding-top:20px}
+h1{font-size:22px;margin:0;flex:1 1 220px;line-height:1.25}
+h2{font-size:15px;margin:28px 0 8px}
+button,input{font:inherit;color:inherit}
+button.plain{background:none;border:1px solid var(--line);border-radius:6px;padding:5px 12px;cursor:pointer}
+input{width:100%;border:1px solid var(--line);background:var(--card);border-radius:6px;padding:9px 12px;margin:16px 0 0}
+:focus-visible{outline:2px solid var(--up);outline-offset:2px}
+svg.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.up{color:var(--uptext)}.down{color:var(--down)}.unknown{color:var(--muted)}.warn{color:var(--warn)}
+.muted{color:var(--muted)}.small{font-size:13px}
+#notes p{margin:12px 0 0;display:flex;gap:8px;align-items:flex-start}
+.list{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.trouble{border-color:var(--down)}
+details.group{margin-top:12px}
+details.group>summary{cursor:pointer;padding:8px 4px;display:flex;gap:8px;align-items:center;list-style:none;font-weight:600}
+summary::-webkit-details-marker{display:none}
+summary span.chev{display:flex;transition:transform .15s}details[open]>summary span.chev{transform:rotate(90deg)}
+@media (prefers-reduced-motion:reduce){summary span.chev{transition:none}}
+.row{border-top:1px solid var(--line)}.row:first-child{border-top:0}
+.row>button{all:unset;box-sizing:border-box;cursor:pointer;width:100%;padding:10px 12px;display:grid;grid-template-columns:18px minmax(0,1fr) 122px 64px;gap:2px 12px;align-items:center}
+.row>button:focus-visible{outline:2px solid var(--up);outline-offset:-2px}
+.name{overflow-wrap:anywhere}.why{grid-column:2/-1;overflow-wrap:anywhere}
+.pct{text-align:right;font-variant-numeric:tabular-nums}
+.bars{display:flex;gap:1px;height:18px}.bars i{flex:1;background:var(--none);border-radius:1px}.bars i.g{background:var(--up)}.bars i.b{background:var(--down)}
+.more{padding:0 12px 12px 42px}.more dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:2px 14px;margin:0}
+dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
+.more ul,#events{list-style:none;margin:8px 0 0;padding:0}
+#events li{padding:8px 12px;border-top:1px solid var(--line);display:flex;gap:10px}#events li:first-child{border-top:0}
+footer{max-width:900px;margin:auto;padding:24px 16px 40px}
+@media (max-width:560px){.row>button{grid-template-columns:18px minmax(0,1fr) 56px}.bars{grid-column:2/-1;order:5}.why{order:4}.more{padding-left:12px}}
+</style></head><body>
+<svg width="0" height="0" aria-hidden="true"><defs>
+<symbol id="up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.2 2.4 2.4 4.6-5"/></symbol>
+<symbol id="down" viewBox="0 0 24 24"><path d="M8 3h8l5 5v8l-5 5H8l-5-5V8z"/><path d="m9 9 6 6m0-6-6 6"/></symbol>
+<symbol id="unknown" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke-dasharray="3 3.3"/><path d="M8.5 12h7"/></symbol>
+<symbol id="warn" viewBox="0 0 24 24"><path d="M12 4 2.8 20h18.4z"/><path d="M12 10v4m0 3v.01"/></symbol>
+<symbol id="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+</defs></svg>
+<header><h1 id="head" aria-live="polite">Loading</h1>
+<form method="post" action="logout"><button class="plain">Sign out</button></form></header>
+<main>
+<div id="notes"></div>
+<input id="find" type="search" placeholder="Find a check" aria-label="Find a check">
+<div id="checks"></div>
+<h2>Last changes</h2><ul id="events" class="list"></ul>
+</main>
+<footer class="small muted" id="foot"></footer>
+<script src="page.js"></script>
+</body></html>

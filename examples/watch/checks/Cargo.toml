@@ -1,0 +1,17 @@
+[package]
+name = "watch-checks"
+description = "Watch, an uptime monitor on WasmKeep: the list of checks, and what the board and the probe say to each other."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Its own workspace, outside the host one.
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Signs what a probe sends with its key.
+hmac = "0.13"
+sha2 = "0.11"

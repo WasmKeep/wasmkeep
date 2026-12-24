@@ -1,0 +1,22 @@
+# The private board (README.md). The public example, `hub` and `monitor`, is
+# served with flags, and is another app: the two share nothing.
+
+[app]
+tenant = "acme"
+name = "watch"
+
+[classes.board]
+component = "board/target/wasm32-wasip2/release/watch_board.wasm"
+build = "cd board && cargo build --release --target wasm32-wasip2"
+watch = ["board/src", "checks/src"]
+# Only `board/main` exists. It asks for a key on every path itself.
+access = "existing:main"
+# Until both are set, the class answers 503.
+requires = ["WATCH_KEY", "PROBE_KEYS"]
+
+# Besides the board's own limit on wrong keys.
+[limits.login]
+match = "POST /actor/board/main/login"
+key = "ip"
+rate = "10/m"
+burst = 10
