@@ -25,7 +25,7 @@ use rusqlite::{Connection, Error, Result};
 const WORK_PER_CHECK: u64 = 1 << 22;
 
 /// What stops a guest statement and never a host one.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct GuestStops {
     /// Thread CPU deadline (`thread_cpu_ns`), set while a guest statement
     /// runs; 0: none runs.
@@ -36,6 +36,8 @@ pub(crate) struct GuestStops {
     pub(crate) call: AtomicU64,
     /// The last call that was cut.
     pub(crate) cut: AtomicU64,
+    /// When the event ends (`clock_ms`), cut or not yet; 0: when it is cut.
+    pub(crate) ends: AtomicU64,
     /// The host runs a statement of its own inside a guest's call: nothing
     /// stops it.
     pub(crate) host: AtomicBool,
@@ -72,6 +74,28 @@ pub(crate) struct GuestStops {
 pub(crate) const WAL_UNREAD: u64 = u64::MAX;
 
 impl GuestStops {
+    pub(crate) fn new(turns: crate::LongTurns) -> Self {
+        Self {
+            turns,
+            turn: Mutex::default(),
+            cpu_deadline: AtomicU64::default(),
+            calls: AtomicU64::default(),
+            call: AtomicU64::default(),
+            cut: AtomicU64::default(),
+            ends: AtomicU64::default(),
+            host: AtomicBool::default(),
+            writes: AtomicBool::default(),
+            committing: AtomicBool::default(),
+            wal_from: AtomicU64::default(),
+            rollback: AtomicBool::default(),
+            rolled_back: AtomicBool::default(),
+            began: AtomicU64::default(),
+            long_from: AtomicU64::default(),
+            waited_cpu: AtomicU64::default(),
+            stuck: AtomicBool::default(),
+        }
+    }
+
     /// SQLite is about to commit. It is the running statement's own commit
     /// only if that statement writes: while one does, SQLite commits nothing
     /// else on the connection (`COMMIT` and `RELEASE` answer "SQL statements
@@ -119,15 +143,20 @@ impl GuestStops {
         *self.turn() = None;
     }
 
-    /// Whether the guest call whose statements run was cut.
+    /// Whether the guest call whose statements run was cut, or is to be: its
+    /// event's time is over, and whoever cuts it may not have run yet.
     pub(crate) fn is_cut(&self) -> bool {
         let call = self.call.load(Ordering::Relaxed);
-        call != 0 && self.cut.load(Ordering::Relaxed) == call
+        if call == 0 {
+            return false;
+        }
+        let ends = self.ends.load(Ordering::Relaxed);
+        self.cut.load(Ordering::Relaxed) == call || (ends != 0 && crate::db::clock_ms() >= ends)
     }
 }
 
 /// When the running statement must stop, as the progress handler reads it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct Budget {
     /// Wall-clock deadline (`clock_ms`); 0: none.
     pub(crate) deadline: Arc<AtomicU64>,
@@ -162,11 +191,17 @@ impl Budget {
 
     /// The statement waited, for a while that is none of its own time.
     fn waited(&self, clock_ms: u64, cpu_ns: u64) {
+        // The statement's thread alone writes them. A limit may be the
+        // largest number there is.
+        let add = |to: &AtomicU64, more| {
+            let now = to.load(Ordering::Relaxed);
+            to.store(now.saturating_add(more), Ordering::Relaxed);
+        };
         if self.deadline.load(Ordering::Relaxed) != 0 {
-            self.deadline.fetch_add(clock_ms, Ordering::Relaxed);
+            add(&self.deadline, clock_ms);
         }
-        self.guest.cpu_deadline.fetch_add(cpu_ns, Ordering::Relaxed);
-        self.guest.waited_cpu.fetch_add(cpu_ns, Ordering::Relaxed);
+        add(&self.guest.cpu_deadline, cpu_ns);
+        add(&self.guest.waited_cpu, cpu_ns);
     }
 
     /// Whether the running statement is past one of its deadlines.
@@ -857,23 +892,20 @@ pub(crate) fn register(
 mod tests {
     use super::*;
 
+    fn budget(turns: crate::LongTurns) -> Budget {
+        Budget {
+            deadline: Arc::default(),
+            guest: Arc::new(GuestStops::new(turns)),
+        }
+    }
+
     /// With no turn free, a statement goes on while its event is short, and
     /// a host's always does. A long event's waits, here until its cut.
     #[test]
     fn a_short_event_needs_no_turn() {
         let turns = crate::LongTurns::new(1);
-        let taken = Arc::<GuestStops>::new(GuestStops {
-            turns: turns.clone(),
-            ..GuestStops::default()
-        });
-        assert!(taken.take_turn());
-        let budget = Budget {
-            deadline: Arc::default(),
-            guest: Arc::new(GuestStops {
-                turns,
-                ..GuestStops::default()
-            }),
-        };
+        let _taken = turns.hold();
+        let budget = budget(turns);
         let guest = &budget.guest;
         // Cut from the start: waiting ends at once, by a stop.
         guest.call.store(1, Ordering::Relaxed);
@@ -890,7 +922,7 @@ mod tests {
     /// What a statement waited, on either clock, moves its limits.
     #[test]
     fn waiting_is_none_of_a_statements_own_time() {
-        let budget = Budget::default();
+        let budget = budget(crate::LongTurns::new(1));
         budget.waited(5, 7);
         assert_eq!(budget.deadline.load(Ordering::Relaxed), 0, "it had none");
         budget.deadline.store(100, Ordering::Relaxed);
@@ -900,13 +932,20 @@ mod tests {
         assert_eq!(budget.deadline.load(Ordering::Relaxed), 105);
         assert_eq!(budget.guest.cpu_deadline.load(Ordering::Relaxed), 1_007);
         assert_eq!(budget.guest.waited_cpu.load(Ordering::Relaxed), 7);
+        // No limit stays none.
+        budget.deadline.store(u64::MAX - 1, Ordering::Relaxed);
+        budget.guest.cpu_deadline.store(u64::MAX, Ordering::Relaxed);
+        budget.waited(5, 7);
+        assert_eq!(budget.deadline.load(Ordering::Relaxed), u64::MAX);
+        let cpu = budget.guest.cpu_deadline.load(Ordering::Relaxed);
+        assert_eq!(cpu, u64::MAX);
     }
 
     /// Reading a long set of characters to skip, for one of ASCII or not,
     /// counts against the budgets.
     #[test]
     fn a_long_skip_set_stops_at_the_budget() {
-        let budget = Budget::default();
+        let budget = budget(crate::LongTurns::new(1));
         let text = vec![b' '; usize::try_from(WORK_PER_CHECK).unwrap()];
         let read = |c| {
             let mut skip = SkipSet {

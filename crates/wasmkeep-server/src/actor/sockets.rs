@@ -70,7 +70,7 @@ impl ActorState {
                 self.ensure_ready().await?;
                 self.install_call_context().await;
                 let live = self.live.as_mut().ok_or("actor not ready")?;
-                live.start_event("websocket");
+                live.start_event("websocket", self.limits.wall);
                 // During its own open event the guest may send to the new socket
                 // and sees it in `connections`; no other event does until accepted.
                 live.store.data_mut().opening = Some(conn);
@@ -306,7 +306,7 @@ impl ActorState {
         self.install_call_context().await;
         match self.live.as_mut() {
             Some(live) => {
-                live.start_event("websocket");
+                live.start_event("websocket", self.limits.wall);
                 true
             }
             None => false,

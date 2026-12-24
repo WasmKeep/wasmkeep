@@ -413,12 +413,19 @@ impl std::fmt::Debug for ActorConfig {
 }
 
 impl ActorConfig {
-    /// For one of the `apps` apps that one process serves: what it takes of
-    /// what they share, its residents from `residents`, and its part of the
-    /// threads for SQL.
-    pub fn one_of(&mut self, apps: usize, residents: Arc<wasmkeep_runtime::ResidentPool>) {
-        self.resident_pool = Some(residents);
-        self.sql_threads = crate::sql_threads::SqlThreads::one_of(apps);
+    /// [`Self::new`] for one of the `apps` apps that one process serves, with
+    /// what it takes of what they share: its residents from `residents`, and
+    /// its part of the threads for SQL.
+    pub fn one_of(
+        apps: usize,
+        residents: Arc<wasmkeep_runtime::ResidentPool>,
+        data_dir: impl Into<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            resident_pool: Some(residents),
+            sql_threads: crate::sql_threads::SqlThreads::one_of(apps),
+            ..Self::new(data_dir)
+        }
     }
 
     /// Defaults with the given data directory.

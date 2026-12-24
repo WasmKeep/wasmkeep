@@ -220,9 +220,11 @@ impl Live {
     /// A new event: the full CPU budget, and its clock started. An event
     /// still open (one that ended without being recorded) is dropped, never
     /// recorded later with a stale start.
-    pub(super) fn start_event(&mut self, kind: &'static str) {
+    /// It may take `wall`.
+    pub(super) fn start_event(&mut self, kind: &'static str, wall: Duration) {
         self.meter.reset_event(&mut self.store);
         self.event = Some((std::time::Instant::now(), kind));
+        self.store.data_mut().begins(wall);
     }
 
     /// Records the running event once: its outcome (`failed` for a trap, a
@@ -1225,7 +1227,7 @@ impl ActorState {
             let _ = response_tx.send(Outcome::Failed("actor not ready".into()));
             return None;
         };
-        live.start_event("request");
+        live.start_event("request", self.limits.wall);
         let proxy = match &live.proxy {
             super::wasi3::Handler::P2(proxy) => proxy,
             super::wasi3::Handler::P3(_) => {
@@ -2101,6 +2103,16 @@ impl ActorState {
             return;
         }
         self.db = store.data_mut().db.take();
+        // What the start functions ran of SQL ends here: the next start has
+        // its own budget, and no turn is kept for it. A database that cannot
+        // roll back is opened again.
+        if let Some(db) = self.db.as_mut()
+            && let Err(e) = db.end_event()
+        {
+            crate::traces::warn!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "the database of a failed start could not end its event");
+            self.drop_hold(Dropped::Failure);
+            self.db = None;
+        }
     }
 
     /// No old code on newer data (ADR 0008): an actor whose database a newer
@@ -2282,6 +2294,7 @@ impl ActorState {
                 .map(|c| (Arc::clone(c), self.address.clone()));
             let (mut store, meter) = self.runtime.new_metered_async_store(host);
             let started = std::time::Instant::now();
+            store.data_mut().begins(self.limits.wall);
             // Instantiation executes guest start functions, which can wait on
             // host I/O just like an event. Keep both the wall and ownership
             // guard active until all those functions return.
@@ -2380,7 +2393,7 @@ impl ActorState {
             return Ok(Ok(()));
         }
 
-        live.start_event("init");
+        live.start_event("init", self.limits.wall);
         let init = limit(
             self.limits.wall,
             self.held.as_ref(),

@@ -578,6 +578,40 @@ fn names_reserved(sql: &str) -> bool {
     identifiers_starting(sql, RESERVED_PREFIX).next().is_some()
 }
 
+/// Whether `sql` is a `ROLLBACK` of the whole transaction: that word, with
+/// or without `TRANSACTION` after it. Read from the text: once an event's
+/// transaction is lost, none of the guest's SQL is prepared any more.
+fn is_rollback(sql: &str) -> bool {
+    let mut words = Vec::with_capacity(3);
+    let mut rest = sql;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\u{FEFF}');
+        if let Some(comment) = rest.strip_prefix("--") {
+            rest = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some(comment) = rest.strip_prefix("/*") {
+            rest = comment.split_once("*/").map_or("", |(_, rest)| rest);
+        } else if rest.is_empty() {
+            break;
+        } else {
+            let end = rest.find(|c: char| !c.is_ascii_alphabetic());
+            // A sign is a word of its own.
+            let end = end.map_or(rest.len(), |end| end.max(1));
+            let Some((word, after)) = rest.split_at_checked(end) else {
+                return false;
+            };
+            if words.len() == 3 {
+                return false;
+            }
+            words.push(word.to_ascii_uppercase());
+            rest = after;
+        }
+    }
+    if words.last().is_some_and(|word| word == ";") {
+        words.pop();
+    }
+    words == ["ROLLBACK"] || words == ["ROLLBACK", "TRANSACTION"]
+}
+
 /// Whether `sql` may rename something onto [`RESERVED_BARE`] itself. Only a
 /// rename is read from the text: the authorizer sees the name an object is
 /// created under, and text such as a column's default may hold the word.
@@ -999,10 +1033,7 @@ impl ActorDb {
         // CPU budget (0: none set). The statement runs on this thread, so
         // the thread's CPU clock is its time.
         let deadline = Arc::new(AtomicU64::new(0));
-        let guest_stops = Arc::new(GuestStops {
-            turns: config.long_turns.clone(),
-            ..GuestStops::default()
-        });
+        let guest_stops = Arc::new(GuestStops::new(config.long_turns.clone()));
         let budget = crate::guest_functions::Budget {
             deadline: Arc::clone(&deadline),
             guest: Arc::clone(&guest_stops),
@@ -1509,7 +1540,7 @@ impl ActorDb {
         // After a transaction an error rolled back, the guest's own
         // `ROLLBACK` (from an error handler, say) is what already happened:
         // a no-op, so the handler keeps the original error to report.
-        if self.transaction_aborted && self.is_rollback(sql) {
+        if self.transaction_aborted && is_rollback(sql) {
             return Ok(0);
         }
         let wal = self.wal_limit();
@@ -1569,13 +1600,6 @@ impl ActorDb {
         Ok(())
     }
 
-    /// Whether `sql` is a `ROLLBACK` of the whole transaction (prepared,
-    /// not run).
-    fn is_rollback(&self, sql: &str) -> bool {
-        self.rollback_seen.store(false, Ordering::Relaxed);
-        self.conn.prepare(sql).is_ok() && self.rollback_seen.load(Ordering::Relaxed)
-    }
-
     /// Why the WAL would be full, for the error.
     fn wal_full_why(&self) -> WalFull {
         if self.batch_hold.is_some() {
@@ -1604,6 +1628,21 @@ impl ActorDb {
 
     fn long_sql(&self) -> bool {
         self.sql_cpu_used >= crate::turns::LONG_AFTER
+    }
+
+    /// An event begins that may take `wall`. From then on its calls
+    /// ([`Self::statement_cut`]) are as cut, though whoever cuts them may not
+    /// have run yet.
+    pub fn event_ends_in(&mut self, wall: Duration) {
+        let wall = u64::try_from(wall.as_millis()).unwrap_or(u64::MAX);
+        let ends = clock_ms().saturating_add(wall);
+        self.guest_stops.ends.store(ends, Ordering::Relaxed);
+    }
+
+    /// Whether the event's time ([`Self::event_ends_in`]) is over.
+    pub fn event_is_over(&self) -> bool {
+        let ends = self.guest_stops.ends.load(Ordering::Relaxed);
+        ends != 0 && clock_ms() >= ends
     }
 
     /// For the guest call about to run its statements: dropped before
@@ -2061,6 +2100,14 @@ impl ActorDb {
         self.sql_cpu_used = Duration::ZERO;
         self.transaction_aborted = false;
         self.guest_stops.call.store(0, Ordering::Relaxed);
+        self.guest_stops.ends.store(0, Ordering::Relaxed);
+        self.roll_back_open()
+    }
+
+    /// Rolls back a transaction the guest left open, for host statements
+    /// that are to run after its last one and before [`Self::end_event`],
+    /// which ends the event, once. Returns whether there was one.
+    pub fn roll_back_open(&mut self) -> Result<bool, SqlError> {
         let rolled_back = !self.conn.is_autocommit();
         if rolled_back {
             self.guest_stops.stuck.store(true, Ordering::Relaxed);
@@ -2933,11 +2980,29 @@ mod tests {
         (open(config), turns, taken)
     }
 
+    /// Runs `f` on a thread of its own, for so long at most: a regression
+    /// that has it wait for good fails the test.
+    fn bounded(f: impl FnOnce() + Send + 'static) {
+        let (done, ended) = std::sync::mpsc::channel();
+        let ran = std::thread::spawn(move || {
+            f();
+            let _ = done.send(());
+        });
+        let ended = ended.recv_timeout(Duration::from_secs(20));
+        if ended == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            panic!("it waits for good");
+        }
+        ran.join().unwrap();
+    }
+
     /// While the app's only turn is taken, the statements of a short event,
-    /// the host's, a capture and the end of an event go on. (They run on this
-    /// thread: one that waited would never end.)
+    /// the host's, a capture and the end of an event go on.
     #[test]
     fn only_a_long_event_waits_for_a_turn() {
+        bounded(goes_on_without_a_turn);
+    }
+
+    fn goes_on_without_a_turn() {
         let dir = tempfile::tempdir().unwrap();
         let (mut db, turns, _taken) = without_a_turn(&dir);
         db.start_capture().unwrap();
@@ -2989,6 +3054,116 @@ mod tests {
             assert!(db.guest_stops.turn.lock().unwrap().is_none(), "{name}");
             assert_eq!(db.guest_stops.began.load(Ordering::Relaxed), 0);
             drop(turns.hold());
+        }
+    }
+
+    /// An event past 5 ms is long for its next call, and its actor for the
+    /// next event, unless one that is not follows.
+    #[test]
+    fn an_event_is_likely_long_after_a_long_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        assert!(!db.likely_long());
+        db.query(&count_to(300_000), &[]).unwrap();
+        assert!(db.likely_long(), "the same event");
+        // Host statements between the guest's last one and the end.
+        db.roll_back_open().unwrap();
+        db.set_meta("k", "v").unwrap();
+        db.end_event().unwrap();
+        assert!(db.likely_long(), "the next event");
+        db.query("SELECT 1", &[]).unwrap();
+        assert!(db.likely_long(), "still");
+        db.end_event().unwrap();
+        assert!(!db.likely_long(), "after a short one");
+    }
+
+    /// What a statement waited for its turn is none of the SQL CPU that its
+    /// event used, on a system without a clock of a thread's own either.
+    #[test]
+    fn a_wait_is_none_of_the_events_sql_cpu() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(crate::StorageConfig::new(dir.path()));
+        for (waited, is_used) in [(0, true), (u64::MAX, false)] {
+            let stops = Arc::clone(&db.guest_stops);
+            db.guest(|conn| {
+                stops.waited_cpu.store(waited, Ordering::Relaxed);
+                conn.query_row(&count_to(100_000), [], |_| Ok(()))?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(db.sql_cpu_used > Duration::ZERO, is_used);
+            db.end_event().unwrap();
+        }
+    }
+
+    /// The end of the event's time stops its SQL, running or in the line for
+    /// a turn, though nobody cut it yet.
+    #[test]
+    fn an_event_whose_time_is_over_is_as_cut() {
+        for waits in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut db, _turns, taken) = without_a_turn(&dir);
+            let taken = waits.then_some(taken);
+            db.event_ends_in(Duration::from_millis(100));
+            let cut = db.statement_cut();
+            let started = Instant::now();
+            let err = db.query(&count_to(30_000_000), &[]).unwrap_err();
+            assert!(
+                err.message.contains("event was ended"),
+                "waits: {waits}: {err:?}"
+            );
+            assert!(started.elapsed() >= Duration::from_millis(99));
+            assert!(started.elapsed() < Duration::from_millis(900), "{waits}");
+            assert!(db.event_is_over());
+            cut.finished();
+            db.end_event().unwrap();
+            // The next event has its own time.
+            assert!(!db.event_is_over());
+            let cut = db.statement_cut();
+            db.query("SELECT 1", &[]).unwrap();
+            cut.finished();
+            drop(taken);
+        }
+    }
+
+    /// The `COMMIT` of a long event waits for a turn before it begins. Cut
+    /// there, nothing of the transaction is written; given one, all of it.
+    #[test]
+    fn a_commit_that_waits_for_a_turn_is_cut_or_ends() {
+        type Commit = fn(&mut ActorDb, &str, &[SqlValue]) -> Result<u64, SqlError>;
+        let commits: [(&str, Commit); 3] = [
+            ("exec", ActorDb::exec),
+            ("exec-commit", ActorDb::exec_commit),
+            ("exec-durable", ActorDb::exec_durable),
+        ];
+        for (how, commit) in commits {
+            for cut_it in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut db, turns, taken) = without_a_turn(&dir);
+                db.exec("CREATE TABLE t (x)", &[]).unwrap();
+                db.end_event().unwrap();
+                db.exec("BEGIN", &[]).unwrap();
+                db.exec("INSERT INTO t VALUES (1)", &[]).unwrap();
+                db.sql_cpu_used = crate::turns::LONG_AFTER;
+                let cut = db.statement_cut();
+                std::thread::scope(|s| {
+                    let waits = s.spawn(|| commit(&mut db, "COMMIT", &[]));
+                    waiting(&turns, 1);
+                    if cut_it {
+                        drop(cut);
+                        let err = waits.join().unwrap().unwrap_err();
+                        assert!(err.message.contains("event was ended"), "{how}: {err:?}");
+                    } else {
+                        drop(taken);
+                        waits.join().unwrap().unwrap();
+                        cut.finished();
+                    }
+                });
+                assert_eq!(db.end_event().unwrap(), cut_it, "{how}: rolled back");
+                let n = db.query("SELECT count(*) FROM t", &[]).unwrap();
+                let left = i64::from(!cut_it);
+                assert_eq!(n.values, vec![vec![SqlValue::Integer(left)]], "{how}");
+            }
         }
     }
 
@@ -3260,6 +3435,38 @@ mod tests {
             )
         });
         assert!(answer.unwrap_err().message.contains("interrupted"));
+    }
+
+    #[test]
+    fn a_rollback_is_read_from_its_text() {
+        for sql in [
+            "ROLLBACK",
+            " rollback ;",
+            "Rollback Transaction",
+            "/* of: x */ ROLLBACK -- done",
+            "-- a\n--b\n rollback/**/transaction;",
+            "\u{FEFF}ROLLBACK\n;\n",
+        ] {
+            assert!(is_rollback(sql), "{sql}");
+        }
+        for sql in [
+            "",
+            ";",
+            "ROLLBACK TO s",
+            "ROLLBACK TRANSACTION TO s",
+            "ROLLBACK; SELECT 1",
+            "ROLLBACK;;",
+            "COMMIT",
+            "SELECT 'ROLLBACK'",
+            "'ROLLBACK'",
+            "ROLLBACK é",
+            "é",
+            "-- ROLLBACK",
+            "/* ROLLBACK",
+            "ROLLBACKS",
+        ] {
+            assert!(!is_rollback(sql), "{sql}");
+        }
     }
 
     #[test]

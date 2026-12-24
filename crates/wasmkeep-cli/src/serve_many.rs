@@ -288,7 +288,8 @@ async fn start_runtime(
         .with_context(|| format!("{tenant}/{name} is not deployed yet"))?;
     let deployed = app_ref.version(&current.version).await?;
     require_rooted(&current, &tenant, &name, &shared.bucket)?;
-    let mut config = ActorConfig::new(&args.data_dir);
+    let residents = Arc::clone(&shared.residents);
+    let mut config = ActorConfig::one_of(shared.apps, residents, &args.data_dir);
     config.tenant = tenant.clone();
     config.app = name.clone();
     config.blob_epoch = blob_epoch;
@@ -402,7 +403,6 @@ async fn start_runtime(
     config.mailbox.max_resident = max_resident
         .unwrap_or(usize::MAX)
         .min(shared.residents.limit());
-    config.one_of(shared.apps, Arc::clone(&shared.residents));
     config.min_resident = min_resident;
     config.socket_limits.per_actor = args.max_sockets_per_actor;
     config.socket_limits.per_app = args.max_sockets_per_app.unwrap_or(shared.requested_sockets);

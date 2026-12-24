@@ -137,7 +137,10 @@ async fn process_inner(
                     ..RuntimeConfig::default()
                 })
                 .map_err(|e| e.to_string())?;
-                let mut config = ActorConfig::new(&data);
+                let mut config = match pool.clone() {
+                    Some(pool) => ActorConfig::one_of(2, pool, &data),
+                    None => ActorConfig::new(&data),
+                };
                 config.tenant = d.tenant.into();
                 config.app = d.app.into();
                 // As the CLI does: node links under the app's first hostname.
@@ -145,7 +148,6 @@ async fn process_inner(
                 config.mailbox.idle_timeout = Duration::from_secs(30);
                 if let Some(pool) = pool {
                     config.mailbox.max_resident = pool.limit();
-                    config.one_of(2, pool);
                     config.min_resident = d.min_resident;
                 }
                 let mut cluster =

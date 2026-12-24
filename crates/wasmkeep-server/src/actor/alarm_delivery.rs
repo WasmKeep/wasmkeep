@@ -289,7 +289,7 @@ impl ActorState {
 
         self.timing.delivered(Delivered::Ran);
         self.delivered_alarm = Some((generation, at));
-        live.start_event("alarm");
+        live.start_event("alarm", self.limits.wall);
         // Only the handler's own calls count as touching the alarm (not
         // `on-init`'s, nor a later event's on this instance).
         live.store.data_mut().delivering_alarm = true;
@@ -321,11 +321,12 @@ impl ActorState {
                     Ok(Ok(()))
                 } else {
                     with_db(&mut live.store, move |db| {
-                        db.end_event()?;
+                        // The event ends in `finish`, once.
+                        db.roll_back_open()?;
                         // What a handler set or cleared is its new alarm, the
                         // delivered time included (a punctual "continue now").
                         // Only an untouched alarm, still at the delivered time,
-                        // is consumed. The marker is read after `end_event`: a
+                        // is consumed. The marker is read after that: a
                         // touch rolled back with its transaction never happened.
                         if db.meta(ALARM_TOUCHED_KEY)?.is_some() {
                             db.delete_meta(ALARM_TOUCHED_KEY)?;
@@ -371,7 +372,8 @@ impl ActorState {
                     Ok(Ok(()))
                 } else {
                     with_db(&mut live.store, move |db| {
-                        db.end_event()?;
+                        // The event ends in `finish`, once.
+                        db.roll_back_open()?;
                         // A failed run's touch changes nothing below: whatever
                         // it left due before the retry time waits until then.
                         if db.meta(ALARM_TOUCHED_KEY)?.is_some() {

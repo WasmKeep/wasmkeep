@@ -70,6 +70,32 @@ async fn sql(addr: SocketAddr, name: &str, query: &str, sql: &str) -> String {
     body.trim_end().to_owned()
 }
 
+/// An event keeps its turn as it waits for something else, and calls an actor
+/// that needs one while the only other is in use: it is the caller's that the
+/// other takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_called_actor_takes_its_callers_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let turns = wasmkeep_storage::LongTurns::new(2);
+    let addr = start_with(dir.path(), |config| {
+        config.storage.long_turns = turns.clone();
+    })
+    .await;
+    // In a statement for as long as the test runs: nobody else's.
+    let _in_use = turns.hold();
+    let called = post(addr, "a", "/sql-mix?rounds=1&rows=100000&ms=200&to=t%2Fb");
+    let both_held = async {
+        while turns.held() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let both = async { tokio::join!(called, both_held) };
+    let ((status, answer), ()) = tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .expect("the called actor had no turn");
+    assert!(status == 200 && answer.contains("\r\nok"), "{answer}");
+}
+
 /// Two events, with the app's only two turns between their statements, each
 /// call an actor whose SQL needs one: nothing waits for an event's end.
 #[tokio::test(flavor = "multi_thread")]

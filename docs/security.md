@@ -257,8 +257,11 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   once, and conservative result/row/cell, allocation and vector-capacity
   overhead, including empty values ([details](concepts.md#storage)). A statement
   is stopped once it has run for as long as an event may take (the wall
-  clock's 30 s, counted from the statement's own start) or once the event's
-  SQL CPU budget is used, whichever comes first. Both are checked where a
+  clock's 30 s, counted from the statement's own start, without what it
+  waited for its [turn](concepts.md#events)) or once the event's
+  SQL CPU budget is used, whichever comes first. The end of the event stops it
+  too: one that waits for its turn looks every 50 ms, which is no firm bound on
+  a busy machine. Limits are checked where a
   loop of the statement turns and where it returns a row, every 100 steps of
   SQLite's virtual machine and at most once a millisecond, and inside
   `instr`, `replace`, `trim`, `unhex` with two arguments, `LIKE` and
@@ -289,6 +292,10 @@ for unknown names), `existing:NAME,...`, or `internal` (actors only).
   checks. What has no check, the computation of a single row and a sort,
   runs on to its end first.
   Host statements have the same wall-clock limit.
+- With several apps on a node, one app's long SQL weighs less on the others
+  ([concepts](concepts.md#events)), which is not isolation: they share the
+  processors, each busy app has turns of its own, many events that are each
+  short take none, and a statement that is not interrupted keeps its turn.
 - At most 2,000,000 instructions per compiled statement (past it,
   `quota-exceeded`). SQLite's own limits on columns, function arguments,
   expression depth and compound `SELECT` terms are kept, set explicitly:

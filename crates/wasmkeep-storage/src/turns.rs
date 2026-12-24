@@ -13,8 +13,8 @@
 //! its deadline together, and none to its end.
 //!
 //! The turn is the event's, not the statement's: an event of a thousand
-//! short statements does not wait a thousand times. Between two of them,
-//! once its slice is over, another takes the turn.
+//! short statements does not wait a thousand times. But one that does
+//! something else than SQL loses it to another that waits, after [`UNUSED`].
 //!
 //! What a turn cannot do: a statement is looked at where its limits are
 //! (every so many steps, and in the host's string functions), so one that
@@ -31,8 +31,11 @@ use std::time::{Duration, Instant};
 pub(crate) const LONG_AFTER: Duration = Duration::from_millis(5);
 /// How long an event keeps its turn while others wait for one.
 const SLICE: Duration = Duration::from_millis(20);
-/// How often a waiting event looks whether it was cut, and whether a turn is
-/// left unused.
+/// How long an event may do something else than SQL, a call or a request, and
+/// keep its turn while others wait for one. A guest is back from one statement
+/// with the next in some 10 µs.
+const UNUSED: Duration = Duration::from_millis(1);
+/// How often a waiting event looks whether it was cut.
 const LOOK_EVERY: Duration = Duration::from_millis(50);
 
 /// The turns of one app. Clones share them; two are equal if they do.
@@ -51,14 +54,26 @@ struct Line {
     /// Whether the last turn for which there was a choice went to the event
     /// that began first.
     to_the_first: bool,
+    /// The first of those who wait, once it was told: it looks out for turns
+    /// that are left, every [`UNUSED`]. The others only sleep.
+    looks_out: u64,
 }
 
 #[derive(Debug)]
 struct Holder {
     id: u64,
+    /// The end of its slice.
     until: Instant,
-    /// Between two statements.
-    idle: bool,
+    /// Since when its event runs no statement.
+    unused: Option<Instant>,
+}
+
+impl Holder {
+    /// Whether another may have the turn, though its event did not end.
+    fn left(&self, now: Instant) -> bool {
+        self.unused
+            .is_some_and(|since| self.until.min(since + UNUSED) <= now)
+    }
 }
 
 #[derive(Debug)]
@@ -70,30 +85,16 @@ struct Waiter {
 }
 
 impl Line {
-    /// How long an event that waits sleeps, unless it is woken. The one in
-    /// front finds a turn left unused as soon as its slice is over: an event
-    /// may keep one while it waits for something else than SQL.
-    fn until_a_look(&self, id: u64) -> Duration {
-        if self.waiting.front().is_none_or(|w| w.id != id) {
-            return LOOK_EVERY;
-        }
-        let now = Instant::now();
-        let slices = self.holders.iter().map(|h| h.until);
-        let left = slices.filter_map(|until| until.checked_duration_since(now));
-        let left = left.filter(|left| !left.is_zero()).min();
-        left.map_or(LOOK_EVERY, |left| left.min(LOOK_EVERY))
-    }
-
-    /// Gives the turns that are free, or left unused past their slice, to
-    /// those who wait.
+    /// Gives the turns that are free, or that others left, to those who
+    /// wait; then the first of these, if it is another than before, is woken
+    /// to look out for the next one.
     fn settle(&mut self, now: Instant) {
         while !self.waiting.is_empty() {
             if self.holders.len() >= self.at_once {
-                let unused = |h: &Holder| h.idle && h.until <= now;
-                let Some(unused) = self.holders.iter().position(unused) else {
-                    return;
+                let Some(left) = self.holders.iter().position(|h| h.left(now)) else {
+                    break;
                 };
-                self.holders.swap_remove(unused);
+                self.holders.swap_remove(left);
             }
             // A choice only if there are two to choose from.
             let choice = self.waiting.len() > 1;
@@ -105,15 +106,21 @@ impl Line {
                 0
             };
             let Some(next) = self.waiting.remove(place) else {
-                return;
+                break;
             };
             self.holders.push(Holder {
                 id: next.id,
                 until: now + SLICE,
-                idle: false,
+                unused: None,
             });
             next.given.store(true, Ordering::Release);
             next.thread.unpark();
+        }
+        if let Some(front) = self.waiting.front()
+            && front.id != self.looks_out
+        {
+            self.looks_out = front.id;
+            front.thread.unpark();
         }
     }
 }
@@ -162,6 +169,7 @@ impl LongTurns {
             waiting: VecDeque::new(),
             last_id: 0,
             to_the_first: false,
+            looks_out: 0,
         })))
     }
 
@@ -179,6 +187,12 @@ impl LongTurns {
     #[cfg(any(test, feature = "fault-injection"))]
     pub fn waiting(&self) -> usize {
         self.line().waiting.len()
+    }
+
+    /// How many events have a turn, for a test.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn held(&self) -> usize {
+        self.line().holders.len()
     }
 
     fn line(&self) -> MutexGuard<'_, Line> {
@@ -215,7 +229,7 @@ impl LongTurns {
             if let Some(i) = line.holders.iter().position(|h| h.id == turn.id) {
                 let mine = &mut line.holders[i];
                 if now < mine.until {
-                    mine.idle = false;
+                    mine.unused = None;
                     None
                 } else {
                     // To the end of the line, and back at once if no other
@@ -245,14 +259,21 @@ impl LongTurns {
                     return false;
                 }
                 // Not in one expression: the line would be locked meanwhile.
-                let look = self.line().until_a_look(waiter.id);
-                std::thread::park_timeout(look);
+                let first = self.line().waiting.front().map(|w| w.id);
+                let looks_out = first == Some(waiter.id);
+                std::thread::park_timeout(if looks_out { UNUSED } else { LOOK_EVERY });
                 if !waiter.given.load(Ordering::Acquire) {
                     self.line().settle(Instant::now());
                 }
             }
+            // The slice begins as the statement goes on, for the line too.
             if let Some(turn) = held {
                 turn.until = Instant::now() + SLICE;
+                let mut line = self.line();
+                let mine = line.holders.iter_mut().find(|h| h.id == turn.id);
+                if let Some(mine) = mine {
+                    mine.until = turn.until;
+                }
             }
         }
         if stop() {
@@ -267,8 +288,7 @@ impl LongTurns {
         let Some(turn) = held else { return };
         let mut line = self.line();
         if let Some(mine) = line.holders.iter_mut().find(|h| h.id == turn.id) {
-            mine.idle = true;
-            line.settle(Instant::now());
+            mine.unused = Some(Instant::now());
         }
     }
 }
@@ -386,60 +406,195 @@ mod tests {
         assert_eq!(held(&turns), 1);
     }
 
-    /// Between two statements, a turn whose slice is over is another's; the
-    /// event then waits for a new one.
+    /// Between two statements, a turn may be another's once it is unused for
+    /// a while, or its slice is over; in one, never.
+    #[test]
+    fn a_turn_is_left_only_between_statements() {
+        let now = Instant::now();
+        let hour = Duration::from_secs(3600);
+        let holder = |until, unused| Holder {
+            id: 1,
+            until,
+            unused,
+        };
+        assert!(!holder(now, None).left(now + hour));
+        let unused = holder(now + hour, Some(now));
+        assert!(!unused.left(now + UNUSED / 2));
+        assert!(unused.left(now + UNUSED));
+        let over = holder(now, Some(now));
+        assert!(over.left(now));
+    }
+
+    /// An event that does something else loses its turn to one that waits,
+    /// and then waits for a new one. While it runs a statement, the next one
+    /// too, it does not.
     #[test]
     fn a_turn_left_unused_is_taken() {
         let turns = LongTurns::new(1);
         let mut mine = turn(&turns);
         slice(&turns, &mut mine, false);
         turns.pause(mine.as_ref());
-        std::thread::scope(|s| {
-            let other = s.spawn(|| turn(&turns));
-            waiting(&turns, 1);
-            slice(&turns, &mut mine, true);
-            let other = other.join().unwrap();
-            assert_eq!(held(&turns), 1);
-            // The old one, used or dropped, takes nothing from the other.
-            let looks = std::cell::Cell::new(0);
-            assert!(!turns.take(&mut mine, 0, || looks.replace(1) == 1));
-            assert_eq!((held(&turns), turns.waiting()), (1, 0));
-            drop(other);
-        });
+        let other = turn(&turns);
+        assert_eq!(held(&turns), 1);
+        // The old one, used or dropped, takes nothing from the other.
+        let looks = std::cell::Cell::new(0);
+        assert!(!turns.take(&mut mine, 0, || looks.replace(1) == 1));
+        assert_eq!((held(&turns), turns.waiting()), (1, 0));
+        drop(other);
         assert_eq!(held(&turns), 0);
-        // In a statement, the next one too, it is nobody else's, slice or
-        // not.
         let mut mine = turn(&turns);
-        slice(&turns, &mut mine, false);
         turns.pause(mine.as_ref());
         assert!(turns.take(&mut mine, 0, || false));
         slice(&turns, &mut mine, true);
+        std::thread::sleep(UNUSED * 2);
         assert!(!turns.take(&mut None, 0, || turns.waiting() == 1));
         assert_eq!(held(&turns), 1);
     }
 
-    /// The one in front looks again as soon as a slice ends; the others, and
-    /// all of them if a turn is in use past its slice, only now and then.
+    /// Whoever comes to be the first of those who wait is told to look out,
+    /// whatever became of the one before: it was cut, or had its turn.
     #[test]
-    fn the_first_in_line_looks_as_a_slice_ends() {
+    fn the_first_in_line_looks_out() {
+        let turns = LongTurns::new(1);
+        let mine = turn(&turns);
+        let [cut, done] = [AtomicBool::new(false), AtomicBool::new(false)];
+        std::thread::scope(|s| {
+            let mut ids = Vec::new();
+            for n in 0..3 {
+                let (turns, cut, done) = (&turns, &cut, &done);
+                s.spawn(move || {
+                    let mut held = None;
+                    // All as old: the one that waited longest is next.
+                    let stop = || n == 0 && cut.load(Ordering::Relaxed);
+                    let went_on = turns.take(&mut held, 1, stop);
+                    assert_eq!(went_on, n != 0);
+                    while n == 1 && !done.load(Ordering::Relaxed) {
+                        std::thread::yield_now();
+                    }
+                });
+                waiting(turns, n + 1);
+                ids.push(turns.line().waiting[n].id);
+            }
+            assert_eq!(turns.line().looks_out, ids[0]);
+            cut.store(true, Ordering::Relaxed);
+            waiting(&turns, 2);
+            assert_eq!(turns.line().looks_out, ids[1], "the first was cut");
+            drop(mine);
+            waiting(&turns, 1);
+            assert_eq!(turns.line().looks_out, ids[2], "the second has its turn");
+            done.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(held(&turns), 0);
+    }
+
+    /// An event given a turn is woken, though it was not the first in line.
+    #[test]
+    fn an_event_given_a_turn_is_woken() {
+        let waited = (0..5).map(|_| {
+            let turns = LongTurns::new(1);
+            let mine = turn(&turns);
+            std::thread::scope(|s| {
+                let turns = &turns;
+                s.spawn(|| assert!(turns.take(&mut None, 2, || false)));
+                waiting(turns, 1);
+                // It began first, and so is the first choice.
+                let oldest = s.spawn(|| {
+                    let mut held = None;
+                    assert!(turns.take(&mut held, 1, || false));
+                    (Instant::now(), held)
+                });
+                waiting(turns, 2);
+                // It sleeps, as one that does not look out.
+                std::thread::sleep(Duration::from_millis(5));
+                let given = Instant::now();
+                drop(mine);
+                let (went_on, held) = oldest.join().unwrap();
+                assert_eq!(turns.waiting(), 1, "the other had it first");
+                drop(held);
+                went_on - given
+            })
+        });
+        assert!(waited.min().unwrap() < LOOK_EVERY / 2);
+    }
+
+    /// A waiting event that comes to be the first is woken: it does not
+    /// sleep on past a turn that is left meanwhile.
+    #[test]
+    fn a_new_first_in_line_is_woken() {
+        let waited = (0..5).map(|_| {
+            let turns = LongTurns::new(2);
+            let (one, two) = (turn(&turns), turn(&turns));
+            let done = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let (turns, done) = (&turns, &done);
+                // Given the first turn, it is in a statement to the end.
+                s.spawn(|| {
+                    let _held = turn(turns);
+                    while !done.load(Ordering::Relaxed) {
+                        std::thread::yield_now();
+                    }
+                });
+                waiting(turns, 1);
+                let second = s.spawn(|| {
+                    let _held = turn(turns);
+                    Instant::now()
+                });
+                waiting(turns, 2);
+                // It sleeps, as one that does not look out.
+                std::thread::sleep(Duration::from_millis(5));
+                let left = Instant::now();
+                drop(one);
+                turns.pause(two.as_ref());
+                let waited = second.join().unwrap() - left;
+                done.store(true, Ordering::Relaxed);
+                waited
+            })
+        });
+        assert!(waited.min().unwrap() < LOOK_EVERY / 2);
+    }
+
+    /// The line and the event know one end of a slice.
+    #[test]
+    fn a_slice_has_one_end() {
         let turns = LongTurns::new(1);
         let mut mine = turn(&turns);
-        let cut = AtomicBool::new(false);
+        for _ in 0..2 {
+            let until = mine.as_ref().unwrap().until;
+            assert_eq!(turns.line().holders[0].until, until);
+            slice(&turns, &mut mine, true);
+            assert!(turns.take(&mut mine, 0, || false));
+        }
+    }
+
+    /// Two events that take the one turn from each other, each as the other
+    /// does something else: neither sleeps on.
+    #[test]
+    fn a_turn_that_is_left_is_taken_at_once() {
+        let turns = LongTurns::new(1);
+        let round = std::sync::atomic::AtomicUsize::new(0);
+        let started = Instant::now();
         std::thread::scope(|s| {
             for n in 0..2 {
-                s.spawn(|| turns.take(&mut None, 0, || cut.load(Ordering::Relaxed)));
-                waiting(&turns, n + 1);
+                let (turns, round) = (&turns, &round);
+                s.spawn(move || {
+                    let mut held = None;
+                    for _ in 0..20 {
+                        while round.load(Ordering::Relaxed) % 2 != n {
+                            std::thread::yield_now();
+                        }
+                        assert!(turns.take(&mut held, 1, || false));
+                        turns.pause(held.as_ref());
+                        round.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // The last one of the other's is to be left, not dropped.
+                    while round.load(Ordering::Relaxed) < 40 {
+                        std::thread::yield_now();
+                    }
+                });
             }
-            let soon = Instant::now() + LOOK_EVERY / 2;
-            let ids: Vec<_> = turns.line().waiting.iter().map(|w| w.id).collect();
-            turns.line().holders[0].until = soon;
-            assert!(turns.line().until_a_look(ids[0]) <= LOOK_EVERY / 2);
-            assert_eq!(turns.line().until_a_look(ids[1]), LOOK_EVERY);
-            slice(&turns, &mut mine, true);
-            assert_eq!(turns.line().until_a_look(ids[0]), LOOK_EVERY);
-            cut.store(true, Ordering::Relaxed);
         });
-        assert_eq!((held(&turns), turns.waiting()), (1, 0));
+        // By the looks of one that does not look out: two seconds.
+        assert!(started.elapsed() < LOOK_EVERY * 16);
     }
 
     /// Cut though a turn is free, while none is, or as it is given: the

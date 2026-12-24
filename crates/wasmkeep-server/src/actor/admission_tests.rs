@@ -929,6 +929,174 @@ async fn a_likely_long_call_leaves_a_thread_to_a_short_one() {
     drop(long);
 }
 
+/// An alarm's SQL counts for its actor's next event, whether its handler
+/// succeeds or fails: its delivery ends the event once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_actor_with_long_alarms_is_likely_long() {
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &[]);
+    let post = |path: &'static str| call_path(&service, "default", "alarmed", "POST", path);
+    let get = |path: &'static str| call_path(&service, "default", "alarmed", "GET", path);
+    post("/alarm-rows?n=300000").await.unwrap();
+    for (n, fails) in [(1, 0), (2, 1)] {
+        let fail = if fails == 1 {
+            "/fail-next?n=1"
+        } else {
+            "/fail-next?n=0"
+        };
+        post(fail).await.unwrap();
+        // A short event, before the alarm.
+        post("/alarm?in=50").await.unwrap();
+        within(async {
+            loop {
+                // Not by a call: that would be the actor's last event.
+                let likely = service.inner.mailboxes.submit(
+                    &ActorAddress::new("default", "test", "alarmed").unwrap(),
+                    |state| {
+                        Box::pin(async move {
+                            let live = state.live.as_mut().unwrap();
+                            let db = live.store.data_mut().db.as_ref().unwrap();
+                            db.likely_long()
+                        })
+                    },
+                );
+                if likely.await.unwrap() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        let attempts = get("/attempts").await.unwrap();
+        let attempts = String::from_utf8(attempts.body).unwrap();
+        assert_eq!(attempts.trim(), n.to_string(), "fails: {fails}");
+    }
+}
+
+/// A service whose only class runs long SQL in its start function, then
+/// traps. The flag says, from just before that SQL, whether the start's time
+/// was over 20 ms later.
+fn fails_to_start(
+    data: &std::path::Path,
+    turns: &wasmkeep_storage::LongTurns,
+    wall: Duration,
+) -> (ActorService, Arc<std::sync::atomic::AtomicBool>) {
+    use super::*;
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let was_over = Arc::clone(&over);
+    let runtime = crate::test_runtime();
+    let component = r#"
+        (component
+          (import "sql" (func $sql))
+          (core func $sql (canon lower (func $sql)))
+          (core module $m
+            (import "" "sql" (func $sql))
+            (func $start call $sql unreachable)
+            (start $start))
+          (core instance (instantiate $m
+            (with "" (instance (export "sql" (func $sql)))))))
+    "#;
+    let component = runtime
+        .compile(&wat::parse_str(component).unwrap())
+        .unwrap();
+    let mut linker = actor_linker(&runtime).unwrap();
+    linker
+        .root()
+        .func_wrap_async("sql", move |mut store, (): ()| {
+            let over = Arc::clone(&was_over);
+            Box::new(async move {
+                let host = store.data_mut();
+                std::thread::sleep(Duration::from_millis(20));
+                let is_over = host.db.as_ref().is_some_and(|db| db.event_is_over());
+                over.store(is_over, std::sync::atomic::Ordering::Relaxed);
+                host.with_guest_db(|db| db.query(COUNT, &[]).unwrap())
+                    .await?;
+                Ok(())
+            })
+        })
+        .unwrap();
+    let pre = linker.instantiate_pre(&component).unwrap();
+    let mut config = ActorConfig::new(data);
+    config.wall_per_event = wall;
+    config.storage.long_turns = turns.clone();
+    let service = ActorService::new(runtime, config, vec![]).unwrap();
+    service.inner.classes.write().unwrap().insert(
+        "test".into(),
+        Arc::new(ActorClass {
+            pre,
+            version: "sql".into(),
+            seq: 0,
+            rules: Arc::default(),
+            env: Arc::default(),
+            requires: Arc::default(),
+            warned: Arc::default(),
+            writes: crate::apps::Writes::Strict,
+            apart: None,
+            spread: false,
+        }),
+    );
+    (service, over)
+}
+
+/// A start that fails after long SQL leaves neither its turn nor its budget
+/// to the next one.
+#[tokio::test]
+async fn a_failed_start_ends_its_sql() {
+    let data = tempfile::tempdir().unwrap();
+    let turns = wasmkeep_storage::LongTurns::new(1);
+    let (service, _) = fails_to_start(data.path(), &turns, Duration::from_secs(30));
+    let address = ActorAddress::new("default", "test", "sql").unwrap();
+    for _ in 0..2 {
+        let kept = service.inner.mailboxes.submit(&address, |state| {
+            Box::pin(async move {
+                let error = state.ensure_ready().await.unwrap_err();
+                assert!(error.contains("instantiate"), "{error}");
+                state.db.is_some()
+            })
+        });
+        assert!(within(kept).await.unwrap(), "the database is kept");
+        assert_eq!(turns.held(), 0);
+    }
+}
+
+/// The SQL of a start, and of an event, stops at the end of its time by
+/// itself, and the guest does not go on to answer: its cut is due.
+#[tokio::test]
+async fn sql_past_the_events_time_waits_for_its_cut() {
+    let data = tempfile::tempdir().unwrap();
+    let turns = wasmkeep_storage::LongTurns::new(1);
+    let (service, over) = fails_to_start(data.path(), &turns, Duration::from_millis(5));
+    let address = ActorAddress::new("default", "test", "sql").unwrap();
+    let error = service.inner.mailboxes.submit(&address, |state| {
+        Box::pin(async move { state.ensure_ready().await.unwrap_err() })
+    });
+    let error = within(error).await.unwrap();
+    assert!(error.contains("retry"), "{error}");
+    assert!(over.load(std::sync::atomic::Ordering::Relaxed));
+
+    let data = tempfile::tempdir().unwrap();
+    let service = call_service(data.path(), 16, &[]);
+    call_path(&service, "default", "late", "GET", "/fired")
+        .await
+        .unwrap();
+    let address = ActorAddress::new("default", "test", "late").unwrap();
+    let ended = service.inner.mailboxes.submit(&address, |state| {
+        Box::pin(async move {
+            let live = state.live.as_mut().unwrap();
+            live.start_event("request", Duration::ZERO);
+            let host = live.store.data_mut();
+            let short = Duration::from_millis(300);
+            let stopped = host.with_guest_db(|db| db.query(COUNT, &[]).is_err());
+            let early = tokio::time::timeout(short, stopped).await;
+            host.drain_db().await.unwrap();
+            host.db.as_mut().unwrap().end_event().unwrap();
+            let next = host.with_guest_db(|db| db.query(COUNT, &[]).is_ok());
+            (early.is_err(), next.await.unwrap())
+        })
+    });
+    assert_eq!(within(ended).await.unwrap(), (true, true));
+}
+
 /// More than 5 ms of SQL.
 const COUNT: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
                      WHERE x < 300000) SELECT count(*) FROM c";
@@ -952,9 +1120,8 @@ async fn actors_have_their_apps_share_of_threads() {
 /// One of several apps has its part of the threads.
 #[test]
 fn one_of_several_apps_has_a_part_of_the_threads() {
-    let mut config = ActorConfig::new("unused");
-    let whole = format!("{:?}", config.sql_threads);
-    config.one_of(4, wasmkeep_runtime::ResidentPool::new(8));
+    let whole = format!("{:?}", ActorConfig::new("unused").sql_threads);
+    let config = ActorConfig::one_of(4, wasmkeep_runtime::ResidentPool::new(8), "unused");
     assert!(config.resident_pool.is_some());
     let part = format!("{:?}", config.sql_threads);
     assert!(

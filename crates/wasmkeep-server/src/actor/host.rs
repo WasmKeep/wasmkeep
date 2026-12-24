@@ -557,6 +557,14 @@ impl ActorHost {
         }
     }
 
+    /// An event, or an instance's start, begins now and may take `wall`: its
+    /// SQL stops then, whether its cut has run yet or not.
+    pub(super) fn begins(&mut self, wall: Duration) {
+        if let Some(db) = self.db.as_mut() {
+            db.event_ends_in(wall);
+        }
+    }
+
     pub(super) async fn with_db<T: Send + 'static>(
         &mut self,
         f: impl FnOnce(&mut ActorDb) -> T + Send + 'static,
@@ -618,6 +626,11 @@ impl ActorHost {
                     f(db)
                 })
                 .await;
+            // The event's time is over: its cut is due, and no more of the
+            // guest is to run before it, to answer as if it were not.
+            if self.db.as_ref().is_some_and(|db| db.event_is_over()) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
             if let Some(cut) = cut {
                 cut.finished();
             }

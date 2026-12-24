@@ -26,6 +26,11 @@ const LEAST: usize = 16;
 /// One pool, one budget: whatever app a call is for.
 static THREADS: Semaphore = Semaphore::const_new(NODE);
 
+/// What each of `apps` apps gets.
+fn share(apps: usize) -> usize {
+    (NODE / apps.max(1)).max(LEAST)
+}
+
 /// One app's share of the node's SQL threads. Clones share it. One pointer:
 /// it is in every actor's state.
 #[derive(Debug, Clone)]
@@ -36,6 +41,7 @@ struct Share {
     all: Arc<Semaphore>,
     /// Those that calls which are likely long may hold.
     long: Arc<Semaphore>,
+    node: &'static Semaphore,
 }
 
 impl Default for SqlThreads {
@@ -57,15 +63,20 @@ impl SqlThreads {
     /// The share of one of the `apps` apps that a process serves: divided
     /// evenly, so that no app waits for another's statements.
     pub(crate) fn one_of(apps: usize) -> Self {
-        Self::of((NODE / apps.max(1)).max(LEAST))
+        Self::of(share(apps))
     }
 
     /// `threads` of them, two at least.
     pub(crate) fn of(threads: usize) -> Self {
+        Self::on(&THREADS, threads)
+    }
+
+    fn on(node: &'static Semaphore, threads: usize) -> Self {
         let threads = threads.max(2);
         Self(Arc::new(Share {
             all: Arc::new(Semaphore::new(threads)),
             long: Arc::new(Semaphore::new(threads / 2)),
+            node,
         }))
     }
 
@@ -85,7 +96,7 @@ impl SqlThreads {
         SqlThread {
             _long: long,
             _app: app,
-            _node: THREADS.acquire().await.ok(),
+            _node: self.0.node.acquire().await.ok(),
         }
     }
 
@@ -101,6 +112,19 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
 
+    /// The apps of a node of their own, which other tests do not use.
+    fn on_a_node() -> impl Fn(usize) -> SqlThreads {
+        let node: &'static Semaphore = Box::leak(Box::new(Semaphore::new(NODE)));
+        move |apps| SqlThreads::on(node, share(apps))
+    }
+
+    #[test]
+    fn every_app_draws_on_the_same_threads() {
+        let (one, two) = (SqlThreads::one_of(2), SqlThreads::default());
+        assert!(std::ptr::eq(one.0.node, &THREADS));
+        assert!(std::ptr::eq(two.0.node, &THREADS));
+    }
+
     fn all_of(app: &SqlThreads, likely_long: bool) -> Vec<SqlThread> {
         // Tokio has a task yield after so many permits, though more are free.
         let thread = || tokio::task::unconstrained(app.thread(likely_long)).now_or_never();
@@ -113,14 +137,14 @@ mod tests {
     fn a_busy_app_leaves_the_others_their_share() {
         const { assert!(NODE <= 512 - 128) };
         for apps in [1, 2, 3, 10, NODE / LEAST] {
+            let one_of = on_a_node();
             let held: Vec<_> = (1..apps)
-                .flat_map(|_| all_of(&SqlThreads::one_of(apps), false))
+                .flat_map(|_| all_of(&one_of(apps), false))
                 .collect();
-            let mine = all_of(&SqlThreads::one_of(apps), false);
+            let mine = all_of(&one_of(apps), false);
             assert_eq!(mine.len(), NODE / apps, "{apps} apps");
             assert!(held.len() + mine.len() <= NODE);
         }
-        assert_eq!(THREADS.available_permits(), NODE);
     }
 
     /// With more apps than the node has shares for, they have the node's
@@ -129,11 +153,12 @@ mod tests {
     #[tokio::test]
     async fn more_apps_than_shares_wait_for_each_other() {
         let apps = NODE / LEAST + 6;
+        let one_of = on_a_node();
         let mut held: Vec<_> = (0..apps)
-            .flat_map(|_| all_of(&SqlThreads::one_of(apps), false))
+            .flat_map(|_| all_of(&one_of(apps), false))
             .collect();
         assert_eq!(held.len(), NODE);
-        let late = SqlThreads::one_of(apps);
+        let late = one_of(apps);
         let mut waits = Box::pin(late.thread(false));
         assert!((&mut waits).now_or_never().is_none(), "at the node's");
         assert_eq!(late.0.all.available_permits(), LEAST - 1);

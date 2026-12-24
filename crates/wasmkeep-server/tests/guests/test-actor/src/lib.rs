@@ -68,6 +68,7 @@
 //!   blob as ?1; `&blobs=K` binds K of them as ?1...): runs it with
 //!   `query`, answers `ok:ROWS` or `err:KIND` (`&exec`: with `exec`,
 //!   answers `ok:CHANGED`)
+//! - `POST /alarm-rows?n=N`: `on-alarm` then runs a query that counts to N
 //! - `POST /sql-mix?rounds=R&rows=N&short=K&ms=MS&to=CLASS/NAME`: in one
 //!   event, R times a query that counts to N, K short ones, a wait of MS and,
 //!   with `to`, a call that has that actor count to N too; then one short
@@ -271,6 +272,14 @@ impl Actor for TestActor {
                 return Ok(());
             }
             _ => {}
+        }
+        let rows = get("alarm_rows");
+        if rows > 0 {
+            let count = format!(
+                "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c \
+                 WHERE x < {rows}) SELECT count(*) FROM c"
+            );
+            storage::query(&count, &[]).map_err(|e| e.to_string())?;
         }
         // Reschedule for now, then fail (a handler draining a backlog).
         let resched = get("resched_fail");
@@ -525,6 +534,10 @@ impl http::Guest for TestActor {
                 set("on_alarm_do", mode);
                 set("on_alarm_at", num("at"));
                 set("on_alarm_left", num("n").max(1));
+                "ok".to_owned()
+            }
+            (Method::Post, "/alarm-rows") => {
+                set("alarm_rows", num("n"));
                 "ok".to_owned()
             }
             (Method::Get, "/observed") => {
