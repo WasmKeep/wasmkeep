@@ -1023,6 +1023,30 @@ read. A real bucket lists a long history in several pages and
 answers slower under load, so its restores will take longer than this: the kill
 test above has not been run again yet.
 
+### A node and its witness lost together, 0.18.3
+
+**Measured on the published 0.18.3 binary** (2026-12-24), on the same servers and
+bucket, by [gates written first](../bench/results/2026-12-24-v0.18.3-two-nodes-lost/gates.md):
+30 rounds, each killing the node of some
+[`peer-held`](what-saved-means.md#opt-in-to-writes-held-by-a-peer) actors together
+with the witness that held their last writes.
+
+| | Both disks come back | Both disks lost, loss accepted | Loss accepted, then the disks come back |
+| --- | --- | --- | --- |
+| Rounds | 10 | 10 | 10 |
+| Acknowledged writes that only the two held | 477 | 600 | 548 |
+| Lost | **0** | 600 | 548 |
+| Lost beyond what the contract says | **0** | **0** | **0** |
+| Doubled, or back after being given up | **0** | **0** | **0** |
+
+The actors refused every request (503) until the disks returned or the loss was
+accepted, and then held exactly what the bucket held. The lost writes were the
+newest of each actor and spanned at most 1.9 s. Actors that lost one node only lost
+nothing. What an operator is told meanwhile is too little, and `cluster verify`
+says "whole": [the results](../bench/results/2026-12-24-v0.18.3-two-nodes-lost/README.md)
+quote it, say where writes given up too early can still be found, and list what was
+not covered.
+
 ### A node coming back, with and without placement
 
 **Measured on `14f7ea2` (0.6.0).** Placement at wake-up

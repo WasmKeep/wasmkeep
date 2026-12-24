@@ -235,7 +235,8 @@ class Round:
                 if first and class_ == HELD:
                     op = f"{self.prefix}-wait-{index}"
                     good, node = await self.write(client, class_, name, op, 45)
-                    status, kind = (200 if good else self.out["ops"][-1].get("why")), "write"
+                    why = next(o.get("why") for o in self.out["ops"] if o["id"] == op)
+                    status, kind = (200 if good else why), "write"
                     first = False
                 else:
                     status, node, body = await client.ask("GET", class_, f"{name}/export", 45)

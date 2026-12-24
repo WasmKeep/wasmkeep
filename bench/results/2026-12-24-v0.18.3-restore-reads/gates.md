@@ -13,7 +13,8 @@ multiplies whatever a read costs, so it is measured beside it.
 
 ## The cells
 
-The published 0.18.3 binary, the servers, limits, load and kills of the run on
+The published binary (0.18.3 when this was written; it runs on 0.18.4, beside a live
+service that by then serves a second, small app), the servers, limits, load and kills of the run on
 0.18.2 (`bench/kill/run.sh`), 50 minutes and 15 kills each, on a new bucket
 prefix and empty disks each time.
 
