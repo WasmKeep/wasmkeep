@@ -1132,13 +1132,29 @@ pub(crate) async fn check(asked: &Asked<'_>, member: &Member) -> anyhow::Result<
     )
 }
 
-/// Whether the actor is part of a map could not be read.
-pub(crate) fn unknown(actor: &str, why: &str) -> String {
-    format!(
+/// Whether `actor` is part of a map could not be read. One whose name is that of a
+/// shard or of a directory (`MAP.<n>`, `shard:MAP`) is taken for one: refused unless
+/// both losses are accepted. Any other is let through, with a warning: the restore may
+/// be the way to mend it.
+pub(crate) fn unknown(actor: &str, name: &str, why: &str, accepted: bool) -> anyhow::Result<()> {
+    let guide = "docs/deploy/backup-and-restore.md, \"A sharded key-value store\"";
+    let named = shard_name(name).is_some() || name.starts_with("shard:");
+    if named && !accepted {
+        bail!(
+            "Whether {actor} is part of a sharded map could not be told: {why}. Its name is like \
+             that of a shard or of a directory of one, and for those a restore can lose \
+             acknowledged writes, or bring old rows back, unless the map is held and the moment \
+             is right ({guide}). Run it again if the bucket did not answer. If it is part of no \
+             map, or its database is damaged and you accept both: --accept-lost-writes and \
+             --accept-old-rows. Nothing was changed."
+        );
+    }
+    eprintln!(
         "warning: could not check whether {actor} is part of a sharded map ({why}). If it is a \
          shard, a keeper or a directory of one, this restore can lose acknowledged writes unless \
-         the map is held first (docs/deploy/backup-and-restore.md, \"A sharded key-value store\")."
-    )
+         the map is held first ({guide})."
+    );
+    Ok(())
 }
 
 #[cfg(test)]

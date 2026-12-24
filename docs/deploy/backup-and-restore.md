@@ -1003,6 +1003,12 @@ of a map in these cases, says why, and writes nothing:
   nothing and is not refused. That is also the way out if it was put back already:
   put it forward again.
 
+From 0.19 an actor that is **named** like a shard or a directory (`users.3`,
+`shard:users`), and whose database could not be read to tell whether it is one, is
+refused too. If the bucket did not answer, run the command again. If the actor is in no
+map, or is damaged and has to go back, give both `--accept-lost-writes` and
+`--accept-old-rows`.
+
 A split or a merge that was cancelled moved no rows, and does not count. The version
 of the map shows it. Where that does not show, as when the directory was itself put
 back since, the command says that the change **may** have moved rows, and refuses.

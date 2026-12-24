@@ -272,11 +272,15 @@ async fn execute(
             }
         }
     };
-    let member = member.unwrap_or_else(|e| {
-        let actor = address.to_string();
-        eprintln!("{}", restore_guard::unknown(&actor, &e.to_string()));
-        None
-    });
+    let member = match member {
+        Ok(member) => member,
+        Err(e) => {
+            let actor = format!("{}/{}", address.class(), address.name());
+            let accepted = args.accept_lost_writes && args.accept_old_rows;
+            restore_guard::unknown(&actor, address.name(), &format!("{e:#}"), accepted)?;
+            None
+        }
+    };
     if let Some(member) = member {
         let (class, map) = member.keeper();
         let keeper = wasmkeep_runtime::ActorAddress::new(&tenant, class, map)?;
@@ -1350,7 +1354,8 @@ mod tests {
 
     /// Put back to before the map knew it, a shard's staged database has
     /// none of the shard tables: its latest state says what it is. When that
-    /// cannot be read, the restore, which may be the way to mend it, goes on.
+    /// cannot be read, the restore, which may be the way to mend it, goes on only
+    /// once the operator accepts both losses.
     #[tokio::test]
     async fn a_shard_put_back_to_before_its_map_is_known_by_its_latest_state() {
         // Its staged database holds none of the tables, or one of the app's
@@ -1394,7 +1399,7 @@ mod tests {
         let second = db.take_changes().unwrap().unwrap();
         let second_file = "wal/0000000000000002-0000000000000001-0000000000000001";
         put(second_file, second.to_ltx(2, 2, 2).unwrap()).await;
-        let args = RestoreArgs {
+        let mut args = RestoreArgs {
             resume: None,
             actor: "kv/users.1".into(),
             app: Some(("t".into(), "a".into())),
@@ -1412,28 +1417,16 @@ mod tests {
             secrets: Default::default(),
             from_secrets: Vec::new(),
         };
-        let restore = async || {
+        let restore = async |args: &RestoreArgs| {
             let (kv, name) = ("kv".into(), "users.1".into());
             let (t, a, none) = ("t".into(), "a".into(), String::new());
             let point = Point::Txid(1);
-            execute(
-                &args,
-                None,
-                store.clone(),
-                none,
-                t,
-                a,
-                kv,
-                name,
-                point,
-                None,
-            )
-            .await
+            execute(args, None, store.clone(), none, t, a, kv, name, point, None).await
         };
         let keys =
             wasmkeep_cluster::object_store::ObjectStoreBucket::new(store.clone(), String::new());
         let requests = async || keys.list_keys("state/t/a/restores/").await.unwrap().len();
-        let refused = restore().await.unwrap_err().to_string();
+        let refused = restore(&args).await.unwrap_err().to_string();
         assert!(
             refused.contains("kv/users.1 is a shard of the sharded map users"),
             "{refused}"
@@ -1441,7 +1434,15 @@ mod tests {
         assert!(!refused.contains("At the moment you chose"), "{refused}");
         assert_eq!(requests().await, 0);
         put(second_file, b"not a database".to_vec()).await;
-        restore().await.unwrap();
+        for (lost, old) in [(false, false), (true, false), (false, true)] {
+            (args.accept_lost_writes, args.accept_old_rows) = (lost, old);
+            let refused = restore(&args).await.unwrap_err().to_string();
+            assert!(refused.contains("could not be told"), "{refused}");
+            assert!(refused.contains("--accept-old-rows"), "{refused}");
+            assert_eq!(requests().await, 0);
+        }
+        (args.accept_lost_writes, args.accept_old_rows) = (true, true);
+        restore(&args).await.unwrap();
         assert!(requests().await > 0);
     }
 
