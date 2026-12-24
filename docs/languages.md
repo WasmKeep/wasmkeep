@@ -168,11 +168,14 @@ built, so they are unlisted until a counter passes
 ### Unlisted (watch)
 
 No working actor today. Rows were checked on 2026-12-15, except
-AssemblyScript, Lua and Javy, carried over from earlier checks.
+AssemblyScript, Lua and Javy, carried over from earlier checks, and Blood and
+Goose, whose documentation was read on 2026-12-24.
 
 | Language | What blocks it | What would unblock it |
 | --- | --- | --- |
 | Nim, Odin, Haskell | Nobody has built a counter. Nim compiles to C; Odin (LLVM) and Haskell (a WASI 0.1 backend) would call the C bindings through their foreign-function interface | A counter that passes the shared test, with a maintainer |
+| [Blood](https://github.com/anomalyco/blood) | Nobody has built a counter. It compiles to core WebAssembly modules, not components, and calls C, so the C bindings are the likely way. Early pre-alpha: no compatibility before its 1.0, and known gaps in its ownership checker | A counter that passes the shared test, then a language that stops changing under it |
+| [Goose](https://github.com/aardappel/goose) | Nobody has built a counter. It compiles to one C file, which could use the C SDK, but reserves 2 GB of address space for each of its data stacks by default, and a WebAssembly memory has 4 GB in all; its documentation names no WebAssembly target | A counter that passes the shared test with small stacks (`--stack-reserve`) |
 | Kotlin | Kotlin 2.4 has experimental component support, but its sample builds a WASI 0.1 module with the adapter, on a forked bindings generator, and it compiles to garbage-collected Wasm with exceptions | JetBrains shipping WASI 0.2 with an upstream generator, and WasmKeep enabling Wasm GC |
 | Java | No maintained path to a component: TeaVM removed its WASI backend, `wit-bindgen` removed its Java generator, GraalVM's Wasm output targets browsers and Node | A maintained compiler and bindings generator |
 | Scala, OCaml | Compile to garbage-collected Wasm; WasmKeep's Wasmtime is built without Wasm GC, and the component model cannot pass GC data yet | Enabling Wasm GC in WasmKeep (its own decision: an ADR, benchmarks, pool sizing) |

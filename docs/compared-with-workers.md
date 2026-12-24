@@ -22,9 +22,16 @@ Workers strong is the platform, not the runtime.
   The older twelve-hour run (18.2 s median, 24.4 s p99 and a 90 s
   recovery) predates the upload and
   restore-read bounds; it remains a historical measurement
-  ([benchmarks](benchmarks.md#three-nodes-against-a-real-bucket)). workerd
-  runs Durable Objects on one machine, without replication or failover
-  between machines; that is the hosted platform's.
+  ([benchmarks](benchmarks.md#three-nodes-against-a-real-bucket)). workerd can
+  do this too since December 2026, as an
+  [experiment](https://workerd.dev/docs/cluster/): several instances share a
+  bucket, and each write waits for it
+  ([their guarantees](https://workerd.dev/docs/guarantees/)). By its
+  [limits](https://workerd.dev/docs/limitations/), checked on 2026-12-24, a cluster
+  runs one application, does not encrypt the traffic between its instances and
+  does not move objects to balance load. WasmKeep runs several apps on one cluster,
+  uses mutual TLS between nodes by default, and can move actors by hand or by
+  load. The two clusters have not been measured side by side.
 - **Languages with WASI 0.2 component toolchains.** Actors implement
   WasmKeep's component interfaces and run on Wasmtime: Rust, TypeScript,
   Python, C, Zig and Go (TinyGo). SDK capabilities and runtime tradeoffs

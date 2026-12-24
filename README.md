@@ -119,9 +119,10 @@ two and walks through each pattern.
 | | Language of your code | Stateful actors | Self-hosted, with failover | Wake / cold start |
 | --- | --- | --- | --- | --- |
 | **WasmKeep** | Any WASI 0.2 component (Rust, TypeScript, Python, C, Zig, Go today) | Yes, SQLite per actor | Yes: nodes on one S3 bucket, actors free on another node 15 to about 21 s after a node dies, then the restore | ~1 ms wake, ~20 µs instantiate (measured before 0.1.0) |
-| Cloudflare Workers + Durable Objects | JS/TS; Rust, Python and others via Wasm inside a JavaScript isolate | Yes | No (the managed platform); `workerd` runs locally, distributed DOs in progress | ms |
+| Cloudflare Workers + Durable Objects | JS/TS; Rust, Python and others via Wasm inside a JavaScript isolate | Yes | The managed platform: no. `workerd`: yes since December 2026, on one bucket ([experimental](https://workerd.dev/docs/cluster/)) | ms |
 | [celld](https://daily.dev/posts/celld-self-hosted-distributed-durable-objects-sxggesxkd.md) | JavaScript | Yes, SQLite per cell | Yes (alpha), S3 as coordinator | ~4 ms wake |
 | [Rivet](https://rivet.dev) | Mostly JS/TS | Yes | Yes | ms |
+| [Golem](https://github.com/golemcloud/golem) | TypeScript, Rust, Go and others, compiled to Wasm | Yes, durable actors that replay recorded results | Self-hosted; not compared yet | Not compared yet |
 | [Spin](https://spinframework.dev) / wasmCloud | Wasm components | No (stateless functions) | Yes | µs |
 
 Cloudflare can run Rust and other languages, compiled to Wasm and hosted inside
