@@ -1509,6 +1509,8 @@ struct Late {
     copies: std::sync::Mutex<Vec<(StorePath, PutPayload, object_store::PutOptions)>>,
     /// The next PUT gets no answer: `Some(true)` lands all the same.
     lose: std::sync::Mutex<Option<bool>>,
+    /// Every PUT is refused for good, as with a 400.
+    refuses: std::sync::atomic::AtomicBool,
     heads: std::sync::atomic::AtomicUsize,
 }
 
@@ -1548,6 +1550,12 @@ impl ObjectStore for Late {
     ) -> object_store::Result<object_store::PutResult> {
         let copy = (path.clone(), body.clone(), options.clone());
         self.copies.lock().unwrap().push(copy);
+        if self.refuses.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(object_store::Error::Generic {
+                store: "late",
+                source: "Server returned non-2xx status code: 400".into(),
+            });
+        }
         let lose = self.lose.lock().unwrap().take();
         if lose != Some(false) {
             let done = self.inner.put_opts(path, body, options).await;
@@ -1555,9 +1563,11 @@ impl ObjectStore for Late {
                 return done;
             }
         }
+        let timeout = object_store::client::HttpErrorKind::Timeout;
+        let error = std::io::Error::other("no answer");
         Err(object_store::Error::Generic {
             store: "late",
-            source: "no answer".into(),
+            source: Box::new(object_store::client::HttpError::new(timeout, error)),
         })
     }
     async fn put_multipart_opts(
@@ -1648,6 +1658,14 @@ async fn a_write_without_an_answer_is_sent_again() {
         assert_eq!(store.deliver().await, 0);
         assert_eq!(c.get("f".into()).await.unwrap().unwrap().1, body);
     }
+    // One that the bucket refuses for good is sent once.
+    store.sent();
+    let refuses = |on| store.refuses.store(on, std::sync::atomic::Ordering::SeqCst);
+    refuses(true);
+    let e = c.put("f".into(), b"x".to_vec(), any()).await.unwrap_err();
+    assert!(matches!(e, BlobError::Unavailable(_)), "{e:?}");
+    assert_eq!(store.sent(), (1, 0));
+    refuses(false);
     // A write of its own condition is the caller's to send again, as before.
     *store.lose.lock().unwrap() = Some(false);
     let absent = opts(None, Condition::Absent);

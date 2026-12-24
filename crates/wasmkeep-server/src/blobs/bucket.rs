@@ -255,8 +255,11 @@ impl Bucket {
     /// Writes `body` at `path` whatever is there, by a request that says what that is
     /// (ADR 0030, amendment of 2026-12-24): a copy of it that the network delivers late
     /// is refused once a later write replaced that, instead of undoing it. The bucket
-    /// client never sends such a request again by itself after no answer; this does, over
-    /// what it finds then.
+    /// client sends such a request again by itself after an answer that asks for it (a
+    /// 5xx, 429, 408) or a connection it could not open, not when none came; this does
+    /// then, over what it finds. The bucket honours both conditions: the store is the
+    /// cluster's, which a node proves at its start before it writes anything
+    /// ([`crate::cluster::Cluster::check_bucket`]).
     async fn replace(
         &self,
         path: &Path,
@@ -287,8 +290,10 @@ impl Bucket {
                 // one landed without its answer.
                 Err(E::AlreadyExists { .. } | E::Precondition { .. } | E::NotFound { .. })
                     if tries < REPLACE_TRIES => {}
-                Err(e @ E::Generic { .. })
-                    if unanswered < REPLACE_UNANSWERED && tries < REPLACE_TRIES =>
+                Err(e)
+                    if no_answer(&e)
+                        && unanswered < REPLACE_UNANSWERED
+                        && tries < REPLACE_TRIES =>
                 {
                     unanswered += 1;
                     tracing::debug!(error = %e, "writing a file got no answer; sending it again");
@@ -518,6 +523,15 @@ impl Bucket {
     }
 }
 
+/// Whether `e` is of a request that no answer came to. Not one that the bucket refused, as
+/// with a 400: that is final, and a body of 16 MiB is not sent again for it.
+fn no_answer(e: &object_store::Error) -> bool {
+    std::iter::successors(Some(e as &(dyn std::error::Error + 'static)), |e| {
+        e.source()
+    })
+    .any(|e| e.is::<object_store::client::HttpError>())
+}
+
 fn if_match(etag: String) -> PutMode {
     PutMode::Update(UpdateVersion {
         e_tag: Some(etag),
@@ -547,5 +561,50 @@ fn written(key: &str, size: u64, write: &Write, r: object_store::PutResult) -> B
         etag: r.e_tag.unwrap_or_default(),
         // The write's own answer carries no time: the node's clock.
         modified_ms: now_ms(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// As the S3 client reports them: no answer, and an answer that is final.
+    #[tokio::test]
+    async fn no_answer_is_told_from_a_refusal() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        for answers in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let _ = socket.read(&mut [0; 4096]).await;
+                    if answers {
+                        let refused = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n";
+                        socket.write_all(refused).await.unwrap();
+                    }
+                    held.push(socket);
+                }
+            });
+            let store = object_store::aws::AmazonS3Builder::new()
+                .with_bucket_name("b")
+                .with_region("us-east-1")
+                .with_access_key_id("k")
+                .with_secret_access_key("s")
+                .with_endpoint(format!("http://{address}"))
+                .with_client_options(
+                    object_store::ClientOptions::new()
+                        .with_allow_http(true)
+                        .with_timeout(std::time::Duration::from_millis(300)),
+                )
+                .build()
+                .unwrap();
+            let put = PutOptions::from(if_match("e".to_owned()));
+            let e = store.put_opts(&Path::from("f"), "x".into(), put).await;
+            let e = e.unwrap_err();
+            assert_eq!(no_answer(&e), !answers, "{e:?}");
+        }
     }
 }

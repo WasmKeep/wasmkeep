@@ -175,3 +175,7 @@ both versions deploy, do not give 0.18 `--version-retention-secs 0`: a rollback 
 0.19 beside its collection is protected by that time in one rare case. A rollback or a
 deploy made with a 0.18 `wasmkeep` still works as in 0.18, without this
 protection. Once the app is finalized at 0.19, they are refused.
+
+A node of 0.18 still writes over a [file](../files.md#writing-over-a-file) without saying which
+version it replaces: until the last one is upgraded, such a write of it that the network
+delivers late can put older content back, as before.

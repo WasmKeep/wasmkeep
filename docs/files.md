@@ -166,10 +166,13 @@ reach it (a node on a private address must), and **never to a host
 under the app's own site**: a file that runs script there must not
 receive the site's cookies.
 
-**Writing over a file.** A write that the network delivers late never undoes a later one
-that was acknowledged: each says which version it replaces, and the bucket refuses it once
-that is gone. Three things are not covered, each only while a request that got no answer may
-still arrive (some 40 s): a file deleted meanwhile can come back, a file written again after
+## Writing over a file
+
+A write that the network delivers late never undoes a later one that was acknowledged:
+each says which version it replaces, and the bucket refuses it once that is gone. Three
+things are not covered, each only while a request that got no answer may still arrive
+(usually within 40 s, longer behind a proxy that holds requests): a file deleted meanwhile
+can come back, a file written again after
 a delete can go, and the late write is taken after all if the file is back to the very
 content it was to replace. A file over 16 MiB is written without the condition. **If a file
 must never change behind the app, write each version under a key of its own**

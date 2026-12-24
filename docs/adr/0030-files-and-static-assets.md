@@ -2087,8 +2087,10 @@ A write with the condition `any` becomes a request over a known version: `If-Mat
 `etag` the file has, or `If-None-Match: *` if there is none. If the bucket refuses it, the file is
 looked at again and the write sent over what is there then, up to eight times. Without an answer
 it is sent again the same way, three times. **So a copy of it that lands late meets another version
-than the one it names, and is refused.** The bucket has had to honour both conditions since the
-first cluster: leases rest on them, and every node checks them at its start.
+than the one it names, and is refused.** Every bucket that files can be in honours both conditions:
+the files' store is the cluster's own, also on a single node, and a node proves both on it before it
+writes anything (`check_bucket`, with leases resting on them). A request that the bucket refused
+for good, as with a 400, is not sent again.
 
 The `etag` is remembered from this process's last write of the file, and is only a hint: the
 bucket judges. A small file (256 KiB) that is not known is first taken to be new.

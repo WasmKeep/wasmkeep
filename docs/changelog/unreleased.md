@@ -257,7 +257,7 @@
 - **A write over a file can no longer be undone by an earlier one.** A PUT that got no answer
   could reach the bucket after a later one of the same file had been acknowledged, and put the
   older content back without a word. A write now says which version it replaces
-  ([what is not covered](../files.md#a-row-and-its-file)). Writing over a file that this node
+  ([what is not covered](../files.md#writing-over-a-file)). Writing over a file that this node
   did not write last costs one request more.
 - **`wasmkeep actor restore` that answered "refused" or "absent" can no longer restore the
   actor later.** If the node that answered died just then, before it removed the request,
