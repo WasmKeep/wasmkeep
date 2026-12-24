@@ -34,6 +34,17 @@
   - **Do not put one shard back to before the last split or merge that moved its rows**
     ([the guide](../deploy/backup-and-restore.md#a-sharded-key-value-store-hold-then-check),
     [#1002](https://github.com/WasmKeep/wasmkeep/pull/1002)).
+- **With `--secrets-key`, the files of `wasmkeep feed` that hold an actor's data
+  are private whatever the directory's default rights.** In 0.18.0 and 0.18.1
+  they could come out readable by other accounts of the machine, against what the
+  docs said. **Look at the ones you have, once:** the next poll with the key names
+  an `--out` or `--state` that is open and gives the command that closes it. It
+  changes no rights itself
+  ([the feed's output](../change-feed.md),
+  [#1001](https://github.com/WasmKeep/wasmkeep/pull/1001)).
+- **`wasmkeep backup create --cache` creates its directory for your account
+  alone.** Its files already were
+  ([#1001](https://github.com/WasmKeep/wasmkeep/pull/1001)).
 - **On a bucket slower than 250 ms, a request that reaches another node than its
   actor's no longer waits twice,** and a new actor can again wake on a lighter
   node ([#987](https://github.com/WasmKeep/wasmkeep/pull/987)).
