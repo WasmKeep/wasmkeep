@@ -1959,6 +1959,12 @@ impl History {
         let base = chain.first().filter(|base| self.snapshots.contains(base));
         chain.contains(&at) || base.is_some_and(|b| b.0 == at.0 && at.1 <= b.1)
     }
+    /// Whether each snapshot's own segment is listed: it landed first, and a
+    /// collection keeps it.
+    fn snapshots_have_their_segments(&self) -> bool {
+        let listed = |at| self.objects.contains_key(at);
+        self.snapshots.iter().all(listed)
+    }
     /// A snapshot at `at` by the holder of its generation, and its collection
     /// of what that makes unneeded (the real rule).
     fn snapshot_and_collect(&mut self, at: Position) {
@@ -1969,6 +1975,11 @@ impl History {
             txid: at.txid,
         };
         let gone = rp::collectable(&listing, at.generation, id);
+        for snapshot in &listing.snapshots {
+            if gone.contains(&rp::snapshot_key(*snapshot)) {
+                self.snapshots.remove(&(snapshot.generation, snapshot.txid));
+            }
+        }
         for segment in &listing.segments {
             if gone.contains(&rp::segment_key(segment)) {
                 self.objects
@@ -3278,6 +3289,11 @@ enum RwCase {
     /// head. Its last writes are on the witness only, one of them perhaps landed
     /// by its owner after all, when it stops.
     CollectedHead,
+    /// A tenure writes on without its backlog ever being empty, and copies its
+    /// database for a snapshot at its head, which only the witness has yet. The
+    /// snapshot is sent once the segment there landed, others queued behind it,
+    /// and collects below it. The owner stops at any point of that.
+    SteadyWrites,
 }
 /// The cases [`rewrite_simulate`] picks from by seed. The case of #579
 /// runs on its own seeds ([`rewrite_simulate_in`]), so that adding it left
@@ -3330,6 +3346,9 @@ enum RwMutant {
     KeepsSetAt,
     /// A taker that finds the recorded head proven asks no store for the tail.
     HeadForTail,
+    /// A snapshot is sent once its position is acknowledged, on the witness, as
+    /// if that said that the bucket has it.
+    SnapshotAtAcknowledged,
 }
 impl RwMutant {
     fn owner(self) -> OwnersFault {
@@ -3368,6 +3387,7 @@ impl RwMutant {
 const STALE_ENDED: &str = "an answer asked before a resume ended the level that came back";
 const NEVER_RELEASED: &str = "a record names a hold that ended, for good";
 const STALE_LANDED: &str = "a write conditioned on a record of before landed";
+const SNAPSHOT_ALONE: &str = "a snapshot is in the bucket without the segment at its position";
 const TWO_WRITERS: &str = "a release was sent while its hold's rewrite was being sent";
 
 #[derive(Debug, Default)]
@@ -3406,6 +3426,8 @@ struct RwOut {
     unnamed_taken: usize,
     /// Recorded heads proven by what their collector left.
     collected: usize,
+    /// Snapshots sent with segments queued behind theirs.
+    snapshots_behind: usize,
 }
 
 /// The stores and the actor's history.
@@ -4686,6 +4708,52 @@ fn rewrite_simulate_in(seed: u64, mutant: RwMutant, case: RwCase) -> RwOut {
                 // seals it and serves every acknowledged write.
                 x.taken_over("b", "j1").await;
             }
+            RwCase::SteadyWrites => {
+                let mut h = Holder::first(&x, None).await;
+                h.writes(&x, 1, 0);
+                assert_eq!(
+                    h.rewrite(&x, Some(a_ref), Delivery::Prompt).await,
+                    Some(Rewritten::Written)
+                );
+                h.writes(&x, 2, 2);
+                let mut copied = None;
+                for _ in 0..4 + rng.below(12) {
+                    // At an event's end: its own segment is queued.
+                    h.write(&x);
+                    if copied.is_none() && rng.chance(40) {
+                        copied = Some(h.head);
+                    }
+                    // The bucket keeps pace, and is never ahead.
+                    while h.queue.len() > 1 + rng.below(3) as usize {
+                        h.upload(&x);
+                    }
+                    let at = copied.filter(|at| {
+                        mutant == RwMutant::SnapshotAtAcknowledged
+                            || h.queue
+                                .bucket_head()
+                                .is_some_and(|landed| landed >= at.txid)
+                    });
+                    if let Some(at) = at {
+                        copied = None;
+                        let behind = !h.queue.is_empty();
+                        x.count(|o| o.snapshots_behind += usize::from(behind));
+                        x.state.lock().unwrap().history.snapshot_and_collect(at);
+                    }
+                    if !x
+                        .state
+                        .lock()
+                        .unwrap()
+                        .history
+                        .snapshots_have_their_segments()
+                    {
+                        x.violation(SNAPSHOT_ALONE);
+                    }
+                    x.check_over();
+                }
+                h.stop(&x);
+                x.state.lock().unwrap().lag = rng.below(30);
+                x.taken_over("b", "j1").await;
+            }
             RwCase::CollectedHead => {
                 let mut h = Holder::first(&x, None).await;
                 h.writes(&x, 1 + rng.below(3), 0);
@@ -5135,5 +5203,43 @@ fn a_collected_head_taken_for_the_tail_is_caught() {
         .count();
     println!("HeadForTail: caught on {caught} seeds");
     // One kept write that landed after all leaves nothing to miss: a sixth.
+    assert!(caught * 2 >= seeds() as usize, "caught on {caught} seeds");
+}
+
+/// ADR 0046, amendment of 2026-12-24: a tenure whose backlog is never empty is
+/// snapshotted and collected all the same, and every takeover serves what it
+/// acknowledged.
+#[test]
+fn a_tenure_under_steady_writes_is_snapshotted_and_taken_over_whole() {
+    let mut total = RwOut::default();
+    for seed in 0..seeds() {
+        let out = rewrite_simulate_in(seed, RwMutant::None, RwCase::SteadyWrites);
+        assert!(out.violation.is_none(), "seed {seed}: {out:?}");
+        total.acknowledged += out.acknowledged;
+        total.snapshots_behind += out.snapshots_behind;
+        total.collected += out.collected;
+        total.served += out.served;
+    }
+    println!("{total:?}");
+    assert!(
+        total.snapshots_behind as u64 >= seeds()
+            && total.collected as u64 >= seeds() / 2
+            && total.served as u64 >= seeds(),
+        "{total:?}"
+    );
+}
+
+/// The acknowledged head moves at the witness's answer: a snapshot sent by it is
+/// in the bucket before the segment at its position.
+#[test]
+fn a_snapshot_sent_at_the_acknowledged_head_is_caught() {
+    let mutant = RwMutant::SnapshotAtAcknowledged;
+    let caught = (0..seeds())
+        .filter(|&seed| {
+            rewrite_simulate_in(seed, mutant, RwCase::SteadyWrites).violation
+                == Some(SNAPSHOT_ALONE)
+        })
+        .count();
+    println!("SnapshotAtAcknowledged: caught on {caught} seeds");
     assert!(caught * 2 >= seeds() as usize, "caught on {caught} seeds");
 }

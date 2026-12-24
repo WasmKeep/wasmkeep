@@ -647,7 +647,7 @@ async fn every_kind_of_snapshot_and_segment_opens_as_what_it_is() {
         ..changes(r.checksum)
     };
     r.ship_reset(next).await.unwrap();
-    let job = r.start_periodic_snapshot(at_head(&r)).await.unwrap();
+    let job = r.start_periodic_snapshot(at_head(&r), None).await.unwrap();
     job.run().await;
     let all = objects(&store.inner, &r).await;
     assert_eq!(all.len(), 4);

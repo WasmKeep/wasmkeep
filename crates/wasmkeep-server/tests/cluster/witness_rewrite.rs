@@ -241,6 +241,235 @@ async fn owned_by_a_past_its_recorded_head() -> (Trio, &'static str, &'static st
     (t, witness, other, n)
 }
 
+/// Three nodes in the middle of an upgrade, `x` on `a`, `c` of `version`; what a
+/// snapshot replaces goes at once.
+async fn mixed(version: &'static str) -> Trio {
+    mixed_with(version, |cluster| {
+        cluster.history_retention = Duration::ZERO;
+    })
+    .await
+}
+
+/// [`mixed`], `adjust` applied to each node's cluster settings.
+async fn mixed_with(
+    version: &'static str,
+    adjust: fn(&mut wasmkeep_server::ClusterConfig),
+) -> Trio {
+    use object_store::ObjectStoreExt as _;
+    use wasmkeep_cluster::app_format::floor;
+    // As in the middle of an upgrade: finalized at 0.18, so that `c` may serve.
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let minor = floor::Minor {
+        major: 0,
+        minor: 18,
+    };
+    let key = StorePath::from(floor::key("", "default", "default"));
+    shared.put(&key, floor::encode(minor).into()).await.unwrap();
+    let t = trio_on(shared, None, None, &|config| {
+        let cluster = config.cluster.as_mut().unwrap();
+        adjust(cluster);
+        let of = if cluster.node_id == "c" {
+            version
+        } else {
+            "0.19.0"
+        };
+        cluster.version = Some(of.into());
+    })
+    .await;
+    let (_witness, _other) = owned_by_a(&t).await;
+    t
+}
+
+/// Writes one after the other, the bucket slower than the witness: at the end of
+/// each event its own segment is still on its way. The history is snapshotted and
+/// collected all the same, and a takeover replays its end only.
+#[tokio::test(flavor = "multi_thread")]
+async fn steady_writes_are_snapshotted_and_a_takeover_replays_little() {
+    if !over_tls() || !tends() {
+        return;
+    }
+    let t = mixed("0.18.5").await;
+    t.flaky[0].delay_wal_ms.store(8, Ordering::SeqCst);
+    let mut last = 1;
+    for _ in 0..400 {
+        last += 1;
+        write_on_a(&t, last).await;
+        // About as fast as the bucket takes them.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (snapshots, segments) = history_of(&t.shared, "x").await;
+    assert!(
+        snapshots.iter().any(|at| *at > 200),
+        "snapshots at {snapshots:?} of {last} writes"
+    );
+    assert!(segments.len() < 200, "{} segments kept", segments.len());
+    t.kill("a");
+    let started = std::time::Instant::now();
+    let served = loop {
+        let mut served = None;
+        for node in ["b", "c"] {
+            let r = poll_get(t.node(node).addr, PATH).await;
+            if r.status == 200 && r.node.as_deref() == Some(node) {
+                served = Some(r);
+            }
+        }
+        if let Some(r) = served {
+            break r;
+        }
+        assert!(started.elapsed() < Duration::from_secs(40), "not served");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(served.body.trim(), last.to_string());
+    let lines = logged(&["restored from the bucket", "actors/t/x"]);
+    let replayed: Vec<u64> = lines
+        .iter()
+        .filter_map(|l| {
+            let count = l.split_once("segments=")?.1.split_whitespace().next()?;
+            count.parse().ok()
+        })
+        .collect();
+    assert!(
+        replayed.last().is_some_and(|n| *n <= 2 * 64 + 16),
+        "segments replayed: {replayed:?} in {lines:?}"
+    );
+}
+
+/// The 64th segment since the last snapshot, and a few after it, are acknowledged
+/// with the bucket's answers held back. Then they land, and no event follows.
+/// Whether a snapshot does.
+async fn snapshotted_once_its_segment_landed(version: &'static str) -> bool {
+    let t = mixed(version).await;
+    for n in 2..=60 {
+        write_on_a(&t, n).await;
+    }
+    t.flaky[0].hold_wal_puts.send_replace(true);
+    for n in 61..=70 {
+        write_on_a(&t, n).await;
+    }
+    assert_eq!(history_of(&t.shared, "x").await.0, [1], "not before");
+    t.flaky[0].hold_wal_puts.send_replace(false);
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        let (snapshots, segments) = history_of(&t.shared, "x").await;
+        if let Some(at) = snapshots.iter().find(|at| **at > 1) {
+            assert!(segments.contains(at), "{at} without its segment");
+            // And what it replaces goes.
+            let gone = async || !history_of(&t.shared, "x").await.1.contains(&2);
+            eventually("collected", gone).await;
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_due_behind_a_backlog_is_sent_once_its_segment_landed() {
+    if over_tls() && tends() {
+        assert!(snapshotted_once_its_segment_landed("0.18.5").await);
+    }
+}
+
+/// Beside a node that refuses for good an actor whose recorded head was collected
+/// (0.18.4 and before), as that release does: at an event that finds the backlog
+/// empty only.
+#[tokio::test(flavor = "multi_thread")]
+async fn beside_an_older_node_a_snapshot_waits_for_an_empty_backlog() {
+    if over_tls() && tends() {
+        assert!(!snapshotted_once_its_segment_landed("0.18.4").await);
+    }
+}
+
+/// An older node joins while the snapshot waits for its segment: it is sent, and
+/// nothing below it is collected, for that node would refuse the actor then.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_node_that_joins_during_the_wait_stops_the_collection() {
+    if !over_tls() || !tends() {
+        return;
+    }
+    let t = mixed("0.18.5").await;
+    for n in 2..=60 {
+        write_on_a(&t, n).await;
+    }
+    t.flaky[0].hold_wal_puts.send_replace(true);
+    for n in 61..=70 {
+        write_on_a(&t, n).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let _older = node_configured(
+        "d",
+        dir.path(),
+        &t.shared,
+        Duration::from_secs(30),
+        &["t"],
+        test_actor_wasm(),
+        Duration::from_secs(30),
+        "",
+        |config| {
+            no_placement(config);
+            config.peer_held.insert("t".into());
+            config.cluster.as_mut().unwrap().version = Some("0.18.4".into());
+        },
+    )
+    .await;
+    settle().await;
+    assert_eq!(history_of(&t.shared, "x").await.0, [1], "not before");
+    t.flaky[0].hold_wal_puts.send_replace(false);
+    let taken = async || history_of(&t.shared, "x").await.0.iter().any(|at| *at > 1);
+    eventually("snapshotted", taken).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (snapshots, segments) = history_of(&t.shared, "x").await;
+    assert!(segments.contains(&2), "{snapshots:?} {segments:?}");
+}
+
+/// No room for a copy that would wait, or never enough for this database: an
+/// event that finds the backlog empty takes the snapshot itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_room_for_a_copy_an_empty_backlog_is_enough() {
+    if !over_tls() || !tends() {
+        return;
+    }
+    let t = mixed("0.18.5").await;
+    let _none_free = wasmkeep_server::hold_node_snapshot_copies();
+    for n in 2..=70 {
+        write_on_a(&t, n).await;
+    }
+    settle().await;
+    // Writes nothing, with everything in the bucket.
+    assert_eq!(poll_get(t.node("a").addr, PATH).await.body.trim(), "70");
+    let taken = async || history_of(&t.shared, "x").await.0.iter().any(|at| *at > 1);
+    eventually("snapshotted", taken).await;
+}
+
+/// A snapshot's request is on its way when the actor is deleted, and lands once
+/// the delete has erased the history: the second erase takes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_that_lands_after_a_delete_is_erased_again() {
+    if !over_tls() || !tends() {
+        return;
+    }
+    let t = mixed_with("0.18.5", |cluster| {
+        cluster.late_landing = Duration::from_secs(3);
+    })
+    .await;
+    t.flaky[0].strand_snapshot_puts.store(1, Ordering::SeqCst);
+    for n in 2..=70 {
+        write_on_a(&t, n).await;
+    }
+    eventually("a snapshot on its way", async || {
+        t.flaky[0].strand_snapshot_puts.load(Ordering::SeqCst) == 0
+    })
+    .await;
+    let r = send(t.node("a").addr, "POST", "/actor/t/x/delete-durable", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "deleted"));
+    let erased = async || actor_keys(&t.shared, "x").await.len() == 2;
+    eventually("erased", erased).await;
+    t.flaky[0].land_stranded.send_replace(true);
+    let landed = async || actor_keys(&t.shared, "x").await.len() == 3;
+    eventually("the snapshot landed, with the deleted data", landed).await;
+    eventually("erased again", erased).await;
+}
+
 /// The owner of such an actor is killed: the history names neither the recorded
 /// head nor a later generation, and starts from the snapshot that the owner left
 /// past it. Another node serves the actor.

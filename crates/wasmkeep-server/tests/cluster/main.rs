@@ -1400,6 +1400,8 @@ struct Flaky {
     /// also after the event that sent it was cut and its request dropped.
     strand_wal_puts: AtomicUsize,
     land_stranded: tokio::sync::watch::Sender<bool>,
+    /// The next this-many snapshot uploads likewise.
+    strand_snapshot_puts: AtomicUsize,
     /// Stranded uploads the bucket took.
     stranded_landed: Arc<AtomicUsize>,
     /// Delay alarm index entry uploads (`alarms/`) by this many ms.
@@ -1614,6 +1616,7 @@ impl Flaky {
             hold_wal_puts: tokio::sync::watch::channel(false).0,
             held_wal_puts: Arc::default(),
             strand_wal_puts: AtomicUsize::new(0),
+            strand_snapshot_puts: AtomicUsize::new(0),
             land_stranded: tokio::sync::watch::channel(false).0,
             stranded_landed: Arc::default(),
             delay_alarm_puts_ms: Arc::default(),
@@ -1926,12 +1929,15 @@ impl ObjectStore for Flaky {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
         }
-        if location.as_ref().contains("/wal/")
-            && self
-                .strand_wal_puts
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        let strand = match location.as_ref() {
+            at if at.contains("/wal/") => Some(&self.strand_wal_puts),
+            at if at.contains("/snapshot/") => Some(&self.strand_snapshot_puts),
+            _ => None,
+        };
+        if strand.is_some_and(|left| {
+            left.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
-        {
+        }) {
             let (inner, location) = (Arc::clone(&self.inner), location.clone());
             let mut land = self.land_stranded.subscribe();
             let landed = Arc::clone(&self.stranded_landed);

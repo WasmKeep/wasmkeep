@@ -242,6 +242,20 @@ pub fn collected_by_its_holder(
     base.generation == *set_at && base.txid > *txid && listing.segments.iter().any(|s| s.id == base)
 }
 
+/// Whether a node that announces `version` asks [`collected_by_its_holder`]:
+/// 0.18.5 and later. A version that does not read, or a build before the release
+/// itself, does not.
+pub fn proves_collected_heads(version: &str) -> bool {
+    let version = version.split('+').next().unwrap_or_default();
+    let mut parts = version.splitn(3, '.').map(str::parse::<u64>);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch))) => (major, minor, patch) >= (0, 18, 5),
+        // A pre-release: of a later minor version only.
+        (Some(Ok(major)), Some(Ok(minor)), Some(Err(_))) => (major, minor) >= (0, 19),
+        _ => false,
+    }
+}
+
 /// Whether the history at `from` was built on `target`: listed segments lead
 /// from it back to `target`, each naming its parent. A position that is
 /// merely listed is not enough: an upload that landed after its hold ended

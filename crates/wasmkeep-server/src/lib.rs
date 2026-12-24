@@ -58,7 +58,7 @@ pub use supervisor::{
 
 pub use access::{Access, AccessRules};
 #[doc(hidden)]
-pub use actor::hold_node_upload_budget;
+pub use actor::{hold_node_snapshot_copies, hold_node_upload_budget};
 /// The `family` label of a bucket key, for tests that watch the bucket
 /// themselves.
 #[cfg(feature = "test-hooks")]

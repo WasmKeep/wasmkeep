@@ -17,8 +17,8 @@ use super::{PutFaults, faulty};
 use crate::cluster::LeaseView;
 use crate::replica::WitnessAppend;
 use crate::replica::{
-    EMPTY, Outcome, PeerLevel, Replica, ReplicaError, Rewrite, Standing, UPLOAD_IDLE, Why,
-    WitnessCalls,
+    EMPTY, Outcome, PeerLevel, PeriodicOutcome, Replica, ReplicaError, Rewrite, Standing,
+    UPLOAD_IDLE, Why, WitnessCalls,
 };
 use std::sync::Arc;
 
@@ -1009,4 +1009,174 @@ async fn a_store_that_comes_to_announce_witness_open_is_asked_to_open() {
         "told the restored head, of an earlier generation"
     );
     drop(r);
+}
+
+/// The snapshots the bucket holds, by their names.
+async fn snapshots(store: &PutFaults) -> Vec<String> {
+    use futures_util::StreamExt as _;
+    use object_store::ObjectStore as _;
+    let listed = store.inner.list(None).map(|m| m.unwrap().location);
+    let names = listed.filter_map(|at| {
+        let at = at.to_string();
+        std::future::ready(at.rsplit_once("snapshot/").map(|(_, name)| name.to_owned()))
+    });
+    names.collect().await
+}
+
+/// The database at `r`'s head, as an event's end copies it.
+fn copy_at_head(r: &Replica) -> Changes {
+    Changes {
+        post_apply: r.checksum,
+        ..step(0, 64)
+    }
+}
+
+/// A tenure with its second segment on its way and a snapshot copied there, a
+/// third segment queued behind.
+async fn with_a_waiting_snapshot(
+    dir: &std::path::Path,
+    view: LeaseView,
+) -> (
+    Replica,
+    Arc<PutFaults>,
+    tokio::task::JoinHandle<PeriodicOutcome>,
+) {
+    let (mut r, store, _w) = peer_held(dir, view).await;
+    r.ship(&step(0, 64)).await.unwrap();
+    assert!(r.drain_backlog(None).await.unwrap());
+    store.gate_next.store(100, SeqCst);
+    r.ship(&step(1, 64)).await.unwrap();
+    assert!(!r.backlog_empty());
+    r.since_snapshot = crate::replica::SNAPSHOT_EVERY;
+    assert!(r.snapshot_due());
+    let job = r
+        .start_periodic_snapshot(copy_at_head(&r), None)
+        .await
+        .unwrap();
+    assert_eq!(job.position().txid, 2);
+    let job = tokio::spawn(job.run());
+    r.ship(&step(2, 64)).await.unwrap();
+    assert_eq!(r.head().txid, 3, "the writer goes on");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!job.is_finished());
+    assert!(r.snapshot_uploading());
+    assert_eq!(snapshots(&store).await, Vec::<String>::new());
+    (r, store, job)
+}
+
+/// Under steady writes the backlog is never empty at an event's end. A snapshot
+/// is copied there all the same, at a head that only the witness has, and is sent
+/// once the bucket has the segment at that head, whatever is queued behind it.
+/// Another one follows in the same tenure.
+#[tokio::test]
+async fn a_snapshot_waits_for_its_segment_not_for_an_empty_backlog() {
+    let dir = tempfile::tempdir().unwrap();
+    let view = LeaseView::always_valid(1);
+    let (mut r, store, job) = with_a_waiting_snapshot(dir.path(), view).await;
+    // Its segment lands. The third does not.
+    store.open_gate();
+    assert_eq!(job.await.unwrap(), PeriodicOutcome::Created);
+    assert_eq!(
+        snapshots(&store).await,
+        ["0000000000000002-0000000000000001.ltx"]
+    );
+    assert_eq!(wal_keys(&store).await.len(), 2, "the third is on its way");
+    r.settle_periodic();
+    assert!(!r.snapshot_uploading());
+    assert_eq!(r.since_snapshot, 1, "the segment behind it stays counted");
+    r.since_snapshot = crate::replica::SNAPSHOT_EVERY;
+    assert!(r.snapshot_due(), "the next one, in the same tenure");
+    let next = r.start_periodic_snapshot(copy_at_head(&r), None).await;
+    let next = tokio::spawn(next.unwrap().run());
+    store.open_gate();
+    assert_eq!(next.await.unwrap(), PeriodicOutcome::Created);
+    assert_eq!(snapshots(&store).await.len(), 2);
+}
+
+/// A move, a drain or a stop ends the wait at once: nothing is sent, also when
+/// the segment lands after.
+#[tokio::test]
+async fn a_cancelled_snapshot_waits_no_more_and_sends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let view = LeaseView::always_valid(1);
+    let (r, store, job) = with_a_waiting_snapshot(dir.path(), view).await;
+    r.periodic_flights.cancel(&r.address);
+    let ended = tokio::time::timeout(Duration::from_secs(1), job).await;
+    assert_eq!(ended.unwrap().unwrap(), PeriodicOutcome::Failed);
+    store.open_gate();
+    store.open_gate();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(snapshots(&store).await, Vec::<String>::new());
+}
+
+/// A reset does not wait a snapshot out that waits for its segment: it waits for
+/// the backlog only.
+#[tokio::test]
+async fn a_reset_gives_up_a_snapshot_that_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let view = LeaseView::always_valid(1);
+    let (mut r, store, job) = with_a_waiting_snapshot(dir.path(), view).await;
+    let reset = tokio::spawn(async move { r.ship_reset(step(9, 64)).await });
+    // Its segment has not landed.
+    let ended = tokio::time::timeout(Duration::from_secs(1), job).await;
+    assert_eq!(ended.unwrap().unwrap(), PeriodicOutcome::Failed);
+    store.gate_next.store(0, SeqCst);
+    store.open_gate();
+    store.open_gate();
+    let reset = tokio::time::timeout(Duration::from_secs(5), reset).await;
+    reset.unwrap().unwrap().unwrap();
+    assert_eq!(snapshots(&store).await, Vec::<String>::new());
+}
+
+/// The hold ends once its segment landed, right before its snapshot is sent: it is
+/// sent by nobody.
+#[tokio::test]
+async fn a_snapshot_whose_hold_lapsed_meanwhile_is_not_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, validity) = LeaseView::lapsable(1);
+    let (r, store, job) = with_a_waiting_snapshot(dir.path(), view).await;
+    let send = r.periodic_flights.hold_before_request_for_tests();
+    store.open_gate();
+    while wal_keys(&store).await.len() < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!job.is_finished());
+    validity.invalidate();
+    send.send_replace(true);
+    assert_eq!(job.await.unwrap(), PeriodicOutcome::Failed);
+    assert_eq!(snapshots(&store).await, Vec::<String>::new());
+}
+
+/// The bucket takes longer than the wait may last: nothing is sent, and the next
+/// try waits its time, as after any that failed.
+#[tokio::test(start_paused = true)]
+async fn a_snapshot_whose_segment_does_not_land_in_time_is_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let view = LeaseView::always_valid(1);
+    let (mut r, store, job) = with_a_waiting_snapshot(dir.path(), view).await;
+    let began = tokio::time::Instant::now();
+    assert_eq!(job.await.unwrap(), PeriodicOutcome::Failed);
+    assert!(began.elapsed() <= 2 * UPLOAD_IDLE);
+    assert_eq!(snapshots(&store).await, Vec::<String>::new());
+    r.settle_periodic();
+    r.since_snapshot += 2;
+    assert!(!r.snapshot_due(), "not before its time");
+}
+
+/// The room of the copies that wait: taken before a copy or not at all, given
+/// back as it is encoded and when it ended; one larger than all of it goes alone.
+#[test]
+fn a_copy_takes_its_room_or_none() {
+    let copies = crate::replica::Copies::new(100);
+    let first = copies.take(60).unwrap();
+    assert!(copies.take(60).is_none());
+    let first = first.shrunk(30);
+    let second = copies.take(60).unwrap();
+    assert!(copies.take(20).is_none());
+    drop((first, second));
+    let large = copies.take(1_000).unwrap();
+    assert!(copies.take(1).is_none());
+    drop(large);
+    assert!(copies.take(100).is_some());
 }

@@ -168,6 +168,16 @@ its own [incarnation](../concepts.md#incarnations).
 - `deploy --config`, `--requires`, `[dev] env` and `secrets set` refuse one too.
 - A value that a running app already has under such a name is no longer read: rename it.
 
+## An app with a `peer-held` class
+
+- **Upgrade its nodes to 0.18.5 before 0.19.** A node of 0.18.4 or older can refuse
+  such an actor for good after the actor's own node was lost, and serves it again only
+  once a newer node took it. Beside an older node, 0.19 makes this no more likely than
+  that release does.
+- **If you go back, go back to 0.18.5, not to an older one.** Once no older node runs,
+  0.19 shortens the history of an actor that writes all the time, and more actors are
+  then in the state that 0.18.4 refuses.
+
 ## While both versions run
 
 Nodes and commands of 0.18 read these versions as any other. While commands of

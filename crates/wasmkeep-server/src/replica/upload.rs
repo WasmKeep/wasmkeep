@@ -672,7 +672,9 @@ impl Replica {
         // after the reset (and the erasure after it) would bring back what
         // the reset erases. One whose attempt was given up counts as ended
         // although its request may still land: the delete's second erase
-        // covers that (`ClusterConfig::late_landing`).
+        // covers that (`ClusterConfig::late_landing`). One that has not sent
+        // anything yet is given up: the reset replaces what it copied.
+        self.periodic_flights.cancel(&self.address);
         self.settle_periodic_upload().await;
         self.finish_sidecar().await?;
         if let Some(reason) = &self.failed {
@@ -715,13 +717,15 @@ impl Replica {
         &mut self,
         all: &Changes,
         kind: SnapshotKind,
+        queued: bool,
     ) -> Result<(), ReplicaError> {
         self.settle_abandoned();
         if let Some(segment) = self.in_flight {
             return Err(self.refuse(format!("a snapshot while segment {segment:?} is in flight")));
         }
-        // Its callers wait for an empty backlog first (ADR 0046).
-        if !self.backlog_empty() {
+        // Its callers wait for an empty backlog first (ADR 0046), but for one
+        // whose upload waits for the segment at the head.
+        if !queued && !self.backlog_empty() {
             return Err(self.refuse("a snapshot with acknowledged writes not in the bucket".into()));
         }
         if kind != SnapshotKind::First && all.post_apply != self.checksum {
