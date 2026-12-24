@@ -282,10 +282,13 @@ async fn an_actor_of_a_map_that_runs_is_not_restored_by_mistake() {
     let (done, split) = at("kv/users.0", moment);
     assert!(!done, "{split}");
     assert_eq!(requests().await, before);
-    for (actor, text, sides) in [("kv/users.1", &made, 1), ("kv/users.0", &split, 1)] {
+    // The moment is given in whole seconds, so it can be just before the split:
+    // both reasons are then said, each with the same moment after.
+    for (actor, text) in [("kv/users.1", &made), ("kv/users.0", &split)] {
         let offered = text.split(" --at ").skip(1);
-        let offered: Vec<_> = offered.map(|o| o.split(' ').next().unwrap()).collect();
-        assert_eq!(offered.len(), sides, "{actor}: {text}");
+        let mut offered: Vec<_> = offered.map(|o| o.split(' ').next().unwrap()).collect();
+        offered.dedup();
+        assert_eq!(offered.len(), 1, "{actor}: {text}");
         for moment in offered {
             let (done, text) = at(actor, moment);
             assert!(done, "{actor} at {moment}: {text}");
