@@ -553,7 +553,9 @@ impl ActorState {
             Err(_) => return Restored::Retry,
         };
         let entry = if let Some(at) = alarm {
-            let candidates = match cluster.alarm_entries_at(&self.address, at).await {
+            // All of them, before the restored alarm is listed at that time.
+            let all = usize::MAX;
+            let candidates = match cluster.alarm_entries_at(&self.address, at, all).await {
                 Ok(v) => v,
                 Err(_) => {
                     return Restored::Retry;

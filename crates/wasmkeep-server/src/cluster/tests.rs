@@ -739,11 +739,14 @@ async fn an_actors_entries_at_one_time_are_listed_and_deleted_exactly() {
         .await
         .unwrap();
 
-    let mut listed = cluster.alarm_entries_at(&x, 50).await.unwrap();
+    let mut listed = cluster.alarm_entries_at(&x, 50, 10).await.unwrap();
     listed.sort();
     let mut expected = vec![first.clone(), second.clone()];
     expected.sort();
     assert_eq!(listed, expected, "tagged entries of x at 50 only");
+
+    let one = cluster.alarm_entries_at(&x, 50, 1).await.unwrap();
+    assert_eq!(one.len(), 1, "no more than asked for");
 
     // The sweep sees all five, legacy included.
     let (due, _) = cluster
@@ -757,8 +760,11 @@ async fn an_actors_entries_at_one_time_are_listed_and_deleted_exactly() {
         .delete_alarm_entry(&x, &Entry::legacy(50))
         .await
         .unwrap();
-    assert_eq!(cluster.alarm_entries_at(&x, 50).await.unwrap(), [second]);
-    assert_eq!(cluster.alarm_entries_at(&x, 51).await.unwrap(), [later]);
+    assert_eq!(
+        cluster.alarm_entries_at(&x, 50, 10).await.unwrap(),
+        [second]
+    );
+    assert_eq!(cluster.alarm_entries_at(&x, 51, 10).await.unwrap(), [later]);
     let (due, _) = cluster
         .alarms_due_before(u64::MAX, None, 100)
         .await

@@ -1747,17 +1747,20 @@ impl Cluster {
         ))
     }
 
-    /// `address`'s tagged entries due at `at`, as listed now (the legacy
-    /// entry is elsewhere: [`alarm_index::entries_to_clear`] adds it).
+    /// `address`'s tagged entries due at `at`, as listed now, the first
+    /// `most` of them (the legacy entry is elsewhere:
+    /// [`alarm_index::entries_to_clear`] adds it).
     pub(crate) async fn alarm_entries_at(
         &self,
         address: &ActorAddress,
         at: u64,
+        most: usize,
     ) -> Result<Vec<Entry>, object_store::Error> {
-        use futures_util::TryStreamExt as _;
+        use futures_util::{StreamExt as _, TryStreamExt as _};
         let base = self.alarm_entries_base(address, at);
         let strip = format!("{}/", base.as_ref());
-        let listed: Vec<_> = self.store.list(Some(&base)).try_collect().await?;
+        let listed = self.store.list(Some(&base)).take(most);
+        let listed: Vec<_> = listed.try_collect().await?;
         Ok(listed
             .iter()
             .filter_map(|meta| meta.location.as_ref().strip_prefix(strip.as_str()))

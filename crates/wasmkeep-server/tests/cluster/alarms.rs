@@ -1829,6 +1829,54 @@ async fn a_leftover_entry_of_an_erased_actor_goes_with_one_write_of_its_record()
     assert!(gone().await, "written again after its removal");
 }
 
+/// Many entries of one actor for one time, each DELETE slow: a delivery
+/// removes some, and gives the actor and its slot back before the others, which
+/// the next ones remove.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_row_of_leftover_entries_goes_in_several_deliveries() {
+    use object_store::ObjectStoreExt as _;
+    let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    markers_cleaned(&shared, "default", "default").await;
+    let flaky = Arc::new(Flaky::new(Arc::clone(&shared), Arc::default()));
+    flaky.delay_alarm_deletes_ms.store(50, Ordering::SeqCst);
+    let seen: Arc<dyn ObjectStore> = Arc::clone(&flaky) as Arc<dyn ObjectStore>;
+    let record = wasmkeep_cluster::node_lease::OwnerRecord {
+        holder: None,
+        generation: 1_000,
+        recorded: None,
+    };
+    let due = epoch_ms() - 10_000;
+    for name in ["row", "asked"] {
+        let key = object_store::path::Path::from(test_key(Family::Owners, &format!("t/{name}")));
+        shared.put(&key, record.encode().into()).await.unwrap();
+        let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+        for generation in 1..=120 {
+            let entry = format!("{due:015}/t.t/{hex}/{generation:020}-ab");
+            let entry = object_store::path::Path::from(test_key(Family::Alarms, &entry));
+            let empty = object_store::PutPayload::new();
+            shared.put(&entry, empty).await.unwrap();
+        }
+    }
+    let data = tempfile::tempdir().unwrap();
+    let a = sweeping("a", data.path(), &seen).await;
+    let left = async |name| index_entries_for(&shared, name).await.len();
+    super::removal::within("the first go", Duration::from_secs(20), async || {
+        left("asked").await < 120
+    })
+    .await;
+    // Whoever asks for the actor waits for one delivery's share, not for all.
+    let asked = std::time::Instant::now();
+    let r = send(a.addr, "GET", "/actor/t/asked/fired", "").await;
+    assert_eq!((r.status, r.body.trim()), (200, "0"));
+    let waited = asked.elapsed();
+    assert!(waited < Duration::from_secs(4), "waited {waited:?}");
+    super::removal::within("all go", Duration::from_secs(60), async || {
+        left("row").await + left("asked").await == 0
+    })
+    .await;
+    assert!(actor_keys(&shared, "row").await.is_empty());
+}
+
 /// The same entry while a first upload of its hold may still be on its way:
 /// it stays, however often it is tried, and no try writes the record.
 #[tokio::test(flavor = "multi_thread")]

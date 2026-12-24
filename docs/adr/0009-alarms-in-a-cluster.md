@@ -744,6 +744,11 @@ try wrote the ownership record, which so never grew old enough to be removed.
   beside a whole-app restore or delete under way: that is asked
   for before the history is listed, since a restore may put the index back
   first, and once more before the first DELETE.
+- **A bounded share at a time.** Each first upload that failed may have left an
+  entry, so an actor can have many for one time. A delivery lists and removes 32
+  at most, within 10 s, and the next sweep delivers what is left: it holds one of
+  the node's delivery slots, and the actor's mailbox, meanwhile. The same share
+  bounds the entries an ordinary delivery clears.
 - **An absent record is delivered as before, once.** That writes one, and the
   next try ends as above; the record goes later, as ADR 0054 says.
 - **A legacy entry has no generation:** it stays, tried again after the longest

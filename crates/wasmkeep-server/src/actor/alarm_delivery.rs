@@ -523,11 +523,14 @@ impl ActorState {
         if !cluster.no_history(&self.address).await {
             return false;
         }
-        if settled
-            && self
-                .remove_leftovers(&cluster, hint, record.generation)
-                .await
-        {
+        let removed = settled
+            && tokio::time::timeout(
+                LEFTOVERS_WITHIN,
+                self.remove_leftovers(&cluster, hint, record.generation),
+            )
+            .await
+            .unwrap_or(false);
+        if removed {
             self.alarms.clear(self.address.clone());
         } else {
             self.pause_sweeps();
@@ -536,14 +539,17 @@ impl ActorState {
     }
 
     /// Removes the entries due at `hint` of holds up to `generation`, which
-    /// nothing names ([`Self::nothing_left`]). `false`: some stay.
+    /// nothing names ([`Self::nothing_left`]), [`ENTRIES_AT_ONCE`] at most:
+    /// what is left after them is still due, and the next sweep delivers it
+    /// again. `false`: some of these stay.
     async fn remove_leftovers(
         &mut self,
         cluster: &Arc<Cluster>,
         hint: u64,
         generation: u64,
     ) -> bool {
-        let Ok(entries) = cluster.alarm_entries_at(&self.address, hint).await else {
+        let entries = cluster.alarm_entries_at(&self.address, hint, ENTRIES_AT_ONCE);
+        let Ok(entries) = entries.await else {
             return false;
         };
         if entries.is_empty() {
@@ -996,7 +1002,9 @@ impl ActorState {
         let Some((cluster, generation)) = self.may_index().await else {
             return true;
         };
-        let listed = match cluster.alarm_entries_at(&self.address, hint).await {
+        // What a page leaves is still due: the next sweep delivers it again.
+        let listed = cluster.alarm_entries_at(&self.address, hint, ENTRIES_AT_ONCE);
+        let listed = match listed.await {
             Ok(listed) => listed,
             Err(e) => {
                 tracing::debug!(app = %crate::logging::named(&self.app_name), actor = %crate::logging::actor(&self.address), error = %e, "listing stale alarm entries failed");
@@ -1224,6 +1232,16 @@ pub(super) fn retry_at(limits: &EventLimits, failures: u32) -> u64 {
         .min(limits.retry_max);
     now_ms().saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX))
 }
+
+/// Most entries of one actor due at one time that a delivery lists and
+/// removes. One is the rule; each first upload that failed leaves one more,
+/// and a delivery holds one of the node's few slots meanwhile.
+pub(super) const ENTRIES_AT_ONCE: usize = 32;
+
+/// How long a delivery that finds nothing of its actor may spend on the
+/// entries left ([`ActorState::nothing_left`]); past it, they are tried again
+/// after a pause.
+const LEFTOVERS_WITHIN: Duration = Duration::from_secs(10);
 
 /// Most alarms one sweep delivers on a node, and most index entries it
 /// reads; the next sweep resumes where this one stopped, so entries no node
